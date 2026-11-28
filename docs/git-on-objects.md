@@ -23,6 +23,11 @@ reads them 2 to 3 times slower; `benchmarks/git-on-v2-20261119/README.md`).
     `layr fs gitpack serve`. Its sandbox refuses Unix sockets, so each connection is a pair of
     named pipes in `meta/gitpack/pipes` (`tools/layrfs/LayrFS/GitPackVolume.swift`).
 
+  Each segment has the real checksum of its pack in `<segment>.sum`: `layr gc` writes it with
+  the segment (and once for an older segment), so `git fsck` and `git verify-pack` accept the
+  packs. A segment without the file gets a checksum made from its index, which git reads but
+  `git fsck` refuses.
+
   The index is made when the folder mounts. A pack entry is made when git reads its bytes: the
   file from the object store, as zlib "stored" blocks (not compressed). The pack holds the entries
   in the order of the map, so the bytes after a read are usually the files that git reads next.

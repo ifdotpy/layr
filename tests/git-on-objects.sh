@@ -59,7 +59,7 @@ ls $s/layr-v2/pack/*.pack >/dev/null 2>&1 && ok || bad "the folder shows no pack
 # git in the line reads every file of the history.
 is "git log -p of the whole history" "$(git log -p --format='%H %s' $head | sum)" "$want_log"
 is "git status" "$(git status --porcelain 2>&1)" ""
-is "git fsck" "$(git fsck --connectivity-only --no-dangling 2>&1)" ""
+is "git fsck" "$(git fsck --no-dangling 2>&1)" ""
 is "a link" "$(git cat-file -p HEAD:link)" f1
 is "an executable" "$(git ls-tree HEAD run.sh | cut -c1-6)" 100755
 is "a large file" "$(git cat-file -s HEAD:big)" "$(wc -c < big | tr -d ' ')"

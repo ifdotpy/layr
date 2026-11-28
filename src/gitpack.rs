@@ -325,7 +325,11 @@ pub fn update(p: &Project) -> Result<UpdateReport> {
     let report = UpdateReport { objects: ents.len(), bytes: ents.iter().map(|e| e.size).sum() };
     if !ents.is_empty() {
         let name = format!("seg-{:016x}-{}.map", crate::ids::now_ms(), &crate::ids::new_id()[..8]);
-        write_segment(&segments_dir(&root).join(name), &ents)?;
+        let path = segments_dir(&root).join(name);
+        // The checksum first: a server that finds the segment names its pack by it at once.
+        let sum = stream(&Pack::new(ents.clone()), &|e| entry_of(&store, e), &mut |_| Ok(()))?;
+        crate::fsutil::atomic_write(&sum_path(&path), &sum, 0o644)?;
+        write_segment(&path, &ents)?;
     }
     if !new_trees.is_empty() {
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&trees_file)?;
@@ -352,7 +356,14 @@ pub struct Pack {
 }
 
 impl Pack {
+    /// The pack of `ents` with a checksum made from its index (`index`): git reads it, but
+    /// `git fsck` and `git verify-pack` refuse it. `with_sum` gives the real one.
     pub fn new(ents: Vec<Ent>) -> Pack {
+        Pack::with_sum(ents, None)
+    }
+
+    /// The pack of `ents`; `sum` is the real checksum of its bytes (`pack_sum`) when known.
+    pub fn with_sum(ents: Vec<Ent>, sum: Option<[u8; 20]>) -> Pack {
         let mut offsets = Vec::with_capacity(ents.len() + 1);
         let mut at = 12u64;
         for e in &ents {
@@ -360,7 +371,11 @@ impl Pack {
             at += entry_len(e.size);
         }
         offsets.push(at);
-        let (idx, trailer) = index(&ents, &offsets[..ents.len()]);
+        let (mut idx, mut trailer) = index(&ents, &offsets[..ents.len()]);
+        if let Some(sum) = sum {
+            idx = reindex(&idx, sum);
+            trailer = sum;
+        }
         let mut head = [0u8; 12];
         head[..4].copy_from_slice(b"PACK");
         head[4..8].copy_from_slice(&2u32.to_be_bytes());
@@ -440,6 +455,96 @@ pub fn index(ents: &[Ent], offsets: &[u64]) -> (Vec<u8>, [u8; 20]) {
     let idx_sum = sum(&out);
     out.extend_from_slice(&idx_sum);
     (out, pack_sum)
+}
+
+fn sha1(b: &[u8]) -> [u8; 20] {
+    use layr_hashers::Digest;
+    let mut h = layr_hashers::GitCompatible::new();
+    h.update(b);
+    h.finalize().into()
+}
+
+/// The index `idx` with `sum` as the checksum of its pack, and its own checksum again.
+fn reindex(idx: &[u8], sum: [u8; 20]) -> Vec<u8> {
+    let mut out = idx[..idx.len() - 40].to_vec();
+    out.extend_from_slice(&sum);
+    let own = sha1(&out);
+    out.extend_from_slice(&own);
+    out
+}
+
+/// Every byte of `pack` before its checksum, in order, to `out`; `entry_bytes` makes the pack
+/// entry of a map entry (many at once). Returns the real checksum of the pack.
+fn stream(
+    pack: &Pack,
+    entry_bytes: &(dyn Fn(&Ent) -> Result<Vec<u8>> + Sync),
+    out: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<[u8; 20]> {
+    use layr_hashers::Digest;
+    use rayon::prelude::*;
+    let mut h = layr_hashers::GitCompatible::new();
+    h.update(pack.head);
+    out(&pack.head)?;
+    // At most 256 entries and 256 MiB of entries are in memory at once (a large entry goes alone).
+    const MAX_ENTRIES: usize = 256;
+    const MAX_BYTES: u64 = 256 << 20;
+    let mut start = 0;
+    while start < pack.ents.len() {
+        let mut end = start + 1;
+        while end < pack.ents.len()
+            && end - start < MAX_ENTRIES
+            && pack.offsets[end + 1] - pack.offsets[start] <= MAX_BYTES
+        {
+            end += 1;
+        }
+        let made: Vec<Vec<u8>> = (start..end).into_par_iter().map(|i| entry_bytes(&pack.ents[i])).collect::<Result<_>>()?;
+        for (i, b) in (start..end).zip(&made) {
+            ensure!(b.len() as u64 == pack.offsets[i + 1] - pack.offsets[i], "pack entry {i} has the wrong length");
+            h.update(b);
+            out(b)?;
+        }
+        start = end;
+    }
+    Ok(h.finalize().into())
+}
+
+/// The file of the real pack checksum of a segment: `<segment>.sum`, 20 bytes.
+fn sum_path(segment: &Path) -> PathBuf {
+    segment.with_extension("sum")
+}
+
+/// Whether the pack `name` of `segment` was read before the segment got its real checksum file.
+fn stale_name(segment: &Path, name: &str) -> bool {
+    read_sum(segment).is_some_and(|sum| name != format!("pack-{}", hex::encode(sum)))
+}
+
+fn read_sum(segment: &Path) -> Option<[u8; 20]> {
+    std::fs::read(sum_path(segment)).ok().and_then(|b| b.try_into().ok())
+}
+
+/// The pack of a segment file, with its real checksum when `<segment>.sum` has it.
+pub fn read_pack(segment: &Path) -> Result<Pack> {
+    Ok(Pack::with_sum(read_segment(segment)?, read_sum(segment)))
+}
+
+/// Give each segment without one its real pack checksum: it reads every entry once. A folder
+/// that mounts after this shows packs that `git fsck` and `git verify-pack` accept.
+pub fn ensure_sums(p: &Project) -> Result<usize> {
+    let mut store = None;
+    let mut n = 0;
+    for path in segment_paths(&dir(p))? {
+        if read_sum(&path).is_some() {
+            continue;
+        }
+        if store.is_none() {
+            store = Some(crate::objstore::open_existing(p)?);
+        }
+        let store = store.as_ref().expect("opened");
+        let sum = stream(&Pack::new(read_segment(&path)?), &|e| entry_of(store, e), &mut |_| Ok(()))?;
+        crate::fsutil::atomic_write(&sum_path(&path), &sum, 0o644)?;
+        n += 1;
+    }
+    Ok(n)
 }
 
 /// The bytes of a map entry from the object store.
@@ -522,38 +627,16 @@ pub fn copy_to_git_store(p: &Project) -> Result<(usize, u64)> {
 /// real checksum; `entry_bytes` makes the pack entry of a map entry. Returns its name
 /// (`pack-<checksum>`) and its length.
 fn write_pack(ents: Vec<Ent>, packs: &Path, entry_bytes: &(dyn Fn(&Ent) -> Result<Vec<u8>> + Sync)) -> Result<(String, u64)> {
-    use layr_hashers::Digest;
-    use rayon::prelude::*;
     let pack = Pack::new(ents);
     let tmp = packs.join(format!("tmp_layr_{}.pack", crate::ids::new_id()));
     let r = (|| -> Result<(String, u64)> {
-        let mut h = layr_hashers::GitCompatible::new();
         let mut w = BufWriter::new(std::fs::File::create(&tmp)?);
-        h.update(pack.head);
-        w.write_all(&pack.head)?;
-        let order: Vec<usize> = (0..pack.ents.len()).collect();
-        for chunk in order.chunks(256) {
-            let made: Vec<Vec<u8>> = chunk.par_iter().map(|&i| entry_bytes(&pack.ents[i])).collect::<Result<_>>()?;
-            for (&i, b) in chunk.iter().zip(&made) {
-                ensure!(b.len() as u64 == pack.offsets[i + 1] - pack.offsets[i], "pack entry {i} has the wrong length");
-                h.update(b);
-                w.write_all(b)?;
-            }
-        }
-        let sum: [u8; 20] = h.finalize().into();
+        let sum = stream(&pack, entry_bytes, &mut |b| Ok(w.write_all(b)?))?;
         w.write_all(&sum)?;
         let f = w.into_inner().map_err(|e| e.into_error())?;
         f.sync_all()?;
         drop(f);
-        // The index names the real checksum of the pack, then its own.
-        let mut idx = pack.idx[..pack.idx.len() - 40].to_vec();
-        idx.extend_from_slice(&sum);
-        let idx_sum: [u8; 20] = {
-            let mut h = layr_hashers::GitCompatible::new();
-            h.update(&idx);
-            h.finalize().into()
-        };
-        idx.extend_from_slice(&idx_sum);
+        let idx = reindex(&pack.idx, sum);
         let name = format!("pack-{}", hex::encode(sum));
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o444))?;
@@ -697,6 +780,12 @@ mod mount {
             }
             let Ok(paths) = segment_paths(&self.map_root) else { return };
             let mut p = self.packs.write().unwrap();
+            // A segment that got its real checksum later (`ensure_sums`) is read again: the folder shows
+            // its pack under the new name, with the right trailer. The old entry matches no path.
+            let stale: Vec<usize> = (0..p.files.len()).filter(|&k| p.files[k].1 && stale_name(&p.files[k].0, &p.all[k].name)).collect();
+            for k in stale {
+                p.files[k].0 = PathBuf::new();
+            }
             for f in p.files.iter_mut() {
                 f.1 = paths.contains(&f.0);
             }
@@ -704,9 +793,9 @@ mod mount {
                 if p.files.iter().any(|f| f.0 == path) {
                     continue;
                 }
-                match read_segment(&path) {
-                    Ok(ents) => {
-                        p.all.push(Arc::new(Pack::new(ents)));
+                match read_pack(&path) {
+                    Ok(pack) => {
+                        p.all.push(Arc::new(pack));
                         p.files.push((path, true));
                     }
                     Err(e) => eprintln!("layr gitpack: {}: {e:#}", path.display()),
@@ -1080,11 +1169,16 @@ mod fsk {
             let paths = segment_paths(&self.map_root)?;
             let mut out = Vec::new();
             for path in paths {
-                let known = self.packs.read().unwrap().1.iter().find(|(p, _)| *p == path).map(|(_, n)| n.clone());
+                let mut known = self.packs.read().unwrap().1.iter().find(|(p, _)| *p == path).map(|(_, n)| n.clone());
+                // A segment that got its real checksum later (`ensure_sums`): read its pack again.
+                if known.as_ref().is_some_and(|n| stale_name(&path, n)) {
+                    self.packs.write().unwrap().1.retain(|(p, _)| *p != path);
+                    known = None;
+                }
                 let name = match known {
                     Some(n) => n,
                     None => {
-                        let pack = Arc::new(Pack::new(read_segment(&path)?));
+                        let pack = Arc::new(read_pack(&path)?);
                         let name = pack.name.clone();
                         let mut w = self.packs.write().unwrap();
                         w.0.insert(name.clone(), pack);
@@ -1483,6 +1577,8 @@ mod ops {
         }
         let built = crate::gitbridge::build_import_objects(ctx, repo)?;
         let u = update(p)?;
+        // Segments made before the checksum files: once, before the folder shows them.
+        ensure_sums(p)?;
         if !has_map(p) {
             return Ok(Some(format!("git objects: {built} imported states got objects, {} files mapped", u.objects)));
         }
@@ -1579,6 +1675,43 @@ mod tests {
             })
             .unwrap();
         assert_eq!(part, bytes[20..120]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A pack read before its segment got the `.sum` file has a stale name; after it, not.
+    #[test]
+    fn a_pack_named_before_its_checksum_file_is_stale() {
+        let dir = std::env::temp_dir().join(format!("layr-gitpack-{}", crate::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seg = dir.join("0001.seg");
+        std::fs::write(&seg, b"x").unwrap();
+        assert!(!stale_name(&seg, "pack-old"), "no checksum file: the name stays");
+        let sum = [7u8; 20];
+        std::fs::write(sum_path(&seg), sum).unwrap();
+        assert!(stale_name(&seg, "pack-old"));
+        assert!(!stale_name(&seg, &format!("pack-{}", hex::encode(sum))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With the real checksum, the pack that the folder shows passes `git verify-pack` as it is.
+    #[test]
+    fn a_pack_with_its_real_checksum_passes_verify_pack() {
+        let dir = std::env::temp_dir().join(format!("layr-gitpack-{}", crate::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let datas: Vec<Vec<u8>> = vec![b"hello\n".to_vec(), vec![1u8; 70_000], b"x".to_vec(), Vec::new()];
+        let ents: Vec<Ent> = datas.iter().map(|d| ent(d, Src::Link(d.clone()))).collect();
+        let bytes_of = |e: &Ent| -> Result<Vec<u8>> {
+            let Src::Link(d) = &e.src else { unreachable!() };
+            Ok(entry(d))
+        };
+        let sum = stream(&Pack::new(ents.clone()), &bytes_of, &mut |_| Ok(())).unwrap();
+        let pack = Pack::with_sum(ents, Some(sum));
+        assert_eq!(pack.name, format!("pack-{}", hex::encode(sum)));
+        let bytes = pack.read(0, pack.len(), &|i| Ok(std::sync::Arc::new(bytes_of(&pack.ents[i])?))).unwrap();
+        std::fs::write(dir.join(format!("{}.pack", pack.name)), &bytes).unwrap();
+        std::fs::write(dir.join(format!("{}.idx", pack.name)), &pack.idx).unwrap();
+        let v = std::process::Command::new("git").arg("verify-pack").arg(dir.join(format!("{}.idx", pack.name))).output().unwrap();
+        assert!(v.status.success(), "{}", String::from_utf8_lossy(&v.stderr));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
