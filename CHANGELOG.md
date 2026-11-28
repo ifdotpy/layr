@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.58.0](https://github.com/ifdotpy/layr/compare/v0.57.6...v0.58.0) (2026-11-28)
+
+
+### Features
+
+* **git:** name origin in .git/config; add save -A and left_out in save --json
+
+
+## [0.57.6](https://github.com/ifdotpy/layr/compare/v0.57.5...v0.57.6) (2026-11-28)
+
+
+### Bug Fixes
+
+* **remote:** carry only the kept caches that are here in a key change, and keep the overlay keys
+
 ## [0.57.4](https://github.com/ifdotpy/layr/compare/v0.57.3...v0.57.4) (2026-11-28)
 
 
