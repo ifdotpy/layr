@@ -3,7 +3,8 @@
 # A named save (save -m, with or without -a) names on stderr the files it left out: untracked
 # files (a new folder as dir/) and tracked files whose working content differs from the new state.
 # An ignored file, a cache folder and a clean save name nothing; more than 20 paths end in "and N more".
-# The summary on stdout counts the lines of the saved state.
+# The summary on stdout counts the lines of the saved state. save -A also saves the new files, and
+# save --json names the files it left out in the object.
 . "$(dirname "$0")/lib.sh"
 
 sample $T/src
@@ -53,4 +54,17 @@ mkdir -p newdir; echo a > newdir/a.txt; echo b > newdir/b.txt
 echo y >> notes.txt; l add notes.txt >/dev/null
 l save -m four 2> $err >/dev/null
 eq "a new folder is named as dir/" "not saved (untracked): newdir/" "$(cat $err)"
+# save --json names the left out files in the object too, and on stderr once.
+rm -rf newdir; echo j > json-new.txt; echo z >> notes.txt; l add notes.txt >/dev/null
+out=$(l save -m five --json 2> $err)
+has "save --json names the untracked file" '"left_out":{"modified":[],"untracked":["json-new.txt"]}' "$out"
+eq "and stderr names it once" "not saved (untracked): json-new.txt" "$(cat $err)"
+
+# save -A saves the new files that are not ignored, as add -A does; ignored files stay out.
+echo n > new-a.txt; echo more >> src/main.rs
+l save -A -m six 2> $err >/dev/null
+eq "save -A leaves nothing out" "" "$(cat $err)"
+ok "save -A saved the new file" l show head:new-a.txt
+ok "save -A saved the earlier untracked file" l show head:json-new.txt
+no "save -A leaves the ignored file out" l show head:debug.log
 finish

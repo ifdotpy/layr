@@ -15,6 +15,12 @@ pub fn set_config(locked: &crate::store::LockedProject<'_>, ctx: &Ctx, repo: &Re
     if key == Project::GC_EVICT_KEY && !value.is_null() && !matches!(value.as_str(), Some("on" | "off")) {
         return Err(error(ErrorKind::Failed, format!("{key} is on or off")));
     }
+    if key == crate::gitbridge::GIT_ORIGIN_KEY && !value.is_null() && !value.as_str().is_some_and(crate::gitbridge::origin_setting_ok) {
+        return Err(error(
+            ErrorKind::Failed,
+            format!("{key} is an https://, ssh:// or git:// URL, or user@host:path, without a password, spaces or quotes"),
+        ));
+    }
     if key == "line.kind" && !value.is_null() && !matches!(value.as_str(), Some("fast" | "classic")) {
         return Err(error(ErrorKind::Failed, "line.kind is fast or classic"));
     }

@@ -50,6 +50,16 @@
         },
         "amend": { "description": "True for 'save --amend': the state replaced the head.", "type": "boolean" },
         "conflicts": { "description": "The number of files of the state that still have conflict markers.", "type": "integer", "minimum": 0 },
+        "left_out": {
+          "description": "The files that the save left out: untracked, and modified but not added. Paths are relative to the current folder. Both lists are empty in a virtual line.",
+          "type": "object",
+          "required": ["untracked", "modified"],
+          "additionalProperties": false,
+          "properties": {
+            "untracked": { "description": "The untracked files that are not ignored.", "type": "array", "items": { "type": "string" } },
+            "modified": { "description": "The changed files that were not added.", "type": "array", "items": { "type": "string" } }
+          }
+        },
         "files": {
           "description": "The numbers of the summary of the text output: the changes from the old head.",
           "type": "object",

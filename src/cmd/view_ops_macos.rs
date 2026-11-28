@@ -58,6 +58,8 @@ pub fn save(ctx: &Ctx, h: &Here, line: &Line, v: &View, message: &str, quiet: bo
         let new_root = repo.state_src(&st.id)?;
         let fds = crate::diff::file_diffs(&t.head, &new_root, &changes::with_renames(&t.head, &new_root, list))?;
         let mut out = crate::cmd::work::saved_json(&line, &st, &fds);
+        // A virtual line saves every change: nothing is left out.
+        out["left_out"] = serde_json::json!({"untracked": [], "modified": []});
         out["amend"] = serde_json::json!(false);
         outln!(ctx, "{out}");
     } else if !quiet {

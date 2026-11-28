@@ -834,6 +834,8 @@ mod lfs {
         if json {
             let fds = crate::diff::file_diffs(&head, &new_root, &shown)?;
             let mut out = crate::cmd::work::saved_json(&line, &st, &fds);
+        // A virtual line saves every change: nothing is left out.
+        out["left_out"] = serde_json::json!({"untracked": [], "modified": []});
             out["amend"] = serde_json::json!(false);
             outln!(ctx, "{out}");
         } else if !quiet {

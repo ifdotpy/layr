@@ -6,7 +6,7 @@ This page is part of the [Layr documentation](../README.md#documentation).
 
 | Group         | Commands                                                                                     |
 | ------------- | -------------------------------------------------------------------------------------------- |
-| work          | `status [--json] [--no-renames] [--no-overlaps] [--no-ignored]`, `diff [-z] [--exclude-standard]`, `add`, `rm`, `mv`, `apply [--cached]`, `save -m <message> [-a] [--amend] [--to <ancestor>] [--json]`, `save [--note <text>] [--keep <name>] [--json]`, `keep [list [--json] \| drop <name>... \| drop --all]`, `restore [--clean] [--parent]` (`--parent`: the version of the parent view of the overlay that the folder shows; overlays.md section 1), `reset`, `park`, `clean` |
+| work          | `status [--json] [--no-renames] [--no-overlaps] [--no-ignored]`, `diff [-z] [--exclude-standard]`, `add`, `rm`, `mv`, `apply [--cached]`, `save -m <message> [-a|-A] [--amend] [--to <ancestor>] [--json]`, `save [--note <text>] [--keep <name>] [--json]`, `keep [list [--json] \| drop <name>... \| drop --all]`, `restore [--clean] [--parent]` (`--parent`: the version of the parent view of the overlay that the folder shows; overlays.md section 1), `reset`, `park`, `clean` |
 | history       | `log [--json]`, `show`, `blame`, `grep`, `ls-files`, `rev-parse`, `merge-base`                        |
 | lines         | `line new <name> [<rev>] [--count N] [--json] [--view virtual]`, `line show <line> --none\|--virtual\|--folder [<path>]`, `line list [--json]`, `line delete`, `line rename`, `line move`, `tag`, `merge [--expect]`, `pick`, `invert`, `replay`, `adopt` |
 | access        | `access [list|grant [--until <30m|2h|1d>]|revoke|deny|allow|check]`, `protect [<pattern> --update <role> --check <names> --path <path>=<role> --approvals <n> --approvers <principals> --direct --rewrite <role> --no-expect | --remove]`, `approve [--withdraw] <state>`, `attest <kind> <rev> [--payload <file>]`, `attestations <rev> [--kind <kind>] [--json]` |
@@ -255,6 +255,9 @@ nothing when none are left out. `-q` does not hide these lines.
 - `not saved (modified, not added): <paths>` names tracked files whose working content differs
   from the new state. `save -a` stages all tracked changes, so this line normally appears only
   for `save -m` without `-a`.
+
+`save -A -m <message>` also saves the new files that are not ignored, as `layr add -A` does. In a line with
+overlays it fails with exit status 2: run `layr add -A` first.
 
 Each line shows at most 20 paths, then `and N more`. Ignored files, quiet overlay paths and cache
 overlay folders are never named. Automatic saves print no such lines. To save the left out files,
@@ -580,6 +583,10 @@ want.
   (`layr attestations <state> --kind check`).
 - It needs the `try` action (the reader role, or a line of your own), not write access.
 
+A long build of one state, while the line works on: `layr try head --keep -- <build command>`. The build reads
+the copy of the state, so saves and edits in the line go on during it, and `LAYR_TRY_STATE` names the state that
+the output comes from. The copy stays (its path is printed) until `rm -rf <path>`.
+
 ## Git in a line
 
 In a project with a git store (a clone, or a project with a remote), each line has a `.git`
@@ -596,6 +603,13 @@ commit of the head) makes the next save, merge, undo, reset, pull, push or `layr
 and nothing moves. The message names the commit to reset `HEAD` to (`git reset --hard <commit>`
 undoes the git change); then the command can run again.
 A `.git` folder that the line owner made instead is left alone.
+
+The `config` of the folder names the git remotes of the project (`layr git remote add`) as `[remote "<name>"]`, so
+`git remote -v` and tools that group folders by `origin` see them. The project setting `git.origin` sets the URL
+of `origin` for every line, also in a project with no git remote (a project that moves between machines through a
+layr store): `layr config git.origin git@github.com:org/app.git`. It takes an `https://`, `ssh://` or `git://`
+URL, or `user@host:path`, without a password. A line takes a change of the remotes or of the setting at the next
+move of its head. A fast line gets them when its folder is made; then git owns its `config`.
 
 ### Git in a fast line
 
@@ -715,8 +729,9 @@ The JSON of `save`, and the line names in the JSON of `change`, `queue` and `sta
 
 ### save --json
 
-`layr save -m <message> --json` (also with `-a`, `--amend`, `-F <file>`) writes one JSON object in place of
-the text. The files that the save left out are still named on stderr.
+`layr save -m <message> --json` (also with `-a`, `-A`, `--amend`, `-F <file>`) writes one JSON object in place of
+the text. The files that the save left out are named on stderr, and in the object as
+`"left_out": {"untracked": [<paths>], "modified": [<paths>]}` (empty lists when none; not in a line with overlays).
 
 ```json
 {"saved": true, "state": "<state uuid>", "short": "a1b2c3d", "line": {"id": "<line uuid>", "name": "w"},

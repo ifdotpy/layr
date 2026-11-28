@@ -19,6 +19,17 @@ eq "clone: clean status" "" "$(l status -s)"
 eq "git folder: clean for git" "" "$(git status --short)"
 eq "git folder: describe works" "v0.1" "$(git describe --tags)"
 eq "git folder: not part of states" "" "$(l show --name-only --format= head | grep '^\.git/')"
+eq "git folder: origin is the git remote of the project" "$R" "$(git config --get remote.origin.url)"
+no "git.origin refuses a URL with a password" l config git.origin https://u:secret@example.com/p.git
+no "git.origin refuses a local path" l config git.origin /tmp/evil.git
+no "git.origin refuses a transport helper" l config git.origin ext::sh
+ok "git.origin takes the ssh form user@host:path" l config git.origin git@example.com:p.git
+l config git.origin https://example.com/p.git
+echo o > origin.txt; l add origin.txt; l save -qm "origin setting"
+eq "git.origin names origin after the next move of the head" https://example.com/p.git "$(git config --get remote.origin.url)"
+l config --unset git.origin
+l rm -q origin.txt; l save -qm "origin back"
+eq "without git.origin, origin is the git remote again" "$R" "$(git config --get remote.origin.url)"
 
 cd $U; echo four >> src/a.txt; git commit -qam "upstream 2"; git push -q
 cd $LAYR_ROOT/projects/gp/lines/main
@@ -196,4 +207,12 @@ eq "save refuses after a git merge in the line" "refused" "$([ "$rc" -ne 0 ] && 
 has "the merge refusal names the git HEAD" "A git commit, merge, reset or checkout ran in this line ($ym)" "$out"
 eq "the refused save leaves the merge in git HEAD" "$ym" "$(git rev-parse HEAD)"
 eq "the refused save leaves the line head of the merge case" "$yh" "$(l rev-parse head)"
+# A native project (no git history): git.origin alone gives a new line a .git folder with origin.
+mkdir -p $T/nsrc && echo a > $T/nsrc/a.txt
+l init nat --from $T/nsrc -q >/dev/null
+cd $LAYR_ROOT/projects/nat/lines/main || exit 1
+l config git.origin https://example.com/nat.git
+l line new -q n2 >/dev/null
+eq "a native project with git.origin: a new line has origin" https://example.com/nat.git "$(cd $LAYR_ROOT/projects/nat/lines/n2 && git config --get remote.origin.url)"
+
 finish

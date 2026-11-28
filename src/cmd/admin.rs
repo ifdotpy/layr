@@ -93,6 +93,7 @@ pub(crate) fn save_expected_head(ctx: &Ctx, args: &[String], expected_head: Opti
         .value("--note")
         .value("-F|--file")
         .flag("-a|--all")
+        .flag("-A")
         .flag("--amend")
         .flag("--allow-empty")
         .flag("--no-verify|-n")
@@ -127,14 +128,15 @@ pub(crate) fn save_expected_head(ctx: &Ctx, args: &[String], expected_head: Opti
             return Err(exit(2, "--keep names one automatic state: use it without -m, --amend, --all-lines and --overlays"));
         }
     }
+    let named = a.has("-m") || a.has("-F") || a.has("--amend");
+    if (a.has("-a") || a.has("-A")) && !named {
+        return Err(exit(2, "Use --all-lines to save automatic states of all lines, or use -a or -A with layr save -m <message>."));
+    }
     if let Some(target) = a.get("--save-back") {
         return save_back(ctx, &a, target);
     }
-    if a.has("-m") || a.has("-F") || a.has("--amend") {
+    if named {
         return super::work::commit(ctx, args);
-    }
-    if a.has("-a") {
-        return Err(exit(2, "Use --all-lines to save automatic states of all lines, or use -a with layr save -m <message>."));
     }
     if ["--allow-empty", "--no-verify", "-v", "--no-edit", "--author", "-s"].iter().any(|flag| a.has(flag)) {
         return Err(exit(2, "These options require a named state. Use 'layr save -m <message>'."));

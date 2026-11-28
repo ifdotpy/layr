@@ -2969,7 +2969,8 @@ fn compressed_pack(s: &Path, commit: &str, have: Option<&str>) -> Result<()> {
 /// `alternates`.
 pub fn make_git_folder(repo: &Repo, line: &Line, state: &str, w: &Path) -> Result<()> {
     if !has_store(repo) {
-        if !repo.p.db.has_git_history()? {
+        // A native project gets a `.git` folder when `git.origin` names its remote: tools find the project by it.
+        if !repo.p.db.has_git_history()? && origin_setting(repo).is_none() {
             return Ok(());
         }
         init_store(repo)?;
@@ -3018,6 +3019,7 @@ pub fn make_git_folder(repo: &Repo, line: &Line, state: &str, w: &Path) -> Resul
     } else {
         config.push_str("\tlogallrefupdates = false\n");
     }
+    config.push_str(&remote_config(repo));
     std::fs::write(g.join("config"), config)?;
     // The project's local ignore patterns (`ignore.local`, from `init --from-git`): git and layr read them.
     let mut local: Vec<String> =
@@ -3537,6 +3539,7 @@ pub fn refresh_git_folder(repo: &Repo, line: &Line) -> Result<()> {
     // A HEAD that is not a regular file (for example a link) is replaced.
     let cur = fsutil::read_at(&dir, "HEAD").map(|c| String::from_utf8_lossy(&c).trim().to_string()).unwrap_or_default();
     let c = line_commit(repo, &line.head)?;
+    sync_remote_config(repo, line, &w, &dir);
     // HEAD is written before the index: a command killed between the two leaves HEAD at the commit
     // and the old index, so the folder is complete only when INDEX_OF also names it (feedback item 62).
     let indexed = fsutil::read_at(&dir, INDEX_OF).map(|c| String::from_utf8_lossy(&c).trim().to_string()).unwrap_or_default();
@@ -3740,6 +3743,98 @@ pub fn advance_fallback_head(repo: &Repo, line: &Line, new_head: &str) -> Result
     let r = fsutil::replace_at(&dir, FALLBACK_HEAD, &mut |f| Ok((&*f).write_all(marker.as_bytes())?), Some(repo.owner_ids(line)));
     fsutil::git_writable(&w, false);
     r
+}
+
+/// The `[remote]` sections of the `.git/config` of a line: each git remote of the project (`remote.<name>.url`), and
+/// `origin` from the project setting `git.origin` when it is set (it wins over a git remote named `origin`). Tools that
+/// group folders by `origin` (an editor sidebar) then see one project on every machine. A name or URL that git config
+/// would need to quote, and a URL with a password, is left out.
+fn remote_config(repo: &Repo) -> String {
+    let mut urls = BTreeMap::new();
+    for (k, v) in repo.p.db.config_all().unwrap_or_default() {
+        if let Some(name) = k.strip_prefix("remote.").and_then(|s| s.strip_suffix(".url")) {
+            if let Ok(url) = serde_json::from_str::<String>(&v) {
+                urls.insert(name.to_string(), url);
+            }
+        }
+    }
+    if let Some(url) = origin_setting(repo) {
+        urls.insert("origin".to_string(), url);
+    }
+    let mut text = String::new();
+    for (name, url) in urls {
+        let name_ok = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+        if name_ok && origin_url_ok(&url) {
+            text.push_str(&format!("[remote \"{name}\"]\n\turl = {url}\n\tfetch = +refs/heads/*:refs/remotes/{name}/*\n"));
+        }
+    }
+    text
+}
+
+/// The project setting that names the URL of `origin` in the `.git` folders of its lines.
+pub const GIT_ORIGIN_KEY: &str = "git.origin";
+
+/// The valid value of `git.origin`, if the project has one.
+fn origin_setting(repo: &Repo) -> Option<String> {
+    match repo.p.config_value(GIT_ORIGIN_KEY) {
+        Ok(Some(serde_json::Value::String(url))) if origin_setting_ok(&url) => Some(url),
+        _ => None,
+    }
+}
+
+/// Whether `url` can stand in `.git/config` as it is: no character that git config quotes, and no password.
+/// The authority is what follows `scheme:` and its slashes (libcurl reads `https:///user:pw@host` too).
+pub fn origin_url_ok(url: &str) -> bool {
+    let plain = !url.is_empty() && !url.chars().any(|c| c.is_control() || matches!(c, '"' | '\\' | ';' | '#' | ' '));
+    let authority = url
+        .split_once(':')
+        .filter(|(scheme, _)| !scheme.is_empty() && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)))
+        .map(|(_, rest)| rest.trim_start_matches('/').split('/').next().unwrap_or(""))
+        .unwrap_or("");
+    let password = authority.rsplit_once('@').is_some_and(|(user, _)| user.contains(':'));
+    plain && !password
+}
+
+/// Whether `url` can be the setting `git.origin`: `origin_url_ok`, and a network URL (https, ssh, git, or the
+/// `user@host:path` form of ssh). A store writer sets it for every line folder, so no local path and no helper.
+pub fn origin_setting_ok(url: &str) -> bool {
+    let network = ["https://", "ssh://", "git://"].iter().any(|p| url.starts_with(p))
+        || url.split_once(':').is_some_and(|(host, _)| host.contains('@') && !host.contains('/'));
+    network && origin_url_ok(url)
+}
+
+/// Bring the `[remote]` sections of the `.git/config` of a classic line in line with the project (`remote_config`).
+/// Other sections stay as they are. A failure leaves the file as it was.
+fn sync_remote_config(repo: &Repo, line: &Line, w: &Path, dir: &std::fs::File) {
+    let Some(cur) = fsutil::read_at(dir, "config") else { return };
+    let cur = String::from_utf8_lossy(&cur).into_owned();
+    let want = format!("{}{}", without_remotes(&cur), remote_config(repo));
+    if want == cur {
+        return;
+    }
+    let own = Some(repo.owner_ids(line));
+    fsutil::git_writable(w, true);
+    let r = fsutil::replace_at(dir, "config", &mut |f| Ok((&*f).write_all(want.as_bytes())?), own);
+    fsutil::git_writable(w, false);
+    if let Err(e) = r {
+        eprintln!("warning: the remotes of .git/config of line {} not updated: {e:#}", line.name);
+    }
+}
+
+/// The config text `text` without its `[remote "..."]` sections.
+fn without_remotes(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_remote = false;
+    for line in text.split_inclusive('\n') {
+        let t = line.trim_start();
+        if t.starts_with('[') {
+            in_remote = t.starts_with("[remote \"");
+        }
+        if !in_remote {
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 /// The file of a line's `.git` folder that names the commit whose index layr wrote last. Git ignores it.
@@ -4801,5 +4896,27 @@ mod export_tests {
     #[ignore = "export context measurement; run in an isolated temporary environment"]
     fn export_context_shared() -> Result<()> {
         export_chain(true)
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn a_password_after_any_number_of_slashes_is_refused() {
+        for url in ["https://u:pw@example.com/p.git", "https:///u:pw@example.com/p.git", "https:////u:pw@h/p", "ssh://u:pw@h/p"] {
+            assert!(!origin_url_ok(url), "{url}");
+            assert!(!origin_setting_ok(url), "{url}");
+        }
+        for url in ["https://example.com/p.git", "https://u@example.com/p.git", "git@example.com:p.git", "ssh://git@h:22/p"] {
+            assert!(origin_setting_ok(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_remote_sections_go_and_the_others_stay() {
+        let text = "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = a\n[diff]\n\tcolor = auto\n[remote \"up\"]\n\turl = b\n";
+        assert_eq!(without_remotes(text), "[core]\n\tbare = false\n[diff]\n\tcolor = auto\n");
     }
 }

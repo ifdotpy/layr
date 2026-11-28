@@ -1129,7 +1129,7 @@ pub fn commit(ctx: &Ctx, args: &[String]) -> Result<i32> {
         eprintln!("warning: {error:#}");
     }
     let code = code?;
-    if code == 0 {
+    if code == 0 && !LEFT_OUT_SHOWN.with(|c| c.replace(false)) {
         if let Err(e) = warn_left_out(ctx) {
             eprintln!("warning: cannot list the files this save left out: {e:#}");
         }
@@ -1257,6 +1257,7 @@ fn commit_state(ctx: &Ctx, args: &[String]) -> Result<i32> {
         .value("-m|--message")
         .value("-F|--file")
         .flag("-a|--all")
+        .flag("-A")
         .flag("--amend")
         .flag("--allow-empty")
         .flag("--no-verify|-n")
@@ -1280,6 +1281,9 @@ fn commit_state(ctx: &Ctx, args: &[String]) -> Result<i32> {
     }
     let head = h.repo.state(&line.head)?;
     let stacked = h.repo.is_stacked(&line)?;
+    if stacked && a.has("-A") {
+        return Err(exit(2, "error: -A is not available in a line with overlays yet; run 'layr add -A' first"));
+    }
     let to = a.get("--to");
     if !stacked {
         // Without overlays every change goes to the shared set. An overlay target here would publish
@@ -1333,10 +1337,11 @@ fn commit_state(ctx: &Ctx, args: &[String]) -> Result<i32> {
     // The head of the line and its working folder: the line lock holds from here to the end of the
     // save. A refused save fails before this wait.
     let _line_lock = h.repo.line_lock(&line)?;
-    // -a stages the changed tracked files like `add -u`, which reads the working folder before
-    // the store lock (a status of a large line took tens of seconds under it).
-    if (a.has("-a") || virtual_save) && !stacked {
-        add(ctx, &[if virtual_save { "-A" } else { "-u" }.to_string()])?;
+    // -a stages the changed tracked files like `add -u`, and -A also the new files that are not ignored, like
+    // `add -A`. Both read the working folder before the store lock (a status of a large line took tens of seconds
+    // under it).
+    if (a.has("-a") || a.has("-A") || virtual_save) && !stacked {
+        add(ctx, &[if virtual_save || a.has("-A") { "-A" } else { "-u" }.to_string()])?;
     }
     // Cache folders become layers, and their copies are made, before the lock (rule 90).
     if !stacked {
@@ -1466,6 +1471,15 @@ fn commit_state(ctx: &Ctx, args: &[String]) -> Result<i32> {
         let staged = changes::with_renames(&head_root, &new_root, staged);
         let mut out = saved_json(&line, &state, &diff::file_diffs(&head_root, &new_root, &staged)?);
         out["amend"] = serde_json::json!(a.has("--amend"));
+        // The files that the save left out, also in the object: a tool that reads only stdout sees them.
+        match left_out(ctx) {
+            Ok((untracked, modified)) => {
+                out["left_out"] = serde_json::json!({"untracked": untracked, "modified": modified});
+                print_left_out(&untracked, &modified);
+                LEFT_OUT_SHOWN.with(|c| c.set(true));
+            }
+            Err(e) => eprintln!("warning: cannot list the files this save left out: {e:#}"),
+        }
         outln!(ctx, "{out}");
     } else if !quiet {
         let root = if parents_empty(&state) { " (root-state)" } else { "" };
@@ -1483,9 +1497,28 @@ fn commit_state(ctx: &Ctx, args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
+thread_local! {
+    /// The JSON output of a named save already named the files that it left out.
+    static LEFT_OUT_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Prints on stderr the files that a named save left out: untracked files, and tracked files whose
 /// working content differs from the new state. Prints nothing when none are left out.
 fn warn_left_out(ctx: &Ctx) -> Result<()> {
+    let (untracked, modified) = left_out(ctx)?;
+    print_left_out(&untracked, &modified);
+    Ok(())
+}
+
+fn print_left_out(untracked: &[String], modified: &[String]) {
+    for msg in [left_out_line("untracked", untracked), left_out_line("modified, not added", modified)].into_iter().flatten() {
+        eprintln!("{msg}");
+    }
+}
+
+/// The files that a named save left out: untracked files, and tracked files whose working content differs from the
+/// new state. Paths are relative to the current folder.
+fn left_out(ctx: &Ctx) -> Result<(Vec<String>, Vec<String>)> {
     let h = here(ctx)?;
     let line = h.line()?.clone();
     #[cfg(target_os = "macos")]
@@ -1493,7 +1526,7 @@ fn warn_left_out(ctx: &Ctx) -> Result<()> {
     // A virtual line saves every change: nothing is left out.
     #[cfg(target_os = "macos")]
     if crate::views::of(&h.repo, &line).is_some() {
-        return Ok(());
+        return Ok((Vec::new(), Vec::new()));
     }
     let filtered = h.repo.filtered_view(ctx, &line)?.is_some();
     let st = shown_status(ctx, &h, &line, filtered, true)?;
@@ -1502,10 +1535,7 @@ fn warn_left_out(ctx: &Ctx) -> Result<()> {
     let mut modified: Vec<String> =
         st.unstaged.iter().filter(|c| !conflicted.contains(c.path())).map(|c| h.rel(c.path())).collect();
     modified.sort();
-    for msg in [left_out_line("untracked", &untracked), left_out_line("modified, not added", &modified)].into_iter().flatten() {
-        eprintln!("{msg}");
-    }
-    Ok(())
+    Ok((untracked, modified))
 }
 
 /// One warning line: the first 20 paths, then the number of the others.
