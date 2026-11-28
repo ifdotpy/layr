@@ -101,6 +101,19 @@ cd "$P/main" || exit 1
 l fetch cloud -q >/dev/null 2>&1
 eq "this machine has the record of B's cache and not its tree" 0 "$(present "$cb")"
 
+# A published overlay key does not change: a fetch reads each one from the store once, and keeps a copy.
+key_gets() { LAYR_TRACE=1 l fetch cloud 2>&1 | sed -n 's/.*remote get keys: \([0-9]*\) request.*/\1/p' | head -1; }
+copies=$(find "$T" -type d -name overlay-key-objects 2>/dev/null | grep -v "/b/store/" | head -1)
+ok "the fetches keep copies of the overlay keys" test -n "$(ls "$copies" 2>/dev/null)"
+rm -rf "$copies"
+[ -n "$(key_gets)" ] && first=yes || first=no
+eq "a fetch without the copies reads the keys from the store" yes "$first"
+eq "a fetch reads no overlay key that it read before" "" "$(key_gets)"
+for f in "$copies"/*; do printf 'bad' > "$f"; done
+ok "a fetch with a bad copy of a key works" l fetch cloud -q
+[ -n "$(key_gets)" ] && again=yes || again=no
+eq "and reads that key from the store again only once" no "$again"
+
 # Key epochs: a reader removal starts a new epoch at the next push, and that push deletes the trees of the old epoch.
 epochs() { find "$T/archive/overlays" -path '*/epochs/*' -name '*.tree.age' | sed 's|.*/epochs/\([^/]*\)/.*|\1|' | sort -u | wc -l | tr -d ' '; }
 cd "$P/side" || exit 1
@@ -120,20 +133,26 @@ eq "while a key change waits, gc evicts no cache" 1 "$(present "$c4")"
 eq "one epoch has cache states before the key change" 1 "$(epochs)"
 out=$(l push cloud 2>&1); code=$?
 eq "the push of the key change works" 0 "$code"
-has "it fetches the evicted cache and the cache of B back before the key change" "kept cache state(s) before the key change" "$out"
+# The key change carries only the kept caches that are here: a fetch of each one first took about 200 GB on a Mac
+# with less free (2026-11-28). A cache is regenerable.
+has "it leaves out the evicted caches and the cache of B, which are not here" "kept cache state(s) are not on this machine; the key change leaves them out" "$out"
+no "it fetches no kept cache" grep -q "kept cache state(s) before the key change" <<<"$out"
 has "and deletes the old epoch" "of older key epochs" "$out"
 eq "only the new epoch has cache states" 1 "$(epochs)"
-eq "the evicted cache is here again" 1 "$(present "$c1")"
-eq "and the cache of B" 1 "$(present "$cb")"
+eq "the evicted cache does not come here" 0 "$(present "$c1")"
+eq "nor the cache of B" 0 "$(present "$cb")"
 out=$(l gc --repair 2>&1)
 has "the push to the new epoch counts: gc evicts again" "cache state(s) that a store remote holds" "$out"
-eq "c1 is evicted" 0 "$(present "$c1")"
 eq "c4 is evicted" 0 "$(present "$c4")"
 
 # Any read of an evicted tree restores it from a store remote of the project.
-l overlay show "$TG" "$c1:side.bin" > "$T/read.bin" 2>/dev/null
-ok "a read of the evicted cache restores it from the new epoch" cmp -s "$T/side.bin" "$T/read.bin"
-eq "and the cache has its tree again" 1 "$(present "$c1")"
+l overlay show "$TG" "$c4:side4.bin" > "$T/read.bin" 2>/dev/null
+ok "a read of the evicted cache restores it from the new epoch" cmp -s "$T/side4.bin" "$T/read.bin"
+eq "and the cache has its tree again" 1 "$(present "$c4")"
+l gc --repair -q >/dev/null 2>&1
+eq "gc evicts it again" 0 "$(present "$c4")"
+l overlay show "$TG" "$c1:side.bin" > /dev/null 2>&1 && c1read=yes || c1read=no
+eq "a cache that the key change left out is gone from the store" no "$c1read"
 
 # A new line from s3 takes c4: it fetches it back from the remote on demand.
 out=$(l line new after "$s3" 2>&1)
@@ -141,9 +160,8 @@ has "a new line from s3 fetches the evicted cache" "fetching the cache of $TG fr
 eq "the cache has its tree again" 1 "$(present "$c4")"
 ok "and the new line starts warm with it" cmp -s "$T/side4.bin" "$P/after/target/side4.bin"
 no "and without the later caches" test -e "$P/after/target/side5.bin"
-out=$(l line new fromb "$sb" 2>&1)
-has "a new line from B's state fetches B's cache from the new epoch" "fetching the cache of $TG from cloud" "$out"
-ok "and starts warm with it" cmp -s "$T/b.bin" "$P/fromb/target/b.bin"
+l line new fromb "$sb" >/dev/null 2>&1
+no "a new line from B's state starts cold: the key change left B's cache out" test -e "$P/fromb/target/b.bin"
 l line delete -D after >/dev/null 2>&1
 l gc --repair -q >/dev/null 2>&1
 eq "the cache that a deleted line showed stays: an undelete reads it" 1 "$(present "$c4")"
@@ -165,20 +183,21 @@ cd "$P/main" || exit 1
 l gc --repair -q >/dev/null 2>&1
 eq "a cache pushed to the epoch that B deleted stays here" 1 "$(present "$c6")"
 
-# A key change whose kept cache the store cannot give any more (its data went from the store) stops the push of that
-# cache only: the push of the project goes on and exits 0, and the key stays (2026-11-25: a CI runner pushed no check
-# result for hours, because a chunk of its target cache was not in the store).
+# A key change whose kept caches the store cannot give any more (their chunks went from the store) needs none of them:
+# it carries the caches that are here. Before, the push of that cache stopped at each key change, and the key stayed
+# (2026-11-25: a CI runner pushed no check result for hours; 2026-11-28: one lost chunk stopped each push of
+# target.linux-x86_64).
 cd "$P/main" || exit 1
 l gc --repair -q >/dev/null 2>&1
 find "$T/archive/overlays" -path '*/epochs/*' -type f ! -name '*.tree.age' ! -path '*/slots/*' ! -path '*/keys/*' -delete
 l overlay readers "$TG" "machine:$aid" >/dev/null 2>&1
-before=$(epochs)
 echo s9 > s9.txt; l add s9.txt >/dev/null; l save -qm s9
 s9=$(l rev-parse head)
 out=$(l push cloud 2>&1); code=$?
-eq "a push whose cache key change fails exits 0" 0 "$code"
-has "it says that the push of the cache stopped" "the push of this cache stopped" "$out"
-eq "the key stays: no new epoch" "$before" "$(epochs)"
+eq "a push whose kept caches lost their chunks exits 0" 0 "$code"
+has "it names the kept caches that it leaves out" "are not on this machine; the key change leaves them out" "$out"
+no "the push of the cache goes on" grep -q "the push of this cache stopped" <<<"$out"
+has "the key changes and the old epoch goes" "of older key epochs" "$out"
 cd "$B/bl" || exit 1
 bl fetch origin -q >/dev/null 2>&1
 ok "the project state of the push reached the store" bl log -n1 "$s9"

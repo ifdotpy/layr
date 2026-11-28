@@ -140,10 +140,50 @@ pub(crate) fn published(
     trusted: &BTreeMap<String, VerifyingKey>,
     authorities: &BTreeMap<String, crate::overlay_managers::Authority>,
 ) -> Result<(BTreeMap<String, Published>, Vec<String>)> {
-    published_objects(backend, parent, recipient, trusted, authorities, backend.overlay_key_objects()?)
+    published_objects(backend, None, parent, recipient, trusted, authorities, backend.overlay_key_objects()?)
 }
+
+/// The local copies of the published key objects of a store remote, under its folder.
+const KEY_OBJECTS: &str = "overlay-key-objects";
+
+/// The published key `object`, and whether it came from the local copies under `cache`. A published key object does
+/// not change: its name holds the key epoch and the id of its signed record. Each fetch read all of them, one request
+/// each: 140 requests and 15 of the 30 seconds of a fetch (2026-11-28).
+fn key_object(backend: &Backend, cache: Option<&std::path::Path>, object: &str) -> Result<(Vec<u8>, bool)> {
+    let path = cache.map(|dir| dir.join(KEY_OBJECTS).join(object.replace('/', "%")));
+    if let Some(bytes) = path.as_ref().and_then(|path| std::fs::read(path).ok()) {
+        return Ok((bytes, true));
+    }
+    let bytes = backend.get(object)?.context("overlay key disappeared")?;
+    if let Some(path) = &path {
+        // A copy that is not written is read from the store again next time.
+        let _ = path.parent().map(std::fs::create_dir_all);
+        let _ = crate::fsutil::atomic_write(path, &bytes, 0o600);
+    }
+    Ok((bytes, false))
+}
+
+fn read_key(
+    bytes: &[u8],
+    object: &str,
+    parent: &str,
+    recipient: &str,
+    trusted: &BTreeMap<String, VerifyingKey>,
+) -> Result<Published> {
+    let line = std::str::from_utf8(bytes)?.trim_end_matches('\n');
+    let next = parse(line, parent, recipient, trusted)?;
+    if next.key.hidden {
+        bail!("hidden overlay key was published without encryption");
+    }
+    if next.object() != object {
+        bail!("overlay key differs from its object name");
+    }
+    Ok(next)
+}
+
 fn published_objects(
     backend: &Backend,
+    cache: Option<&std::path::Path>,
     parent: &str,
     recipient: &str,
     trusted: &BTreeMap<String, VerifyingKey>,
@@ -157,15 +197,21 @@ fn published_objects(
         if parts.len() != 4 || parts[2] != "keys" || !parts[3].ends_with(".json") {
             continue;
         }
-        let bytes = backend.get(&object.key)?.context("overlay key disappeared")?;
-        let line = std::str::from_utf8(&bytes)?.trim_end_matches('\n');
-        let next = parse(line, parent, recipient, trusted)?;
-        if next.key.hidden {
-            bail!("hidden overlay key was published without encryption");
-        }
-        if next.object() != object.key {
-            bail!("overlay key differs from its object name");
-        }
+        // The signature of a local copy is checked as that of the store's object; a copy that fails it goes, and
+        // the store's object counts.
+        let next = match key_object(backend, cache, &object.key)? {
+            (bytes, true) => match read_key(&bytes, &object.key, parent, recipient, trusted) {
+                Ok(next) => next,
+                Err(_) => {
+                    if let Some(dir) = cache {
+                        let _ = std::fs::remove_file(dir.join(KEY_OBJECTS).join(object.key.replace('/', "%")));
+                    }
+                    let (bytes, _) = key_object(backend, cache, &object.key)?;
+                    read_key(&bytes, &object.key, parent, recipient, trusted)?
+                }
+            },
+            (bytes, false) => read_key(&bytes, &object.key, parent, recipient, trusted)?,
+        };
         // A key can arrive before the record of its overlay's creator: a fetch lists the keys of the remote,
         // and the creator record of a new overlay comes with a later fetch. Skip the key until then. A bail
         // here failed every fetch for minutes and stopped the macOS runner's ticks (2026-11-18).
@@ -400,7 +446,7 @@ pub(super) fn push(store: &Store, ctx: &Ctx, repo: &Repo, opts: &Options, report
     let listed = key_epochs(&objects);
     let stage = crate::trace::span("store overlay key read");
     let (remote, refused) =
-        published_objects(&store.backend, &repo.p.id, &descriptor.recipient, &trusted, &authorities, objects)?;
+        published_objects(&store.backend, Some(&store.dir), &repo.p.id, &descriptor.recipient, &trusted, &authorities, objects)?;
     drop(stage);
     report.omitted.extend(refused);
     let paper_recipient = if let Some(paper) = &store.paper_key_text {
@@ -431,7 +477,7 @@ pub(super) fn push(store: &Store, ctx: &Ctx, repo: &Repo, opts: &Options, report
         };
         // The overlay's project lock covers its key records only. The upload (minutes for the first push of a cache)
         // and the sweep run under the lock of the remote folder, so `line new` and `save --overlays` do not wait.
-        // A key change deletes the old epoch: the kept caches come here first, before the lock (`restore_kept`).
+        // A key change deletes the old epoch: it carries the kept caches that are here (`kept_here`, before the lock).
         let regenerable = repo.regenerable_overlay(&name)?;
         // A cache is regenerable: a failure of its push (a key change whose kept states the store cannot give, a
         // refused upload) must not fail the push of the project and of the other overlays. The project records went
@@ -449,7 +495,7 @@ pub(super) fn push(store: &Store, ctx: &Ctx, repo: &Repo, opts: &Options, report
                         && manager
                         && rotates(&orepo, previous_key(repo, &orepo, Some(old), &descriptor.recipient, &trusted)?.as_ref())? =>
                 {
-                    Some(restore_kept(store, repo, &orepo, &name, old)?)
+                    Some(kept_here(store, repo, &orepo, &name, old)?)
                 }
                 _ => None,
             };
@@ -478,8 +524,8 @@ pub(super) fn push(store: &Store, ctx: &Ctx, repo: &Repo, opts: &Options, report
                 return Ok(());
             }
             // A key change starts an epoch that has only the states present here, and the push deletes the trees of the
-            // older epoch: each kept cache of the old epoch must be here now (`restore_kept` before the lock). gc can evict
-            // one meanwhile, and the key can change after the check: the push stops then, and the key stays.
+            // older epoch: each kept cache of the old epoch that `kept_here` found must be here now. gc can evict one
+            // meanwhile, and the key can change after the check: the push stops then, and the key stays.
             if rotate && regenerable && manager && remote.contains_key(&name) {
                 let Some(kept_old) = &kept_old else {
                     bail!("overlay {name}: the key changed while the push ran; run the push again");
@@ -767,13 +813,12 @@ pub(crate) fn restore_overlay_state(ctx: &Ctx, parent: &Repo, orepo: &Repo, name
 }
 
 /// Before a key change of the cache overlay `orepo` (overlay `name` of `repo`): the push deletes the trees of the old
-/// epoch, and the new epoch gets only the states that are here. So every state that the records keep
-/// (`cache_kept`) and that the old epoch `old` holds comes here first: the caches that gc evicted here
-/// (`cmd::admin::evict_caches`) and the caches of other machines that this machine never fetched. A tree in the old
-/// epoch whose record is not here yet (another machine pushed it after this machine's last fetch) stops the push:
-/// fetch first. Runs before the overlay lock. Returns the kept states of the old epoch, which the caller checks again
-/// under the lock (`kept_here`).
-fn restore_kept(store: &Store, repo: &Repo, orepo: &Repo, name: &str, old: &Published) -> Result<Vec<String>> {
+/// epoch, and the new epoch gets only the states that are here. Returns the states that the records keep
+/// (`cache_kept`), that the old epoch `old` holds, and that are here; the caller checks again under the lock that
+/// they are still here. A kept state that is not here (gc evicted it, or another machine made it) is left out with a
+/// warning. A tree in the old epoch whose record is not here yet (another machine pushed it after this machine's last
+/// fetch) stops the push: fetch first. Runs before the overlay lock.
+fn kept_here(store: &Store, repo: &Repo, orepo: &Repo, name: &str, old: &Published) -> Result<Vec<String>> {
     let kept = repo.cache_kept(name)?.unwrap_or_default();
     let identity = layer_identity(store, &orepo.p.id, old)?;
     let scoped = layer(store, old, identity, false)?;
@@ -790,16 +835,16 @@ fn restore_kept(store: &Store, repo: &Repo, orepo: &Repo, name: &str, old: &Publ
             in_old.push(id);
         }
     }
-    let missing: Vec<String> = in_old.iter().filter(|id| !orepo.p.has_state(id)).cloned().collect();
-    if !missing.is_empty() {
-        reader::restore_states(&scoped, orepo, &missing).with_context(|| {
-            format!(
-                "overlay {name}: {} kept cache state(s) must come here before the key change, and did not; the key \
-                 stays, run the push again when the store gives them",
-                missing.len()
-            )
-        })?;
-        eprintln!("layr: overlay {name}: fetched {} kept cache state(s) before the key change", missing.len());
+    // A kept cache that is not on this machine stays out of the new epoch: a cache is regenerable. A key change
+    // fetched each one first: 44 states of target.macos-aarch64 were about 200 GB, more than the disk of the Mac had
+    // free, and one state of target.linux-x86_64 named a chunk that no pack held. Both keys never changed, and the
+    // caches of those platforms were not saved again (2026-11-28).
+    let away = in_old.iter().filter(|id| !orepo.p.has_state(id)).count();
+    if away > 0 {
+        eprintln!(
+            "warning: overlay {name}: {away} kept cache state(s) are not on this machine; the key change leaves them out"
+        );
+        in_old.retain(|id| orepo.p.has_state(id));
     }
     Ok(in_old)
 }
@@ -985,7 +1030,8 @@ pub(crate) fn sweep_caches(store: &Store, ctx: &Ctx, repo: &Repo, dry_run: bool)
     let parent_lines: Vec<_> = repo.p.export_jsonl()?.lines().map(str::to_owned).collect();
     let authorities = crate::overlay_managers::from_lines(&repo.p.id, &parent_lines, &trusted)?;
     let listed = key_epochs(&objects);
-    let (remote, _) = published_objects(&store.backend, &repo.p.id, &descriptor.recipient, &trusted, &authorities, objects)?;
+    let (remote, _) =
+        published_objects(&store.backend, Some(&store.dir), &repo.p.id, &descriptor.recipient, &trusted, &authorities, objects)?;
     let mut out = Vec::new();
     for name in names {
         let Some(published) = remote.get(&name) else { continue };
@@ -1063,8 +1109,15 @@ pub(super) fn fetch(store: &Store, ctx: &Ctx, repo: &Repo, opts: &Options, repor
     let parent_lines: Vec<_> = repo.p.export_jsonl()?.lines().map(str::to_owned).collect();
     let mut authorities = crate::overlay_managers::from_lines(&repo.p.id, &parent_lines, &trusted)?;
     let objects = store.backend.overlay_key_objects_filtered(|id| !excluded.contains(id))?;
-    let (mut published, refused) =
-        published_objects(&store.backend, &repo.p.id, &descriptor.recipient, &trusted, &authorities, objects.clone())?;
+    let (mut published, refused) = published_objects(
+        &store.backend,
+        Some(&store.dir),
+        &repo.p.id,
+        &descriptor.recipient,
+        &trusted,
+        &authorities,
+        objects.clone(),
+    )?;
     report.omitted.extend(refused);
     let hidden = if store.is_public_reader() {
         BTreeMap::new()
@@ -1633,7 +1686,7 @@ mod tests {
         let backend = Backend::file(root.clone());
         backend.put_new(&object, format!("{line}\n").into_bytes()).unwrap();
         let objects = backend.list("overlays/").unwrap();
-        let (found, refused) = published_objects(&backend, &parent, &store, &trusted, &BTreeMap::new(), objects).unwrap();
+        let (found, refused) = published_objects(&backend, None, &parent, &store, &trusted, &BTreeMap::new(), objects).unwrap();
         std::fs::remove_dir_all(root).unwrap();
         assert!(found.is_empty());
         assert_eq!(refused, vec!["overlay fresh: skipped overlay.key: no creator authority yet".to_string()]);
