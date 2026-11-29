@@ -161,6 +161,62 @@ impl DirectoryTree {
             Mode::empty(),
         ))?))
     }
+    /// A new file under a temporary name in `parent` with the content of `source`, open for reading and writing: a
+    /// clone where the file system can (`clonefile`, `FICLONE`), else a byte copy.
+    fn clone_temporary(&self, parent: &File, source: &File) -> Result<(CString, File)> {
+        let open = |name: &CString, flags: OFlags| -> Result<File> {
+            Ok(File::from(sys(fs::openat(
+                parent,
+                name.as_c_str(),
+                flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            ))?))
+        };
+        #[cfg(target_os = "macos")]
+        let cloned = loop {
+            let candidate = self.temporary_name()?;
+            match fs::fclonefileat(source, parent, candidate.as_c_str(), fs::CloneFlags::NOOWNERCOPY) {
+                Ok(()) => break Some(candidate),
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(rustix::io::Errno::NOTSUP | rustix::io::Errno::XDEV) => break None,
+                Err(error) => return Err(FsError::Io(error.into())),
+            }
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(name) = cloned {
+            return match open(&name, OFlags::RDWR) {
+                Ok(file) => Ok((name, file)),
+                Err(error) => {
+                    let _ = fs::unlinkat(parent, name.as_c_str(), AtFlags::empty());
+                    Err(error)
+                }
+            };
+        }
+        let (name, file) = loop {
+            let candidate = self.temporary_name()?;
+            match open(&candidate, OFlags::RDWR | OFlags::CREATE | OFlags::EXCL) {
+                Ok(file) => break (candidate, file),
+                Err(FsError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        let filled = (|| -> Result<()> {
+            #[cfg(target_os = "linux")]
+            if matches!(crate::copy::clone_contents(source, &file)?, Attempt::Applied(())) {
+                return Ok(());
+            }
+            sys(fs::seek(source, fs::SeekFrom::Start(0)))?;
+            std::io::copy(&mut &*source, &mut &file)?;
+            Ok(())
+        })();
+        match filled {
+            Ok(()) => Ok((name, file)),
+            Err(error) => {
+                let _ = fs::unlinkat(parent, name.as_c_str(), AtFlags::empty());
+                Err(error)
+            }
+        }
+    }
     fn temporary_name(&self) -> Result<CString> {
         CString::new(format!(".layr-write-{}", self.serial.fetch_add(1, Ordering::Relaxed)))
             .map_err(|_| FsError::Invalid("invalid temporary name"))
@@ -497,6 +553,20 @@ impl DirectoryTree {
                 sys(fs::linkat(&source_parent, source_name, &parent, name, AtFlags::empty()))?;
                 return Ok(());
             }
+            EntryData::Clone(clone) => {
+                let temporary = self.clone_temporary(&parent, &clone.file)?;
+                let result = (|| {
+                    sys(fs::seek(&temporary.1, fs::SeekFrom::Start(0)))?;
+                    (clone.check)(&temporary.1)?;
+                    Self::apply(&temporary.1, attributes)?;
+                    apply(&temporary.1)?;
+                    sys(fs::renameat(&parent, temporary.0.as_c_str(), &parent, name))
+                })();
+                if result.is_err() {
+                    let _ = fs::unlinkat(&parent, temporary.0.as_c_str(), AtFlags::empty());
+                }
+                return result;
+            }
             EntryData::File(reader) => {
                 let temporary = loop {
                     let candidate = self.temporary_name()?;
@@ -624,6 +694,48 @@ mod tests {
 
     fn rel(path: &str) -> RelDir {
         RelDir::Path(RelPath::new(path).unwrap())
+    }
+
+    #[test]
+    fn a_clone_entry_has_the_source_content_and_a_failed_check_leaves_nothing() -> Result<()> {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("layr-directory-clone-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(root.join("out"))?;
+        std::fs::write(root.join("blob"), vec![7u8; 100_000])?;
+        let tree = DirectoryTree::open(&root.join("out"))?;
+        let attributes = EntryAttributes {
+            mode: 0o640,
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+            modified_ns: 1_700_000_000_000_000_000,
+            stored_time: Some(1_700_000_000_000_000_000),
+            xattrs: Vec::new(),
+            acl: None,
+        };
+        let checked = |want: usize| -> CloneCheck {
+            Box::new(move |file: &File| {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut &*file, &mut bytes)?;
+                if bytes.len() == want && bytes.iter().all(|b| *b == 7) {
+                    Ok(())
+                } else {
+                    Err(FsError::Invalid("content differs"))
+                }
+            })
+        };
+        let good = FileClone { file: File::open(root.join("blob"))?, check: checked(100_000) };
+        tree.put(&RelPath::new("a")?, EntryData::Clone(&good), &attributes)?;
+        assert_eq!(std::fs::read(root.join("out/a"))?, vec![7u8; 100_000]);
+        let meta = std::fs::metadata(root.join("out/a"))?;
+        assert_eq!(meta.mode() & 0o7777, 0o640);
+        assert_eq!(meta.mtime(), 1_700_000_000);
+        let bad = FileClone { file: File::open(root.join("blob"))?, check: checked(5) };
+        assert!(tree.put(&RelPath::new("b")?, EntryData::Clone(&bad), &attributes).is_err());
+        let names =
+            std::fs::read_dir(root.join("out"))?.map(|e| e.map(|e| e.file_name())).collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(names, vec![std::ffi::OsString::from("a")], "a failed check leaves no file and no temporary name");
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]

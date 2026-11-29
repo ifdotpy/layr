@@ -111,6 +111,14 @@ impl TreeWrite for MemoryTree {
                 reader.read_to_end(&mut bytes)?;
                 Data::File(Arc::new(bytes))
             }
+            EntryData::Clone(clone) => {
+                std::io::Seek::seek(&mut &clone.file, std::io::SeekFrom::Start(0))?;
+                (clone.check)(&clone.file)?;
+                let mut bytes = Vec::new();
+                std::io::Seek::seek(&mut &clone.file, std::io::SeekFrom::Start(0))?;
+                std::io::Read::read_to_end(&mut &clone.file, &mut bytes)?;
+                Data::File(Arc::new(bytes))
+            }
             EntryData::Directory => Data::Directory,
             EntryData::Symlink(target) => Data::Symlink(target.to_vec()),
             EntryData::HardLink(source) => {

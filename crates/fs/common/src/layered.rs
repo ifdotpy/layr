@@ -133,6 +133,10 @@ impl TreeRead for LayeredTree {
         }
         reader.reader.open_file(path)
     }
+    fn file_clone(&self, path: &RelPath) -> Result<Option<FileClone>> {
+        let Some((reader, FType::File)) = self.at(&RelDir::Path(path.clone()))? else { return Ok(None) };
+        reader.reader.file_clone(path)
+    }
     fn read_link(&self, path: &RelPath) -> Result<Vec<u8>> {
         let (reader, kind) = self.at(&RelDir::Path(path.clone()))?.ok_or(FsError::Invalid("layered link absent"))?;
         if kind != FType::Symlink {

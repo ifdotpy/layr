@@ -193,7 +193,7 @@ impl BtrfsFs {
         }
         let operation = OperationDirectory {
             anchor: self.anchor.clone(),
-            name: RelPath::new(format!(".layr-fs-{}", crate::ids::new_id()).as_bytes())?,
+            name: RelPath::new(format!("{}{}", crate::stages::BTRFS, crate::ids::new_id()).as_bytes())?,
         };
         let ownership = self.issuer.own();
         let key = self.issuer.owned_key(&ownership)?;
@@ -219,6 +219,8 @@ impl BtrfsFs {
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::empty(),
             ))?));
+            // The lock tells `gc` that this process uses the folder (`stages::stale`).
+            io(crate::stages::hold(&directory))?;
             let stage = Stage { operation, directory };
             self.trees()?.insert(key.clone(), Resource::Staged { stage: stage.clone(), cleanup: vec![stage.operation.clone()] });
             // The reserved private slot remains authoritative even if an ioctl reports an

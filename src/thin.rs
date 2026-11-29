@@ -135,6 +135,9 @@ impl layr_fs_core::TreeRead for Layered {
     fn read_link(&self, path: &layr_fs_core::RelPath) -> layr_fs_core::Result<Vec<u8>> {
         self.core()?.read_link(path)
     }
+    fn file_clone(&self, path: &layr_fs_core::RelPath) -> layr_fs_core::Result<Option<layr_fs_core::FileClone>> {
+        self.core()?.file_clone(path)
+    }
 }
 
 pub fn removed_of(root: &Path) -> Result<BTreeSet<String>> {

@@ -2009,6 +2009,7 @@ pub fn gc(ctx: &Ctx, args: &[String]) -> Result<i32> {
         }
     }
     leftovers(ctx, &h.repo, a.has("--repair"), a.has("-n"), a.has("-q"))?;
+    stale_stages(ctx, &h.repo, a.has("-n"), a.has("-q"))?;
     if !a.has("-n") {
         // Retirement only frees space: an overlay that cannot open must not stop the object maintenance below.
         if let Err(e) = crate::objstore::retire_native(&h.repo) {
@@ -2032,6 +2033,28 @@ pub fn gc(ctx: &Ctx, args: &[String]) -> Result<i32> {
     }
     print_trash_errors(&ctx.store);
     Ok(code)
+}
+
+/// The staging folders that a stopped command left (`stages::stale`), with the partial tree in each: a build of a
+/// cache state that a full disk or a signal stopped. `gc` removes them; `gc -n` lists them.
+fn stale_stages(ctx: &Ctx, repo: &Repo, dry: bool, quiet: bool) -> Result<()> {
+    let found = repo.stale_stages()?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    for path in &found {
+        if !dry {
+            repo.p.trash_background(path)?;
+        }
+    }
+    if !quiet {
+        let verb = if dry { "would remove" } else { "removed" };
+        outln!(ctx, "{verb} {} staging folder(s) of stopped commands", found.len());
+        for path in found.iter().take(20) {
+            outln!(ctx, "\t{}", path.display());
+        }
+    }
+    Ok(())
 }
 
 /// The folders that a cache swap left (`<cache>.layr-old-<id>`, `<cache>.layr-new-<id>`): `gc`

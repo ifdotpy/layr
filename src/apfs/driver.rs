@@ -240,7 +240,7 @@ impl ApfsFs {
         }
     }
     fn operation(&self) -> layr_fs_core::Result<Operation> {
-        let name = RelPath::new(format!(".layr-apfs-{}", crate::ids::new_id()).as_bytes())?;
+        let name = RelPath::new(format!("{}{}", crate::stages::APFS, crate::ids::new_id()).as_bytes())?;
         Ok(Operation { parent: self.anchor.clone(), path: self.anchor_path.join(OsStr::from_bytes(name.as_bytes())), name })
     }
     fn open_stage(operation: Operation) -> layr_fs_core::Result<Stage> {
@@ -250,6 +250,8 @@ impl ApfsFs {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         ))?));
+        // The lock tells `gc` that this process uses the folder (`stages::stale`).
+        io(crate::stages::hold(&directory))?;
         Ok(Stage { operation, directory })
     }
     fn rollback(&self, ownership: OwnedTree, cause: FsError) -> FsError {

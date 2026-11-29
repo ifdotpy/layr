@@ -160,6 +160,9 @@ impl TreeRead for Source {
     fn read_link(&self, path: &RelPath) -> layr_fs_core::Result<Vec<u8>> {
         self.reader()?.read_link(path)
     }
+    fn file_clone(&self, path: &RelPath) -> layr_fs_core::Result<Option<layr_fs_core::FileClone>> {
+        self.reader()?.file_clone(path)
+    }
 }
 #[cfg(target_os = "macos")]
 impl From<crate::thin::Layered> for Source {

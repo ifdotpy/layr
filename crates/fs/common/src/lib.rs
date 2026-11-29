@@ -44,8 +44,7 @@ pub fn copy_tree(source: &dyn TreeRead, target: &dyn TreeWrite) -> Result<()> {
                     if let Some(first) = identity.and_then(|key| links.get(&key)) {
                         target.put(&path, EntryData::HardLink(first), &meta.attributes)?;
                     } else {
-                        let mut file = source.open_file(&path)?;
-                        target.put(&path, EntryData::File(&mut file), &meta.attributes)?;
+                        put_file(source, &path, target, &path, &meta.attributes)?;
                         if let Some(key) = identity {
                             links.insert(key, path.clone());
                         }
@@ -63,6 +62,21 @@ pub fn copy_tree(source: &dyn TreeRead, target: &dyn TreeWrite) -> Result<()> {
         target.set_metadata(dir, &attributes)
     }
     folder(source, target, &RelDir::Root, &mut HashMap::new())
+}
+
+/// Write the file at `path` of `source` to `destination` of `target`: a clone of the file on disk that holds its
+/// content when the source has one (`TreeRead::file_clone`), else its bytes.
+pub fn put_file(
+    source: &dyn TreeRead,
+    path: &RelPath,
+    target: &dyn TreeWrite,
+    destination: &RelPath,
+    attributes: &EntryAttributes,
+) -> Result<()> {
+    match source.file_clone(path)? {
+        Some(clone) => target.put(destination, EntryData::Clone(&clone), attributes),
+        None => target.put(destination, EntryData::File(&mut source.open_file(path)?), attributes),
+    }
 }
 
 pub fn walk(tree: &dyn TreeRead, dir: &RelDir, visit: &mut dyn FnMut(&RelPath, &EntryMetadata) -> Result<bool>) -> Result<()> {
@@ -158,8 +172,7 @@ pub fn copy_file(
     if metadata.kind != FType::File {
         return Err(FsError::Invalid("clone source is not a file"));
     }
-    let mut input = source.reader().open_file(path)?;
-    target.writer().put(destination, EntryData::File(&mut input), &metadata.attributes)
+    put_file(source.reader(), path, target.writer(), destination, &metadata.attributes)
 }
 
 pub fn copy_range(
@@ -257,7 +270,7 @@ pub fn copy_selected(
                         None => false,
                     };
                     if !cloned {
-                        target.put(&path, EntryData::File(&mut source.open_file(&path)?), &metadata.attributes)?;
+                        put_file(source, &path, target, &path, &metadata.attributes)?;
                     }
                     if let Some(key) = link {
                         links.insert(key, path);

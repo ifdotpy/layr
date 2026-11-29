@@ -59,7 +59,7 @@ impl Pinned {
         creation::trusted(&driver.anchor, false)?;
         let operation = OperationDirectory {
             anchor: driver.anchor.clone(),
-            name: RelPath::new(format!(".layr-fs-{}", crate::ids::new_id()).as_bytes())?,
+            name: RelPath::new(format!("{}{}", crate::stages::BTRFS, crate::ids::new_id()).as_bytes())?,
         };
         self.cleanup.reserve(1);
         let record = operation.clone();
@@ -77,6 +77,7 @@ impl Pinned {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         ))?));
+        io(crate::stages::hold(&directory))?;
         Ok(Stage { operation, directory })
     }
     fn acquire(&mut self, driver: &BtrfsFs) -> Result<()> {

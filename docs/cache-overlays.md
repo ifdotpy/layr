@@ -942,3 +942,63 @@ A follow pass with 80 lines on this machine took under 1 s when it freed nothing
 Tests: `tests/t256-free-merged-caches.sh` (local merge, squash, no net change, unsaved changes, a line with no save,
 main into a work line), and step 4 of `tests/t105-follow.sh` (a squash merge on a remote, a line with work that the remote does
 not hold).
+
+## 23. One copy on disk
+
+Measured on Lumina (macOS, APFS) on 2026-11-29. `du` counts each APFS clone in full, so it tells nothing about
+sharing. `tools/apfs-usage.c` (`cc -O2 -o apfs-usage tools/apfs-usage.c`, then `apfs-usage <name>=<folder> ...`)
+reads `ATTR_CMNEXT_PRIVATESIZE` (the bytes of a file that no other file shares) and `ATTR_CMNEXT_CLONEID` of each
+file. "Per clone" counts a group of whole-file clones once. A file written a moment ago can show 0 private bytes
+until APFS allocates it.
+
+| Part | Files | Apparent | Allocated | Per clone | Private |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `meta/overlays/target.macos-aarch64/meta/objects/blobs` (the cache of `main`, hot blobs) | 11,951 | 6.76 GB | 6.79 GB | 6.79 GB | 6.79 GB |
+| `lines/main/target` | 18,962 | 8.44 GB | 8.48 GB | 6.80 GB | 8.12 GB |
+| `lines/cache-storage/target` (`line new` from `main`) | 18,952 | 8.44 GB | 8.48 GB | 6.98 GB | 4.27 GB |
+
+No file of the blobs shared a clone id with a file of either line. The `line new` took 10 GB of free space
+(319 GiB to 309 GiB). Earlier, deleting the overlay folder of `target.macos-aarch64` (snapshots of states and 157 GB
+of objects by `du`) freed about 178 GB.
+
+Cause: a hot blob is a whole file (a clone of the saved file, section 9 of [objects](objects.md)), but a tree that
+layr built from the objects (`objstore::build_state`, the cache folder of `line new`, the tree that a push reads)
+went through `TreeRead::open_file`, which reads the bytes. Each such tree was a new copy of the cache.
+
+Fix (`TreeRead::file_clone`, `EntryData::Clone`):
+
+- An object tree gives the hot blob of a file as a clone source (`object_tree.rs`). The copy of a tree
+  (`layr_fs_common::copy_tree`, `copy_selected`, `copy_file`) asks the source for it first.
+- The writer (`layr_fs_unix::DirectoryTree`) makes the new file with `clonefile` (APFS) or a new file and `FICLONE`
+  (btrfs, XFS), under a temporary name. It hashes the new file and compares the hash with the blob id before the
+  rename: a blob whose bytes changed fails as a read fails, and leaves no file. Where the file system cannot clone
+  (OverlayFS on ext4), it copies the bytes, as before.
+- A cold blob (a pack, a delta, chunks) has no file to clone: its bytes are decoded as before.
+
+So the cache of a line is on disk once: the blobs of the overlay's object store, and clones of them in the states
+and in the cache folders of lines. A build in a line writes new files for its changes only; the rest stays shared.
+A push that builds a cache state from the objects (a key change, section 7) takes almost no space for hot blobs.
+`tests/t305-cache-one-copy.sh` checks it with the private size: 0 bytes for the large file of the new line and for
+its blob.
+
+### Staging folders of stopped commands
+
+The APFS and btrfs drivers build a tree in a staging folder next to its destination and move it out when it is
+complete. A command that a full disk or a signal stopped left that folder with the partial tree (40 GiB once,
+2026-11-28). Now:
+
+- The folder is `.layr-apfs-held-<id>` (APFS) or `.layr-fs-held-<id>` (btrfs). The command holds an exclusive
+  `flock` on it while it uses it (`stages::hold`).
+- `gc` removes each such folder whose lock nobody holds and that is at least 10 minutes old, in the states, layers
+  and work folders of the project and of each overlay, and in the working folder of each line. It prints
+  `removed <n> staging folder(s) of stopped commands`; `gc -n` prints `would remove`. A store push removes them too,
+  before it pushes the overlays.
+- A folder of an older layr (`.layr-apfs-<id>`, `.layr-fs-<id>`, no lock) goes after 24 hours.
+
+Left for later:
+
+- A push still builds a tree of a cache state that is not here as a folder, and reads it; for cold blobs that tree
+  is a full copy. Streaming the chunks from the object store to the remote needs no tree.
+- The size bound of a cache on one machine is `history=last` per line, `gc=lru:<size>` for the folders of lines
+  (section 12) and `gc.evict` for pushed states (section 7). The object store of a cache overlay has no byte limit
+  of its own.

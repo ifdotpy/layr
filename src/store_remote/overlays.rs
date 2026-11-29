@@ -454,6 +454,17 @@ pub(super) fn push(store: &Store, ctx: &Ctx, repo: &Repo, opts: &Options, report
         published_objects(&store.backend, Some(&store.dir), &repo.p.id, &descriptor.recipient, &trusted, &authorities, objects)?;
     drop(stage);
     report.omitted.extend(refused);
+    // A push that a full disk or a signal stopped left the partial tree of a cache build: it goes before the next one.
+    match repo.stale_stages() {
+        Ok(found) => {
+            for path in found {
+                if let Err(error) = repo.p.trash_background(&path) {
+                    eprintln!("warning: staging folder {} stays: {error:#}", path.display());
+                }
+            }
+        }
+        Err(error) => eprintln!("warning: staging folders not checked: {error:#}"),
+    }
     let paper_recipient = if let Some(paper) = &store.paper_key_text {
         Some(keys::recipient_of(&keys::identity_from_paper(paper).map_err(|_| anyhow::anyhow!("invalid paper key"))?)?)
     } else {

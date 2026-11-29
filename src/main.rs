@@ -74,6 +74,7 @@ mod machine_trust;
 mod merge;
 mod model;
 mod object_tree;
+mod stages;
 mod objstore;
 mod oci;
 mod oplog;

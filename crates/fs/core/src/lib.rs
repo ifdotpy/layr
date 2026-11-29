@@ -133,6 +133,17 @@ impl std::hash::Hash for LinkDomain {
 pub trait ReadSeek: Read + Seek + Send {}
 impl<T: Read + Seek + Send> ReadSeek for T {}
 
+/// A file on disk that holds the content of a reader's file (a hot blob of an object store). A writer on the same
+/// file system clones it instead of copying the bytes, so the new tree and the store share the data blocks.
+pub struct FileClone {
+    pub file: std::fs::File,
+    /// Checks the content of the new file before the writer publishes it (an object id check). An error makes the
+    /// writer remove the new file.
+    pub check: CloneCheck,
+}
+/// The check of `FileClone`.
+pub type CloneCheck = Box<dyn Fn(&std::fs::File) -> Result<()> + Send + Sync>;
+
 /// All lookups are relative, no parent symlinks may be traversed, and absence differs from IO failure.
 pub trait TreeRead: Send + Sync {
     /// Driver-local evidence adapters may recognise each other. Shared algorithms never
@@ -161,6 +172,11 @@ pub trait TreeRead: Send + Sync {
     fn entries(&self, dir: &RelDir, visit: &mut dyn FnMut(&RelPath) -> Result<()>) -> Result<()>;
     fn open_file(&self, path: &RelPath) -> Result<Box<dyn ReadSeek + '_>>;
     fn read_link(&self, path: &RelPath) -> Result<Vec<u8>>;
+    /// A file on disk with the content of the file at `path` that a writer may clone (`EntryData::Clone`). None:
+    /// the writer reads `open_file`.
+    fn file_clone(&self, _path: &RelPath) -> Result<Option<FileClone>> {
+        Ok(None)
+    }
 }
 
 /// Mutations required by the shared copy and merge executors. Drivers enforce exclusive tree ownership.
@@ -180,6 +196,9 @@ pub trait TreeWrite: TreeRead {
 }
 pub enum EntryData<'a> {
     File(&'a mut dyn Read),
+    /// The content of a file on disk: a clone where the file system can, else a copy. The writer runs the check on
+    /// the new file before it publishes it.
+    Clone(&'a FileClone),
     Directory,
     Symlink(&'a [u8]),
     HardLink(&'a RelPath),

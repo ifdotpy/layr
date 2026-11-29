@@ -2434,6 +2434,46 @@ impl<'a> Repo<'a> {
         Ok(out)
     }
 
+    /// The staging folders of tree operations that a stopped process left (`stages::stale`): in the state, layer and
+    /// work folders of the project and of each of its overlays, and in the working folder of each line (and in the
+    /// parent of each cache folder there). A cache build of a push stages next to `states/<id>`.
+    pub fn stale_stages(&self) -> Result<Vec<PathBuf>> {
+        let now = std::time::SystemTime::now();
+        let mut roots = vec![self.p.dir.clone()];
+        if let Ok(entries) = std::fs::read_dir(self.p.meta_dir().join("overlays")) {
+            roots.extend(entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+        }
+        let mut dirs = Vec::new();
+        for root in roots {
+            dirs.extend([
+                root.join("states"),
+                root.join("deltas"),
+                root.join("meta").join("work"),
+                root.join("meta").join("stage"),
+            ]);
+        }
+        if !self.p.is_overlay() {
+            let mut caches = self.p.config_strings("regenerable");
+            for (_, f) in self.folder_overlays()? {
+                caches.push(f);
+            }
+            for line in self.lines()? {
+                let w = self.working(&line);
+                for cache in &caches {
+                    if let Some((parent, _)) = cache.rsplit_once('/') {
+                        if let Ok(dir) = crate::fsutil::safe_join(&w, parent) {
+                            dirs.push(dir);
+                        }
+                    }
+                }
+                dirs.push(w);
+            }
+        }
+        dirs.sort();
+        dirs.dedup();
+        Ok(dirs.iter().flat_map(|d| crate::stages::stale(d, now)).collect())
+    }
+
     /// The cache swap leftovers in the working folders of the project's lines (`gc` reports them).
     /// No scan of a folder: the candidate caches are the `regenerable` setting, the folder overlays
     /// and the caches of the cache journals. A leftover sits next to its cache: the line root holds

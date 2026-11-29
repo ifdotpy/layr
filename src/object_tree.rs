@@ -734,6 +734,29 @@ impl layr_fs_core::TreeRead for ObjectTree {
         let Node::File { blob, size } = entry.entry.node else { return Err(FsError::Invalid("object entry is not a file")) };
         Ok(Box::new(std::io::Cursor::new(self.file_bytes(&blob, size).map_err(FsError::backend)?)))
     }
+    /// A hot blob is the whole file on disk: a writer clones it, so a tree built from the objects shares its blocks with
+    /// the store (one copy of a cache on disk). The writer checks the id on the new file, as `open_file` checks the bytes
+    /// it reads.
+    fn file_clone(&self, path: &layr_fs_core::RelPath) -> layr_fs_core::Result<Option<layr_fs_core::FileClone>> {
+        use layr_fs_core::*;
+        let Some(entry) = self.entry(path.utf8()?).map_err(FsError::backend)? else { return Ok(None) };
+        let Node::File { blob, size } = entry.entry.node else { return Ok(None) };
+        let Some(file) = self.store.open_hot(&blob)? else { return Ok(None) };
+        if file.metadata()?.len() != size {
+            return Ok(None);
+        }
+        let store = self.store.clone();
+        let check = move |new: &std::fs::File| -> layr_fs_core::Result<()> {
+            let len = new.metadata()?.len();
+            let mut reader = new;
+            let id = store.hash_reader(&mut reader, len).map_err(FsError::backend)?;
+            if len != size || id != blob {
+                return Err(FsError::Invalid("a cloned hot blob does not match its id"));
+            }
+            Ok(())
+        };
+        Ok(Some(FileClone { file, check: Box::new(check) }))
+    }
     fn read_link(&self, path: &layr_fs_core::RelPath) -> layr_fs_core::Result<Vec<u8>> {
         use layr_fs_core::*;
         let entry = self.entry(path.utf8()?).map_err(FsError::backend)?.ok_or(FsError::Invalid("object link absent"))?;
