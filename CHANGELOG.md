@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.58.2](https://github.com/ifdotpy/layr/compare/v0.58.1...v0.58.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **try:** Start a try check, a merge check and a probe with the warm caches of the state or view
+
+
+## [0.58.1](https://github.com/ifdotpy/layr/compare/v0.58.0...v0.58.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* **git:** Give the packs of the git blob folder their real checksum
+
 ## [0.57.4](https://github.com/ifdotpy/layr/compare/v0.57.3...v0.57.4) (2026-11-28)
 
 
