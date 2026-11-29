@@ -97,6 +97,8 @@ out=$(l remote untrust cloud "$w_id" --json 2>&1)
 has "untrust makes a new epoch" '"rotated":true' "$out"
 no "the untrusted machine has no slot" grep -q "machine-$w_id" <<<"$(epoch_slots)"
 has "a trusted machine keeps its slot" "machine-$r_id" "$(epoch_slots)"
+# `remote list` showed an untrusted machine as trusted: the `trusted` table keeps it (01a20a61, 2026-11-24).
+has "remote list shows the untrusted machine as untrusted" "untrusted id $w_id" "$(l remote list 2>&1)"
 no "a second untrust of an unknown machine fails" l remote untrust cloud 01a1aaaa-0000-7000-8000-000000000000
 
 # A machine trusted after a rotation gets its slot in the newest epoch, not only at the root of the store: its

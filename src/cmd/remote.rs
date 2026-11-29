@@ -682,10 +682,13 @@ pub fn remote(ctx: &Ctx, args: &[String]) -> Result<i32> {
                 }
             }
             let mut machines = Vec::new();
+            // The `trusted` table keeps a machine after `remote untrust`; the trust rules hold the untrust.
+            let terms = repo.p.trust_terms(&[])?;
             for (id, name) in repo.p.db.machines()? {
                 let key = repo.p.db.machine_key(&id)?.unwrap_or_default();
                 let current = id == repo.p.store.machine.id;
-                let trusted = current || repo.p.db.trusted(&id)?.as_deref() == Some(key.as_str());
+                let untrusted = terms.get(&id).is_some_and(|t| t.untrusted_at.is_some());
+                let trusted = current || (!untrusted && repo.p.db.trusted(&id)?.as_deref() == Some(key.as_str()));
                 machines.push(json!({"id": id, "name": name, "key": key, "current": current, "trusted": trusted}));
             }
             if a.has("--json") {
