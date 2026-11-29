@@ -61,13 +61,15 @@ fi
 
 echo "Layr.app"
 if [ -z "$UNSIGNED" ]; then
-    # Developer ID signature and notarization of the app (tools/layrfs/release.sh).
-    TEAM_ID=$TEAM_ID NOTARY_PROFILE=$NOTARY_PROFILE $REPO/tools/layrfs/release.sh >/dev/null
+    # Developer ID signature and notarization of the app (tools/layrfs/release.sh). The app takes the
+    # layr version: without it, Finder and pkgutil showed 0.2 from project.yml for every release.
+    TEAM_ID=$TEAM_ID NOTARY_PROFILE=$NOTARY_PROFILE VERSION=$VERSION $REPO/tools/layrfs/release.sh >/dev/null
     ditto $REPO/tools/layrfs/build-release/export/Layr.app $OUT/root/Applications/Layr.app
 else
     (cd $REPO/tools/layrfs && { command -v xcodegen >/dev/null && xcodegen generate >/dev/null || true; } &&
         xcodebuild -project LayrFSHost.xcodeproj -scheme LayrFSHost -configuration Release \
-            -derivedDataPath $OUT/xcode CODE_SIGNING_ALLOWED=NO build > $OUT/xcode.log 2>&1) ||
+            -derivedDataPath $OUT/xcode CODE_SIGNING_ALLOWED=NO \
+            MARKETING_VERSION=$VERSION CURRENT_PROJECT_VERSION=$VERSION build > $OUT/xcode.log 2>&1) ||
         { grep -E "error:" $OUT/xcode.log | sort -u >&2; exit 1; }
     ditto $OUT/xcode/Build/Products/Release/Layr.app $OUT/root/Applications/Layr.app
 fi

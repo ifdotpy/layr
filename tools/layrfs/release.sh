@@ -31,6 +31,7 @@ command -v xcodegen >/dev/null && xcodegen generate >/dev/null
 echo "archive"
 xcodebuild -project LayrFSHost.xcodeproj -scheme LayrFSHost -configuration Release \
     -archivePath $OUT/LayrFSHost.xcarchive DEVELOPMENT_TEAM=$TEAM_ID MARKETING_VERSION=$VERSION \
+    CURRENT_PROJECT_VERSION=$VERSION \
     -allowProvisioningUpdates archive > $OUT/archive.log 2>&1 ||
     { grep -E "error:" $OUT/archive.log | sort -u >&2; exit 1; }
 
