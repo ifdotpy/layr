@@ -40,6 +40,10 @@ eq "the cache of the view loses it at once" "" "$(l overlay readers $VC | grep -
 echo private-bin-2 > target/debug/x
 ok "a second version" l save --overlays -q
 eq "history=last keeps one version for the line" private-bin-2 "$(l overlay show $VC head:debug/x 2>/dev/null || cat target/debug/x)"
+# A check of the view of pro (try --check of the line) starts from the cache of that view.
+ok "a check that reads the cache" l config check.viewcache "cat target/debug/x > $T/view-check"
+ok "try --check of the line in the view of pro" l try -q priv --check viewcache
+eq "the check starts from the cache of the view of pro" private-bin-2 "$(cat $T/view-check 2>/dev/null)"
 # A view of pro takes the newest cache of its own view; another view and the view of main never take it.
 cd $P/main
 ok "a new line in the view of pro" l line new warm priv -q
@@ -98,5 +102,6 @@ has "the saved source contains the fingerprint" fingerprint "$(l overlay show "$
 ok "a new line uses the view cache's adapter" l line new view-adapted main -q
 eq "the adapted cache stays warm" view-only "$(cat "$LAYR_ROOT/projects/view-only/lines/view-adapted/target/out")"
 no "the adapter invalidates the foreign fingerprint" test -d "$LAYR_ROOT/projects/view-only/lines/view-adapted/target/debug/.fingerprint/probe-aaa"
+ok "a try copy of the view takes the view cache with its adapter" l try -q view-adapted -- sh -c 'test "$(cat target/out)" = view-only && test ! -d target/debug/.fingerprint/probe-aaa'
 
 finish

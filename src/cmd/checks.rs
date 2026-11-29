@@ -1224,12 +1224,49 @@ fn build_context(repo: &Repo, state: &str, uid: u32) -> crate::model::Line {
     }
 }
 
+/// The warm caches of `state` in the copy `dir` that a command runs in at its own path (`layr try
+/// --check`, a probe). The copy of a view with `layers` takes the caches of the views of their
+/// overlays first, as `line new` of that view (`cache_chain`). A cache that cannot be placed leaves
+/// the copy cold: a warning, not a failure.
+pub(crate) fn prepare_warm_copy(ctx: &Ctx, repo: &Repo, state: &str, layers: &[crate::overlay::Layer], dir: &std::path::Path) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let line = build_context(repo, state, ctx.caller.uid);
+        crate::cache_overlay::hint_view(&line.id, layers.iter().map(|l| l.overlay.clone()).collect());
+        let prepared = prepare_copy(ctx, repo, state, ctx.caller.uid, dir, dir);
+        crate::cache_overlay::hint_view(&line.id, Vec::new());
+        if let Err(e) = prepared {
+            eprintln!("warning: the copy of {} starts without its caches: {e:#}", crate::ids::short(state));
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (ctx, repo, state, layers, dir);
+}
+
 /// Prepare caches using the location where the check actually executes, not its staging folder.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn prepare_copy(ctx: &Ctx, repo: &Repo, state: &str, uid: u32, dir: &std::path::Path, at: &std::path::Path) -> Result<()> {
     let line = build_context(repo, state, uid);
-    repo.copy_caches(ctx, &line, state, dir, at)?;
-    repo.validate_cache_locations(&line, dir, at, crate::cache_overlay::CacheAccess::Prepared)
+    let r = repo
+        .copy_caches(ctx, &line, state, dir, at)
+        .and_then(|_| repo.validate_cache_locations(&line, dir, at, crate::cache_overlay::CacheAccess::Prepared));
+    if r.is_err() {
+        // A cache that is not checked does not stay: a part copy, or one that failed its check, goes, and the
+        // copy starts cold.
+        let mut folders: Vec<String> = repo.folder_overlays()?.into_iter().map(|(_, f)| f).collect();
+        folders.extend(repo.view_cache_overlays()?.into_iter().map(|(_, f, _)| f));
+        folders.sort();
+        folders.dedup();
+        for folder in folders {
+            if dir.join(&folder).symlink_metadata().is_err() {
+                continue;
+            }
+            if let Err(e) = crate::fsutil::remove_entry(dir, &folder) {
+                eprintln!("warning: the cache folder {folder} of the copy not removed: {e:#}");
+            }
+        }
+    }
+    r
 }
 
 #[cfg(target_os = "macos")]

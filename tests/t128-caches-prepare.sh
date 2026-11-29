@@ -23,6 +23,10 @@ eq "the caches go to the head" "$head" "$(saved "$out")"
 [ "$(uname -s)" = Darwin ] && has "the folder is captured before the lock" "APFS clone" "$(printf '%s\n' "$out" | sed '/store lock taken: p$/q')"
 l line new -q warm main >/dev/null
 eq "a new line from main has the cache" bin1 "$(cat $P/warm/target/release/x)"
+# A check of the head (`try --check`, as a merge runs it) starts with the same warm cache.
+l config check.warm "cat target/release/x > $T/check-cache"
+l try -q "$head" --check warm >/dev/null 2>&1
+eq "a try check starts with the cache of its state" bin1 "$(cat $T/check-cache 2>/dev/null)"
 
 # 2. New times on tracked files are no change: the caches still go to the head.
 echo bin2 > target/release/x

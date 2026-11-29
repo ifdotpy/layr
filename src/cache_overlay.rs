@@ -1213,11 +1213,7 @@ impl<'a> Repo<'a> {
         let (uid, gid) = self.owner_ids(line);
         // The folders of the caches of `main`, and of the views that the line's path holds.
         let mut folders = overlays;
-        // The view of a line that `line new` makes is recorded with the line: until then its overlays are the hint.
-        let mut path: Vec<String> = self.layers(line)?.into_iter().map(|l| l.overlay).collect();
-        if path.is_empty() {
-            path = VIEW_HINT.with(|h| h.borrow().get(&line.id).cloned()).unwrap_or_default();
-        }
+        let (path, _) = self.cache_view_path(line)?;
         for (n, f, v) in self.view_cache_overlays()? {
             if path.contains(&v) && !folders.iter().any(|(_, x)| *x == f) {
                 folders.push((n, f));
@@ -1690,8 +1686,12 @@ impl<'a> Repo<'a> {
     /// Use the settings of the part this line took, including a view-only cache or a fallback
     /// from a lower view. An empty overlay line did not supply the output being relocated.
     fn relocation_setting(&self, line: &Line, folder: &str) -> Result<Option<String>> {
-        let path: Vec<String> = self.layers(line)?.into_iter().map(|layer| layer.overlay).collect();
+        let (path, hinted) = self.cache_view_path(line)?;
         for name in self.cache_chain(line, &path, folder)? {
+            // A copy of a view (`hint_view`) has no overlay lines: the first cache of its chain is the one it took.
+            if hinted {
+                return Ok(self.overlay_props(&name)?.prune);
+            }
             let info = self.need_overlay(&name)?;
             let orepo = self.overlay_repo(&name)?;
             if crate::overlay::find_overlay_line(&orepo.p.db, &info, line)?.is_some_and(|part| part.head != info.root) {
@@ -1699,6 +1699,19 @@ impl<'a> Repo<'a> {
             }
         }
         self.folder_overlay_of(folder)?.map(|name| self.overlay_props(&name)).transpose().map(|props| props.and_then(|p| p.prune))
+    }
+
+    /// The overlays of the view of `line`, and whether they come from `hint_view`: the view of a line that
+    /// `line new` makes is recorded with the line, and a copy of `layr try` has no line; until then the
+    /// overlays are the hint.
+    fn cache_view_path(&self, line: &Line) -> Result<(Vec<String>, bool)> {
+        let path: Vec<String> = self.layers(line)?.into_iter().map(|l| l.overlay).collect();
+        if !path.is_empty() {
+            return Ok((path, false));
+        }
+        let hint = VIEW_HINT.with(|h| h.borrow().get(&line.id).cloned()).unwrap_or_default();
+        let hinted = !hint.is_empty();
+        Ok((hint, hinted))
     }
 
     /// Runs `f` with `limit` as the prune limit of this thread (the background follow pass), then restores it.

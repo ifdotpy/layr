@@ -336,10 +336,11 @@ pub fn run(ctx: &Ctx, repo: &Repo, input: &Input, selected: Option<&str>) -> Res
         if source_status(repo, input) != "available" {
             bail!("{}; probe '{name}' has no retained result", source_status(repo, input));
         }
-        let result = crate::try_run::with_try_copy(ctx, repo, &input.state, &input.layers, false, false, |dir| {
+        let result = crate::try_run::with_try_copy(ctx, repo, &input.state, &input.layers, false, true, |dir| {
             if source_status(repo, input) != "available" {
                 bail!("{}", source_status(repo, input));
             }
+            crate::cmd::checks::prepare_warm_copy(ctx, repo, &input.state, &input.layers, dir);
             let env = if matches!(&input.subject, crate::model::Subject::View(_)) {
                 vec![("LAYR_TRY_VIEW".into(), input.subject.id().to_owned())]
             } else {

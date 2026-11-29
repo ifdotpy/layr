@@ -1333,7 +1333,9 @@ fn run_check_in(
     // The check runs outside the store lock on this state: a free step must not remove it meanwhile.
     let _pin = repo.pin(&[state])?;
     let layers = view.map(|v| v.layers.as_slice()).unwrap_or(&[]);
-    with_try_copy(ctx, repo, state, layers, keep, false, |dir| {
+    // The copy starts warm, as an automatic check does (`checks::prepare_copy`).
+    with_try_copy(ctx, repo, state, layers, keep, true, |dir| {
+        super::checks::prepare_warm_copy(ctx, repo, state, layers, dir);
         if !quiet {
             eprintln!("layr: running '{command}' in {} (state {})", dir.display(), ids::short(state));
         }
