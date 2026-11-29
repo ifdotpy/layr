@@ -72,5 +72,11 @@ cd $P/a
 out=$(l save --overlays)
 has "save --overlays makes the overlay again" ".layr-retest: overlay" "$out"
 eq "line a shows the new cache" "cache" "$(state_of)"
+# The key manager who removed it made it again: the authority of the name moves to the new overlay. Before, every
+# read of the overlay authority failed with "conflicting overlay creator", also the fetch of every other machine
+# (2026-11-29).
+out=$(l overlay managers "$name" 2>&1); code=$?
+eq "the new overlay has its key manager" 0 "$code"
+no "and no creator conflict" grep -q "conflicting overlay creator" <<<"$out"
 
 finish

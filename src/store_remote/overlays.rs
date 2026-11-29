@@ -226,6 +226,11 @@ fn published_objects(
             ));
             continue;
         }
+        // A key of an earlier overlay of this name, which a key manager removed and created again: the store keeps
+        // the old keys, and they named "conflicting overlay identities" (2026-11-29).
+        if authority.overlay.as_ref().is_some_and(|id| *id != next.key.overlay) {
+            continue;
+        }
         if let Some(old) = found.get(&next.key.name) {
             if old.key.overlay != next.key.overlay {
                 bail!("conflicting overlay identities for {}", next.key.name);

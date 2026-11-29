@@ -21,6 +21,10 @@ fn verify(line: &str, key: &VerifyingKey) -> Result<Record> {
 pub struct Authority {
     pub machines: BTreeSet<String>,
     pub previous: Option<String>,
+    /// The id of the overlay that holds the name now: a key manager may create a removed name again, and the keys
+    /// of the earlier overlay of that name then do not count.
+    #[serde(default)]
+    pub overlay: Option<String>,
     retained: BTreeMap<String, String>,
     changes: BTreeMap<String, String>,
 }
@@ -106,15 +110,25 @@ fn fold(parent: &str, mut records: Vec<Record>, keys: &BTreeMap<String, Verifyin
     records.sort_by(|a, b| (a.time, &a.machine, a.seq).cmp(&(b.time, &b.machine, b.seq)));
     let mut authorities = BTreeMap::new();
     let mut ids = BTreeMap::new();
+    let mut superseded = BTreeSet::new();
     let mut pending = Vec::new();
     for record in records {
         if record.op == "overlay.create" {
             let name = record.data["name"].as_str().context("overlay creation has no name")?;
             crate::validation::check_name("overlay", name)?;
-            if authorities.contains_key(name) {
-                bail!("conflicting overlay creator for {name}");
-            }
             let id = record.data["config"][format!("overlay.{name}")]["id"].as_str().map(str::to_owned);
+            // A key manager of the name may create it again (`layr overlay remove`, then a new cache of that name):
+            // the new overlay holds the name from then on. Any other second creator is a conflict. Before, a cache
+            // that a build made again after its removal stopped the fetch of every machine (2026-11-29).
+            if let Some(old) = authorities.get(name) {
+                let old: &Authority = old;
+                if !old.machines.contains(&record.machine) || ids.get(name) == Some(&id) {
+                    bail!("conflicting overlay creator for {name}");
+                }
+                if let Some(Some(old_id)) = ids.get(name) {
+                    superseded.insert((name.to_string(), old_id.clone()));
+                }
+            }
             let creator = if let Some(origin) = record.data["hidden_origin"].as_str() {
                 let origin_record = parse(origin)?;
                 let key = keys.get(&origin_record.machine).context("overlay origin signer is not trusted")?;
@@ -132,12 +146,13 @@ fn fold(parent: &str, mut records: Vec<Record>, keys: &BTreeMap<String, Verifyin
             } else {
                 record.machine.clone()
             };
-            ids.insert(name.to_string(), id);
+            ids.insert(name.to_string(), id.clone());
             authorities.insert(
                 name.to_string(),
                 Authority {
                     machines: BTreeSet::from([creator]),
                     previous: None,
+                    overlay: id,
                     retained: BTreeMap::new(),
                     changes: BTreeMap::new(),
                 },
@@ -164,6 +179,8 @@ fn fold(parent: &str, mut records: Vec<Record>, keys: &BTreeMap<String, Verifyin
             pending.push((change, signed.to_string(), data));
         }
     }
+    // The manager history of an overlay whose name a later overlay took does not count any more.
+    pending.retain(|(_, _, change): &(Record, String, Change)| !superseded.contains(&(change.name.clone(), change.overlay.clone())));
     // The signed previous-record link gives the causal order, regardless of machine clocks.
     while !pending.is_empty() {
         let position = pending
@@ -320,6 +337,56 @@ mod tests {
         let forged = record("overlay.readers", &overlay, &b, serde_json::json!({"config":{"access":{}}}), 1);
         own.push(sign(&forged, &kb).unwrap());
         assert!(from_overlay_lines(&parent, &overlay, &own, &keys).is_err());
+    }
+
+    #[test]
+    fn a_key_manager_creates_a_removed_name_again_and_no_one_else_does() {
+        // 2026-11-29: a cache that a build made again after `layr overlay remove` stopped the fetch of every machine.
+        let (parent, old, new, a, b) = (id(), id(), id(), id(), id());
+        let ka = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        let kb = ed25519_dalek::SigningKey::from_bytes(&[2; 32]);
+        let keys = BTreeMap::from([(a.clone(), ka.verifying_key()), (b.clone(), kb.verifying_key())]);
+        let create = |overlay: &str, machine: &str, seq| {
+            record(
+                "overlay.create",
+                &parent,
+                machine,
+                serde_json::json!({"name":"target.mac","config":{"overlay.target.mac":{"id":overlay}}}),
+                seq,
+            )
+        };
+        let first = sign(&create(&old, &a, 1), &ka).unwrap();
+        let again = sign(&create(&new, &a, 5), &ka).unwrap();
+        let authorities = from_lines(&parent, &[first.clone(), again.clone()], &keys).unwrap();
+        assert_eq!(authorities["target.mac"].overlay.as_deref(), Some(new.as_str()));
+        assert_eq!(authorities["target.mac"].machines, BTreeSet::from([a.clone()]));
+        // The manager history of the earlier overlay does not count for the new one.
+        let change = record(
+            "overlay.managers",
+            &old,
+            &a,
+            serde_json::to_value(Change {
+                parent: parent.clone(),
+                overlay: old.clone(),
+                name: "target.mac".into(),
+                machines: BTreeSet::from([a.clone(), b.clone()]),
+                previous: None,
+                retained: BTreeMap::new(),
+            })
+            .unwrap(),
+            2,
+        );
+        let mut proof = record("overlay.authority", &parent, &a, serde_json::json!({"name":"target.mac"}), 3);
+        proof.data["authority"] = serde_json::Value::String(sign(&change, &ka).unwrap());
+        let lines = [first.clone(), sign(&proof, &ka).unwrap(), again.clone()];
+        let authorities = from_lines(&parent, &lines, &keys).unwrap();
+        assert_eq!(authorities["target.mac"].machines, BTreeSet::from([a.clone()]));
+        assert_eq!(authorities["target.mac"].overlay.as_deref(), Some(new.as_str()));
+        // Another machine may not take the name, and one overlay is not created twice.
+        let other = sign(&create(&new, &b, 5), &kb).unwrap();
+        assert!(from_lines(&parent, &[first.clone(), other], &keys).is_err());
+        let twice = sign(&create(&old, &a, 5), &ka).unwrap();
+        assert!(from_lines(&parent, &[first, twice], &keys).is_err());
     }
 
     #[test]
