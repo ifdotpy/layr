@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.58.3](https://github.com/ifdotpy/layr/compare/v0.58.2...v0.58.3) (2026-11-29)
+
+
+### Bug Fixes
+
+* **remote:** show an untrusted machine as untrusted in remote list
+* **pkg:** give Layr.app the layr version
+
+
+## [0.58.2](https://github.com/ifdotpy/layr/compare/v0.58.1...v0.58.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **try:** Start a try check, a merge check and a probe with the warm caches of the state or view
+
 ## [0.58.2](https://github.com/ifdotpy/layr/compare/v0.58.1...v0.58.2) (2026-11-29)
 
 
