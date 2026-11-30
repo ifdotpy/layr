@@ -14,4 +14,9 @@ cargo build --locked --offline
 step "unit tests" cargo test --locked --offline
 export LAYR="$PWD/target/debug/layr"
 step "shell tests" bash tests/run.sh
+# Fast lines (LayrFS on Linux) need the feature layrfs-fuse and a root daemon of their own: they ran on a developer
+# machine only, and no check saw a change break them (2026-11-29). The build after the shell tests: it replaces
+# target/debug/layr, which they used.
+step "fast line build" cargo build --locked --offline --features layrfs-fuse
+step "fast line tests" bash tools/checks/fast-lines.sh target/debug/layr
 finish_steps
