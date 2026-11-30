@@ -14,6 +14,19 @@ layr config line.kind fast          # the default of the project
 With `line.kind fast`, a line that cannot be fast (see Requirements) is made classic, with a note.
 `--fast` fails with the reason instead.
 
+## Convert a classic line
+
+```sh
+layr line convert main --fast       # run it outside the line's folder
+```
+
+The line keeps its folder path and its id, so follow settings, queue entries and records stay.
+The line must have no unsaved changes: save or park them first. The cache folders (`target`)
+move into the cache root of the fast line, so builds stay warm. Ignored files that are not caches
+(a local `.env`) are copied into the mount. The old folder goes to the trash. macOS only for now.
+A shell or program that had its current folder in the line keeps the old folder: `cd` into it
+again.
+
 ## Requirements
 
 - States with objects: `layr migrate` once per project. An overlay project has no fast lines.

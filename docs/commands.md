@@ -195,6 +195,9 @@ keeps `lines/<old>`; a rename back to `<old>` makes it the default folder again.
 folder and the `line move` command that frees the name. `line rename <line> <old>` of another line
 refuses too, so two lines never share one folder. A line of another machine with that name has no
 folder here until the kept folder moves.
+`line convert <line> --fast` makes a classic line a fast line at the same folder, with the same
+id (macOS; [fast-lines.md](fast-lines.md#convert-a-classic-line)).
+
 `line move <line> <path>` keeps the working folder of a line at `<path>`, outside the store, for
 example `~/Projects/app` as the real folder of the line `main`. `line move <line>` without a path
 moves it back to `lines/<name>`, also from a folder that `line rename` kept. The path must not exist, its parent must exist and be writable

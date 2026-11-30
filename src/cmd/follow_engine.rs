@@ -322,6 +322,10 @@ impl<'a> Repo<'a> {
         args.values.insert("--expect".into(), vec![fetched.clone()]);
         args.flags.insert("-q".into(), 1);
         args.flags.insert(mergecmd::REFUSE_CONFLICTS.into(), 1);
+        // The status above read the shadow of a fast line; the merge takes the line lock, which
+        // comes before the shadow (`views::release_shadow`): a command that holds the line lock and
+        // waits for the shadow would wait for this pass forever.
+        crate::views::release_shadow(&self.p, &line.id);
         let code = mergecmd::merge_rev(ctx, self, line, if is_store { &fetched } else { &rb }, &args)?;
         if code != 0 {
             bail!("merge of {rb} left conflicts");
@@ -436,6 +440,8 @@ impl<'a> Repo<'a> {
     ) -> Result<(Vec<(String, String)>, Option<String>)> {
         // Cache saves wait for this build, while ordinary head saves can trigger a retry.
         let _cache_lock = self.cache_build_lock(line)?;
+        // The line lock comes before the shadow of a fast line (`views::release_shadow`).
+        crate::views::release_shadow(&self.p, &line.id);
         let preparation_lock = self.line_lock(line)?;
         let line = &self.line(&line.id)?;
         // A crash at any later step must leave a followed line due for another build.
@@ -477,6 +483,9 @@ impl<'a> Repo<'a> {
         // build runs once here, so the lines from this line start warm (docs/follow.md).
         // Cache transfer is complete. Allow a head save during the build and check it again.
         if warm {
+            // The shadow of a fast line goes before its line lock (`views::release_shadow`): the
+            // build takes minutes, and every command on the line reads the shadow.
+            crate::views::release_shadow(&self.p, &line.id);
             drop(preparation_lock);
         }
         let mut paused = false;
@@ -668,6 +677,11 @@ fn with_repo<T>(root: &Path, caller: &Caller, cwd: PathBuf, name: &str, f: impl 
         captures: Default::default(),
         out: std::cell::RefCell::new(Box::new(std::io::sink())),
     };
+    // One scope per call, as `cmd::run` gives a command: the shadows of fast lines that the pass
+    // locked are free at its end. A tick runs no `cmd::run`: without the scope, the shadow of one
+    // line stayed locked while the tick ran the passes of all other lines.
+    #[cfg(target_os = "macos")]
+    let _fast = crate::views::CommandScope::enter();
     let repo = Repo::open(&ctx, name)?;
     f(&repo, &ctx)
 }

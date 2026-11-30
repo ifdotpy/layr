@@ -523,6 +523,13 @@ impl Repo<'_> {
         if crate::views::of(self, line).is_some() {
             return Ok(true);
         }
+        // A fast line that this command holds unmounted (`line delete` unmounts it first): its
+        // path is an empty mount point, and its cache links are in the upper folder. A cache step
+        // here would find no link and write into the mount point.
+        #[cfg(target_os = "macos")]
+        if crate::views::fast_of(self, line).is_some() && !crate::views::is_mounted(&self.working(line)) {
+            return Ok(true);
+        }
         let paths = {
             let _phase = crate::store::SavePreparation::new(&self.p);
             recover_cache_replacements(&self.working(line))?;

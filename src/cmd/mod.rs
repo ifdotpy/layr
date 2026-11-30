@@ -341,7 +341,8 @@ Work in a line:
 Read history:
    log, show, blame, grep, ls-files, rev-parse, merge-base
 Lines and states:
-   line new <name> [<rev>] [--count N], line list, line delete, line rename, line move <line> [<path>]
+   line new <name> [<rev>] [--count N], line list, line delete, line rename, line move <line> [<path>],
+   line convert <line> --fast
    save -m <message> [-a] [--amend] [--to <ancestor>]
    save [--note <text>] [--all-lines] [--running] [--force] [--overlays [--folder <path>]] [--keep <name>]
    keep [list [--json] | drop <name>... | drop --all]

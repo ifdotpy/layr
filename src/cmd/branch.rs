@@ -34,12 +34,15 @@ fn line_json(repo: &crate::repo::Repo, line: &crate::model::Line) -> serde_json:
 }
 
 pub fn line(ctx: &Ctx, args: &[String]) -> Result<i32> {
-    let (sub, rest) = args.split_first().ok_or_else(|| exit(2, "usage: layr line new/list/delete/rename/move"))?;
+    let (sub, rest) = args.split_first().ok_or_else(|| exit(2, "usage: layr line new/list/delete/rename/move/show/convert"))?;
     if sub == "move" {
         return line_move(ctx, rest);
     }
     if sub == "show" {
         return crate::cmd::view_ops::show(ctx, rest);
+    }
+    if sub == "convert" {
+        return line_convert(ctx, rest);
     }
     if sub == "target" {
         return Err(exit(
@@ -48,7 +51,7 @@ pub fn line(ctx: &Ctx, args: &[String]) -> Result<i32> {
         ));
     }
     if !matches!(sub.as_str(), "new" | "list" | "delete" | "rename") {
-        return Err(exit(2, "usage: layr line new/list/delete/rename/move/show"));
+        return Err(exit(2, "usage: layr line new/list/delete/rename/move/show/convert"));
     }
     line_command(ctx, rest, sub)
 }
@@ -129,6 +132,34 @@ pub(crate) fn move_target(ctx: &Ctx, repo: &crate::repo::Repo, from: &std::path:
 
 /// `layr line move <line> [<path>]`: keep the working folder of a line at `<path>` (outside the
 /// store, same file system), or back in the store without a path. Only this machine knows the path.
+/// `layr line convert <line> --fast`: a classic line becomes a fast line at the same folder, with
+/// the same id (docs/fast-lines.md).
+fn line_convert(ctx: &Ctx, args: &[String]) -> Result<i32> {
+    const USAGE: &str = "usage: layr line convert <line> --fast";
+    let a = parse(&Spec::new().flag("--fast"), args)?;
+    if a.pos.len() != 1 || !a.has("--fast") {
+        return Err(exit(2, USAGE));
+    }
+    let h = here(ctx)?;
+    let repo = &h.repo;
+    let l = repo.line(&a.pos[0])?;
+    repo.authorize_line(ctx, &l, crate::repo::LineOp::Manage)?;
+    // The folder moves aside and a mount takes its path: a shell in it would keep the old folder.
+    if h.line.as_ref().is_some_and(|c| c.id == l.id) || ctx.cwd.starts_with(repo.working(&l)) {
+        return Err(exit(1, "error: run this command outside the line's folder: its folder becomes a mount"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::views::convert_to_fast(ctx, repo, &l).map_err(|e| exit(1, format!("error: {e:#}")))?;
+        outln!(ctx, "Line {} is fast now at {}", l.name, repo.working(&l).display());
+        Ok(0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(exit(1, format!("error: line convert works on macOS only for now; make a new line with 'layr line new <name> {} --fast'", l.name)))
+    }
+}
+
 fn line_move(ctx: &Ctx, args: &[String]) -> Result<i32> {
     let a = parse(&Spec::new(), args)?;
     if !(1..=2).contains(&a.pos.len()) {

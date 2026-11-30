@@ -21,7 +21,7 @@ fi
 mkdir -p "$T/parts"
 cp "$(dirname "$0")"/fast-parity.sh "$(dirname "$0")"/fast-parity-more.sh "$(dirname "$0")"/fast-sweep.sh \
     "$(dirname "$0")"/fast-upgrade.sh "$(dirname "$0")"/views-layrfs.sh "$(dirname "$0")"/fast-crash.sh \
-    "$(dirname "$0")"/fast-remount-macos.sh "$T/parts/"
+    "$(dirname "$0")"/fast-remount-macos.sh "$(dirname "$0")"/fast-convert-macos.sh "$T/parts/"
 chmod -R a+rX "$T/parts"
 
 part() { # part <name> <command...>: passes when the command exits 0 and prints a PASS line
@@ -59,6 +59,7 @@ if [ "$(uname -s)" = Darwin ]; then
     part "fast lines match classic lines" bash "$T/parts/fast-parity.sh"
     part "fast lines match classic lines (remotes, caches, checks, queue)" bash "$T/parts/fast-parity-more.sh"
     part "a fast line comes back after its mount is gone" bash "$T/parts/fast-remount-macos.sh"
+    part "a classic line becomes a fast line" bash "$T/parts/fast-convert-macos.sh"
     finish
     exit $?
 fi

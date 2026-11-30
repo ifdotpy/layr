@@ -896,6 +896,266 @@ fn create_inner(ctx: &Ctx, repo: &Repo, name: &str, start: &str, owner: u32, fas
     Ok(line)
 }
 
+/// `layr line convert <line> --fast`: the classic folder of `line` becomes a fast line at the
+/// same path, with the same line id (follow settings, queue entries and records stay). The line
+/// must have no unsaved changes and show no overlays. Its caches move into the cache root of the
+/// fast line (a rename: the build output stays warm), and ignored files that are no cache are
+/// copied into the mount, as are the files that changed after the check. The old folder goes to
+/// the trash only when all of that worked.
+pub fn convert_to_fast(ctx: &Ctx, repo: &Repo, line: &Line) -> Result<()> {
+    if line.owner != ctx.caller.uid {
+        bail!("a fast line belongs to the user who makes it: line {} belongs to uid {}", line.name, line.owner);
+    }
+    let _lifecycle = lifecycle_lock(repo, line)?;
+    let _line_lock = repo.line_lock(line)?;
+    let l = live_line(repo, line)?;
+    if let Some(v) = of_line(&repo.p, &l.id) {
+        bail!("line {} is already {}", l.name, if v.fast { "fast" } else { "virtual" });
+    }
+    fast_available(repo, &l.head).map_err(|why| anyhow::anyhow!("cannot make a fast line: {why}"))?;
+    // The mount shows the head alone: the files of an overlay would go back to the shared ones.
+    if repo.is_stacked(&l)? {
+        bail!("line {} shows overlays; a fast line shows only its head", l.name);
+    }
+    let at = repo.working(&l);
+    if !at.is_dir() {
+        bail!("line {} has no working folder on this machine", l.name);
+    }
+    // A `.git` folder that layr did not make (`git init` in the line) holds local commits.
+    let git = at.join(".git");
+    if git.symlink_metadata().is_ok() && !crate::fs::host().namespace.managed(&git) {
+        bail!("line {} has its own .git folder ({}); move it out of the line first", l.name, git.display());
+    }
+    // A file that changes after this time is copied into the mount (an editor does not take the
+    // line lock). One second of margin for the time stamps of the file system.
+    let checked = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+    let unsaved = crate::cmd::branch::unsaved_paths(repo, &l)?;
+    if !unsaved.is_empty() {
+        let mut shown = unsaved.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        if unsaved.len() > 5 {
+            shown.push_str(&format!(", and {} more", unsaved.len() - 5));
+        }
+        bail!("line {} has unsaved changes in {} file(s): {shown}; save or park them first", l.name, unsaved.len());
+    }
+    // Test hook (tests/fast-convert-macos.sh): wait after the check, so a test can write.
+    if let Some(ms) = std::env::var("LAYR_TEST_CONVERT_PAUSE_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    let head = l.head.clone();
+    let lower = {
+        let _t = crate::trace::span("view lower tree");
+        repo.state_root(&head)?
+    };
+    // The cache folders, read before the folder moves aside.
+    let caches = repo.cache_candidates(&at)?;
+    let r = crate::fast_cache::ensure_root(repo, &l)?;
+    note_seed(&repo.p, &head);
+    let vdir = dir(&repo.p, &l.id);
+    let up = vdir.join("upper");
+    let aside = at.with_file_name(format!(".{}.classic-{}", l.name, ids::new_id()));
+    let made = (|| -> Result<()> {
+        std::fs::create_dir_all(&up)?;
+        std::fs::set_permissions(&vdir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&up, std::fs::Permissions::from_mode(0o700))?;
+        // LayrFS names entries by the inode numbers of both trees: one volume.
+        if std::fs::metadata(&lower)?.dev() != std::fs::metadata(&up)?.dev() {
+            bail!("the base tree {} and the project folder are on different volumes", lower.display());
+        }
+        if std::fs::metadata(&at)?.dev() != std::fs::metadata(&up)?.dev() {
+            bail!("the folder {} and the project folder are on different volumes", at.display());
+        }
+        write_conf(&vdir, &lower, ctx)
+    })();
+    if let Err(e) = made {
+        let _ = std::fs::remove_dir_all(&vdir);
+        return Err(e);
+    }
+    // Under the project lock: the line is still this one at this head, the folder moves aside,
+    // the mount takes its path, the view is written. A failure puts the classic folder back.
+    {
+        let _lock = repo.p.lock_maintenance()?;
+        let now = live_line(repo, &l)?;
+        if now.head != head || repo.working(&now) != at {
+            let _ = std::fs::remove_dir_all(&vdir);
+            bail!("line {} changed during the conversion; run it again", l.name);
+        }
+        let mounted = std::cell::Cell::new(false);
+        let swapped = (|| -> Result<()> {
+            std::fs::rename(&at, &aside).with_context(|| format!("move {} aside", at.display()))?;
+            std::fs::create_dir(&at)?;
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o700))?;
+            mount(&vdir, &at)?;
+            mounted.set(true);
+            write_view(
+                &repo.p,
+                &View { line: l.id.clone(), name: l.name.clone(), base: head.clone(), lower: lower.clone(), mounted: true, fast: true },
+            )
+        })();
+        if let Err(e) = swapped {
+            // The view folder backs the mount: it goes only once the mount is gone.
+            if mounted.get() {
+                if let Err(u) = unmount(&at) {
+                    let _ = std::fs::remove_file(vdir.join("view.json"));
+                    bail!(
+                        "{e:#}; the mount at {} stays busy ({u:#}): the classic folder is at {}. Stop the programs in the folder, unmount it, and move the classic folder back",
+                        at.display(),
+                        aside.display()
+                    );
+                }
+            }
+            if aside.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_dir(&at);
+                if let Err(back) = std::fs::rename(&aside, &at) {
+                    eprintln!("warning: the classic folder of line {} stays at {}: {back:#}", l.name, aside.display());
+                }
+            }
+            let _ = std::fs::remove_file(vdir.join("view.json"));
+            let _ = std::fs::remove_dir_all(&vdir);
+            return Err(e);
+        }
+    }
+    // The line is fast now. The steps below keep the local files: on a failure the old folder
+    // stays, with a warning that names it.
+    let (uid, gid) = repo.owner_ids(&l);
+    let mut linked = BTreeSet::new();
+    for p in &caches {
+        let moved = (|| -> Result<bool> {
+            let old = fsutil::safe_join(&aside, p)?;
+            if !old.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                return Ok(false);
+            }
+            let c = fsutil::safe_join(&r, p)?;
+            if c.symlink_metadata().is_ok() {
+                return Ok(false);
+            }
+            fsutil::make_parents(&r, p, Some((uid, gid)))?;
+            std::fs::rename(&old, &c).with_context(|| format!("move the cache {p} into {}", r.display()))?;
+            crate::fast_cache::link(&at, p, &c, uid, gid)?;
+            Ok(true)
+        })();
+        match moved {
+            Ok(true) => {
+                linked.insert(p.clone());
+            }
+            Ok(false) => {}
+            Err(e) => eprintln!("warning: the cache {p} of line {} starts cold: {e:#}", l.name),
+        }
+    }
+    // An empty cache for each other folder of `regenerable`, as for a new fast line.
+    for p in repo.p.config_strings("regenerable") {
+        if linked.contains(&p) || crate::repo::holds_files(&at, &p) {
+            continue;
+        }
+        let made = fsutil::safe_join(&r, &p).and_then(|c| {
+            crate::repo::make_cache(&r, &p, uid, gid)?;
+            crate::fast_cache::link(&at, &p, &c, uid, gid)
+        });
+        if let Err(e) = made {
+            eprintln!("warning: line {} has no cache {p}: {e:#}", l.name);
+        }
+    }
+    if let Err(e) = crate::gitbridge::make_git_folder(repo, &l, &head, &at) {
+        eprintln!("warning: line {} has no .git folder: {e:#}", l.name);
+    }
+    if let Err(e) = repo
+        .cache_candidates(&at)
+        .and_then(|folders| repo.relocate_caches(&l, &folders, &at, crate::cache_overlay::CacheAccess::Prepared))
+    {
+        eprintln!("warning: the caches of line {} start cold: {e:#}", l.name);
+    }
+    if let Err(e) = copy_extras(&aside, &lower, &at, &linked, checked, (uid, gid)) {
+        eprintln!("warning: some files of line {} stay only in {}: {e:#}", l.name, aside.display());
+        return Ok(());
+    }
+    fsutil::git_writable(&aside, true);
+    repo.p.trash(&aside)?;
+    Ok(())
+}
+
+/// The live line of `line`, by its name: a deleted line keeps its row, and a new line of the same
+/// name has the same folder.
+fn live_line(repo: &Repo, line: &Line) -> Result<Line> {
+    match repo.p.db.line_by_name(&line.name)? {
+        Some(l) if l.id == line.id => Ok(l),
+        _ => bail!("line {} ({}) is not a live line", line.name, line.id),
+    }
+}
+
+/// Bring the mount `to` in line with the old classic folder `old` whose files the tree `lower`
+/// has: copy the entries that `lower` does not have (ignored files), and the files and folders
+/// that changed after `since` (a write after the check for unsaved changes). Leaves out the `.git`
+/// folder and the caches that moved (`moved`).
+fn copy_extras(old: &Path, lower: &Path, to: &Path, moved: &BTreeSet<String>, since: std::time::SystemTime, own: (u32, u32)) -> Result<()> {
+    let skipped = |rel: &str| rel == ".git" || moved.iter().any(|s| rel == s || rel.starts_with(&format!("{s}/")));
+    let since = since.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let mut copy = Vec::new();
+    let mut changed_dirs = Vec::new();
+    fsutil::walk(old, "", &mut |rel, m| {
+        if skipped(rel) {
+            return Ok(false);
+        }
+        let lm = lower.join(rel).symlink_metadata().ok();
+        let changed = std::fs::symlink_metadata(old.join(rel)).is_ok_and(|o| o.ctime() >= since);
+        match lm {
+            None => copy.push(rel.to_string()),
+            Some(lm) if m.is_dir() && lm.is_dir() => {
+                if changed {
+                    changed_dirs.push(rel.to_string());
+                }
+            }
+            Some(_) if changed => copy.push(rel.to_string()),
+            Some(_) => {}
+        }
+        Ok(m.is_dir())
+    })?;
+    // A changed folder at the top: the walk gives no entry for it.
+    if std::fs::symlink_metadata(old).is_ok_and(|o| o.ctime() >= since) {
+        changed_dirs.push(String::new());
+    }
+    for rel in copy {
+        let src = old.join(&rel);
+        let m = std::fs::symlink_metadata(&src)?;
+        let dst = fsutil::safe_join(to, &rel)?;
+        if m.is_dir() {
+            match std::fs::symlink_metadata(&dst) {
+                Ok(d) if d.is_dir() => {}
+                Ok(_) => {
+                    std::fs::remove_file(&dst)?;
+                    std::fs::create_dir(&dst)?;
+                }
+                Err(_) => std::fs::create_dir(&dst)?,
+            }
+            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(m.mode() & 0o7777))?;
+            fsutil::chown_nofollow(&dst, own.0, own.1)?;
+        } else {
+            match std::fs::symlink_metadata(&dst) {
+                Ok(d) if d.is_dir() => std::fs::remove_dir_all(&dst)?,
+                Ok(_) => std::fs::remove_file(&dst)?,
+                Err(_) => {}
+            }
+            fsutil::copy_entry(old, &rel, to, &rel, Some(own))?;
+        }
+    }
+    // An entry that was removed after the check: its folder changed, and the tree still has it.
+    for rel in changed_dirs {
+        let Ok(rd) = std::fs::read_dir(if rel.is_empty() { lower.to_path_buf() } else { lower.join(&rel) }) else { continue };
+        for e in rd.flatten() {
+            let Ok(name) = e.file_name().into_string() else { continue };
+            let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            if skipped(&child) || old.join(&child).symlink_metadata().is_ok() {
+                continue;
+            }
+            let dst = fsutil::safe_join(to, &child)?;
+            match std::fs::symlink_metadata(&dst) {
+                Ok(d) if d.is_dir() => std::fs::remove_dir_all(&dst)?,
+                Ok(_) => std::fs::remove_file(&dst)?,
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Removes the quarantine mark that the sandbox of the LayrFS extension puts on the files it
 /// makes. The mount hides it; a saved state must not keep it.
 pub(crate) fn strip_quarantine(up: &Path, paths: &BTreeSet<String>) {

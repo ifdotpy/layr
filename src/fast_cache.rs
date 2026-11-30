@@ -245,8 +245,13 @@ pub fn settle(repo: &Repo, line: &Line, plain: &[String], candidates: &[String])
 /// Free the place of the cache tree `c` of `p` for a new tree: a link elsewhere in the line (a
 /// moved link) keeps the old tree, which moves aside and the link with it; else it goes.
 pub fn free_tree(repo: &Repo, line: &Line, w: &Path, c: &Path) -> Result<()> {
-    let moved: Vec<String> =
-        crate::views::cache_links(repo, line)?.into_iter().filter(|(_, t)| t == c).map(|(rel, _)| rel).collect();
+    // The link at the tree's own path is no moved link: the caller links that path again.
+    let own = c.strip_prefix(root(&repo.p, &line.id)).ok().and_then(|r| r.to_str()).map(str::to_owned);
+    let moved: Vec<String> = crate::views::cache_links(repo, line)?
+        .into_iter()
+        .filter(|(rel, t)| t == c && own.as_deref() != Some(rel.as_str()))
+        .map(|(rel, _)| rel)
+        .collect();
     if moved.is_empty() {
         return repo.p.trash(c);
     }
