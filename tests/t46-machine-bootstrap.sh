@@ -66,6 +66,8 @@ class Gateway(http.server.BaseHTTPRequestHandler):
  def do_PUT(self): self.dispatch()
  def dispatch(self):
   try: self.api()
+  # A client that went away (layr wait closes its request at its deadline) breaks no rule of the routes.
+  except (BrokenPipeError,ConnectionResetError,ssl.SSLEOFError): pass
   except Exception as error:
    errors.append(type(error).__name__);self.reply(500,{})
  def api(self):
