@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.60.0](https://github.com/ifdotpy/layr/compare/v0.59.0...v0.60.0) (2026-11-30)
+
+
+### Features
+
+* **line:** convert a classic line to a fast line
+
+
+## [0.59.0](https://github.com/ifdotpy/layr/compare/v0.58.4...v0.59.0) (2026-11-30)
+
+
+### Features
+
+* **cache:** push cold caches from the object store and bound local cache storage
+
 ## [0.58.4](https://github.com/ifdotpy/layr/compare/v0.58.3...v0.58.4) (2026-11-29)
 
 
