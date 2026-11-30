@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.60.1](https://github.com/ifdotpy/layr/compare/v0.60.0...v0.60.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **wait:** open the read identity before the events of a private project
+
+
+## [0.60.0](https://github.com/ifdotpy/layr/compare/v0.59.0...v0.60.0) (2026-11-30)
+
+
+### Features
+
+* **line:** convert a classic line to a fast line
+
 ## [0.60.0](https://github.com/ifdotpy/layr/compare/v0.59.0...v0.60.0) (2026-11-30)
 
 
