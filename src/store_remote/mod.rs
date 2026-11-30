@@ -1010,8 +1010,12 @@ impl Store {
     /// both record logs whole after each new record segment to check the epoch, and each on-change job starts a wait
     /// after each event: the waits of three machines read about 231 MB each time and the gateway ran out of memory
     /// every 22 minutes (2026-11-26). The job that the wait starts connects in full.
+    /// Connect for `layr wait`. A store that is not public answers events only to a read proof, and the proof
+    /// needs the identity of this machine (its slot, the person key or the paper key): without it the events
+    /// went out with no proof, and the gateway answered 404 for a Private project (layr-cloud, 2026-11-30).
+    /// A public store still answers a guest.
     pub(crate) fn prepare_events(&mut self, ctx: &Ctx) -> Result<()> {
-        self.connect_transport(ctx)
+        self.request_identity(ctx).map(|_| ())
     }
 
     pub(crate) fn backend(&self) -> &Backend {

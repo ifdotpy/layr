@@ -93,6 +93,11 @@ class Gateway(http.server.BaseHTTPRequestHandler):
   # The grant permits only the exact discovery namespace, never encrypted data.
   if kind=='P-grant' and discovery(self.command,self.path):
    self.reply(200,object_page('keys/',urllib.parse.parse_qs(parsed.query)));return
+  # Project events answer only a read proof; without one the gateway names no project (404), as for layr-cloud.
+  if self.command=='GET' and action=='events':
+   if kind!='read': self.reply(404,{'error':'no such project'});return
+   assert set(urllib.parse.parse_qs(parsed.query))<= {'wait','after'}
+   self.reply(200,{'project':'project','events':[],'cursor':'1.2.3'});return
   if self.command=='PUT' and action.startswith('objects/') and kind=='P-grant':
    name=action[len('objects/'):];assert '..' not in pathlib.PurePosixPath(name).parts
    assert name.startswith(('records/','states/','index/'))
@@ -129,6 +134,10 @@ try:
  check(any(path=='/v1/p/project/objects/slots/paper.age' and kind=='read' for _,path,kind in requests),'machine reads the exact paper slot only through the read proof')
  sync=dict(valid,LAYR_PROJECT='copy');run(['fetch','origin','-q'],sync)
  check(restored.read_text()=='private machine bootstrap\n','the same machine synchronizes the hidden project with its grant')
+ before_wait=len(requests)
+ waited=run(['wait','origin','--timeout','1'],sync,False)
+ check(waited.returncode in (0,1) and '404' not in waited.stderr,'layr wait of a private project answers instead of failing: '+waited.stderr.strip()[-200:])
+ check(any(urllib.parse.urlsplit(path).path=='/v1/p/project/events' and kind=='read' for _,path,kind in requests[before_wait:]),'layr wait asks for the events of a private project with a read proof')
  before_push=len(requests)
  run(['push','origin','-q'],sync)
  push_requests=requests[before_push:]
