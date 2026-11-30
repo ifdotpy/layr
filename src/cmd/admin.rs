@@ -1444,13 +1444,35 @@ fn check(ctx: &Ctx, repo: &Repo, quiet: bool) -> Result<i32> {
         let bytes = states_bytes(repo, &c.freed);
         outln!(ctx, "leaks: {} state(s), {} would be freed by `layr gc --repair`", c.freed.len(), human_size(bytes));
     }
-    if c.clean() {
+    let removed = removed_overlays_left(repo)?;
+    for (name, count, bytes) in &removed {
+        outln!(ctx, "removed overlay {name}: {count} state(s), {} would be freed by `layr gc --repair`", human_size(*bytes));
+    }
+    if c.clean() && removed.is_empty() {
         if !quiet {
             outln!(ctx, "owners ok");
         }
         return Ok(0);
     }
     Ok(1)
+}
+
+/// The cache overlays that `overlay remove` removed and whose states are still on this machine: `gc --repair`
+/// frees all of them but the empty first state. The check named none of them, so `gc` reported "owners ok"
+/// while 2.6 GB of a removed overlay stayed (2026-11-15).
+fn removed_overlays_left(repo: &Repo) -> Result<Vec<(String, usize, u64)>> {
+    let mut out = Vec::new();
+    for (name, root) in repo.removed_overlays()? {
+        if !repo.p.store.project_dir(&format!("{}%{name}", repo.p.name))?.exists() {
+            continue;
+        }
+        let orepo = repo.overlay_repo(&name)?;
+        let left: Vec<String> = orepo.p.db.present_states()?.into_iter().map(|(id, _)| id).filter(|id| *id != root).collect();
+        if !left.is_empty() {
+            out.push((name, left.len(), states_bytes(&orepo, &left)));
+        }
+    }
+    Ok(out)
 }
 
 /// What eviction (`gc.evict on`) took from this machine: states of the project, cache states of its

@@ -23,6 +23,8 @@ mkdir -p other
 printf removed > other/result
 l save --overlays -q || exit 1
 l overlay remove "$(overlay other)" >/dev/null || exit 1
+# Its states wait for `gc --repair` (a plain gc reports them), so the garbage check at the end stays clean.
+l gc --repair -q >/dev/null
 l overlay use private >/dev/null || exit 1
 # A replica can know a public overlay descriptor before receiving its project.
 python3 - "$LAYR_ROOT/projects/p/meta/db/layr.sqlite" <<'PYFIXTURE'

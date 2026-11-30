@@ -656,6 +656,8 @@ versioned overlay is refused: its files are history.
 - A new `save --caches` of the folder makes a new overlay of that name.
 - The states of the removed overlay are freed by the next `layr gc --repair`, as the states of a deleted
   line are. No line keeps them, so gc deletes all of them except the empty first state. Until gc runs, `layr undo` can restore the overlay.
+  A plain `layr gc` names each removed overlay that still holds states, with the bytes that
+  `gc --repair` frees, and exits 1, as for other leaks.
 - A plain folder that stays `regenerable` in a line becomes a cache again at the line's next
   snapshot, as any regenerable folder does. To keep it plain, remove `regenerable` from
   `.layrattributes` or from the machine setting first.

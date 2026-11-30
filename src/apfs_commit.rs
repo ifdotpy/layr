@@ -732,6 +732,34 @@ mod tests {
         Ok(())
     }
 
+    /// A save holds the project lock while its APFS commit is live. The overlay fetch of `follow` opens the
+    /// parent project for its records at that time; with `Project::open` it waited for that lock while the save
+    /// waited for the overlay's lock: three commands stood still on 2026-11-15. `open_records` must not wait.
+    #[test]
+    #[ignore = "requires a case-sensitive APFS test volume"]
+    fn records_open_during_a_live_commit_without_waiting_for_the_lock() -> Result<()> {
+        let s = Sandbox::new();
+        let root = s.0.join("store");
+        let store = Store::open(&root)?;
+        let p = Project::create(&store, "p", &actor(), serde_json::json!({}))?;
+        let line = ids::new_id();
+        stage(&p, &line)?;
+        let pc = PendingCommit::prepare(&p, &line)?;
+        assert!(pending(&p)?, "the commit is live");
+        let lock = p.lock_maintenance()?;
+        let (sent, got) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let opened = Store::open(&root).and_then(|other| Project::open_records(&other, "p").map(|_| ()));
+            let _ = sent.send(opened.map_err(|e| format!("{e:#}")));
+        });
+        let answer = got.recv_timeout(std::time::Duration::from_secs(10));
+        assert!(matches!(answer, Ok(Ok(()))), "open_records waited for the lock of the live commit: {answer:?}");
+        drop(lock);
+        reader.join().unwrap();
+        drop(pc);
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires a case-sensitive APFS test volume"]
     fn publication_reservation_defers_live_and_committed_recovery() -> Result<()> {

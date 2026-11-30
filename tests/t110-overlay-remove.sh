@@ -62,10 +62,16 @@ eq "remove names no overlay of the folder any more" "" "$(cd $P/a && name_of)"
 l line new fresh main >/dev/null
 eq "a new line has no cache folder" "" "$(ls $P/fresh/.layr-retest 2>/dev/null)"
 
-# 6. The states of the removed overlay are freed by gc --repair; only its empty first state stays.
+# 6. The states of the removed overlay are freed by a plain gc (a user's gc and fsck saw nothing to free and
+# 2.6 GB stayed, 2026-11-15); only its empty first state stays, and fsck finds no leftover.
 ok "the overlay had states to free" test "$states_before" -gt 1
+out=$(l gc 2>&1); rc=$?
+eq "gc reports the states that the removed overlay left (exit 1)" "1" "$rc"
+has "gc names the removed overlay and what --repair frees" "removed overlay $name: " "$out"
+has "the report points at gc --repair" "would be freed by \`layr gc --repair\`" "$out"
 l gc --repair -q >/dev/null
 eq "gc frees the states of the removed overlay" "1" "$(ls "$O/$name/states" | wc -l | tr -d ' ')"
+no "gc reports nothing of the overlay after the repair" grep -q "removed overlay" <<<"$(l gc 2>&1)"
 
 # 7. A new save --overlays of the folder makes a cache overlay again.
 cd $P/a
