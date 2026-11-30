@@ -54,6 +54,19 @@ impl Db {
         Ok(rows)
     }
 
+    /// The states that the byte limit of cache storage may drop here (`cache_limit`), with their time: not freed, and
+    /// no owner of unsaved work (`auto`, `park`), no `keep`, no reader pin and no removal in flight. The final cache of
+    /// a deleted line (`deleted`) may go: an undelete starts that folder cold. The caller checks that the state is here.
+    pub fn cache_limit_candidates(&self) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.id, s.time FROM states s WHERE s.deleted=0
+                 AND NOT EXISTS (SELECT 1 FROM owners o WHERE o.state=s.id
+                    AND o.kind IN ('auto','park','pin','keep','drop'))",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn cache_eviction_candidates(&self) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT s.id FROM states s WHERE s.present=1 AND s.deleted=0

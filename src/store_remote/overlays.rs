@@ -546,7 +546,7 @@ pub(super) fn push(store: &Store, ctx: &Ctx, repo: &Repo, opts: &Options, report
                 let Some(kept_old) = &kept_old else {
                     bail!("overlay {name}: the key changed while the push ran; run the push again");
                 };
-                if let Some(gone) = kept_old.iter().find(|id| !orepo.p.has_state(id)) {
+                if let Some(gone) = kept_old.iter().find(|id| !state_here(&orepo, id)) {
                     bail!(
                         "overlay {name}: kept cache state {} went from this machine before the key change; run the push again",
                         crate::ids::short(gone)
@@ -855,14 +855,22 @@ fn kept_here(store: &Store, repo: &Repo, orepo: &Repo, name: &str, old: &Publish
     // fetched each one first: 44 states of target.macos-aarch64 were about 200 GB, more than the disk of the Mac had
     // free, and one state of target.linux-x86_64 named a chunk that no pack held. Both keys never changed, and the
     // caches of those platforms were not saved again (2026-11-28).
-    let away = in_old.iter().filter(|id| !orepo.p.has_state(id)).count();
+    // A kept cache that is here only as objects goes into the new epoch: the push reads its files from the object
+    // store and builds no folder (`sync_local::Local::open`).
+    let away = in_old.iter().filter(|id| !state_here(orepo, id)).count();
     if away > 0 {
         eprintln!(
             "warning: overlay {name}: {away} kept cache state(s) are not on this machine; the key change leaves them out"
         );
-        in_old.retain(|id| orepo.p.has_state(id));
+        in_old.retain(|id| state_here(orepo, id));
     }
     Ok(in_old)
+}
+
+/// Whether a push can read the cache state `id` of `orepo` here: its folder, or its tree and times table in the
+/// object store. A read error counts as not here.
+fn state_here(orepo: &Repo, id: &str) -> bool {
+    orepo.p.has_state(id) || crate::objstore::verified(&orepo.p, id).is_ok_and(|found| found.is_some())
 }
 
 /// The key that the next push of the overlay `orepo` builds on: the newest of the key that the store publishes

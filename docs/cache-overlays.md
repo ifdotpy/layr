@@ -90,10 +90,11 @@ of it; "Built today" below says how the code still differs.
   base and the `target.linux-x86_64` overlay.
 - Storage: cache overlays go into v2 objects ([objects](objects.md)) like any overlay. A state
   record names one tree and one times table per overlay.
-- Space: layered storage and the cleanup of old layers (`history=last`) save space. No size cap
-  applies to a cache: it takes the space that it needs. The setting `gc lru:<size>` and its option
-  `--gc` were removed on 2026-11-15 (owner decision); the prune adapter (section 18) removes what a
-  build no longer needs.
+- Space: layered storage and the cleanup of old layers (`history=last`) save space. A single cache
+  takes the space that it needs. The setting `gc lru:<size>` and its option `--gc` were removed on
+  2026-11-15 (owner decision); the prune adapter (section 18) removes what a build no longer needs.
+  Since 2026-11-29 the local copies of all caches of a project share one byte limit,
+  `cache.local-limit` (default 50 GiB, section 24): the caches used longest ago go first.
 
 Built today:
 
@@ -995,10 +996,79 @@ complete. A command that a full disk or a signal stopped left that folder with t
   before it pushes the overlays.
 - A folder of an older layr (`.layr-apfs-<id>`, `.layr-fs-<id>`, no lock) goes after 24 hours.
 
-Left for later:
+### A push reads the objects
 
-- A push still builds a tree of a cache state that is not here as a folder, and reads it; for cold blobs that tree
-  is a full copy. Streaming the chunks from the object store to the remote needs no tree.
-- The size bound of a cache on one machine is `history=last` per line, `gc=lru:<size>` for the folders of lines
-  (section 12) and `gc.evict` for pushed states (section 7). The object store of a cache overlay has no byte limit
-  of its own.
+A push of a state that is here only as objects (no state folder: gc retired it, or `layr migrate`) reads its files
+from the object store as it sends them (`sync_local::Local::open`, `store_remote::writer::Root::Objects`). It builds
+no tree on disk. Before, it built the state folder first (`objstore::build_state`): a clone of each hot blob, but a
+full copy of each cold one (a pack, a delta, chunks). A push of three states of `target.macos-aarch64` from Lumina
+took 28 GiB of disk on 2026-11-29, and a key change of one state more than 40 GiB.
+
+- The walk reads each file with `ObjectTree::read` (the blob id is checked), its mode and its time from the tree and
+  the times table. A blob goes to chunks or frames as a file of a folder does, and a file whose content a pushed tree
+  already has is not read again for chunks.
+- A state whose base is also here as objects goes up as its changes on the base: the two trees compare by their
+  folder ids (`changes::file_changes_and_touched` of two object trees), and only the files that changed are read. Two
+  btrfs snapshots compare as before. Other pairs walk the whole tree.
+- The store handle holds its shared prune lease while the push reads: object maintenance does not prune under it.
+- A key change (section 7) carries the kept caches that are here as objects too (`overlays::kept_here`), and the
+  push of the new epoch reads them the same way.
+
+Measured on Lumina (debug build, `/Volumes/LayrRunner`, a cold cache state with one file of 1 GB in packs, a push to
+a `file://` store remote, the lowest free space of the volume during the push, sampled every 0.1 s):
+
+| Version | Push time | Disk taken during the push |
+| --- | ---: | ---: |
+| 0.58.4 | 167 s | 957 MB (the size of the state) |
+| this change | 160 s | 2 MB |
+
+Tests: `tests/t310-cache-push-stream.sh` (a cold cache state and its children go up with no state folder and no
+build from the objects, another machine reads the bytes, the link and the mode back, a key change keeps the state),
+and the unit test `a_state_here_only_as_objects_goes_up_without_a_folder` in `src/store_remote/writer.rs`.
+
+## 24. Byte limit of cache storage
+
+`history` bounds the number of cache states of a line, and a prune adapter (section 19) bounds a cache folder. Until
+this change nothing bounded the bytes of the cache storage on one machine: the object store of each cache overlay
+held every cache that the records keep, and `gc.evict` (section 7) only removed state folders. A full disk followed
+(157 GB of objects of `target.macos-aarch64` on Lumina before 2026-11-29).
+
+Setting: project config `cache.local-limit`, a size (`50G`, `800M`, `1T`, a number of bytes; binary units) or
+`off`. Default: 50 GiB. `layr config cache.local-limit 20G` sets it; a value that is no size is refused.
+
+What counts: for each cache overlay of the project that has a project here, the allocated blocks of its object store
+(`meta/objects`: hot blobs, loose objects, packs) and of its state folders (`states`, `deltas`). A clone of a blob in a
+state folder counts twice, so the count is an upper bound on APFS and btrfs.
+
+When the count is over the limit, `layr gc` (and the service, at most once an hour for each project, without waiting
+for a lock) drops the local copy of cache states, the cache used longest ago first, until the count fits:
+
+- Last use: the newest of the save of the state and the last take of it (`line new`, `merge`, a follow pass, a check
+  copy; the note `meta/cache-used/<state>` of the overlay).
+- Order and estimate: in the order of last use, a state frees the sizes of the blobs that no other kept state of its
+  overlay names. A state whose blobs all stay and that has no folder frees nothing and stays. Two states that share a
+  blob both go when the blob must. A pass that leaves the count over the limit (cold blobs take fewer bytes than
+  their size) runs again, up to 4 passes.
+- These stay: the empty first state of an overlay; the newest cache of each line whose working folder is here; a
+  state that a running command pinned (a push, a take); a state with an `auto`, `park` or `keep` owner. The final
+  cache of a deleted line may go: an undelete starts that folder cold.
+- A state goes (`cache_limit::drop_caches`): it is reserved (`Db::reserve_trees`: a pinned state stays, and a reader
+  that pins it later is refused until it is gone), its folder goes, then, with the exclusive prune lease of the
+  object store, its state record in the store and every object that no kept state reaches. Packs are written again
+  without those objects (`Store::compact_packs`), group by group: a group of 512 MiB of live objects is in new packs
+  on disk before the old packs that held it go, so a compaction needs that much free space at most.
+- The record of the state stays. A command that takes the cache later fetches it from a store remote of the project
+  (`fetch_caches_on_demand`), or the folder starts cold with a warning. A push does not send it (it is not here). A
+  key change leaves it out (`kept cache state(s) are not on this machine`).
+- `gc -n` prints what would go and changes nothing. `gc` prints `cache storage <size> here, over the limit <size>
+  (cache.local-limit): dropped <n> cache state(s) used longest ago, now <size>`. An overlay that a command uses
+  (its lock, or a reader of its object store) is named, and waits for the next run.
+
+Measured in `tests/t311-cache-limit.sh` (four caches with a file of 10 MB each in packs, limit 32 MiB): the cache
+storage went from 39,184 KB to 29,400 KB, and the packs from 39,116 KB to 29,340 KB.
+
+Tests: `tests/t311-cache-limit.sh` (the cache used longest ago goes and a cache used again stays; a pinned cache
+stays; the newest cache of main stays; the packs lose the objects; a new line from a dropped cache starts cold, one
+from a kept cold cache gets it; `gc -n`; `off`; a bad value; fsck), the unit tests
+`compaction_drops_the_packed_objects_of_a_state_that_went` and `compaction_in_groups_keeps_every_live_object` in
+`crates/layr-objects/src/store/maintenance.rs`, and `a_limit_is_a_size_or_off` in `src/cache_limit.rs`.

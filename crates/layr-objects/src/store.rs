@@ -61,6 +61,9 @@ pub struct Options {
     pub pack_long: bool,
     /// A repack trains the store dictionary for small loose blobs when the store has none.
     pub train_dict: bool,
+    /// A compaction (`compact_packs`) writes about this many plain bytes of live objects before the old packs that
+    /// held them go: the free space that it needs.
+    pub compact_group: usize,
 }
 
 /// Whole blobs up to this size are dictionary samples in measurements (`small_blobs`).
@@ -80,6 +83,7 @@ impl Default for Options {
             pack_level: 19,
             pack_long: true,
             train_dict: true,
+            compact_group: 512 << 20,
         }
     }
 }
@@ -289,6 +293,9 @@ pub struct Store {
     /// each at most once. Only this handle removes objects while it lives (pruning excludes other
     /// handles), and it forgets them when it does.
     readable: Mutex<HashSet<Id>>,
+    /// The handle holds the prune lease exclusively (`try_open_for_prune` until `finish_prune`): no other handle
+    /// reads or writes objects, so a pack can lose the objects that nothing reaches (`compact_packs`).
+    pruning: std::sync::atomic::AtomicBool,
 }
 
 /// One stored form of a blob, read from the header of its object file.
@@ -425,6 +432,7 @@ impl Store {
             cache: Mutex::new(BlockCache::default()),
             dict: RwLock::new(None),
             readable: Mutex::new(HashSet::new()),
+            pruning: std::sync::atomic::AtomicBool::new(false),
         };
         store.reload_packs()?;
         store.load_dict()?;

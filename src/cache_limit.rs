@@ -1,0 +1,461 @@
+//! The byte limit of the cache storage of a project on this machine (docs/cache-overlays.md, "Byte limit of cache
+//! storage"). The object store of each cache overlay, with its state folders, holds every cache that the records keep:
+//! `history` bounds the states of a line, and nothing bounded the bytes. When the cache storage of the project here is
+//! over the limit, `layr gc` and the hourly pass of the service drop the local copy of the caches that were used last
+//! longest ago, until it fits. A dropped cache keeps its record: a command that takes it fetches it from a store
+//! remote, or the folder starts cold. The newest cache of each line with a working folder here stays, and so does a
+//! cache that a running command pinned.
+use crate::repo::Repo;
+use crate::store::Project;
+use anyhow::{Context, Result};
+use layr_objects::{Id, Node, Store};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+/// Project config key: a size (`50G`, `800M`, a number of bytes), or `off`.
+pub(crate) const KEY: &str = "cache.local-limit";
+/// The limit without a setting: 50 GiB.
+pub(crate) const DEFAULT: u64 = 50 << 30;
+/// The service checks a project at most once in this time.
+const PERIOD_MS: i64 = 3_600_000;
+/// Passes of one run: an estimate counts the file sizes of the trees, and a cold blob takes fewer bytes on disk.
+const PASSES: usize = 4;
+
+/// The limit that `value` sets: None for `off` or 0.
+pub(crate) fn parse(value: &serde_json::Value) -> Result<Option<u64>> {
+    let bad = || anyhow::anyhow!("{KEY} is a size such as 50G, 800M or a number of bytes, or off");
+    let bytes = match value {
+        serde_json::Value::Number(n) => n.as_u64().ok_or_else(bad)?,
+        serde_json::Value::String(text) if text.trim() == "off" => 0,
+        serde_json::Value::String(text) => parse_size(text).ok_or_else(bad)?,
+        _ => return Err(bad()),
+    };
+    Ok((bytes > 0).then_some(bytes))
+}
+
+/// `50G`, `50GiB`, `800M`, `1T`, `4096`: binary units; K, M, G and T.
+fn parse_size(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let split = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let number: u64 = number.parse().ok()?;
+    let shift = match unit.trim().to_ascii_uppercase().trim_end_matches("IB").trim_end_matches('B') {
+        "" => 0,
+        "K" => 10,
+        "M" => 20,
+        "G" => 30,
+        "T" => 40,
+        _ => return None,
+    };
+    number.checked_mul(1u64 << shift)
+}
+
+/// The limit of the project `repo`: its setting, else `DEFAULT`. A setting that does not parse counts as the default.
+pub(crate) fn limit(repo: &Repo) -> Option<u64> {
+    match repo.p.config_value(KEY).ok().flatten() {
+        Some(value) => parse(&value).unwrap_or(Some(DEFAULT)),
+        None => Some(DEFAULT),
+    }
+}
+
+fn use_dir(p: &Project) -> std::path::PathBuf {
+    p.meta_dir().join("cache-used")
+}
+
+/// Note that a command took the cache state `id` of the cache overlay `orepo` now: the limit drops the caches that
+/// were used last longest ago first. A failure only loses the note.
+pub(crate) fn used(orepo: &Repo, id: &str) {
+    if !crate::model::is_uuid(id) {
+        return;
+    }
+    let dir = use_dir(&orepo.p);
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(id);
+    let touched = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).and_then(|file| {
+        file.set_modified(std::time::SystemTime::now())?;
+        Ok(())
+    });
+    let _ = touched;
+}
+
+/// The last use of a cache state in milliseconds: its note (`used`), else the time of its save.
+fn last_use(p: &Project, id: &str, saved: i64) -> i64 {
+    let noted = std::fs::metadata(use_dir(p).join(id))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as i64);
+    noted.max(saved)
+}
+
+/// The bytes that the cache storage of the overlay project `p` takes here: its object store and its state folders, as
+/// allocated blocks. A clone of a blob in a state folder counts twice (APFS and btrfs share its blocks).
+pub(crate) fn local_bytes(p: &Project) -> u64 {
+    [crate::objstore::dir(p), p.dir.join("states"), p.dir.join("deltas")].iter().map(|dir| allocated(dir)).sum()
+}
+
+fn allocated(dir: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let mut total = 0;
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.path().symlink_metadata() else { continue };
+            total += meta.blocks() * 512;
+            if meta.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    total
+}
+
+/// One cache overlay of the project.
+struct Overlay<'a> {
+    name: String,
+    repo: Repo<'a>,
+    bytes: u64,
+}
+
+/// What a run did, or would do with `dry`.
+#[derive(Default)]
+pub(crate) struct Report {
+    pub limit: u64,
+    pub before: u64,
+    pub after: u64,
+    /// Overlay and state of each cache that went (would go).
+    pub dropped: Vec<(String, String)>,
+    /// Overlays that a running command used: they stay for the next run.
+    pub busy: Vec<String>,
+}
+
+/// The cache overlays of `repo` that have a project here.
+fn overlays<'a>(repo: &Repo<'a>) -> Result<Vec<Overlay<'a>>> {
+    let mut out = Vec::new();
+    for name in repo.overlay_names()? {
+        if !repo.cache_data_overlay(&name)? || !repo.p.store.project_dir(&format!("{}%{name}", repo.p.name))?.exists() {
+            continue;
+        }
+        let Ok(orepo) = repo.overlay_repo(&name) else { continue };
+        let bytes = local_bytes(&orepo.p);
+        out.push(Overlay { name, repo: orepo, bytes });
+    }
+    Ok(out)
+}
+
+/// A cache state that the limit may drop.
+struct Candidate {
+    used: i64,
+    overlay: usize,
+    id: String,
+    /// The blobs of its tree and their sizes.
+    blobs: HashSet<Id>,
+}
+
+/// The cache states of the overlay `o` (index `at`) that may go, with their blobs, and the number of kept states
+/// that name each blob of the overlay with its size.
+fn candidates(
+    repo: &Repo,
+    o: &Overlay,
+    at: usize,
+    lines: &[crate::model::Line],
+    counts: &mut HashMap<(usize, Id), (u32, u64)>,
+) -> Result<Vec<Candidate>> {
+    let Some(info) = repo.overlay_info(&o.name)? else { return Ok(Vec::new()) };
+    let db = &o.repo.p.db;
+    // The pins of commands that are gone keep nothing.
+    crate::free::release_dead_pins(&o.repo.p)?;
+    // The newest cache of each line whose working folder is here: the folder is a clone of it.
+    let mut live: BTreeSet<String> = BTreeSet::from([info.root.clone()]);
+    for line in lines {
+        if repo.p.line_path(&line.name).exists() {
+            if let Some(ol) = crate::overlay::find_overlay_line(db, &info, line)? {
+                live.insert(ol.head);
+            }
+        }
+    }
+    let store = if crate::objstore::exists(&o.repo.p) { Some(crate::objstore::open_existing(&o.repo.p)?) } else { None };
+    let blobs_of = |id: &str| -> Result<Option<(HashSet<Id>, HashMap<Id, u64>)>> {
+        let Some(store) = &store else { return Ok(None) };
+        let Some(refs) = store.state_ref(id)? else { return Ok(None) };
+        Ok(Some(tree_blobs(store, &refs.tree)?))
+    };
+    // Every kept state with objects here names its blobs: a blob goes only with the last of them.
+    for id in db.kept_state_ids()? {
+        if let Some((_, sizes)) = blobs_of(&id)? {
+            for (blob, size) in sizes {
+                counts.entry((at, blob)).or_insert((0, size)).0 += 1;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (id, time) in db.cache_limit_candidates()? {
+        if live.contains(&id) {
+            continue;
+        }
+        let Some(state) = db.state(&id)? else { continue };
+        if state.kind == crate::model::StateKind::Auto {
+            continue;
+        }
+        let objects = blobs_of(&id)?;
+        if objects.is_none() && !o.repo.p.has_state(&id) {
+            continue;
+        }
+        let blobs = objects.map(|(blobs, _)| blobs).unwrap_or_default();
+        out.push(Candidate { used: last_use(&o.repo.p, &id, time), overlay: at, id, blobs });
+    }
+    Ok(out)
+}
+
+/// The file blobs below the tree `root` and their sizes.
+fn tree_blobs(store: &Store, root: &Id) -> Result<(HashSet<Id>, HashMap<Id, u64>)> {
+    let (mut blobs, mut sizes, mut seen) = (HashSet::new(), HashMap::new(), HashSet::new());
+    let mut pending = vec![*root];
+    while let Some(tree) = pending.pop() {
+        if !seen.insert(tree) {
+            continue;
+        }
+        for entry in store.get_tree(&tree)?.entries {
+            match entry.node {
+                Node::Dir { tree } => pending.push(tree),
+                Node::File { blob, size } => {
+                    blobs.insert(blob);
+                    sizes.insert(blob, size);
+                }
+                Node::Symlink { .. } => {}
+            }
+        }
+    }
+    Ok((blobs, sizes))
+}
+
+/// Bring the cache storage of `repo` under its limit (`limit`). With `dry`, only report what would go. With `wait`,
+/// wait for the locks of each overlay (`layr gc`); else an overlay that a command uses stays for the next run.
+/// None: no limit, or no cache overlay here.
+pub(crate) fn enforce(repo: &Repo, dry: bool, wait: bool) -> Result<Option<Report>> {
+    let Some(limit) = limit(repo) else { return Ok(None) };
+    let all = overlays(repo)?;
+    if all.is_empty() {
+        return Ok(None);
+    }
+    let before: u64 = all.iter().map(|o| o.bytes).sum();
+    let mut report = Report { limit, before, after: before, ..Default::default() };
+    let lines = repo.lines()?;
+    let mut gone: BTreeSet<(usize, String)> = BTreeSet::new();
+    for _ in 0..PASSES {
+        let current: u64 = overlays(repo)?.iter().map(|o| o.bytes).sum();
+        report.after = current;
+        if current <= limit {
+            break;
+        }
+        // The estimate of what each cache frees: the sizes of the blobs that no other kept state names.
+        let mut counts = HashMap::new();
+        let mut list = Vec::new();
+        for (at, o) in all.iter().enumerate() {
+            list.extend(
+                candidates(repo, o, at, &lines, &mut counts)?.into_iter().filter(|c| !gone.contains(&(at, c.id.clone()))),
+            );
+        }
+        list.sort_by(|a, b| (a.used, &a.id).cmp(&(b.used, &b.id)));
+        let mut freed = 0u64;
+        let mut picked = Vec::new();
+        for c in list {
+            if current.saturating_sub(freed) <= limit {
+                break;
+            }
+            for blob in &c.blobs {
+                if let Some((count, size)) = counts.get_mut(&(c.overlay, *blob)) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        freed += *size;
+                    }
+                }
+            }
+            picked.push(c);
+        }
+        // A cache whose blobs all stay (newer caches that stay name them) and that has no folder frees nothing: it
+        // stays. Two caches that share a blob both go when the blob must.
+        let mut chosen: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        for c in picked {
+            let frees = all[c.overlay].repo.p.has_state(&c.id)
+                || c.blobs.iter().any(|blob| counts.get(&(c.overlay, *blob)).is_some_and(|(count, _)| *count == 0));
+            if std::env::var_os("LAYR_TRACE").is_some() {
+                eprintln!("trace cache limit: {} {} used {} frees {frees}", all[c.overlay].name, c.id, c.used);
+            }
+            if frees {
+                chosen.entry(c.overlay).or_default().push(c.id);
+            }
+        }
+        if chosen.is_empty() {
+            break;
+        }
+        for (at, ids) in chosen {
+            let o = &all[at];
+            if dry {
+                report.dropped.extend(ids.iter().map(|id| (o.name.clone(), id.clone())));
+                gone.extend(ids.into_iter().map(|id| (at, id)));
+                continue;
+            }
+            match drop_caches(&o.repo, &ids, wait)? {
+                Some(dropped) => {
+                    report.dropped.extend(dropped.iter().map(|id| (o.name.clone(), id.clone())));
+                    gone.extend(dropped.into_iter().map(|id| (at, id)));
+                }
+                None => report.busy.push(o.name.clone()),
+            }
+        }
+        if dry {
+            // A dry run frees nothing: the estimate is its answer.
+            report.after = current.saturating_sub(freed);
+            break;
+        }
+    }
+    if !dry {
+        report.after = overlays(repo)?.iter().map(|o| o.bytes).sum();
+        for o in &all {
+            forget_notes(&o.repo.p);
+        }
+    }
+    report.busy.sort();
+    report.busy.dedup();
+    Ok(Some(report))
+}
+
+/// Remove the use notes of the states that are not kept.
+fn forget_notes(p: &Project) {
+    let Ok(kept) = p.db.kept_state_ids() else { return };
+    let Ok(entries) = std::fs::read_dir(use_dir(p)) else { return };
+    for entry in entries.flatten() {
+        if !kept.contains(entry.file_name().to_string_lossy().as_ref()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Drop the local copy of the cache states `ids` of the cache overlay `orepo`: their folders, their objects, and the
+/// packed objects that only they named. Their records stay. A state that a reader pinned stays: the states are
+/// reserved first (`Db::reserve_trees`), and a reader that pins one later is refused until it is gone. The object store
+/// is pruned with the exclusive lease, as `objstore::maintain` does. Returns the states that went; None when a command
+/// holds the overlay or its object store (without `wait`, also its lock).
+fn drop_caches(orepo: &Repo, ids: &[String], wait: bool) -> Result<Option<Vec<String>>> {
+    let p = &orepo.p;
+    // The reservations of a command that stopped are finished first.
+    crate::retention::drop_trees(orepo, &[])?;
+    let Some(_preparation) = crate::objstore::try_preparation_exclusive(p)? else { return Ok(None) };
+    let Some(_maintenance) = crate::objstore::maintenance_lock(p, !wait || p.holds_lock())? else { return Ok(None) };
+    let _lock = if p.holds_lock() {
+        None
+    } else if wait {
+        Some(p.lock_maintenance()?)
+    } else {
+        match p.try_lock()? {
+            crate::store::LockAttempt::Acquired(lock) => Some(lock),
+            crate::store::LockAttempt::Busy => return Ok(None),
+        }
+    };
+    let holder = crate::free::self_holder();
+    let reserved = p.db.reserve_trees(ids, &holder)?;
+    let pruned = (|| -> Result<bool> {
+        let store = if crate::objstore::exists(p) {
+            match Store::try_open_for_prune(&crate::objstore::dir(p), layr_objects::Keying::Plain)? {
+                Some(store) => Some(store),
+                None => return Ok(false),
+            }
+        } else {
+            None
+        };
+        let folders: Vec<String> = reserved.iter().filter(|id| p.has_state(id)).cloned().collect();
+        p.delete_states(&folders);
+        #[allow(unused_mut)]
+        if let Some(mut store) = store {
+            #[cfg(target_os = "macos")]
+            {
+                store.clone_hook = Some(crate::sys::apfs_unseal_fd);
+            }
+            let mut keep = p.db.kept_state_ids()?;
+            for id in &reserved {
+                keep.remove(id);
+            }
+            let mapped = crate::gitpack::mapped_blobs(p)?;
+            let plan = store.plan_maintenance_keeping(&keep, &mapped, &[], layr_objects::store::MaintenanceLimit::UNLIMITED)?;
+            if let Some(what) = plan.damaged.first() {
+                eprintln!("warning: cache limit: {}: objects that cannot be read stay: {what} (see layr fsck)", p.name);
+            }
+            store.prune_planned(&plan)?;
+            store.compact_packs(&keep, &mapped).context("compact the packs of the dropped caches")?;
+            store.finish_prune()?;
+        }
+        Ok(true)
+    })();
+    // What went, also after an error: a state is gone when it has no folder and no objects here.
+    let objects = crate::objstore::exists(p).then(|| crate::objstore::open_existing(p)).transpose();
+    let mut gone = Vec::new();
+    if let Ok(objects) = &objects {
+        for id in &reserved {
+            let held = objects.as_ref().is_some_and(|store| store.state_ref(id).map_or(true, |r| r.is_some()));
+            if !p.has_state(id) && !held {
+                gone.push(id.clone());
+            }
+        }
+    }
+    drop(objects);
+    p.db.release_trees(&reserved, &gone, &holder)?;
+    Ok(pruned?.then_some(gone))
+}
+
+/// The hourly pass of the service for a project (`objstore::periodic`): at most once an hour, it brings the cache
+/// storage under the limit without waiting for a lock, and logs what went.
+pub(crate) fn periodic(repo: &Repo) {
+    let stamp = repo.p.meta_dir().join("cache-limit-checked");
+    let now = crate::ids::now_ms();
+    let last = std::fs::read_to_string(&stamp).ok().and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
+    if now.saturating_sub(last) < PERIOD_MS {
+        return;
+    }
+    let _ = crate::fsutil::atomic_write(&stamp, now.to_string().as_bytes(), 0o600);
+    match enforce(repo, false, false) {
+        Ok(Some(report)) if !report.dropped.is_empty() => eprintln!("layr: {}: {}", repo.p.name, summary(&report, false)),
+        Ok(_) => {}
+        Err(error) => eprintln!("layr: cache limit ({}): {error:#}", repo.p.name),
+    }
+}
+
+/// One line about a run: `cache storage 61.2 GiB here, over the limit 50.0 GiB: dropped 3 cache(s) here, now 47.9 GiB`.
+pub(crate) fn summary(report: &Report, dry: bool) -> String {
+    let size = crate::byte_size::human_size;
+    let verb = if dry { "would drop" } else { "dropped" };
+    let now = if dry { "about" } else { "now" };
+    let mut line = format!(
+        "cache storage {} here, over the limit {} ({KEY}): {verb} {} cache state(s) used longest ago, {now} {}",
+        size(report.before),
+        size(report.limit),
+        report.dropped.len(),
+        size(report.after)
+    );
+    if !report.busy.is_empty() {
+        line.push_str(&format!("; in use, for the next run: {}", report.busy.join(", ")));
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_limit_is_a_size_or_off() {
+        use serde_json::json;
+        assert_eq!(parse(&json!("50G")).unwrap(), Some(50 << 30));
+        assert_eq!(parse(&json!("50GiB")).unwrap(), Some(50 << 30));
+        assert_eq!(parse(&json!("800M")).unwrap(), Some(800 << 20));
+        assert_eq!(parse(&json!("1t")).unwrap(), Some(1 << 40));
+        assert_eq!(parse(&json!(4096)).unwrap(), Some(4096));
+        assert_eq!(parse(&json!("4096")).unwrap(), Some(4096));
+        assert_eq!(parse(&json!("off")).unwrap(), None);
+        assert_eq!(parse(&json!(0)).unwrap(), None);
+        for bad in [json!("lots"), json!("5X"), json!(-1), json!(true), json!("G")] {
+            assert!(parse(&bad).is_err(), "{bad}");
+        }
+    }
+}

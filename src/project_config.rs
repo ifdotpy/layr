@@ -12,6 +12,9 @@ pub fn set_config(locked: &crate::store::LockedProject<'_>, ctx: &Ctx, repo: &Re
     if key == crate::objstore::MaintenanceInterval::KEY && !value.is_null() {
         crate::objstore::MaintenanceInterval::parse(&value)?;
     }
+    if key == crate::cache_limit::KEY && !value.is_null() {
+        crate::cache_limit::parse(&value).map_err(|e| error(ErrorKind::Failed, format!("{e:#}")))?;
+    }
     if key == Project::GC_EVICT_KEY && !value.is_null() && !matches!(value.as_str(), Some("on" | "off")) {
         return Err(error(ErrorKind::Failed, format!("{key} is on or off")));
     }

@@ -120,7 +120,11 @@ impl Store {
     pub fn try_open_for_prune(root: &Path, keying: Keying) -> Result<Option<Store>> {
         let lease = Self::prune_lease(root)?;
         match rustix::fs::flock(&lease, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(Some(Self::open_leased(root, keying, Some(lease))?)),
+            Ok(()) => {
+                let store = Self::open_leased(root, keying, Some(lease))?;
+                store.pruning.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(Some(store))
+            }
             Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -131,7 +135,141 @@ impl Store {
     pub fn finish_prune(&self) -> Result<()> {
         let lease = self.prune_lease.as_ref().context("the store has no prune lease")?;
         rustix::fs::flock(lease, rustix::fs::FlockOperation::LockShared)?;
+        self.pruning.store(false, std::sync::atomic::Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Write again each pack that holds objects that the states of `keep` and the blobs of `blobs` do not reach, with
+    /// only the objects that they reach, and remove the old pack; a pack that holds no such object goes whole. A pack
+    /// keeps the garbage of states that went until this runs (`plan_maintenance_keeping` prunes loose files only).
+    /// The new packs are complete on disk, their data checked, before an old pack goes. Only a pruning handle runs it,
+    /// before `finish_prune`: no other handle can find a packed object and name it meanwhile. A walk that meets
+    /// damage, or a kept state that cannot be read, changes nothing (fsck reports it). Returns the new packs and
+    /// objects, and in `removed` the packs that went.
+    pub fn compact_packs(&self, keep: &std::collections::BTreeSet<String>, blobs: &HashSet<Id>) -> Result<PackReport> {
+        use rayon::prelude::*;
+        ensure!(self.pruning.load(std::sync::atomic::Ordering::SeqCst), "only a pruning handle compacts packs");
+        let mut roots = Vec::new();
+        for entry in fs::read_dir(self.root.join("states"))? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if keep.contains(&name) {
+                match self.state_ref(&name) {
+                    Ok(Some(r)) => roots.push(r),
+                    Ok(None) => {}
+                    Err(error) if is_unreadable(error.as_ref()) => return Ok(PackReport::default()),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        let (reach, unreadable) = self.walk(&roots, blobs)?;
+        let mut report = PackReport::default();
+        if !unreadable.is_empty() {
+            return Ok(report);
+        }
+        let set = self.reload_packs()?;
+        let mut old: Vec<(u32, Vec<pack::Entry>)> = Vec::new();
+        for (n, p) in set.packs.iter().enumerate() {
+            let index = p.index()?;
+            let mut entries = Vec::with_capacity(index.count);
+            let mut dead = false;
+            for i in 0..index.count {
+                let e = index.entry(i)?;
+                if reach.contains(&e.id) {
+                    entries.push(e);
+                } else {
+                    dead = true;
+                }
+            }
+            if dead {
+                entries.sort_by_key(|e| (e.block, e.offset));
+                old.push((n as u32, entries));
+            }
+        }
+        if old.is_empty() {
+            return Ok(report);
+        }
+        let codec = crate::zstdx::Codec { level: self.options.pack_level, long: self.options.pack_long, dict: None };
+        let mut builder = Builder::new(self.options.block_size);
+        let mut full: Vec<Builder> = Vec::new();
+        let flush = |full: &mut Vec<Builder>, report: &mut PackReport| -> Result<()> {
+            let done =
+                std::mem::take(full).into_par_iter().map(|b| self.write_pack(b, &codec)).collect::<Result<Vec<PackReport>>>()?;
+            for d in done {
+                report.packs += d.packs;
+                report.objects += d.objects;
+                report.pack_bytes += d.pack_bytes;
+            }
+            Ok(())
+        };
+        // A live object of an old pack that another pack keeps is not written twice.
+        let compacted: HashSet<u32> = old.iter().map(|(n, _)| *n).collect();
+        let mut seen: HashSet<Id> = HashSet::new();
+        for (n, p) in set.packs.iter().enumerate() {
+            if compacted.contains(&(n as u32)) {
+                continue;
+            }
+            let index = p.index()?;
+            for i in 0..index.count {
+                seen.insert(index.entry(i)?.id);
+            }
+        }
+        // The old packs go in groups, each after its live objects are in new packs on disk: a compaction needs free
+        // space for one group (`Options::compact_group` plain bytes), not for all the live objects.
+        let dir = self.root.join("packs");
+        let mut written = 0u64;
+        let mut group_plain = 0usize;
+        let mut done: Vec<Id> = Vec::new();
+        let remove = |done: &mut Vec<Id>, report: &mut PackReport| -> Result<()> {
+            File::open(&dir)?.sync_all()?;
+            // A new pack holds fewer objects than the old one, so its id is never the id of an old pack.
+            for id in done.drain(..) {
+                for ext in ["idx", "pack"] {
+                    match fs::remove_file(dir.join(format!("{id}.{ext}"))) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                report.removed += 1;
+            }
+            Ok(())
+        };
+        for (n, entries) in &old {
+            for e in entries {
+                if !seen.insert(e.id) {
+                    continue;
+                }
+                let block = self.block(&set, *n, e.block)?;
+                builder.add(e.id, e.kind, e.form, &block[e.offset as usize..(e.offset + e.length) as usize]);
+                written += 1;
+                group_plain += e.length as usize;
+                if builder.plain_len() >= self.options.pack_plain_max {
+                    full.push(std::mem::replace(&mut builder, Builder::new(self.options.block_size)));
+                    if full.len() >= rayon::current_num_threads() {
+                        flush(&mut full, &mut report)?;
+                    }
+                }
+            }
+            done.push(set.packs[*n as usize].id);
+            if group_plain >= self.options.compact_group {
+                if !builder.entries.is_empty() {
+                    full.push(std::mem::replace(&mut builder, Builder::new(self.options.block_size)));
+                }
+                flush(&mut full, &mut report)?;
+                remove(&mut done, &mut report)?;
+                group_plain = 0;
+            }
+        }
+        if !builder.entries.is_empty() {
+            full.push(builder);
+        }
+        flush(&mut full, &mut report)?;
+        ensure!(report.objects == written, "a compaction wrote {} of {written} objects", report.objects);
+        remove(&mut done, &mut report)?;
+        File::open(&dir)?.sync_all()?;
+        self.reload_packs()?;
+        self.readable().clear();
+        Ok(report)
     }
 
     /// Turn the hot blobs that no tree of `keep` names into cold objects (a zstd frame, or chunks
@@ -653,6 +791,105 @@ mod tests {
         pruning.finish_prune().unwrap();
         let reader = Store::open_existing(&root, Keying::Plain).unwrap();
         assert_eq!(reader.read_blob(&wire).unwrap(), b"temporary Cloud wire object");
+    }
+
+    /// A pack keeps the objects of a state that went until a compaction writes it again without them: the kept state
+    /// still reads, and the pack bytes of the state that went are free. Only a pruning handle compacts.
+    #[test]
+    fn compaction_drops_the_packed_objects_of_a_state_that_went() {
+        let dir = scratch("compact-packs");
+        let root = dir.join("store");
+        let store = Store::open(&root, Keying::Plain).unwrap();
+        let opts = crate::WriteOptions { temperature: Temperature::Cold, previous: None, exclude: Vec::new(), similar: false };
+        let mut blobs = Vec::new();
+        for (name, seed) in [("kept", 11), ("gone", 12)] {
+            let src = dir.join(name);
+            fs::create_dir(&src).unwrap();
+            let data = noise(3_000_000, seed);
+            fs::write(src.join("big"), &data).unwrap();
+            fs::write(src.join("small"), format!("small file of {name}")).unwrap();
+            let r = crate::write_tree(&store, &src, &opts).unwrap();
+            store.set_state(name, &StateRef { tree: r.tree.unwrap(), times: r.times.unwrap() }).unwrap();
+            blobs.push(Keying::Plain.id(Kind::Blob, &data));
+        }
+        store.pack().unwrap();
+        let packed = |store: &Store| store.stat().unwrap().pack_bytes;
+        let before = packed(&store);
+        assert!(before > 6_000_000, "both states are in packs: {before}");
+        let err = store.compact_packs(&["kept".to_string()].into(), &HashSet::new()).unwrap_err();
+        assert!(format!("{err:#}").contains("pruning handle"), "{err:#}");
+        drop(store);
+        let pruning = Store::try_open_for_prune(&root, Keying::Plain).unwrap().unwrap();
+        let keep: std::collections::BTreeSet<String> = ["kept".to_string()].into();
+        let plan = pruning.plan_maintenance(&keep, &[], MaintenanceLimit::UNLIMITED).unwrap();
+        pruning.prune_planned(&plan).unwrap();
+        assert!(packed(&pruning) > 6_000_000, "a prune leaves the packed garbage");
+        let report = pruning.compact_packs(&keep, &HashSet::new()).unwrap();
+        assert!(report.removed > 0 && report.objects > 0, "{report:?}");
+        let after = packed(&pruning);
+        assert!(after < before - 2_500_000, "the packed bytes of the state that went are free: {before} to {after}");
+        assert_eq!(pruning.read_blob(&blobs[0]).unwrap(), noise(3_000_000, 11));
+        assert!(pruning.read_blob(&blobs[1]).is_err(), "the blob of the state that went is gone");
+        let again = pruning.compact_packs(&keep, &HashSet::new()).unwrap();
+        assert_eq!((again.packs, again.removed), (0, 0), "a second compaction finds nothing");
+        pruning.finish_prune().unwrap();
+        assert!(pruning.compact_packs(&keep, &HashSet::new()).is_err(), "the lease is shared again");
+        drop(pruning);
+        let reader = Store::open_existing(&root, Keying::Plain).unwrap();
+        let kept = reader.state_ref("kept").unwrap().unwrap();
+        assert!(reader.has_state_objects(&kept).unwrap(), "the kept state reads whole");
+        assert!(reader.damage().unwrap().is_empty(), "no damage");
+    }
+
+    /// A compaction of many packs removes each group of old packs as soon as its live objects are in new packs: with a
+    /// group of one byte, the store never holds more than one extra pack of live objects.
+    #[test]
+    fn compaction_in_groups_keeps_every_live_object() {
+        let dir = scratch("compact-groups");
+        let root = dir.join("store");
+        let mut store = Store::open(&root, Keying::Plain).unwrap();
+        store.options.pack_plain_max = 600_000;
+        let opts = crate::WriteOptions { temperature: Temperature::Cold, previous: None, exclude: Vec::new(), similar: false };
+        let mut blobs = Vec::new();
+        for n in 0..6u64 {
+            let src = dir.join(format!("s{n}"));
+            fs::create_dir(&src).unwrap();
+            for f in 0..3u64 {
+                fs::write(src.join(format!("f{f}")), noise(300_000, n * 10 + f)).unwrap();
+            }
+            let r = crate::write_tree(&store, &src, &opts).unwrap();
+            store.set_state(&format!("s{n}"), &StateRef { tree: r.tree.unwrap(), times: r.times.unwrap() }).unwrap();
+            blobs.push((n, (0..3u64).map(|f| Keying::Plain.id(Kind::Blob, &noise(300_000, n * 10 + f))).collect::<Vec<_>>()));
+        }
+        store.pack().unwrap();
+        let packs = store.stat().unwrap().packs;
+        assert!(packs > 3, "several packs: {packs}");
+        drop(store);
+        let mut pruning = Store::try_open_for_prune(&root, Keying::Plain).unwrap().unwrap();
+        pruning.options.pack_plain_max = 600_000;
+        pruning.options.compact_group = 1;
+        let keep: std::collections::BTreeSet<String> = ["s1", "s3", "s5"].iter().map(|s| s.to_string()).collect();
+        let plan = pruning.plan_maintenance(&keep, &[], MaintenanceLimit::UNLIMITED).unwrap();
+        pruning.prune_planned(&plan).unwrap();
+        let report = pruning.compact_packs(&keep, &HashSet::new()).unwrap();
+        assert!(report.removed > 1, "{report:?}");
+        for (n, ids) in &blobs {
+            for (f, id) in ids.iter().enumerate() {
+                let read = pruning.read_blob(id);
+                if n % 2 == 1 {
+                    assert_eq!(read.unwrap(), noise(300_000, n * 10 + f as u64), "s{n}/f{f}");
+                } else {
+                    assert!(read.is_err(), "s{n}/f{f} went");
+                }
+            }
+        }
+        pruning.finish_prune().unwrap();
+        drop(pruning);
+        let reader = Store::open_existing(&root, Keying::Plain).unwrap();
+        assert!(reader.damage().unwrap().is_empty(), "no damage");
+        for id in &keep {
+            assert!(reader.has_state_objects(&reader.state_ref(id).unwrap().unwrap()).unwrap(), "{id} reads whole");
+        }
     }
 
     #[test]

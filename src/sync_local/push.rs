@@ -44,6 +44,12 @@ impl Local<'_, '_> {
     }
     pub(super) fn open(&self, id: &str) -> Result<Box<dyn layr_store::sync::StateRead + '_>> {
         let repo = self.repo();
+        // A state that is here only as objects goes up from the object store: its files are read from the blobs, and no
+        // folder is built. A cold state (packs, deltas, chunks) took a full copy before (28 GiB for three states
+        // of target.macos-aarch64, 2026-11-29). The handle holds a shared prune lease while the push reads.
+        if let Some(objects) = self.objects(id)? {
+            return Ok(Box::new(Read { root: objects.root().to_path_buf(), objects: Some(objects) }));
+        }
         // The caller holds command-duration pins. Preserve local recovery without lazy transport recursion.
         if !repo.p.has_state(id) {
             // As in Repo::check_state, freed states skip object rebuilding but may rebuild from local Git.
@@ -63,7 +69,23 @@ impl Local<'_, '_> {
             }
         }
         let root = crate::source::storage::complete(&repo.p, id)?;
-        Ok(Box::new(Read { root }))
+        Ok(Box::new(Read { root, objects: None }))
+    }
+
+    /// The object tree of a state that has no folder here and whose tree and times table the object store holds. A
+    /// state with a folder is read from the folder (`open`).
+    fn objects(&self, id: &str) -> Result<Option<std::sync::Arc<crate::object_tree::ObjectTree>>> {
+        let Some((store, refs)) = self.object_refs(id)? else { return Ok(None) };
+        Ok(Some(crate::object_tree::ObjectTree::new(store, refs, &self.repo().p.meta_dir().join("object-reads"))?))
+    }
+
+    /// The objects that `objects` reads, without a view.
+    pub(super) fn object_refs(&self, id: &str) -> Result<Option<(std::sync::Arc<layr_objects::Store>, layr_objects::StateRef)>> {
+        let repo = self.repo();
+        if repo.p.has_state(id) || matches!(repo.p.db.state_flags(id)?, Some((_, true))) {
+            return Ok(None);
+        }
+        crate::objstore::verified(&repo.p, id)
     }
 }
 /// The states of `ids` whose tree and times table the local object store holds, in their order. One open serves all:
@@ -96,9 +118,13 @@ fn in_object_store(p: &Project, catalog: &BTreeMap<String, StateRec>, ids: Vec<S
 
 struct Read {
     root: std::path::PathBuf,
+    objects: Option<std::sync::Arc<crate::object_tree::ObjectTree>>,
 }
 impl layr_store::sync::StateRead for Read {
     fn legacy_root(&self) -> &std::path::Path {
         &self.root
+    }
+    fn objects(&self) -> Option<&dyn std::any::Any> {
+        self.objects.as_ref().map(|objects| objects as &dyn std::any::Any)
     }
 }

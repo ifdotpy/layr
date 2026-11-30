@@ -407,6 +407,9 @@ still has the recorded URL, and this machine reads that store) is kept while evi
 default). With `gc.evict on`, `gc --repair` evicts such a state: its tree
 goes when no local owner of the strong kinds (head, auto, undo, deleted, park, overlay, pin) names
 it, no cache or cache overlay needs it, and the store format can restore its tree exactly. Its record stays, and a read fetches the tree back.
+`cache.local-limit` (default `50G`, or `off`) bounds the bytes of the cache overlays here: when their object stores
+and state folders take more, `gc` drops the local copy of the caches used longest ago until they fit (records stay;
+the newest cache of each line with a working folder and a pinned cache stay; docs/cache-overlays.md, section 24).
 `gc.evict on` also evicts the cache states of the cache overlays (for example `target.macos-aarch64`). A cache
 state goes when a successful push of the overlay, from this machine or from the machine that made the state,
 sent it to a store remote of the project in the key epoch that the remote publishes now (gc reads the key listing

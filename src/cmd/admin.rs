@@ -2023,6 +2023,14 @@ pub fn gc(ctx: &Ctx, args: &[String]) -> Result<i32> {
         }
     }
     super::objects::maintain_for_gc(ctx, &h.repo, a.has("-n"), a.has("-q"))?;
+    // The byte limit of the cache storage here (docs/cache-overlays.md, "Byte limit of cache storage").
+    match crate::cache_limit::enforce(&h.repo, a.has("-n"), true) {
+        Ok(Some(report)) if !report.dropped.is_empty() && !a.has("-q") => {
+            outln!(ctx, "{}", crate::cache_limit::summary(&report, a.has("-n")))
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("warning: the cache storage stays over its limit: {e:#}"),
+    }
     // After the project lock is released: hashing and comparing cache files takes long.
     let shared = if a.has("--dedup") { Some(crate::dedup::run(&h.repo, a.has("-n"))?) } else { None };
     if !a.has("-q") {

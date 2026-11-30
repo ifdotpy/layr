@@ -26,6 +26,7 @@ mod attestation;
 #[cfg(all(target_os = "linux", not(feature = "overlayfs")))]
 mod btrfs_driver;
 mod byte_size;
+mod cache_limit;
 mod cache_overlay;
 mod changes;
 mod cmd;

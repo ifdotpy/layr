@@ -193,6 +193,9 @@ pub fn periodic(repo: &crate::repo::Repo) {
         Ok(None) => {} // A busy recovery leaves overlays due for the next tick.
         Err(error) => eprintln!("layr objects ({}): {error:#}", repo.p.name),
     }
+    if !repo.p.is_overlay() {
+        crate::cache_limit::periodic(repo);
+    }
 }
 
 #[cfg(test)]

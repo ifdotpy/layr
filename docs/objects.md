@@ -457,7 +457,7 @@ layr objects checkout <tree or rev> <folder>
   only in case or Unicode form are skipped and make the command fail, as with export.
 - `import`, `verify` and `repack` need the admin role; `stat` needs read access.
 
-Garbage collection: `layr gc` prunes the store before the repack (`Store::plan_maintenance`): state records that the project no longer keeps, and loose objects and hot blobs that kept states do not reach (delta bases and chunk lists count). Open questions: sharded trees (section 11); a repack that merges small packs and drops packed objects that nothing reaches; garbage collection of
+Garbage collection: `layr gc` prunes the store before the repack (`Store::plan_maintenance`): state records that the project no longer keeps, and loose objects and hot blobs that kept states do not reach (delta bases and chunk lists count). Packs keep the objects that nothing reaches until a compaction writes them again without those (`Store::compact_packs`, with the exclusive prune lease); only the byte limit of cache storage runs it today ([cache overlays](cache-overlays.md), section 24). Open questions: sharded trees (section 11); a repack that merges small packs; garbage collection of
 objects that no state names.
 
 ### Migration

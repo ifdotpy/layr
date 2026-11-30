@@ -1284,6 +1284,7 @@ impl<'a> Repo<'a> {
             if fast {
                 crate::fast_cache::link(w, &folder, &cp, uid, gid)?;
             }
+            crate::cache_limit::used(&orepo, &sid);
             taken.push((name, folder, sid));
         }
         Ok(taken)
@@ -1338,6 +1339,7 @@ impl<'a> Repo<'a> {
             // Relocate incoming portable output in an owner-readable private staging copy.
             // A failing hook must not reset or damage the destination's live build output.
             let mut incoming = orepo.state_root(&sid)?;
+            crate::cache_limit::used(&orepo, &sid);
             let mut staged = None;
             let wanted = self.provenance(&folder, &w, &w)?;
             let have = Provenance::read(&incoming);

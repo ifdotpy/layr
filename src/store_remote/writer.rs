@@ -925,13 +925,13 @@ pub(crate) fn push_with_local(store: &Store, local: &mut super::Replica<'_>, opt
         drop(stage);
         let stage = crate::trace::span("store upload state");
         let source = local.open_state(&state.id)?;
-        let root = source.legacy_root();
+        let root = root_of(source.as_ref());
         // A base that a history limit deleted here (docs/cache-overlays.md) cannot be compared:
         // the state goes up as a complete tree.
         // Pin first, then look: eviction can take a tree that is not pinned (`cmd::admin::evict_caches`), and a pin
         // after its reservation is refused.
         let base = base.filter(|(id, _)| match local.pin_state(id) {
-            Ok(()) => local.has_state(id),
+            Ok(()) => local.readable(id),
             Err(_) => false,
         });
         let base_source = base.as_ref().map(|(id, _)| local.open_state(id)).transpose()?;
@@ -946,8 +946,8 @@ pub(crate) fn push_with_local(store: &Store, local: &mut super::Replica<'_>, opt
                 base.as_ref(),
                 &mut hashes,
                 &mut chunk_hashes,
-                base.as_ref().and(base_source.as_ref()).map(|source| source.legacy_root()),
-                btrfs_identity(root, &state.subvol),
+                base.as_ref().and(base_source.as_ref()).map(|source| root_of(source.as_ref())),
+                root.folder().and_then(|root| btrfs_identity(root, &state.subvol)),
                 Some(&mut journal),
                 Some((&mut attempts, probe)),
             );
@@ -1207,6 +1207,90 @@ fn content(root: &Path, path: &str, mode: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// The tree of a state that a push reads: its folder, or the object store when the state is here only as objects
+/// (docs/cache-overlays.md, "One copy on disk"). The files of an object tree come from its blobs (hot files, packs,
+/// deltas or chunks) as the walk reads them: a push builds no tree on disk.
+#[derive(Clone, Copy)]
+pub(super) enum Root<'a> {
+    Folder(&'a Path),
+    Objects(&'a std::sync::Arc<crate::object_tree::ObjectTree>),
+}
+
+impl Root<'_> {
+    /// The folder of the tree, None for objects.
+    fn folder(&self) -> Option<&Path> {
+        match self {
+            Self::Folder(root) => Some(root),
+            Self::Objects(_) => None,
+        }
+    }
+
+    /// The bytes of a file, or the target of a symbolic link (`mode` 120000).
+    fn content(&self, path: &str, mode: &str) -> Result<Vec<u8>> {
+        match self {
+            Self::Folder(root) => content(root, path, mode),
+            Self::Objects(tree) => {
+                let meta = tree.meta(path)?.with_context(|| format!("state has no entry {path}"))?;
+                let link = mode == "120000";
+                if link != (meta.ftype == fsutil::FType::Symlink) || meta.is_dir() {
+                    bail!("state entry {path} changed its type");
+                }
+                tree.read(path)
+            }
+        }
+    }
+
+    /// The modification time of an entry, in nanoseconds since the epoch (`Tree::times`).
+    fn time(&self, path: &str) -> Option<u64> {
+        match self {
+            Self::Folder(root) => file_time(root, path),
+            Self::Objects(tree) => u64::try_from(tree.entry(path).ok()??.ns).ok(),
+        }
+    }
+
+    fn meta(&self, path: &str) -> Result<fsutil::Meta> {
+        match self {
+            Self::Folder(root) => Ok(fsutil::meta_of(&std::fs::symlink_metadata(fsutil::safe_join(root, path)?)?)),
+            Self::Objects(tree) => tree.meta(path)?.with_context(|| format!("state has no entry {path}")),
+        }
+    }
+
+    /// Visit every entry below the root; `visit` returns whether to enter a folder.
+    fn walk(&self, visit: &mut dyn FnMut(&str, &fsutil::Meta) -> Result<bool>) -> Result<()> {
+        match self {
+            Self::Folder(root) => walk_state(root, visit),
+            Self::Objects(tree) => tree.walk("", visit),
+        }
+    }
+
+    /// The files that differ from the tree `base`, and the files with equal content and another time. None when the
+    /// two trees cannot be compared cheaply: two snapshots that the file system compares (btrfs subvolumes), or two
+    /// object trees (folders of equal tree ids are left out whole).
+    fn changes(&self, base: Option<Root<'_>>) -> Result<Option<(Vec<crate::changes::EntryChange>, Vec<String>)>> {
+        let managed = |path: &Path| crate::fs::host().namespace.managed(path);
+        Ok(match (base, self) {
+            (Some(Root::Folder(base)), Root::Folder(root)) if managed(base) && managed(root) => {
+                Some(crate::changes::file_changes_and_touched(base, *root)?)
+            }
+            (Some(Root::Objects(base)), Root::Objects(tree)) => Some(crate::changes::file_changes_and_touched(
+                &crate::source::Source::Objects((*base).clone()),
+                &crate::source::Source::Objects((*tree).clone()),
+            )?),
+            _ => None,
+        })
+    }
+
+    /// Whether `changes` compares this tree with `base`.
+    fn compares(&self, base: Option<Root<'_>>) -> bool {
+        let managed = |path: &Path| crate::fs::host().namespace.managed(path);
+        match (base, self) {
+            (Some(Root::Folder(base)), Root::Folder(root)) => managed(base) && managed(root),
+            (Some(Root::Objects(_)), Root::Objects(_)) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Why the store format cannot restore this tree exactly, or None. The format keeps file content,
 /// symbolic links and git-like modes (`format.rs`). It keeps no extended attributes, ACLs, hard
 /// links, empty folders or nested subvolumes, so retention must not evict a tree that has them.
@@ -1316,11 +1400,11 @@ fn upload_state_journal(
     store: &Store,
     descriptor: &Descriptor,
     state: &str,
-    root: &Path,
+    root: Root<'_>,
     base: Option<&(String, Pushed)>,
     hashes: &mut ContentHashes,
     chunk_hashes: &mut BTreeMap<String, Vec<String>>,
-    base_root: Option<&Path>,
+    base_root: Option<Root<'_>>,
     btrfs: Option<format::BtrfsIdentity>,
     mut journal: Option<&mut super::push_journal::Journal>,
     remote: Option<(&mut Attempts<'_>, bool)>,
@@ -1336,14 +1420,10 @@ fn upload_state_journal(
     } else {
         attempt
     };
-    let delta_root =
-        base_root.filter(|base| crate::fs::host().namespace.managed(base) && crate::fs::host().namespace.managed(root));
-    let mut files =
-        if delta_root.is_some() { base.map(|(_, p)| p.tree.files.clone()).unwrap_or_default() } else { BTreeMap::new() };
-    let mut times =
-        if delta_root.is_some() { base.map(|(_, p)| p.tree.times.clone()).unwrap_or_default() } else { BTreeMap::new() };
-    let mut chunks =
-        if delta_root.is_some() { base.map(|(_, p)| p.tree.chunks.clone()).unwrap_or_default() } else { BTreeMap::new() };
+    let delta = root.compares(base_root);
+    let mut files = if delta { base.map(|(_, p)| p.tree.files.clone()).unwrap_or_default() } else { BTreeMap::new() };
+    let mut times = if delta { base.map(|(_, p)| p.tree.times.clone()).unwrap_or_default() } else { BTreeMap::new() };
+    let mut chunks = if delta { base.map(|(_, p)| p.tree.chunks.clone()).unwrap_or_default() } else { BTreeMap::new() };
     let mut part = 0;
     let mut frames = 0;
     let mut bytes = 0;
@@ -1371,16 +1451,13 @@ fn upload_state_journal(
         };
         let mut current = Vec::new();
         let mut part_entries = Vec::new();
-        let (changed, touched) = match delta_root {
-            Some(base) => {
-                let (changes, touched) = crate::changes::file_changes_and_touched(base, root)?;
-                (Some(changes), touched)
-            }
+        let (changed, touched) = match root.changes(base_root.filter(|_| delta))? {
+            Some((changes, touched)) => (Some(changes), touched),
             None => (None, Vec::new()),
         };
         // Equal content with a new time: the tree keeps the file and takes the new time.
         for path in &touched {
-            if let Some(time) = file_time(root, path) {
+            if let Some(time) = root.time(path) {
                 times.insert(path.clone(), time);
             }
         }
@@ -1424,7 +1501,7 @@ fn upload_state_journal(
                 bail!("state has a special file: {path}");
             }
             let mode = format!("{:o}", meta.git_mode());
-            let time = file_time(root, path);
+            let time = root.time(path);
             // The file and its frames are held beside the uploads: their room is made before the file is read. Work
             // larger than the budget waits until no upload travels.
             match chunker.as_mut() {
@@ -1435,7 +1512,7 @@ fn upload_state_journal(
                 }
             }
             let started = std::time::Instant::now();
-            let data = content(root, path, &mode)?;
+            let data = root.content(path, &mode)?;
             let read = started.elapsed();
             let sha = hex::encode(ContentAddress::digest(&data));
             walk_time.0 += read;
@@ -1466,7 +1543,7 @@ fn upload_state_journal(
                         && data.len() <= format::DELTA_LIMIT
                         && previous.1 <= format::DELTA_LIMIT as u64
                     {
-                        if let Ok(old) = content(base_root, path, &previous.0) {
+                        if let Ok(old) = base_root.content(path, &previous.0) {
                             if !old.is_empty() && hex::encode(ContentAddress::digest(&old)) == previous.2 {
                                 let delta = zst::compress(&data, Some(&old))?;
                                 if delta.len() < frame.len() {
@@ -1525,11 +1602,10 @@ fn upload_state_journal(
                 }
             }
             for path in &framed {
-                let meta = std::fs::symlink_metadata(fsutil::safe_join(root, path)?)?;
-                visit(path, &fsutil::meta_of(&meta))?;
+                visit(path, &root.meta(path)?)?;
             }
         } else {
-            walk_state(root, &mut visit)?;
+            root.walk(&mut visit)?;
         }
         drop(visit);
         if std::env::var_os("LAYR_TRACE").is_some() {
@@ -1539,7 +1615,9 @@ fn upload_state_journal(
         flush_part(&mut parts, journal.as_deref_mut(), (state, &attempt), &mut part, &mut current, &mut part_entries)?;
         parts.finish(&mut |_, ()| Ok(()))?;
         if let Some(mut chunker) = chunker {
-            chunker.finish(root, &chunks, &|root: &Path, path: &str| content(root, path, &files[path].0))?;
+            chunker.finish(&chunks, &|path| root.meta(path).map_or(0, |meta| meta.size), &|path| {
+                root.content(path, &files[path].0)
+            })?;
             bytes += chunker.bytes;
             frames += chunker.packs;
             *chunk_hashes = chunker.into_hashes();
@@ -1642,17 +1720,26 @@ fn upload_state(
         store,
         descriptor,
         state,
-        root,
+        Root::Folder(root),
         base,
         &mut index,
         &mut BTreeMap::new(),
-        base_root,
+        base_root.map(Root::Folder),
         btrfs,
         None,
         None,
     );
     *hashes = index.entries;
     result
+}
+
+/// The tree that a push reads from a state view: its object tree when the state is here only as objects, else its
+/// folder.
+fn root_of<'a>(source: &'a dyn layr_store::sync::StateRead) -> Root<'a> {
+    match source.objects().and_then(|objects| objects.downcast_ref::<std::sync::Arc<crate::object_tree::ObjectTree>>()) {
+        Some(tree) => Root::Objects(tree),
+        None => Root::Folder(source.legacy_root()),
+    }
 }
 
 /// Records which chunks the files of a pushed tree have.
@@ -2814,6 +2901,81 @@ pub(super) mod tests {
         finish_fixture(&ctx, repo, &root)
     }
 
+    /// A state that is here only as cold objects: its files are written to the object store from a folder that goes
+    /// after, and its record names the tree and the times table.
+    fn add_object_state(ctx: &Ctx, repo: &Repo, parents: &[String], files: &[(&str, &[u8])]) -> Result<String> {
+        let id = crate::ids::new_id();
+        let native = repo.p.dir.join(format!("native-{id}"));
+        std::fs::create_dir(&native)?;
+        for (path, bytes) in files {
+            std::fs::write(native.join(path), bytes)?;
+        }
+        std::os::unix::fs::symlink("f0", native.join("link"))?;
+        let objects = crate::objstore::open(&repo.p)?;
+        let options = layr_objects::WriteOptions {
+            temperature: layr_objects::Temperature::Cold,
+            previous: None,
+            exclude: Vec::new(),
+            similar: false,
+        };
+        let report = layr_objects::write::write_tree(&objects, &native, &options)?;
+        std::fs::remove_dir_all(&native)?;
+        let state: crate::model::StateRec = serde_json::from_value(serde_json::json!({"id":id,"kind":"commit",
+            "subvol":crate::ids::new_id(),"author":{"name":"Test","email":"test@example.test"},"parents":parents,
+            "time":crate::ids::now_ms(),"tree":report.tree.context("tree")?.hex(),"times":report.times.context("times")?.hex()}))?;
+        let mut record = crate::model::DraftRecord::new("state");
+        record.states.push(state);
+        repo.p.lock_maintenance()?.append(record, &ctx.actor())?;
+        repo.p.db.test_connection().execute("UPDATE states SET present=0 WHERE id=?1", [&id])?;
+        Ok(id)
+    }
+
+    /// A push reads a state that is here only as objects from the object store (docs/cache-overlays.md, "One copy on
+    /// disk"): it builds no folder of it, and the remote gets its bytes, link and times. Its child goes up as its
+    /// changes: two object trees compare by their folder ids, and only the changed file is read and sent.
+    #[test]
+    fn a_state_here_only_as_objects_goes_up_without_a_folder() -> Result<()> {
+        let root = std::env::temp_dir().join(crate::ids::new_id());
+        let (ctx, store) = counted_remote(&root)?;
+        let repo = branch_fixture(&ctx, &store);
+        assert_eq!(push(&store, &ctx, &repo, &Options::default())?.states, 4);
+        let mut files: Vec<(String, Vec<u8>)> =
+            (0..20).map(|n| (format!("f{n}"), format!("file {n}: {}\n", "x".repeat(n * 100)).into_bytes())).collect();
+        let parent = add_object_state(&ctx, &repo, &[], &borrowed(&files))?;
+        assert!(!repo.p.has_state(&parent));
+        assert_eq!(push(&store, &ctx, &repo, &Options::default())?.states, 1);
+        assert!(!repo.p.has_state(&parent), "the push built no folder of the state");
+        files[7].1 = b"changed content\n".to_vec();
+        let child = add_object_state(&ctx, &repo, std::slice::from_ref(&parent), &borrowed(&files))?;
+        assert_eq!(push(&store, &ctx, &repo, &Options::default())?.states, 1);
+        assert!(!repo.p.has_state(&child), "the push built no folder of the child");
+        let reads = repo.p.meta_dir().join("object-reads");
+        assert_eq!(std::fs::read_dir(&reads).map_or(0, |entries| entries.count()), 0, "no object read stays");
+        let descriptor = store.descriptor()?;
+        let identity = store.identity(&descriptor, None)?;
+        let records = reader::records(&store.backend, &identity, &descriptor.project)?;
+        let mut source = reader::Reader::new(&store.backend, &identity, &records.keys);
+        let attempts = reader::attempts(&store.backend)?;
+        let (_, _, tree) = source.tree(&child, &attempts[&child])?;
+        assert_eq!(tree.files.len(), 21);
+        for (path, entry) in &tree.files {
+            assert_eq!(entry.3[0].0 == child, path == "f7", "{path} links {:?}", entry.3);
+        }
+        assert_eq!(tree.files["link"].0, "120000");
+        let objects = crate::objstore::open(&repo.p)?;
+        let refs = crate::objstore::recorded_refs(&repo.p, &child)?.context("refs")?;
+        let view = crate::object_tree::ObjectTree::new(objects, refs, &root.join("reads"))?;
+        for (path, ns) in &tree.times {
+            assert_eq!(Some(*ns), u64::try_from(view.entry(path)?.context("entry")?.ns).ok(), "time of {path}");
+        }
+        drop(view);
+        for (path, bytes) in &files {
+            assert_eq!(&source.read(&tree.files[path])?, bytes, "{path}");
+        }
+        assert_eq!(source.read(&tree.files["link"])?, b"f0");
+        finish_fixture(&ctx, repo, &root)
+    }
+
     #[test]
     fn every_part_is_acknowledged_before_its_tree_and_a_failed_part_publishes_nothing() -> Result<()> {
         let root = std::env::temp_dir().join(crate::ids::new_id());
@@ -3598,7 +3760,9 @@ pub(super) mod tests {
         std::thread::scope(|scope| -> Result<()> {
             let mut chunker =
                 super::super::chunked::Writer::open(scope, &store, &descriptor.recipient, &identity, key, BTreeMap::new())?;
-            chunker.finish(&base_root, inherited, &|root: &Path, path: &str| Ok(std::fs::read(root.join(path))?))
+            chunker.finish(inherited, &|path| std::fs::metadata(base_root.join(path)).map_or(0, |m| m.len()), &|path| {
+                Ok(std::fs::read(base_root.join(path))?)
+            })
         })?;
         let now = places()?;
         assert!(inherited.values().flatten().all(|id| now.contains_key(id)), "every chunk of the child is in a pack");

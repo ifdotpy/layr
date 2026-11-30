@@ -475,7 +475,7 @@ fn hold_before_free() {
 }
 
 /// Release the pins of processes that are gone (a crash inside a pinned read).
-fn release_dead_pins(p: &Project) -> Result<()> {
+pub(crate) fn release_dead_pins(p: &Project) -> Result<()> {
     let holders = p.db.pin_holders()?;
     let processes = HolderProcesses::new(&holders);
     for holder in holders {

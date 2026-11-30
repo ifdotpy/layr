@@ -27,6 +27,11 @@ pub struct FetchSelection<S, L> {
 /// Opening it may rebuild local objects/Git content but must never initiate a remote restore.
 pub trait StateRead {
     fn legacy_root(&self) -> &Path;
+    /// The object tree of a state that is here only as objects; the application knows its type. A push reads its files
+    /// from the object store and builds no folder. None: read `legacy_root`.
+    fn objects(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }
 
 pub trait LocalReplica {
@@ -77,6 +82,11 @@ pub trait LocalReplica {
     fn pin_state(&self, id: &str) -> Result<()>;
     fn check_secrets(&self, ids: &[String]) -> Result<()>;
     fn has_state(&self, id: &str) -> bool;
+    /// Whether `open_state` gives the tree of `id` without a build from another source: a folder here, or objects that
+    /// a push reads as they are (`StateRead::objects`).
+    fn readable(&self, id: &str) -> bool {
+        self.has_state(id)
+    }
     fn is_overlay(&self) -> bool;
     /// The caller pins the selected state for the command before opening a view.
     fn open_state(&self, id: &str) -> Result<Box<dyn StateRead + '_>>;

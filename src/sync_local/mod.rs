@@ -147,6 +147,9 @@ impl LocalReplica for Local<'_, '_> {
     fn has_state(&self, id: &str) -> bool {
         self.repo().p.has_state(id)
     }
+    fn readable(&self, id: &str) -> bool {
+        self.has_state(id) || self.object_refs(id).ok().flatten().is_some()
+    }
     fn is_overlay(&self) -> bool {
         self.repo().p.is_overlay()
     }

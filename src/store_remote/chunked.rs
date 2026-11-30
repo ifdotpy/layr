@@ -368,13 +368,13 @@ impl<'scope, 'env> Writer<'scope, 'env> {
     /// Publishes the last pack, then checks that every chunk of the tree (`chunked`) that this push did not write is
     /// still published: a deletion may have released it since the push started, or before (a delta copies the ids
     /// of its unchanged files from a base tree that a sweep kept only as a base). Missing chunks go up again from the
-    /// files in `root`. A deletion between this check and the tree publication remains possible; `fsck` reports such
-    /// a tree and the next push of its line repairs it.
+    /// files of the tree: `size` gives the size of a file before `content` reads it. A deletion between this check and
+    /// the tree publication remains possible; `fsck` reports such a tree and the next push of its line repairs it.
     pub(crate) fn finish(
         &mut self,
-        root: &Path,
         chunked: &BTreeMap<String, Vec<String>>,
-        content: &dyn Fn(&Path, &str) -> Result<Vec<u8>>,
+        size: &dyn Fn(&str) -> u64,
+        content: &dyn Fn(&str) -> Result<Vec<u8>>,
     ) -> Result<()> {
         self.flush()?;
         if chunked.values().flatten().all(|id| self.written.contains(id)) {
@@ -391,9 +391,8 @@ impl<'scope, 'env> Writer<'scope, 'env> {
             if !ids.iter().any(|id| missing.contains(id)) {
                 continue;
             }
-            let size = std::fs::symlink_metadata(root.join(path)).map_or(0, |meta| meta.len());
-            self.reserve(size)?;
-            let data = content(root, path)?;
+            self.reserve(size(path))?;
+            let data = content(path)?;
             for chunk in chunks::split(&data) {
                 let id = chunks::id(&self.key, chunk);
                 if missing.contains(&id) {
@@ -1251,7 +1250,11 @@ mod tests {
             release_now(&store, &identity, &recipient, &indexes, &dead);
             assert!(places(&store.backend, None, &identity).unwrap().is_empty());
             let chunked = BTreeMap::from([("a".to_string(), ids.clone())]);
-            second.finish(&files, &chunked, &|root: &Path, path: &str| Ok(std::fs::read(root.join(path))?)).unwrap();
+            second
+                .finish(&chunked, &|path| std::fs::metadata(files.join(path)).map_or(0, |m| m.len()), &|path| {
+                    Ok(std::fs::read(files.join(path))?)
+                })
+                .unwrap();
             let now = places(&store.backend, None, &identity).unwrap();
             assert!(ids.iter().all(|id| now.contains_key(id)), "the push uploaded the released chunks again");
             ids
