@@ -505,8 +505,14 @@ pub(crate) struct Planned<'r, 'a, 'scope, 'env> {
 
 impl Planned<'_, '_, '_, '_> {
     /// The content of the next chunked file of the plan (`Reader::file`).
+    #[cfg(test)]
     pub(crate) fn next_file(&mut self, ids: &[String], size: u64) -> Result<Vec<u8>> {
         self.reader.read(ids, size, Some(&mut self.ahead))
+    }
+
+    /// Appends one chunk from the plan (or on-demand pack) into `out`, bounded by `size`.
+    pub(crate) fn append_chunk(&mut self, id: &str, out: &mut Vec<u8>, size: u64) -> Result<()> {
+        self.reader.append(id, out, size, Some(&mut self.ahead))
     }
 }
 

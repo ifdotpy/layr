@@ -396,6 +396,90 @@ pub(crate) fn nearest_ancestor(repo: &Repo, id: &str, wanted: &mut dyn FnMut(&st
     Ok(found)
 }
 
+/// Whether `id` can be read locally (native state folder or local v2 object store) without any remote fetch.
+pub(crate) fn locally_readable(repo: &Repo, id: &str) -> bool {
+    repo.p.has_state(id) || crate::objstore::verified(&repo.p, id).ok().flatten().is_some()
+}
+
+/// Choose the best locally readable base state for restoring `state` without requiring that base to still
+/// exist on the remote (e.g. `history=last` sweeps parent trees from S3, or intermediate states were skipped).
+pub(crate) fn best_local_base(
+    repo: &Repo,
+    state: &StateRec,
+    available: &BTreeMap<String, String>,
+) -> Option<String> {
+    let readable = |id: &str| id != state.id && locally_readable(repo, id);
+    // 1. Immediate parent / derived_from: prefer one whose remote tree is also listed, else any local one.
+    if let Some(id) = state
+        .parents
+        .iter()
+        .chain(state.derived_from.iter())
+        .find(|id| available.contains_key(*id) && readable(id))
+    {
+        return Some(id.clone());
+    }
+    if let Some(id) = state.parents.iter().chain(state.derived_from.iter()).find(|id| readable(id)) {
+        return Some(id.clone());
+    }
+    // 2. Nearest locally readable ancestor (handles skipped intermediate states across any history gap).
+    if let Ok(Some(id)) = nearest_ancestor(repo, &state.id, &mut |id| readable(id)) {
+        return Some(id);
+    }
+    // 3. For overlays (especially cache overlays whose parent chain was reset or comes from another line),
+    //    pick the best locally readable state in the same overlay (line head first, else newest local state).
+    if repo.p.is_overlay() {
+        let mut best: Option<(i64, bool, String)> = None;
+        let consider = |best: &mut Option<(i64, bool, String)>, id: String, prefer: bool| {
+            if !readable(&id) {
+                return;
+            }
+            let Ok(Some(st)) = repo.p.db.state(&id) else { return };
+            // Avoid using an empty root state when a populated cache state exists.
+            if st.parents.is_empty() && st.cache_of.is_none() {
+                return;
+            }
+            if state.cache_platform.is_some()
+                && st.cache_platform.is_some()
+                && st.cache_platform != state.cache_platform
+            {
+                return;
+            }
+            let key = (st.time, prefer);
+            if best.as_ref().is_none_or(|(t, p, _)| (prefer, st.time) > (*p, *t)) {
+                *best = Some((key.0, key.1, id));
+            }
+        };
+        if let Some(lid) = &state.line {
+            if let Ok(heads) = repo.p.db.line_heads(lid) {
+                for (_, head) in heads {
+                    consider(&mut best, head, true);
+                }
+            }
+            if let Ok(Some(line)) = repo.p.db.line_by_id(lid) {
+                consider(&mut best, line.head, true);
+            }
+        }
+        if best.is_none() {
+            if let Ok(lines) = repo.p.db.lines() {
+                for line in lines {
+                    consider(&mut best, line.head, false);
+                }
+            }
+        }
+        if best.is_none() {
+            if let Ok(kept) = repo.p.db.kept_state_ids() {
+                for id in kept {
+                    consider(&mut best, id, false);
+                }
+            }
+        }
+        if let Some((_, _, id)) = best {
+            return Some(id);
+        }
+    }
+    None
+}
+
 pub(crate) fn state_ancestry(repo: &Repo, id: &str) -> Result<Vec<String>> {
     state_ancestries(repo, [id.to_string()])
 }
@@ -669,10 +753,18 @@ pub(crate) fn caches_of_lines_for(repo: &Repo, orepo: &Repo, lines: &[String], u
         let line = repo.line(name).with_context(|| format!("--line: no line {name}"))?;
         // The line on the overlay: its own name or id, or a name of layr before 0.44 (`line-<id>.<platform>`).
         if let Some(own) = crate::overlay::find_follow_line(&orepo.p.db, &line)? {
-            if !orepo.p.db.state(&own.head)?.is_some_and(|st| crate::cache_overlay::other_platform(st.cache_platform.as_deref()))
-                && usable_by(repo, orepo, &own.head, uid)?
-            {
-                out.insert(own.head);
+            let mut heads = vec![own.head];
+            for (_, head) in orepo.p.db.line_heads(&own.id)? {
+                if !heads.contains(&head) {
+                    heads.push(head);
+                }
+            }
+            for head in heads {
+                if !orepo.p.db.state(&head)?.is_some_and(|st| crate::cache_overlay::other_platform(st.cache_platform.as_deref()))
+                    && usable_by(repo, orepo, &head, uid)?
+                {
+                    out.insert(head);
+                }
             }
         }
         // Every machine's head of the line: a check runner's own main can be an old head while a server

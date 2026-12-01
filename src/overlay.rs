@@ -94,7 +94,7 @@ impl MergeKind {
 /// The properties of an overlay (docs/cache-overlays.md, section 2). Each one is the setting
 /// `overlay.<name>.<property>`; a missing setting is the default, which keeps the behaviour of
 /// overlays without properties.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Props {
     /// The number of states each overlay line keeps on its first-parent chain. None: all.
     pub history: Option<u32>,
@@ -111,6 +111,24 @@ pub struct Props {
     /// `protected`: a part that another user saved only from a protected line. `readers`: any
     /// part that the reader may read. None: `protected` for a build-output overlay, else `readers`.
     pub trust: Option<Trust>,
+    /// `secret-index=on|off`: whether `secrets::index()` indexes values from this overlay to block
+    /// leaking them into shared changes. Default `true` so credential overlays stay protected;
+    /// set `false` (`--secret-index off`) for non-secret code/patches overlays.
+    pub secret_index: bool,
+}
+
+impl Default for Props {
+    fn default() -> Self {
+        Self {
+            history: None,
+            quiet: false,
+            merge: MergeKind::ThreeWay,
+            prune: None,
+            platform: None,
+            trust: None,
+            secret_index: true,
+        }
+    }
 }
 
 /// The `trust` property of an overlay.
@@ -138,7 +156,42 @@ impl Trust {
 }
 
 /// The property names, in the order that `overlay list` shows them.
-pub const PROPS: &[&str] = &["history", "quiet", "merge", "prune", "platform", "trust"];
+pub const PROPS: &[&str] = &["history", "quiet", "merge", "prune", "platform", "trust", "secret-index"];
+
+/// Known `<os>-<arch>` platform suffixes carried by legacy cache overlays whose records
+/// lack an explicit `overlay.<name>.platform` setting.
+const KNOWN_PLATFORM_SUFFIXES: &[&str] = &[
+    "macos-aarch64",
+    "macos-x86_64",
+    "linux-x86_64",
+    "linux-aarch64",
+    "windows-x86_64",
+    "windows-aarch64",
+];
+
+/// Infer a `<os>-<arch>` platform suffix from a legacy overlay name such as
+/// `chromium.linux-x86_64` or `foo.linux-x86_64.view.bar`.
+pub fn inferred_platform_from_name(name: &str) -> Option<&'static str> {
+    let base = name.split_once(".view.").map_or(name, |(prefix, _)| prefix);
+    KNOWN_PLATFORM_SUFFIXES
+        .iter()
+        .copied()
+        .find(|&p| base.strip_suffix(p).is_some_and(|prefix| prefix.ends_with('.')))
+}
+
+/// Whether `platform` belongs to another platform than `host`.
+pub fn platform_differs_from(platform: &str, host: &str) -> bool {
+    platform != host && !host.starts_with(&format!("{platform}-"))
+}
+
+/// If `platform` is absent, infer a foreign platform from a legacy overlay name's suffix
+/// (`<folder>.<os>-<arch>`) when it differs from `host`.
+pub fn inferred_foreign_platform(name: &str, platform: Option<&str>, host: &str) -> Option<&'static str> {
+    if platform.is_some() {
+        return None;
+    }
+    inferred_platform_from_name(name).filter(|p| platform_differs_from(p, host))
+}
 
 /// A platform key as `--platform` takes it: lowercase letters, digits, `-` and `_` (for example
 /// `macos-aarch64`, `linux-x86_64`).
@@ -151,7 +204,7 @@ pub fn platform_name(s: &str) -> Option<String> {
 /// (`cache_platform()`, `<os>-<arch>`). An overlay with no platform is on every platform.
 pub fn other_platform_overlay(platform: Option<&str>) -> bool {
     let here = crate::model::cache_platform();
-    platform.is_some_and(|p| p != here && !here.starts_with(&format!("{p}-")))
+    platform.is_some_and(|p| platform_differs_from(p, &here))
 }
 
 /// The value of `prune=<name>|none`: a lowercase adapter name (letters, digits, `-`), or `none`. An adapter
@@ -193,6 +246,13 @@ impl Props {
             "prune" => self.prune.as_ref().map(|n| json!(n)).unwrap_or(json!(null)),
             "platform" => self.platform.as_ref().map(|n| json!(n)).unwrap_or(json!(null)),
             "trust" => self.trust.map(|t| json!(t.name())).unwrap_or(json!(null)),
+            "secret-index" => {
+                if self.secret_index {
+                    json!(null)
+                } else {
+                    json!(false)
+                }
+            }
             _ => json!(null),
         }
     }
@@ -209,6 +269,7 @@ impl Props {
         p.prune = get("prune").and_then(|v| v.as_str().and_then(prune_name));
         p.platform = get("platform").and_then(|v| v.as_str().and_then(platform_name));
         p.trust = get("trust").and_then(|v| v.as_str().and_then(Trust::parse));
+        p.secret_index = get("secret-index").and_then(|v| v.as_bool()).unwrap_or(true);
         p
     }
 
@@ -235,6 +296,9 @@ impl Props {
         if let Some(t) = self.trust {
             out.push(format!("trust={}", t.name()));
         }
+        if !self.secret_index {
+            out.push("secret-index=off".into());
+        }
         out
     }
 
@@ -251,6 +315,9 @@ impl Props {
         }
         if let Some(t) = self.trust {
             v["trust"] = serde_json::json!(t.name());
+        }
+        if !self.secret_index {
+            v["secret_index"] = serde_json::json!(false);
         }
         v
     }
@@ -465,13 +532,41 @@ pub fn tree_size(root: &Path) -> u64 {
 }
 
 impl Repo<'_> {
+    /// Whether folder/cache overlay `name` (with explicit `platform` setting) is a legacy
+    /// foreign-platform overlay: no explicit `platform` setting, name carries a known
+    /// `<os>-<arch>` suffix for another platform than this host, and its overlay project is absent
+    /// locally. Emits a single warning per `(project, overlay)` per process when skipped.
+    pub(crate) fn skip_absent_legacy_foreign_overlay(&self, name: &str, platform: Option<&str>) -> bool {
+        let host = crate::model::cache_platform();
+        let Some(inferred) = inferred_foreign_platform(name, platform, &host) else {
+            return false;
+        };
+        let present = self.p.store.project_dir(&format!("{}%{name}", self.p.name)).is_ok_and(|d| d.exists());
+        if present {
+            return false;
+        }
+        static WARNED: std::sync::OnceLock<std::sync::Mutex<BTreeSet<(String, String)>>> = std::sync::OnceLock::new();
+        let warned = WARNED.get_or_init(|| std::sync::Mutex::new(BTreeSet::new()));
+        if warned.lock().unwrap_or_else(|e| e.into_inner()).insert((self.p.id.clone(), name.to_string())) {
+            eprintln!(
+                "warning: skipping legacy foreign-platform cache overlay '{name}' (inferred platform={inferred}, host={host}); set its platform with 'layr overlay set {name} --platform {inferred}'"
+            );
+        }
+        true
+    }
+
     /// The folder overlays of the project on this platform: name and folder. An overlay with
     /// `platform=<key>` of another platform is left out (docs/overlays.md, section 1a, slice 3).
+    /// Legacy folder overlays lacking `platform=` whose name carries a foreign platform suffix and
+    /// whose overlay project is absent locally are also skipped with a single warning.
     pub fn folder_overlays(&self) -> Result<Vec<(String, String)>> {
         Ok(self
             .all_folder_overlays()?
             .into_iter()
-            .filter(|(_, _, p)| !crate::overlay::other_platform_overlay(p.as_deref()))
+            .filter(|(n, _, p)| {
+                !crate::overlay::other_platform_overlay(p.as_deref())
+                    && !self.skip_absent_legacy_foreign_overlay(n, p.as_deref())
+            })
             .map(|(n, f, _)| (n, f))
             .collect())
     }
@@ -500,7 +595,7 @@ impl Repo<'_> {
             let Some(view) = self.overlay_setting(&name, VIEW)?.and_then(|v| v.as_str().map(str::to_owned)) else { continue };
             let Some(f) = self.overlay_setting(&name, "folder")?.and_then(|v| v.as_str().map(str::to_owned)) else { continue };
             let p = self.overlay_setting(&name, "platform")?.and_then(|v| v.as_str().and_then(platform_name));
-            if !other_platform_overlay(p.as_deref()) {
+            if !other_platform_overlay(p.as_deref()) && !self.skip_absent_legacy_foreign_overlay(&name, p.as_deref()) {
                 out.push((name, f, view));
             }
         }
@@ -531,7 +626,10 @@ impl Repo<'_> {
     pub fn folder_overlay_of(&self, folder: &str) -> Result<Option<String>> {
         let mut found: Option<(String, bool)> = None;
         for (n, f, p) in self.all_folder_overlays()? {
-            if f != folder || crate::overlay::other_platform_overlay(p.as_deref()) {
+            if f != folder
+                || crate::overlay::other_platform_overlay(p.as_deref())
+                || self.skip_absent_legacy_foreign_overlay(&n, p.as_deref())
+            {
                 continue;
             }
             if found.as_ref().is_none_or(|(_, own)| !own && p.is_some()) {
@@ -4208,6 +4306,7 @@ mod tests {
             prune: Some("pnpm".into()),
             platform: Some("linux-x86_64".into()),
             trust: Some(Trust::Protected),
+            secret_index: false,
         };
         let values: BTreeMap<&str, serde_json::Value> = PROPS.iter().map(|k| (*k, p.value(k))).collect();
         assert_eq!(Props::from_settings(|k| values.get(k).cloned().filter(|v| !v.is_null())), p);
@@ -4219,13 +4318,52 @@ mod tests {
                 "merge=union-theirs",
                 "prune=pnpm",
                 "platform=linux-x86_64",
-                "trust=protected"
+                "trust=protected",
+                "secret-index=off"
             ]
         );
+        assert_eq!(p.to_json()["secret_index"], serde_json::json!(false));
+        assert!(Props::default().secret_index);
+        assert!(Props::default().to_json().get("secret_index").is_none());
         // Defaults are no settings at all, and unknown values read as defaults.
         assert!(PROPS.iter().all(|k| Props::default().value(k).is_null()));
         let odd = Props::from_settings(|k| Some(serde_json::json!(if k == "history" { "many" } else { "?" })));
         assert_eq!(odd, Props::default());
+    }
+
+    #[test]
+    fn inferred_foreign_platform_handles_legacy_suffixes_both_ways() {
+        // Legacy Linux overlays on macOS
+        assert_eq!(inferred_foreign_platform("chromium.linux-x86_64", None, "macos-aarch64"), Some("linux-x86_64"));
+        assert_eq!(
+            inferred_foreign_platform(
+                "tools.tests.fixtures.keytar-runtime-owner.target.linux-x86_64",
+                None,
+                "macos-aarch64"
+            ),
+            Some("linux-x86_64")
+        );
+        assert_eq!(inferred_foreign_platform("foo.linux-aarch64", None, "macos-aarch64"), Some("linux-aarch64"));
+        assert_eq!(inferred_foreign_platform("foo.windows-x86_64", None, "macos-aarch64"), Some("windows-x86_64"));
+        assert_eq!(inferred_foreign_platform("foo.windows-aarch64", None, "macos-aarch64"), Some("windows-aarch64"));
+        assert_eq!(inferred_foreign_platform("foo.macos-x86_64", None, "macos-aarch64"), Some("macos-x86_64"));
+        assert_eq!(inferred_foreign_platform("foo.linux-x86_64.view.bar", None, "macos-aarch64"), Some("linux-x86_64"));
+
+        // Vice versa: legacy macOS overlays on Linux
+        assert_eq!(inferred_foreign_platform("foo.macos-aarch64", None, "linux-x86_64"), Some("macos-aarch64"));
+        assert_eq!(inferred_foreign_platform("foo.macos-x86_64", None, "linux-x86_64"), Some("macos-x86_64"));
+
+        // Same host platform: never foreign
+        assert_eq!(inferred_foreign_platform("foo.macos-aarch64", None, "macos-aarch64"), None);
+        assert_eq!(inferred_foreign_platform("foo.linux-x86_64", None, "linux-x86_64"), None);
+
+        // Explicit platform setting disables inference
+        assert_eq!(inferred_foreign_platform("foo.linux-x86_64", Some("macos-aarch64"), "macos-aarch64"), None);
+
+        // Non-platform legacy names (`cache.<folder>`, hyphenated, bare) are unaffected
+        assert_eq!(inferred_foreign_platform("cache.target", None, "macos-aarch64"), None);
+        assert_eq!(inferred_foreign_platform("foo-linux-x86_64", None, "macos-aarch64"), None);
+        assert_eq!(inferred_foreign_platform("linux-x86_64", None, "macos-aarch64"), None);
     }
 
     #[test]

@@ -121,15 +121,26 @@ fn source_file(root: &Path, path: &str, key: &[u8], index: &mut Index) -> Result
 fn index(ctx: &Ctx, repo: &Repo, key: &[u8]) -> Result<Index> {
     let mut hashes = Index::default();
     let mut overlay_paths = BTreeSet::new();
+    let mut skipped_overlays = BTreeSet::new();
     for name in repo.overlay_names()? {
         // A machine without the overlay key has no overlay project and no values to protect.
-        let Ok(overlay) = repo.overlay_repo(&name) else { continue };
+        let Ok(overlay) = repo.overlay_repo(&name) else {
+            skipped_overlays.insert(name);
+            continue;
+        };
         if !repo.reads_overlay(&name, ctx.caller.uid, ctx.caller.gid)? {
+            skipped_overlays.insert(name);
             continue;
         }
         // A folder overlay holds build output, not values: reading it would hash a whole cache
         // folder on every check (docs/cache-overlays.md).
         if repo.overlay_setting(&name, "folder")?.is_some() {
+            skipped_overlays.insert(name);
+            continue;
+        }
+        // An overlay with `secret-index=off` holds non-secret code/patches, not credentials.
+        if !repo.overlay_props(&name)?.secret_index {
+            skipped_overlays.insert(name);
             continue;
         }
         for line in overlay.lines()? {
@@ -155,7 +166,12 @@ fn index(ctx: &Ctx, repo: &Repo, key: &[u8]) -> Result<Index> {
         if line.owner != ctx.caller.uid && !ctx.caller.is_root() {
             continue;
         }
-        overlay_paths.extend(repo.pending_moves(&line).into_keys());
+        overlay_paths.extend(
+            repo.pending_moves(&line)
+                .into_iter()
+                .filter(|(_, overlay_name)| !skipped_overlays.contains(overlay_name))
+                .map(|(path, _)| path),
+        );
         let root = repo.working(&line);
         if !root.exists() {
             continue;
@@ -225,11 +241,83 @@ fn matches_line(key: &[u8], index: &Index, line: &str) -> BTreeSet<String> {
     found
 }
 
-fn refusal(path: &str, location: &str, hash: &str, rev: &str) -> anyhow::Error {
+/// Maximum distinct `(path, hmac)` secret findings collected in a single scan pass.
+const MAX_FINDINGS: usize = 20;
+
+struct Finding {
+    path: String,
+    location: String,
+    hash: String,
+    rev: String,
+}
+
+#[derive(Default)]
+struct Findings {
+    items: Vec<Finding>,
+    seen: BTreeSet<(String, String)>,
+    truncated: bool,
+}
+
+impl Findings {
+    fn full(&self) -> bool {
+        self.truncated
+    }
+
+    fn record(&mut self, path: &str, location: String, hash: String, rev: &str) {
+        let key = (path.to_string(), hash.clone());
+        if self.seen.contains(&key) {
+            return;
+        }
+        if self.items.len() >= MAX_FINDINGS {
+            self.truncated = true;
+            return;
+        }
+        self.seen.insert(key);
+        self.items.push(Finding {
+            path: path.to_string(),
+            location,
+            hash,
+            rev: rev.to_string(),
+        });
+    }
+
+    fn into_result(self) -> Result<()> {
+        if self.items.is_empty() {
+            return Ok(());
+        }
+        if self.items.len() == 1 && !self.truncated {
+            let f = &self.items[0];
+            return Err(refusal(&f.path, &f.location, &f.hash, &f.rev));
+        }
+        let mut lines = Vec::with_capacity(self.items.len() + 2);
+        let more = if self.truncated {
+            format!(" (stopped after {MAX_FINDINGS} distinct findings; more may exist)")
+        } else {
+            String::new()
+        };
+        lines.push(format!("{} secrets detected{more}:", self.items.len()));
+        for f in &self.items {
+            let (scope, quoted, rev) = refusal_parts(&f.path, &f.hash, &f.rev);
+            lines.push(format!(
+                "  {}:{}; declassify id {scope}; layr approve --declassify {quoted} {rev}",
+                f.path, f.location
+            ));
+        }
+        lines.push("keep the values in an overlay, or an admin marks each as not secret with the commands above".into());
+        Err(anyhow::anyhow!(lines.join("\n")))
+    }
+}
+
+fn refusal_parts(path: &str, hash: &str, rev: &str) -> (String, String, String) {
     let scope = format!("{path}@{}", &hash[..16]);
     let quoted = format!("'{}'", scope.replace('\'', "'\"'\"'"));
     let display = crate::ids::display(rev);
     let rev = if display != rev && display.len() > 7 { display[..7].to_string() } else { rev.to_string() };
+    (scope, quoted, rev)
+}
+
+fn refusal(path: &str, location: &str, hash: &str, rev: &str) -> anyhow::Error {
+    let (scope, quoted, rev) = refusal_parts(path, hash, rev);
     anyhow::anyhow!(
         "secret detected at {path}:{location}; declassify id {scope};\n\
          keep the value in an overlay, or an admin marks it as not secret: layr approve --declassify {quoted} {rev}"
@@ -249,6 +337,7 @@ fn scan_large(
     index: &Index,
     approvals: &BTreeSet<(String, String)>,
     rev: &str,
+    findings: &mut Findings,
 ) -> Result<()> {
     let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(root.at(path)?)?;
     let mut chunk = vec![0u8; 1 << 20];
@@ -256,12 +345,15 @@ fn scan_large(
     let mut offset = 0u64;
     let mut start = 0u64;
     let mut length = 0u64;
-    let finish = |token: &mut VecDeque<u8>, start: u64, length: u64| -> Result<()> {
+    let finish = |token: &mut VecDeque<u8>, start: u64, length: u64, findings: &mut Findings| -> Result<()> {
         if length >= 12 {
             let text = std::str::from_utf8(token.make_contiguous())?;
             for hash in matches_line(key, index, text) {
                 if !approvals.contains(&(path.to_string(), hash.clone())) {
-                    return Err(refusal(path, &format!("byte {start}"), &hash, rev));
+                    findings.record(path, format!("byte {start}"), hash, rev);
+                    if findings.full() {
+                        break;
+                    }
                 }
             }
         }
@@ -269,6 +361,9 @@ fn scan_large(
         Ok(())
     };
     loop {
+        if findings.full() {
+            return Ok(());
+        }
         let n = file.read(&mut chunk)?;
         if n == 0 {
             break;
@@ -284,13 +379,16 @@ fn scan_large(
                 }
                 length += 1;
             } else {
-                finish(&mut token, start, length)?;
+                finish(&mut token, start, length, findings)?;
                 length = 0;
+                if findings.full() {
+                    return Ok(());
+                }
             }
             offset += 1;
         }
     }
-    finish(&mut token, start, length)?;
+    finish(&mut token, start, length, findings)?;
     Ok(())
 }
 
@@ -311,9 +409,12 @@ fn check_tree(
         return Ok(());
     }
     let approvals = allowed(repo)?;
-    check_indexed(old, new, rev, &key, &hashes, &approvals, changes)
+    let mut findings = Findings::default();
+    check_indexed(old, new, rev, &key, &hashes, &approvals, changes, &mut findings)?;
+    findings.into_result()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_indexed(
     old: Option<&Snap>,
     new: &Snap,
@@ -322,6 +423,7 @@ fn check_indexed(
     hashes: &Index,
     approvals: &BTreeSet<(String, String)>,
     changes: Option<&[crate::changes::EntryChange]>,
+    findings: &mut Findings,
 ) -> Result<()> {
     let files = match old {
         Some(old) => match changes {
@@ -337,9 +439,12 @@ fn check_indexed(
             .collect::<Result<Vec<_>>>()?,
     };
     for file in files {
+        if findings.full() {
+            break;
+        }
         let Some(side) = &file.new else { continue };
         if side.big.is_some() {
-            scan_large(new, &side.path, &key, &hashes, &approvals, rev)?;
+            scan_large(new, &side.path, key, hashes, approvals, rev, findings)?;
             continue;
         }
         let old = file.old.as_ref().map(|s| String::from_utf8_lossy(&s.data)).unwrap_or_default();
@@ -347,10 +452,16 @@ fn check_indexed(
         let diff = similar::TextDiff::from_lines(old.as_ref(), new.as_ref());
         for change in diff.iter_all_changes().filter(|c| c.tag() == similar::ChangeTag::Insert) {
             let line = change.new_index().unwrap_or(0) + 1;
-            for hash in matches_line(&key, &hashes, change.value()) {
+            for hash in matches_line(key, hashes, change.value()) {
                 if !approvals.contains(&(side.path.clone(), hash.clone())) {
-                    return Err(refusal(&side.path, &line.to_string(), &hash, rev));
+                    findings.record(&side.path, line.to_string(), hash, rev);
+                    if findings.full() {
+                        break;
+                    }
                 }
+            }
+            if findings.full() {
+                break;
             }
         }
     }
@@ -386,13 +497,17 @@ pub fn check_states<'a>(ctx: &Ctx, repo: &Repo, states: impl IntoIterator<Item =
         return Ok(());
     }
     let approvals = allowed(repo)?;
+    let mut findings = Findings::default();
     for state in states {
+        if findings.full() {
+            break;
+        }
         let record = repo.state(state)?;
         let root = repo.state_src(state)?;
         let old = record.parents.first().map(|parent| repo.state_src(parent)).transpose()?;
-        check_indexed(old.as_ref(), &root, state, &key, &hashes, &approvals, None)?;
+        check_indexed(old.as_ref(), &root, state, &key, &hashes, &approvals, None, &mut findings)?;
     }
-    Ok(())
+    findings.into_result()
 }
 
 /// A folder export sends only the selected tree, including unchanged files.
@@ -468,5 +583,174 @@ mod tests {
         assert!(index.hashes.contains(&digest(&key, b"aBcd_1234567890")));
         add_values(&key, &vec![b'_'; 4097], &mut index);
         assert!(!index.hashes.contains(&digest(&key, &vec![b'_'; 4097])));
+    }
+
+    #[test]
+    fn findings_single_keeps_legacy_format_and_caps_at_max() {
+        let mut single = Findings::default();
+        single.record("src/a.rs", "7".into(), "0123456789abcdef0123456789abcdef".into(), "rev1234");
+        let msg = single.into_result().unwrap_err().to_string();
+        assert!(msg.starts_with("secret detected at src/a.rs:7; declassify id src/a.rs@0123456789abcdef;"));
+        assert!(msg.contains("layr approve --declassify 'src/a.rs@0123456789abcdef' rev1234"));
+
+        let mut many = Findings::default();
+        // Duplicates of the same (path, hmac) do not consume extra slots.
+        for _ in 0..3 {
+            many.record("dup.txt", "1".into(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(), "rev1");
+        }
+        for i in 1..25 {
+            many.record(&format!("file-{i}.txt"), i.to_string(), format!("{i:016x}0000000000000000"), "rev2");
+        }
+        assert!(many.full());
+        let msg = many.into_result().unwrap_err().to_string();
+        assert!(msg.contains(&format!("{MAX_FINDINGS} secrets detected (stopped after {MAX_FINDINGS} distinct findings; more may exist):")));
+        assert!(msg.contains("dup.txt:1; declassify id dup.txt@aaaaaaaaaaaaaaaa;"));
+        assert!(msg.contains("file-19.txt:19; declassify id file-19.txt@0000000000000013;"));
+        assert!(!msg.contains("file-20.txt"), "findings beyond MAX_FINDINGS are not listed");
+    }
+
+    fn make_test_repo() -> Result<(std::path::PathBuf, Ctx, std::path::PathBuf)> {
+        let root = std::env::temp_dir().join(format!("layr-secrets-test-{}", crate::ids::new_id()));
+        std::fs::create_dir_all(&root)?;
+        let root = std::fs::canonicalize(&root)?;
+        let caller = crate::ctx::Caller::from_uid(rustix::process::getuid().as_raw());
+        let mut ctx = Ctx {
+            store: crate::store::Store::open(&root)?,
+            caller,
+            cwd: root.clone(),
+            env: Default::default(),
+            out: std::cell::RefCell::new(Box::new(std::io::sink())),
+            author: Default::default(),
+            captures: Default::default(),
+        };
+        let run = |ctx: &Ctx, args: &[&str]| -> Result<()> {
+            let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let code = crate::cmd::run(ctx, &owned)?;
+            anyhow::ensure!(code == 0, "command {args:?} exited with {code}");
+            Ok(())
+        };
+        run(&ctx, &["init", "p", "-q"])?;
+        ctx.cwd = root.join("projects/p/lines/main");
+        run(&ctx, &["line", "new", "work", "-q"])?;
+        let work_dir = root.join("projects/p/lines/work");
+        ctx.cwd = work_dir.clone();
+        std::fs::write(work_dir.join("README.md"), "init\n")?;
+        run(&ctx, &["add", "README.md"])?;
+        run(&ctx, &["save", "-m", "init", "-q"])?;
+        Ok((root, ctx, work_dir))
+    }
+
+    #[test]
+    fn secret_index_off_skips_overlay_while_default_still_blocks() -> Result<()> {
+        let (root, ctx, main_dir) = make_test_repo()?;
+        let result = (|| -> Result<()> {
+            let run = |args: &[&str]| -> Result<()> {
+                let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+                let code = crate::cmd::run(&ctx, &owned)?;
+                anyhow::ensure!(code == 0, "command {args:?} exited with {code}");
+                Ok(())
+            };
+            // Create two overlays: `code` (non-secret patches) and `creds` (default secret-index=on).
+            run(&["overlay", "create", "code", "-q"])?;
+            run(&["overlay", "create", "creds", "-q"])?;
+
+            // Put a KEY=VALUE token in `code`.
+            run(&["overlay", "use", "code", "-q"])?;
+            std::fs::write(main_dir.join("app.js"), "TOKEN=sk_code_overlay_value_12345\n")?;
+            run(&["overlay", "move", "code", "app.js"])?;
+            run(&["save", "--to", "code", "-m", "code overlay", "-q"])?;
+
+            // Put a real secret in `creds`.
+            run(&["overlay", "use", "creds", "-q"])?;
+            std::fs::write(main_dir.join(".env"), "API_KEY=sk_real_secret_value_98765\n")?;
+            run(&["overlay", "move", "creds", ".env"])?;
+            run(&["save", "--to", "creds", "-m", "creds overlay", "-q"])?;
+
+            run(&["overlay", "use", "main", "-q"])?;
+
+            // Turn secret indexing off for `code` only.
+            run(&["overlay", "set", "code", "--secret-index", "off"])?;
+
+            // Commit a shared file containing `code`'s token: must be ALLOWED because `code` has secret_index=false.
+            std::fs::write(main_dir.join("docs.txt"), "example: sk_code_overlay_value_12345\n")?;
+            run(&["add", "docs.txt"])?;
+            run(&["save", "-m", "shared doc with code token", "-q"])?;
+
+            {
+                let repo = Repo::open(&ctx, "p")?;
+                let head = repo.p.db.line_by_name("work")?.context("work line")?.head;
+                check_history(&ctx, &repo, &head)?;
+
+                // Verify `creds` (default secret_index=true) is still indexed and blocks leaks.
+                let key = project_key(&repo)?;
+                let idx = index(&ctx, &repo, &key)?;
+                assert!(!idx.hashes.contains(&digest(&key, b"sk_code_overlay_value_12345")));
+                assert!(idx.hashes.contains(&digest(&key, b"sk_real_secret_value_98765")));
+            }
+
+            // Turning secret-index back on for `code` re-indexes its values and rejects the shared history.
+            run(&["overlay", "set", "code", "--secret-index", "on"])?;
+            let repo = Repo::open(&ctx, "p")?;
+            let head = repo.p.db.line_by_name("work")?.context("work line")?.head;
+            let err = check_history(&ctx, &repo, &head).unwrap_err().to_string();
+            assert!(err.contains("docs.txt"), "expected docs.txt in refusal: {err}");
+            Ok(())
+        })();
+        drop(ctx);
+        let _ = crate::fs::remove(&root);
+        result
+    }
+
+    #[test]
+    fn check_states_and_history_report_multiple_distinct_findings_in_one_pass() -> Result<()> {
+        let (root, ctx, main_dir) = make_test_repo()?;
+        let result = (|| -> Result<()> {
+            let run = |args: &[&str]| -> Result<()> {
+                let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+                let code = crate::cmd::run(&ctx, &owned)?;
+                anyhow::ensure!(code == 0, "command {args:?} exited with {code}");
+                Ok(())
+            };
+            // First commit shared files across two states BEFORE creating the creds overlay, so save itself
+            // does not block them and `check_history`/`check_states` scans both states in one pass.
+            std::fs::write(
+                main_dir.join("first.txt"),
+                "one=sk_multi_secret_alpha_11111\ntwo=sk_multi_secret_beta_22222\n",
+            )?;
+            run(&["add", "first.txt"])?;
+            run(&["save", "-m", "state one", "-q"])?;
+
+            std::fs::write(main_dir.join("second.txt"), "three=sk_multi_secret_gamma_33333\n")?;
+            // Also re-insert alpha into first.txt on another line to verify (path, hmac) deduplication.
+            std::fs::write(
+                main_dir.join("first.txt"),
+                "one=sk_multi_secret_alpha_11111\ntwo=sk_multi_secret_beta_22222\nagain=sk_multi_secret_alpha_11111\n",
+            )?;
+            run(&["add", "first.txt", "second.txt"])?;
+            run(&["save", "-m", "state two", "-q"])?;
+
+            // Now add the creds overlay holding all three secret values.
+            run(&["overlay", "create", "creds", "-q"])?;
+            run(&["overlay", "use", "creds", "-q"])?;
+            std::fs::write(
+                main_dir.join(".env"),
+                "A=sk_multi_secret_alpha_11111\nB=sk_multi_secret_beta_22222\nC=sk_multi_secret_gamma_33333\n",
+            )?;
+            run(&["overlay", "move", "creds", ".env"])?;
+            run(&["save", "--to", "creds", "-m", "add creds", "-q"])?;
+            run(&["overlay", "use", "main", "-q"])?;
+
+            let repo = Repo::open(&ctx, "p")?;
+            let head = repo.p.db.line_by_name("work")?.context("work line")?.head;
+            let err = check_history(&ctx, &repo, &head).unwrap_err().to_string();
+            assert!(err.starts_with("3 secrets detected:"), "expected 3 distinct findings, got:\n{err}");
+            assert!(err.contains("first.txt:"), "missing first.txt in:\n{err}");
+            assert!(err.contains("second.txt:"), "missing second.txt in:\n{err}");
+            assert_eq!(err.matches("layr approve --declassify ").count(), 3, "expected 3 declassify commands in:\n{err}");
+            Ok(())
+        })();
+        drop(ctx);
+        let _ = crate::fs::remove(&root);
+        result
     }
 }

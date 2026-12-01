@@ -65,6 +65,7 @@ pub fn cache_props() -> Props {
         prune: None,
         platform: Some(crate::model::cache_platform()),
         trust: Some(crate::overlay::Trust::Protected),
+        secret_index: true,
     }
 }
 
@@ -1029,7 +1030,17 @@ impl<'a> Repo<'a> {
         let of_line = |line_id: &str| -> Result<Option<String>> {
             let Some(line) = self.p.db.line_by_id(line_id)? else { return Ok(None) };
             let Some(ol) = crate::overlay::find_overlay_line(&orepo.p.db, &info, &line)? else { return Ok(None) };
-            Ok(self.usable_cache(&orepo, &info.root, &ol.head, uid, key, protected)?.then_some(ol.head))
+            // If another machine moved this overlay line ahead of `ol.head`, prefer that newer head.
+            let mut best = ol.head.clone();
+            if let Some(foreign) = orepo.p.db.foreign_line_head(&ol.id, &orepo.p.store.machine.id)? {
+                if foreign != best
+                    && orepo.is_ancestor(&best, &foreign).unwrap_or(false)
+                    && self.usable_cache(&orepo, &info.root, &foreign, uid, key, protected)?
+                {
+                    best = foreign;
+                }
+            }
+            Ok(self.usable_cache(&orepo, &info.root, &best, uid, key, protected)?.then_some(best))
         };
         // The newest usable cache saved with each project state. `save --overlays` on a line with
         // no named change saves with an automatic state over the head: that cache counts for the
@@ -1385,6 +1396,14 @@ impl<'a> Repo<'a> {
             let made = {
                 let _lock = orepo.p.lock_maintenance()?;
                 let ol = self.ensure_build_line(&_lock, ctx, &orepo, &name, &info, line, &info.root)?;
+                let me = orepo.p.store.machine.id.as_str();
+                let local_head = orepo
+                    .p
+                    .db
+                    .line_heads(&ol.id)?
+                    .into_iter()
+                    .find(|(m, _)| m == me)
+                    .map(|(_, h)| h);
                 let fast = crate::fast_cache::root_for(self, line, &w).is_some();
                 let base = if fast { crate::fast_cache::ensure_root(self, line)? } else { w.clone() };
                 let cp = fsutil::safe_join(&base, &folder)?;
@@ -1395,6 +1414,12 @@ impl<'a> Repo<'a> {
                     }
                     Ok(())
                 };
+                let empty = cp.symlink_metadata().is_err()
+                    || (crate::fs::host().namespace.managed(&cp)
+                        && files_of(&cp)?.iter().all(|f| f == PROVENANCE));
+                let already_here = local_head
+                    .as_deref()
+                    .is_some_and(|lh| lh == sid || orepo.is_ancestor(&sid, lh).unwrap_or(false));
                 if ol.head == sid && matches!(from, Source::ExactState(_, _, _)) {
                     if crate::repo::holds_files_in(&self.state_src(&line.head)?, &folder) {
                         return Err(error(
@@ -1403,7 +1428,10 @@ impl<'a> Repo<'a> {
                         ));
                     }
                     let src = incoming.clone();
-                    if cp.symlink_metadata().is_err() {
+                    if empty {
+                        if cp.symlink_metadata().is_ok() {
+                            fsutil::remove_entry(&base, &folder)?;
+                        }
                         fsutil::make_parents(&base, &folder, Some((uid, gid)))?;
                         crate::fs::snapshot(&src, &cp, false)?;
                         linked(crate::repo::give_tree(&cp, uid, gid))?;
@@ -1412,17 +1440,48 @@ impl<'a> Repo<'a> {
                         crate::overlay::union_ops(&ours, files_of(&src)?).apply(&cp, &src, own)?;
                     }
                     sid.clone()
-                } else if ol.head == sid || orepo.is_ancestor(&sid, &ol.head)? {
+                } else if already_here && !empty {
                     continue;
+                } else if ol.head == sid {
+                    // Another machine already moved the shared overlay line to `sid`, or this machine's
+                    // working cache folder is still cold/empty: materialize `sid` locally and record this
+                    // machine's head on `ol` so future pulls stay idempotent.
+                    if crate::repo::holds_files_in(&self.state_src(&line.head)?, &folder) {
+                        return Err(error(
+                            ErrorKind::Failed,
+                            format!("error: {folder} holds files of the line's head; it is no cache"),
+                        ));
+                    }
+                    let src = incoming.clone();
+                    let r = if empty {
+                        linked((|| -> Result<()> {
+                            if cp.symlink_metadata().is_ok() {
+                                fsutil::remove_entry(&base, &folder)?;
+                            }
+                            fsutil::make_parents(&base, &folder, Some((uid, gid)))?;
+                            crate::fs::snapshot(&src, &cp, false)?;
+                            crate::repo::give_tree(&cp, uid, gid)
+                        })())
+                    } else {
+                        let ours: BTreeSet<String> = files_of(&cp)?.into_iter().collect();
+                        crate::overlay::union_ops(&ours, files_of(&src)?).apply(&cp, &src, own)
+                    };
+                    r?;
+                    if local_head.as_deref() != Some(sid.as_str()) {
+                        let before_ol = Line { head: local_head.unwrap_or_else(|| info.root.clone()), ..ol.clone() };
+                        crate::overlay::move_overlay_line(&_lock, &orepo, ctx, "merge", &before_ol, &sid, Vec::new())?;
+                    }
+                    sid.clone()
                 } else {
+                    let current = local_head.as_deref().unwrap_or(&ol.head);
                     let compatible =
-                        orepo.p.db.state(&ol.head)?.is_some_and(|st| key.fits(st.cache_platform.as_deref(), &st.cache_key_parts));
-                    let fast = !compatible || ol.head == info.root || orepo.is_ancestor(&ol.head, &sid)?;
+                        orepo.p.db.state(current)?.is_some_and(|st| key.fits(st.cache_platform.as_deref(), &st.cache_key_parts));
+                    let fast = !compatible || current == info.root || orepo.is_ancestor(current, &sid)?;
                     let (head, states) = if fast {
                         (sid.clone(), Vec::new())
                     } else {
                         let mut st =
-                            crate::overlay::union_state(&orepo, ctx, &ol, &ol.head, &sid, &format!("cache {folder}: union"))?;
+                            crate::overlay::union_state(&orepo, ctx, &ol, current, &sid, &format!("cache {folder}: union"))?;
                         st.cache_by = Some(self.cache_maker(ctx, line));
                         st.cache_shared = shared;
                         st.cache_platform = Some(key.key.clone());
@@ -1431,8 +1490,6 @@ impl<'a> Repo<'a> {
                     };
                     // The working folder first: a failure leaves the overlay line where it was.
                     let src = incoming.clone();
-                    let empty =
-                        cp.symlink_metadata().is_err() || (crate::fs::host().namespace.managed(&cp) && files_of(&cp)?.is_empty());
                     let r = if crate::repo::holds_files_in(&self.state_src(&line.head)?, &folder) {
                         Err(error(ErrorKind::Failed, format!("error: {folder} holds files of the line's head; it is no cache")))
                     } else if empty {
@@ -2299,5 +2356,105 @@ mod tests {
         assert!(other_platform(Some("plan9-mips")));
         assert!(other_platform(Some(&format!("{base}x-0011"))));
         let _ = std::fs::remove_dir_all(&w);
+    }
+
+    #[test]
+    fn legacy_foreign_platform_overlay_without_platform_is_skipped_on_save_overlays() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("layr-legacy-foreign-{}", ids::new_id()));
+        std::fs::create_dir_all(&root)?;
+        let root = std::fs::canonicalize(&root)?;
+        let result = (|| -> Result<()> {
+            let caller = crate::ctx::Caller::from_uid(rustix::process::getuid().as_raw());
+            let mut ctx = Ctx {
+                store: crate::store::Store::open(&root)?,
+                caller,
+                cwd: root.clone(),
+                env: Default::default(),
+                out: std::cell::RefCell::new(Box::new(std::io::sink())),
+                author: Default::default(),
+                captures: Default::default(),
+            };
+            let run = |ctx: &Ctx, args: &[&str]| -> Result<()> {
+                let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+                let code = crate::cmd::run(ctx, &owned)?;
+                anyhow::ensure!(code == 0, "command {args:?} exited with {code}");
+                Ok(())
+            };
+            run(&ctx, &["init", "p", "-q"])?;
+            ctx.cwd = root.join("projects/p/lines/main");
+            run(&ctx, &["line", "new", "work", "-q"])?;
+            let work_dir = root.join("projects/p/lines/work");
+            ctx.cwd = work_dir.clone();
+
+            let host = crate::model::cache_platform();
+            let foreign = if host.starts_with("macos-") { "linux-x86_64" } else { "macos-aarch64" };
+            let legacy_name = format!("foo.{foreign}");
+
+            // Create a legacy folder overlay WITHOUT `platform=` (simulating an older layr),
+            // before any host-platform overlay exists, then remove its local overlay project
+            // directory so it is absent locally (exact attar reproduction).
+            {
+                let repo = Repo::open(&ctx, "p")?;
+                let lock = repo.p.lock_maintenance()?;
+                let legacy_props = Props {
+                    history: Some(1),
+                    quiet: true,
+                    merge: MergeKind::UnionTheirs,
+                    prune: None,
+                    platform: None,
+                    trust: Some(crate::overlay::Trust::Protected),
+                    secret_index: true,
+                };
+                crate::overlay::create::make_overlay(
+                    &lock,
+                    &ctx,
+                    &repo,
+                    &legacy_name,
+                    &[],
+                    Mode::Follow,
+                    false,
+                    &legacy_props,
+                    Some("foo"),
+                    None,
+                    None,
+                    None,
+                )?;
+                // While present locally, it is NOT skipped.
+                assert!(!repo.skip_absent_legacy_foreign_overlay(&legacy_name, None));
+            }
+            let legacy_dir = ctx.store.project_dir(&format!("p%{legacy_name}"))?;
+            crate::fs::remove(&legacy_dir)?;
+            assert!(!legacy_dir.exists());
+
+            // Now absent locally: `folder_overlays()` and `folder_overlay_of("foo")` skip it cleanly.
+            {
+                let repo = Repo::open(&ctx, "p")?;
+                assert!(repo.folder_overlays()?.is_empty(), "absent legacy foreign overlay should be skipped");
+                assert_eq!(repo.folder_overlay_of("foo")?, None);
+            }
+
+            // Mark `foo` regenerable, initialize a local `foo/` cache, and run `layr save --overlays`:
+            // must succeed and create the host-platform overlay instead of crashing with
+            // `fatal: project 'p%foo.<foreign>' not found`.
+            std::fs::write(work_dir.join(".gitignore"), "foo/\n")?;
+            std::fs::write(work_dir.join(".layrattributes"), "foo regenerable\n")?;
+            run(&ctx, &["add", ".gitignore", ".layrattributes"])?;
+            run(&ctx, &["save", "-m", "init", "-q"])?;
+            {
+                let repo = Repo::open(&ctx, "p")?;
+                let line = repo.p.db.line_by_name("work")?.ok_or_else(|| anyhow::anyhow!("work line"))?;
+                repo.initialize_missing_caches(&line)?;
+                std::fs::write(work_dir.join("foo/artifact.o"), b"built")?;
+            }
+            run(&ctx, &["save", "--overlays", "-q"])?;
+
+            let repo = Repo::open(&ctx, "p")?;
+            let host_name = format!("foo.{host}");
+            assert_eq!(repo.folder_overlay_of("foo")?.as_deref(), Some(host_name.as_str()));
+            assert_eq!(repo.overlay_props(&host_name)?.platform.as_deref(), Some(host.as_str()));
+            Ok(())
+        })();
+        let _ = crate::fs::remove(&root);
+        result
     }
 }

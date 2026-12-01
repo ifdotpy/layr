@@ -52,16 +52,9 @@ pub struct View {
 }
 
 /// Why a fast line cannot start at `start` here, if it cannot.
-pub fn fast_available(repo: &Repo, start: &str) -> std::result::Result<(), String> {
+pub fn fast_available(repo: &Repo, _start: &str) -> std::result::Result<(), String> {
     if repo.p.is_overlay() {
         return Err("an overlay project has no fast lines".into());
-    }
-    // LayrFS copies one name of a hard link up on a write, and the shadow copies each name: a
-    // save would split the link. The objects of the state name its link groups.
-    if let Ok(Some((store, r))) = crate::objstore::verified(&repo.p, start) {
-        if store.get_tree(&r.tree).is_ok_and(|t| !t.links.is_empty()) {
-            return Err(format!("state {} has hard links, which fast lines do not keep", crate::ids::short(start)));
-        }
     }
     // The LayrFS file system extension (FSKit) serves the folder of a fast line.
     let Some(app) = fskit_host_app() else {
@@ -140,8 +133,8 @@ fn host_app_status(app: &Path) -> Option<String> {
 const FSKIT_MODULE: &str = "dev.layr.fshost.fs";
 
 /// A fast line: a LayrFS (FSKit) mount whose commands take the folder paths.
-pub fn create_fast(ctx: &Ctx, repo: &Repo, name: &str, start: &str, owner: u32) -> Result<Line> {
-    create_inner(ctx, repo, name, start, owner, true)
+pub fn create_fast(ctx: &Ctx, repo: &Repo, name: &str, start: &str, owner: u32, source: Option<&Line>) -> Result<Line> {
+    create_inner(ctx, repo, name, start, owner, true, source)
 }
 
 /// `line move` of a fast line: the mount goes to the new folder (a mount cannot be renamed).
@@ -310,26 +303,27 @@ pub(crate) struct FastSource {
 impl FastSource {
     /// A copy of the shadow at `dst` differs from the start state at the same paths.
     pub(crate) fn finish(self, dst: &Path, _readonly: bool) -> Result<()> {
-        if let Some(k) = known_of(&self.shadow) {
-            add_known(dst, std::sync::Arc::new(Known { lower: k.lower.clone(), paths: self.paths, removed: self.removed }));
+        if known_of(&self.shadow).is_some() {
+            add_known(dst, std::sync::Arc::new(Known { paths: self.paths, removed: self.removed }));
         }
         Ok(())
     }
 }
 
+/// The path of the shadow folder of fast line `line_id`.
+pub fn shadow_path(p: &Project, line_id: &str) -> PathBuf {
+    dir(p, line_id).join("shadow")
+}
+
 /// The shadow of a fast line, brought up to its view (`Repo::working_src`). The paths where it
-/// can differ from the view's start state are known (`known_of`), so a compare with an object
-/// tree reads only them.
+/// can differ from the view's start state are known (`known_of`), so `fast_scan` updates only them
+/// and live-read validation skips the shadow (only layr writes it under `shadow.lock`).
 pub fn fast_shadow(p: &Project, v: &View) -> Result<PathBuf> {
     let vdir = dir(p, &v.line);
     lock_shadow(&vdir)?;
     let (paths, removed) = sync_shadow(&vdir, v)?;
     let shadow = vdir.join("shadow");
-    if let Ok(Some((store, refs))) = crate::objstore::verified(p, &v.base) {
-        if let Ok(lower) = crate::object_tree::ObjectTree::new(store, refs, &p.meta_dir().join("object-reads")) {
-            add_known(&shadow, std::sync::Arc::new(Known { lower, paths, removed }));
-        }
-    }
+    add_known(&shadow, std::sync::Arc::new(Known { paths, removed }));
     Ok(shadow)
 }
 
@@ -398,21 +392,51 @@ pub fn fast_scan(p: &Project, v: &View) -> Result<Option<PathBuf>> {
                 fsutil::remove_entry(&scan, rel)?;
             }
         }
+        let mut copied_inodes: std::collections::HashMap<(u64, u64), String> = std::collections::HashMap::new();
+        let scan_tree = crate::tree::Tree::open(&scan)?;
+        let mut copy_or_link = |rel: &str, is_dir: bool| -> Result<()> {
+            if !is_dir {
+                let sm = std::fs::symlink_metadata(shadow.join(rel))?;
+                if sm.nlink() > 1 {
+                    let key = (sm.dev(), sm.ino());
+                    if let Some(first) = copied_inodes.get(&key) {
+                        scan_tree.hard_link(first, rel)?;
+                        return Ok(());
+                    }
+                    copied_inodes.insert(key, rel.to_string());
+                }
+            }
+            fsutil::copy_entry(shadow.as_path(), rel, &scan, rel, None)
+        };
         for rel in &all {
             let Some(m) = fsutil::lmeta(shadow.as_path(), rel) else { continue };
             if fsutil::lmeta(scan.as_path(), rel).is_some() {
                 continue;
             }
-            fsutil::copy_entry(shadow.as_path(), rel, &scan, rel, None)?;
+            copy_or_link(rel, m.is_dir())?;
             // A folder of the start state that came back: its content too.
             if m.is_dir() {
-                fsutil::walk(shadow.as_path(), rel, &mut |sub, _| {
+                fsutil::walk(shadow.as_path(), rel, &mut |sub, sub_m| {
                     if fsutil::lmeta(scan.as_path(), sub).is_none() {
-                        fsutil::copy_entry(shadow.as_path(), sub, &scan, sub, None)?;
+                        copy_or_link(sub, sub_m.is_dir())?;
                     }
                     Ok(true)
                 })?;
             }
+        }
+        // If a copied multi-linked file has siblings outside `all`, rebuild the scan copy so every
+        // hard-link group matches the shadow.
+        let split_link = copied_inodes.values().any(|rel| {
+            let s_nlink = std::fs::symlink_metadata(shadow.join(rel)).map(|m| m.nlink()).unwrap_or(0);
+            let c_nlink = std::fs::symlink_metadata(scan.join(rel)).map(|m| m.nlink()).unwrap_or(0);
+            s_nlink != c_nlink
+        });
+        if split_link {
+            let _ = std::fs::remove_file(&mark);
+            if scan.symlink_metadata().is_ok() {
+                p.trash(&scan)?;
+            }
+            crate::fs::snapshot(&shadow, &scan, false)?;
         }
         fsutil::atomic_write(&mark, &serde_json::to_vec(&k.paths)?, 0o600)?;
         Ok(())
@@ -422,7 +446,7 @@ pub fn fast_scan(p: &Project, v: &View) -> Result<Option<PathBuf>> {
         let _ = std::fs::remove_file(vdir.join("scan.json"));
         return Err(e);
     }
-    add_known(&scan, std::sync::Arc::new(Known { lower: k.lower.clone(), paths: k.paths.clone(), removed: k.removed.clone() }));
+    add_known(&scan, std::sync::Arc::new(Known { paths: k.paths.clone(), removed: k.removed.clone() }));
     Ok(Some(scan))
 }
 
@@ -489,10 +513,9 @@ impl Drop for CommandScope {
     }
 }
 
-/// A folder that differs from the object tree `lower` only at `paths` (and below them): the
+/// A folder that differs from its start state only at `paths` (and below them): the
 /// shadow of a fast line and its copies. Only layr writes them.
 pub struct Known {
-    pub lower: std::sync::Arc<crate::object_tree::ObjectTree>,
     pub paths: BTreeSet<String>,
     /// The removed paths among `paths`: whatever the compared tree holds below them can differ.
     pub removed: BTreeSet<String>,
@@ -549,24 +572,84 @@ fn sync_shadow(vdir: &Path, v: &View) -> Result<(BTreeSet<String>, BTreeSet<Stri
         let _ = std::fs::remove_file(&mark);
         crate::fs::snapshot(&v.lower, &shadow, false)?;
     }
-    // The upper entries of the last update: (size, mtime ns, ctime ns, mode) by path.
-    let old: std::collections::BTreeMap<String, (u64, i64, i64, u32)> =
+    // The upper entries and whiteouts of the last update:
+    // entries map path -> (size, mtime ns, ctime ns, mode, ino, nlink).
+    type UpperMeta = (u64, i64, i64, u32, u64, u64);
+    #[derive(serde::Serialize, serde::Deserialize, Default)]
+    struct ShadowState {
+        entries: std::collections::BTreeMap<String, UpperMeta>,
+        #[serde(default)]
+        removed: BTreeSet<String>,
+    }
+    let prev: ShadowState =
         std::fs::read(&mark).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
-    let mut now = std::collections::BTreeMap::new();
+    let old = prev.entries;
+    let old_removed = prev.removed;
+    let mut now: std::collections::BTreeMap<String, UpperMeta> = std::collections::BTreeMap::new();
+    let mut upper_is_dir = std::collections::HashSet::new();
     let removed = thin::removed_of(&up)?;
     fsutil::walk(up.as_path(), "", &mut |rel, m| {
         if system_path(rel) || cache_link(&up, rel, m) {
             return Ok(false);
         }
-        let m = std::fs::symlink_metadata(up.join(rel))?;
-        now.insert(rel.to_string(), (m.size(), m.mtime() * 1_000_000_000 + m.mtime_nsec(), m.ctime() * 1_000_000_000 + m.ctime_nsec(), m.mode()));
+        let sm = std::fs::symlink_metadata(up.join(rel))?;
+        if sm.is_dir() {
+            upper_is_dir.insert(rel.to_string());
+        }
+        now.insert(
+            rel.to_string(),
+            (
+                sm.size(),
+                sm.mtime() * 1_000_000_000 + sm.mtime_nsec(),
+                sm.ctime() * 1_000_000_000 + sm.ctime_nsec(),
+                sm.mode(),
+                sm.ino(),
+                sm.nlink(),
+            ),
+        );
         Ok(true)
     })?;
-    // Paths that left the upper folder (and are not removed): the lower tree's entry again.
-    for p in old.keys().rev() {
-        if !now.contains_key(p) && !removed.contains(p) {
-            fsutil::remove_entry(&shadow, p)?;
-            if fsutil::lmeta(&v.lower, p).is_some() {
+    let shadow_tree = crate::tree::Tree::open(&shadow)?;
+    // Lazy index of lower hard-link groups, built only if a multi-linked lower file returns from upper.
+    let mut lower_links: Option<std::collections::HashMap<(u64, u64), Vec<String>>> = None;
+    // Paths that left the upper folder or left `removed`: the lower tree's entry again.
+    let restore: BTreeSet<&String> = old
+        .keys()
+        .chain(old_removed.iter())
+        .filter(|p| !now.contains_key(*p) && !removed.contains(*p))
+        .collect();
+    for p in restore.iter().rev() {
+        fsutil::remove_entry(&shadow, p)?;
+    }
+    for p in &restore {
+        if let Ok(lm) = std::fs::symlink_metadata(v.lower.join(p)) {
+            let mut linked = false;
+            if !lm.is_dir() && lm.nlink() > 1 {
+                let map = lower_links.get_or_insert_with(|| {
+                    let mut by_ino: std::collections::HashMap<(u64, u64), Vec<String>> = std::collections::HashMap::new();
+                    let _ = fsutil::walk(v.lower.as_path(), "", &mut |rel, meta| {
+                        if !meta.is_dir() {
+                            if let Ok(sm) = std::fs::symlink_metadata(v.lower.join(rel)) {
+                                if sm.nlink() > 1 {
+                                    by_ino.entry((sm.dev(), sm.ino())).or_default().push(rel.to_string());
+                                }
+                            }
+                        }
+                        Ok(true)
+                    });
+                    by_ino
+                });
+                if let Some(siblings) = map.get(&(lm.dev(), lm.ino())) {
+                    if let Some(sib) = siblings
+                        .iter()
+                        .find(|s| s.as_str() != p.as_str() && !now.contains_key(*s) && !removed.contains(*s) && shadow.join(s).symlink_metadata().is_ok())
+                    {
+                        shadow_tree.hard_link(sib, p)?;
+                        linked = true;
+                    }
+                }
+            }
+            if !linked {
                 fsutil::copy_entry(&v.lower, p, &shadow, p, None)?;
             }
         }
@@ -576,26 +659,46 @@ fn sync_shadow(vdir: &Path, v: &View) -> Result<(BTreeSet<String>, BTreeSet<Stri
             fsutil::remove_entry(&shadow, p)?;
         }
     }
+    // Map each upper non-directory inode that has 2+ paths in `now` to its first path.
+    let mut upper_group_first: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+    let mut upper_ino_counts: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
     for (p, meta) in &now {
-        if old.get(p) != Some(meta) {
-            let is_dir = std::fs::symlink_metadata(up.join(p)).is_ok_and(|m| m.is_dir());
-            if is_dir {
+        if !upper_is_dir.contains(p) {
+            *upper_ino_counts.entry(meta.4).or_insert(0) += 1;
+        }
+    }
+    for (p, meta) in &now {
+        if !upper_is_dir.contains(p) && upper_ino_counts.get(&meta.4).copied().unwrap_or(0) > 1 {
+            upper_group_first.entry(meta.4).or_insert_with(|| p.clone());
+        }
+    }
+    for (p, meta) in &now {
+        let is_dir = upper_is_dir.contains(p);
+        if is_dir {
+            if old.get(p) != Some(meta) {
                 if std::fs::symlink_metadata(shadow.join(p)).is_ok_and(|m| !m.is_dir()) {
                     fsutil::remove_entry(&shadow, p)?;
                 }
                 fsutil::copy_entry(&up, p, &shadow, p, None)?;
-            } else {
+                strip_layrfs_quarantine(&up.join(p), &shadow.join(p));
+            }
+            continue;
+        }
+        if let Some(first) = upper_group_first.get(&meta.4).filter(|f| f.as_str() != p.as_str()) {
+            let first_ino = std::fs::symlink_metadata(shadow.join(first)).ok().map(|m| (m.dev(), m.ino()));
+            let cur_ino = std::fs::symlink_metadata(shadow.join(p)).ok().map(|m| (m.dev(), m.ino()));
+            if first_ino.is_none() || cur_ino != first_ino || old.get(p) != Some(meta) {
                 fsutil::remove_entry(&shadow, p)?;
-                fsutil::copy_entry(&up, p, &shadow, p, None)?;
+                shadow_tree.hard_link(first, p)?;
             }
-            // The mount hides the quarantine mark that the extension's sandbox puts on its files:
-            // the shadow's copy (whose mark the system rewrote) goes too.
-            const Q: &std::ffi::CStr = c"com.apple.quarantine";
-            if let Ok(v) = crate::sys::apfs_attribute(&up.join(p), Q, None) {
-                if String::from_utf8_lossy(&v).contains(";LayrFS;") {
-                    let _ = crate::sys::apfs_remove_attribute(&shadow.join(p), Q);
-                }
-            }
+            continue;
+        }
+        let split_stale_link =
+            meta.5 <= 1 && std::fs::symlink_metadata(shadow.join(p)).is_ok_and(|m| !m.is_dir() && m.nlink() > 1);
+        if old.get(p) != Some(meta) || split_stale_link {
+            fsutil::remove_entry(&shadow, p)?;
+            fsutil::copy_entry(&up, p, &shadow, p, None)?;
+            strip_layrfs_quarantine(&up.join(p), &shadow.join(p));
         }
     }
     // A removed folder that the upper folder made again hides the lower one: the shadow keeps
@@ -617,9 +720,20 @@ fn sync_shadow(vdir: &Path, v: &View) -> Result<(BTreeSet<String>, BTreeSet<Stri
             fsutil::remove_entry(&shadow, &rel)?;
         }
     }
-    fsutil::atomic_write(&mark, &serde_json::to_vec(&now)?, 0o600)?;
-    let paths: BTreeSet<String> = now.into_keys().chain(removed.iter().cloned()).collect();
+    let paths: BTreeSet<String> = now.keys().cloned().chain(removed.iter().cloned()).collect();
+    fsutil::atomic_write(&mark, &serde_json::to_vec(&ShadowState { entries: now, removed: removed.clone() })?, 0o600)?;
     Ok((paths, removed))
+}
+
+fn strip_layrfs_quarantine(up_path: &Path, shadow_path: &Path) {
+    // The mount hides the quarantine mark that the extension's sandbox puts on its files:
+    // the shadow's copy (whose mark the system rewrote) goes too.
+    const Q: &std::ffi::CStr = c"com.apple.quarantine";
+    if let Ok(v) = crate::sys::apfs_attribute(up_path, Q, None) {
+        if String::from_utf8_lossy(&v).contains(";LayrFS;") {
+            let _ = crate::sys::apfs_remove_attribute(shadow_path, Q);
+        }
+    }
 }
 
 pub fn enabled(ctx: &Ctx) -> bool {
@@ -799,10 +913,18 @@ pub fn with_working<T>(ctx: &Ctx, repo: &Repo, line: &Line, run: impl FnOnce() -
 /// line's folder. The lower tree is the complete tree of `start`; a thin state gets one once.
 pub fn create(ctx: &Ctx, repo: &Repo, name: &str, start: &str, owner: u32) -> Result<Line> {
     require_enabled(ctx)?;
-    create_inner(ctx, repo, name, start, owner, false)
+    create_inner(ctx, repo, name, start, owner, false, None)
 }
 
-fn create_inner(ctx: &Ctx, repo: &Repo, name: &str, start: &str, owner: u32, fast: bool) -> Result<Line> {
+fn create_inner(
+    ctx: &Ctx,
+    repo: &Repo,
+    name: &str,
+    start: &str,
+    owner: u32,
+    fast: bool,
+    source: Option<&Line>,
+) -> Result<Line> {
     if owner != ctx.caller.uid {
         bail!("a virtual line belongs to the user who makes it (no --owner)");
     }
@@ -833,6 +955,7 @@ fn create_inner(ctx: &Ctx, repo: &Repo, name: &str, start: &str, owner: u32, fas
         owner,
         machine: repo.p.store.machine.id.clone(),
     };
+    let layers = if fast { repo.inherit_layers(ctx, source, start, &line)? } else { Vec::new() };
     let vdir = dir(&repo.p, &line.id);
     let up = vdir.join("upper");
     // Set once this command made the folder: another command can make the same name at once,
@@ -850,7 +973,14 @@ fn create_inner(ctx: &Ctx, repo: &Repo, name: &str, start: &str, owner: u32, fas
         std::fs::create_dir(&at)?;
         made_at.set(true);
         std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o700))?;
-        mount(&vdir, &at)
+        mount(&vdir, &at)?;
+        if !layers.is_empty() {
+            repo.put_layers(&at, &layers, repo.own(&line))?;
+            crate::cache_overlay::hint_view(&line.id, layers.iter().map(|l| l.overlay.clone()).collect());
+            let base = repo.assemble(&line, start, &layers)?;
+            repo.install_base(&line, base, start, &layers)?;
+        }
+        Ok(())
     })();
     let cleanup = || {
         if made_at.get() {
@@ -860,6 +990,7 @@ fn create_inner(ctx: &Ctx, repo: &Repo, name: &str, start: &str, owner: u32, fas
             let _ = std::fs::remove_dir(&at);
         }
         let _ = std::fs::remove_dir_all(&vdir);
+        let _ = repo.prune_bases(&line, None, 0);
     };
     if let Err(e) = made {
         cleanup();
@@ -873,6 +1004,9 @@ fn create_inner(ctx: &Ctx, repo: &Repo, name: &str, start: &str, owner: u32, fas
         repo.source_state(start)?;
         let mut rec = crate::model::DraftRecord::new("line.create");
         rec.data = serde_json::json!({"name": name, "start": start});
+        if !layers.is_empty() && !repo.public_layers(&layers)?.is_empty() {
+            rec.data["folder_view"] = repo.public_view_data(&line.id, &layers)?;
+        }
         rec.lines.insert(
             line.id.clone(),
             LineChange {
@@ -897,11 +1031,11 @@ fn create_inner(ctx: &Ctx, repo: &Repo, name: &str, start: &str, owner: u32, fas
 }
 
 /// `layr line convert <line> --fast`: the classic folder of `line` becomes a fast line at the
-/// same path, with the same line id (follow settings, queue entries and records stay). The line
-/// must have no unsaved changes and show no overlays. Its caches move into the cache root of the
-/// fast line (a rename: the build output stays warm), and ignored files that are no cache are
-/// copied into the mount, as are the files that changed after the check. The old folder goes to
-/// the trash only when all of that worked.
+/// same path, with the same line id (follow settings, overlays, queue entries and records stay).
+/// The line must have no unsaved changes. Its caches move into the cache root of the fast line
+/// (a rename: the build output stays warm), overlay layers are applied into the mount, and ignored
+/// files that are no cache are copied into the mount, as are the files that changed after the
+/// check. The old folder goes to the trash only when all of that worked.
 pub fn convert_to_fast(ctx: &Ctx, repo: &Repo, line: &Line) -> Result<()> {
     if line.owner != ctx.caller.uid {
         bail!("a fast line belongs to the user who makes it: line {} belongs to uid {}", line.name, line.owner);
@@ -913,9 +1047,9 @@ pub fn convert_to_fast(ctx: &Ctx, repo: &Repo, line: &Line) -> Result<()> {
         bail!("line {} is already {}", l.name, if v.fast { "fast" } else { "virtual" });
     }
     fast_available(repo, &l.head).map_err(|why| anyhow::anyhow!("cannot make a fast line: {why}"))?;
-    // The mount shows the head alone: the files of an overlay would go back to the shared ones.
-    if repo.is_stacked(&l)? {
-        bail!("line {} shows overlays; a fast line shows only its head", l.name);
+    let layers = repo.layers(&l)?;
+    if !layers.is_empty() {
+        repo.check_stack(&l, &layers)?;
     }
     let at = repo.working(&l);
     if !at.is_dir() {
@@ -946,6 +1080,8 @@ pub fn convert_to_fast(ctx: &Ctx, repo: &Repo, line: &Line) -> Result<()> {
         let _t = crate::trace::span("view lower tree");
         repo.state_root(&head)?
     };
+    let head_tree = repo.head_tree_of(&l, &layers)?;
+    let (uid, gid) = repo.owner_ids(&l);
     // The cache folders, read before the folder moves aside.
     let caches = repo.cache_candidates(&at)?;
     let r = crate::fast_cache::ensure_root(repo, &l)?;
@@ -971,11 +1107,12 @@ pub fn convert_to_fast(ctx: &Ctx, repo: &Repo, line: &Line) -> Result<()> {
         return Err(e);
     }
     // Under the project lock: the line is still this one at this head, the folder moves aside,
-    // the mount takes its path, the view is written. A failure puts the classic folder back.
+    // the mount takes its path, overlays (if any) are applied, and the view is written. A failure
+    // puts the classic folder back.
     {
         let _lock = repo.p.lock_maintenance()?;
         let now = live_line(repo, &l)?;
-        if now.head != head || repo.working(&now) != at {
+        if now.head != head || repo.working(&now) != at || repo.layers(&now)? != layers {
             let _ = std::fs::remove_dir_all(&vdir);
             bail!("line {} changed during the conversion; run it again", l.name);
         }
@@ -986,6 +1123,9 @@ pub fn convert_to_fast(ctx: &Ctx, repo: &Repo, line: &Line) -> Result<()> {
             std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o700))?;
             mount(&vdir, &at)?;
             mounted.set(true);
+            if !layers.is_empty() {
+                repo.put_layers(&at, &layers, Some((uid, gid)))?;
+            }
             write_view(
                 &repo.p,
                 &View { line: l.id.clone(), name: l.name.clone(), base: head.clone(), lower: lower.clone(), mounted: true, fast: true },
@@ -1016,7 +1156,6 @@ pub fn convert_to_fast(ctx: &Ctx, repo: &Repo, line: &Line) -> Result<()> {
     }
     // The line is fast now. The steps below keep the local files: on a failure the old folder
     // stays, with a warning that names it.
-    let (uid, gid) = repo.owner_ids(&l);
     let mut linked = BTreeSet::new();
     for p in &caches {
         let moved = (|| -> Result<bool> {
@@ -1030,6 +1169,11 @@ pub fn convert_to_fast(ctx: &Ctx, repo: &Repo, line: &Line) -> Result<()> {
             }
             fsutil::make_parents(&r, p, Some((uid, gid)))?;
             std::fs::rename(&old, &c).with_context(|| format!("move the cache {p} into {}", r.display()))?;
+            if let Some(register) = crate::fs::host().register_cache {
+                if !crate::fs::host().namespace.managed(&c) {
+                    register(&c)?;
+                }
+            }
             crate::fast_cache::link(&at, p, &c, uid, gid)?;
             Ok(true)
         })();
@@ -1063,7 +1207,7 @@ pub fn convert_to_fast(ctx: &Ctx, repo: &Repo, line: &Line) -> Result<()> {
     {
         eprintln!("warning: the caches of line {} start cold: {e:#}", l.name);
     }
-    if let Err(e) = copy_extras(&aside, &lower, &at, &linked, checked, (uid, gid)) {
+    if let Err(e) = copy_extras(&aside, &head_tree, &at, &linked, checked, (uid, gid)) {
         eprintln!("warning: some files of line {} stay only in {}: {e:#}", l.name, aside.display());
         return Ok(());
     }
@@ -1112,6 +1256,8 @@ fn copy_extras(old: &Path, lower: &Path, to: &Path, moved: &BTreeSet<String>, si
     if std::fs::symlink_metadata(old).is_ok_and(|o| o.ctime() >= since) {
         changed_dirs.push(String::new());
     }
+    let to_tree = crate::tree::Tree::open(to)?;
+    let mut copied_inodes: std::collections::HashMap<(u64, u64), String> = std::collections::HashMap::new();
     for rel in copy {
         let src = old.join(&rel);
         let m = std::fs::symlink_metadata(&src)?;
@@ -1132,6 +1278,14 @@ fn copy_extras(old: &Path, lower: &Path, to: &Path, moved: &BTreeSet<String>, si
                 Ok(d) if d.is_dir() => std::fs::remove_dir_all(&dst)?,
                 Ok(_) => std::fs::remove_file(&dst)?,
                 Err(_) => {}
+            }
+            if m.nlink() > 1 {
+                let key = (m.dev(), m.ino());
+                if let Some(first) = copied_inodes.get(&key) {
+                    to_tree.hard_link(first, &rel)?;
+                    continue;
+                }
+                copied_inodes.insert(key, rel.clone());
             }
             fsutil::copy_entry(old, &rel, to, &rel, Some(own))?;
         }
@@ -1583,5 +1737,358 @@ mod tests {
         assert!(system_path(".fseventsd/fseventsd-uuid"));
         assert!(!system_path("src/.fseventsd"));
         assert!(!system_path("notes.txt"));
+    }
+
+    #[test]
+    fn sync_shadow_preserves_hard_links_across_edits_links_and_removals() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("layr-sync-shadow-hl-{}", crate::ids::new_id()));
+        let lower = tmp.join("lower");
+        let vdir = tmp.join("vdir");
+        let upper = vdir.join("upper");
+        let shadow = vdir.join("shadow");
+        std::fs::create_dir_all(&tmp)?;
+        crate::fs::create(&lower)?;
+        std::fs::create_dir_all(lower.join("sub"))?;
+        std::fs::create_dir_all(&upper)?;
+        std::fs::write(lower.join("hl1"), b"orig")?;
+        std::fs::hard_link(lower.join("hl1"), lower.join("sub/hl2"))?;
+        std::fs::write(lower.join("plain"), b"plain")?;
+        let view = View {
+            line: crate::ids::new_id(),
+            name: "fast".into(),
+            base: crate::ids::new_id(),
+            lower: lower.clone(),
+            mounted: false,
+            fast: true,
+        };
+
+        // Initial shadow clone preserves lower hard links.
+        let _ = sync_shadow(&vdir, &view)?;
+        let m1 = std::fs::symlink_metadata(shadow.join("hl1"))?;
+        let m2 = std::fs::symlink_metadata(shadow.join("sub/hl2"))?;
+        assert_eq!((m1.dev(), m1.ino()), (m2.dev(), m2.ino()));
+        assert_eq!(m1.nlink(), 2);
+
+        // Upper edits the lower hard-link group (all siblings copied up) and adds a third link + new pair.
+        std::fs::create_dir_all(upper.join("sub"))?;
+        std::fs::write(upper.join("hl1"), b"edited")?;
+        std::fs::hard_link(upper.join("hl1"), upper.join("sub/hl2"))?;
+        std::fs::hard_link(upper.join("hl1"), upper.join("hl3"))?;
+        std::fs::write(upper.join("new_a"), b"brand-new")?;
+        std::fs::hard_link(upper.join("new_a"), upper.join("new_b"))?;
+
+        let (paths, _) = sync_shadow(&vdir, &view)?;
+        assert!(paths.contains("hl1") && paths.contains("sub/hl2") && paths.contains("hl3"));
+        let s1 = std::fs::symlink_metadata(shadow.join("hl1"))?;
+        let s2 = std::fs::symlink_metadata(shadow.join("sub/hl2"))?;
+        let s3 = std::fs::symlink_metadata(shadow.join("hl3"))?;
+        assert_eq!((s1.dev(), s1.ino()), (s2.dev(), s2.ino()));
+        assert_eq!((s1.dev(), s1.ino()), (s3.dev(), s3.ino()));
+        assert_eq!(s1.nlink(), 3);
+        assert_eq!(std::fs::read(shadow.join("sub/hl2"))?, b"edited");
+        let na = std::fs::symlink_metadata(shadow.join("new_a"))?;
+        let nb = std::fs::symlink_metadata(shadow.join("new_b"))?;
+        assert_eq!((na.dev(), na.ino()), (nb.dev(), nb.ino()));
+        assert_eq!(na.nlink(), 2);
+
+        // Removing one link from the 3-link group (with whiteout) and splitting the new pair.
+        std::fs::remove_file(upper.join("hl1"))?;
+        crate::sys::apfs_attribute(&upper, c"com.layr.removed", Some(br#"["hl1"]"#))?;
+        std::fs::remove_file(upper.join("new_a"))?;
+
+        let _ = sync_shadow(&vdir, &view)?;
+        assert!(shadow.join("hl1").symlink_metadata().is_err());
+        let s2 = std::fs::symlink_metadata(shadow.join("sub/hl2"))?;
+        let s3 = std::fs::symlink_metadata(shadow.join("hl3"))?;
+        assert_eq!((s2.dev(), s2.ino()), (s3.dev(), s3.ino()));
+        assert_eq!(s2.nlink(), 2);
+        assert!(shadow.join("new_a").symlink_metadata().is_err());
+        assert_eq!(std::fs::symlink_metadata(shadow.join("new_b"))?.nlink(), 1);
+
+        // Legacy 4-tuple shadow.json upgrades cleanly and still preserves hard links.
+        let legacy: std::collections::BTreeMap<String, (u64, i64, i64, u32)> =
+            std::collections::BTreeMap::from([("new_b".to_string(), (9, 0, 0, 0o100644))]);
+        std::fs::write(vdir.join("shadow.json"), serde_json::to_vec(&legacy)?)?;
+        let _ = sync_shadow(&vdir, &view)?;
+        let s2 = std::fs::symlink_metadata(shadow.join("sub/hl2"))?;
+        let s3 = std::fs::symlink_metadata(shadow.join("hl3"))?;
+        assert_eq!((s2.dev(), s2.ino()), (s3.dev(), s3.ino()));
+        assert_eq!(s2.nlink(), 2);
+
+        // Removing all upper entries and whiteouts restores the original lower hard-link group.
+        std::fs::remove_file(upper.join("sub/hl2"))?;
+        std::fs::remove_file(upper.join("hl3"))?;
+        std::fs::remove_file(upper.join("new_b"))?;
+        crate::sys::apfs_remove_attribute(&upper, c"com.layr.removed")?;
+        let _ = sync_shadow(&vdir, &view)?;
+        let r1 = std::fs::symlink_metadata(shadow.join("hl1"))?;
+        let r2 = std::fs::symlink_metadata(shadow.join("sub/hl2"))?;
+        assert_eq!((r1.dev(), r1.ino()), (r2.dev(), r2.ino()));
+        assert_eq!(r1.nlink(), 2);
+        assert_eq!(std::fs::read(shadow.join("hl1"))?, b"orig");
+
+        std::fs::remove_dir_all(tmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fast_scan_preserves_hard_links_without_object_store() -> Result<()> {
+        let _scope = CommandScope::enter();
+        let tmp = std::env::temp_dir().join(format!("layr-fast-scan-hl-{}", crate::ids::new_id()));
+        let store = crate::store::Store::open(&tmp.join("store"))?;
+        let actor = crate::model::Actor { name: "Test".into(), uid: rustix::process::getuid().as_raw(), session: None };
+        let project = crate::store::Project::create(&store, "demo", &actor, serde_json::json!({}))?;
+        let lower = tmp.join("lower");
+        crate::fs::create(&lower)?;
+        std::fs::write(lower.join("h1"), b"one")?;
+        std::fs::hard_link(lower.join("h1"), lower.join("h2"))?;
+        std::fs::write(lower.join("f1"), b"file")?;
+
+        let line_id = crate::ids::new_id();
+        let vdir = dir(&project, &line_id);
+        let upper = vdir.join("upper");
+        std::fs::create_dir_all(&upper)?;
+        let view = View {
+            line: line_id.clone(),
+            name: "fast".into(),
+            base: crate::ids::new_id(),
+            lower: lower.clone(),
+            mounted: false,
+            fast: true,
+        };
+
+        // No object store exists in `project`, yet `fast_shadow` marks `Known` and `fast_scan` works.
+        let shadow = fast_shadow(&project, &view)?;
+        assert!(known_of(&shadow).is_some(), "fast_shadow should set Known without an object store");
+        let scan = fast_scan(&project, &view)?.expect("first fast_scan");
+        let m1 = std::fs::symlink_metadata(scan.join("h1"))?;
+        let m2 = std::fs::symlink_metadata(scan.join("h2"))?;
+        assert_eq!((m1.dev(), m1.ino()), (m2.dev(), m2.ino()));
+        assert_eq!(m1.nlink(), 2);
+        assert!(release_scan(&scan));
+
+        // Incremental scan update after upper hard-link edits and additions.
+        std::fs::write(upper.join("h1"), b"updated")?;
+        std::fs::hard_link(upper.join("h1"), upper.join("h2"))?;
+        std::fs::write(upper.join("u1"), b"upper-hl")?;
+        std::fs::hard_link(upper.join("u1"), upper.join("u2"))?;
+        std::fs::write(upper.join("f1"), b"file2")?;
+
+        let scan2 = fast_scan(&project, &view)?.expect("incremental fast_scan");
+        assert_eq!(scan2, scan);
+        let sh1 = std::fs::symlink_metadata(scan2.join("h1"))?;
+        let sh2 = std::fs::symlink_metadata(scan2.join("h2"))?;
+        assert_eq!((sh1.dev(), sh1.ino()), (sh2.dev(), sh2.ino()));
+        assert_eq!(sh1.nlink(), 2);
+        assert_eq!(std::fs::read(scan2.join("h2"))?, b"updated");
+        let su1 = std::fs::symlink_metadata(scan2.join("u1"))?;
+        let su2 = std::fs::symlink_metadata(scan2.join("u2"))?;
+        assert_eq!((su1.dev(), su1.ino()), (su2.dev(), su2.ino()));
+        assert_eq!(su1.nlink(), 2);
+        assert_eq!(std::fs::read(scan2.join("f1"))?, b"file2");
+        assert!(release_scan(&scan2));
+
+        drop(_scope);
+        std::fs::remove_dir_all(tmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn copy_extras_preserves_hard_links_and_respects_overlay_base() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("layr-copy-extras-{}", crate::ids::new_id()));
+        let old = tmp.join("old");
+        let base = tmp.join("base");
+        let to = tmp.join("to");
+        std::fs::create_dir_all(&old)?;
+        std::fs::create_dir_all(&base)?;
+        std::fs::create_dir_all(&to)?;
+
+        // File in overlay base (already present in `to` via put_layers): untouched if older than `since`.
+        std::fs::write(base.join("ov.txt"), b"from-overlay")?;
+        std::fs::write(old.join("ov.txt"), b"from-overlay")?;
+        std::fs::write(to.join("ov.txt"), b"from-overlay")?;
+        // Hard-linked ignored files in `old` (absent from `base`).
+        std::fs::write(old.join("ign1"), b"ignored")?;
+        std::fs::hard_link(old.join("ign1"), old.join("ign2"))?;
+
+        let uid = rustix::process::geteuid().as_raw();
+        let gid = rustix::process::getegid().as_raw();
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        copy_extras(&old, &base, &to, &BTreeSet::new(), future, (uid, gid))?;
+
+        let i1 = std::fs::symlink_metadata(to.join("ign1"))?;
+        let i2 = std::fs::symlink_metadata(to.join("ign2"))?;
+        assert_eq!((i1.dev(), i1.ino()), (i2.dev(), i2.ino()));
+        assert_eq!(i1.nlink(), 2);
+        assert_eq!(std::fs::read(to.join("ov.txt"))?, b"from-overlay");
+
+        std::fs::remove_dir_all(tmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fast_available_allows_hard_links_and_restore_fast_caches_moves_trees() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("layr-fast-avail-{}", crate::ids::new_id()));
+        let ctx = Ctx {
+            captures: Default::default(),
+            store: crate::store::Store::open(&tmp.join("store"))?,
+            caller: crate::ctx::Caller::from_uid(rustix::process::getuid().as_raw()),
+            cwd: tmp.clone(),
+            env: Default::default(),
+            author: Default::default(),
+            out: std::cell::RefCell::new(Box::new(std::io::sink())),
+        };
+        let project = crate::store::Project::create(&ctx.store, "demo", &ctx.actor(), serde_json::json!({}))?;
+        let repo = Repo::from_project(&ctx, project)?;
+
+        // Write an object state containing a hard-link group.
+        let src = tmp.join("src");
+        std::fs::create_dir_all(&src)?;
+        std::fs::write(src.join("a"), b"linked")?;
+        std::fs::hard_link(src.join("a"), src.join("b"))?;
+        let ostore = crate::objstore::open(&repo.p)?;
+        let written = layr_objects::write_tree(
+            &ostore,
+            &src,
+            &layr_objects::WriteOptions {
+                temperature: layr_objects::Temperature::Hot,
+                previous: None,
+                exclude: Vec::new(),
+                similar: false,
+            },
+        )?;
+        let state_id = crate::ids::new_id();
+        ostore.set_state(
+            &state_id,
+            &layr_objects::StateRef { tree: written.tree.unwrap(), times: written.times.unwrap() },
+        )?;
+
+        // Must never reject because of hard links (only FSKit availability on hosts without Layr.app).
+        if let Err(why) = fast_available(&repo, &state_id) {
+            assert!(!why.contains("hard links"), "fast_available unexpectedly rejected hard links: {why}");
+        }
+
+        // Internal overlay storage projects (`<name>%<overlay>`) are still rejected.
+        let ov_project = crate::store::Project::create_overlay(
+            &ctx.store,
+            "demo%ov",
+            &ctx.actor(),
+            serde_json::json!({"access": {"*": "admin"}}),
+        )?;
+        let ov_repo = Repo::from_project(&ctx, ov_project)?;
+        assert_eq!(fast_available(&ov_repo, &state_id).unwrap_err(), "an overlay project has no fast lines");
+
+        // Verify restore_fast_caches replaces cache symlinks with the real cache folders and removes .git link.
+        let line = Line {
+            id: crate::ids::new_id(),
+            name: "fast".into(),
+            head: state_id,
+            owner: rustix::process::geteuid().as_raw(),
+            machine: repo.p.store.machine.id.clone(),
+        };
+        let vdir = dir(&repo.p, &line.id);
+        let upper = vdir.join("upper");
+        let materialized = tmp.join("mat");
+        std::fs::create_dir_all(&upper)?;
+        std::fs::create_dir_all(&materialized)?;
+        let croot = crate::fast_cache::ensure_root(&repo, &line)?;
+        std::fs::create_dir_all(croot.join("target/debug"))?;
+        std::fs::write(croot.join("target/debug/bin"), b"warm")?;
+        std::fs::create_dir_all(croot.join(".git"))?;
+        let (uid, gid) = repo.owner_ids(&line);
+        crate::fast_cache::link(&upper, "target", &croot.join("target"), uid, gid)?;
+        crate::fast_cache::link(&upper, ".git", &croot.join(".git"), uid, gid)?;
+        std::os::unix::fs::symlink(croot.join("target"), materialized.join("target"))?;
+        std::os::unix::fs::symlink(croot.join(".git"), materialized.join(".git"))?;
+
+        let mut moved = Vec::new();
+        crate::cmd::view_ops::restore_fast_caches(&repo, &line, &upper, &materialized, &mut moved)?;
+        assert_eq!(moved.len(), 1);
+        assert!(materialized.join("target").symlink_metadata()?.is_dir());
+        assert_eq!(std::fs::read(materialized.join("target/debug/bin"))?, b"warm");
+        assert!(materialized.join(".git").symlink_metadata().is_err());
+
+        std::fs::remove_dir_all(tmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fast_shadow_matches_assembled_base_with_stacked_overlay() -> Result<()> {
+        let _scope = CommandScope::enter();
+        let tmp = std::env::temp_dir().join(format!("layr-fast-overlay-{}", crate::ids::new_id()));
+        let ctx = Ctx {
+            captures: Default::default(),
+            store: crate::store::Store::open(&tmp.join("store"))?,
+            caller: crate::ctx::Caller::from_uid(rustix::process::getuid().as_raw()),
+            cwd: tmp.clone(),
+            env: Default::default(),
+            author: Default::default(),
+            out: std::cell::RefCell::new(Box::new(std::io::sink())),
+        };
+        let project = crate::store::Project::create(&ctx.store, "demo", &ctx.actor(), serde_json::json!({}))?;
+        let repo = Repo::from_project(&ctx, project)?;
+
+        // Create initial shared state on `main`.
+        let base_id = crate::ids::new_id();
+        let base_dir = repo.p.state_path(&base_id);
+        crate::fs::create(&base_dir)?;
+        std::fs::write(base_dir.join("shared.txt"), b"from-main")?;
+        std::fs::write(base_dir.join("patched.txt"), b"main-version")?;
+        crate::apfs::seal(&base_dir, true, false)?;
+
+        // Create a patch overlay `ov` with one added file and one patched file.
+        let ov_project = crate::store::Project::create_overlay(&ctx.store, "demo%ov", &ctx.actor(), serde_json::json!({}))?;
+        let ov_state_id = crate::ids::new_id();
+        let ov_dir = ov_project.state_path(&ov_state_id);
+        crate::fs::create(&ov_dir)?;
+        std::fs::write(ov_dir.join("patched.txt"), b"overlay-version")?;
+        std::fs::write(ov_dir.join("extra.txt"), b"overlay-only")?;
+        crate::apfs::seal(&ov_dir, true, false)?;
+
+        let line = Line {
+            id: crate::ids::new_id(),
+            name: "stacked".into(),
+            head: base_id.clone(),
+            owner: ctx.caller.uid,
+            machine: ctx.store.machine.id.clone(),
+        };
+        let layers = vec![crate::overlay::Layer { overlay: "ov".into(), state: ov_state_id }];
+        let head_tree = repo.head_tree_of(&line, &layers)?;
+
+        // Simulate a fast line whose lower is `base_dir` and whose upper received `put_layers`.
+        let vdir = dir(&repo.p, &line.id);
+        let upper = vdir.join("upper");
+        std::fs::create_dir_all(&upper)?;
+        repo.put_layers(&upper, &layers, repo.own(&line))?;
+        let view = View {
+            line: line.id.clone(),
+            name: line.name.clone(),
+            base: base_id,
+            lower: base_dir,
+            mounted: false,
+            fast: true,
+        };
+
+        let shadow = fast_shadow(&repo.p, &view)?;
+        assert_eq!(std::fs::read(shadow.join("shared.txt"))?, b"from-main");
+        assert_eq!(std::fs::read(shadow.join("patched.txt"))?, b"overlay-version");
+        assert_eq!(std::fs::read(shadow.join("extra.txt"))?, b"overlay-only");
+        // Shadow equals the assembled stacked base: zero diffs!
+        let diff = changes::file_changes(&head_tree, &shadow)?;
+        assert!(diff.is_empty(), "expected clean stacked fast shadow, got: {diff:?}");
+
+        // Editing a file in upper produces exactly that change against the stacked base.
+        std::fs::write(upper.join("extra.txt"), b"local-edit")?;
+        let shadow2 = fast_shadow(&repo.p, &view)?;
+        let diff2 = changes::file_changes(&head_tree, &shadow2)?;
+        assert_eq!(diff2.len(), 1);
+        assert_eq!(diff2[0].path(), "extra.txt");
+
+        drop(_scope);
+        let _ = crate::fs::remove(&head_tree);
+        let _ = crate::fs::remove(&view.lower);
+        let _ = crate::fs::remove(&ov_dir);
+        std::fs::remove_dir_all(tmp)?;
+        Ok(())
     }
 }

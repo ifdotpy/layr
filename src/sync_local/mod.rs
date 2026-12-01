@@ -157,12 +157,7 @@ impl LocalReplica for Local<'_, '_> {
         self.open(id)
     }
     fn restore_base(&self, state: &StateRec, available: &std::collections::BTreeMap<String, String>) -> Option<String> {
-        state
-            .parents
-            .iter()
-            .chain(state.derived_from.iter())
-            .find(|id| available.contains_key(*id) && self.has_state(id))
-            .cloned()
+        fetch::best_local_base(self.repo(), state, available)
     }
     fn stage_state(&mut self, parent: Option<&str>) -> Result<std::path::PathBuf> {
         self.stage(parent)

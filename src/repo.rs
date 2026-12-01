@@ -1294,7 +1294,9 @@ impl<'a> Repo<'a> {
     pub fn scan(&self, line: &Line) -> Result<Temp> {
         #[cfg(target_os = "macos")]
         if let Some(v) = crate::views::fast_of(self, line) {
+            crate::views::ensure_fast_mounted(self, line)?;
             if let Some(path) = crate::views::fast_scan(&self.p, &v)? {
+                crate::views::note_mount_shadow(self, line, &crate::views::shadow_path(&self.p, &v.line));
                 return Ok(Temp::plain(path));
             }
         }
@@ -2668,8 +2670,10 @@ impl<'a> Repo<'a> {
         Ok(out)
     }
 
-    /// Before the lock (APFS): the copy of each build-output folder whose part a named save makes
-    /// (`named_cache_overlays`), taken under the lock with one rename (`save_cache_overlays`).
+    /// Before the lock (APFS): record fresh `.layr-times` and prepare the capture copy of each
+    /// build-output folder whose part a named save makes (`named_cache_overlays`), taken under
+    /// the lock with one rename (`save_cache_overlays`). Non-preparing backends skip this phase
+    /// and check once at publication (`save_named_cache_parts`).
     pub fn prepare_named_cache_parts(&self, line: &Line) -> Result<()> {
         self.prepare_cache_locations(line)?;
         if self.ctx.is_none() || !crate::fs::CaptureSession::may_prepare(&self.p.work_dir()) {
@@ -2682,10 +2686,19 @@ impl<'a> Repo<'a> {
         let Ok(overlays) = self.named_cache_overlays(line) else {
             return Ok(());
         };
-        for (p, _, due) in overlays {
-            if due {
-                self.prepare_capture(&self.cache_dir(line, &w, &p)?)?;
-            }
+        let due: Vec<String> = overlays.into_iter().filter(|(_, _, due)| *due).map(|(p, _, _)| p).collect();
+        if due.is_empty() {
+            return Ok(());
+        }
+        // Write fresh `.layr-times` into every due build-output folder before taking the prepared
+        // copy, matching `layr save --overlays` so build tools (`ninja -n`, `cargo`) see exact
+        // source times after a pull.
+        let (u, g) = self.owner_ids(line);
+        if let Err(e) = crate::source_times::record_in(&w, &self.cache_base(line, &w), &due, (u, g)) {
+            eprintln!("warning: source file times of the caches not recorded: {e:#}");
+        }
+        for p in due {
+            self.prepare_capture(&self.cache_dir(line, &w, &p)?)?;
         }
         Ok(())
     }
@@ -2715,6 +2728,21 @@ impl<'a> Repo<'a> {
                 }
             }
             if !due.is_empty() {
+                let w = self.working(line);
+                // Record fresh `.layr-times` for any due cache that does not already have a
+                // prepared copy (non-APFS backends, stacked-overlay commits, or a cache that
+                // changed between prepare and lock), matching `layr save --overlays`.
+                let unrecorded: Vec<String> = due
+                    .iter()
+                    .filter(|p| self.cache_dir(line, &w, p).ok().is_none_or(|cp| !ctx.captures.has_prepared(&cp)))
+                    .cloned()
+                    .collect();
+                if !unrecorded.is_empty() {
+                    let (u, g) = self.owner_ids(line);
+                    if let Err(e) = crate::source_times::record_in(&w, &self.cache_base(line, &w), &unrecorded, (u, g)) {
+                        eprintln!("warning: source file times of the caches not recorded: {e:#}");
+                    }
+                }
                 let shared = self.policy().rule_for(&line.name).is_some();
                 let made = self.save_cache_overlays(locked, ctx, line, &due, shared, of);
                 self.discard_prepared();
@@ -3316,8 +3344,9 @@ pub fn regenerable_folders(w: &Path) -> Result<Vec<String>> {
     Ok(regenerable_by_walk(w)?.into_iter().filter(|p| !staged(p)).collect())
 }
 
-/// Literal declarations can establish a cold cache before the first build. Globs still discover
-/// existing folders, but unknown output matching one must be refused rather than labelled.
+/// Literal declarations can establish a cold cache before the first build, even when an ancestor
+/// directory (such as `out/` in `.gitignore`) is ignored. Globs still discover existing folders,
+/// but unknown output matching one must be refused rather than labelled.
 fn literal_regenerable(w: &Path, dirs: &std::collections::HashSet<String>) -> Vec<String> {
     let (regenerable, ignored) = (Rules::limited(w, Some("regenerable"), dirs.clone()), Rules::limited(w, None, dirs.clone()));
     let mut found = Vec::new();
@@ -3332,10 +3361,7 @@ fn literal_regenerable(w: &Path, dirs: &std::collections::HashSet<String>) -> Ve
             let pattern = pattern.trim_matches('/');
             let rel = if dir.is_empty() { pattern.to_string() } else { format!("{dir}/{pattern}") };
             if crate::overlay::folder_path(&rel).is_ok() && regenerable.ignored(&rel, true) && ignored.ignored(&rel, true) {
-                let parent = rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-                if parent.is_empty() || !ignored.ignored(parent, true) {
-                    found.push(rel);
-                }
+                found.push(rel);
             }
         }
     }
@@ -3418,7 +3444,7 @@ fn regenerable_by_walk(w: &Path) -> Result<Vec<String>> {
         }
         enter
     })?;
-    children.extend(literal_regenerable(w, &rule_dirs));
+    let literals = literal_regenerable(w, &rule_dirs);
     let (regenerable, ignored) = (Rules::limited(w, Some("regenerable"), rule_dirs.clone()), Rules::limited(w, None, rule_dirs));
     let mut found: Vec<String> = children
         .into_iter()
@@ -3427,6 +3453,7 @@ fn regenerable_by_walk(w: &Path) -> Result<Vec<String>> {
             (parent.is_empty() || !ignored.ignored(parent, true)) && regenerable.ignored(rel, true) && ignored.ignored(rel, true)
         })
         .collect();
+    found.extend(literals);
     found.sort();
     found.dedup();
     Ok(found)
@@ -4062,7 +4089,7 @@ pub fn folder_changed_since(root: &Path, since_ms: i64) -> bool {
         let Ok(rd) = std::fs::read_dir(&d) else { return true };
         for e in rd {
             let Ok(e) = e else { return true };
-            if d == root && e.file_name() == crate::cache_overlay::PROVENANCE {
+            if d == root && (e.file_name() == crate::cache_overlay::PROVENANCE || e.file_name() == crate::source_times::FILE) {
                 continue;
             }
             let Ok(m) = e.metadata() else { return true };
@@ -4119,6 +4146,27 @@ mod regenerable_walk_tests {
         )?;
         assert_eq!(literal_regenerable(&root, &std::collections::HashSet::from([String::new()])), ["target"]);
         assert!(!root.join("target").exists(), "classification does not itself label bytes");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn literal_regenerable_under_ignored_parent_directory_is_honored() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("layr-literal-ignored-parent-{}", crate::ids::new_id()));
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join(".gitignore"), "out/\n")?;
+        std::fs::write(
+            root.join(".layrattributes"),
+            "out/mac-cross regenerable cache-location-bound\nout/negated regenerable\nout/negated -regenerable\n",
+        )?;
+        let dirs = std::collections::HashSet::from([String::new()]);
+        assert_eq!(literal_regenerable(&root, &dirs), vec!["out/mac-cross"]);
+        assert_eq!(regenerable_by_walk(&root)?, vec!["out/mac-cross"]);
+        // Also when `out/mac-cross` already exists on disk:
+        std::fs::create_dir_all(root.join("out/mac-cross"))?;
+        assert_eq!(regenerable_by_walk(&root)?, vec!["out/mac-cross"]);
+        let scan = crate::fs::observe_tree(&root)?;
+        assert_eq!(regenerable_in_scan(&root, &scan), vec!["out/mac-cross"]);
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

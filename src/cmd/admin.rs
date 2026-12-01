@@ -2047,8 +2047,13 @@ pub fn gc(ctx: &Ctx, args: &[String]) -> Result<i32> {
     super::objects::maintain_for_gc(ctx, &h.repo, a.has("-n"), a.has("-q"))?;
     // The byte limit of the cache storage here (docs/cache-overlays.md, "Byte limit of cache storage").
     match crate::cache_limit::enforce(&h.repo, a.has("-n"), true) {
-        Ok(Some(report)) if !report.dropped.is_empty() && !a.has("-q") => {
-            outln!(ctx, "{}", crate::cache_limit::summary(&report, a.has("-n")))
+        Ok(Some(report)) if report.needs_notice() => {
+            let msg = crate::cache_limit::summary(&report, a.has("-n"));
+            if !a.has("-q") {
+                outln!(ctx, "{msg}");
+            } else if report.after > report.limit {
+                eprintln!("{msg}");
+            }
         }
         Ok(_) => {}
         Err(e) => eprintln!("warning: the cache storage stays over its limit: {e:#}"),
@@ -2911,18 +2916,9 @@ fn init_from_git(ctx: &Ctx, args: &[String]) -> Result<i32> {
     if backup.exists() {
         return Err(exit(1, format!("error: {} exists; move it away first", backup.display())));
     }
-    {
-        use std::os::unix::fs::MetadataExt;
-        let store_dev = std::fs::metadata(ctx.store.root.join("projects"))?.dev();
-        if std::fs::metadata(&src)?.dev() != store_dev {
-            return Err(exit(
-                1,
-                format!(
-                    "error: {} is on another file system than the layr store; the line can stay only on the store's file system",
-                    src.display()
-                ),
-            ));
-        }
+    if !super::branch::same_filesystem(&src, &ctx.store.root.join("projects"))? {
+        let root = ctx.store.root.canonicalize().unwrap_or_else(|_| ctx.store.root.clone());
+        return Err(super::branch::cross_volume_error(&src, &root));
     }
     let name = a.pos.first().cloned().unwrap_or_else(|| src.file_name().unwrap_or_default().to_string_lossy().into_owned());
     let branch = git_text(&["rev-parse", "--abbrev-ref", "HEAD"])?;

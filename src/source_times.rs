@@ -137,6 +137,8 @@ pub fn record_in(w: &Path, caches: &Path, folders: &[String], own: (u32, u32)) -
     for (folder, _) in dirs {
         // Set ownership on the unpublished inode. The cache is user-writable: neither
         // a symlink nor a hard link at the old name may redirect this privileged write.
+        let dir = tree.open_folder(folder)?;
+        let before = dir.metadata()?;
         tree.replace_file_atomic(&format!("{folder}/{FILE}"), |mut file| {
             file.write_all(&data)?;
             rustix::fs::fchown(file, Some(rustix::fs::Uid::from_raw(own.0)), Some(rustix::fs::Gid::from_raw(own.1)))?;
@@ -144,7 +146,10 @@ pub fn record_in(w: &Path, caches: &Path, folders: &[String], own: (u32, u32)) -
             file.sync_all()?;
             Ok(())
         })?;
-        tree.open_folder(folder)?.sync_all()?;
+        // Writing Layr's own `.layr-times` must not make the cache folder look newer than the
+        // build outputs it holds (which would otherwise defeat `folder_changed_since`).
+        let _ = fsutil::set_mtime(&dir, before.mtime(), before.mtime_nsec());
+        dir.sync_all()?;
     }
     Ok(())
 }

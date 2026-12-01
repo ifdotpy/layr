@@ -130,6 +130,14 @@ pub(crate) struct Report {
     pub busy: Vec<String>,
 }
 
+impl Report {
+    /// Whether this run dropped caches or remains over `cache.local-limit` (e.g. active live line heads
+    /// alone exceed the limit) and should report an actionable notice.
+    pub(crate) fn needs_notice(&self) -> bool {
+        !self.dropped.is_empty() || self.after > self.limit
+    }
+}
+
 /// The cache overlays of `repo` that have a project here.
 fn overlays<'a>(repo: &Repo<'a>) -> Result<Vec<Overlay<'a>>> {
     let mut out = Vec::new();
@@ -166,12 +174,24 @@ fn candidates(
     let db = &o.repo.p.db;
     // The pins of commands that are gone keep nothing.
     crate::free::release_dead_pins(&o.repo.p)?;
-    // The newest cache of each line whose working folder is here: the folder is a clone of it.
+    // The active cache head(s) of each line whose working folder is here: the folder is a clone of it
+    // (including this machine's local head in `line_heads` and the part named by `line.head`, so active
+    // live caches are never evicted even when a single large cache exceeds `cache.local-limit`).
     let mut live: BTreeSet<String> = BTreeSet::from([info.root.clone()]);
     for line in lines {
-        if repo.p.line_path(&line.name).exists() {
+        if repo.working(line).exists() {
             if let Some(ol) = crate::overlay::find_overlay_line(db, &info, line)? {
                 live.insert(ol.head);
+                if let Ok(heads) = db.line_heads(&ol.id) {
+                    if let Some((_, local_head)) = heads.into_iter().find(|(m, _)| m == &o.repo.p.store.machine.id) {
+                        live.insert(local_head);
+                    }
+                }
+            }
+            if let Ok(Some(st)) = repo.p.db.state(&line.head) {
+                if let Some(part) = st.parts.get(&o.name) {
+                    live.insert(part.clone());
+                }
             }
         }
     }
@@ -415,15 +435,27 @@ pub(crate) fn periodic(repo: &Repo) {
     }
     let _ = crate::fsutil::atomic_write(&stamp, now.to_string().as_bytes(), 0o600);
     match enforce(repo, false, false) {
-        Ok(Some(report)) if !report.dropped.is_empty() => eprintln!("layr: {}: {}", repo.p.name, summary(&report, false)),
+        Ok(Some(report)) if report.needs_notice() => eprintln!("layr: {}: {}", repo.p.name, summary(&report, false)),
         Ok(_) => {}
         Err(error) => eprintln!("layr: cache limit ({}): {error:#}", repo.p.name),
     }
 }
 
-/// One line about a run: `cache storage 61.2 GiB here, over the limit 50.0 GiB: dropped 3 cache(s) here, now 47.9 GiB`.
+/// One line about a run: `cache storage 61.2 GiB here, over the limit 50.0 GiB: dropped 3 cache(s) here, now 47.9 GiB`,
+/// or an actionable warning naming `layr config cache.local-limit <size>` when active live caches alone exceed it.
 pub(crate) fn summary(report: &Report, dry: bool) -> String {
     let size = crate::byte_size::human_size;
+    if report.dropped.is_empty() && report.after > report.limit {
+        let mut line = format!(
+            "warning: cache storage {} here exceeds the limit {} ({KEY}), but active live line head caches were kept intact; raise it with 'layr config {KEY} <size>' (or 'off')",
+            size(report.after),
+            size(report.limit),
+        );
+        if !report.busy.is_empty() {
+            line.push_str(&format!("; in use, for the next run: {}", report.busy.join(", ")));
+        }
+        return line;
+    }
     let verb = if dry { "would drop" } else { "dropped" };
     let now = if dry { "about" } else { "now" };
     let mut line = format!(
@@ -433,6 +465,11 @@ pub(crate) fn summary(report: &Report, dry: bool) -> String {
         report.dropped.len(),
         size(report.after)
     );
+    if report.after > report.limit {
+        line.push_str(&format!(
+            "; active live line head caches remain over the limit — raise it with 'layr config {KEY} <size>' (or 'off')"
+        ));
+    }
     if !report.busy.is_empty() {
         line.push_str(&format!("; in use, for the next run: {}", report.busy.join(", ")));
     }
@@ -457,5 +494,33 @@ mod tests {
         for bad in [json!("lots"), json!("5X"), json!(-1), json!(true), json!("G")] {
             assert!(parse(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn summary_warns_actionably_when_active_live_caches_exceed_limit() {
+        let report = Report {
+            limit: 50 << 30,
+            before: 64 << 30,
+            after: 64 << 30,
+            dropped: Vec::new(),
+            busy: Vec::new(),
+        };
+        assert!(report.needs_notice());
+        let text = summary(&report, false);
+        assert!(text.contains("cache.local-limit"), "{text}");
+        assert!(text.contains("layr config cache.local-limit <size>"), "{text}");
+        assert!(text.contains("kept intact"), "{text}");
+
+        let partial = Report {
+            limit: 50 << 30,
+            before: 80 << 30,
+            after: 64 << 30,
+            dropped: vec![("o".into(), "s".into())],
+            busy: Vec::new(),
+        };
+        assert!(partial.needs_notice());
+        let text = summary(&partial, false);
+        assert!(text.contains("dropped 1 cache state(s)"), "{text}");
+        assert!(text.contains("layr config cache.local-limit <size>"), "{text}");
     }
 }

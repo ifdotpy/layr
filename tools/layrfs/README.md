@@ -224,10 +224,9 @@ By default the script creates `<source>/.metadata_never_index` for the run, to k
 
 - Changes made in the backing directory outside the mount do not reach the kernel caches. FSKit has no change-notification call. With `datacache=writeback`, writes through the mount can reach the backing files later than they would on a normal mount.
 - FSKit fails `renamex_np` flags (`RENAME_SWAP`, `RENAME_EXCL`) with `ENOTSUP` (`FSVolume.h`). LayrFS implements only plain rename.
-- Hard links: an item keeps the last name that a lookup used. After you remove that name, the item fails with `ESTALE` until a lookup through another link.
+- Hard links: passthrough mode keeps the last name that a lookup used (`ESTALE` after removing that name until a lookup through another link). Overlay mode supports `link(2)`, copies up all visible lower siblings together, and resolves surviving link paths when one name is removed.
 - Item IDs are backing inode numbers. Do not put other mount points inside the source directory.
 - No `clonefile`, `ioctl`, `fsctl`, byte-range locks to the module, ACLs, preallocate, or `SEEK_HOLE`.
-- Overlay: a hard link of the lower tree that one name copies up shows two IDs; the other names keep the lower file.
 
 ## Layr.app
 
@@ -248,4 +247,3 @@ CLI shows. A menu bar icon turns yellow or red when something needs attention.
 Settings set the layr binary, `LAYR_ROOT`, a gateway token file, the remote of queue pushes and the refresh
 interval. Notifications tell when one of your queue entries merges or fails, and when a new release is out.
 `Layr --status` and `Layr --open-settings` still work without a window.
-

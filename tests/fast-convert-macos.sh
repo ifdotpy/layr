@@ -65,7 +65,22 @@ check "the refused line keeps its .git folder" "yes" "$([ -d "$G/.git" ] && echo
 rm -rf "$G/.git"; $L line delete -D --discard g >/dev/null 2>&1
 check "a fast line is not converted again" "1" "$($L line convert c --fast >/dev/null 2>&1; echo $?)"
 printf 'two\n' > "$C/f2"
-check "a save in the fast line" "0" "$(cd "$C" && $L add f2 >/dev/null 2>&1 && $L save -qm two >/dev/null 2>&1; echo $?)"
+ln "$C/f2" "$C/f2-hard"
+check "hard link created in fast line" "yes" "$([ "$(stat -f '%i' "$C/f2")" = "$(stat -f '%i' "$C/f2-hard")" ] && echo yes || echo no)"
+check "a save with hard link in the fast line" "0" "$(cd "$C" && $L add f2 f2-hard >/dev/null 2>&1 && $L save -qm two >/dev/null 2>&1; echo $?)"
+# A stacked line (showing a patch overlay) converts to a fast line cleanly and preserves overlay files.
+$L overlay create patchov >/dev/null || { echo 'FAIL: overlay create patchov'; exit 1; }
+$L line new ov --classic -q || { echo 'FAIL: line new ov'; exit 1; }
+OV=$LAYR_ROOT/projects/$p/lines/ov
+(cd "$OV" && $L overlay use patchov >/dev/null && printf 'overlay-file\n' > ov.txt && $L add ov.txt >/dev/null && $L save -qm ov >/dev/null) || { echo 'FAIL: setup stacked overlay line'; exit 1; }
+check "convert stacked line" "0" "$($L line convert ov --fast >/dev/null 2>&1; echo $?)"
+check "stacked fast line keeps overlay file" "overlay-file" "$(cat "$OV/ov.txt" 2>&1)"
+check "stacked fast line is clean" "" "$(cd "$OV" && $L status --porcelain 2>&1)"
+$L line delete -D ov >/dev/null 2>&1
+# Converting a fast line back to a classic folder keeps its warm cache.
+check "show --folder restores classic folder" "0" "$($L line show c --folder >/dev/null 2>&1; echo $?)"
+check "restored folder has real cache dir" "yes" "$([ -d "$C/target" ] && [ ! -L "$C/target" ] && echo yes || echo no)"
+check "restored cache keeps its files" "built" "$(cat "$C/target/debug/out" 2>&1)"
 check "line delete at the first try" "0" "$($L line delete -D c >/dev/null 2>&1; echo $?)"
 check "the deleted line has no folder" "no" "$([ -e "$C" ] && echo yes || echo no)"
 if [ $fails -eq 0 ]; then

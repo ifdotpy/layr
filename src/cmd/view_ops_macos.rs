@@ -212,6 +212,7 @@ pub fn show(ctx: &Ctx, args: &[String]) -> Result<i32> {
     });
     let tmp = repo.p.work_dir().join(crate::store::temp_name());
     std::fs::create_dir_all(repo.p.work_dir())?;
+    let mut moved_caches: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
     let made = (|| -> Result<()> {
         t.merged.materialize(&tmp, false)?;
         for name in SYSTEM_ROOT_NAMES {
@@ -220,15 +221,24 @@ pub fn show(ctx: &Ctx, args: &[String]) -> Result<i32> {
                 crate::fs::remove(&p)?;
             }
         }
+        if v.fast {
+            restore_fast_caches(repo, &l, &t.upper, &tmp, &mut moved_caches)?;
+        }
         repo.prepare_at(&l, &l.head, &tmp, &[])?;
         repo.validate_cache_locations(&l, &tmp, target.as_deref().unwrap_or(&at), crate::cache_overlay::CacheAccess::Prepared)
     })();
     if let Err(e) = made {
+        for (from, to) in moved_caches.into_iter().rev() {
+            let _ = std::fs::rename(to, from);
+        }
         let _ = crate::fs::remove(&tmp);
         return Err(e);
     }
     if is_mounted(&at) {
         if let Err(e) = unmount(&at) {
+            for (from, to) in moved_caches.into_iter().rev() {
+                let _ = std::fs::rename(to, from);
+            }
             let _ = crate::fs::remove(&tmp);
             return Err(e);
         }
@@ -240,7 +250,40 @@ pub fn show(ctx: &Ctx, args: &[String]) -> Result<i32> {
         let _lock = _line_lock.lock(&repo.p)?;
         repo.p.set_moved_path(&l.id, Some(p))?;
     }
+    if v.fast {
+        crate::fast_cache::remove(&repo.p, &l.id)?;
+    }
     repo.p.trash(&dir(&repo.p, &l.id))?;
     outln!(ctx, "Line {} has a folder at {}", l.name, dst.display());
     Ok(0)
+}
+
+/// Replaces a fast line's cache and `.git` symlinks in `tmp` with the real cache folders from
+/// `lines/.caches/<line id>` so `layr line show <line> --folder` produces a self-contained classic
+/// folder with warm caches.
+pub(crate) fn restore_fast_caches(
+    repo: &Repo,
+    line: &Line,
+    upper: &std::path::Path,
+    tmp: &std::path::Path,
+    moved: &mut Vec<(std::path::PathBuf, std::path::PathBuf)>,
+) -> Result<()> {
+    let croot = crate::fast_cache::root(&repo.p, &line.id);
+    for (rel, link_target) in crate::views::cache_links_in(upper)? {
+        let dst = fsutil::safe_join(tmp, &rel)?;
+        if dst.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+            std::fs::remove_file(&dst)?;
+        }
+        if rel == ".git" {
+            continue;
+        }
+        if crate::fast_cache::is_cache_target(&link_target, &croot)
+            && link_target.symlink_metadata().is_ok_and(|m| m.is_dir())
+        {
+            fsutil::make_parents(tmp, &rel, None)?;
+            std::fs::rename(&link_target, &dst)?;
+            moved.push((link_target, dst));
+        }
+    }
+    Ok(())
 }

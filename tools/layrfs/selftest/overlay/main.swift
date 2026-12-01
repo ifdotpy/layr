@@ -42,6 +42,15 @@ let cp = Process()
 cp.executableURL = URL(fileURLWithPath: "/bin/cp")
 cp.arguments = ["-Rp", lowerDir, mirror]
 try cp.run(); cp.waitUntilExit()
+// Pre-existing hard-link groups in the lower tree (and mirror).
+for root in [lowerDir, mirror] {
+    put("hl1.txt", "linked-lower", root: root)
+    try fm.linkItem(atPath: root + "/hl1.txt", toPath: root + "/dir/hl2.txt")
+    put("hl_ren1.txt", "linked-rename", root: root)
+    try fm.linkItem(atPath: root + "/hl_ren1.txt", toPath: root + "/hl_ren2.txt")
+    put("hl_rm1.txt", "linked-remove", root: root)
+    try fm.linkItem(atPath: root + "/hl_rm1.txt", toPath: root + "/hl_rm2.txt")
+}
 // Seal the lower tree as Layr seals a state: the immutable flag on every entry.
 func walkPaths(_ root: String) -> [String] {
     var out: [String] = []
@@ -194,11 +203,47 @@ try ov.rename("dir/sub/new.txt", "dir/moved/new.txt")
 try fm.moveItem(atPath: mirror + "/dir/sub/new.txt", toPath: mirror + "/dir/moved/new.txt")
 try ov.symlink("dir/l2", target: "../a.txt")
 try fm.createSymbolicLink(atPath: mirror + "/dir/l2", withDestinationPath: "../a.txt")
-// Hard links are refused (layr would save each name as its own file).
-do {
-    try ov.link(from: "Mixed Case.txt", to: "hard.txt")
-    failures += 1; print("FAIL: a hard link was made")
-} catch let e as PosixError where e.code == ENOTSUP {}
+// Hard links: upper-to-upper, lower-to-upper, pre-existing lower hard links, rename & unlink.
+try ov.link(from: "dir/moved/x.txt", to: "dir/moved/x-hard.txt")
+try fm.linkItem(atPath: mirror + "/dir/moved/x.txt", toPath: mirror + "/dir/moved/x-hard.txt")
+expect((try ov.stat("dir/moved/x.txt")).fileID == (try ov.stat("dir/moved/x-hard.txt")).fileID, "upper hard link shares ID")
+expect((try ov.stat("dir/moved/x.txt")).linkCount == 2, "upper hard link count is 2")
+expect(errno { try ov.link(from: "dir", to: "dir-link") } == EPERM, "hard link to dir fails with EPERM")
+expect(errno { try ov.link(from: "dir/moved/x.txt", to: "a.txt") } == EEXIST, "hard link over existing fails with EEXIST")
+expect(errno { try ov.link(from: "missing.txt", to: "nope.txt") } == ENOENT, "hard link from missing fails with ENOENT")
+// Pre-existing lower hard-link group: write through one name copies up the whole group.
+let hlIno = lowerIno("hl1.txt")
+expect(try ov.stat("hl1.txt").fileID == hlIno && ov.stat("dir/hl2.txt").fileID == hlIno, "lower hard links share ID")
+expect(try ov.stat("hl1.txt").linkCount == 2 && ov.stat("dir/hl2.txt").linkCount == 2, "lower hard link count is 2")
+try write("hl1.txt", "linked-edited")
+expect(try ov.stat("hl1.txt").fileID == hlIno && ov.stat("dir/hl2.txt").fileID == hlIno, "copied-up hard links keep lower ID")
+expect(try ov.stat("dir/hl2.txt").linkCount == 2, "copied-up sibling keeps linkCount 2")
+let hl2fd = try ov.openFile("dir/hl2.txt", flags: O_RDONLY, mode: 0)
+expect(readAll(hl2fd) == "linked-edited", "write to one lower hard link is visible through its sibling")
+close(hl2fd)
+// Add a third hard link to the copied-up lower group, then remove one and check surviving path lookup.
+try ov.link(from: "dir/hl2.txt", to: "hl3.txt")
+try fm.linkItem(atPath: mirror + "/dir/hl2.txt", toPath: mirror + "/hl3.txt")
+expect(try ov.stat("hl3.txt").fileID == hlIno && ov.stat("hl3.txt").linkCount == 3, "third hard link shares ID and count 3")
+// POSIX: rename of a hard link onto its own sibling is a no-op.
+try ov.rename("hl1.txt", "hl3.txt")
+expect(try ov.stat("hl1.txt").linkCount == 3 && ov.stat("hl3.txt").linkCount == 3, "rename onto sibling hard link is a no-op")
+try ov.unlink("hl1.txt", isDir: false)
+try fm.removeItem(atPath: mirror + "/hl1.txt")
+expect(try ov.stat("dir/hl2.txt").linkCount == 2 && ov.stat("hl3.txt").linkCount == 2, "unlinking one link drops count to 2")
+let surviving = ov.anyPath(forVirtualIno: hlIno)
+expect(surviving == "dir/hl2.txt" || surviving == "hl3.txt", "anyPath finds a surviving hard-link path: \(surviving ?? "nil")")
+// Rename of an untouched lower hard link preserves the link with its sibling.
+let hlRenIno = lowerIno("hl_ren1.txt")
+try ov.rename("hl_ren1.txt", "hl_ren1_moved.txt")
+try fm.moveItem(atPath: mirror + "/hl_ren1.txt", toPath: mirror + "/hl_ren1_moved.txt")
+expect(try ov.stat("hl_ren1_moved.txt").fileID == hlRenIno && ov.stat("hl_ren2.txt").fileID == hlRenIno, "renamed lower hard link keeps shared ID")
+expect(try ov.stat("hl_ren1_moved.txt").linkCount == 2 && ov.stat("hl_ren2.txt").linkCount == 2, "renamed lower hard link keeps linkCount 2")
+// Unlink of an untouched lower hard link drops linkCount on the surviving sibling.
+let hlRmIno = lowerIno("hl_rm1.txt")
+try ov.unlink("hl_rm1.txt", isDir: false)
+try fm.removeItem(atPath: mirror + "/hl_rm1.txt")
+expect(try ov.stat("hl_rm2.txt").fileID == hlRmIno && ov.stat("hl_rm2.txt").linkCount == 1, "unlinked lower hard link drops sibling count to 1")
 compareWithMirror("upper changes")
 
 // Rename over an existing lower file, and rename of a copied-up file (the lower name needs a whiteout).

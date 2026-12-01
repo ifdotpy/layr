@@ -950,7 +950,7 @@ impl Store {
             self.backend = crate::privs::as_caller_fs(ctx, || {
                 let mut s3 = s3::S3::with_env(bucket, prefix, &env)?;
                 s3.resolve_credentials()?;
-                Ok(Backend::S3(s3))
+                Ok(Backend::S3(s3, std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0))))
             })?;
         }
         if legacy_probe {

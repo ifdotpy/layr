@@ -225,6 +225,7 @@ pub(super) struct Reader<'a> {
     /// Listed sizes of remote objects (`backend::Object::size`): they reserve the bytes of their reads.
     pub(super) sizes: BTreeMap<String, u64>,
     chunk_dir: Option<PathBuf>,
+    pub(super) chunk_key: Option<[u8; 32]>,
 }
 
 impl<'a> Reader<'a> {
@@ -244,6 +245,7 @@ impl<'a> Reader<'a> {
             part_uses: BTreeMap::new(),
             sizes: BTreeMap::new(),
             chunk_dir: None,
+            chunk_key: None,
         }
     }
     pub fn get_count(&self) -> usize {
@@ -477,30 +479,33 @@ impl<'a> Reader<'a> {
         }
         checked(entry, data)
     }
-    fn restore_over(&mut self, tree: &Tree, base: Option<&Tree>, root: &std::path::Path) -> Result<usize> {
+    fn restore_over(
+        &mut self,
+        tree: &Tree,
+        base: Option<&Tree>,
+        has_local_base: bool,
+        root: &std::path::Path,
+    ) -> Result<usize> {
         let _restore = crate::trace::span("store restore files");
         crate::fsutil::refuse_case_collisions(root, tree.files.keys().map(|k| k.as_str()))?;
         let target = crate::tree::Tree::open(root)?;
-        if let Some(base) = base {
-            for path in base.files.keys() {
-                if !tree.files.contains_key(path) && target.stat(path).is_some() {
-                    target.remove(path)?;
-                }
-            }
-        }
         // The chunk reader leaves `self` while the loop below writes the files: the packs of its plan load on a pool
         // of this scope during the whole loop.
         self.chunks();
         let mut chunks = self.chunks.take().context("chunk reader")?;
-        let written = std::thread::scope(|scope| self.write_files(tree, base, root, &target, &mut chunks, scope));
+        let written = std::thread::scope(|scope| {
+            self.write_files(tree, base, has_local_base, root, &target, &mut chunks, scope)
+        });
         self.chunks = Some(chunks);
         written
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_files<'scope, 'env>(
         &mut self,
         tree: &Tree,
         base: Option<&Tree>,
+        has_local_base: bool,
         root: &std::path::Path,
         target: &crate::tree::Tree,
         chunks: &mut super::chunked::Reader<'a>,
@@ -509,30 +514,199 @@ impl<'a> Reader<'a> {
     where
         'a: 'scope,
     {
+        // 1. Identify unchanged files (preserving APFS/btrfs reflinks with zero remote downloads)
+        //    and removed files, both when `base` came from the remote and when only a local base exists on disk
+        //    (e.g. `history=last` swept the parent tree from S3, or intermediate states were skipped).
+        let (unchanged_paths, removed_files, prune_dirs) = if let Some(base_tree) = base {
+            let mut unchanged_paths = BTreeSet::new();
+            for (path, entry) in &tree.files {
+                if unchanged(tree, Some(base_tree), path, entry) {
+                    unchanged_paths.insert(path.clone());
+                } else if base_tree
+                    .files
+                    .get(path)
+                    .is_some_and(|old| (old.0.as_str(), old.1, old.2.as_str()) == (entry.0.as_str(), entry.1, entry.2.as_str()))
+                    && entry.0 != "120000"
+                {
+                    let disk_path = crate::fsutil::safe_join(root, path)?;
+                    if std::fs::symlink_metadata(&disk_path).is_ok_and(|m| m.is_file()) {
+                        if let Some(&ns) = tree.times.get(path) {
+                            set_path_mtime(&disk_path, ns)?;
+                        }
+                        unchanged_paths.insert(path.clone());
+                    }
+                }
+            }
+            let removed: Vec<String> = base_tree.files.keys().filter(|p| !tree.files.contains_key(*p)).cloned().collect();
+            (unchanged_paths, removed, Vec::new())
+        } else if has_local_base {
+            inspect_local_base(root, tree)?
+        } else {
+            (BTreeSet::new(), Vec::new(), Vec::new())
+        };
+
+        // 2. Intra-file FastCDC chunk reuse: harvest matching chunks from local base files (changed chunked
+        //    files' previous versions on disk + removed files) before removing/overwriting anything.
+        //    Matching donor files are renamed into a temporary folder inside `root` (same filesystem/subvolume,
+        //    O(1) rename, zero EXDEV) and removed before `write_files` returns.
+        struct DonorGuard(Option<PathBuf>);
+        impl Drop for DonorGuard {
+            fn drop(&mut self) {
+                if let Some(dir) = &self.0 {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+        struct LocalChunk {
+            donor_idx: usize,
+            offset: u64,
+            len: usize,
+        }
+        let mut donor_guard = DonorGuard(None);
+        let mut local_chunks: std::collections::HashMap<String, LocalChunk> = std::collections::HashMap::new();
+        let mut moved_donors: BTreeSet<String> = BTreeSet::new();
+
+        if !tree.chunks.is_empty() && has_local_base {
+            if let Some(chunk_key) = self.chunk_key {
+                let wanted: std::collections::HashSet<&str> = tree
+                    .files
+                    .keys()
+                    .filter(|path| !unchanged_paths.contains(*path))
+                    .filter_map(|path| tree.chunks.get(path))
+                    .flatten()
+                    .map(String::as_str)
+                    .collect();
+                if !wanted.is_empty() {
+                    let mut donors: Vec<String> = tree
+                        .files
+                        .keys()
+                        .filter(|path| !unchanged_paths.contains(*path) && tree.chunks.contains_key(*path))
+                        .cloned()
+                        .collect();
+                    donors.extend(removed_files.iter().cloned());
+                    let mut next_donor_idx = 0usize;
+                    for rel in donors {
+                        if local_chunks.len() == wanted.len() {
+                            break;
+                        }
+                        let Ok(disk_path) = crate::fsutil::safe_join(root, &rel) else { continue };
+                        let Ok(meta) = std::fs::symlink_metadata(&disk_path) else { continue };
+                        // Cap single-file donor scan at 512 MiB to bound memory.
+                        if !meta.is_file() || meta.len() == 0 || meta.len() > (512 << 20) {
+                            continue;
+                        }
+                        let Ok(bytes) = std::fs::read(&disk_path) else { continue };
+                        let base_ptr = bytes.as_ptr() as usize;
+                        let mut hits = Vec::new();
+                        for chunk in layr_store::chunks::split(&bytes) {
+                            let id = layr_store::chunks::id(&chunk_key, chunk);
+                            if wanted.contains(id.as_str()) && !local_chunks.contains_key(&id) {
+                                let offset = (chunk.as_ptr() as usize - base_ptr) as u64;
+                                hits.push((id, offset, chunk.len()));
+                            }
+                        }
+                        if !hits.is_empty() {
+                            let dir = match &donor_guard.0 {
+                                Some(dir) => dir.clone(),
+                                None => {
+                                    let dir = root.join(format!(".layr-restore-donors-{}", crate::ids::new_id()));
+                                    std::fs::create_dir(&dir)?;
+                                    donor_guard.0 = Some(dir.clone());
+                                    dir
+                                }
+                            };
+                            let donor_idx = next_donor_idx;
+                            next_donor_idx += 1;
+                            std::fs::rename(&disk_path, dir.join(donor_idx.to_string()))?;
+                            moved_donors.insert(rel);
+                            for (id, offset, len) in hits {
+                                local_chunks.entry(id).or_insert(LocalChunk { donor_idx, offset, len });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Remove deleted files (that were not already moved into `donor_guard`) and obsolete empty directories.
+        for path in &removed_files {
+            if !moved_donors.contains(path) && target.stat(path).is_some() {
+                target.remove(path)?;
+            }
+        }
+        if !prune_dirs.is_empty() {
+            let mut needed_dirs: BTreeSet<&str> = BTreeSet::new();
+            for path in tree.files.keys() {
+                let mut cur = path.as_str();
+                while let Some((parent, _)) = cur.rsplit_once('/') {
+                    if !needed_dirs.insert(parent) {
+                        break;
+                    }
+                    cur = parent;
+                }
+            }
+            for dir in prune_dirs {
+                if !needed_dirs.contains(dir.as_str()) {
+                    let _ = target.rmdir(&dir);
+                }
+            }
+        }
+
+        // 4. Plan remote chunk downloads ONLY for genuinely missing chunks.
         let mut planned = None;
         if !tree.chunks.is_empty() {
-            // The chunks of the files that the loop below writes, in its order, so their packs load ahead.
-            let ids: Vec<&String> = tree
+            let remote_ids: Vec<&String> = tree
                 .files
-                .iter()
-                .filter(|(path, entry)| !unchanged(tree, base, path, entry))
-                .filter_map(|(path, _)| tree.chunks.get(path))
+                .keys()
+                .filter(|path| !unchanged_paths.contains(*path))
+                .filter_map(|path| tree.chunks.get(path))
                 .flatten()
+                .filter(|id| !local_chunks.contains_key(id.as_str()))
                 .collect();
-            // A chunk that no pack holds fails the restore before any file is read: the indexes are small, the files
-            // are not.
-            chunks.require(&ids)?;
-            planned = Some(chunks.plan(scope, ids)?);
+            if !remote_ids.is_empty() {
+                // A chunk that no pack holds fails the restore before any file is read: the indexes are small, the files
+                // are not.
+                chunks.require(&remote_ids)?;
+                planned = Some(chunks.plan(scope, remote_ids)?);
+            }
         }
+
+        let mut last_donor: Option<(usize, std::fs::File)> = None;
         let mut written = 0;
         for (path, entry) in &tree.files {
-            if unchanged(tree, base, path, entry) {
+            if unchanged_paths.contains(path) {
                 continue;
             }
-            let data = match (tree.chunks.get(path), planned.as_mut()) {
-                (Some(ids), Some(planned)) => checked(entry, planned.next_file(ids, entry.1)?)?,
-                (Some(_), None) => bail!("a chunked file outside the plan"),
-                (None, _) => self.read(entry)?,
+            let data = match tree.chunks.get(path) {
+                Some(ids) => {
+                    let mut out = Vec::with_capacity(usize::try_from(entry.1).unwrap_or(0).min(64 << 20));
+                    for id in ids {
+                        if let Some(loc) = local_chunks.get(id.as_str()) {
+                            if out.len() as u64 + loc.len as u64 > entry.1 {
+                                bail!("chunks exceed their file size");
+                            }
+                            let donor_file = match &mut last_donor {
+                                Some((idx, file)) if *idx == loc.donor_idx => file,
+                                _ => {
+                                    let dir = donor_guard.0.as_ref().context("donor folder missing")?;
+                                    let file = std::fs::File::open(dir.join(loc.donor_idx.to_string()))?;
+                                    last_donor = Some((loc.donor_idx, file));
+                                    &mut last_donor.as_mut().unwrap().1
+                                }
+                            };
+                            use std::io::{Read, Seek, SeekFrom};
+                            donor_file.seek(SeekFrom::Start(loc.offset))?;
+                            let start = out.len();
+                            out.resize(start + loc.len, 0);
+                            donor_file.read_exact(&mut out[start..])?;
+                        } else {
+                            let planned = planned.as_mut().context("a chunked file outside the plan")?;
+                            planned.append_chunk(id, &mut out, entry.1)?;
+                        }
+                    }
+                    checked(entry, out)?
+                }
+                None => self.read(entry)?,
             };
             target.mkdirs_for(path, None)?;
             if target.stat(path).is_some() {
@@ -552,8 +726,96 @@ impl<'a> Reader<'a> {
             }
             written += 1;
         }
+        drop(last_donor);
+        if let Some(dir) = donor_guard.0.take() {
+            std::fs::remove_dir_all(&dir)?;
+        }
         Ok(written)
     }
+}
+
+/// Set the modification time of `path` (nanoseconds since epoch) without following symlinks or needing write-open.
+fn set_path_mtime(path: &Path, ns: u64) -> Result<()> {
+    let sec = (ns / 1_000_000_000) as i64;
+    let nsec = (ns % 1_000_000_000) as _;
+    let ts = rustix::fs::Timestamps {
+        last_access: rustix::fs::Timespec { tv_sec: 0, tv_nsec: rustix::fs::UTIME_OMIT },
+        last_modification: rustix::fs::Timespec { tv_sec: sec, tv_nsec: nsec },
+    };
+    rustix::fs::utimensat(rustix::fs::CWD, path, &ts, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok(())
+}
+
+/// SHA-256 of a regular file on disk, streamed in 64 KiB chunks.
+fn sha256_file(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = ContentAddress::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Compare an existing local base directory `root` against target `tree` without needing a remote base tree.
+/// Returns `(unchanged_paths, removed_files, existing_dirs_deepest_first)`.
+fn inspect_local_base(root: &Path, tree: &Tree) -> Result<(BTreeSet<String>, Vec<String>, Vec<String>)> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mut unchanged_paths = BTreeSet::new();
+    let mut removed_files = Vec::new();
+    let mut dirs = Vec::new();
+    let mut stack = vec![String::new()];
+    while let Some(dir_rel) = stack.pop() {
+        let dir_path = if dir_rel.is_empty() { root.to_path_buf() } else { root.join(&dir_rel) };
+        let Ok(rd) = std::fs::read_dir(&dir_path) else { continue };
+        for entry in rd {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if dir_rel.is_empty() { name } else { format!("{dir_rel}/{name}") };
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                dirs.push(rel.clone());
+                stack.push(rel);
+                continue;
+            }
+            let Some(want) = tree.files.get(&rel) else {
+                removed_files.push(rel);
+                continue;
+            };
+            if want.0 == "120000" {
+                if meta.file_type().is_symlink() {
+                    let target_os = std::fs::read_link(&path)?;
+                    let bytes = target_os.as_os_str().as_bytes();
+                    if bytes.len() as u64 == want.1 && hex::encode(ContentAddress::digest(bytes)) == want.2 {
+                        unchanged_paths.insert(rel);
+                    }
+                }
+            } else if meta.is_file() && meta.len() == want.1 && sha256_file(&path)? == want.2 {
+                let want_exec = want.0 == "100755";
+                let have_exec = (meta.mode() & 0o111) != 0;
+                if want_exec != have_exec {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(if want_exec { 0o755 } else { 0o644 }))?;
+                }
+                if let Some(&ns) = tree.times.get(&rel) {
+                    let have_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+                    if have_ns != i128::from(ns) {
+                        set_path_mtime(&path, ns)?;
+                    }
+                }
+                unchanged_paths.insert(rel);
+            }
+        }
+    }
+    // Deepest directories first so `rmdir` prunes empty subtrees bottom-up.
+    dirs.sort_by(|a, b| b.matches('/').count().cmp(&a.matches('/').count()).then_with(|| b.cmp(a)));
+    Ok((unchanged_paths, removed_files, dirs))
 }
 
 /// `data`, when it has the size and SHA-256 of its tree entry.
@@ -657,6 +919,23 @@ fn attempts_of(objects: &[super::backend::Object]) -> BTreeMap<String, String> {
     states
 }
 
+/// Decode the remote tree of `parent` if it is listed in `states`; fall back to `None` when the remote tree
+/// was swept (e.g. `history=last`), so the caller diffs directly against the local staged copy instead.
+fn decode_base_tree(
+    reader: &mut Reader<'_>,
+    states: &BTreeMap<String, String>,
+    parent: Option<&str>,
+) -> Result<Option<Tree>> {
+    let Some((id, attempt)) = parent.and_then(|id| states.get(id).map(|attempt| (id, attempt))) else {
+        return Ok(None);
+    };
+    match reader.tree(id, attempt) {
+        Ok((_, _, tree)) => Ok(Some(tree)),
+        Err(error) if error.downcast_ref::<super::backend::Missing>().is_some() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Write one missing state of the store into the project and return the files written. The
 /// publish step takes the project lock unless this process holds it already.
 fn restore_one(
@@ -672,24 +951,17 @@ fn restore_one(
     if header.btrfs.as_ref().is_some_and(|identity| identity.uuid != state.subvol) {
         bail!("tree btrfs identity differs from the signed state");
     }
-    let mut base = None;
-    let mut temporary = None;
-    for parent in state.parents.iter().chain(state.derived_from.iter()) {
-        if let Some(attempt) = states.get(parent).filter(|_| repo.p.has_state(parent)) {
-            let (_, _, parent_tree) = reader.tree(parent, attempt)?;
-            temporary =
-                Some(crate::repo::Temp::source(&repo.state_src(parent)?, stage.clone(), crate::fs::Protection::Writable)?);
-            base = Some(parent_tree);
-            break;
+    let parent = crate::sync_local::fetch::best_local_base(repo, state, states);
+    let base = decode_base_tree(reader, states, parent.as_deref())?;
+    let temporary = match parent.as_deref() {
+        Some(parent) => {
+            crate::repo::Temp::source(&repo.state_src(parent)?, stage.clone(), crate::fs::Protection::Writable)?
         }
-    }
-    let temporary = match temporary {
-        Some(temporary) => temporary,
         None => crate::repo::Temp::empty(stage.clone())?,
     };
 
     let result = (|| -> Result<usize> {
-        let n = reader.restore_over(&tree, base.as_ref(), &stage)?;
+        let n = reader.restore_over(&tree, base.as_ref(), parent.is_some(), &stage)?;
         let published = publish_restored(repo, state, &stage, header.btrfs.as_ref().map_or(0, |i| i.transid))?;
         Ok(if published { n } else { 0 })
     })();
@@ -724,6 +996,8 @@ pub(super) fn restore_states(store: &Store, repo: &Repo, ids: &[String]) -> Resu
     }
     let states = restore_attempts(store, repo, ids)?;
     let mut reader = Reader::new(&store.backend, &identity, &keys);
+    reader.chunk_dir = Some(store.dir.clone());
+    reader.chunk_key = store.layer.as_ref().and_then(|l| l.chunk_key);
     let mut files = 0;
     for id in ids {
         if repo.p.has_state(id) {
@@ -936,6 +1210,7 @@ pub(crate) fn fetch_with_local(store: &mut Store, local: &mut super::Replica<'_>
     let missing = plan.missing;
     let mut reader = Reader::new(&store.backend, &identity, &records.keys);
     reader.chunk_dir = Some(store.dir.clone());
+    reader.chunk_key = store.layer.as_ref().and_then(|l| l.chunk_key);
     reader.cache_in(local.fetch_temp_dir());
     reader.sizes = listed.into_iter().filter_map(|object| Some((object.key, object.size?))).collect();
     record_left(store, opts, left, &mut report)?;
@@ -987,13 +1262,13 @@ pub(crate) fn fetch_with_local(store: &mut Store, local: &mut super::Replica<'_>
                 .find(|id| earlier.contains(*id) || current.as_ref() == Some(*id))
                 .cloned();
             earlier.insert(state.id.clone());
-            roots.extend(base.iter().map(|id| (id.clone(), states[id].clone())));
+            roots.extend(base.iter().filter_map(|id| states.get(id).map(|attempt| (id.clone(), attempt.clone()))));
             bases.push(base);
         }
         reader.prefetch_trees(roots)?;
         for (state, base) in missing.iter().zip(bases) {
             let (_, _, tree) = reader.tree(&state.id, &states[&state.id])?;
-            let base = base.as_ref().map(|id| reader.tree(id, &states[id]).map(|(_, _, tree)| tree)).transpose()?;
+            let base = decode_base_tree(&mut reader, &states, base.as_deref())?;
             for (path, entry) in &tree.files {
                 if tree.chunks.contains_key(path) || unchanged(&tree, base.as_ref(), path, entry) {
                     continue;
@@ -1111,9 +1386,11 @@ fn restore_with_local(
         bail!("tree btrfs identity differs from the signed state");
     }
     let parent = local.restore_base(state, states);
-    let base = parent.as_ref().map(|id| reader.tree(id, &states[id]).map(|(_, _, tree)| tree)).transpose()?;
+    let base = decode_base_tree(reader, states, parent.as_deref())?;
     let staged = |local: &mut super::Replica<'_>, reader: &mut Reader<'_>| {
-        let restored = local.stage_state(parent.as_deref()).and_then(|stage| reader.restore_over(&tree, base.as_ref(), &stage));
+        let restored = local
+            .stage_state(parent.as_deref())
+            .and_then(|stage| reader.restore_over(&tree, base.as_ref(), parent.is_some(), &stage));
         restored.map_err(|error| local.abort_state(error))
     };
     let restored = match staged(local, reader) {
@@ -1874,5 +2151,182 @@ mod tests {
             std::fs::remove_dir_all(root).unwrap();
             assert!(cached.is_err(), "cached reader accepted conflicting history rejected by the former push reader: {cached:?}");
         }
+    }
+
+    fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
+        let mut s = seed;
+        (0..len)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (s >> 56) as u8
+            })
+            .collect()
+    }
+
+    fn put_chunk_pack(backend: &Backend, recipient: &str, builder: layr_store::chunks::Builder) {
+        let (frame, index) = builder.finish().unwrap();
+        let pack = crate::ids::new_id();
+        backend
+            .put_new(&layr_store::chunks::pack_name(&pack), keys::encrypt(recipient, &frame).unwrap())
+            .unwrap();
+        backend
+            .put_new(&layr_store::chunks::index_name(&pack), keys::encrypt(recipient, &index.encode()).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn restore_over_local_base_without_remote_base_reuses_unchanged_files_and_deletes_removed() {
+        let (backend, identity, key, root) = fixture();
+        let recipient = keys::recipient_of(&identity).unwrap();
+        let chunk_key = layr_store::chunks::key(&identity, "epoch-1");
+        let unchanged_bytes = pseudo_random(2 << 20, 42);
+        let changed_bytes = b"freshly built small output\n".to_vec();
+
+        // Upload unchanged_bytes into pack(s) and changed_bytes into its own separate pack.
+        let mut unchanged_ids = Vec::new();
+        let mut b1 = layr_store::chunks::Builder::default();
+        for chunk in layr_store::chunks::split(&unchanged_bytes) {
+            let id = layr_store::chunks::id(&chunk_key, chunk);
+            b1.add(id.clone(), chunk);
+            unchanged_ids.push(id);
+            if b1.full() {
+                put_chunk_pack(&backend, &recipient, std::mem::take(&mut b1));
+            }
+        }
+        if !b1.is_empty() {
+            put_chunk_pack(&backend, &recipient, b1);
+        }
+        let mut changed_ids = Vec::new();
+        let mut b2 = layr_store::chunks::Builder::default();
+        for chunk in layr_store::chunks::split(&changed_bytes) {
+            let id = layr_store::chunks::id(&chunk_key, chunk);
+            b2.add(id.clone(), chunk);
+            changed_ids.push(id);
+        }
+        put_chunk_pack(&backend, &recipient, b2);
+
+        let want_mtime_ns: u64 = 1_750_000_000_123_456_789;
+        let tree = Tree {
+            files: BTreeMap::from([
+                (
+                    "unchanged.bin".into(),
+                    Entry("100644".into(), unchanged_bytes.len() as u64, hex::encode(ContentAddress::digest(&unchanged_bytes)), vec![]),
+                ),
+                (
+                    "sub/changed.txt".into(),
+                    Entry("100644".into(), changed_bytes.len() as u64, hex::encode(ContentAddress::digest(&changed_bytes)), vec![]),
+                ),
+            ]),
+            times: BTreeMap::from([
+                ("unchanged.bin".into(), want_mtime_ns),
+                ("sub/changed.txt".into(), want_mtime_ns),
+            ]),
+            chunks: BTreeMap::from([("unchanged.bin".into(), unchanged_ids), ("sub/changed.txt".into(), changed_ids)]),
+        };
+
+        // Stage holds the local base tree (no remote base Tree passed: simulates history=last swept parent).
+        let stage = root.join("stage");
+        std::fs::create_dir_all(stage.join("obsolete")).unwrap();
+        std::fs::write(stage.join("unchanged.bin"), &unchanged_bytes).unwrap();
+        std::fs::write(stage.join("obsolete/stale.txt"), b"remove me").unwrap();
+
+        let keys = BTreeMap::from([(MACHINE.into(), key.verifying_key())]);
+        let mut reader = Reader::new(&backend, &identity, &keys);
+        reader.chunk_key = Some(chunk_key);
+        let before = backend.transfer_stats().downloaded;
+        let written = reader.restore_over(&tree, None, true, &stage).unwrap();
+        let downloaded = backend.transfer_stats().downloaded.saturating_sub(before);
+
+        assert_eq!(written, 1, "only the changed file should be rewritten");
+        assert!(downloaded > 0, "changed file pack must be downloaded (got {downloaded} bytes)");
+        assert!(downloaded < 256 << 10, "unchanged 2 MiB file must not be downloaded (got {downloaded} bytes)");
+        assert!(!stage.join("obsolete/stale.txt").exists(), "removed file must be deleted");
+        assert!(!stage.join("obsolete").exists(), "obsolete empty directory must be pruned");
+        assert_eq!(std::fs::read(stage.join("unchanged.bin")).unwrap(), unchanged_bytes);
+        assert_eq!(std::fs::read(stage.join("sub/changed.txt")).unwrap(), changed_bytes);
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(stage.join("unchanged.bin")).unwrap();
+        assert_eq!(
+            i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+            i128::from(want_mtime_ns),
+            "unchanged file mtime must be updated in place without downloading"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_over_reuses_fastcdc_chunks_within_mutated_large_file() {
+        let (backend, identity, key, root) = fixture();
+        let recipient = keys::recipient_of(&identity).unwrap();
+        let chunk_key = layr_store::chunks::key(&identity, "epoch-2");
+
+        // Build a 16 MiB incompressible blob spanning multiple 4 MiB chunk packs.
+        let old_blob = pseudo_random(16 << 20, 99);
+        let mut seen = BTreeSet::new();
+        let mut builder = layr_store::chunks::Builder::default();
+        for chunk in layr_store::chunks::split(&old_blob) {
+            let id = layr_store::chunks::id(&chunk_key, chunk);
+            if seen.insert(id.clone()) {
+                builder.add(id, chunk);
+                if builder.full() {
+                    put_chunk_pack(&backend, &recipient, std::mem::take(&mut builder));
+                }
+            }
+        }
+        if !builder.is_empty() {
+            put_chunk_pack(&backend, &recipient, builder);
+        }
+
+        // Mutate 4 KiB in the middle of the 16 MiB blob and upload ONLY the genuinely new chunk(s) into a tiny pack.
+        let mut new_blob = old_blob.clone();
+        for b in &mut new_blob[(8 << 20)..(8 << 20) + 4096] {
+            *b ^= 0xA5;
+        }
+        let mut new_ids = Vec::new();
+        let mut delta_builder = layr_store::chunks::Builder::default();
+        for chunk in layr_store::chunks::split(&new_blob) {
+            let id = layr_store::chunks::id(&chunk_key, chunk);
+            if seen.insert(id.clone()) {
+                delta_builder.add(id.clone(), chunk);
+            }
+            new_ids.push(id);
+        }
+        assert!(!delta_builder.is_empty());
+        put_chunk_pack(&backend, &recipient, delta_builder);
+
+        let tree = Tree {
+            files: BTreeMap::from([(
+                "big.bin".into(),
+                Entry("100644".into(), new_blob.len() as u64, hex::encode(ContentAddress::digest(&new_blob)), vec![]),
+            )]),
+            times: BTreeMap::new(),
+            chunks: BTreeMap::from([("big.bin".into(), new_ids)]),
+        };
+
+        // Stage starts with the old 16 MiB blob from the local base state (no remote base tree!).
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("big.bin"), &old_blob).unwrap();
+
+        let keys = BTreeMap::from([(MACHINE.into(), key.verifying_key())]);
+        let mut reader = Reader::new(&backend, &identity, &keys);
+        reader.chunk_key = Some(chunk_key);
+        let before = backend.transfer_stats().downloaded;
+        let written = reader.restore_over(&tree, None, true, &stage).unwrap();
+        let downloaded = backend.transfer_stats().downloaded.saturating_sub(before);
+
+        assert_eq!(written, 1);
+        assert_eq!(std::fs::read(stage.join("big.bin")).unwrap(), new_blob);
+        assert!(downloaded > 0, "delta pack must be downloaded (got {downloaded} bytes)");
+        assert!(
+            downloaded < 512 << 10,
+            "mutating 4 KiB in a 16 MiB blob must download only the delta pack (<512 KiB), got {downloaded} bytes"
+        );
+        // Verify no donor temp folder leaked into stage.
+        for entry in std::fs::read_dir(&stage).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.starts_with(".layr-restore-donors-"), "leaked donor dir: {name}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

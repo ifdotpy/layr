@@ -33,6 +33,7 @@ const USAGE: &str =
        layr overlay log <name> --ops [--json]
        layr overlay log|show|diff|grep|ls-files|blame <name> [<args>]
        layr overlay migrate-parts [-n|--dry-run] [-q]
+settings: --secret-index on|off
 cache settings: --history all|last|<N>  --prune <adapter>|none|auto  --key-files <files>|none  --platform <key>|any";
 
 pub fn overlay(ctx: &Ctx, args: &[String]) -> Result<i32> {
@@ -153,8 +154,13 @@ fn create(ctx: &Ctx, args: &[String]) -> Result<i32> {
     };
     // One folder overlay per folder and platform: build output of each platform is its own overlay.
     if let Some(f) = &folder {
-        let clash = |p: &Option<String>| p.is_none() || props.platform.is_none() || *p == props.platform;
-        if let Some((other, _, _)) = repo.all_folder_overlays()?.into_iter().find(|(_, x, p)| x == f && clash(p)) {
+        let clash = |n: &str, p: &Option<String>| {
+            if props.platform.is_some() && repo.skip_absent_legacy_foreign_overlay(n, p.as_deref()) {
+                return false;
+            }
+            p.is_none() || props.platform.is_none() || *p == props.platform
+        };
+        if let Some((other, _, _)) = repo.all_folder_overlays()?.into_iter().find(|(n, x, p)| x == f && clash(n, p)) {
             return Err(exit(128, format!("fatal: overlay '{other}' already holds folder {f}")));
         }
     }
@@ -251,6 +257,7 @@ fn props_spec(spec: Spec) -> Spec {
         .value("--prune")
         .value("--platform")
         .value("--trust")
+        .value("--secret-index")
         .flag("--patches")
         .flag("--no-patches")
 }
@@ -311,6 +318,13 @@ fn props_of(a: &crate::args::Parsed, base: Props) -> Result<Props> {
             crate::overlay::Trust::parse(v)
                 .ok_or_else(|| exit(128, format!("fatal: invalid --trust '{v}' (protected or readers)")))?,
         );
+    }
+    if let Some(v) = a.get("--secret-index") {
+        p.secret_index = match v {
+            "on" | "true" => true,
+            "off" | "false" => false,
+            _ => return Err(exit(128, format!("fatal: invalid --secret-index '{v}' (on or off)"))),
+        };
     }
     if a.has("--patches") || a.has("--no-patches") {
         return Err(exit(2, "--patches was removed: every overlay holds patches of the overlays below it (docs/overlays.md section 1)"));
@@ -1947,5 +1961,72 @@ mod tests {
             reader_detail("person:reader@example.com=age1recipient"),
             json!({"principal":"person:reader@example.com","kind":"person"})
         );
+    }
+
+    #[test]
+    fn overlay_set_secret_index_toggles_list_and_json_output() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("layr-overlay-secret-index-{}", ids::new_id()));
+        std::fs::create_dir_all(&root)?;
+        let root = std::fs::canonicalize(&root)?;
+        let result = (|| -> Result<()> {
+            let caller = crate::ctx::Caller::from_uid(rustix::process::getuid().as_raw());
+            let store = crate::store::Store::open(&root)?;
+            let run_capture = |cwd: &std::path::Path, args: &[&str]| -> Result<(i32, String)> {
+                let out_path = root.join(format!("out-{}.txt", ids::new_id()));
+                let ctx = Ctx {
+                    store: crate::store::Store::open(&root)?,
+                    caller: caller.clone(),
+                    cwd: cwd.to_path_buf(),
+                    env: Default::default(),
+                    author: Default::default(),
+                    captures: Default::default(),
+                    out: std::cell::RefCell::new(Box::new(std::fs::File::create(&out_path)?)),
+                };
+                let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+                let code = super::super::run(&ctx, &owned)?;
+                let text = std::fs::read_to_string(&out_path)?;
+                Ok((code, text))
+            };
+            drop(store);
+            assert_eq!(run_capture(&root, &["init", "p", "-q"])?.0, 0);
+            let main_dir = root.join("projects/p/lines/main");
+            assert_eq!(run_capture(&main_dir, &["overlay", "create", "t3-app", "-q"])?.0, 0);
+
+            // Default: secret_index is true -> omitted from describe() and JSON.
+            let (code, text) = run_capture(&main_dir, &["overlay", "list"])?;
+            assert_eq!(code, 0);
+            assert!(!text.contains("secret-index=off"), "unexpected secret-index=off in: {text}");
+            let (code, json_text) = run_capture(&main_dir, &["overlay", "list", "--json"])?;
+            assert_eq!(code, 0);
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&json_text)?;
+            assert!(rows[0]["properties"].get("secret_index").is_none());
+
+            // Disable secret indexing.
+            let (code, set_out) = run_capture(&main_dir, &["overlay", "set", "t3-app", "--secret-index", "off"])?;
+            assert_eq!(code, 0);
+            assert!(set_out.contains("secret-index=off"), "set output: {set_out}");
+            let (code, text) = run_capture(&main_dir, &["overlay", "list"])?;
+            assert_eq!(code, 0);
+            assert!(text.contains("secret-index=off"), "list output: {text}");
+            let (code, json_text) = run_capture(&main_dir, &["overlay", "list", "--json"])?;
+            assert_eq!(code, 0);
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&json_text)?;
+            assert_eq!(rows[0]["properties"]["secret_index"], json!(false));
+
+            // Re-enable secret indexing.
+            let (code, set_out) = run_capture(&main_dir, &["overlay", "set", "t3-app", "--secret-index", "on"])?;
+            assert_eq!(code, 0);
+            assert!(!set_out.contains("secret-index=off"), "set output: {set_out}");
+            let (code, json_text) = run_capture(&main_dir, &["overlay", "list", "--json"])?;
+            assert_eq!(code, 0);
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&json_text)?;
+            assert!(rows[0]["properties"].get("secret_index").is_none());
+
+            // Invalid value is rejected.
+            assert!(run_capture(&main_dir, &["overlay", "set", "t3-app", "--secret-index", "maybe"]).is_err());
+            Ok(())
+        })();
+        let _ = crate::fs::remove(&root);
+        result
     }
 }

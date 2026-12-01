@@ -56,9 +56,39 @@ pub fn line(ctx: &Ctx, args: &[String]) -> Result<i32> {
     line_command(ctx, rest, sub)
 }
 
+/// True when `a` and `b` reside on the same filesystem/volume (supporting APFS/btrfs reflink clones).
+pub(crate) fn same_filesystem(a: &std::path::Path, b: &std::path::Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    if std::fs::metadata(a)?.dev() == std::fs::metadata(b)?.dev() {
+        return Ok(true);
+    }
+    #[cfg(all(target_os = "linux", not(feature = "overlayfs")))]
+    {
+        // Btrfs gives each subvolume a distinct device number.
+        use std::os::fd::AsFd;
+        let source = std::fs::File::open(a)?;
+        let target = std::fs::File::open(b)?;
+        if let (Ok(fa), Ok(fb)) = (crate::sys::filesystem_uuid(source.as_fd()), crate::sys::filesystem_uuid(target.as_fd())) {
+            return Ok(fa == fb);
+        }
+    }
+    Ok(false)
+}
+
+/// Clear early diagnostic when a working folder and `LAYR_ROOT` / store reside on different filesystems/volumes.
+pub(crate) fn cross_volume_error(target: &std::path::Path, store: &std::path::Path) -> anyhow::Error {
+    exit(
+        1,
+        format!(
+            "error: {} is on another file system/volume than the store ({}); Layr requires APFS/btrfs same-volume reflink clones — put LAYR_ROOT on the same volume or move the project with 'layr project move'",
+            target.display(),
+            store.display()
+        ),
+    )
+}
+
 /// The checked absolute target of `layr line move <line> <path>`.
 pub(crate) fn move_target(ctx: &Ctx, repo: &crate::repo::Repo, from: &std::path::Path, arg: &str) -> Result<std::path::PathBuf> {
-    use std::os::unix::fs::MetadataExt;
     use std::path::{Component, PathBuf};
     let fail = |m: String| exit(1, format!("error: {m}"));
     let raw = match arg.strip_prefix('~') {
@@ -103,26 +133,8 @@ pub(crate) fn move_target(ctx: &Ctx, repo: &crate::repo::Repo, from: &std::path:
     if to.starts_with(from) {
         return Err(fail("the target is inside the folder of the line".into()));
     }
-    let store_dev = std::fs::metadata(repo.p.lines_dir())?.dev();
-    let same_device = std::fs::metadata(&parent)?.dev() == store_dev;
-    #[cfg(all(target_os = "linux", not(feature = "overlayfs")))]
-    let same_device = if same_device {
-        true
-    } else {
-        // Btrfs gives each subvolume a distinct device number.
-        use std::os::fd::AsFd;
-        let source = std::fs::File::open(repo.p.lines_dir())?;
-        let target = std::fs::File::open(&parent)?;
-        match (crate::sys::filesystem_uuid(source.as_fd()), crate::sys::filesystem_uuid(target.as_fd())) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        }
-    };
-    if !same_device {
-        return Err(fail(format!(
-            "{} is on another file system than the store; a line can only move within one file system",
-            parent.display()
-        )));
+    if !same_filesystem(&parent, &repo.p.lines_dir())? {
+        return Err(cross_volume_error(&parent, &root));
     }
     if crate::linepaths::index(&ctx.store.root).iter().any(|e| e.path.starts_with(&to) || to.starts_with(&e.path)) {
         return Err(fail(format!("{} overlaps the folder of another moved line", to.display())));
@@ -764,7 +776,7 @@ fn line_command(ctx: &Ctx, args: &[String], sub: &str) -> Result<i32> {
                 None => vec![name.to_string()],
             };
             for n in names {
-                let l = crate::views::create_fast(ctx, repo, &n, &start, owner)?;
+                let l = crate::views::create_fast(ctx, repo, &n, &start, owner, source.as_ref())?;
                 crate::fast_cache::start(ctx, repo, &l, &start, source.as_ref());
                 // The `.git` folder of a fast line, as `prepare_at` makes for other lines.
                 if let Err(e) = crate::gitbridge::make_git_folder(repo, &l, &start, &repo.working(&l)) {
@@ -1050,6 +1062,13 @@ pub fn adopt(ctx: &Ctx, args: &[String]) -> Result<i32> {
                 repo.p.default_line_path(name).display()
             ),
         ));
+    }
+    // Fail early with a clear diagnostic if the target working folder resides on another volume than LAYR_ROOT.
+    if let Some(ancestor) = w.ancestors().find(|p| p.exists()) {
+        if !same_filesystem(ancestor, &repo.p.lines_dir())? {
+            let root = ctx.store.root.canonicalize().unwrap_or_else(|_| ctx.store.root.clone());
+            return Err(cross_volume_error(&w, &root));
+        }
     }
     let start = match a.get("--state") {
         Some(r) => revs::resolve_state(repo, Some(&l), r)?,

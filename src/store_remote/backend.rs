@@ -44,8 +44,8 @@ impl std::error::Error for Missing {}
 
 #[derive(Clone)]
 pub enum Backend {
-    File(PathBuf, FileIdentity),
-    S3(super::s3::S3),
+    File(PathBuf, FileIdentity, std::sync::Arc<std::sync::atomic::AtomicU64>),
+    S3(super::s3::S3, std::sync::Arc<std::sync::atomic::AtomicU64>),
     Gateway(super::gateway::Gateway),
     /// Layr Cloud API v1 (Public and Private projects).
     Api(super::api::Api),
@@ -204,11 +204,11 @@ impl Backend {
         match self {
             Self::Epoch(_) => bail!("select an epoch before streaming"),
             Self::Prefix(base, prefix) => base.get_stream(&format!("{prefix}{key}")),
-            Self::S3(s) => Ok(s.get_stream(key)?.map(|r| Box::new(r) as Box<dyn Read>)),
+            Self::S3(s, _) => Ok(s.get_stream(key)?.map(|r| Box::new(r) as Box<dyn Read>)),
             Self::Gateway(g) => Ok(g.release_stream(key)?.map(|r| Box::new(r) as Box<dyn Read>)),
             Self::Api(a) if super::format::release_file(key) => a.release_stream(key),
             Self::Api(a) => Ok(a.get(key)?.map(|b| Box::new(std::io::Cursor::new(b)) as Box<dyn Read>)),
-            Self::File(root, identity) => identity.run(|| {
+            Self::File(root, identity, _) => identity.run(|| {
                 let path = crate::fsutil::safe_join(root, key)?;
                 match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
                     Ok(file) => {
@@ -231,7 +231,7 @@ impl Backend {
             Self::Epoch(epoch) if !epoch_object(key) => epoch.root.put_file_new(key, source),
             Self::Epoch(epoch) => epoch.current.put_file_new(key, source),
             Self::Prefix(base, prefix) => base.put_file_new(&format!("{prefix}{key}"), source),
-            Self::S3(s) => s.put_file_new(key, source),
+            Self::S3(s, _) => s.put_file_new(key, source),
             Self::Gateway(g) => g.put_file_new(key, source),
             Self::Api(a) if super::format::release_file(key) => a.put_release_file(key, source),
             Self::Api(a) => {
@@ -239,7 +239,7 @@ impl Backend {
                 source.read_to_end(&mut body)?;
                 a.put_new(key, body)
             }
-            Self::File(root, identity) => identity.run(|| {
+            Self::File(root, identity, _) => identity.run(|| {
                 fs::create_dir_all(root)?;
                 let path = crate::fsutil::safe_join(root, key)?;
                 let parent = path.parent().context("object parent")?;
@@ -278,10 +278,10 @@ impl Backend {
         }
     }
     pub fn file(root: PathBuf) -> Self {
-        Self::File(root, FileIdentity::Process)
+        Self::File(root, FileIdentity::Process, std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)))
     }
     pub fn as_caller(&mut self, ctx: &crate::ctx::Ctx) -> Result<()> {
-        if let Self::File(_, identity) = self {
+        if let Self::File(_, identity, _) = self {
             *identity = FileIdentity::Caller(ctx.caller.fs_identity()?);
         }
         Ok(())
@@ -304,7 +304,10 @@ impl Backend {
             if bucket.is_empty() || bucket.contains(['@', ':', '?', '#']) || prefix.contains(['?', '#']) {
                 bail!("invalid S3 bucket");
             }
-            return Ok(Self::S3(super::s3::S3::unconnected(bucket, prefix)?));
+            return Ok(Self::S3(
+                super::s3::S3::unconnected(bucket, prefix)?,
+                std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            ));
         }
         bail!("store URL must start with file://, s3:// or layr+https://")
     }
@@ -313,7 +316,7 @@ impl Backend {
     pub fn for_reader(url: &str, env: &std::collections::HashMap<String, String>) -> Result<Self> {
         let mut backend = Self::open(url)?;
         match &mut backend {
-            Self::S3(s3) => {
+            Self::S3(s3, _) => {
                 let path = url.strip_prefix("s3://").expect("S3 URL checked");
                 let (bucket, prefix) = path.split_once('/').unwrap_or((path, ""));
                 *s3 = super::s3::S3::with_env(bucket, prefix, env)?;
@@ -336,7 +339,7 @@ impl Backend {
             }
             Self::Prefix(base, _) => base.unlock_reader(identity),
             Self::Gateway(gateway) => gateway.set_identity(identity),
-            Self::File(..) | Self::S3(_) | Self::Api(_) => Ok(()),
+            Self::File(..) | Self::S3(..) | Self::Api(_) => Ok(()),
         }
     }
 
@@ -358,7 +361,7 @@ impl Backend {
 
     /// A backend that sends its own requests (not a view of another backend): its calls are counted.
     fn is_leaf(&self) -> bool {
-        matches!(self, Self::S3(_) | Self::Gateway(_) | Self::Api(_) | Self::File(..))
+        matches!(self, Self::S3(..) | Self::Gateway(_) | Self::Api(_) | Self::File(..))
     }
 
     /// Enforced ciphertext ceiling, when every route uses the Gateway's bounded reader.
@@ -435,7 +438,16 @@ impl Backend {
     }
 
     pub fn transfer_stats(&self) -> TransferStats {
-        self.gateway_transfer_stats().unwrap_or_default()
+        match self {
+            Self::Gateway(g) => g.transfer_stats(),
+            Self::S3(_, dl) | Self::File(_, _, dl) => TransferStats {
+                downloaded: dl.load(std::sync::atomic::Ordering::Relaxed),
+                ..Default::default()
+            },
+            Self::Prefix(base, _) => base.transfer_stats(),
+            Self::Epoch(e) => e.root.transfer_stats(),
+            Self::Api(_) => TransferStats::default(),
+        }
     }
 
     /// Shared across Gateway clones and views.
@@ -559,7 +571,13 @@ impl Backend {
                 Ok(None)
             }
             Self::Prefix(base, prefix) => base.get_within(&format!("{prefix}{key}"), limit),
-            Self::S3(s) => s.get_within(key, limit),
+            Self::S3(s, dl) => {
+                let body = s.get_within(key, limit)?;
+                if let Some(data) = &body {
+                    dl.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(body)
+            }
             // The gateway's reader has its own ceiling (`OBJECT_LIMIT`); a smaller bound stops it sooner.
             Self::Gateway(g) => {
                 let ceiling = super::gateway::OBJECT_LIMIT;
@@ -568,7 +586,7 @@ impl Backend {
                 )
             }
             Self::Api(a) => bounded(a.get(key)?),
-            Self::File(root, identity) => identity.run(|| {
+            Self::File(root, identity, dl) => identity.run(|| {
                 #[cfg(test)]
                 record(root, "get", key);
                 #[cfg(test)]
@@ -607,7 +625,11 @@ impl Backend {
                 // The file's length reserves its buffer; a file that grew since is cut one byte past the bound.
                 let mut data = Vec::with_capacity(usize::try_from(metadata.len())?);
                 f.take(limit.map_or(u64::MAX, |limit| limit + 1)).read_to_end(&mut data)?;
-                bounded(Some(data))
+                let out = bounded(Some(data))?;
+                if let Some(bytes) = &out {
+                    dl.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(out)
             }),
         }
     }
@@ -624,12 +646,12 @@ impl Backend {
                 }
             }
             Self::Prefix(base, prefix) => base.put_new(&format!("{prefix}{key}"), body),
-            Self::S3(s) => s.put_new(key, body),
+            Self::S3(s, _) => s.put_new(key, body),
             Self::Gateway(g) => g.put_new(key, body),
             Self::Api(a) => a.put_new(key, body),
             #[cfg(test)]
-            Self::File(root, _) if fault(root, "put", key) => Ok(false),
-            Self::File(root, identity) => identity.run(|| {
+            Self::File(root, _, _) if fault(root, "put", key) => Ok(false),
+            Self::File(root, identity, _) => identity.run(|| {
                 fs::create_dir_all(root)?;
                 let path = crate::fsutil::safe_join(root, key)?;
                 let parent = path.parent().expect("object parent");
@@ -655,7 +677,7 @@ impl Backend {
         };
         // Logged after the write ends: tests check what an upload waited for.
         #[cfg(test)]
-        if let Self::File(root, _) = self {
+        if let Self::File(root, _, _) = self {
             record(root, "put", key);
         }
         created
@@ -693,9 +715,9 @@ impl Backend {
             },
             Self::Gateway(g) if prefix == "overlays/" => g.overlay_folders(),
             Self::Gateway(_) => Ok(None),
-            Self::S3(s) => Ok(Some(s.folders(prefix)?)),
+            Self::S3(s, _) => Ok(Some(s.folders(prefix)?)),
             Self::Api(_) => Ok(None),
-            Self::File(root, identity) => identity.run(|| {
+            Self::File(root, identity, _) => identity.run(|| {
                 let start = crate::fsutil::safe_join(root, prefix.trim_end_matches('/'))?;
                 if fs::symlink_metadata(&start).is_ok_and(|m| m.file_type().is_symlink()) {
                     bail!("symbolic link in remote store");
@@ -781,10 +803,10 @@ impl Backend {
                     Ok(object)
                 })
                 .collect(),
-            Self::S3(s) => s.list(prefix),
+            Self::S3(s, _) => s.list(prefix),
             Self::Gateway(g) => g.list(prefix),
             Self::Api(a) => a.list(prefix),
-            Self::File(root, identity) => identity.run(|| {
+            Self::File(root, identity, _) => identity.run(|| {
                 #[cfg(test)]
                 record(root, "list", prefix);
                 // A policy that denies listing some prefixes (an S3 bucket policy can).
@@ -817,7 +839,7 @@ impl Backend {
     /// Nothing lists them, so only this finds them. Deletes them unless `dry`; returns their keys.
     pub fn stale_temporaries(&self, cutoff: i64, dry: bool) -> Result<Vec<String>> {
         let mut out = match self {
-            Self::File(root, identity) => identity.run(|| {
+            Self::File(root, identity, _) => identity.run(|| {
                 let mut out = Vec::new();
                 if root.exists() {
                     sweep_temporaries(root, root, cutoff, dry, &mut out)?;
@@ -833,7 +855,7 @@ impl Backend {
                 }
                 out
             }
-            Self::S3(_) | Self::Gateway(_) | Self::Api(_) => Vec::new(),
+            Self::S3(..) | Self::Gateway(_) | Self::Api(_) => Vec::new(),
         };
         out.sort();
         out.dedup();
@@ -857,12 +879,12 @@ impl Backend {
                 }
             }
             Self::Prefix(base, prefix) => base.delete(&format!("{prefix}{key}")),
-            Self::S3(s) => s.delete(key),
+            Self::S3(s, _) => s.delete(key),
             Self::Gateway(g) => g.delete(key),
             Self::Api(_) => {
                 bail!("Layr Cloud deletes objects itself (server-side garbage collection): {key}")
             }
-            Self::File(root, identity) => identity.run(|| {
+            Self::File(root, identity, _) => identity.run(|| {
                 let path = crate::fsutil::safe_join(root, key)?;
                 match fs::remove_file(path) {
                     Ok(()) => Ok(()),

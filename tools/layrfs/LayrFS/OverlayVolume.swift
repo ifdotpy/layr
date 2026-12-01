@@ -178,13 +178,29 @@ final class OverlayVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
         return s
     }
 
+    /// Resolves the relative path of `it`, falling back to any surviving hard-link path when
+    /// `it.stalePath` is set after removing one name of a multi-linked item.
+    private func itemPath(_ it: LayrItem) throws -> String {
+        do {
+            return try table.path(it)
+        } catch let e as PosixError where e.code == ESTALE {
+            table.lock.lock()
+            let stale = it.stalePath && !it.unlinked
+            table.lock.unlock()
+            if stale, let p = ov.anyPath(forVirtualIno: it.ino) {
+                return p
+            }
+            throw e
+        }
+    }
+
     /// The merged attributes of an item; an open upper file answers from its descriptor.
     private func entryFor(_ it: LayrItem) throws -> Entry {
         if it.unlinked {
             if let e = try it.withFD(write: false, { try ov.fstat($0, ino: it.ino) }) { return e }
             throw PosixError(code: ESTALE, op: "removed item")
         }
-        return try ov.stat(table.path(it))
+        return try ov.stat(itemPath(it))
     }
 
     /// The kernel does not tell this volume which files are open (no open calls). A file that
@@ -400,7 +416,7 @@ final class OverlayVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
                 }
                 return r
             }
-            let p = try table.path(it)
+            let p = try itemPath(it)
             try prepareChange(it, path: p)
             _ = try apply(newAttributes, to: p, item: it)
             guard let r = FSSetAttributesResult(attributes: attrs(try ov.stat(p), of: it), freeSpace: FSFreeSpace.noUpdate) else {
@@ -476,7 +492,7 @@ final class OverlayVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
             let dir = try self.item(directory)
             let n = try nameString(name)
             let dst = try table.childPath(dir, n)
-            let src = try table.path(it)
+            let src = try itemPath(it)
             let copied = !ov.inUpper(src)
             try ov.link(from: src, to: dst)
             if copied { it.dropReadFD() }
@@ -565,7 +581,7 @@ final class OverlayVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
     {
         run(.readlink, reply) {
             let it = try self.item(item)
-            let p = try table.path(it)
+            let p = try itemPath(it)
             let target = try ov.readlink(p)
             let e = try ov.stat(p)
             guard let r = FSReadSymlinkResult(contents: FSFileName(data: Data(target)), symlinkAttributes: attrs(e, of: it))
@@ -626,7 +642,7 @@ final class OverlayVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
 
     private func doOpen(_ it: LayrItem, modes: FSVolume.OpenModes) throws {
         if it.type != .file { return }
-        let p = try table.path(it)
+        let p = try itemPath(it)
         if modes.contains(.write) {
             try requireWritable()
             try prepareChange(it, path: p)
@@ -690,7 +706,7 @@ final class OverlayVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
         run(.cacheUpgrade, reply) {
             let it = try self.item(item)
             if cacheMode == .readWriteWithCache && it.type == .file && !readOnly {
-                let p = try table.path(it)
+                let p = try itemPath(it)
                 try prepareChange(it, path: p)
                 try it.ensureOpen(path: p, backend: ov, write: true)
             }
@@ -703,9 +719,9 @@ final class OverlayVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
     /// Runs `body` with the item's open descriptor, a cached read descriptor, or a temporary one.
     private func withIO<R>(_ it: LayrItem, write: Bool, _ body: (Int32) throws -> R) throws -> R {
         if let r = try it.withFD(write: write, body) { return r }
-        if !write, try it.openCached(path: table.path(it), backend: ov), let r = try it.withFD(write: false, body) { return r }
+        if !write, try it.openCached(path: itemPath(it), backend: ov), let r = try it.withFD(write: false, body) { return r }
         Stats.shared.countTempOpen()
-        let fd = try ov.openFile(table.path(it), flags: write ? O_WRONLY : O_RDONLY, mode: 0)
+        let fd = try ov.openFile(itemPath(it), flags: write ? O_WRONLY : O_RDONLY, mode: 0)
         defer { Darwin.close(fd) }
         return try body(fd)
     }
@@ -744,7 +760,7 @@ final class OverlayVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
         run(.write, bytes: { _ in contents.count }, reply) {
             try requireWritable()
             let it = try self.item(item)
-            if !it.unlinked { try prepareChange(it, path: table.path(it)) }
+            if !it.unlinked { try prepareChange(it, path: itemPath(it)) }
             var put = 0
             let e: Entry = try withIO(it, write: true) { fd in
                 try contents.withUnsafeBytes { (p: UnsafeRawBufferPointer) in
@@ -771,7 +787,7 @@ final class OverlayVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
         run(.getxattr, reply) {
             let it = try self.item(item)
             guard let n = name.string else { throw PosixError(code: EILSEQ, op: "xattr name") }
-            let v = try ov.getXattr(table.path(it), name: n)
+            let v = try ov.getXattr(itemPath(it), name: n)
             guard let r = FSGetXattrResult(xattrValue: v) else { throw PosixError(code: EIO, op: "FSGetXattrResult") }
             return r
         }
@@ -785,7 +801,7 @@ final class OverlayVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
             let it = try self.item(item)
             guard let n = name.string else { throw PosixError(code: EILSEQ, op: "xattr name") }
             if n.hasPrefix(Overlay.hiddenAttrPrefix) { throw PosixError(code: EPERM, op: "reserved xattr \(n)") }
-            let p = try table.path(it)
+            let p = try itemPath(it)
             try prepareChange(it, path: p)
             switch policy {
             case .delete:
@@ -807,7 +823,7 @@ final class OverlayVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
     {
         run(.listxattr, reply) {
             let it = try self.item(item)
-            let names = try ov.listXattrs(table.path(it)).map { FSFileName(data: Data($0)) }
+            let names = try ov.listXattrs(itemPath(it)).map { FSFileName(data: Data($0)) }
             guard let r = FSListXattrsResult(xattrNames: names) else { throw PosixError(code: EIO, op: "FSListXattrsResult") }
             return r
         }

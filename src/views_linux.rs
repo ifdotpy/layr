@@ -82,11 +82,11 @@ pub fn fast_available(repo: &Repo, start: &str) -> std::result::Result<(), Strin
 }
 
 /// A fast line: its folder is a LayrFS mount (docs/layrfs-lab.md).
-pub fn create_fast(ctx: &Ctx, repo: &Repo, name: &str, start: &str, owner: u32) -> Result<Line> {
+pub fn create_fast(ctx: &Ctx, repo: &Repo, name: &str, start: &str, owner: u32, source: Option<&Line>) -> Result<Line> {
     if owner != ctx.caller.uid {
         bail!("a fast line belongs to the user who makes it (no --owner)");
     }
-    lfs::create(ctx, repo, name, start, owner)
+    lfs::create(ctx, repo, name, start, owner, source)
 }
 
 /// The folder of a fast line as the source of a copy (`crate::fs::source_of`): None when `src`
@@ -469,7 +469,7 @@ mod lfs {
     fn off() -> anyhow::Error {
         anyhow::anyhow!("LayrFS lines need a layr built with the feature layrfs-fuse")
     }
-    pub fn create(_: &Ctx, _: &Repo, _: &str, _: &str, _: u32) -> Result<Line> {
+    pub fn create(_: &Ctx, _: &Repo, _: &str, _: &str, _: u32, _: Option<&Line>) -> Result<Line> {
         Err(off())
     }
     pub fn show(_: &Ctx, _: &Repo, _: &Line, _: &View, _: bool, _: bool) -> Result<i32> {
@@ -627,7 +627,7 @@ mod lfs {
         mount(repo, line, &view.base, &at)
     }
 
-    pub fn create(ctx: &Ctx, repo: &Repo, name: &str, start: &str, owner: u32) -> Result<Line> {
+    pub fn create(ctx: &Ctx, repo: &Repo, name: &str, start: &str, owner: u32, source: Option<&Line>) -> Result<Line> {
         crate::store::check_name("line", name)?;
         if repo.p.db.line_by_name(name)?.is_some() {
             bail!("a line named '{name}' already exists");
@@ -649,11 +649,24 @@ mod lfs {
             owner,
             machine: repo.p.store.machine.id.clone(),
         };
+        let layers = if repo.p.is_overlay() { Vec::new() } else { repo.inherit_layers(ctx, source, start, &line)? };
         let vdir = dir(repo, &line.id);
         std::fs::create_dir_all(&vdir)?;
         std::fs::set_permissions(&vdir, std::fs::Permissions::from_mode(0o700))?;
-        if let Err(e) = mount(repo, &line, start, &at) {
+        let mounted = (|| -> Result<()> {
+            mount(repo, &line, start, &at)?;
+            if !layers.is_empty() {
+                repo.put_layers(&at, &layers, repo.own(&line))?;
+                crate::cache_overlay::hint_view(&line.id, layers.iter().map(|l| l.overlay.clone()).collect());
+                let base = repo.assemble(&line, start, &layers)?;
+                repo.install_base(&line, base, start, &layers)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = mounted {
+            let _ = stop(&line, true);
             let _ = std::fs::remove_dir_all(&vdir);
+            let _ = repo.prune_bases(&line, None, 0);
             return Err(e);
         }
         let recorded = (|| -> Result<()> {
@@ -663,6 +676,9 @@ mod lfs {
             }
             let mut rec = crate::model::DraftRecord::new("line.create");
             rec.data = serde_json::json!({"name": name, "start": start});
+            if !layers.is_empty() && !repo.public_layers(&layers)?.is_empty() {
+                rec.data["folder_view"] = repo.public_view_data(&line.id, &layers)?;
+            }
             rec.lines.insert(
                 line.id.clone(),
                 LineChange {
@@ -679,6 +695,7 @@ mod lfs {
             if repo.p.db.line_by_id(&line.id)?.is_none() {
                 let _ = stop(&line, true);
                 let _ = std::fs::remove_dir_all(&vdir);
+                let _ = repo.prune_bases(&line, None, 0);
             }
             return Err(e);
         }

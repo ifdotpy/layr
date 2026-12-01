@@ -823,7 +823,7 @@ pub(crate) fn restore_overlay_state(ctx: &Ctx, parent: &Repo, orepo: &Repo, name
     let (layers, _) = published(&store.backend, &parent.p.id, &descriptor.recipient, &trusted, &authorities)?;
     let layer_key = layers.get(name).with_context(|| format!("{remote} publishes no key of overlay {name}"))?;
     let identity = layer_identity(&store, &orepo.p.id, layer_key)?;
-    let scoped = layer(&store, layer_key, identity, false)?;
+    let scoped = layer(&store, layer_key, identity, parent.chunked_overlay(name).unwrap_or(false))?;
     reader::restore_states(&scoped, orepo, &[id.to_string()])?;
     Ok(())
 }
@@ -1252,7 +1252,7 @@ pub(super) fn fetch(store: &Store, ctx: &Ctx, repo: &Repo, opts: &Options, repor
                     None,
                 )?;
             }
-            let mut scoped = layer(store, &published, Some(identity), false)?;
+            let mut scoped = layer(store, &published, Some(identity), repo.chunked_overlay(&name).unwrap_or(false))?;
             let fetched = read_overlay(&mut scoped, ctx, repo, &mut orepo, &name, opts)?;
             merge(report, fetched, &name, "fetch");
             // Fetched states of another machine move its overlay lines: the history limit applies now, as after a

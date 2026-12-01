@@ -79,6 +79,7 @@ final class LowerIndex {
     private let lock = RWLock()
     private var dirs: [String: Dir] = [:]          // folded directory path -> listing
     private var targets: [String: [UInt8]] = [:]   // folded path -> symlink target
+    private var hardLinks: [UInt64: [String]]? = nil // lower fileID -> sorted relative paths (built lazily)
     private(set) var counts = Counts()
 
     init(backend: Backend, keys: PathKeys) throws {
@@ -142,6 +143,35 @@ final class LowerIndex {
         }
     }
 
+    /// All lower paths sharing `fileID` (regular files or links with linkCount > 1).
+    /// Built lazily the first time a multi-linked lower file is modified.
+    func hardLinkPaths(forFileID fileID: UInt64) -> [String] {
+        if let map = lock.read({ hardLinks }) { return map[fileID] ?? [] }
+        var built: [UInt64: [String]] = [:]
+        var queue = ["."]
+        var i = 0
+        while i < queue.count {
+            let p = queue[i]
+            i += 1
+            guard let d = listing(p) else { continue }
+            for e in d.entries {
+                let child = RelPath.join(p, e.nameString)
+                if e.vtype == .dir {
+                    queue.append(child)
+                } else if e.linkCount > 1 {
+                    built[e.fileID, default: []].append(child)
+                }
+            }
+        }
+        for k in built.keys { built[k]?.sort() }
+        let map = lock.write {
+            if let other = hardLinks { return other }
+            hardLinks = built
+            return built
+        }
+        return map[fileID] ?? []
+    }
+
     var countsJSON: [String: Any] { lock.read { counts.json } }
 }
 
@@ -189,7 +219,12 @@ final class Overlay: FileOpener {
         pthread_rwlock_destroy(mu)
         mu.deallocate()
     }
-    private var upperTypes: [String: VType] = [:]       // folded path -> type of each upper entry
+    private struct UpperEntry {
+        var path: String
+        var type: VType
+    }
+
+    private var upperTypes: [String: UpperEntry] = [:]  // folded path -> stored path and type of each upper entry
     private var removed: [String: String] = [:]         // folded path -> stored path (whiteouts)
     private var alias: [UInt64: UInt64] = [:]           // upper inode -> virtual inode
     private var mutations: UInt64 = 1
@@ -229,7 +264,7 @@ final class Overlay: FileOpener {
             i += 1
             for e in try upper.list(dir) {
                 let p = RelPath.join(dir, e.nameString)
-                upperTypes[keys.key(p)] = e.vtype
+                upperTypes[keys.key(p)] = UpperEntry(path: p, type: e.vtype)
                 if let l = lowerEntryLocked(p) { alias[e.fileID] = l.fileID }
                 if e.vtype == .dir { queue.append(p) }
             }
@@ -283,7 +318,25 @@ final class Overlay: FileOpener {
     }
 
     private func upperTypeLocked(_ path: String) -> VType? {
-        path == "." ? .dir : upperTypes[keys.key(path)]
+        path == "." ? .dir : upperTypes[keys.key(path)]?.type
+    }
+
+    /// Returns any surviving merged path for virtual inode `ino` (used after one hard link is removed).
+    func anyPath(forVirtualIno ino: UInt64) -> String? {
+        rlock()
+        defer { unlock() }
+        if ino == rootIno { return "." }
+        for entry in upperTypes.values where entry.type != .dir {
+            if let u = try? upper.stat(entry.path), vino(u.fileID) == ino {
+                return entry.path
+            }
+        }
+        for p in lowerIndex.hardLinkPaths(forFileID: ino) {
+            if upperTypeLocked(p) == nil && lowerVisibleLocked(p) {
+                return p
+            }
+        }
+        return nil
     }
 
     private func vino(_ upperIno: UInt64) -> UInt64 { alias[upperIno] ?? upperIno }
@@ -458,11 +511,13 @@ final class Overlay: FileOpener {
             throw error
         }
         alias[u.fileID] = l.fileID
-        upperTypes[keys.key(dir)] = .dir
+        upperTypes[keys.key(dir)] = UpperEntry(path: dir, type: .dir)
     }
 
     /// Copies the lower entry at `path` into the upper folder (a clone for a file or a link, a new
-    /// folder with the lower mode for a folder). Returns true when it copied.
+    /// folder with the lower mode for a folder). When the lower entry has hard links, all visible
+    /// siblings are linked together in the upper folder so their link group stays intact.
+    /// Returns true when it copied.
     @discardableResult
     func copyUp(_ path: String) throws -> Bool {
         wlock()
@@ -470,6 +525,7 @@ final class Overlay: FileOpener {
         return try copyUpLocked(path)
     }
 
+    @discardableResult
     private func copyUpLocked(_ path: String) throws -> Bool {
         if upperTypeLocked(path) != nil { return false }
         guard let l = lowerEntryLocked(path) else { throw PosixError(code: ENOENT, op: "overlay copy-up \(path)") }
@@ -484,8 +540,29 @@ final class Overlay: FileOpener {
                 try upper.setCommon(path, birth: nil, backup: nil, flags: u.flags & ~lockFlags)
                 u = try upper.stat(path)
             }
+            var linked: [String] = []
+            if l.linkCount > 1 {
+                let pk = keys.key(path)
+                let siblings = lowerIndex.hardLinkPaths(forFileID: l.fileID).filter {
+                    keys.key($0) != pk && upperTypeLocked($0) == nil && lowerVisibleLocked($0)
+                }
+                do {
+                    for sib in siblings {
+                        try ensureUpperDirLocked(RelPath.parent(sib))
+                        try upper.link(from: path, to: sib)
+                        linked.append(sib)
+                    }
+                } catch {
+                    for sib in linked { try? upper.unlink(sib, isDir: false) }
+                    try? upper.unlink(path, isDir: false)
+                    throw error
+                }
+            }
             alias[u.fileID] = l.fileID
-            upperTypes[keys.key(path)] = l.vtype
+            upperTypes[keys.key(path)] = UpperEntry(path: path, type: l.vtype)
+            for sib in linked {
+                upperTypes[keys.key(sib)] = UpperEntry(path: sib, type: l.vtype)
+            }
         }
         copyUps += 1
         mutations &+= 1
@@ -534,7 +611,7 @@ final class Overlay: FileOpener {
         try prepareNewLocked(path)
         try upper.createFile(path, mode: mode)
         dequarantineLocked(path)
-        upperTypes[keys.key(path)] = .reg
+        upperTypes[keys.key(path)] = UpperEntry(path: path, type: .reg)
         mutations &+= 1
     }
 
@@ -544,7 +621,7 @@ final class Overlay: FileOpener {
         try prepareNewLocked(path)
         try upper.mkdir(path, mode: mode)
         dequarantineLocked(path)
-        upperTypes[keys.key(path)] = .dir
+        upperTypes[keys.key(path)] = UpperEntry(path: path, type: .dir)
         mutations &+= 1
     }
 
@@ -554,14 +631,27 @@ final class Overlay: FileOpener {
         try prepareNewLocked(path)
         try upper.symlink(path, target: target)
         dequarantineLocked(path)
-        upperTypes[keys.key(path)] = .lnk
+        upperTypes[keys.key(path)] = UpperEntry(path: path, type: .lnk)
         mutations &+= 1
     }
 
-    /// Hard links are not supported: layr saves each name of a link as its own file (the shadow
-    /// copies names one by one). ENOTSUP makes tools such as git and cargo copy instead.
+    /// Creates a hard link `dst` to `src` in the upper folder, copying `src` (and any lower
+    /// hard-link siblings) up first if needed.
     func link(from src: String, to dst: String) throws {
-        throw PosixError(code: ENOTSUP, op: "overlay link \(src) -> \(dst)")
+        wlock()
+        defer { unlock() }
+        let sut = upperTypeLocked(src)
+        let sl = lowerEntryLocked(src)
+        if sut == nil && sl == nil { throw PosixError(code: ENOENT, op: "overlay link \(src)") }
+        let type = sut ?? sl!.vtype
+        if type == .dir { throw PosixError(code: EPERM, op: "overlay link dir \(src)") }
+        try prepareNewLocked(dst)
+        if sut == nil {
+            try copyUpLocked(src)
+        }
+        try upper.link(from: src, to: dst)
+        upperTypes[keys.key(dst)] = UpperEntry(path: dst, type: type)
+        mutations &+= 1
     }
 
     /// Removes the merged entry at `path`. A folder must be empty in the merged view.
@@ -573,13 +663,19 @@ final class Overlay: FileOpener {
 
     private func unlinkLocked(_ path: String, isDir: Bool) throws {
         if path == "." { throw PosixError(code: EBUSY, op: "overlay remove root") }
-        let ut = upperTypeLocked(path)
+        var ut = upperTypeLocked(path)
         let l = lowerEntryLocked(path)
         if ut == nil && l == nil { throw PosixError(code: ENOENT, op: "overlay remove \(path)") }
         let isDirNow = (ut ?? l!.vtype) == .dir
         if isDir && !isDirNow { throw PosixError(code: ENOTDIR, op: "overlay rmdir \(path)") }
         if !isDir && isDirNow { throw PosixError(code: EISDIR, op: "overlay unlink \(path)") }
         if try isDirNow && !listLocked(path).isEmpty { throw PosixError(code: ENOTEMPTY, op: "overlay rmdir \(path)") }
+        // A multi-linked lower file copies up with its siblings first so surviving links keep
+        // accurate link counts and inode identity in the upper folder.
+        if ut == nil, let l, !isDirNow, l.linkCount > 1 {
+            try copyUpLocked(path)
+            ut = upperTypeLocked(path)
+        }
         // The whiteout first: a failed remove of the upper copy leaves the changed content, never
         // the lower content under the name.
         let before = removed
@@ -604,7 +700,7 @@ final class Overlay: FileOpener {
         wlock()
         defer { unlock() }
         if src == dst { return }
-        let sut = upperTypeLocked(src)
+        var sut = upperTypeLocked(src)
         let sl = lowerEntryLocked(src)
         if sut == nil && sl == nil { throw PosixError(code: ENOENT, op: "overlay rename \(src)") }
         let type = sut ?? sl!.vtype
@@ -620,12 +716,26 @@ final class Overlay: FileOpener {
         // by renameat, its lower entry by a whiteout after the rename.
         var replacesUpper = false, replacesLower = false
         if !sameEntry && existsLocked(dst) {
+            if type != .dir {
+                let se = try statLocked(src)
+                let de = try statLocked(dst)
+                // POSIX: renaming a hard link onto another link to the same file is a no-op.
+                if se.fileID == de.fileID { return }
+            }
             let dtype = upperTypeLocked(dst) ?? lowerEntryLocked(dst)!.vtype
             if type == .dir && dtype != .dir { throw PosixError(code: ENOTDIR, op: "overlay rename to \(dst)") }
             if type != .dir && dtype == .dir { throw PosixError(code: EISDIR, op: "overlay rename to \(dst)") }
             if dtype == .dir, try !listLocked(dst).isEmpty { throw PosixError(code: ENOTEMPTY, op: "overlay rename to \(dst)") }
             replacesUpper = upperTypeLocked(dst) != nil
             replacesLower = lowerEntryLocked(dst) != nil
+            if replacesLower && !replacesUpper, let dl = lowerEntryLocked(dst), dl.vtype != .dir, dl.linkCount > 1 {
+                try copyUpLocked(dst)
+                replacesUpper = true
+            }
+        }
+        if sut == nil, let sl, type != .dir, sl.linkCount > 1 {
+            try copyUpLocked(src)
+            sut = upperTypeLocked(src)
         }
         let replaced = replacesUpper ? try? upper.stat(dst) : nil
         try ensureUpperDirLocked(dparent)
@@ -638,7 +748,7 @@ final class Overlay: FileOpener {
         }
         if sut != nil {
             do {
-                if sl != nil { try addWhiteoutLocked(src) }
+                if sl != nil && !sameEntry { try addWhiteoutLocked(src) }
                 try upper.rename(src, dst)
             } catch { unwhite(); throw error }
         } else {
@@ -666,19 +776,22 @@ final class Overlay: FileOpener {
         let sk = keys.key(src), dk = keys.key(dst)
         if sut != nil {
             upperTypes[sk] = nil
-            upperTypes[dk] = type
+            upperTypes[dk] = UpperEntry(path: dst, type: type)
             if type == .dir {
                 let prefix = sk + "/"
-                for (k, t) in upperTypes where k.hasPrefix(prefix) {
+                let srcPrefix = src + "/"
+                for (k, entry) in upperTypes where k.hasPrefix(prefix) {
                     upperTypes[k] = nil
-                    upperTypes[dk + "/" + k.dropFirst(prefix.count)] = t
+                    let suffix = String(entry.path.dropFirst(srcPrefix.count))
+                    let newPath = RelPath.join(dst, suffix)
+                    upperTypes[keys.key(newPath)] = UpperEntry(path: newPath, type: entry.type)
                 }
             }
         } else {
             dequarantineLocked(dst)
             let u = try upper.stat(dst)
             alias[u.fileID] = sl!.fileID
-            upperTypes[dk] = type
+            upperTypes[dk] = UpperEntry(path: dst, type: type)
         }
         if replacesLower { try addWhiteoutLocked(dst) }
         if sut == nil { try upper.removeXattr(".", name: Overlay.renamingAttr) }

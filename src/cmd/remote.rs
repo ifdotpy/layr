@@ -1158,13 +1158,14 @@ fn exchange(ctx: &Ctx, args: &[String], op: &str) -> Result<i32> {
             if op == "sync" {
                 bail!("store remotes use layr push or layr fetch");
             }
+            let pull_caches_of = if op == "pull" { vec![h.line()?.name.clone()] } else { Vec::new() };
             let opts = store_remote::Options {
                 auto: a.has("--auto"),
                 caches: true,
                 no_cache_sweep: a.has("--no-cache-sweep"),
                 paper_key: a.get("--paper-key").map(str::to_owned),
                 public: false,
-                caches_of: Vec::new(),
+                caches_of: pull_caches_of,
                 caches_of_state: None,
                 only_caches: None,
                 heads: a.has("--heads"),
@@ -1265,20 +1266,108 @@ fn exchange(ctx: &Ctx, args: &[String], op: &str) -> Result<i32> {
     // Reopen after fetch so localization uses the freshly received records.
     let h = here(ctx)?;
     let line = h.line()?;
-    let target = h.repo.p.db.foreign_line_head(&line.id, &h.repo.p.store.machine.id)?;
-    let target = target.ok_or_else(|| exit(1, "no head of the current line from another machine"))?;
-    let flags = parse(&Spec::new().flag("--ff-only").value("--expect").flag("-q"), &args_for_merge(&a))?;
-    if !a.has("--json") {
-        return mergecmd::merge_rev(ctx, &h.repo, line, &target, &flags);
+    let foreign_target = h.repo.p.db.foreign_line_head(&line.id, &h.repo.p.store.machine.id)?;
+    let has_remote_caches = has_foreign_cache_heads(&h.repo, line)?;
+    let (target, code) = match foreign_target {
+        Some(target) => {
+            let flags = parse(&Spec::new().flag("--ff-only").value("--expect").flag("-q"), &args_for_merge(&a))?;
+            let code = if !a.has("--json") {
+                mergecmd::merge_rev(ctx, &h.repo, line, &target, &flags)?
+            } else {
+                let saved = ctx.out.replace(Box::new(std::io::sink()));
+                let result = mergecmd::merge_rev(ctx, &h.repo, line, &target, &flags);
+                ctx.out.replace(saved);
+                result?
+            };
+            (target, code)
+        }
+        None if has_remote_caches => (line.head.clone(), 0),
+        None => return Err(exit(1, "no head of the current line from another machine")),
+    };
+    let mut updated_caches = Vec::new();
+    if code == 0 {
+        let now = h.repo.line(&line.id)?;
+        match pull_line_caches(ctx, &h.repo, &now) {
+            Ok(taken) => {
+                if !a.has("-q") && !a.has("--json") {
+                    for (folder, id) in &taken {
+                        outln!(ctx, "Updated cache {folder}: {}", crate::ids::short(id));
+                    }
+                }
+                updated_caches = taken;
+            }
+            Err(e) => eprintln!("warning: caches not updated: {e:#}"),
+        }
     }
-    let saved = ctx.out.replace(Box::new(std::io::sink()));
-    let result = mergecmd::merge_rev(ctx, &h.repo, line, &target, &flags);
-    ctx.out.replace(saved);
-    let code = result?;
+    if !a.has("--json") {
+        return Ok(code);
+    }
     let head = h.repo.line(&line.id)?.head;
     let conflicts = h.repo.state(&head)?.conflicts.len();
-    outln!(ctx, "{}", json!({"operation": "pull", "target": target, "head": head, "conflicts": conflicts, "exit": code}));
+    let caches: Vec<_> = updated_caches
+        .iter()
+        .map(|(folder, id)| json!({"folder": folder, "state": id}))
+        .collect();
+    outln!(
+        ctx,
+        "{}",
+        json!({"operation": "pull", "target": target, "head": head, "conflicts": conflicts, "caches": caches, "exit": code})
+    );
     Ok(code)
+}
+
+/// Whether any cache overlay of `repo` has a head from another machine for `line`, allowing `layr pull`
+/// to materialize newer caches even when the source head of `line` has no foreign update.
+fn has_foreign_cache_heads(repo: &crate::repo::Repo, line: &crate::model::Line) -> Result<bool> {
+    if repo.p.is_overlay() {
+        return Ok(false);
+    }
+    for (name, _) in repo.folder_overlays()? {
+        let Ok(orepo) = repo.overlay_repo(&name) else { continue };
+        let Ok(info) = repo.need_overlay(&name) else { continue };
+        if let Some(ol) = crate::overlay::find_overlay_line(&orepo.p.db, &info, line)? {
+            if orepo.p.db.foreign_line_head(&ol.id, &orepo.p.store.machine.id)?.is_some() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Materialize compatible cache overlays (including location-bound caches whose provenance matches `line`'s
+/// working path) after `layr pull`, and apply `.layr-times` so build tools stay warm.
+fn pull_line_caches(
+    ctx: &Ctx,
+    repo: &crate::repo::Repo,
+    line: &crate::model::Line,
+) -> Result<Vec<(String, String)>> {
+    use std::collections::BTreeSet;
+    if repo.p.is_overlay() {
+        return Ok(Vec::new());
+    }
+    let overlays = repo.folder_overlays()?;
+    if overlays.is_empty() && repo.view_cache_overlays()?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut all_folders: BTreeSet<String> = overlays.iter().map(|(_, f)| f.clone()).collect();
+    for (_, f, _) in repo.view_cache_overlays()? {
+        all_folders.insert(f);
+    }
+    let mut taken = Vec::new();
+    for folder in &all_folders {
+        let skip: BTreeSet<String> = all_folders.iter().filter(|f| *f != folder).cloned().collect();
+        match repo.pull_caches(ctx, line, &crate::cache_overlay::Source::Line(line), &skip) {
+            Ok(mut pulled) => taken.append(&mut pulled),
+            Err(e) => eprintln!("warning: cache {folder}: {e:#}"),
+        }
+    }
+    if !taken.is_empty() {
+        let folders: Vec<String> = taken.iter().map(|(f, _)| f.clone()).collect();
+        if let Err(e) = crate::source_times::apply(&repo.working(line), &folders) {
+            eprintln!("warning: source file times of the caches not set: {e:#}");
+        }
+    }
+    Ok(taken)
 }
 
 /// The layers of `--overlay <layer>[,<layer>]` of a transfer, or None for every layer. `main` names the

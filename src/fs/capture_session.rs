@@ -55,6 +55,14 @@ impl CaptureSession {
         Ok(())
     }
 
+    pub(crate) fn has_prepared(&self, source: &Path) -> bool {
+        let entries = self.prepared.borrow();
+        if entries.is_empty() {
+            return false;
+        }
+        source_key(source).is_ok_and(|key| entries.iter().any(|entry| entry.source == key))
+    }
+
     pub(crate) fn snapshot(&self, source: &Path, destination: &Path) -> Result<OwnedCapture> {
         if self.prepared.borrow().is_empty() {
             return super::freeze_path_owned(source, destination, CapturePurpose::State);
