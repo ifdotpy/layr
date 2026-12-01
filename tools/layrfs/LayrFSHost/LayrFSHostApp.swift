@@ -1,24 +1,12 @@
-// The host app. It only carries the LayrFS extension and shows its state.
+// Layr.app: the LayrFS extension, a menu bar status and a window that shows the layr store of this Mac (lines,
+// caches, the merge queue, machines, launchd jobs) with the actions of the CLI.
 //
-// Without arguments it opens a window; when the extension is off, it also opens the settings
-// pane where a person turns it on. For layr (no window):
+// For layr (no window):
 //   Layr --status         prints "enabled", "disabled" or "missing" and exits
-//   Layr --open-settings  opens the settings pane and exits
+//   Layr --open-settings  opens the File System Extensions settings and exits
 
 import FSKit
 import SwiftUI
-
-let moduleID = "dev.layr.fshost.fs"
-
-enum ModuleState: String {
-    case enabled, disabled, missing
-}
-
-func moduleState() async throws -> ModuleState {
-    let mine = try await FSClient.shared.installedExtensions.filter { $0.bundleIdentifier == moduleID }
-    if mine.isEmpty { return .missing }
-    return mine.contains { $0.isEnabled } ? .enabled : .disabled
-}
 
 @main
 enum Entry {
@@ -43,53 +31,163 @@ enum Entry {
             }
             dispatchMain()
         }
-        LayrFSHostApp.main()
+        LayrApp.main()
     }
 }
 
-struct LayrFSHostApp: App {
+struct LayrApp: App {
+    @State private var model = AppModel()
+
     var body: some Scene {
-        WindowGroup("LayrFS") { ContentView() }
+        Window("Layr", id: "main") {
+            MainView()
+                .environment(model)
+                .onAppear { model.start() }
+        }
+        .defaultSize(width: 1100, height: 700)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    model.section = .overview
+                    Task { await model.checkUpdates() }
+                }
+            }
+            CommandGroup(replacing: .newItem) {}
+            CommandMenu("Store") {
+                Button("Refresh") { Task { await model.refresh() } }.keyboardShortcut("r")
+            }
+        }
+
+        MenuBarExtra {
+            MenuBarView()
+                .environment(model)
+                .onAppear { model.start() }
+        } label: {
+            Image(systemName: menuIcon)
+        }
+        .menuBarExtraStyle(.window)
+
+        Settings {
+            SettingsView()
+                .environment(model)
+        }
+    }
+
+    private var menuIcon: String {
+        switch model.health {
+        case .error: "exclamationmark.triangle.fill"
+        case .warning: "exclamationmark.triangle"
+        default: "square.stack.3d.up"
+        }
     }
 }
 
-struct ContentView: View {
-    @State private var status = "Checking the LayrFS extension..."
-    @State private var opened = false
+struct MainView: View {
+    @Environment(AppModel.self) private var model
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("LayrFS").font(.headline)
-            Text("The file system of fast lines (layr line new --fast).")
-            Text(status).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-            HStack {
-                Button("Refresh") { Task { await refresh() } }
-                Button("Open File System Extensions Settings") {
-                    _ = FSClient.shared.openFileSystemExtensionsSettings()
+        @Bindable var model = model
+        NavigationSplitView {
+            List(Pane.allCases, selection: Binding(get: { model.section }, set: { model.section = $0 ?? .overview })) { s in
+                Label(s.rawValue, systemImage: s.icon)
+                    .badge(badge(s))
+                    .tag(s)
+            }
+            .navigationSplitViewColumnWidth(min: 170, ideal: 190)
+        } detail: {
+            Group {
+                switch model.section {
+                case .overview: OverviewView()
+                case .lines: LinesView()
+                case .caches: CachesView()
+                case .queue: QueueView()
+                case .machines: MachinesView()
+                case .jobs: JobsView()
+                case .troubleshoot: TroubleshootView()
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .navigation) {
+                    if model.section != .overview && model.section != .jobs && model.section != .troubleshoot {
+                        ProjectPicker()
+                    }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        Task { await model.refresh() }
+                    } label: {
+                        if model.refreshing { ProgressView().controlSize(.small) } else { Image(systemName: "arrow.clockwise") }
+                    }
+                    .help("Refresh")
                 }
             }
         }
-        .padding(20)
-        .frame(minWidth: 520, minHeight: 180)
-        .task { await refresh() }
+        .sheet(item: $model.console) { _ in ConsoleView() }
     }
 
-    private func refresh() async {
-        do {
-            switch try await moduleState() {
-            case .enabled:
-                status = "LayrFS is on. You can close this window."
-            case .disabled:
-                status = "LayrFS is off. Turn it on in File System Extensions."
-                if !opened {
-                    opened = true
-                    _ = FSClient.shared.openFileSystemExtensionsSettings()
-                }
-            case .missing:
-                status = "\(moduleID) is not installed. Keep this app in /Applications and open it again."
-            }
-        } catch {
-            status = "FSClient error: \(error.localizedDescription)"
+    private func badge(_ s: Pane) -> Int {
+        switch s {
+        case .queue: model.myPending.count
+        case .jobs: model.jobs.filter(\.failing).count
+        default: 0
         }
+    }
+}
+
+struct ProjectPicker: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        Picker("Project", selection: $model.project) {
+            ForEach(model.projects) { p in
+                Text("\(p.name)  (\(p.lines))").tag(p.name)
+            }
+        }
+        .frame(minWidth: 220)
+    }
+}
+
+/// The output of a command the app ran for a person.
+struct ConsoleView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let run = model.console {
+                HStack {
+                    Text(run.title).font(.headline)
+                    Spacer()
+                    if run.running {
+                        ProgressView().controlSize(.small)
+                    } else if let status = run.status {
+                        Label(status == 0 ? "Done" : "Exit \(status)",
+                              systemImage: status == 0 ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                            .foregroundStyle(status == 0 ? .green : .red)
+                    }
+                }
+                Text(run.command).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                ScrollView {
+                    Text(run.running ? "Running…" : run.output)
+                        .font(.system(.body, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .padding(8)
+                }
+                .background(.background.secondary, in: RoundedRectangle(cornerRadius: 6))
+                HStack {
+                    Button("Copy Output") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(run.command + "\n" + run.output, forType: .string)
+                    }
+                    Spacer()
+                    Button("Close") { dismiss() }.keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 640, minHeight: 380)
     }
 }

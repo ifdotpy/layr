@@ -17,7 +17,7 @@ Requirements: macOS 27.0 or later, Xcode 27.2, a paid Apple Developer team.
 | Path | Content |
 | --- | --- |
 | `project.yml` | XcodeGen spec. `DEVELOPMENT_TEAM` is the only signing value. |
-| `LayrFSHost/` | Host app `Layr.app` (`dev.layr.fshost`; `LayrFSHost.app` up to 0.53). It only carries the extension and opens the settings pane. |
+| `LayrFSHost/` | `Layr.app` (`dev.layr.fshost`; `LayrFSHost.app` up to 0.53). It carries the extension and shows the store of this Mac (see [Layr.app](#layrapp)). |
 | `LayrFS/` | FSKit extension (`dev.layr.fshost.fs`, short name `layrfs`). |
 | `LayrFS/Posix.swift` | Backend: `getattrlistat`, `getattrlistbulk`, `openat`, `pread`/`pwrite`, `renameat`, and so on. |
 | `LayrFS/Overlay.swift` | Overlay core without FSKit: merge, whiteouts, copy-up, lazy index of the lower tree. |
@@ -228,3 +228,24 @@ By default the script creates `<source>/.metadata_never_index` for the run, to k
 - Item IDs are backing inode numbers. Do not put other mount points inside the source directory.
 - No `clonefile`, `ioctl`, `fsctl`, byte-range locks to the module, ACLs, preallocate, or `SEEK_HOLE`.
 - Overlay: a hard link of the lower tree that one name copies up shows two IDs; the other names keep the lower file.
+
+## Layr.app
+
+The app carries the extension and shows the layr store of this Mac, as Docker Desktop shows containers.
+It reads everything with `layr ... --json` and acts with layr and `launchctl` commands, so it shows what the
+CLI shows. A menu bar icon turns yellow or red when something needs attention.
+
+| Pane | Shows | Actions |
+|---|---|---|
+| Overview | Problems, the daemon, LayrFS, the newest release, free disk, queue and jobs | Restart the daemon, download and install the pkg (SHA-256 checked) |
+| Lines | The lines of a project: size, head, owner; changes and history of one line | Finder, Terminal, new line, delete |
+| Caches | Overlays and the disk use of each line | `gc -n`, `gc`, `gc --repair`, `fsck --overlays` |
+| Queue | The merge queue: why an entry waits or failed, the checks of its state | Queue again (add and push), remove |
+| Machines | Remotes, machines and their trust, the copies of the store | Fetch |
+| Jobs | The launchd jobs `ws.layr.*` of this Mac, their state and log | Run now, load, unload |
+| Troubleshoot | Repair commands and diagnostics | `fsck`, `gc --repair`, `reindex`, copy diagnostics |
+
+Settings set the layr binary, `LAYR_ROOT`, a gateway token file, the remote of queue pushes and the refresh
+interval. Notifications tell when one of your queue entries merges or fails, and when a new release is out.
+`Layr --status` and `Layr --open-settings` still work without a window.
+
