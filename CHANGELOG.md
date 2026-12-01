@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.60.2](https://github.com/ifdotpy/layr/compare/v0.60.1...v0.60.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* **gc:** name a removed cache overlay that still holds states
+
+
+## [0.60.1](https://github.com/ifdotpy/layr/compare/v0.60.0...v0.60.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **wait:** open the read identity before the events of a private project
+
 ## [0.60.0](https://github.com/ifdotpy/layr/compare/v0.59.0...v0.60.0) (2026-11-30)
 
 
