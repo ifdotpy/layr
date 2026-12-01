@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.60.3](https://github.com/ifdotpy/layr/compare/v0.60.2...v0.60.3) (2026-12-01)
+
+
+### Performance Improvements
+
+* **change:** read the newest version of every change once in change list --json
+
+
+## [0.60.2](https://github.com/ifdotpy/layr/compare/v0.60.1...v0.60.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* **gc:** name a removed cache overlay that still holds states
+
 ## [0.60.2](https://github.com/ifdotpy/layr/compare/v0.60.1...v0.60.2) (2026-12-01)
 
 
