@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.62.0](https://github.com/ifdotpy/layr/compare/v0.61.0...v0.62.0) (2026-12-01)
+
+
+### Features
+
+* **cache-overlays:** support FastCDC diff-pull, fast-line hard links and overlays, and --secret-index
+
+
+## [0.61.0](https://github.com/ifdotpy/layr/compare/v0.60.3...v0.61.0) (2026-12-01)
+
+
+### Features
+
+* **macos:** make Layr.app a dashboard of the store
+
+
+### Bug Fixes
+
+* **overlayfs:** keep the short copy of a file truncated during a save
+
 ## [0.61.0](https://github.com/ifdotpy/layr/compare/v0.60.3...v0.61.0) (2026-12-01)
 
 
