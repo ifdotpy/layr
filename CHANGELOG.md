@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.61.0](https://github.com/ifdotpy/layr/compare/v0.60.3...v0.61.0) (2026-12-01)
+
+
+### Features
+
+* **macos:** make Layr.app a dashboard of the store
+
+
+### Bug Fixes
+
+* **overlayfs:** keep the short copy of a file truncated during a save
+
+
+## [0.60.3](https://github.com/ifdotpy/layr/compare/v0.60.2...v0.60.3) (2026-12-01)
+
+
+### Performance Improvements
+
+* **change:** read the newest version of every change once in change list --json
+
 ## [0.60.3](https://github.com/ifdotpy/layr/compare/v0.60.2...v0.60.3) (2026-12-01)
 
 
