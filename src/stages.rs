@@ -92,7 +92,16 @@ mod tests {
         wanted.sort();
         assert_eq!(found, wanted);
         drop(lock);
-        let found = stale(dir, SystemTime::now());
+        // A process that another test of this binary starts can hold the descriptor until it execs (the unit
+        // check on linux-aarch64 failed here once, 2026-12-01), so the release shows within a short time.
+        let mut found = stale(dir, SystemTime::now());
+        for _ in 0..100 {
+            if found.contains(&held) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            found = stale(dir, SystemTime::now());
+        }
         assert!(found.contains(&held), "a released lock makes the folder stale");
         assert!(!found.contains(&young) && !found.contains(&other) && !found.contains(&old_version_young));
         std::fs::remove_dir_all(&root)

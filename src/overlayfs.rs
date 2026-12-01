@@ -656,7 +656,18 @@ fn copy_tree_at(
                 bail!("source file changed during snapshot");
             }
             let d = fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
-            layr_fs_unix::copy_contents(&s, &d)?;
+            if let Err(error) = layr_fs_unix::copy_contents(&s, &d) {
+                // A writer truncated the file during the copy. Keep the short copy only when the source
+                // changed: every snapshot caller compares scans after the copy and sees this change.
+                // Returned, it failed a save while a process rewrote a file (save-unsettled on
+                // overlayfs-ext4, "source changed during content copy").
+                let now = s.metadata()?;
+                let changed = (now.len(), now.mtime(), now.mtime_nsec(), now.ctime(), now.ctime_nsec())
+                    != (m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+                if error.kind() != io::ErrorKind::UnexpectedEof || !changed {
+                    return Err(error.into());
+                }
+            }
             links.insert((m.dev(), m.ino()), dst.to_path_buf());
         }
     } else {

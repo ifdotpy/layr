@@ -25,6 +25,9 @@ for try in 1 2 3 4 5; do
     echo "the copy settled on try $try; saving again"
 done
 kill $WRITER 2>/dev/null; wait $WRITER 2>/dev/null
+# The save failed now and then in the overlayfs-ext4 suite with exit 128 and no further word (2026-11-14, -15,
+# -30), and it never failed on a quiet host: show its error, so the next failure names its cause.
+[ "$rc" -eq 0 ] || printf 'save exit %s:\n%s\n' "$rc" "$out" | tail -8 | sed 's/^/  | /'
 eq "the save succeeds while the file changes" "0" "$rc"
 has "one line tells that the copy did not settle" "kept changing while it was copied" "$out"
 eq "that line is printed once" "1" "$(printf '%s\n' "$out" | grep -c 'kept changing')"
