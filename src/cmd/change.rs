@@ -120,10 +120,19 @@ pub fn change(ctx: &Ctx, args: &[String]) -> Result<i32> {
             .collect();
         if a.has("--json") {
             // The line of the newest version and its name, next to the model view (docs/commands.md).
+            // One read of the states for every row: a query per change read all states again, and the list of
+            // layr's 4,056 changes took 47 s here (and 135 s on a CI runner, past its command deadline, 2026-12-01).
+            let newest: std::collections::HashMap<String, Option<String>> = repo
+                .p
+                .db
+                .newest_change_versions()?
+                .into_iter()
+                .filter_map(|s| s.change_id.map(|change| (change, s.line)))
+                .collect();
             let mut out = Vec::new();
             for r in &rows {
                 let mut row = serde_json::to_value(r)?;
-                let line = repo.p.db.change_versions(&r.change_id)?.last().map(|s| s.line.clone());
+                let line = newest.get(&r.change_id).cloned();
                 row["line"] = serde_json::json!(line);
                 names.add(&mut row, "line")?;
                 out.push(row);
