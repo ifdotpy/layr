@@ -186,7 +186,222 @@ fn an_unbounded_get_reserves_no_advertised_length() -> Result<()> {
     });
     let credentials = Credentials { key_id: "test".into(), secret: "test-secret".into(), token: None };
     let s3 = S3::new("bucket", "us-east-1", credentials, Some(&endpoint))?;
-    assert!(s3.get("object").is_err());
+    assert!(s3.get_within_with("object", None, GET_CHUNK_BYTES, Duration::ZERO, None).is_err());
     worker.join().map_err(|_| anyhow!("the test server panicked"))??;
+    Ok(())
+}
+
+fn read_request_headers(socket: &mut std::net::TcpStream) -> std::io::Result<std::collections::BTreeMap<String, String>> {
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut input = BufReader::new(socket);
+    let mut line = String::new();
+    if input.read_line(&mut line)? == 0 {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    let mut headers = std::collections::BTreeMap::new();
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    Ok(headers)
+}
+
+#[test]
+fn ranged_get_assembles_multi_chunk_object_with_if_match() -> Result<()> {
+    let payload = b"0123456789abcdefXYZ".to_vec();
+    let expected = payload.clone();
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let seen = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+    let saved = seen.clone();
+    let worker = std::thread::spawn(move || -> std::io::Result<()> {
+        for _ in 0..5 {
+            let (mut socket, _) = listener.accept()?;
+            let headers = read_request_headers(&mut socket)?;
+            let range = headers.get("range").cloned();
+            let if_match = headers.get("if-match").cloned();
+            saved.lock().unwrap().push((range.clone(), if_match));
+            let parsed = super::super::http::Range::parse(range.as_deref().unwrap()).unwrap();
+            let (start, end) = parsed.resolve(payload.len() as u64).unwrap();
+            let slice = &payload[usize::try_from(start).unwrap()..=usize::try_from(end).unwrap()];
+            write!(
+                socket,
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                payload.len(),
+                slice.len(),
+            )?;
+            socket.write_all(slice)?;
+        }
+        Ok(())
+    });
+    let credentials = Credentials { key_id: "test".into(), secret: "test-secret".into(), token: None };
+    let s3 = S3::new("bucket", "us-east-1", credentials, Some(&endpoint))?;
+    let got = s3.get_within_with("big.pack", Some(expected.len() as u64), 4, Duration::ZERO, None)?.unwrap();
+    worker.join().map_err(|_| anyhow!("test server panicked"))??;
+    assert_eq!(got, expected);
+    let calls = seen.lock().unwrap();
+    assert_eq!(
+        *calls,
+        vec![
+            (Some("bytes=0-3".into()), None),
+            (Some("bytes=4-7".into()), Some("\"v1\"".into())),
+            (Some("bytes=8-11".into()), Some("\"v1\"".into())),
+            (Some("bytes=12-15".into()), Some("\"v1\"".into())),
+            (Some("bytes=16-18".into()), Some("\"v1\"".into())),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn ranged_get_retries_dropped_chunk_without_restarting_earlier_chunks() -> Result<()> {
+    let payload = b"AAAABBBBCC".to_vec();
+    let expected = payload.clone();
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let ranges = Arc::new(Mutex::new(Vec::<String>::new()));
+    let saved = ranges.clone();
+    let worker = std::thread::spawn(move || -> std::io::Result<()> {
+        let mut second_chunk_attempts = 0u32;
+        for _ in 0..5 {
+            let (mut socket, _) = listener.accept()?;
+            let headers = read_request_headers(&mut socket)?;
+            let range = headers.get("range").cloned().unwrap();
+            saved.lock().unwrap().push(range.clone());
+            if range == "bytes=4-7" {
+                second_chunk_attempts += 1;
+                if second_chunk_attempts == 1 {
+                    write!(socket, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                    continue;
+                }
+                if second_chunk_attempts == 2 {
+                    // Send a truncated body and close the socket mid-chunk.
+                    write!(
+                        socket,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/10\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nBB"
+                    )?;
+                    continue;
+                }
+            }
+            let parsed = super::super::http::Range::parse(&range).unwrap();
+            let (start, end) = parsed.resolve(payload.len() as u64).unwrap();
+            let slice = &payload[usize::try_from(start).unwrap()..=usize::try_from(end).unwrap()];
+            write!(
+                socket,
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                payload.len(),
+                slice.len(),
+            )?;
+            socket.write_all(slice)?;
+        }
+        Ok(())
+    });
+    let credentials = Credentials { key_id: "test".into(), secret: "test-secret".into(), token: None };
+    let s3 = S3::new("bucket", "us-east-1", credentials, Some(&endpoint))?;
+    let got = s3.get_within_with("resumable.pack", None, 4, Duration::ZERO, None)?.unwrap();
+    worker.join().map_err(|_| anyhow!("test server panicked"))??;
+    assert_eq!(got, expected);
+    assert_eq!(
+        *ranges.lock().unwrap(),
+        vec!["bytes=0-3", "bytes=4-7", "bytes=4-7", "bytes=4-7", "bytes=8-9"]
+    );
+    Ok(())
+}
+
+#[test]
+fn ranged_get_handles_empty_object_416_and_enforces_size_limit_before_next_chunk() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let worker = std::thread::spawn(move || -> std::io::Result<()> {
+        // 1. Empty object -> 416 bytes */0
+        let (mut socket, _) = listener.accept()?;
+        let _ = read_request_headers(&mut socket)?;
+        write!(
+            socket,
+            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )?;
+        // 2. Oversize total reported in Content-Range -> must stop after first response without fetching more
+        let (mut socket, _) = listener.accept()?;
+        let _ = read_request_headers(&mut socket)?;
+        write!(
+            socket,
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/100\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd"
+        )?;
+        Ok(())
+    });
+    let credentials = Credentials { key_id: "test".into(), secret: "test-secret".into(), token: None };
+    let s3 = S3::new("bucket", "us-east-1", credentials, Some(&endpoint))?;
+    assert_eq!(s3.get_within_with("empty", None, 4, Duration::ZERO, None)?, Some(Vec::new()));
+    let err = s3.get_within_with("too-big", Some(50), 4, Duration::ZERO, None).unwrap_err().to_string();
+    assert!(err.contains("exceeds its size bound (50 bytes)"), "{err}");
+    worker.join().map_err(|_| anyhow!("test server panicked"))??;
+    Ok(())
+}
+
+#[test]
+fn ranged_get_rejects_etag_change_412_and_accepts_200_fallback() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let worker = std::thread::spawn(move || -> std::io::Result<()> {
+        // 1a. First chunk returns ETag "v1"
+        let (mut socket, _) = listener.accept()?;
+        let _ = read_request_headers(&mut socket)?;
+        write!(
+            socket,
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/8\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nabcd"
+        )?;
+        // 1b. Second chunk returns 412 Precondition Failed
+        let (mut socket, _) = listener.accept()?;
+        let headers = read_request_headers(&mut socket)?;
+        assert_eq!(headers.get("if-match").map(String::as_str), Some("\"v1\""));
+        write!(socket, "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        // 2. Server ignores Range and replies 200 OK with full object
+        let (mut socket, _) = listener.accept()?;
+        let _ = read_request_headers(&mut socket)?;
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nwhole!")?;
+        Ok(())
+    });
+    let credentials = Credentials { key_id: "test".into(), secret: "test-secret".into(), token: None };
+    let s3 = S3::new("bucket", "us-east-1", credentials, Some(&endpoint))?;
+    let err = s3.get_within_with("mutated", None, 4, Duration::ZERO, None).unwrap_err().to_string();
+    assert!(err.contains("HTTP 412"), "{err}");
+    let fallback = s3.get_within_with("no-range", None, 4, Duration::ZERO, None)?.unwrap();
+    assert_eq!(fallback, b"whole!");
+    worker.join().map_err(|_| anyhow!("test server panicked"))??;
+    Ok(())
+}
+
+#[test]
+fn get_reports_timeout_clearly_without_leaking_body() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || -> std::io::Result<()> {
+        for _ in 0..GET_ATTEMPTS {
+            let (mut socket, _) = listener.accept()?;
+            let _ = read_request_headers(&mut socket)?;
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial")?;
+            socket.flush()?;
+            let _ = done_rx.recv_timeout(Duration::from_millis(500));
+        }
+        Ok(())
+    });
+    let credentials = Credentials { key_id: "test".into(), secret: "test-secret".into(), token: None };
+    let s3 = S3::new("bucket", "us-east-1", credentials, Some(&endpoint))?;
+    let err = s3
+        .get_within_with("stalled", Some(100), 1024, Duration::ZERO, Some(Duration::from_millis(120)))
+        .unwrap_err()
+        .to_string();
+    let _ = done_tx.send(());
+    assert_eq!(err, "S3 get: timed out");
+    worker.join().map_err(|_| anyhow!("test server panicked"))??;
     Ok(())
 }

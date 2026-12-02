@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The time limit of a call without a body, and the base of one with a body.
 const LIMIT: Duration = Duration::from_secs(120);
-/// The slowest upload that a put waits for, in bytes a second.
+/// The slowest transfer that a sized put or get chunk waits for, in bytes a second.
 const SLOWEST: u64 = 100_000;
 /// Switch to S3 multipart before the single-request limit of 5 GB.
 const MULTIPART_THRESHOLD: usize = 256 << 20;
@@ -23,6 +23,11 @@ const MULTIPART_THRESHOLD: usize = 256 << 20;
 const S3_MAX_PARTS: usize = 10_000;
 const S3_MAX_PART_BYTES: usize = 5 * 1024 * 1024 * 1024;
 const S3_PART_BYTES: usize = 64 << 20;
+/// Download larger or unsized objects in bounded Range chunks so slow links never hit
+/// a single-request timeout and transient failures retry only the affected chunk.
+const GET_CHUNK_BYTES: u64 = 16 << 20;
+const GET_ATTEMPTS: u32 = 4;
+const GET_RETRY_BASE: Duration = Duration::from_secs(1);
 
 struct Reply {
     status: u16,
@@ -385,6 +390,54 @@ fn failure(what: &str, status: u16, _reply: &[u8]) -> anyhow::Error {
     anyhow!("{what}: HTTP {status}")
 }
 
+fn body_timeout(bytes: u64) -> Duration {
+    LIMIT + Duration::from_secs(bytes / SLOWEST)
+}
+
+fn read_error(error: &std::io::Error) -> anyhow::Error {
+    if error.kind() == std::io::ErrorKind::TimedOut
+        || error.get_ref().and_then(|e| e.downcast_ref::<reqwest::Error>()).is_some_and(reqwest::Error::is_timeout)
+    {
+        anyhow!("S3 get: timed out")
+    } else {
+        anyhow!("S3 get: {}", error.kind())
+    }
+}
+
+fn send_error(error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout) {
+        anyhow!("S3 get: timed out")
+    } else {
+        error
+    }
+}
+
+fn retryable_status(status: u16) -> bool {
+    status == 408 || status == 429 || status >= 500
+}
+
+fn header_str<'a>(headers: &'a reqwest::header::HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok()).map(str::trim).filter(|value| !value.is_empty())
+}
+
+enum AttemptOutcome<T> {
+    Done(T),
+    Retry(anyhow::Error),
+    Fatal(anyhow::Error),
+}
+
+enum FirstChunk {
+    Missing,
+    Complete(Vec<u8>),
+    Partial { first: Vec<u8>, total: u64, etag: Option<String> },
+}
+
+fn retry_sleep(base: Duration, attempt: u32) {
+    if !base.is_zero() {
+        std::thread::sleep(base.saturating_mul(attempt + 1));
+    }
+}
+
 /// The most bytes that a read without a size bound reserves before its body arrives.
 const UNBOUNDED_RESERVE: u64 = 8 << 20;
 
@@ -530,28 +583,304 @@ impl S3 {
 
     /// `get` of an object of at most `limit` bytes: a larger body fails before more than `limit` bytes of it are read.
     pub fn get_within(&self, key: &str, limit: Option<u64>) -> Result<Option<Vec<u8>>> {
-        use std::io::Read;
-        let response = self.request(Method::GET, &self.key(key), &[], &[], Vec::new(), LIMIT)?;
-        match response.status().as_u16() {
-            200 => {}
-            404 => return Ok(None),
-            status => return Err(failure("S3 get", status, &[])),
+        self.get_within_with(key, limit, GET_CHUNK_BYTES, GET_RETRY_BASE, None)
+    }
+
+    fn get_within_with(
+        &self,
+        key: &str,
+        limit: Option<u64>,
+        chunk_bytes: u64,
+        retry_base: Duration,
+        timeout_override: Option<Duration>,
+    ) -> Result<Option<Vec<u8>>> {
+        let chunk_bytes = chunk_bytes.max(1);
+        let full_key = self.key(key);
+        if let Some(bound) = limit.filter(|&bound| bound <= chunk_bytes) {
+            return self.get_single(key, &full_key, Some(bound), retry_base, timeout_override);
         }
+        let first = self.get_first_chunk(key, &full_key, limit, chunk_bytes, retry_base, timeout_override)?;
+        let (first_bytes, total, etag) = match first {
+            FirstChunk::Missing => return Ok(None),
+            FirstChunk::Complete(body) => return Ok(Some(body)),
+            FirstChunk::Partial { first, total, etag } => (first, total, etag),
+        };
+        let initial_cap = total.min(limit.unwrap_or(UNBOUNDED_RESERVE)).max(first_bytes.len() as u64);
+        let mut body = Vec::with_capacity(usize::try_from(initial_cap)?);
+        body.extend_from_slice(&first_bytes);
+        let mut offset = first_bytes.len() as u64;
+        while offset < total {
+            let end = offset.saturating_add(chunk_bytes - 1).min(total - 1);
+            let part = self.get_range_chunk(
+                &full_key,
+                offset,
+                end,
+                total,
+                etag.as_deref(),
+                retry_base,
+                timeout_override,
+            )?;
+            if part.is_empty() {
+                bail!("S3 get: empty range response");
+            }
+            offset = offset.saturating_add(part.len() as u64);
+            body.extend_from_slice(&part);
+        }
+        Ok(Some(body))
+    }
+
+    fn get_single(
+        &self,
+        key: &str,
+        full_key: &str,
+        limit: Option<u64>,
+        retry_base: Duration,
+        timeout_override: Option<Duration>,
+    ) -> Result<Option<Vec<u8>>> {
+        let timeout = timeout_override.unwrap_or_else(|| body_timeout(limit.unwrap_or(GET_CHUNK_BYTES)));
+        for attempt in 0..GET_ATTEMPTS {
+            let outcome = self.try_get_single(key, full_key, limit, timeout);
+            match outcome {
+                AttemptOutcome::Done(result) => return Ok(result),
+                AttemptOutcome::Fatal(error) => return Err(error),
+                AttemptOutcome::Retry(error) if attempt + 1 == GET_ATTEMPTS => return Err(error),
+                AttemptOutcome::Retry(_) => retry_sleep(retry_base, attempt),
+            }
+        }
+        unreachable!("the final get attempt returns")
+    }
+
+    fn try_get_single(
+        &self,
+        key: &str,
+        full_key: &str,
+        limit: Option<u64>,
+        timeout: Duration,
+    ) -> AttemptOutcome<Option<Vec<u8>>> {
+        let response = match self.request(Method::GET, full_key, &[], &[], Vec::new(), timeout) {
+            Ok(response) => response,
+            Err(error) => return AttemptOutcome::Retry(send_error(error)),
+        };
+        match response.status().as_u16() {
+            200 => Self::read_full_response(key, response, limit),
+            404 => AttemptOutcome::Done(None),
+            status if retryable_status(status) => AttemptOutcome::Retry(failure("S3 get", status, &[])),
+            status => AttemptOutcome::Fatal(failure("S3 get", status, &[])),
+        }
+    }
+
+    fn read_full_response(
+        key: &str,
+        response: reqwest::blocking::Response,
+        limit: Option<u64>,
+    ) -> AttemptOutcome<Option<Vec<u8>>> {
+        use std::io::Read;
         // The advertised length reserves the body up front within `limit`; without one, at most `UNBOUNDED_RESERVE`,
         // and the body grows as its bytes arrive.
         let length = response.content_length();
         let reserve = length.unwrap_or(0).min(limit.unwrap_or(UNBOUNDED_RESERVE));
-        let limit = limit.unwrap_or(u64::MAX);
-        if length.is_some_and(|length| length > limit) {
-            bail!("remote object {key} exceeds its size bound ({limit} bytes)");
+        let bound = limit.unwrap_or(u64::MAX);
+        if length.is_some_and(|length| length > bound) {
+            return AttemptOutcome::Fatal(anyhow!("remote object {key} exceeds its size bound ({bound} bytes)"));
         }
-        let mut body = Vec::with_capacity(usize::try_from(reserve)?);
+        let Ok(capacity) = usize::try_from(reserve) else {
+            return AttemptOutcome::Fatal(anyhow!("remote object {key} exceeds addressable memory"));
+        };
+        let mut body = Vec::with_capacity(capacity);
         // The service can echo credentials in its errors: only the kind of a read error is kept.
-        response.take(limit.saturating_add(1)).read_to_end(&mut body).map_err(|error| anyhow!("S3 get: {}", error.kind()))?;
-        if body.len() as u64 > limit {
-            bail!("remote object {key} exceeds its size bound ({limit} bytes)");
+        if let Err(error) = response.take(bound.saturating_add(1)).read_to_end(&mut body) {
+            return AttemptOutcome::Retry(read_error(&error));
         }
-        Ok(Some(body))
+        if body.len() as u64 > bound {
+            return AttemptOutcome::Fatal(anyhow!("remote object {key} exceeds its size bound ({bound} bytes)"));
+        }
+        if length.is_some_and(|expected| body.len() as u64 != expected) {
+            return AttemptOutcome::Retry(anyhow!("S3 get: unexpected end of file"));
+        }
+        AttemptOutcome::Done(Some(body))
+    }
+
+    fn get_first_chunk(
+        &self,
+        key: &str,
+        full_key: &str,
+        limit: Option<u64>,
+        chunk_bytes: u64,
+        retry_base: Duration,
+        timeout_override: Option<Duration>,
+    ) -> Result<FirstChunk> {
+        let range_end = match limit {
+            Some(0) => 0,
+            Some(bound) => (chunk_bytes - 1).min(bound - 1),
+            None => chunk_bytes - 1,
+        };
+        let range = super::http::Range::Closed(0, range_end).header();
+        let timeout = timeout_override.unwrap_or_else(|| body_timeout(range_end.saturating_add(1)));
+        for attempt in 0..GET_ATTEMPTS {
+            let outcome = self.try_get_first_chunk(key, full_key, limit, &range, range_end, timeout);
+            match outcome {
+                AttemptOutcome::Done(result) => return Ok(result),
+                AttemptOutcome::Fatal(error) => return Err(error),
+                AttemptOutcome::Retry(error) if attempt + 1 == GET_ATTEMPTS => return Err(error),
+                AttemptOutcome::Retry(_) => retry_sleep(retry_base, attempt),
+            }
+        }
+        unreachable!("the final first-chunk attempt returns")
+    }
+
+    fn try_get_first_chunk(
+        &self,
+        key: &str,
+        full_key: &str,
+        limit: Option<u64>,
+        range: &str,
+        range_end: u64,
+        timeout: Duration,
+    ) -> AttemptOutcome<FirstChunk> {
+        use std::io::Read;
+        let response = match self.request(Method::GET, full_key, &[], &[("range", range)], Vec::new(), timeout) {
+            Ok(response) => response,
+            Err(error) => return AttemptOutcome::Retry(send_error(error)),
+        };
+        match response.status().as_u16() {
+            404 => AttemptOutcome::Done(FirstChunk::Missing),
+            416 => {
+                if header_str(response.headers(), "content-range") == Some("bytes */0") {
+                    AttemptOutcome::Done(FirstChunk::Complete(Vec::new()))
+                } else {
+                    AttemptOutcome::Fatal(failure("S3 get", 416, &[]))
+                }
+            }
+            200 => match Self::read_full_response(key, response, limit) {
+                AttemptOutcome::Done(Some(body)) => AttemptOutcome::Done(FirstChunk::Complete(body)),
+                AttemptOutcome::Done(None) => AttemptOutcome::Done(FirstChunk::Missing),
+                AttemptOutcome::Retry(error) => AttemptOutcome::Retry(error),
+                AttemptOutcome::Fatal(error) => AttemptOutcome::Fatal(error),
+            },
+            206 => {
+                let Some(cr_raw) = header_str(response.headers(), "content-range") else {
+                    return AttemptOutcome::Fatal(anyhow!("S3 get: 206 response missing Content-Range"));
+                };
+                let Ok(cr) = super::http::ContentRange::parse(cr_raw) else {
+                    return AttemptOutcome::Fatal(anyhow!("S3 get: invalid Content-Range"));
+                };
+                if cr.start != 0 || cr.end > range_end {
+                    return AttemptOutcome::Fatal(anyhow!("S3 get: unexpected Content-Range"));
+                }
+                if let Some(bound) = limit.filter(|&bound| cr.total > bound) {
+                    return AttemptOutcome::Fatal(anyhow!("remote object {key} exceeds its size bound ({bound} bytes)"));
+                }
+                let etag = header_str(response.headers(), "etag").map(str::to_string);
+                let expected = cr.end - cr.start + 1;
+                let Ok(capacity) = usize::try_from(expected) else {
+                    return AttemptOutcome::Fatal(anyhow!("S3 get: range chunk exceeds addressable memory"));
+                };
+                let mut part = Vec::with_capacity(capacity);
+                if let Err(error) = response.take(expected.saturating_add(1)).read_to_end(&mut part) {
+                    return AttemptOutcome::Retry(read_error(&error));
+                }
+                if part.len() as u64 > expected {
+                    return AttemptOutcome::Fatal(anyhow!("S3 get: range response exceeded Content-Range"));
+                }
+                if part.len() as u64 != expected {
+                    return AttemptOutcome::Retry(anyhow!("S3 get: unexpected end of file"));
+                }
+                if cr.end + 1 == cr.total {
+                    AttemptOutcome::Done(FirstChunk::Complete(part))
+                } else {
+                    AttemptOutcome::Done(FirstChunk::Partial { first: part, total: cr.total, etag })
+                }
+            }
+            status if retryable_status(status) => AttemptOutcome::Retry(failure("S3 get", status, &[])),
+            status => AttemptOutcome::Fatal(failure("S3 get", status, &[])),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_range_chunk(
+        &self,
+        full_key: &str,
+        start: u64,
+        end: u64,
+        total: u64,
+        etag: Option<&str>,
+        retry_base: Duration,
+        timeout_override: Option<Duration>,
+    ) -> Result<Vec<u8>> {
+        let range = super::http::Range::Closed(start, end).header();
+        let expected = end - start + 1;
+        let timeout = timeout_override.unwrap_or_else(|| body_timeout(expected));
+        for attempt in 0..GET_ATTEMPTS {
+            let outcome = self.try_get_range_chunk(full_key, start, end, total, &range, etag, timeout);
+            match outcome {
+                AttemptOutcome::Done(part) => return Ok(part),
+                AttemptOutcome::Fatal(error) => return Err(error),
+                AttemptOutcome::Retry(error) if attempt + 1 == GET_ATTEMPTS => return Err(error),
+                AttemptOutcome::Retry(_) => retry_sleep(retry_base, attempt),
+            }
+        }
+        unreachable!("the final range-chunk attempt returns")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_get_range_chunk(
+        &self,
+        full_key: &str,
+        start: u64,
+        end: u64,
+        total: u64,
+        range: &str,
+        etag: Option<&str>,
+        timeout: Duration,
+    ) -> AttemptOutcome<Vec<u8>> {
+        use std::io::Read;
+        let mut headers = Vec::with_capacity(2);
+        headers.push(("range", range));
+        if let Some(etag) = etag {
+            headers.push(("if-match", etag));
+        }
+        let response = match self.request(Method::GET, full_key, &[], &headers, Vec::new(), timeout) {
+            Ok(response) => response,
+            Err(error) => return AttemptOutcome::Retry(send_error(error)),
+        };
+        match response.status().as_u16() {
+            206 => {
+                let Some(cr_raw) = header_str(response.headers(), "content-range") else {
+                    return AttemptOutcome::Fatal(anyhow!("S3 get: 206 response missing Content-Range"));
+                };
+                let Ok(cr) = super::http::ContentRange::parse(cr_raw) else {
+                    return AttemptOutcome::Fatal(anyhow!("S3 get: invalid Content-Range"));
+                };
+                if cr.start != start || cr.end > end || cr.total != total {
+                    return AttemptOutcome::Fatal(anyhow!("S3 get: unexpected Content-Range"));
+                }
+                if let Some(expected_etag) = etag {
+                    if let Some(actual_etag) = header_str(response.headers(), "etag") {
+                        if actual_etag != expected_etag {
+                            return AttemptOutcome::Fatal(anyhow!("S3 get: object ETag changed during ranged read"));
+                        }
+                    }
+                }
+                let expected = cr.end - cr.start + 1;
+                let Ok(capacity) = usize::try_from(expected) else {
+                    return AttemptOutcome::Fatal(anyhow!("S3 get: range chunk exceeds addressable memory"));
+                };
+                let mut part = Vec::with_capacity(capacity);
+                if let Err(error) = response.take(expected.saturating_add(1)).read_to_end(&mut part) {
+                    return AttemptOutcome::Retry(read_error(&error));
+                }
+                if part.len() as u64 > expected {
+                    return AttemptOutcome::Fatal(anyhow!("S3 get: range response exceeded Content-Range"));
+                }
+                if part.len() as u64 != expected {
+                    return AttemptOutcome::Retry(anyhow!("S3 get: unexpected end of file"));
+                }
+                AttemptOutcome::Done(part)
+            }
+            412 => AttemptOutcome::Fatal(anyhow!("S3 get: object changed during ranged read (HTTP 412)")),
+            status if retryable_status(status) => AttemptOutcome::Retry(failure("S3 get", status, &[])),
+            status => AttemptOutcome::Fatal(failure("S3 get", status, &[])),
+        }
     }
 
     pub fn delete(&self, key: &str) -> Result<()> {
