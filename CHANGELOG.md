@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.63.0](https://github.com/ifdotpy/layr/compare/v0.62.2...v0.63.0) (2026-12-02)
+
+
+### Features
+
+* **cache:** Keep caches warm and correct across merges, links and tool upgrades, with adapter specs as data and one physical copy on disk
+
+
 ## [0.62.2](https://github.com/ifdotpy/layr/compare/v0.62.1...v0.62.2) (2026-12-02)
 
 
