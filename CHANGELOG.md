@@ -7,7 +7,6 @@
 
 * **cache-overlays:** support FastCDC diff-pull, fast-line hard links and overlays, and --secret-index
 
-
 ## [0.61.0](https://github.com/ifdotpy/layr/compare/v0.60.3...v0.61.0) (2026-12-01)
 
 
@@ -20,19 +19,6 @@
 
 * **overlayfs:** keep the short copy of a file truncated during a save
 
-## [0.61.0](https://github.com/ifdotpy/layr/compare/v0.60.3...v0.61.0) (2026-12-01)
-
-
-### Features
-
-* **macos:** make Layr.app a dashboard of the store
-
-
-### Bug Fixes
-
-* **overlayfs:** keep the short copy of a file truncated during a save
-
-
 ## [0.60.3](https://github.com/ifdotpy/layr/compare/v0.60.2...v0.60.3) (2026-12-01)
 
 
@@ -40,28 +26,12 @@
 
 * **change:** read the newest version of every change once in change list --json
 
-## [0.60.3](https://github.com/ifdotpy/layr/compare/v0.60.2...v0.60.3) (2026-12-01)
-
-
-### Performance Improvements
-
-* **change:** read the newest version of every change once in change list --json
-
-
 ## [0.60.2](https://github.com/ifdotpy/layr/compare/v0.60.1...v0.60.2) (2026-12-01)
 
 
 ### Bug Fixes
 
 * **gc:** name a removed cache overlay that still holds states
-
-## [0.60.2](https://github.com/ifdotpy/layr/compare/v0.60.1...v0.60.2) (2026-12-01)
-
-
-### Bug Fixes
-
-* **gc:** name a removed cache overlay that still holds states
-
 
 ## [0.60.1](https://github.com/ifdotpy/layr/compare/v0.60.0...v0.60.1) (2026-11-30)
 
@@ -76,7 +46,6 @@
 ### Features
 
 * **line:** convert a classic line to a fast line
-
 
 ## [0.59.0](https://github.com/ifdotpy/layr/compare/v0.58.4...v0.59.0) (2026-11-30)
 
@@ -93,7 +62,6 @@
 * **cache:** build trees from the object store as clones of hot blobs
 * **overlay:** let a key manager create a removed cache name again
 
-
 ## [0.58.3](https://github.com/ifdotpy/layr/compare/v0.58.2...v0.58.3) (2026-11-29)
 
 
@@ -109,13 +77,33 @@
 
 * **try:** Start a try check, a merge check and a probe with the warm caches of the state or view
 
-
 ## [0.58.1](https://github.com/ifdotpy/layr/compare/v0.58.0...v0.58.1) (2026-11-28)
 
 
 ### Bug Fixes
 
 * **git:** Give the packs of the git blob folder their real checksum
+
+## [0.58.0](https://github.com/ifdotpy/layr/compare/v0.57.6...v0.58.0) (2026-11-28)
+
+
+### Features
+
+* **git:** name origin in .git/config; add save -A and left_out in save --json
+
+## [0.57.6](https://github.com/ifdotpy/layr/compare/v0.57.5...v0.57.6) (2026-11-28)
+
+
+### Bug Fixes
+
+* **remote:** carry only the kept caches that are here in a key change, and keep the overlay keys
+
+## [0.57.5](https://github.com/ifdotpy/layr/compare/v0.57.4...v0.57.5) (2026-11-28)
+
+
+### Bug Fixes
+
+* **ls-files:** List the files of the state or view in a copy of layr try
 
 ## [0.57.4](https://github.com/ifdotpy/layr/compare/v0.57.3...v0.57.4) (2026-11-28)
 
@@ -124,13 +112,19 @@
 
 * **remote:** read only the new epoch log segments, and list a large pack folder in parts
 
-
 ## [0.57.3](https://github.com/ifdotpy/layr/compare/v0.57.2...v0.57.3) (2026-11-28)
 
 
 ### Bug Fixes
 
 * **remote:** Name the gateway's reason in a refused request
+
+## [0.57.2](https://github.com/ifdotpy/layr/compare/v0.57.1...v0.57.2) (2026-11-28)
+
+
+### Bug Fixes
+
+* **follow:** pass when a folder cache overlay is not on this machine
 
 ## [0.57.1](https://github.com/ifdotpy/layr/compare/v0.57.0...v0.57.1) (2026-11-27)
 
@@ -139,13 +133,67 @@
 
 * **git:** Free the shadow of a fast line before waiting for the line
 
-
 ## [0.57.0](https://github.com/ifdotpy/layr/compare/v0.56.4...v0.57.0) (2026-11-27)
 
 
 ### Features
 
 * **git:** Copy the git blobs into the git store when their folder does not mount
+
+## [0.56.4](https://github.com/ifdotpy/layr/compare/v0.56.3...v0.56.4) (2026-11-27)
+
+
+### Performance Improvements
+
+* **fs-unix:** Reuse the resolved parent in DirectoryTree lookups and observe btrfs hints by stat only
+* **core:** Read the store marker, object store and model once per command
+
+## [0.56.3](https://github.com/ifdotpy/layr/compare/v0.56.2...v0.56.3) (2026-11-27)
+
+
+### Performance Improvements
+
+* **storage:** Batch initial object durability and avoid redundant syncs
+
+## [0.56.2](https://github.com/ifdotpy/layr/compare/v0.56.1...v0.56.2) (2026-11-27)
+
+
+### Performance Improvements
+
+* **status:** Join the status cache with one merge pass and store its entries compactly
+
+## [0.56.1](https://github.com/ifdotpy/layr/compare/v0.56.0...v0.56.1) (2026-11-26)
+
+
+### Performance Improvements
+
+* **layrfs:** Reuse searchers in indexed rg
+
+## [0.56.0](https://github.com/ifdotpy/layr/compare/v0.55.2...v0.56.0) (2026-11-26)
+
+
+### Features
+
+* **queue:** name a pending entry without an approval of its state in queue list
+
+
+### Bug Fixes
+
+* **cli:** Reject ignored options and keep objects stat read-only
+* **push:** a failed cache overlay push no longer fails the push
+* **remote:** renew a reused read proof after the gateway's 404 "no such project"
+* **tests:** settle two racy tests; say that --name limits a trust
+* **remote:** take the gateway routes when the Cloud server reader refuses access epochs
+* **remote:** read Git packs of earlier key epochs after a rotation
+
+
+### Performance Improvements
+
+* **free:** Skip native retirement when markers prove there is nothing to do
+* **fs:** Reflink a shrinking replacement after truncation
+* **linux:** Use mimalloc with lazy commit on x86_64 musl
+* **history:** Read only the selected Git file in mixed history
+* **remote:** check the key epoch against the record logs once
 
 ## [0.55.2](https://github.com/ifdotpy/layr/compare/v0.55.1...v0.55.2) (2026-11-23)
 
@@ -154,7 +202,6 @@
 
 * **layrfs:** read the entitlements of the extension before testing them
 
-
 ## [0.55.1](https://github.com/ifdotpy/layr/compare/v0.55.0...v0.55.1) (2026-11-23)
 
 
@@ -162,13 +209,26 @@
 
 * **gitpack:** End the macOS pack server when its project is gone
 
+## [0.55.0](https://github.com/ifdotpy/layr/compare/v0.54.2...v0.55.0) (2026-11-23)
+
+
+### Features
+
+* **macos:** name the LayrFS app Layr.app
+
+## [0.54.2](https://github.com/ifdotpy/layr/compare/v0.54.1...v0.54.2) (2026-11-23)
+
+
+### Bug Fixes
+
+* **remote:** Honor wait and scoped check retry deadlines
+
 ## [0.54.1](https://github.com/ifdotpy/layr/compare/v0.54.0...v0.54.1) (2026-11-23)
 
 
 ### Performance Improvements
 
 * **status:** Reuse the saved live compare of an unchanged folder
-
 
 ## [0.54.0](https://github.com/ifdotpy/layr/compare/v0.53.0...v0.54.0) (2026-11-23)
 
@@ -207,7 +267,6 @@
 
 * **checks:** Run one macOS test per core, the longest first
 
-
 ## [0.52.0](https://github.com/ifdotpy/layr/compare/v0.51.7...v0.52.0) (2026-11-22)
 
 
@@ -221,7 +280,6 @@
 * **layrfs:** keep the far patch tests below the file size limit of a check
 * **git:** keep the index of a first export again, and test migrate on snapshot storage
 
-
 ## [0.51.7](https://github.com/ifdotpy/layr/compare/v0.51.6...v0.51.7) (2026-11-22)
 
 
@@ -229,13 +287,57 @@
 
 * **push:** List only the state shards of the tips and the records folder once
 
-
 ## [0.51.6](https://github.com/ifdotpy/layr/compare/v0.51.5...v0.51.6) (2026-11-22)
 
 
 ### Performance Improvements
 
 * **store:** Check fresh state IDs with a set when importing records
+
+## [0.51.5](https://github.com/ifdotpy/layr/compare/v0.51.4...v0.51.5) (2026-11-22)
+
+
+### Performance Improvements
+
+* **status:** Read each overlay, state tree and recent automatic state once when planning overlaps
+
+## [0.51.4](https://github.com/ifdotpy/layr/compare/v0.51.3...v0.51.4) (2026-11-22)
+
+
+### Performance Improvements
+
+* **store:** Select push candidates from one catalog read and one object store open
+
+## [0.51.3](https://github.com/ifdotpy/layr/compare/v0.51.2...v0.51.3) (2026-11-21)
+
+
+### Bug Fixes
+
+* **status:** Honor --no-renames and print porcelain for a bare -z
+* Raise the soft open files limit at start
+* **overlayfs:** Retry a busy unmount for up to 2 s
+* **remote:** Allow clock skew in the gateway session challenge
+
+
+### Performance Improvements
+
+* **merge:** Scan for conflict markers in bytes and stop at the first pair
+* **status:** Group untracked folders by path ancestors in status and ls-files
+* **save:** Skip redundant named cache comparisons
+
+## [0.51.2](https://github.com/ifdotpy/layr/compare/v0.51.1...v0.51.2) (2026-11-21)
+
+
+### Bug Fixes
+
+* **objects:** Sync store writes and keep working past damaged objects and state records
+* **fs:** Preserve file length when saves shrink at block boundaries
+
+
+### Performance Improvements
+
+* **remote:** Report gateway transfers and batch Git manifests
+* **blame:** Read imported history through one batched Git reader
 
 ## [0.51.1](https://github.com/ifdotpy/layr/compare/v0.51.0...v0.51.1) (2026-11-21)
 
@@ -248,7 +350,6 @@
 ### Performance Improvements
 
 * **save:** Compare only the paths that add staged in a named save
-
 
 ## [0.51.0](https://github.com/ifdotpy/layr/compare/v0.50.0...v0.51.0) (2026-11-21)
 
