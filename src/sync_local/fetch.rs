@@ -397,8 +397,13 @@ pub(crate) fn nearest_ancestor(repo: &Repo, id: &str, wanted: &mut dyn FnMut(&st
 }
 
 /// Whether `id` can be read locally (native state folder or local v2 object store) without any remote fetch.
+/// A freed state is not, even while the object store still holds its objects: `Repo::state_src` refuses it
+/// (`check_state`). As a restore base it stopped every `fetch --heads` of two projects on 2026-12-01 with
+/// "state <id> was freed".
 pub(crate) fn locally_readable(repo: &Repo, id: &str) -> bool {
-    repo.p.has_state(id) || crate::objstore::verified(&repo.p, id).ok().flatten().is_some()
+    repo.p.has_state(id)
+        || (!matches!(repo.p.db.state_flags(id), Ok(Some((_, true))))
+            && crate::objstore::verified(&repo.p, id).ok().flatten().is_some())
 }
 
 /// Choose the best locally readable base state for restoring `state` without requiring that base to still
