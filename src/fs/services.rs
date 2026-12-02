@@ -98,6 +98,14 @@ pub(crate) struct FileCopies {
 pub(crate) struct ManagedEntries {
     pub contains: fn(&Path) -> bool,
     pub rename_plain: fn(&Path, &Path, &mut dyn FnMut() -> Result<()>) -> Result<()>,
+    pub uncache: fn(&Path, &str, (u32, u32)) -> Result<Uncache>,
+}
+
+#[cfg_attr(not(feature = "overlayfs"), allow(dead_code))]
+pub(crate) enum Uncache {
+    Unmanaged,
+    Swap,
+    Unregistered,
 }
 pub(crate) struct Registry {
     pub recover: fn(&Path) -> Result<()>,

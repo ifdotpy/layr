@@ -843,12 +843,18 @@ impl<'a> Repo<'a> {
     /// A fast line's tree counts only while the folder's link names it: a tool that removed or
     /// moved the link (`cargo clean`) left the folder without its cache.
     pub fn cache_dir(&self, line: &Line, w: &Path, folder: &str) -> Result<PathBuf> {
+        fsutil::safe_join(&self.cache_root_of(line, w, folder)?, folder)
+    }
+
+    /// The folder below which `cache_dir` finds the cache tree of `folder`: `cache_base`, or `w` when a fast line's link
+    /// does not name its tree.
+    pub(crate) fn cache_root_of(&self, line: &Line, w: &Path, folder: &str) -> Result<PathBuf> {
         let base = self.cache_base(line, w);
-        let c = fsutil::safe_join(&base, folder)?;
-        if base != w && !std::fs::read_link(fsutil::safe_join(&self.working(line), folder)?).is_ok_and(|t| t == c) {
-            return fsutil::safe_join(w, folder);
+        let tree = fsutil::safe_join(&base, folder)?;
+        if base != w && !std::fs::read_link(fsutil::safe_join(&self.working(line), folder)?).is_ok_and(|t| t == tree) {
+            return Ok(w.to_path_buf());
         }
-        Ok(c)
+        Ok(base)
     }
 
     /// `convert_cache` of the cache path `p` of `line` (a fast line keeps its caches apart).
@@ -896,20 +902,7 @@ impl<'a> Repo<'a> {
         message: &str,
         line: Option<&Line>,
     ) -> Result<StateRec> {
-        self.new_state_as(ctx, src, kind, parents, message, line, ids::new_id())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_state_as(
-        &self,
-        ctx: &Ctx,
-        src: &Path,
-        kind: StateKind,
-        parents: Vec<String>,
-        message: &str,
-        line: Option<&Line>,
-        id: String,
-    ) -> Result<StateRec> {
+        let id = ids::new_id();
         let dst = self.p.state_path(&id);
         let captured = ctx.captures.snapshot(src, &dst)?;
         match self.describe_state(ctx, id, kind, parents, message, line) {
@@ -974,6 +967,7 @@ impl<'a> Repo<'a> {
             tree: None,
             times: None,
             cache_key_parts: Default::default(),
+            cache_tools: Default::default(),
             parts: Default::default(),
         }
     }
@@ -1036,6 +1030,10 @@ impl<'a> Repo<'a> {
     ) -> Result<StateRec> {
         let mut resource = None;
         let mut temporary = None;
+        let auto = |parents, path: &Path| -> Result<StateRec> {
+            let uuid = crate::fs::host().namespace.info(path)?.uuid;
+            Ok(self.state_record(ctx, id.clone(), StateKind::Auto, parents, message, Some(line), uuid))
+        };
         let made = (|| {
             #[cfg(target_os = "macos")]
             if let Some(view) = crate::views::of(self, line) {
@@ -1064,16 +1062,7 @@ impl<'a> Repo<'a> {
             if self.private_view(line)? {
                 let head = self.state_src(&line.head)?;
                 resource = Some(TemporaryResource::Capture(crate::fs::freeze_source(&head, complete)?));
-                let st = self.state_record(
-                    ctx,
-                    id.clone(),
-                    StateKind::Auto,
-                    parents,
-                    message,
-                    Some(line),
-                    crate::fs::host().namespace.info(complete)?.uuid,
-                );
-                return Ok(st);
+                return auto(parents, complete);
             }
             let private = self.private_paths(line)?;
             // A build can keep a cache plain by holding it open for writing. Its physical
@@ -1085,29 +1074,13 @@ impl<'a> Repo<'a> {
                     let source = self.state_src(base)?;
                     if let Some(captured) = format.write_snapshot_at(&source, base, &w, delta)? {
                         resource = Some(TemporaryResource::Capture(captured));
-                        return Ok(self.state_record(
-                            ctx,
-                            id.clone(),
-                            StateKind::Auto,
-                            parents,
-                            message,
-                            Some(line),
-                            crate::fs::host().namespace.info(if delta.exists() { delta } else { complete })?.uuid,
-                        ));
+                        return auto(parents, if delta.exists() { delta } else { complete });
                     }
                 }
             }
             if private.is_empty() && caches.is_empty() {
                 resource = Some(TemporaryResource::Capture(ctx.captures.snapshot(&w, complete)?));
-                return Ok(self.state_record(
-                    ctx,
-                    id.clone(),
-                    StateKind::Auto,
-                    parents,
-                    message,
-                    Some(line),
-                    crate::fs::host().namespace.info(if delta.exists() { delta } else { complete })?.uuid,
-                ));
+                return auto(parents, if delta.exists() { delta } else { complete });
             }
             let copy = Temp::capture(
                 &w,
@@ -1137,31 +1110,7 @@ impl<'a> Repo<'a> {
             }
             let destination = complete.to_path_buf();
             resource = Some(TemporaryResource::Capture(ctx.captures.snapshot(&dst, &destination)?));
-            let info = crate::fs::host().namespace.info(&destination)?;
-            Ok(StateRec {
-                id: id.clone(),
-                kind: StateKind::Auto,
-                change_id: None,
-                derived_from: None,
-                context: None,
-                parents,
-                line: Some(line.id.clone()),
-                subvol: info.uuid,
-                author: ctx.author(),
-                message: message.to_string(),
-                time: ids::now_ms(),
-                running: false,
-                conflicts: Vec::new(),
-                caches: BTreeMap::new(),
-                cache_by: None,
-                cache_shared: false,
-                cache_platform: None,
-                cache_of: None,
-                tree: None,
-                times: None,
-                cache_key_parts: Default::default(),
-                parts: Default::default(),
-            })
+            auto(parents, &destination)
         })();
         match made {
             Ok(state) => {
@@ -2243,27 +2192,9 @@ impl<'a> Repo<'a> {
         owner: u32,
     ) -> Result<Line> {
         locked.check(&self.p)?;
-        self.create_line_from(locked, ctx, name, start, owner, None)
-    }
-
-    /// Create a line; a line made from another line (`source`) shows the overlays of the source
-    /// that its owner reads (docs/overlays.md).
-    pub fn create_line_from(
-        &self,
-        locked: &crate::store::LockedProject<'_>,
-        ctx: &Ctx,
-        name: &str,
-        start: &str,
-        owner: u32,
-        source: Option<&Line>,
-    ) -> Result<Line> {
-        locked.check(&self.p)?;
         check_name("line", name)?;
         // The start state and its caches (their snapshots go with the state) stay for the command.
         self.hold(self.pin(&[start])?);
-        if let Some(s) = source {
-            self.hold(self.pin(&[&s.head])?);
-        }
         self.source_state(start)?;
         if self.p.db.line_by_name(name)?.is_some() {
             bail!("a line named '{name}' already exists");
@@ -2282,12 +2213,10 @@ impl<'a> Repo<'a> {
         // A line that layr makes itself (the first line of a project, the line of a check) shows `main`: a
         // check of a merge into `main` runs on the view of `main` (docs/overlays.md section 1), and its build
         // output never holds files of an overlay.
-        let _ = source;
         let layers: Vec<crate::overlay::Layer> = Vec::new();
         self.materialize_with(&line, start, &dst, &layers, true)?;
         let res = (|| -> PublishResult<Record> {
-            // Not pruned: this path runs under the project lock, and only `init` uses it, which takes no caches.
-            self.take_caches(ctx, &line, start, source, &dst)?;
+            // Project initialization and check recipients start without taking other lines' caches.
             let mut rec = crate::model::DraftRecord::new("line.create");
             rec.lines.insert(
                 line.id.clone(),
@@ -2578,35 +2507,8 @@ impl<'a> Repo<'a> {
     /// line yet. the save protocol makes that first state, so a new line from a state of this
     /// line starts warm, without `save --overlays`.
     fn unsaved_cache_layers(&self, line: &Line) -> Result<Vec<String>> {
-        let w = self.working(line);
-        if !w.exists() {
-            return Ok(Vec::new());
-        }
-        if self.p.is_overlay() {
-            return Ok(Vec::new());
-        }
-        let mut candidates = self.p.config_strings("regenerable");
-        for f in regenerable_memo(&w)? {
-            if !candidates.contains(&f) {
-                candidates.push(f);
-            }
-        }
-        let mut head = None;
-        let mut stage = None;
         let mut out = Vec::new();
-        for p in candidates {
-            let cp = self.cache_dir(line, &w, &p)?;
-            if !crate::fs::host().namespace.managed(&cp) {
-                continue;
-            }
-            if head.is_none() {
-                head = Some(self.state_src(&line.head)?);
-                stage = Some(self.current_stage(line)?);
-            }
-            if holds_files_in(head.as_ref().unwrap(), &p) || stage.as_ref().unwrap().as_ref().is_some_and(|s| holds_files(s, &p))
-            {
-                continue;
-            }
+        for p in self.layer_cache_paths(line)? {
             let name = match self.folder_overlay_of(&p)? {
                 Some(n) => n,
                 None => crate::cache_overlay::cache_overlay_name(&p, &crate::model::cache_platform()),
@@ -2626,125 +2528,135 @@ impl<'a> Repo<'a> {
     }
 
     /// The build-output overlays of `line` for a named save (docs/overlays.md, section 1a, slice
-    /// 6): each cache path whose folder is a layer and holds no versioned files, with its overlay (if
-    /// it has one yet) and whether the save makes a new part. A new part is due when the line has
-    /// no part on the overlay yet, or when a file or folder in it changed since the line's part
-    /// (`folder_changed_since`). An unchanged folder keeps its part, so a named save of a line with
-    /// big build output does not copy it again.
-    fn named_cache_overlays(&self, line: &Line) -> Result<Vec<(String, Option<String>, bool)>> {
+    /// 6): of each cache path whose folder is a layer and holds no versioned files, whether the save makes a new part
+    /// (the paths), or the part that it keeps (overlay and state). A new part is due when the line has no part on the
+    /// overlay yet, or when a file or folder in it changed since the line's part (`folder_changed_since`). An unchanged
+    /// folder keeps its part, so a named save of a line with big build output does not copy it again.
+    fn named_cache_overlays(&self, line: &Line) -> Result<(Vec<String>, Vec<(String, String)>)> {
         let w = self.working(line);
-        if self.p.is_overlay() {
+        // A folder marked damaged (a build that may have changed it) makes no new part: it keeps the part it had.
+        let damaged = self.damaged_folders(line)?;
+        let (mut due, mut kept) = (Vec::new(), Vec::new());
+        for p in self.layer_cache_paths(line)? {
+            let cp = self.cache_dir(line, &w, &p)?;
+            let marked = damaged.contains(&p);
+            let Some(name) = self.folder_overlay_of(&p)? else {
+                if !marked {
+                    due.push(p);
+                }
+                continue;
+            };
+            let info = self.need_overlay(&name)?;
+            let orepo = self.overlay_repo(&name)?;
+            let current = crate::overlay::find_overlay_line(&orepo.p.db, &info, line)?.map(|ol| ol.head);
+            match current.filter(|id| *id != info.root) {
+                Some(id)
+                    if (marked
+                        || !folder_changed_since(&cp, orepo.p.db.state(&id)?.map_or(0, |st| st.time), Changed::Modified))
+                        && crate::cache_overlay::cache_reusable(&orepo, &id) =>
+                {
+                    kept.push((name, id))
+                }
+                _ if marked => {}
+                _ => due.push(p),
+            }
+        }
+        Ok((due, kept))
+    }
+
+    /// The cache folders that a save of `line` captures when they changed: layers with no files in the head or the stage
+    /// (the layers of the head: a complete view of a thin head would cost a clone).
+    fn layer_cache_paths(&self, line: &Line) -> Result<Vec<String>> {
+        let w = self.working(line);
+        if self.p.is_overlay() || !w.exists() {
             return Ok(Vec::new());
         }
         let mut head = None;
         let mut stage = None;
         let mut out = Vec::new();
         for p in self.cache_paths(&w)? {
-            let cp = self.cache_dir(line, &w, &p)?;
-            if !crate::fs::host().namespace.managed(&cp) {
+            if !crate::fs::host().namespace.managed(&self.cache_dir(line, &w, &p)?) {
                 continue;
             }
             if head.is_none() {
-                head = Some(self.state_root(&line.head)?);
+                head = Some(self.state_src(&line.head)?);
                 stage = Some(self.current_stage(line)?);
             }
-            if holds_files(head.as_ref().unwrap(), &p) || stage.as_ref().unwrap().as_ref().is_some_and(|s| holds_files(s, &p)) {
+            if holds_files_in(head.as_ref().unwrap(), &p) || stage.as_ref().unwrap().as_ref().is_some_and(|s| holds_files(s, &p))
+            {
                 continue;
             }
-            let Some(name) = self.folder_overlay_of(&p)? else {
-                out.push((p, None, true));
-                continue;
-            };
-            let info = self.need_overlay(&name)?;
-            let orepo = self.overlay_repo(&name)?;
-            let current = crate::overlay::find_overlay_line(&orepo.p.db, &info, line)?.map(|ol| ol.head);
-            let due = match current.as_deref() {
-                Some(id) if id != info.root => {
-                    let since = orepo.p.db.state(id)?.map(|st| st.time).unwrap_or(0);
-                    folder_changed_since(&cp, since) || !crate::cache_overlay::cache_reusable(&orepo, id)
-                }
-                _ => true,
-            };
-            out.push((p, Some(name), due));
+            out.push(p);
         }
         Ok(out)
     }
 
-    /// Before the lock (APFS): record fresh `.layr-times` and prepare the capture copy of each
-    /// build-output folder whose part a named save makes (`named_cache_overlays`), taken under
-    /// the lock with one rename (`save_cache_overlays`). Non-preparing backends skip this phase
-    /// and check once at publication (`save_named_cache_parts`).
-    pub fn prepare_named_cache_parts(&self, line: &Line) -> Result<()> {
-        self.prepare_cache_locations(line)?;
-        if self.ctx.is_none() || !crate::fs::CaptureSession::may_prepare(&self.p.work_dir()) {
-            return Ok(());
-        }
+    /// Before a save captures the cache folders `paths` of `line`: each one with output gets the receipt of the
+    /// sources now, one hash pass for all, since its output may be a build after the last receipt, and one without
+    /// output loses the receipt of an earlier build (`source_times::record_in`). A failure stops that capture: a line
+    /// takes no output whose sources are unknown (`cache_overlay::admit_copy`).
+    pub(crate) fn capture_receipts(&self, line: &Line, paths: &[String]) -> Result<crate::source_times::Recorded> {
         let w = self.working(line);
-        // The copies only speed up the save. An overlay that cannot be read here (one of this
-        // platform that another machine made and this machine never received) must not stop the
-        // named save: `save_named_cache_parts` reports it as a warning and saves without its part.
-        let Ok(overlays) = self.named_cache_overlays(line) else {
-            return Ok(());
+        let dirs = paths.iter().map(|p| Ok((self.cache_root_of(line, &w, p)?, p.clone()))).collect::<Result<Vec<_>>>()?;
+        let cache_root = crate::fast_cache::root_for(self, line, &w);
+        crate::source_times::record_in(&w, &dirs, self.owner_ids(line), cache_root.as_deref())
+            .context("source file times of the caches not recorded")
+    }
+
+    /// The build-output folders of a named save of `line` (`named_cache_overlays`), chosen once, and the receipts of
+    /// those whose part it makes (`capture_receipts`), before their capture and before the copies that
+    /// `prepare_named_cache_parts` makes. `save_named_cache_parts` uses this choice: a folder that changes later keeps
+    /// the part it had, which its receipt describes. An overlay that cannot be read here (one of this platform that
+    /// another machine made and this machine never received) must not stop the named save: it then makes no part.
+    pub(crate) fn named_receipts(&self, line: &Line) -> Result<NamedCaches> {
+        let overlays = match self.named_cache_overlays(line) {
+            Ok(overlays) => overlays,
+            Err(e) => return Ok(Err(format!("{e:#}"))),
         };
-        let due: Vec<String> = overlays.into_iter().filter(|(_, _, due)| *due).map(|(p, _, _)| p).collect();
-        if due.is_empty() {
-            return Ok(());
+        let recorded = self.capture_receipts(line, &overlays.0)?;
+        Ok(Ok((overlays.0, overlays.1, recorded)))
+    }
+
+    /// Before the lock: the receipts and the choice (`named_receipts`), and (APFS) the copy of each build-output folder
+    /// whose part a named save makes, taken under the lock with one rename (`save_cache_overlays`).
+    pub fn prepare_named_cache_parts(&self, line: &Line) -> Result<NamedCaches> {
+        self.prepare_cache_locations(line)?;
+        let chosen = self.named_receipts(line)?;
+        if self.ctx.is_some() && crate::fs::CaptureSession::may_prepare(&self.p.work_dir()) {
+            if let Ok((due, _, recorded)) = &chosen {
+                let w = self.working(line);
+                for p in due {
+                    let cp = self.cache_dir(line, &w, p)?;
+                    if !recorded.read_only(&cp) {
+                        self.prepare_capture(&cp)?;
+                    }
+                }
+            }
         }
-        // Write fresh `.layr-times` into every due build-output folder before taking the prepared
-        // copy, matching `layr save --overlays` so build tools (`ninja -n`, `cargo`) see exact
-        // source times after a pull.
-        let (u, g) = self.owner_ids(line);
-        if let Err(e) = crate::source_times::record_in(&w, &self.cache_base(line, &w), &due, (u, g)) {
-            eprintln!("warning: source file times of the caches not recorded: {e:#}");
-        }
-        for p in due {
-            self.prepare_capture(&self.cache_dir(line, &w, &p)?)?;
-        }
-        Ok(())
+        Ok(chosen)
     }
 
     /// A named save of `line` that makes the state `of`: the part of each build-output overlay of the
     /// line (docs/overlays.md, section 1a, slice 6). A changed folder gets a new part, saved with
     /// `of`; the overlay is made for this platform when it is missing (`regenerable`). An unchanged
-    /// folder names the part that the line has. Returns the parts for the state record. A failure
-    /// is a warning: the named save goes on without that part. The caller holds the project lock.
+    /// folder names the part that the line has. `chosen`: the folders and their choice (`named_receipts`). Returns
+    /// the parts for the state record. A failure is a warning: the named save goes on without that part. The caller
+    /// holds the project lock.
     pub fn save_named_cache_parts(
         &self,
         locked: &crate::store::LockedProject<'_>,
         ctx: &Ctx,
         line: &Line,
         of: &str,
+        chosen: &NamedCaches,
     ) -> BTreeMap<String, String> {
         let mut parts = BTreeMap::new();
         let r = (|| -> Result<()> {
-            let overlays = self.named_cache_overlays(line)?;
-            let due: Vec<String> = overlays.iter().filter(|(_, _, due)| *due).map(|(p, _, _)| p.clone()).collect();
-            for (_, name, due) in &overlays {
-                let Some(name) = name.as_ref().filter(|_| !due) else { continue };
-                let info = self.need_overlay(name)?;
-                let orepo = self.overlay_repo(name)?;
-                if let Some(ol) = crate::overlay::find_overlay_line(&orepo.p.db, &info, line)? {
-                    parts.insert(name.clone(), ol.head);
-                }
-            }
+            let (due, kept, recorded) = chosen.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+            parts.extend(kept.iter().cloned());
             if !due.is_empty() {
-                let w = self.working(line);
-                // Record fresh `.layr-times` for any due cache that does not already have a
-                // prepared copy (non-APFS backends, stacked-overlay commits, or a cache that
-                // changed between prepare and lock), matching `layr save --overlays`.
-                let unrecorded: Vec<String> = due
-                    .iter()
-                    .filter(|p| self.cache_dir(line, &w, p).ok().is_none_or(|cp| !ctx.captures.has_prepared(&cp)))
-                    .cloned()
-                    .collect();
-                if !unrecorded.is_empty() {
-                    let (u, g) = self.owner_ids(line);
-                    if let Err(e) = crate::source_times::record_in(&w, &self.cache_base(line, &w), &unrecorded, (u, g)) {
-                        eprintln!("warning: source file times of the caches not recorded: {e:#}");
-                    }
-                }
                 let shared = self.policy().rule_for(&line.name).is_some();
-                let made = self.save_cache_overlays(locked, ctx, line, &due, shared, of);
+                let made = self.save_cache_overlays(locked, ctx, line, due, shared, of, recorded);
                 self.discard_prepared();
                 for (_, name, id) in made? {
                     parts.insert(name, id);
@@ -3344,11 +3256,11 @@ pub fn regenerable_folders(w: &Path) -> Result<Vec<String>> {
     Ok(regenerable_by_walk(w)?.into_iter().filter(|p| !staged(p)).collect())
 }
 
-/// Literal declarations can establish a cold cache before the first build, even when an ancestor
-/// directory (such as `out/` in `.gitignore`) is ignored. Globs still discover existing folders,
-/// but unknown output matching one must be refused rather than labelled.
+/// Literal declarations can establish a cold cache before the first build, also under an ignored folder (`out/` in
+/// `.gitignore`). Globs still discover existing folders, but unknown output matching one must be refused rather than
+/// labelled. The folder paths that the `.layrattributes` files in `dirs` name literally as regenerable, for
+/// `keep_regenerable`.
 fn literal_regenerable(w: &Path, dirs: &std::collections::HashSet<String>) -> Vec<String> {
-    let (regenerable, ignored) = (Rules::limited(w, Some("regenerable"), dirs.clone()), Rules::limited(w, None, dirs.clone()));
     let mut found = Vec::new();
     for dir in dirs {
         let text = std::fs::read_to_string(w.join(dir).join(".layrattributes")).unwrap_or_default();
@@ -3360,11 +3272,33 @@ fn literal_regenerable(w: &Path, dirs: &std::collections::HashSet<String>) -> Ve
             }
             let pattern = pattern.trim_matches('/');
             let rel = if dir.is_empty() { pattern.to_string() } else { format!("{dir}/{pattern}") };
-            if crate::overlay::folder_path(&rel).is_ok() && regenerable.ignored(&rel, true) && ignored.ignored(&rel, true) {
+            if crate::overlay::folder_path(&rel).is_ok() {
                 found.push(rel);
             }
         }
     }
+    found
+}
+
+/// The candidates `rels` of `w` in a parent that is not ignored (the walk does not enter ignored folders), and the
+/// `literal` ones anywhere, that the rule files in `rule_dirs` make regenerable, and ignored when `only_ignored`: sorted,
+/// each once.
+fn keep_regenerable<'r>(
+    w: &Path,
+    rule_dirs: std::collections::HashSet<String>,
+    literal: &'r [String],
+    rels: impl Iterator<Item = &'r String>,
+    only_ignored: bool,
+) -> Vec<String> {
+    let (regenerable, ignored) = (Rules::limited(w, Some("regenerable"), rule_dirs.clone()), Rules::limited(w, None, rule_dirs));
+    let mut found: Vec<String> = rels
+        .filter(|rel| rel.rsplit_once('/').is_none_or(|(parent, _)| !ignored.ignored(parent, true)))
+        .chain(literal)
+        .filter(|rel| regenerable.ignored(rel, true) && (!only_ignored || ignored.ignored(rel, true)))
+        .cloned()
+        .collect();
+    found.sort();
+    found.dedup();
     found
 }
 
@@ -3387,29 +3321,15 @@ fn regenerable_in_scan_with(w: &Path, scan: &BTreeMap<String, FileFingerprint>, 
             rule_dirs.insert(dir.to_string());
         }
     }
-    let mut found = literal_regenerable(w, &rule_dirs);
-    let (regenerable, ignored) = (Rules::limited(w, Some("regenerable"), rule_dirs.clone()), Rules::limited(w, None, rule_dirs));
     let folder = |rel: &str, e: &FileFingerprint| match e {
         FileFingerprint::Verified { stat, .. } if stat.mode & 0o170000 == 0o040000 => true,
         FileFingerprint::Verified { stat, .. } if stat.mode & 0o170000 == 0o120000 => is_dir_link(w, rel),
         _ => false,
     };
-    let entries = scan.iter().map(|(rel, e)| (rel, folder(rel, e))).chain(links.iter().map(|rel| (rel, true)));
-    for (rel, is_folder) in entries {
-        if rel.is_empty() || !is_folder || rel == ".git" || rel.starts_with(".git/") {
-            continue;
-        }
-        let parent = rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-        if !parent.is_empty() && ignored.ignored(parent, true) {
-            continue;
-        }
-        if regenerable.ignored(rel, true) && ignored.ignored(rel, true) {
-            found.push(rel.clone());
-        }
-    }
-    found.sort();
-    found.dedup();
-    found
+    let folders = scan.iter().filter(|(rel, e)| folder(rel, e)).map(|(rel, _)| rel).chain(links);
+    let folders = folders.filter(|rel| !rel.is_empty() && *rel != ".git" && !rel.starts_with(".git/"));
+    let literal = literal_regenerable(w, &rule_dirs);
+    keep_regenerable(w, rule_dirs, &literal, folders, true)
 }
 
 fn is_dir_link(w: &Path, rel: &str) -> bool {
@@ -3418,6 +3338,10 @@ fn is_dir_link(w: &Path, rel: &str) -> bool {
 
 /// `regenerable_folders` by a walk of the folders (the other systems, and a scan that fails).
 fn regenerable_by_walk(w: &Path) -> Result<Vec<String>> {
+    declared_regenerable(w, true)
+}
+
+pub(crate) fn declared_regenerable(w: &Path, only_ignored: bool) -> Result<Vec<String>> {
     let _t = crate::trace::span("regenerable walk");
     let t = Tree::open(w)?;
     let root_only = Rules::limited(w, None, std::collections::HashSet::from([String::new()]));
@@ -3444,19 +3368,8 @@ fn regenerable_by_walk(w: &Path) -> Result<Vec<String>> {
         }
         enter
     })?;
-    let literals = literal_regenerable(w, &rule_dirs);
-    let (regenerable, ignored) = (Rules::limited(w, Some("regenerable"), rule_dirs.clone()), Rules::limited(w, None, rule_dirs));
-    let mut found: Vec<String> = children
-        .into_iter()
-        .filter(|rel| {
-            let parent = rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-            (parent.is_empty() || !ignored.ignored(parent, true)) && regenerable.ignored(rel, true) && ignored.ignored(rel, true)
-        })
-        .collect();
-    found.extend(literals);
-    found.sort();
-    found.dedup();
-    Ok(found)
+    let literal = literal_regenerable(w, &rule_dirs);
+    Ok(keep_regenerable(w, rule_dirs, &literal, children.iter(), only_ignored))
 }
 
 thread_local! {
@@ -3529,6 +3442,9 @@ pub fn reuse_regenerable_memo(w: &Path) {
 
 /// Start a command: its regenerable folders are its own.
 pub fn begin_command() {
+    crate::cache_hook::clear_toolchain_probes();
+    crate::cache_overlay::clear_placed();
+    crate::objstore::clear_copied();
     REGENERABLE.with(|m| *m.borrow_mut() = None);
     CLEARED.with(|c| *c.borrow_mut() = None);
 }
@@ -3721,9 +3637,14 @@ pub fn convert_cache(w: &Path, path: &str, uid: u32, gid: u32) -> Result<bool> {
 pub fn uncache(w: &Path, path: &str, uid: u32, gid: u32) -> Result<bool> {
     let t = Tree::open(w)?;
     recover_cache_replacement(&t, path)?;
-    match t.stat(path) {
-        Some(m) if fsutil::is_layer(w, path, &m) => {}
-        _ => return Ok(false),
+    if let Some(entries) = &crate::fs::host().managed_entries {
+        match (entries.uncache)(w, path, (uid, gid))? {
+            crate::fs::Uncache::Unmanaged => return Ok(false),
+            crate::fs::Uncache::Swap => {}
+            crate::fs::Uncache::Unregistered => return Ok(true),
+        }
+    } else if !t.stat(path).is_some_and(|m| fsutil::is_layer(w, path, &m)) {
+        return Ok(false);
     }
     refuse_busy(w, path)?;
     replace_folder(&t, path, false, uid, gid)?;
@@ -3981,7 +3902,7 @@ impl std::error::Error for CacheRefused {}
 
 /// Refuse a folder that a process can write: a copy and a swap would lose the writes that come
 /// later. A reader keeps its old files and loses nothing.
-fn refuse_busy(w: &Path, path: &str) -> Result<()> {
+pub(crate) fn refuse_busy(w: &Path, path: &str) -> Result<()> {
     if let Some(user) = crate::busy::writer_of(&fsutil::safe_join(w, path)?)? {
         return Err(CacheRefused::Busy { path: path.to_string(), user }.into());
     }
@@ -4068,42 +3989,185 @@ pub fn holds_files_in(tree: &Snap, path: &str) -> bool {
     found
 }
 
-/// Whether the tree at `root` has a file, link or other entry that is not a folder at `path` or
-/// below it (a folder of a state that holds versioned files). A path below such an entry counts;
-/// an error counts too, so that a folder whose files cannot be read never becomes a cache.
+/// The build-output folders of a named save (`Repo::named_receipts`): those whose part it makes, the part that each
+/// unchanged one keeps (overlay, state), and the receipts recorded for the first; or why they could not be read.
+pub type NamedCaches = std::result::Result<(Vec<String>, Vec<(String, String)>, crate::source_times::Recorded), String>;
+
 /// Whether a file or folder below `root` (or `root` itself) changed after `since_ms`: its
 /// modification time (in nanoseconds) is not older. A new, changed, deleted or renamed file changes
 /// the time of the file or of its folder. It does not follow links or enter other file systems.
-pub fn folder_changed_since(root: &Path, since_ms: i64) -> bool {
+/// `Changed::Written` also counts an entry whose inode changed since (an archive unpacked with old times, a mode
+/// change) and leaves out the times of `root` itself: Layr's own steps after a take or a new line (relocation, the
+/// marker) change them. A whole folder put back by hand is not seen. A file written or linked again with the metadata and
+/// bytes of the file at its path in the saved tree, and the saved folder with the same names, are no change there (a
+/// build that writes or links its output again without new output).
+pub fn folder_changed_since(root: &Path, since_ms: i64, rule: Changed) -> bool {
     use std::os::unix::fs::MetadataExt;
     #[cfg(test)]
     cache_copy_tests::CACHE_COMPARISONS.set(cache_copy_tests::CACHE_COMPARISONS.get() + 1);
     let since = i128::from(since_ms) * 1_000_000;
-    let newer = |m: &std::fs::Metadata| i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()) >= since;
+    let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
+    let newer = |m: &std::fs::Metadata| {
+        ns(m.mtime(), m.mtime_nsec()) >= since || (matches!(rule, Changed::Written(_)) && ns(m.ctime(), m.ctime_nsec()) >= since)
+    };
     let Ok(top) = std::fs::symlink_metadata(root) else { return true };
-    if newer(&top) {
+    if matches!(rule, Changed::Modified) && newer(&top) {
         return true;
     }
-    let mut dirs = vec![root.to_path_buf()];
+    // Both trees, the read buffers and the hard links seen; without the saved tree any write counts.
+    let mut copies = match rule {
+        Changed::Written(saved) => match (Tree::open(root), Tree::open(saved)) {
+            (Ok(live), Ok(saved)) => {
+                Some(Copies { live, saved, dev: top.dev(), a: vec![0; 1 << 16], b: vec![0; 1 << 16], links: HashMap::new() })
+            }
+            _ => None,
+        },
+        Changed::Modified => None,
+    };
+    let bookkeeping = |name: &[u8]| name == crate::cache_overlay::PROVENANCE.as_bytes() || name == crate::source_times::FILE.as_bytes();
+    // Whether an entry passed, and an entry is on another device.
+    let (mut dirs, mut passed, mut other) = (vec![root.to_path_buf()], false, false);
     while let Some(d) = dirs.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { return true };
         for e in rd {
             let Ok(e) = e else { return true };
-            if d == root && (e.file_name() == crate::cache_overlay::PROVENANCE || e.file_name() == crate::source_times::FILE) {
+            if d == root && bookkeeping(e.file_name().as_encoded_bytes()) {
                 continue;
             }
             let Ok(m) = e.metadata() else { return true };
             if newer(&m) {
-                return true;
+                let rel = e.path().strip_prefix(root).ok().and_then(Path::to_str).map(str::to_owned);
+                let (Some(c), Some(rel)) = (copies.as_mut(), rel) else { return true };
+                if !written_again(c, &rel, &m, since).unwrap_or(false) {
+                    return true;
+                }
+                passed = true;
             }
-            if m.is_dir() && m.dev() == top.dev() {
+            if m.dev() != top.dev() {
+                other = true;
+            } else if m.is_dir() {
                 dirs.push(e.path());
             }
         }
     }
-    false
+    // The root's own times are Layr's: when an entry passed or the root is newer, the top must hold the saved names
+    // and kinds (else a file deleted or renamed over another at the top is no change). An entry that passed was
+    // compared with the saved one, not what is mounted beside it: then nothing may be mounted or on another device
+    // inside. A file with more links counts unless the walk saw all its names, each the saved one's.
+    let Some(c) = copies else { return matches!(rule, Changed::Written(_)) && newer(&top) };
+    let at_top = |t: &Tree| -> Result<Vec<_>> {
+        let names = entries(&t.open_folder("")?)?.into_iter();
+        Ok(names.filter(|(n, _)| !bookkeeping(n.as_slice())).map(|(n, (_, k))| (n, k)).collect())
+    };
+    ((passed || newer(&top)) && !matches!((at_top(&c.live), at_top(&c.saved)), (Ok(l), Ok(s)) if l == s))
+        || (passed && (other || crate::radar::mount_inside(root)))
+        || c.links.values().any(|&(_, seen, links, _)| seen != links)
 }
 
+/// The entries of the open folder `f` but "." and "..": name to inode number and kind, as its listing gives them.
+fn entries(f: &std::fs::File) -> Result<BTreeMap<Vec<u8>, (u64, rustix::fs::FileType)>> {
+    let mut names = BTreeMap::new();
+    for e in rustix::fs::Dir::read_from(f)? {
+        let e = e?;
+        if !matches!(e.file_name().to_bytes(), b"." | b"..") {
+            names.insert(e.file_name().to_bytes().to_vec(), (e.ino(), e.file_type()));
+        }
+    }
+    Ok(names)
+}
+
+/// Length and modification and inode change times (s, ns) of a file.
+type Times = (u64, i64, i64, i64, i64);
+
+/// What `written_again` compares with: both trees, the device of the live root, two read buffers, and the live files
+/// with more links seen: (device, inode) to the saved file's (device, inode), the names seen, the link count and the
+/// times after its bytes were compared.
+struct Copies {
+    live: Tree,
+    saved: Tree,
+    dev: u64,
+    a: Vec<u8>,
+    b: Vec<u8>,
+    links: HashMap<(u64, u64), ((u64, u64), u64, u64, Times)>,
+}
+
+/// Whether the entry `rel` of the live tree, seen with `seen`, holds no more than the entry `rel` of the saved tree
+/// (`c`): both have the same owner, mode, link count and inode flags and no extended attribute or ACL, the live one is
+/// on the device of the live root, its modification time is after `since` (ns) or the saved one (only its inode time
+/// changed: a build linked it again), and it did not change while it was read. A file has the length and bytes of the
+/// saved one; each name of a file with more links is a name of the same saved file. A folder is the saved one (inode
+/// number and birth time, which a snapshot keeps) with the same names, each of the same inode and kind; the walk checks
+/// the entries themselves. Both open below their roots without links.
+fn written_again(c: &mut Copies, rel: &str, seen: &std::fs::Metadata, since: i128) -> Result<bool> {
+    let open = |t: &Tree| if seen.is_dir() { t.open_folder(rel) } else { t.open_read(rel) };
+    let (mut l, mut s) = (open(&c.live)?, open(&c.saved)?);
+    let (lm, sm) = (l.metadata()?, s.metadata()?);
+    let kind = |m: &std::fs::Metadata| (m.uid(), m.gid(), m.mode(), m.nlink());
+    let mtime = |m: &std::fs::Metadata| i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
+    if (lm.dev(), lm.ino()) != (seen.dev(), seen.ino())
+        || lm.dev() != c.dev
+        || kind(&lm) != kind(&sm)
+        || (!lm.is_dir() && lm.len() != sm.len())
+        || (mtime(&lm) < since && mtime(&lm) != mtime(&sm))
+    {
+        return Ok(false);
+    }
+    let flags = bare_flags(&l, &lm)?;
+    if flags.is_none() || flags != bare_flags(&s, &sm)? {
+        return Ok(false);
+    }
+    let times = |m: &std::fs::Metadata| (m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+    if let Some((saved, names, _, compared)) = c.links.get_mut(&(lm.dev(), lm.ino())) {
+        // Another name of a file whose bytes were compared, unchanged since.
+        *names += 1;
+        return Ok(*saved == (sm.dev(), sm.ino()) && *compared == times(&lm));
+    }
+    let same = if lm.is_dir() {
+        (lm.ino(), lm.created()?) == (sm.ino(), sm.created()?) && entries(&l)? == entries(&s)?
+    } else {
+        crate::project_copy::same_bytes(&mut l, &mut s, &mut c.a, &mut c.b)?
+    };
+    let after = l.metadata()?;
+    if !lm.is_dir() && lm.nlink() > 1 {
+        c.links.insert((lm.dev(), lm.ino()), ((sm.dev(), sm.ino()), 1, lm.nlink(), times(&after)));
+    }
+    Ok(same && times(&after) == times(&lm))
+}
+
+/// The inode flags of the open file `f` (`m`: its metadata), or None when it has an extended attribute or an ACL.
+fn bare_flags(f: &std::fs::File, m: &std::fs::Metadata) -> Result<Option<u32>> {
+    // The OverlayFS copy stamps this identity on its own files. It is not build metadata.
+    #[cfg(feature = "overlayfs")]
+    let has_xattrs = !fsutil::xattr_names(f, |name| name != crate::overlayfs::ORIGIN_XATTR.to_bytes())?.is_empty();
+    #[cfg(not(feature = "overlayfs"))]
+    let has_xattrs = rustix::fs::flistxattr_query(f)? != 0;
+    if has_xattrs {
+        return Ok(None);
+    }
+    #[cfg(target_os = "macos")]
+    return Ok(crate::sys::apfs_acl_text_fd(std::os::fd::AsFd::as_fd(f))?
+        .is_none()
+        .then(|| std::os::macos::fs::MetadataExt::st_flags(m)));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = m;
+        Ok(Some(rustix::fs::ioctl_getflags(f)?.bits()))
+    }
+}
+
+/// What `folder_changed_since` counts as a change.
+#[derive(Clone, Copy)]
+pub enum Changed<'a> {
+    /// A newer modification time, of `root` too (a named save keeps an unchanged part).
+    Modified,
+    /// A newer modification or inode change time below `root` (a merge replaces only output that a save has), except a
+    /// file or folder that holds no more than the one at its path in the saved tree (`written_again`).
+    Written(&'a Path),
+}
+
+/// Whether the tree at `root` has a file, link or other entry that is not a folder at `path` or
+/// below it (a folder of a state that holds versioned files). A path below such an entry counts;
+/// an error counts too, so that a folder whose files cannot be read never becomes a cache.
 pub fn holds_files(root: &Path, path: &str) -> bool {
     let start = match fsutil::safe_join(root, path) {
         Ok(p) => p,
@@ -4144,7 +4208,8 @@ mod regenerable_walk_tests {
             root.join(".layrattributes"),
             "target regenerable\nignored regenerable\nignored -regenerable\n*cache regenerable\n",
         )?;
-        assert_eq!(literal_regenerable(&root, &std::collections::HashSet::from([String::new()])), ["target"]);
+        let dirs = std::collections::HashSet::from([String::new()]);
+        assert_eq!(keep_regenerable(&root, dirs.clone(), &literal_regenerable(&root, &dirs), [].iter(), true), ["target"]);
         assert!(!root.join("target").exists(), "classification does not itself label bytes");
         std::fs::remove_dir_all(root)?;
         Ok(())
@@ -4159,8 +4224,6 @@ mod regenerable_walk_tests {
             root.join(".layrattributes"),
             "out/mac-cross regenerable cache-location-bound\nout/negated regenerable\nout/negated -regenerable\n",
         )?;
-        let dirs = std::collections::HashSet::from([String::new()]);
-        assert_eq!(literal_regenerable(&root, &dirs), vec!["out/mac-cross"]);
         assert_eq!(regenerable_by_walk(&root)?, vec!["out/mac-cross"]);
         // Also when `out/mac-cross` already exists on disk:
         std::fs::create_dir_all(root.join("out/mac-cross"))?;
@@ -4324,9 +4387,8 @@ mod cache_copy_tests {
             run(&["save", "-qm", "reuse part"])?;
             let second = repo.state(&repo.line("main")?.head)?;
             anyhow::ensure!(second.parts == first.parts, "unchanged cache must keep its part");
-            // APFS checks before preparing and again at publication. The other backends only check at publication.
-            let expected = if cfg!(target_os = "macos") { 2 } else { 1 };
-            anyhow::ensure!(CACHE_COMPARISONS.get() == expected, "warm cache compared {} times", CACHE_COMPARISONS.get());
+            // The named save chooses its folders once, before preparing (APFS copies the chosen ones) and publication.
+            anyhow::ensure!(CACHE_COMPARISONS.get() == 1, "warm cache compared {} times", CACHE_COMPARISONS.get());
 
             std::fs::write(&artifact, "changed build output")?;
             std::fs::write(ctx.cwd.join("src.txt"), "third edit")?;
@@ -4862,6 +4924,7 @@ mod cache_platform_tests {
                 tree: None,
                 times: None,
                 cache_key_parts: Default::default(),
+                cache_tools: Default::default(),
                 parts: Default::default(),
             });
             p.lock_maintenance().unwrap().append(rec, &ctx.actor()).unwrap();
@@ -5128,6 +5191,7 @@ mod commit_record_tests {
             tree: None,
             times: None,
             cache_key_parts: Default::default(),
+            cache_tools: Default::default(),
             parts: Default::default(),
         });
         rec.lines.insert(

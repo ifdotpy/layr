@@ -623,6 +623,7 @@ mod tests {
             tree: None,
             times: None,
             cache_key_parts: Default::default(),
+            cache_tools: Default::default(),
             parts: Default::default(),
         }
     }

@@ -1635,6 +1635,7 @@ pub fn guard(ctx: &Ctx, cmd: &str) -> Result<()> {
         "version",
         "--version",
         "status",
+        "doctor",
         "diff",
         "save",
         "line",

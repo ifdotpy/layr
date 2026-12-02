@@ -6,8 +6,8 @@
 //! entry that covers it. See docs/retest.md, "Gate coverage".
 
 use anyhow::{Context, Result};
-use layr_cache::cargo::{self, Listed, Settings};
-use layr_cache::sweep::Plans;
+use layr_cache::retest::Plans;
+use layr_cache::retest::{self as cargo, Listed, Settings};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -403,14 +403,7 @@ struct SweepLive {
 
 /// The profile folder of a cargo command: `target/<triple>/<profile>` with `--target <triple>`, else `target/<profile>`.
 fn profile_dir(target: &Path, args: &[String]) -> PathBuf {
-    let own = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
-    let triple = own
-        .iter()
-        .position(|a| a == "--target")
-        .and_then(|i| own.get(i + 1))
-        .cloned()
-        .or_else(|| own.iter().find_map(|a| a.strip_prefix("--target=")).map(String::from));
-    let base = triple.map_or_else(|| target.to_path_buf(), |t| target.join(t));
+    let base = cargo::option_of(args, "--target").map_or_else(|| target.to_path_buf(), |t| target.join(t));
     base.join(cargo::profile_of(args))
 }
 
@@ -427,7 +420,7 @@ fn short(why: &str) -> String {
 fn sweep_live(root: &Path, target: &Path, commands: &[Vec<String>], env: &[(String, String)]) -> Result<SweepLive> {
     let mut out = SweepLive::default();
     for args in commands {
-        match cargo::list_units(&crate::retest_host(), root, target, env, args)? {
+        match cargo::list_units(&layr_cache::retest_host(), root, target, env, args)? {
             Listed::Fresh(plans) => {
                 for (p, live) in plans {
                     out.live.entry(p).or_default().extend(live.hashes);
@@ -443,13 +436,14 @@ fn sweep_live(root: &Path, target: &Path, commands: &[Vec<String>], env: &[(Stri
 }
 
 /// The unit names (`<name>-<hash>`) of `hashes` in the profile folder `profile`, from its `.fingerprint` folder.
-fn unit_names(profile: &Path, hashes: &BTreeSet<String>) -> Vec<String> {
-    let mut names: Vec<String> = layr_cache::cargo::layout::Layout::units(profile).into_iter()
+fn unit_names(profile: &Path, hashes: &BTreeSet<String>) -> std::io::Result<Vec<String>> {
+    let mut names: Vec<String> = layr_cache::retest::Layout::units(profile)?
+        .into_iter()
         .filter(|unit| hashes.contains(&unit.hash))
         .map(|unit| format!("{}-{}", unit.name, unit.hash))
         .collect();
     names.sort();
-    names
+    Ok(names)
 }
 
 /// The units of `call` that are not in `sweep`, as `<profile>/<name>-<hash>`. Empty when every unit is covered.
@@ -469,7 +463,8 @@ fn cold_units(call: &Plans, sweep: &SweepLive, target: &Path) -> std::result::Re
         }
         if !missing.is_empty() {
             let rel = profile.strip_prefix(target).unwrap_or(profile);
-            cold.extend(unit_names(profile, &missing).into_iter().map(|n| format!("{}/{n}", rel.display())));
+            let names = unit_names(profile, &missing).map_err(|e| format!("{}: {e}", profile.display()))?;
+            cold.extend(names.into_iter().map(|n| format!("{}/{n}", rel.display())));
         }
     }
     Ok(cold)
@@ -539,7 +534,7 @@ pub fn check(root: &Path, settings: &Settings, calls: &[Call]) -> Vec<Finding> {
             };
             let mut env = sweep_env.clone();
             env.extend(call.env.iter().cloned());
-            match cargo::list_units(&crate::retest_host(), &call.cwd, &target, &env, &listing) {
+            match cargo::list_units(&layr_cache::retest_host(), &call.cwd, &target, &env, &listing) {
                 Ok(Listed::Fresh(plans)) => match cold_units(&plans, sweep, &target) {
                     Ok(units) if units.is_empty() => Verdict::Covered,
                     Ok(units) => {
@@ -634,7 +629,7 @@ pub fn key(root: &Path, settings: &Settings, calls: &[Call]) -> String {
             .iter()
             .map(|f| root.join(f))
             .collect();
-    if let Ok(meta) = cargo::metadata(&crate::retest_host(), &root) {
+    if let Ok(meta) = cargo::metadata(&layr_cache::retest_host(), &root) {
         files.extend(
             meta["packages"].as_array().into_iter().flatten().filter_map(|p| p["manifest_path"].as_str()).map(PathBuf::from),
         );

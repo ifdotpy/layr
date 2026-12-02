@@ -72,8 +72,13 @@ touch -t "$old_time" "$alive" "$gone"
 ok "gc keeps a temporary object whose creator is alive, however old" test -e "$alive"
 ok "gc removes a temporary object whose creator is gone" test ! -e "$gone"
 
-# A temporary clone of a dead dedup run (.layr-dedup-<pid>, no live process has that pid).
+# A temporary clone of a dead APFS dedup run (.layr-dedup-<pid>, no live process has that pid). Only the APFS pass
+# makes such clones, so only it removes them.
 : > a-cache/.layr-dedup-2000000000
 l gc --dedup -q
-ok "gc --dedup removes the clone of a dead run" test ! -e a-cache/.layr-dedup-2000000000
+if [ "$(uname -s)" = Darwin ]; then
+    ok "gc --dedup removes the clone of a dead run" test ! -e a-cache/.layr-dedup-2000000000
+else
+    ok "gc --dedup leaves a file it never makes here" test -e a-cache/.layr-dedup-2000000000
+fi
 finish

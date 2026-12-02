@@ -176,22 +176,24 @@ sweep = [["build", "--locked"], ["build", "--release", "--locked"], ["test", "--
 
 - `env` holds strings. A table named `macos` or `linux` in it applies on that OS only, over the plain values, for
   paths that differ by OS: `env = { CARGO_INCREMENTAL = "1", macos = { CC = "<clang>", SDKROOT = "<sdk>" } }`. The
-  cache key, the prune listing and retest read the same table.
-- `sweep` lists cargo commands without `cargo`. It runs each command in a private copy of `target` with `env`, as a listing
+  cache key, the cache build (`warm`, cache-overlays.md section 19) and retest read the same table.
+- `sweep` lists cargo commands without `cargo`. The cache build of the follow pass and `layr retest prune` build each
+  command with `env` and remove what their JSON messages do not name (cache-overlays.md section 19).
+  `layr retest sweep` runs each command in a private copy of `target` with `env`, as a listing
   (see "Freshness"). The listing adds `-v --message-format json`. A command whose units are not all fresh
   skips the folder; the listing never builds a unit that is not fresh.
 - Listing commands cannot use `--target-dir` or `--config`. Use a `target_dir` entry for another target folder.
 - An entry of `sweep` can be an object for a test that builds into a folder of its own below `target`:
   `{ target_dir = "provider-contract-compile", args = ["check", "--offline", "-p", "x"], env = { RUSTFLAGS = "" } }`
   (a TOML inline table in the `sweep` array). The follow pass builds it with `CARGO_TARGET_DIR=target/<target_dir>` and the project `env`
-  plus its own `env`, and the prune of `save --overlays` keeps the units of that command there and keeps the folder
-  however old it is. `retest` does not run these entries.
+  plus its own `env`, keeps the units of that command there and keeps the folder however old it is. `retest` does not run these entries.
 - `retest` (optional) lists the commands of the retest build. `layr retest sweep` sweeps `target/retest` with
   `sweep` and `retest` under the environment of `run`. Without `retest`, `target/retest` is left as it is and the
   sweep prints `target/retest: no sweep command; left as is`. The sweep never creates `target/retest`.
-- The live set comes from cargo's messages: every artifact and every build script run. A bin or an example
-  is named only by its copy (`debug/app`); the sweep matches the copy to its hashed file by size and
-  modification time. A library with an unhashed output is live with its crate (see "What goes").
+- The live set comes from cargo's messages: every artifact and every build script run. One message is one unit:
+  its hash is in the name or the folder of a file it names. A bin or an example named only by its copy
+  (`debug/app`) is the unit whose hashed output is the same file (cargo uplifts with a hard link); without one,
+  every unit of that target stays. A library with an unhashed output is live with its crate (see "What goes").
 - `env` sets the variables that change the unit hashes (toolchain, wrapper, incremental). It is applied
   over the environment of the caller.
 - `layr retest run` adds its own command (`test --no-run` and its arguments) to the list. A focused run
@@ -210,39 +212,26 @@ live set does not name goes. The live set names:
   in the profile folder;
 - each live unit hash: its entries in `.fingerprint` and `build` (with `out/`), and its files and folders
   with that hash in `deps` and `examples` (`.rlib`, `.rmeta`, `.d`, object files, test binaries, `.dSYM`);
-- each live crate with unhashed outputs (`deps/libcrate.rlib`, `libcrate.dylib`): the newest unit of that
-  crate in `.fingerprint` (the marker `lib-<crate>`, newest `invoked.timestamp`), with its files `lib<crate>.*`
-  and `<crate>.d` in `deps`;
-- the newest object build of each live owner (a unit hash, or an unhashed crate);
+- each live crate with unhashed outputs (`deps/libcrate.rlib`, `libcrate.dylib`): its files `lib<crate>.*`,
+  `<crate>.d` and object files `<crate>.*.rcgu.o` in `deps`;
 - the dep-info `<output>.d` of a listed output in the profile folder;
 - cargo's lock files (`.cargo-lock`, `.cargo-build-lock`, `.cargo-artifact-lock`);
-- each `incremental/<crate>-<id>` folder that a kept output is hard-linked to, with its newest finalized session
-  and that session's lock file. For a crate with a live test binary, bin or example and no link, the newest such
-  folder (see "Other profiles"). rustc names the lock `s-<time>-<id>.lock`, the session name without its hash.
+- each `incremental/<crate>-<id>` folder whose crate is a target that a message names, whole.
 
-Everything else goes: uplifted copies that no listing names, stale bins and examples, unhashed objects of
-other builds, outputs of units that no command lists, orphan incremental folders, and other files. Entries
+Object files go with their unit, and an incremental folder goes only with its crate: no object, session or
+size and time matching (owner decision 2026-11-27). Old objects and sessions of a live unit stay until rustc
+replaces them or the folder is freed.
+
+Everything else goes: uplifted copies that no listing names, stale bins and examples, outputs of units that no
+command lists, incremental folders of crates that no command builds, and other files. Entries
 go whole, so no live unit loses a file. The removal frees the bytes of an inode only when all its links go.
 
 Folders of `target` that no `sweep` command makes have no live set: another `--target` triple
-(`target/<triple>`), a custom profile (`target/<name>`), `target/doc`. The cache prune (`save --overlays`, the
-follow pass) removes such a folder when no build wrote into it for 7 days: the newest time of the folder, its
+(`target/<triple>`), a custom profile (`target/<name>`), `target/doc`. The cache build (the follow pass,
+`layr retest prune`) removes such a folder when no build wrote into it for 7 days: the newest time of the folder, its
 entries and their entries is older (cargo writes `.cargo-lock` and `.fingerprint` there at each build). The profile
 folders and `--target` triples of the `sweep` commands, `target/retest` and `target/profraw` stay, as do files at
 the top of `target` (issue #195). A project that uses such a build every week lists its command in `sweep`.
-
-Links from a unit to its incremental folder (both need no compile):
-
-- Library: the newest session of a library holds `metadata.rmeta`, hard-linked to `deps/lib<crate>-<hash>.rmeta`
-  (link count 2). The sweep keeps the folder through that link, so a library built without debug info keeps its
-  folder. Measured 2026-11-03 on a test workspace with `debug = 0`.
-- Object files: rustc hard-links the object files of a session to the outputs in `deps`. This needs debug info.
-
-The folder name carries rustc's stable crate id (base-36), not the cargo hash, and no text file names it.
-
-Lock: the sweep keeps the lock of the kept session. Without it rustc cannot reuse the object files of that session:
-measured 2026-11-03, a one-line change after a sweep rebuilt both units of a library with debug info off, and with the
-lock put back the unchanged unit was reused (same inode). Test: `sweep_keeps_the_incremental_session_of_a_library_without_debug_info`.
 
 ### Other profiles
 
@@ -251,17 +240,6 @@ listing, so a project that builds only `target/release` is swept (test: `sweep_s
 A folder is swept when any profile folder in it has a fingerprint folder (a build wrote it). In Studio the
 listed profiles are `target/debug` and, with a `retest` list, `target/retest/debug`; `target/wasm32-unknown-unknown`
 is not listed, so the sweep leaves it as it is.
-
-Limit: a test binary, bin or example built without debug info has no link to its incremental folder (no object
-file, no `metadata.rmeta`). For each crate with a live one of these, the sweep keeps only the newest unlinked folder of
-that crate and removes the others, so at most one such folder per crate stays. Two trade-offs:
-
-- A bin and a test binary of the same crate, both live and both without debug info, share that one folder. One of them
-  recompiles after a sweep.
-- A non-live build of the same crate that ran last (for example a focused command with other features) can be the
-  newest folder. Then the live folder is removed, and the next standard build recompiles once.
-
-Set `debug = 1` for that profile to keep the object link. The layr project sets `[profile.release] debug = 1`.
 
 A `studio-native-client` output (for example `deps/libstudio_native_client.a`) is not listed, because the sweep
 list excludes that crate, so the sweep removes it. A build that needs it compiles it again.
@@ -272,12 +250,9 @@ that folder (see "Freshness"), so run the standard build before the sweep.
 ### Object files
 
 Each build writes a new set of object files (`<crate>-<hash>.<cgu>.<build>.rcgu.o`, and for unhashed
-crates `<crate>.<cgu>.<build>.rcgu.o`) for the same unit. A source change keeps the unit hash, so the old
-sets pile up. Cargo does not use them. For each live owner, only the files of its newest build stay (newest
-modification time). Two name forms carry a build id: `<crate>-<hash>.<cgu>.<build>.rcgu.o`, and
-`<crate>-<hash>.<crate>.<id>-cgu.<n>.rcgu.o` (one `<id>` for all codegen units of a compile; the Studio crates use
-this form). A name with no build id is not an object of a known build and goes with the rest of the allowlist.
-Test: `sweep_keeps_the_newest_object_build_of_each_live_owner`.
+crates `<crate>.<cgu>.<build>.rcgu.o`) for the same unit. A source change keeps the unit hash, so old sets can
+stay next to the new one. The sweep keeps every object file of a live unit or crate: rustc's object names are
+internal, and the folder of a merged line is freed whole (cache-overlays.md section 22).
 
 ### Freshness
 
@@ -318,7 +293,11 @@ files is skipped. The copy uses a clone where the file system supports one; othe
   objects. A feature build of the dylib leaves a second folder that the sweep removes. Tests:
   `sweep_keeps_the_incremental_folder_of_a_dylib_dev_dependency` (e2e) and
   `plan_names_the_outputs_of_the_messages_per_profile` (unit).
-- Output: `swept <folder>, freed N MB`, and the time of the whole command.
+- Output: `swept <folder>, freed N MB`, and the time of the whole command. A sweep that left entries says so:
+  `<folder>: swept in part, freed N MB; <n> entries could not be removed, <m> profile folder(s) skipped (no free
+  lock)`, or `<folder>: sweep skipped (no free lock in <m> profile folder(s))` when no lock was free (busy, or no lock file). A removal
+  that failed exits 1; a busy lock only skips its profile folder (a lock that cannot be taken counts as a failed
+  removal). Freed bytes count only what was removed.
 
 ### Listing of a command that was never built
 
@@ -797,8 +776,8 @@ Run in the root folder of a layr line that is also the cargo project root.
   - Units that name a file out of their package by an absolute path (the binary dep-info in `.fingerprint`):
     an `include_str!`, `include_bytes!` or `#[path]` of a file in another folder of the workspace. Cargo names a
     source of the unit's package relative to the package and a source in `target` relative to `target`; any
-    other source by its absolute path. A copy of the workspace at another path builds such a crate again, and a
-    new line keeps it warm only when each file has the same bytes there (`relocate`). One warning per package,
+    other source by its absolute path. A copy of the workspace at another path reuses such a crate only while
+    those files have the same bytes there (`relocate` moves it, or else makes it stale). One warning per package,
     with the number of files and the first three. The workspace manifest, `Cargo.lock` and the clippy config are
     left out: cargo and clippy name them so in every unit. Fix: move a shared file into the package, or copy it
     to `OUT_DIR` in `build.rs` and include it from there.

@@ -1,0 +1,17 @@
+id: tool-strings-cargo
+valid:
+  - 'fn path(root: &Path) { root.join("target"); }'
+  - 'fn metadata() { env!("CARGO_PKG_VERSION"); }'
+  - '// Cargo.toml and .cargo-lock only describe the old implementation.'
+  - 'use crate::cache_hook::Mode;'
+  - 'use crate::{fs::cargo, tree::Thing};'
+invalid:
+  - 'fn busy(root: &Path) { root.join(".cargo-lock"); }'
+  - 'const MARK: &str = r#"Cargo.toml"#;'
+  - 'use crate::cargo::{self as adapter, Layout};'
+  - 'use crate::cargo::Cargo as Rust;'
+  - 'fn flags() { std::env::var("CARGO_BUILD_RUSTFLAGS"); }'
+  - 'use crate::{cargo::Adapter, fs};'
+  - 'fn selector() { std::env::var("RUSTUP_TOOLCHAIN"); }'
+  - 'fn limit() { std::env::var("LAYR_RETEST_CARGO_TIMEOUT"); }'
+  - 'use crate::{fs::{Tree}, cargo::Adapter};'

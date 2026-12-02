@@ -61,7 +61,7 @@ cd $P/warm
 echo warm-bin > target/debug/x
 ok "warm saves its cache in the view of pro" l save --overlays -q
 cd $P/priv
-has "merge of warm into priv takes the cache of the view" "Merged cache target" "$(l merge warm 2>&1)"
+has "merge of warm into priv takes the cache of the view" "Took cache target" "$(l merge warm 2>&1)"
 eq "priv has the cache of warm" warm-bin "$(cat target/debug/x)"
 cd $P/main
 # A store remote carries the cache of the view as an overlay with its own readers.
@@ -93,15 +93,17 @@ PYTHON
 eq "the view-only marker names the final location" 0 "$?"
 ok "the relocated view-only cache can be saved" l --line view-warm save --overlays -q
 # No Cargo.toml: cargo relocation must come from the view cache's explicit adapter setting.
-mkdir -p target/debug/deps target/debug/.fingerprint/probe-aaa
-printf '%s/target/debug/deps/probe-aaa.d: src/main.rs\n# env-dep:CARGO_MANIFEST_DIR=%s\n' "$PWD" "$PWD" > target/debug/deps/probe-aaa.d
-echo fingerprint > target/debug/.fingerprint/probe-aaa/lib-probe
+mkdir -p target/debug/deps target/debug/.fingerprint/probe-aaaaaaaaaaaaaaaa
+printf '%s/target/debug/deps/probe-aaaaaaaaaaaaaaaa.d: src/main.rs\n# env-dep:CARGO_MANIFEST_DIR=%s\n' "$PWD" "$PWD" > target/debug/deps/probe-aaaaaaaaaaaaaaaa.d
+echo fingerprint > target/debug/.fingerprint/probe-aaaaaaaaaaaaaaaa/lib-probe
 ok "set the view cache adapter before saving" l overlay set "$VC" --prune cargo
 ok "save the fingerprint in the view cache" l save --overlays -q
-has "the saved source contains the fingerprint" fingerprint "$(l overlay show "$VC" head:debug/.fingerprint/probe-aaa/lib-probe)"
+has "the saved source contains the fingerprint" fingerprint "$(l overlay show "$VC" head:debug/.fingerprint/probe-aaaaaaaaaaaaaaaa/lib-probe)"
 ok "a new line uses the view cache's adapter" l line new view-adapted main -q
 eq "the adapted cache stays warm" view-only "$(cat "$LAYR_ROOT/projects/view-only/lines/view-adapted/target/out")"
-no "the adapter invalidates the foreign fingerprint" test -d "$LAYR_ROOT/projects/view-only/lines/view-adapted/target/debug/.fingerprint/probe-aaa"
-ok "a try copy of the view takes the view cache with its adapter" l try -q view-adapted -- sh -c 'test "$(cat target/out)" = view-only && test ! -d target/debug/.fingerprint/probe-aaa'
+no "the adapter invalidates the foreign fingerprint" test -d "$LAYR_ROOT/projects/view-only/lines/view-adapted/target/debug/.fingerprint/probe-aaaaaaaaaaaaaaaa"
+# A check's copy runs at another path in its own environment: no probe names its cargo, so the relocation's gate
+# refuses and the copy starts cold, never with the foreign fingerprint.
+ok "a try copy of the view never keeps foreign cargo output" l try -q view-adapted -- sh -c 'test ! -d target/debug/.fingerprint/probe-aaaaaaaaaaaaaaaa'
 
 finish

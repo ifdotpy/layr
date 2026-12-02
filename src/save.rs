@@ -272,11 +272,14 @@ impl ViewInput {
 
 struct PreparedCache {
     name: String,
+    folder: String,
     project: String,
     config: Vec<(String, String)>,
     previous: Option<Line>,
     state: StateRec,
     tree: PreparedTree,
+    /// When the snapshot of the folder began (ms, `cache_overlay::captured_at`).
+    started: i64,
     _pin: crate::free::Pin,
     _lease: PreparationLease,
 }
@@ -558,7 +561,7 @@ impl Repo<'_> {
                     Some(lock)
                 };
                 if self.folder_overlay_of(&path)?.is_none() {
-                    self.ensure_cache_overlay_prepared(&self.p.lock_or_borrow()?, ctx, &path, Some(&empty))?;
+                    self.ensure_cache_overlay(&self.p.lock_or_borrow()?, ctx, &path, Some(&empty))?;
                 }
                 drop(lock);
                 Ok(true)
@@ -961,15 +964,13 @@ impl Repo<'_> {
                 state.parents = vec![ol.head.clone()];
                 cache.tree.publish(orepo, &state)?;
                 let id = state.id.clone();
-                Ok(crate::overlay::move_overlay_line(
-                    &orepo.p.borrow_reserved(_lock),
-                    orepo,
-                    ctx,
-                    "commit",
-                    &ol,
-                    &id,
-                    vec![state],
-                )?)
+                let rec = crate::cache_overlay::captured_at(
+                    crate::overlay::overlay_move("commit", &ol, &id, vec![state]),
+                    cache.started,
+                );
+                orepo.commit_record(&orepo.p.borrow_reserved(_lock), ctx, rec)?;
+                self.note_copies(&line, &cache.folder, &id);
+                Ok(())
             })();
             if let Err(error) = saved {
                 cache_warning(&line, &error);
@@ -1167,8 +1168,20 @@ impl Repo<'_> {
                 return out;
             }
         };
+        // A receipt of an earlier build that stays would describe the next output: no cache part then.
+        let recorded = match self.capture_receipts(line, &paths) {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                cache_warning(line, &error);
+                return out;
+            }
+        };
         for path in paths {
-            let made = (|| -> Result<PreparedCache> {
+            let made = (|| -> Result<Option<PreparedCache>> {
+                let cp = self.cache_dir(line, &self.working(line), &path)?;
+                if recorded.read_only(&cp) {
+                    return Ok(None);
+                }
                 test_cache_failure("PREPARE")?;
                 let name = self.folder_overlay_of(&path)?.ok_or_else(|| anyhow::anyhow!("cache {path} needs save setup"))?;
                 let orepo = self.overlay_repo(&name)?;
@@ -1182,7 +1195,13 @@ impl Repo<'_> {
                 let workspace = Workspace::new(&orepo.p)?;
                 let tree = PreparedTree { workspace, layout: Layout::Complete };
                 // A fast line keeps its cache trees apart (`fast_cache`).
-                storage::snapshot(&self.cache_dir(line, &self.working(line), &path)?, &tree.path(), true)?;
+                let started = crate::ids::now_ms();
+                storage::snapshot(&cp, &tree.path(), true)?;
+                // Output without the receipt of this save (docs/cache-overlays.md, section 20).
+                anyhow::ensure!(
+                    recorded.kept(&cp, &tree.path())?,
+                    "cache {path}: it got output after its source times were recorded"
+                );
                 let mut state = orepo.state_record(
                     ctx,
                     crate::ids::new_id(),
@@ -1192,16 +1211,31 @@ impl Repo<'_> {
                     None,
                     storage::host().namespace.info(&tree.path())?.uuid,
                 );
+                // The snapshot's start: a named save reuses this part only when the folder did not change since.
+                state.time = started;
                 state.cache_by = Some(self.cache_maker(ctx, line));
                 state.cache_shared = self.policy().rule_for(&line.name).is_some();
                 state.cache_platform = Some(key.key);
                 state.cache_key_parts = key.parts;
+                state.cache_tools = key.tools;
                 state.cache_of = Some(of.into());
                 objstore::prepare_state(&orepo, &mut state, &tree.source(&orepo)?)?;
-                Ok(PreparedCache { name, project: orepo.p.id.clone(), config, previous, state, tree, _pin: pin, _lease: lease })
+                Ok(Some(PreparedCache {
+                    name,
+                    folder: path.clone(),
+                    project: orepo.p.id.clone(),
+                    config,
+                    previous,
+                    state,
+                    tree,
+                    started,
+                    _pin: pin,
+                    _lease: lease,
+                }))
             })();
             match made {
-                Ok(cache) => out.push(cache),
+                Ok(Some(cache)) => out.push(cache),
+                Ok(None) => {}
                 Err(error) => cache_warning(line, &error),
             }
         }

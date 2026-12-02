@@ -287,7 +287,7 @@ pub(super) fn measure_space(path: &Path) -> Result<crate::fsutil::Space> {
 /// Bytes that a copy of `path` occupies on another btrfs file system: each distinct extent once.
 pub(super) fn copy_allocation(path: &Path) -> Result<u64> {
     let mut keys: std::collections::HashMap<crate::fsutil::ExtentKey, u64> = Default::default();
-    crate::fsutil::fiemap_visit(path, &mut |h| {
+    crate::fsutil::fiemap_visit(path, crate::fsutil::Denied::Skip, &mut |h| {
         for &(key, size) in h.shared {
             if !matches!(key, crate::fsutil::ExtentKey::Unaddressed { .. }) {
                 keys.entry(key).or_insert(size);
@@ -300,7 +300,7 @@ pub(super) fn copy_allocation(path: &Path) -> Result<u64> {
 /// Allocated bytes of `path` with shared data counted per file (the size of a flattened copy).
 pub(super) fn copy_flat_allocation(path: &Path) -> Result<u64> {
     let mut total = 0u64;
-    crate::fsutil::fiemap_visit(path, &mut |h| total += h.alloc)?;
+    crate::fsutil::fiemap_visit(path, crate::fsutil::Denied::Skip, &mut |h| total += h.alloc)?;
     Ok(total)
 }
 

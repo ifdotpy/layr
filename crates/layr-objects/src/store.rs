@@ -267,6 +267,15 @@ pub struct Added {
     pub clones: AtomicU64,
 }
 
+/// How the bytes of a new hot blob reached the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ingest {
+    /// From a file: a clone, or a copy where the file system cannot clone it.
+    Made(fsx::Made),
+    /// From a reader without a file.
+    Streamed,
+}
+
 /// A step for each new clone of a source file, before the store links it (layr clears the
 /// immutable flag that a sealed APFS state gives its files, and a clone copies; the flag would
 /// refuse the rename). Kept outside this crate: it needs a system call without a safe wrapper.
@@ -282,6 +291,8 @@ pub struct Store {
     pub options: Options,
     pub added: Added,
     pub clone_hook: Option<CloneHook>,
+    /// Each way, other than a clone, in which a new hot blob of this handle got its bytes (`copied`).
+    copied: Mutex<Vec<Ingest>>,
     defer_object_sync: bool,
     packs: RwLock<Arc<PackSet>>,
     /// The pack of the last lookup (`PackSet::find`).
@@ -426,6 +437,7 @@ impl Store {
             options: Options::default(),
             added: Added::default(),
             clone_hook: None,
+            copied: Mutex::default(),
             defer_object_sync: false,
             packs: RwLock::new(Arc::new(PackSet::default())),
             last_pack: AtomicU32::new(0),
@@ -671,8 +683,7 @@ impl Store {
         let parent = dst.parent().expect("a fan-out path has a parent");
         let mut moved = move_new(tmp, dst);
         if matches!(&moved, Err(e) if e.kind() == io::ErrorKind::NotFound) {
-            fs::create_dir_all(parent)?;
-            moved = move_new(tmp, dst);
+            moved = fs::create_dir_all(parent).and_then(|()| move_new(tmp, dst));
         }
         match moved {
             Ok(()) => Ok(true),
@@ -864,6 +875,9 @@ impl Store {
         judge: bool,
     ) -> Result<(Id, u64)> {
         use std::os::unix::fs::OpenOptionsExt;
+        if temperature == Temperature::Hot {
+            return self.put_hot_reader(reader);
+        }
         let temporary = self.temp();
         let result = (|| {
             let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
@@ -877,27 +891,65 @@ impl Store {
         Ok(result)
     }
 
-    /// A hot write: clone (or copy) the file into `tmp/`, hash the copy, and publish it. The id is
-    /// the hash of the stored copy, so a file that changes during the write cannot give a wrong id.
     fn put_hot(&self, path: &Path) -> Result<(Id, u64)> {
+        self.put_hot_file(&File::open(path)?, &|_| Ok(()))
+    }
+
+    /// Store the content of the open file `source` as a hot blob: a clone where the file system can (the blob shares
+    /// the source's blocks), else a byte copy (`clone_fallback`). `check` sees the new file before it is published; an
+    /// error keeps it out of the store.
+    pub(crate) fn put_hot_file(&self, source: &File, check: &dyn Fn(&File) -> Result<()>) -> Result<(Id, u64)> {
+        self.put_hot_with(|tmp| fsx::clone_or_copy_from(source, tmp).map(Ingest::Made), check)
+    }
+
+    /// Store the bytes of `reader` as a hot blob, written once into the blob's own file.
+    pub(crate) fn put_hot_reader(&self, reader: &mut dyn std::io::Read) -> Result<(Id, u64)> {
+        use std::os::unix::fs::OpenOptionsExt;
+        self.put_hot_with(
+            |tmp| {
+                let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(tmp)?;
+                std::io::copy(reader, &mut file)?;
+                Ok(Ingest::Streamed)
+            },
+            &|_| Ok(()),
+        )
+    }
+
+    /// The one hot publication: `fill` makes the absent file in `tmp/`, which gets the store's attributes, passes
+    /// `check` and is hashed; a new id reaches the disk before it is published, an existing one only drops the file.
+    /// The id is the hash of the stored file, so a source that changes during the write cannot give a wrong id.
+    fn put_hot_with(
+        &self,
+        fill: impl FnOnce(&Path) -> io::Result<Ingest>,
+        check: &dyn Fn(&File) -> Result<()>,
+    ) -> Result<(Id, u64)> {
+        use std::os::unix::fs::PermissionsExt;
         let tmp = self.temp();
-        let result = (|| -> Result<(Id, u64, bool)> {
-            let cloned = fsx::clone_or_copy(path, &tmp)?;
-            if let (true, Some(hook)) = (cloned, self.clone_hook) {
+        let result = (|| -> Result<(Id, u64, Option<Ingest>)> {
+            let ingest = fill(&tmp)?;
+            let file = File::open(&tmp)?;
+            if let (Ingest::Made(fsx::Made::Clone), Some(hook)) = (ingest, self.clone_hook) {
                 use std::os::fd::AsFd;
-                hook(File::open(&tmp)?.as_fd())?;
+                hook(file.as_fd())?;
             }
-            // The copy or clone reaches the disk before its name does (#452).
-            if !self.defer_object_sync {
-                rustix::fs::fsync(File::open(&tmp)?)?;
-            }
-            // A clone takes the attributes of its source; the tree keeps them per entry.
+            // A clone takes the mode and attributes of its source; the tree keeps them per entry.
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
             fsx::clear_xattrs(&tmp)?;
+            check(&file)?;
             let (id, len) = self.hash_file(&tmp)?;
-            Ok((id, len, cloned))
+            // The data and attributes of a new blob reach the disk before its name does (#452).
+            let new = !self.fan("blobs", &id).exists();
+            if new && !self.defer_object_sync {
+                rustix::fs::fsync(&file)?;
+            }
+            Ok((id, len, new.then_some(ingest)))
         })();
-        let (id, len, cloned) = match result {
-            Ok(x) => x,
+        let (id, len, ingest) = match result {
+            Ok((id, len, Some(ingest))) => (id, len, ingest),
+            Ok((id, len, None)) => {
+                fs::remove_file(&tmp)?;
+                return Ok((id, len));
+            }
             Err(e) => {
                 let _ = fs::remove_file(&tmp);
                 return Err(e);
@@ -906,11 +958,25 @@ impl Store {
         if self.publish(&tmp, &self.fan("blobs", &id))? {
             self.added.objects.fetch_add(1, Ordering::Relaxed);
             self.added.bytes.fetch_add(len, Ordering::Relaxed);
-            if cloned {
-                self.added.clones.fetch_add(1, Ordering::Relaxed);
+            match ingest {
+                Ingest::Made(fsx::Made::Clone) => {
+                    self.added.clones.fetch_add(1, Ordering::Relaxed);
+                }
+                copied => {
+                    let mut seen = self.copied.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !seen.contains(&copied) {
+                        seen.push(copied);
+                    }
+                }
             }
         }
         Ok((id, len))
+    }
+
+    /// Each way in which a new hot blob of this handle got its bytes other than a clone since the last call: a copy
+    /// where the file system could not clone (why), a stream from a reader without a file.
+    pub fn take_copied(&self) -> Vec<Ingest> {
+        std::mem::take(&mut *self.copied.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     /// The size of a blob where the store knows it without a decode: a hot blob, a chunk list.
@@ -1374,17 +1440,7 @@ impl Store {
         // one stream compresses on one thread.
         let mut builder = Builder::new(self.options.block_size);
         let mut full: Vec<Builder> = Vec::new();
-        let flush = |full: &mut Vec<Builder>, report: &mut PackReport| -> Result<()> {
-            let done =
-                std::mem::take(full).into_par_iter().map(|b| self.write_pack(b, &codec)).collect::<Result<Vec<PackReport>>>()?;
-            for d in done {
-                report.packs += d.packs;
-                report.objects += d.objects;
-                report.removed += d.removed;
-                report.pack_bytes += d.pack_bytes;
-            }
-            Ok(())
-        };
+        let flush = |full: &mut Vec<Builder>, report: &mut PackReport| self.flush_packs(full, &codec, report, true);
         for batch in order.chunks(4096) {
             let payloads: Vec<Result<Payload>> = batch.par_iter().map(|id| self.payload(id)).collect();
             for (id, p) in batch.iter().zip(payloads) {
@@ -1421,7 +1477,6 @@ impl Store {
     /// and a reader that finds no old index reads the packs again. A store with no such pack
     /// changes nothing.
     pub fn reblock(&self) -> Result<PackReport> {
-        use rayon::prelude::*;
         let set = self.reload_packs()?;
         let mut old: Vec<(u32, Vec<pack::Entry>)> = Vec::new();
         for (n, p) in set.packs.iter().enumerate() {
@@ -1446,16 +1501,7 @@ impl Store {
         let codec = crate::zstdx::Codec { level: self.options.pack_level, long: self.options.pack_long, dict: None };
         let mut builder = Builder::new(self.options.block_size);
         let mut full: Vec<Builder> = Vec::new();
-        let flush = |full: &mut Vec<Builder>, report: &mut PackReport| -> Result<()> {
-            let done =
-                std::mem::take(full).into_par_iter().map(|b| self.write_pack(b, &codec)).collect::<Result<Vec<PackReport>>>()?;
-            for d in done {
-                report.packs += d.packs;
-                report.objects += d.objects;
-                report.pack_bytes += d.pack_bytes;
-            }
-            Ok(())
-        };
+        let flush = |full: &mut Vec<Builder>, report: &mut PackReport| self.flush_packs(full, &codec, report, false);
         let mut seen: HashSet<Id> = HashSet::new();
         for (n, entries) in &old {
             for e in entries {
@@ -1628,6 +1674,25 @@ impl Store {
                 _ => {}
             }
         }
+    }
+
+    /// Writes the `full` builders side by side (`write_pack`) and adds their counts to `report`; with `removed`, the
+    /// loose files they removed too.
+    fn flush_packs(
+        &self,
+        full: &mut Vec<Builder>,
+        codec: &crate::zstdx::Codec,
+        report: &mut PackReport,
+        removed: bool,
+    ) -> Result<()> {
+        use rayon::prelude::*;
+        for d in std::mem::take(full).into_par_iter().map(|b| self.write_pack(b, codec)).collect::<Result<Vec<PackReport>>>()? {
+            report.packs += d.packs;
+            report.objects += d.objects;
+            report.pack_bytes += d.pack_bytes;
+            report.removed += if removed { d.removed } else { 0 };
+        }
+        Ok(())
     }
 
     fn write_pack(&self, builder: Builder, codec: &crate::zstdx::Codec) -> Result<PackReport> {
@@ -2029,6 +2094,76 @@ mod tests {
         let again = new.reblock().unwrap();
         assert_eq!((again.reblocked, again.packs), (0, 0), "a second reblock changes nothing");
         assert_eq!(packs(&new), after);
+    }
+
+    /// The publication sequence with scripted fills: each way of copying is kept once per reason; a hard error of the
+    /// fill, a clone that the hook refuses (APFS: the seal of a clone cannot be cleared) and a refused check publish
+    /// nothing and leave no temporary file.
+    #[test]
+    fn a_hot_publication_keeps_each_copy_reason_and_publishes_nothing_on_failure() -> Result<()> {
+        let dir = scratch("hot-sequence");
+        let mut store = Store::open(&dir.join("store"), Keying::Plain)?;
+        let tmp_empty = || fs::read_dir(dir.join("store/tmp")).is_ok_and(|mut entries| entries.next().is_none());
+        let fill = |bytes: &'static [u8], made: io::Result<Ingest>| {
+            move |tmp: &Path| -> io::Result<Ingest> {
+                fs::write(tmp, bytes)?;
+                made
+            }
+        };
+        let copy = |reason| Ok(Ingest::Made(fsx::Made::Copy(reason)));
+        store.put_hot_with(fill(b"one", copy(fsx::Fallback::CrossDevice)), &|_| Ok(()))?;
+        store.put_hot_with(fill(b"two", copy(fsx::Fallback::Unsupported)), &|_| Ok(()))?;
+        store.put_hot_with(fill(b"three", copy(fsx::Fallback::CrossDevice)), &|_| Ok(()))?;
+        let copied = store.take_copied();
+        assert_eq!(copied, [copy(fsx::Fallback::CrossDevice)?, copy(fsx::Fallback::Unsupported)?], "each reason once");
+        assert!(store.take_copied().is_empty(), "taken once");
+        let published = store.added.objects.load(Ordering::Relaxed);
+        assert!(store.put_hot_with(fill(b"four", Err(io::Error::other("EIO"))), &|_| Ok(())).is_err());
+        store.clone_hook = Some(|_| Err(io::Error::other("the seal stays")));
+        assert!(store.put_hot_with(fill(b"five", Ok(Ingest::Made(fsx::Made::Clone))), &|_| Ok(())).is_err());
+        assert!(store.put_hot_with(fill(b"six", copy(fsx::Fallback::Unsupported)), &|_| bail!("other bytes")).is_err());
+        assert_eq!(store.added.objects.load(Ordering::Relaxed), published, "nothing published after a failure");
+        assert!(tmp_empty() && store.take_copied().is_empty(), "no temporary file, no reason of a failed write");
+        Ok(())
+    }
+
+    /// The one hot publication: a failing check publishes nothing, the blob gets the store's mode whatever the source
+    /// had, concurrent writers of a new id publish one blob, a streamed write gives the same id, and no temporary file
+    /// is left. A clone or, where the file system cannot clone, a copy with its reason.
+    #[test]
+    fn a_hot_write_from_a_file_publishes_checked_bytes_once() -> Result<()> {
+        let dir = scratch("hot-file");
+        let store = Store::open(&dir.join("store"), Keying::Plain)?;
+        let file = dir.join("f");
+        let bytes = noise(300_000, 7);
+        fs::write(&file, &bytes)?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o555))?;
+        let tmp_empty = || fs::read_dir(dir.join("store/tmp")).is_ok_and(|mut entries| entries.next().is_none());
+        let refused = store.put_hot_file(&File::open(&file)?, &|_| bail!("not the expected bytes"));
+        assert!(refused.is_err());
+        assert_eq!(store.added.objects.load(Ordering::Relaxed), 0, "a failed check publishes nothing");
+        assert!(tmp_empty(), "a failed check leaves no temporary file");
+        let id = Keying::Plain.id(Kind::Blob, &bytes);
+        let written = std::thread::scope(|scope| {
+            let writers: Vec<_> =
+                (0..8).map(|_| scope.spawn(|| store.put_hot_file(&File::open(&file)?, &|_| Ok(())))).collect();
+            writers.into_iter().map(|w| w.join().map_err(|_| anyhow::anyhow!("a writer panicked"))?).collect::<Result<Vec<_>>>()
+        })?;
+        assert!(written.iter().all(|w| *w == (id, bytes.len() as u64)));
+        assert_eq!(store.added.objects.load(Ordering::Relaxed), 1, "one blob for every writer of a new id");
+        let blob = store.hot_path(&id).context("the blob is hot")?;
+        assert_eq!(fs::metadata(&blob)?.permissions().mode() & 0o7777, 0o600);
+        assert_eq!(fs::read(&blob)?, bytes);
+        let clones = store.added.clones.load(Ordering::Relaxed);
+        match store.take_copied()[..] {
+            [] => assert_eq!(clones, 1),
+            ref copied => assert_eq!((clones, copied), (0, &[Ingest::Made(fsx::Made::Copy(fsx::Fallback::Unsupported))][..])),
+        }
+        let (streamed, _) = store.put_hot_reader(&mut &bytes[..])?;
+        assert_eq!(streamed, id);
+        assert_eq!(store.added.objects.load(Ordering::Relaxed), 1);
+        assert!(tmp_empty(), "no temporary file is left");
+        Ok(())
     }
 
     #[test]

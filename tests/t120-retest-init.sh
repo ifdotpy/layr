@@ -155,6 +155,16 @@ cd $U && git pull -q origin main
 printf 'pub fn a() -> i32 {\n    not_here()\n}\n' > crates/a/src/lib.rs && git add crates/a/src && git commit -qm "a: broken" && git push -q origin main || fail "the broken remote change failed"
 has "the pass of a broken change does not build" "not built with cargo" "$(cd $P/main && ly follow --tick 2>&1)"
 (cd $P/main && ly follow --tick >/dev/null 2>&1)
+eq "a pass whose cache build fails fails" 1 "$?"
+# The decision journal keeps the failed build once, with its count; doctor shows it as information.
+(cd $P/main && ly doctor --json > "$T/doctor-follow.json" 2>/dev/null)
+ok "doctor shows the failed builds of the passes" python3 - "$T/doctor-follow.json" <<'PY'
+import json, sys
+rows = [r for r in json.load(open(sys.argv[1])) if r["id"] == "build.failed"]
+assert len(rows) == 1 and not rows[0]["warn"], rows
+assert "target: Warm with cargo: NotBuilt, restore NotNeeded: build.failed x2" in rows[0]["text"], rows
+assert "not_here" not in rows[0]["text"], "no tool output in the journal"
+PY
 # A build that did not finish saves no cache for the head: main stays marked and the next pass builds again.
 has "the next pass builds again" "cache build did not finish for the current head; the next follow pass will retry" "$(cd $P/main && ly follow 2>&1)"
 cd $U && printf 'pub fn a() -> i32 {\n    2 - 1\n}\n' > crates/a/src/lib.rs && git add crates/a/src && git commit -qm "a: fixed" && git push -q origin main || fail "the fix on the remote failed"
@@ -173,7 +183,7 @@ wh=$(cd $P/w && ly rev-parse head)
 cd $P/main && out=$(LAYR_TRACE=1 ly merge w --expect "$wh" 2>&1) || fail "the local merge of w into main failed"
 [ -n "$out" ] && echo "$out" | grep -iE "cache" | sed "s/^/MERGE TRACE: /" | head -30
 echo "$out" | sed 's/^/MERGE OUTPUT: /'
-has "a local merge reports the caches it takes" "Merged cache target" "$out"
+has "a local merge reports the caches it takes" "Took cache target" "$out"
 (cd $P/main && ly line new t1 main $OWNER_ARG >/dev/null 2>&1)
 n=$(compiled $P/t1 build --locked)
 eq "after a local merge of a docs change, a new line from main compiles 0 crates" 0 "$n"

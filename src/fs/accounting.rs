@@ -41,6 +41,9 @@ pub(crate) struct PartSpace {
 pub(crate) struct AllocationReport {
     pub parts: Vec<Result<PartSpace>>,
     pub shared: u64,
+    /// The part of the totals without a disk location (FIEMAP data that is inline, compressed or not yet placed): its
+    /// length is not its disk bytes, and snapshots of one file count it once each. The rest is located data.
+    pub unlocated: u64,
 }
 #[derive(Clone, Copy)]
 enum References {
@@ -53,22 +56,44 @@ struct Extent {
 }
 impl Extent {
     fn add(&mut self, other: Self) {
-        self.references = match (self.references, other.references) {
-            (References::Part(a), References::Part(b)) if a == b => References::Part(a),
-            _ => References::Several,
-        };
+        refer(&mut self.references, other.references);
         self.bytes = self.bytes.max(other.bytes);
     }
+}
+/// Whether a key names data at a known place on disk with its disk length.
+fn located(key: &ExtentKey) -> bool {
+    #[cfg(target_os = "linux")]
+    if let ExtentKey::Unaddressed { .. } | ExtentKey::Encoded(_) = key {
+        return false;
+    }
+    let _ = key;
+    true
+}
+fn refer(references: &mut References, part: References) {
+    *references = match (*references, part) {
+        (References::Part(a), References::Part(b)) if a == b => References::Part(a),
+        _ => References::Several,
+    };
 }
 #[derive(Default)]
 pub(crate) struct AllocationBatch {
     private: HashMap<usize, u64>,
+    /// Data named by an identity (inline data, an APFS clone id): one size per key.
     shared: HashMap<(AllocationDomain, ExtentKey), Extent>,
+    /// Data at a device address: the half-open range `start..end`. Ranges of one domain can overlap (a clone of part
+    /// of an extent), so `finish` counts their union.
+    ranges: HashMap<(AllocationDomain, u64, u64), References>,
 }
 impl AllocationBatch {
     pub(crate) fn add(&mut self, part: usize, domain: AllocationDomain, held: &Held) {
         *self.private.entry(part).or_default() += held.exclusive;
         for &(key, bytes) in held.shared {
+            #[cfg(target_os = "linux")]
+            if let ExtentKey::Disk(start) = key {
+                let range = (domain, start, start.saturating_add(bytes));
+                self.ranges.entry(range).and_modify(|r| refer(r, References::Part(part))).or_insert(References::Part(part));
+                continue;
+            }
             let extent = Extent { references: References::Part(part), bytes };
             match self.shared.entry((domain, key)) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -88,6 +113,50 @@ impl AllocationBatch {
                     entry.insert(extent);
                 }
                 std::collections::hash_map::Entry::Occupied(mut entry) => entry.get_mut().add(extent),
+            }
+        }
+        for (range, references) in other.ranges {
+            self.ranges.entry(range).and_modify(|r| refer(r, references)).or_insert(references);
+        }
+    }
+}
+
+/// The union of address ranges, cut where the set of parts that reference them changes: `credit` gets each piece with
+/// the one part that references it, or `Several`.
+fn united(ranges: HashMap<(AllocationDomain, u64, u64), References>, credit: &mut dyn FnMut(References, u64)) {
+    let mut events: Vec<(AllocationDomain, u64, bool, References)> = Vec::with_capacity(ranges.len() * 2);
+    for ((domain, start, end), references) in ranges {
+        if start < end {
+            events.push((domain, start, true, references));
+            events.push((domain, end, false, references));
+        }
+    }
+    events.sort_unstable_by_key(|(domain, at, _, _)| (domain.0, *at));
+    let (mut open, mut several) = (HashMap::<usize, u32>::new(), 0u32);
+    let mut last: Option<(AllocationDomain, u64)> = None;
+    for (domain, at, starts, references) in events {
+        if let Some((_, from)) = last.filter(|(d, from)| *d == domain && at > *from) {
+            let piece = match (several, open.len()) {
+                (0, 0) => None,
+                (0, 1) => open.keys().next().map(|part| References::Part(*part)),
+                _ => Some(References::Several),
+            };
+            if let Some(references) = piece {
+                credit(references, at - from);
+            }
+        }
+        last = Some((domain, at));
+        match (references, starts) {
+            (References::Several, true) => several += 1,
+            (References::Several, false) => several -= 1,
+            (References::Part(part), true) => *open.entry(part).or_default() += 1,
+            (References::Part(part), false) => {
+                if let std::collections::hash_map::Entry::Occupied(mut count) = open.entry(part) {
+                    *count.get_mut() -= 1;
+                    if *count.get() == 0 {
+                        count.remove();
+                    }
+                }
             }
         }
     }
@@ -127,22 +196,27 @@ impl<'a> AllocationTally<'a> {
                 None => Ok(PartSpace { own: *batch.private.get(&part).unwrap_or(&0), sole: 0 }),
             })
             .collect();
-        let mut shared = 0;
-        for extent in batch.shared.into_values() {
-            match extent.references {
-                References::Part(part)
-                    if parts.get_mut(part).is_some_and(|result| {
-                        if let Ok(space) = result {
-                            space.sole += extent.bytes;
-                            true
-                        } else {
-                            false
-                        }
-                    }) => {}
-                _ => shared += extent.bytes,
+        let (mut shared, mut unlocated) = (0, 0);
+        let mut credit = |references: References, bytes: u64| match references {
+            References::Part(part)
+                if parts.get_mut(part).is_some_and(|result| {
+                    if let Ok(space) = result {
+                        space.sole += bytes;
+                        true
+                    } else {
+                        false
+                    }
+                }) => {}
+            _ => shared += bytes,
+        };
+        for ((_, key), extent) in batch.shared {
+            if !located(&key) {
+                unlocated += extent.bytes;
             }
+            credit(extent.references, extent.bytes);
         }
-        Ok(AllocationReport { parts, shared })
+        united(batch.ranges, &mut credit);
+        Ok(AllocationReport { parts, shared, unlocated })
     }
 }
 pub(crate) fn vanished(error: &anyhow::Error) -> bool {
@@ -212,9 +286,10 @@ pub(crate) fn directory_allocations(
 mod tests {
     use super::*;
     fn key(id: u64) -> ExtentKey {
+        // Identity keys (address ranges: `overlapping_address_ranges_count_their_union_per_part`).
         #[cfg(target_os = "linux")]
         {
-            ExtentKey::Disk(id)
+            ExtentKey::Unaddressed { dev: 0, ino: id, offset: 0 }
         }
         #[cfg(target_os = "macos")]
         {
@@ -243,6 +318,55 @@ mod tests {
         let spaces =
             report.parts.into_iter().map(|space| space.map(|space| (space.own, space.sole))).collect::<Result<Vec<_>>>()?;
         assert_eq!(spaces, [(10, 0), (20, 40), (5, 70)]);
+        Ok(())
+    }
+    /// FIEMAP ranges of one allocation that overlap count once (round-063 control: a 65,536-byte extent and a clone of
+    /// its interior 32,768 bytes are 65,536 bytes, not 98,304).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overlapping_address_ranges_count_their_union_per_part() -> Result<()> {
+        let parts = (0..2)
+            .map(|index| AllocationPart { path: PathBuf::from(index.to_string()), disappearance: Disappearance::Report })
+            .collect::<Vec<_>>();
+        let measure = |files: &[(usize, AllocationDomain, u64, u64)]| -> Result<(Vec<(u64, u64)>, u64)> {
+            let tally = AllocationTally::new(&parts);
+            for &(part, domain, start, len) in files {
+                let mut batch = AllocationBatch::default();
+                let extents = [(ExtentKey::Disk(start), len)];
+                batch.add(part, domain, &Held { alloc: len, own: 0, exclusive: 0, shared: &extents });
+                tally.accept(part, Ok(batch));
+            }
+            let report = tally.finish()?;
+            let spaces = report.parts.into_iter().map(|s| s.map(|s| (s.own, s.sole))).collect::<Result<Vec<_>>>()?;
+            Ok((spaces, report.shared))
+        };
+        let one = AllocationDomain::device(1);
+        // One part: an extent and a clone of its middle.
+        assert_eq!(measure(&[(0, one, 0, 65536), (0, one, 16384, 32768)])?, (vec![(0, 65536), (0, 0)], 0));
+        // Two parts: part 1 holds the first half of part 0's extent.
+        assert_eq!(measure(&[(0, one, 0, 65536), (1, one, 0, 32768)])?, (vec![(0, 32768), (0, 0)], 32768));
+        // Data without a disk location is counted apart: a snapshot of an inline file reports it again (round 064 review).
+        let tally = AllocationTally::new(&parts);
+        for (part, dev) in [(0, 1), (1, 2)] {
+            let mut batch = AllocationBatch::default();
+            let extents = [(ExtentKey::Unaddressed { dev, ino: 257, offset: 0 }, 4096)];
+            batch.add(part, one, &Held { alloc: 4096, own: 0, exclusive: 0, shared: &extents });
+            tally.accept(part, Ok(batch));
+        }
+        assert_eq!(tally.finish()?.unlocated, 8192);
+        // Compressed data is named by its address but has no disk length: once per address, apart from the ranges.
+        let tally = AllocationTally::new(&parts);
+        for part in [0, 1] {
+            let mut batch = AllocationBatch::default();
+            let extents = [(ExtentKey::Encoded(4096), 65536), (ExtentKey::Disk(0), 8192)];
+            batch.add(part, one, &Held { alloc: 0, own: 0, exclusive: 0, shared: &extents });
+            tally.accept(part, Ok(batch));
+        }
+        let report = tally.finish()?;
+        assert_eq!((report.unlocated, report.shared), (65536, 65536 + 8192));
+        // The same address on two file systems is two extents.
+        let two = AllocationDomain::device(2);
+        assert_eq!(measure(&[(0, one, 0, 4096), (1, two, 0, 4096)])?, (vec![(0, 4096), (0, 4096)], 0));
         Ok(())
     }
     #[test]

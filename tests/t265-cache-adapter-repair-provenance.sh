@@ -40,6 +40,7 @@ eq "the failed install ran its script" repaired "$(cat .repair-ran)"
 no "failed repair leaves output unproven" test -e node_modules/.layr-cache-location
 has "failed repair gives explicit cleanup instructions" 'remove the cache folder' "$out"
 ok "failed repair retains the damage flag" test -e "$damage"
+has "doctor keeps the failed repair with its rollback" "node_modules: Repair with npm: MarkedDamaged, restore Confirmed" "$(l doctor 2>&1)"
 rm .repair-fail .repair-ran
 out=$(l save --overlays --folder node_modules -q 2>&1); rc=$?
 no "a later save refuses unproven failed output" test "$rc" = 0
@@ -52,7 +53,6 @@ out=$(l save --overlays --folder node_modules -q 2>&1); rc=$?
 eq "a save repairs and saves the damaged npm cache" 0 "$rc"
 [ "$rc" = 0 ] || printf '%s\n' "$out"
 has "the real npm repair ran" 'repaired with npm' "$out"
-has "the repaired cache was pruned" 'pruned with npm' "$out"
 eq "npm ci ran its install script" repaired "$(cat .repair-ran)"
 ok "successful repair stamps its actual build location" cmp "$T/provenance" node_modules/.layr-cache-location
 no "successful repair clears the damage" test -e "$damage"
@@ -76,6 +76,42 @@ rm .repair-foreign .repair-ran
 rm -rf node_modules
 ok "explicit cleanup recovers from a conflicting repair" l overlay repair "$(overlay node_modules)"
 ok "a new successful repair can save after cleanup" l save --overlays --folder node_modules -q
+
+# With the hook off a repair runs nothing: the folder stays marked damaged, and no save takes it.
+ok "the owner turns the hook off" l overlay set "$(overlay node_modules)" --prune none
+rm -f .repair-ran
+printf '["node_modules"]\n' > "$damage"
+no "a save of the folder whose repair is off fails" l save --overlays --folder node_modules -q
+ok "a disabled repair keeps the damage mark" test -e "$damage"
+no "it runs no installer" test -e .repair-ran
+ok "it keeps the folder's provenance" cmp "$T/provenance" node_modules/.layr-cache-location
+ok "the owner turns the hook on again" l overlay set "$(overlay node_modules)" --prune auto
+ok "the repair of the same folder saves again" l save --overlays --folder node_modules -q
+no "and clears the mark" test -e "$damage"
+# Without a lockfile no adapter can repair: the mark and the provenance stay, and the same folder repairs once it is back.
+mv package-lock.json "$T/lock-aside"
+rm -f .repair-ran
+printf '["node_modules"]\n' > "$damage"
+no "a save of the folder that no adapter repairs fails" l save --overlays --folder node_modules -q
+ok "a repair with no adapter keeps the damage mark" test -e "$damage"
+ok "and the folder's provenance" cmp "$T/provenance" node_modules/.layr-cache-location
+mv "$T/lock-aside" package-lock.json
+ok "with the lockfile back the same folder repairs and saves" l save --overlays --folder node_modules -q
+no "and the mark goes" test -e "$damage"
+# npm refuses a folder with npm-shrinkwrap.json before any change: the mark and the provenance stay, with the adapter
+# chosen by the folder or named by the overlay, and the same folder repairs once the file is gone.
+for prune in auto npm; do
+    ok "the overlay's prune is $prune" l overlay set "$(overlay node_modules)" --prune $prune
+    touch npm-shrinkwrap.json
+    printf '["node_modules"]\n' > "$damage"
+    no "a save of the folder whose repair ($prune) npm refuses fails" l save --overlays --folder node_modules -q
+    ok "a repair ($prune) with a shrinkwrap file keeps the damage mark" test -e "$damage"
+    ok "and the provenance ($prune)" cmp "$T/provenance" node_modules/.layr-cache-location
+    rm npm-shrinkwrap.json
+    ok "without it the same folder repairs and saves ($prune)" l save --overlays --folder node_modules -q
+    no "and its mark goes ($prune)" test -e "$damage"
+done
+ok "the overlay's prune is auto again" l overlay set "$(overlay node_modules)" --prune auto
 
 rm node_modules/.layr-cache-location .repair-ran
 echo unknown > node_modules/output

@@ -5,6 +5,8 @@ struct Prepared {
     source: PathBuf,
     driver: Arc<dyn PathAdmission>,
     capture: Capture,
+    /// When the capture began (ms): no later write is in it.
+    started: i64,
 }
 
 /// Preparation belongs to a command, including captures it never publishes. Native drivers
@@ -45,35 +47,38 @@ impl CaptureSession {
             return Ok(());
         };
         let key = source_key(source)?;
+        let started = crate::ids::now_ms();
         let result = driver.working(source).and_then(|working| driver.freeze(FreezeSource::Working(&working), location));
         driver.release_unused();
         let capture = result.map_err(|error| operation_error(driver.clone(), error))?;
         if capture.consistency.running() {
             crate::fsutil::mark_unsettled(source);
         }
-        self.prepared.borrow_mut().push(Prepared { source: key, driver, capture });
+        self.prepared.borrow_mut().push(Prepared { source: key, driver, capture, started });
         Ok(())
     }
 
-    pub(crate) fn has_prepared(&self, source: &Path) -> bool {
-        let entries = self.prepared.borrow();
-        if entries.is_empty() {
-            return false;
-        }
-        source_key(source).is_ok_and(|key| entries.iter().any(|entry| entry.source == key))
+    pub(crate) fn snapshot(&self, source: &Path, destination: &Path) -> Result<OwnedCapture> {
+        self.snapshot_since(source, destination).map(|(capture, _)| capture)
     }
 
-    pub(crate) fn snapshot(&self, source: &Path, destination: &Path) -> Result<OwnedCapture> {
+    /// `snapshot` and the time (ms) its capture began, which was before the lock for a prepared one: a write after
+    /// that time may be missing from the capture.
+    pub(crate) fn snapshot_since(&self, source: &Path, destination: &Path) -> Result<(OwnedCapture, i64)> {
+        let fresh = || {
+            let started = crate::ids::now_ms();
+            super::freeze_path_owned(source, destination, CapturePurpose::State).map(|capture| (capture, started))
+        };
         if self.prepared.borrow().is_empty() {
-            return super::freeze_path_owned(source, destination, CapturePurpose::State);
+            return fresh();
         }
         let key = source_key(source)?;
         let prepared = {
             let mut entries = self.prepared.borrow_mut();
             entries.iter().position(|entry| entry.source == key).map(|index| entries.remove(index))
         };
-        let Some(Prepared { driver, capture, .. }) = prepared else {
-            return super::freeze_path_owned(source, destination, CapturePurpose::State);
+        let Some(Prepared { driver, capture, started, .. }) = prepared else {
+            return fresh();
         };
         let consistency = capture.consistency;
         // Register the destination on the original instance. Even a failed location admission
@@ -92,7 +97,7 @@ impl CaptureSession {
         if consistency.running() {
             crate::fsutil::mark_unsettled(source);
         }
-        Ok(OwnedCapture::new(driver, captured))
+        Ok((OwnedCapture::new(driver, captured), started))
     }
 
     pub(crate) fn discard(&self) -> Result<()> {
@@ -155,7 +160,7 @@ mod tests {
             let driver = composition::operation(None, &destination, CapturePurpose::State)?;
             let capture = driver.freeze(FreezeSource::Reader(&source), driver.location(&destination)?)?;
             leases.push(capture.tree.clone());
-            session.prepared.borrow_mut().push(Prepared { source: destination, driver, capture });
+            session.prepared.borrow_mut().push(Prepared { source: destination, driver, capture, started: 0 });
         }
         let error = session.discard().expect_err("live readers must retain both preparations");
         assert!(session.prepared.borrow().is_empty());

@@ -108,8 +108,15 @@ impl Source for ReaderSource<'_> {
         bases: &[Id],
         judge: bool,
     ) -> Result<(Id, u64)> {
-        let mut reader = self.0.open_file(&RelPath::new(relative)?)?;
-        store.put_reader_with(&mut reader, temperature, bases, judge)
+        let path = RelPath::new(relative)?;
+        if temperature == Temperature::Hot {
+            // A file on disk with the content (a native snapshot's file, a hot blob): the blob is a clone of it.
+            if let Some(clone) = self.0.file_clone(&path)? {
+                return store.put_hot_file(&clone.file, &|file| Ok((clone.check)(file)?));
+            }
+            return store.put_hot_reader(&mut self.0.open_file(&path)?);
+        }
+        store.put_reader_with(&mut self.0.open_file(&path)?, temperature, bases, judge)
     }
 }
 

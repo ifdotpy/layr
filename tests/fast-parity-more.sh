@@ -13,8 +13,8 @@ L=$LAYR
 work=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/layr-fast-parity2.XXXXXX")" && pwd -P)
 pp=fastparity2-$(date +%s)-$$
 src=$work/source; mkdir -p $src/src
-printf 'target regenerable\n' > $src/.layrattributes
-printf 'target/\n.layr-retest/\nCargo.lock\n' > $src/.gitignore
+printf 'target regenerable\ncache-out regenerable\n' > $src/.layrattributes
+printf 'target/\ncache-out/\n.layr-retest/\nCargo.lock\n' > $src/.gitignore
 printf '[package]\nname = "parity"\nversion = "0.1.0"\nedition = "2021"\n' > $src/Cargo.toml
 printf 'pub fn one() -> u8 { 1 }\n#[test]\nfn one_is_one() { assert_eq!(one(), 1) }\n' > $src/src/lib.rs
 # A project for each kind: remotes, the queue and pushes are of the project.
@@ -53,32 +53,32 @@ for kind in classic fast; do
   t "diff after gc" $L diff r1
   $L save -aqm gc
   # Cache overlays.
-  mkdir -p target/debug; echo bin1 > target/debug/x
+  mkdir -p cache-out/debug; echo bin1 > cache-out/debug/x
   t "save --overlays" $L save --overlays
   t "overlay list" sh -c "$L overlay list | cut -f1,2,6,7"
   t "status with a cache" $L status --porcelain
-  t "cache content" cat target/debug/x
+  t "cache content" cat cache-out/debug/x
   t "line new from it" $L line new c-$n -q
-  t "child c has the cache" cat ../c-$n/target/debug/x
+  t "child c has the cache" cat ../c-$n/cache-out/debug/x
   t "line new f from it" $L line new f-$n --fast -q
-  t "child f has the cache" cat ../f-$n/target/debug/x
+  t "child f has the cache" cat ../f-$n/cache-out/debug/x
   # A removed cache folder: layr makes it again (cold) before a tool writes in it (a plain folder
   # that a tool makes at a cache path is refused while a build may run in it).
-  rm -rf target; $L status >/dev/null 2>&1; $L save --overlays -q >/dev/null 2>&1
-  mkdir -p target/debug; echo bin2 > target/debug/y
+  rm -rf cache-out; $L status >/dev/null 2>&1; $L save --overlays -q >/dev/null 2>&1
+  mkdir -p cache-out/debug; echo bin2 > cache-out/debug/y
   t "save --overlays after rm" $L save --overlays
-  t "cache after rm" ls target/debug
+  t "cache after rm" ls cache-out/debug
   t "status after rm" $L status --porcelain
-  (cd ../c-$n && echo bin3 > target/debug/z && $L save --overlays -q)
+  (cd ../c-$n && echo bin3 > cache-out/debug/z && $L save --overlays -q)
   # A moved cache folder keeps its files; a new one at the old place starts empty.
-  mv target target-old; $L save --overlays -q >/dev/null 2>&1; mkdir -p target/debug; echo bin4 > target/debug/w
+  mv cache-out cache-out-old; $L save --overlays -q >/dev/null 2>&1; mkdir -p cache-out/debug; echo bin4 > cache-out/debug/w
   t "save --overlays after mv" $L save --overlays
-  t "moved cache keeps its files" ls target-old/debug
-  t "new cache at the old place" ls target/debug
-  rm -rf target-old
+  t "moved cache keeps its files" ls cache-out-old/debug
+  t "new cache at the old place" ls cache-out/debug
+  rm -rf cache-out-old
   t "merge brings caches" $L merge c-$n -m caches
   t "moved caches left" sh -c "ls -A $LAYR_ROOT/projects/$p/lines/.caches/*/.moved 2>/dev/null | wc -l | tr -d ' '"
-  t "cache after merge" ls target/debug
+  t "cache after merge" ls cache-out/debug
   t "line delete children" $L line delete -D c-$n f-$n
   # Checks.
   $L config --local checks.runner true >/dev/null

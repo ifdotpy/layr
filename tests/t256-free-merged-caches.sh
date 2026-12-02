@@ -42,12 +42,13 @@ work done
 state=$(cache_dir done)
 eq "the cache state of done is kept" 0 "$(freed "$state")"
 out=$(l merge done 2>&1)
-has "the merge takes the cache" "Merged cache target" "$out"
+has "the merge takes the cache" "Took cache target" "$out"
 has "the merge frees the caches of the merged line" "Freed the caches of merged line 'done'" "$out"
 eq "main has the cache of done" bin-done "$(cat target/debug/x)"
 no "the cache folder of done is gone" test -e $P/done/target
-no "the cache state of done is gone" test -e "$state"
-eq "and freed" 1 "$(freed "$state")"
+# main took that state whole: it is main's cache now, so it stays.
+eq "the cache state of done is main's cache now" "$state" "$(cache_dir main)"
+eq "and kept" 0 "$(freed "$state")"
 has "done shows no saved cache" "not saved" "$(cd $P/done && l overlay list 2>&1)"
 eq "done keeps its files" done "$(cat $P/done/done.txt)"
 ok "fsck passes after the free" l fsck
@@ -65,8 +66,8 @@ cd $P/main
 out=$(l merge --squash sq -m "squash sq" 2>&1)
 has "a squash merge frees the caches of the line" "Freed the caches of merged line 'sq'" "$out"
 no "the cache folder of sq is gone" test -e $P/sq/target
-no "the cache state that the head of sq names is gone" test -e "$state"
-eq "and freed" 1 "$(freed "$state")"
+eq "the cache state that the head of sq names is main's cache now" "$state" "$(cache_dir main)"
+eq "and kept" 0 "$(freed "$state")"
 
 # 2b. A line whose saves add up to no change has no work in main: its caches stay.
 work noop
@@ -102,5 +103,25 @@ out=$(l merge main 2>&1)
 no "a merge of main into a work line frees nothing" grep -q "Freed" <<<"$out"
 ok "main keeps its cache folder" test -f $P/main/target/debug/x
 ok "the work line keeps its cache folder" test -f $P/open/target/debug/x
+
+# 6. A build that holds a profile's cargo lock keeps the caches, also in a folder that is no cargo `target` beside a
+#    Cargo.toml (this project has none): every adapter's lock check runs. The holder reads the lock from outside.
+l line new locked main >/dev/null
+cd $P/locked
+echo locked > locked.txt; l add locked.txt; l save -m "locked work" -q
+clear_cache_output target; mkdir -p target/debug; echo bin-locked > target/debug/x; : > target/debug/.cargo-lock
+l save --overlays -q
+cd $P/main
+python3 -c 'import fcntl, sys, time
+f = open(sys.argv[1]); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[2], "w").close(); time.sleep(120)' \
+    $P/locked/target/debug/.cargo-lock $T/locked-ready &
+holder=$!
+for _ in $(seq 1 100); do [ -e $T/locked-ready ] && break; sleep 0.1; done
+ok "the holder has the build lock" test -e $T/locked-ready
+out=$(l merge locked 2>&1); rc=$?
+kill $holder 2>/dev/null; wait $holder 2>/dev/null
+eq "the merge of the locked line succeeds" 0 "$rc"
+no "a line whose cache build lock is held is not freed" grep -q "Freed the caches of merged line 'locked'" <<<"$out"
+eq "its cache folder stays" bin-locked "$(cat $P/locked/target/debug/x)"
 
 finish

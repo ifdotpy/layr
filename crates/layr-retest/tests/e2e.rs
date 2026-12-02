@@ -819,53 +819,22 @@ fn sweep_workspace(dir: &Path, sweep: &str) {
     std::fs::write(dir.join("app/src/main.rs"), "fn main() {\n    println!(\"{}\", lib_a::a());\n}\n").unwrap();
 }
 
-/// Finalized incremental sessions of each incremental folder of a profile folder (`s-*`, not a lock or a working folder).
-fn sessions_per_folder(debug: &Path) -> BTreeMap<String, usize> {
-    entries(debug, "incremental")
-        .into_iter()
-        .map(|f| {
-            let n = entries(&debug.join("incremental"), &f)
-                .into_iter()
-                .filter(|e| e.starts_with("s-") && !e.ends_with(".lock") && !e.ends_with("-working"))
-                .count();
-            (f, n)
-        })
-        .collect()
-}
-
-/// Hard-link counts and inode numbers of the files under `dir`, for a failure message.
-fn link_table(dir: &Path) -> String {
-    use std::os::unix::fs::MetadataExt;
-    let mut out = Vec::new();
-    let mut todo = vec![dir.to_path_buf()];
-    while let Some(d) = todo.pop() {
-        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                todo.push(p);
-            } else if let Ok(m) = p.metadata() {
-                out.push(format!(
-                    "{} ino={} nlink={} mtime={}",
-                    p.strip_prefix(dir).unwrap_or(&p).display(),
-                    m.ino(),
-                    m.nlink(),
-                    m.mtime()
-                ));
-            }
-        }
-    }
-    out.sort();
-    out.join("\n")
-}
-
 /// Names of the entries of `dir/sub`.
 fn output_paths(profile: &Path) -> Vec<PathBuf> {
-    layr_cache::cargo::layout::Layout::output_dirs(profile).into_iter().flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())).collect()
+    layr_cache::retest::Layout::output_dirs(profile)
+        .into_iter()
+        .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()))
+        .collect()
 }
 
 fn entries(dir: &Path, sub: &str) -> BTreeSet<String> {
     if sub == ".fingerprint" {
-        return layr_cache::cargo::layout::Layout::units(dir).into_iter().filter(|u| u.fingerprint.is_dir()).map(|u| format!("{}-{}", u.name, u.hash)).collect();
+        return layr_cache::retest::Layout::units(dir)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|u| u.fingerprint.is_dir())
+            .map(|u| format!("{}-{}", u.name, u.hash))
+            .collect();
     }
     if sub == "deps" {
         return output_paths(dir).into_iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
@@ -875,38 +844,23 @@ fn entries(dir: &Path, sub: &str) -> BTreeSet<String> {
 
 /// Cargo hashes of the entries of `dir/sub`: the text after the last `-` of the name before its first `.`.
 fn hashes(dir: &Path) -> BTreeSet<String> {
-    use layr_cache::cargo::layout::{Layout, Unit};
+    use layr_cache::retest::{Layout, Unit};
     let mut hashes = BTreeSet::new();
-    for Unit { hash, outputs, layout, .. } in Layout::units(dir) {
+    for Unit { hash, outputs, layout, .. } in Layout::units(dir).unwrap_or_default() {
         for entry in std::fs::read_dir(outputs).into_iter().flatten().flatten() {
-            if !entry.file_type().is_ok_and(|kind| kind.is_file()) { continue }
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             if layout == Layout::UnitDirectories {
                 hashes.insert(hash.clone());
-            } else if let Some(hash) = layr_cache::sweep::unit_hash(name) {
+            } else if let Some(hash) = layr_cache::retest::unit_hash(name) {
                 hashes.insert(hash.to_string());
             }
         }
     }
     hashes
-}
-
-/// The build ids of the object files of each unit in `dir/deps`: `<name>-<hash>.<cgu>.<build>.rcgu.o`.
-fn object_builds(dir: &Path) -> std::collections::BTreeMap<String, BTreeSet<String>> {
-    let mut out: std::collections::BTreeMap<String, BTreeSet<String>> = Default::default();
-    for n in entries(dir, "deps").into_iter().filter(|n| n.ends_with(".rcgu.o")) {
-        let parts: Vec<&str> = n.split('.').collect();
-        let hash = hash_of(parts[0]);
-        // `<crate>-<hash>.<cgu>.<build>.rcgu.o` or `<crate>-<hash>.<crate>.<id>-cgu.<n>.rcgu.o`.
-        let build = if parts.len() == 5 { parts[2].to_string() } else { parts[2].trim_end_matches("-cgu").to_string() };
-        out.entry(hash).or_default().insert(build);
-    }
-    out
-}
-
-fn hash_of(name: &str) -> String {
-    name.rsplit_once('-').unwrap().1.to_string()
 }
 
 /// Runs cargo in `dir` and returns its stderr, where cargo writes `Compiling` lines.
@@ -919,6 +873,72 @@ fn sweep_cmd(dir: &Path, args: &[&str]) -> String {
     all.extend_from_slice(args);
     let (_, err) = sh(dir, &dir.join("unused-store"), "layr", &all);
     err
+}
+
+/// A `sweep` entry with a `target_dir` in a profile's `incremental` folder: `layr retest sweep` does not build it, and
+/// keeps it whole (its next build compiles nothing).
+#[test]
+fn sweep_keeps_the_target_folder_of_an_entry_that_it_does_not_build() -> std::io::Result<()> {
+    let rustc = sh(&std::env::temp_dir(), &std::env::temp_dir().join("unused-store"), "rustc", &["-vV"]).0;
+    let host = rustc.lines().find_map(|line| line.strip_prefix("host: ")).unwrap_or_default().to_owned();
+    // In a profile's `incremental` folder; and as a target folder that a cross build's profile shares.
+    for (other, sweep, builds) in [
+        ("debug/incremental/other-build", "[\"build\"]".to_owned(), vec![vec!["build"]]),
+        (
+            host.as_str(),
+            format!("[\"build\", \"-p\", \"lib-a\"], [\"build\", \"-p\", \"lib-a\", \"--target\", \"{host}\"]"),
+            vec![vec!["build", "-p", "lib-a"], vec!["build", "-p", "lib-a", "--target", &host]],
+        ),
+    ] {
+        let ws = std::env::temp_dir().canonicalize()?.join(format!("layr-retest-sweep-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        sweep_workspace(&ws, &format!("sweep = [{sweep}, {{ target_dir = \"{other}\", args = [\"build\", \"-p\", \"app\"] }}]"));
+        for build in &builds {
+            cargo(&ws, build);
+        }
+        let own = ["build", "-p", "app", "--target-dir", &format!("target/{other}")];
+        assert!(!cargo(&ws, &own).contains("error"), "{other}");
+        let err = sweep_cmd(&ws, &[]);
+        assert!(err.contains("swept"), "{other}: {err}");
+        let err = cargo(&ws, &own);
+        assert!(!err.contains("Compiling"), "{other}: {err}");
+        std::fs::remove_dir_all(ws)?;
+    }
+    Ok(())
+}
+
+/// A sweep whose commands build only for a target triple sweeps that triple's profile; a target folder that cannot be
+/// read skips the sweep with its reason, never silently.
+#[test]
+fn sweep_of_a_cross_build_only_and_of_a_target_that_cannot_be_read() -> std::io::Result<()> {
+    let rustc = sh(&std::env::temp_dir(), &std::env::temp_dir().join("unused-store"), "rustc", &["-vV"]).0;
+    let host = rustc.lines().find_map(|line| line.strip_prefix("host: ")).unwrap_or_default().to_owned();
+    let ws = std::env::temp_dir().canonicalize()?.join(format!("layr-retest-sweep-cross-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    sweep_workspace(&ws, &format!("sweep = [[\"build\", \"-p\", \"lib-a\", \"--target\", \"{host}\"]]"));
+    cargo(&ws, &["build", "-p", "lib-a", "--target", &host]);
+    cargo(&ws, &["build", "-p", "app", "--target", &host]);
+    let extra = ws.join(format!("target/{host}/debug/app"));
+    assert!(extra.is_file(), "{}", extra.display());
+    let err = sweep_cmd(&ws, &[]);
+    assert!(err.contains("swept") && !extra.exists(), "the extra output of the cross profile goes: {err}");
+    std::fs::set_permissions(ws.join("target"), std::os::unix::fs::PermissionsExt::from_mode(0o000))?;
+    let out = Command::new("layr").args(["retest", "sweep"]).current_dir(&ws).output();
+    std::fs::set_permissions(ws.join("target"), std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    let out = out?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("sweep skipped"), "{err}");
+    // A target folder that cannot be looked up (a link below a folder that cannot be searched).
+    std::fs::create_dir(ws.join("locked"))?;
+    std::fs::rename(ws.join("target"), ws.join("locked/target"))?;
+    std::os::unix::fs::symlink("locked/target", ws.join("target"))?;
+    std::fs::set_permissions(ws.join("locked"), std::os::unix::fs::PermissionsExt::from_mode(0o000))?;
+    let out = Command::new("layr").args(["retest", "sweep"]).current_dir(&ws).output();
+    std::fs::set_permissions(ws.join("locked"), std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    let out = out?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("sweep skipped"), "a target that cannot be looked up: {err}");
+    std::fs::remove_dir_all(ws)
 }
 
 /// Standard build, a build with a feature the standard command does not use, a changed function, then
@@ -952,10 +972,11 @@ fn sweep_removes_the_units_that_no_standard_command_uses() {
     assert!(err.contains("would free"), "{err}");
     assert_eq!(entries(&debug, "deps"), before);
 
-    // Exercise stale object cleanup even when rustc has already removed its previous session.
-    let unit = layr_cache::cargo::layout::Layout::units(&debug).into_iter()
-        .find(|u| u.layout == layr_cache::cargo::layout::Layout::UnitDirectories
-            && units.contains(&format!("{}-{}", u.name, u.hash)))
+    // Object files of a live unit stay with it, the old build's too: no object or session matching (2026-11-27).
+    let unit = layr_cache::retest::Layout::units(&debug)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|u| u.layout == layr_cache::retest::Layout::UnitDirectories && units.contains(&format!("{}-{}", u.name, u.hash)))
         .expect("a live Cargo unit");
     let old = unit.outputs.join(format!("fixture-{}.a.old.rcgu.o", unit.hash));
     let new = unit.outputs.join(format!("fixture-{}.a.new.rcgu.o", unit.hash));
@@ -965,13 +986,9 @@ fn sweep_removes_the_units_that_no_standard_command_uses() {
 
     let err = sweep_cmd(&ws, &[]);
     assert!(err.contains("swept"), "{err}");
-    assert!(!old.exists() && new.exists());
+    assert!(old.exists() && new.exists());
     assert_eq!(entries(&debug, ".fingerprint"), units, "a non-live unit stays");
     assert_eq!(hashes(&debug), outputs, "a unit of the feature build stays, or a live unit lost its newest files");
-    // The one exception: a live unit keeps only the object files of its newest build.
-    let builds = object_builds(&debug);
-    assert!(builds.values().all(|b| b.len() == 1), "{builds:?}");
-    assert!(sessions_per_folder(&debug).values().all(|n| *n <= 1), "{:?}", sessions_per_folder(&debug));
 
     let err = cargo(&ws, &build);
     assert!(!err.contains("Compiling"), "the next build compiled:\n{err}");
@@ -1042,9 +1059,7 @@ fn sweep_sweeps_a_release_only_target() {
     assert!(err.contains("swept"), "the release folder was not swept:\n{err}");
     assert_eq!(entries(&release, ".fingerprint"), units, "a non-live unit stays");
     assert_eq!(hashes(&release), outputs, "a unit of the feature build stays, or a live unit lost its newest files");
-    assert_eq!(entries(&release, "incremental"), inc, "the incremental data of a live unit was removed");
-    let builds = object_builds(&release);
-    assert!(builds.values().all(|b| b.len() == 1), "{builds:?}");
+    assert!(inc.is_subset(&entries(&release, "incremental")), "the incremental data of a live unit was removed");
 
     let err = cargo_in(&ws, &target, &env, &build);
     assert!(!err.contains("Compiling"), "the next build compiled:\n{err}");
@@ -1422,12 +1437,6 @@ fn sweep_leaves_only_the_outputs_that_the_standard_command_names() {
             assert!(ok, "{} stays but no listed unit needs it", p.display());
         }
     }
-    // Every incremental folder that stays keeps one finalized session.
-    for e in std::fs::read_dir(debug.join("incremental")).unwrap().flatten() {
-        let sessions = entries(&e.path(), "").into_iter().filter(|n| n.starts_with("s-") && !n.ends_with(".lock")).count();
-        assert_eq!(sessions, 1, "{:?}", e.path());
-    }
-
     let err = cargo(&ws, &build);
     assert!(!err.contains("Compiling"), "the next build compiled:\n{err}");
     let err = sweep_cmd(&ws, &["--dry-run"]);
@@ -1480,19 +1489,7 @@ fn sweep_keeps_the_incremental_folder_of_a_dylib_dev_dependency() {
 
     let err = sweep_cmd(&ws, &[]);
     assert!(err.contains("swept target, freed"), "{err}");
-    assert_eq!(
-        dy_folders(),
-        live,
-        "the sweep removed or kept the wrong incremental folder of a dylib unit\n{err}\ndeps: {:?}\nincremental: {:?}\n--- debug links:\n{}\n--- incremental links:\n{}",
-        entries(&debug, "deps"),
-        entries(&debug, "incremental"),
-        link_table(&debug.join("deps")).lines().chain(link_table(&debug).lines().filter(|l| !l.contains('/'))).collect::<Vec<_>>().join("\n"),
-        link_table(&debug.join("incremental"))
-    );
-    for f in &live {
-        let session = entries(&debug.join("incremental").join(f), "");
-        assert_eq!(session.iter().filter(|n| n.starts_with("s-") && !n.ends_with(".lock")).count(), 1, "{session:?}");
-    }
+    assert!(live.is_subset(&dy_folders()), "the sweep removed an incremental folder of a live dylib unit\n{err}\nlive: {live:?}\nleft: {:?}", dy_folders());
 
     let err = cargo(&ws, &build);
     assert!(!err.contains("Compiling"), "the next build compiled:\n{err}");

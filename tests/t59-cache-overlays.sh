@@ -75,13 +75,13 @@ eq "gc drops the cache of a deleted line" 3 "$(states $TG)"
 ok "gc removes the overlay work folder of a dead process" test ! -e $W/01a1c1cc-17e2-7512-9e71-ceeaf1120e65.2000000000
 ok "gc keeps the overlay work folder of a live process" test -d $W/01a1c1cc-17e2-7512-9e71-ceeaf1120e66.$$
 
-# 5. merge of a line unions its cache into the target.
+# 5. merge of a line takes its cache into the target (section 5).
 cd $P/warm
 echo w > target/debug/w
 l save --overlays -q
 cd $P/main
 out=$(LAYR_TRACE=1 l merge warm 2>&1)
-has "the merge brings the cache" "Merged cache target" "$out"
+has "the merge brings the cache" "Took cache target" "$out"
 # Check the merge interval itself: provenance preparation may open the overlay earlier too.
 locks=$(printf '%s\n' "$out" | awk '
   /store lock taken: p$/ {p = 1; if (merging) bad = 1}
@@ -151,7 +151,7 @@ l save -a -m "pm code" -q
 l save --overlays -q
 cd $P/main
 out=$(l merge pm 2>&1)
-has "a merge whose check passed carries the cache" "Merged cache target" "$out"
+has "a merge whose check passed carries the cache" "Took cache target" "$out"
 ok "main has the file" test -e target/debug/pm1
 l protect main --check unit --approvals 1 --no-expect >/dev/null
 cd $P/pm

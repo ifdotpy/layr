@@ -1343,10 +1343,8 @@ fn commit_state(ctx: &Ctx, args: &[String]) -> Result<i32> {
     if (a.has("-a") || a.has("-A") || virtual_save) && !stacked {
         add(ctx, &[if virtual_save || a.has("-A") { "-A" } else { "-u" }.to_string()])?;
     }
-    // Cache folders become layers, and their copies are made, before the lock (rule 90).
     if !stacked {
         h.repo.restore_caches(&line)?;
-        h.repo.prepare_named_cache_parts(&line)?;
     }
     let nothing = |h: &Here, line: &Line| -> Result<i32> {
         if json {
@@ -1378,6 +1376,9 @@ fn commit_state(ctx: &Ctx, args: &[String]) -> Result<i32> {
     if prepared.as_ref().is_some_and(|np| np.checks.is_none()) {
         return nothing(&h, &line);
     }
+    // Cache folders become layers, get their receipts, and their copies are made, before the lock (rule 90), and
+    // only for a save that captures them.
+    let prepared_caches = if stacked { Ok(Default::default()) } else { h.repo.prepare_named_cache_parts(&line)? };
     {
         let _ready = crate::trace::span("prepared named save ready");
     }
@@ -1421,7 +1422,7 @@ fn commit_state(ctx: &Ctx, args: &[String]) -> Result<i32> {
     }
     // The part of each build-output overlay (docs/overlays.md, section 1a, slice 6): a folder that
     // changed gets a new part saved with this state; the state names the parts.
-    for (overlay, part) in h.repo.save_named_cache_parts(&lock, ctx, &line, &state.id) {
+    for (overlay, part) in h.repo.save_named_cache_parts(&lock, ctx, &line, &state.id, &prepared_caches) {
         state.parts.entry(overlay).or_insert(part);
     }
     // `named_checks` checked the conflicts and the secrets of this content.

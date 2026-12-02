@@ -52,11 +52,20 @@ owner_toolchain_env() {
     fi
 }
 
-# owner_cargo <user>: on a root run, the machine's cargo for a test owner, in the owner's ~/.cargo/bin
+# release_cargo: on a pre-release cargo, a shim that names its release number first on PATH (tests/release-cargo.sh).
+release_cargo() {
+    local dir
+    dir=$("$(dirname "${BASH_SOURCE[0]}")/release-cargo.sh" "$T/release-cargo") || return 1
+    [ -z "$dir" ] || export PATH="$dir:$PATH"
+}
+
+# owner_cargo <user>: on a root run, the machine's cargo and rustc for a test owner, in their ~/.cargo/bin
 # (on the PATH of its cache hooks). The same content for every test, written atomically and kept, so
 # tests that run at once share it.
 owner_cargo() {
     local user=$1 home real
+    # Keep an invoking user's Rustup proxies and default toolchain intact.
+    [ "$user" != "${SUDO_USER:-}" ] || return 0
     home=$(getent passwd "$user" | cut -d: -f6)
     real=$(rustup which cargo 2>/dev/null || command -v cargo || true)
     [ -n "$home" ] && [ -n "$real" ] || { echo "FATAL: no cargo for test owner $user" >&2; exit 1; }
@@ -65,6 +74,8 @@ owner_cargo() {
         "$(dirname "$real")" "$home/.cargo" "$real" > "$home/.cargo/bin/cargo.$$"
     chmod 755 "$home/.cargo/bin/cargo.$$"
     mv -f "$home/.cargo/bin/cargo.$$" "$home/.cargo/bin/cargo"
+    ln -sf "$(dirname "$real")/rustc" "$home/.cargo/bin/rustc.$$"
+    mv -f "$home/.cargo/bin/rustc.$$" "$home/.cargo/bin/rustc"
 }
 # Inside a macOS check sandbox (tools/checks/apfs.sh): the executor sets LAYR_CHECK_TMPDIR.
 in_check_sandbox() { [ -n "${LAYR_CHECK_TMPDIR:-}" ]; }

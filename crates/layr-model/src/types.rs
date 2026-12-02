@@ -1,7 +1,7 @@
 //! Records of the operation log and the objects they describe.
 
-use serde::{Deserialize, Serialize};
 pub use crate::transitions::*;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -89,6 +89,10 @@ pub struct StateRec {
     /// does not take a cache names the parts that differ. Empty: saved by an older layr.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub cache_key_parts: std::collections::BTreeMap<String, String>,
+    /// The tools that the probes of the saving line named (`layr_types::Tools`): the writer that the gates of private
+    /// cache operations check. Not part of the key. Empty: unknown (an older layr, or no probe).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cache_tools: layr_types::Tools,
     /// The part of this state on each overlay (docs/overlays.md, section 1a): the overlay name to
     /// the id of its state in the overlay store `<project>%<overlay>`. The base part is the state
     /// itself. Empty: a state without overlays, or one saved before parts (its overlay lines hold

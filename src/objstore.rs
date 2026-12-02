@@ -6,7 +6,7 @@ use crate::linepaths::LineFolders;
 use crate::repo::Repo;
 use crate::store::Project;
 use anyhow::{Context, Result};
-use layr_objects::{Id, Keying, Node, StateRef, Store};
+use layr_objects::{Id, Ingest, Keying, Node, StateRef, Store};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -167,6 +167,12 @@ pub fn build_state(repo: &Repo, state: &str) -> Result<bool> {
     crate::repo::MATERIALIZATIONS.with(|n| n.set(n.get() + 1));
     let captured = crate::fs::freeze_source(&source, &repo.p.state_path(state))
         .with_context(|| format!("cannot build state {} from the object store", crate::ids::short(state)))?;
+    publish_built(repo, state, captured)
+}
+
+/// Publishes the state folder `captured` that a build from the objects made for `state`: its native copy is queued, and
+/// its record says it is present.
+fn publish_built(repo: &Repo, state: &str, captured: crate::fs::OwnedCapture) -> Result<bool> {
     if let Err(error) = queue_native(&repo.p, state) {
         return Err(captured.abort(error));
     }
@@ -223,21 +229,9 @@ pub fn build_state_near(repo: &Repo, state: &str, near: &str) -> Result<bool> {
         crate::fs::freeze_path_owned(&work, &repo.p.state_path(state), crate::fs::CapturePurpose::State)
     })();
     let _ = crate::fs::remove(&work);
-    let captured = built.with_context(|| {
-        format!("cannot build state {} from state {}", crate::ids::short(state), crate::ids::short(near))
-    })?;
-    if let Err(error) = queue_native(&repo.p, state) {
-        return Err(captured.abort(error));
-    }
-    match repo.p.lock_or_borrow()?.write(|tx| tx.set_present(state, true)) {
-        Ok(()) => captured.release(),
-        Err(crate::db::CommitResolution::NotCommitted(error)) => return Err(captured.abort(error)),
-        Err(error) => {
-            captured.release();
-            return Err(error.into());
-        }
-    }
-    Ok(true)
+    let captured = built
+        .with_context(|| format!("cannot build state {} from state {}", crate::ids::short(state), crate::ids::short(near)))?;
+    publish_built(repo, state, captured)
 }
 
 /// The entry at `path` ("" is the root) of a tree, read from the objects (`layr show`).
@@ -345,12 +339,6 @@ impl Compared {
             return Ok(false);
         }
         let store = open(p)?;
-        let options = layr_objects::WriteOptions {
-            temperature: layr_objects::Temperature::Hot,
-            previous: None,
-            exclude: Vec::new(),
-            similar: false,
-        };
         let _trace = crate::trace::span("write checked objects");
         let written = layr_objects::write::write_changed_with_dirty_from(
             &store,
@@ -358,15 +346,15 @@ impl Compared {
             &layr_objects::write::Base { tree: refs.tree, times: refs.times },
             &changed,
             &dirty,
-            &options,
+            &HOT_STATE_WRITE,
         )?;
-        describe_write(state, &written)?;
+        describe_write(&store, state, &written)?;
         Ok(true)
     }
 }
 
 fn attach(p: &Project, store: &Store, state: &mut crate::model::StateRec, written: layr_objects::WriteReport) -> Result<()> {
-    let refs = describe_write(state, &written)?;
+    let refs = describe_write(store, state, &written)?;
     store.set_state(&state.id, &refs)?;
     if !p.is_overlay() || state.cache_of.is_some() {
         queue_native(p, &state.id)?;
@@ -374,8 +362,40 @@ fn attach(p: &Project, store: &Store, state: &mut crate::model::StateRec, writte
     Ok(())
 }
 
-fn describe_write(state: &mut crate::model::StateRec, written: &layr_objects::WriteReport) -> Result<StateRef> {
+thread_local! {
+    /// The ways other than a clone in which the new blobs of each cache state that this thread wrote got their bytes
+    /// (`Store::take_copied`), until the save of the state journals them (`copied`).
+    static COPIED: std::cell::RefCell<Vec<(String, Vec<Ingest>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The ways other than a clone in which the new blobs of the cache state `id` got their bytes; asked once.
+pub(crate) fn copied(id: &str) -> Vec<Ingest> {
+    COPIED.with(|c| {
+        let mut c = c.borrow_mut();
+        c.iter().position(|(state, _)| state == id).map(|i| c.swap_remove(i).1).unwrap_or_default()
+    })
+}
+
+/// Start of a command: no state is written yet.
+pub(crate) fn clear_copied() {
+    COPIED.with(|c| c.borrow_mut().clear());
+}
+
+fn describe_write(store: &Store, state: &mut crate::model::StateRec, written: &layr_objects::WriteReport) -> Result<StateRef> {
     trace_write(state, written);
+    let copied = store.take_copied();
+    // A blob copied across file systems takes its bytes twice on disk, and doctor's file-system check cannot see it.
+    // A file system that cannot clone at all is doctor's `core.no-reflink`.
+    if copied.contains(&Ingest::Made(layr_objects::fsx::Made::Copy(layr_objects::fsx::Fallback::CrossDevice))) {
+        eprintln!(
+            "warning: objects: state {} is on another file system than the object store {}: its new blobs are byte copies",
+            crate::ids::short(&state.id),
+            store.root().display()
+        );
+    }
+    if state.cache_of.is_some() && !copied.is_empty() {
+        COPIED.with(|c| c.borrow_mut().push((state.id.clone(), copied)));
+    }
     let refs = StateRef {
         tree: written.tree.context("object write gave no tree")?,
         times: written.times.context("object write gave no times")?,
@@ -429,8 +449,7 @@ pub(crate) fn record_initial_state(p: &crate::store::LockedProject<'_>, state: &
     let temp = crate::repo::Temp::directory(p.work_dir().join(crate::store::temp_name()), 0o700)?;
     let private = temp.path.join("objects");
     std::fs::create_dir(&private)?;
-    let (_leased, mut written) =
-        Store::write_private_tree(&private, Keying::Plain, &SnapshotSource(&source), &HOT_STATE_WRITE)?;
+    let (leased, mut written) = Store::write_private_tree(&private, Keying::Plain, &SnapshotSource(&source), &HOT_STATE_WRITE)?;
     written.mode = layr_objects::write::WriteMode::Full { reason: layr_objects::write::FullReason::NoCheckedDelta };
 
     // The filesystem flush covered all files and internal directory entries. Persist the new
@@ -442,7 +461,7 @@ pub(crate) fn record_initial_state(p: &crate::store::LockedProject<'_>, state: &
     }
     File::open(&temp.path)?.sync_all()?;
     File::open(&meta)?.sync_all()?;
-    describe_write(state, &written)?;
+    describe_write(&leased, state, &written)?;
     install_prepared(p, state)
 }
 
@@ -483,12 +502,6 @@ pub(crate) fn prepare_state(repo: &Repo, state: &mut crate::model::StateRec, sou
         return Ok(());
     }
     let store = open(&repo.p)?;
-    let options = layr_objects::WriteOptions {
-        temperature: layr_objects::Temperature::Hot,
-        previous: None,
-        exclude: Vec::new(),
-        similar: false,
-    };
     // Input pins prevent native retirement while the incremental writer reads the parent.
     let incremental = state_write_base(&repo.p, &store, &state.id, state.parents.first().map(String::as_str), source)?;
     let source = SnapshotSource(source);
@@ -498,11 +511,11 @@ pub(crate) fn prepare_state(repo: &Repo, state: &mut crate::model::StateRec, sou
             &source,
             &layr_objects::write::Base { tree: refs.tree, times: refs.times },
             &paths,
-            &options,
+            &HOT_STATE_WRITE,
         )?,
-        None => layr_objects::write::write_tree_from(&store, &source, &options)?,
+        None => layr_objects::write::write_tree_from(&store, &source, &HOT_STATE_WRITE)?,
     };
-    describe_write(state, &written)?;
+    describe_write(&store, state, &written)?;
     Ok(())
 }
 
@@ -612,31 +625,6 @@ fn state_write_base(
     changed_write_base(refs, &parent, source)
 }
 
-/// The objects of the native tree `dst`, written for the paths that differ from `parent` (a
-/// read-only subvolume whose content has the objects `refs`).
-pub fn changed_objects(store: &Store, refs: StateRef, parent: &std::path::Path, dst: &std::path::Path) -> Result<StateRef> {
-    let parent = crate::repo::snap(parent);
-    let source = crate::repo::snap(dst);
-    let (base, paths) = changed_write_base(refs, &parent, &source)?.context("no incremental base")?;
-    let options = layr_objects::WriteOptions {
-        temperature: layr_objects::Temperature::Hot,
-        previous: None,
-        exclude: Vec::new(),
-        similar: false,
-    };
-    let written = layr_objects::write::write_changed_from(
-        store,
-        &SnapshotSource(&source),
-        &layr_objects::write::Base { tree: base.tree, times: base.times },
-        &paths,
-        &options,
-    )?;
-    Ok(StateRef {
-        tree: written.tree.context("object write gave no tree")?,
-        times: written.times.context("object write gave no times")?,
-    })
-}
-
 fn changed_write_base(
     refs: StateRef,
     parent: &crate::repo::Snap,
@@ -703,7 +691,8 @@ pub(crate) fn finish_native_retirement(
     let mut markers = native_markers(&project_dir.join("meta/object-native")).ok();
     if let Some((conn, markers)) = conn.zip(markers.as_mut()) {
         if Db::has_drop_rows(conn).is_ok_and(|has_drops| !has_drops) {
-            if !markers.is_empty() {
+            // An overlay keeps only the heads of cache states: the locked pass tells them from file-overlay heads.
+            if !markers.is_empty() && !name.contains('%') {
                 if let Ok(keep) = native_bases(project_dir, name, markers, || Db::read_lines(conn)) {
                     // This observation can keep a copy. Any candidate left must be checked under the lock.
                     markers.retain(|id| !keep.contains(id));
@@ -726,7 +715,7 @@ pub(crate) fn retire_native_maintenance(repo: &Repo, markers: Option<Vec<String>
     retire_native_locked(repo, keep, markers)
 }
 
-fn retire_native_locked(repo: &Repo, mut keep: BTreeSet<String>, markers: Option<Vec<String>>) -> Result<()> {
+fn retire_native_locked(repo: &Repo, keep: BTreeSet<String>, markers: Option<Vec<String>>) -> Result<()> {
     let Some(_lease) = try_preparation_exclusive(&repo.p)? else { return Ok(()) };
     let dir = repo.p.meta_dir().join("object-native");
     let from_preflight = markers.is_some();
@@ -734,18 +723,19 @@ fn retire_native_locked(repo: &Repo, mut keep: BTreeSet<String>, markers: Option
         Some(markers) => markers,
         None => native_markers(&dir)?,
     };
-    if !markers.is_empty() {
-        #[cfg(target_os = "macos")]
-        keep.extend(crate::views::protected_states(&repo.p));
-        #[cfg(target_os = "macos")]
-        keep.extend(crate::views::kept_seeds(&repo.p));
-        // A concurrent writer could change which heads are protected between preflight and lock.
-        keep.extend(native_bases(&repo.p.dir, &repo.p.name, &markers, || repo.p.db.lines())?);
-    }
+    #[cfg(target_os = "macos")]
+    let keep = match markers.is_empty() {
+        true => keep,
+        false => keep.into_iter().chain(crate::views::protected_states(&repo.p)).chain(crate::views::kept_seeds(&repo.p)).collect(),
+    };
+    // A concurrent writer could change which heads are protected between preflight and lock.
+    let bases = if markers.is_empty() { BTreeSet::new() } else { native_bases(&repo.p.dir, &repo.p.name, &markers, || repo.p.db.lines())? };
     let mut ids = Vec::new();
     for id in markers {
         let Some(state) = repo.p.db.state(&id)? else { continue };
-        if keep.contains(&id) || state.kind.auxiliary() || (from_preflight && !dir.join(&id).try_exists()?) {
+        // An overlay keeps the native heads of cache states only; a file overlay's head retires.
+        let kept = keep.contains(&id) || (bases.contains(&id) && (!repo.p.is_overlay() || state.cache_platform.is_some()));
+        if kept || state.kind.auxiliary() || (from_preflight && !dir.join(&id).try_exists()?) {
             continue;
         }
         if verified(&repo.p, &id)?.is_none() {
@@ -760,22 +750,27 @@ fn retire_native_locked(repo: &Repo, mut keep: BTreeSet<String>, markers: Option
     Ok(())
 }
 
-/// Off macOS, a base project's next incremental object write needs the native head of
-/// each line with a working folder. The marker stays so a later pass can retire the
-/// copy once a newer state replaces the head or the working folder goes.
+/// The native heads that stay beside their objects. An overlay keeps the head of every overlay line, so a take or
+/// `line new` is one snapshot instead of a build from objects (docs/cache-overlays.md, section 5); the locked pass
+/// retires a head that is no cache state. Off macOS, a base
+/// project's next incremental object write needs the native head of each line with a working folder. The marker
+/// stays so a later pass can retire the copy once a newer state replaces the head or the working folder goes.
 fn native_bases(
     project_dir: &Path,
     name: &str,
     markers: &[String],
     lines: impl FnOnce() -> Result<Vec<crate::model::Line>>,
 ) -> Result<BTreeSet<String>> {
-    let mut keep = BTreeSet::new();
-    if cfg!(target_os = "macos") || name.contains('%') {
-        return Ok(keep);
+    let overlay = name.contains('%');
+    if cfg!(target_os = "macos") && !overlay {
+        return Ok(BTreeSet::new());
     }
-    let folders = LineFolders::read(project_dir)?;
+    let folders = if overlay { None } else { Some(LineFolders::read(project_dir)?) };
+    let mut keep = BTreeSet::new();
     for line in lines()? {
-        if markers.binary_search(&line.head).is_ok() && folders.path(project_dir, &line.id, &line.name).try_exists()? {
+        if markers.binary_search(&line.head).is_ok()
+            && folders.as_ref().map_or(Ok(true), |f| f.path(project_dir, &line.id, &line.name).try_exists())?
+        {
             keep.insert(line.head);
         }
     }
@@ -872,6 +867,39 @@ mod tests {
         fn read_link(&self, path: &layr_fs_core::RelPath) -> layr_fs_core::Result<Vec<u8>> {
             self.reader.read_link(path)
         }
+    }
+
+    /// A hot write from a native folder clones each file (round 064, #6): the blob and the folder's file share their
+    /// extents, so the cache is on disk once, not once in the state and once in the store.
+    #[cfg(all(target_os = "linux", not(feature = "overlayfs")))]
+    #[test]
+    fn a_hot_write_from_a_native_folder_shares_the_files_extents() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("layr-hot-native-{}", crate::ids::new_id()));
+        let folder = root.join("source");
+        std::fs::create_dir_all(folder.join("debug"))?;
+        let bytes = (0..1_000_000u32).flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>();
+        std::fs::write(folder.join("debug/big.bin"), &bytes)?;
+        let store = Store::open(&root.join("objects"), Keying::Plain)?;
+        let source = crate::source::Source::native(&folder);
+        layr_objects::write::write_tree_from(&store, &SnapshotSource(&source), &HOT_STATE_WRITE)?;
+        let blob = store.hot_path(&store.hash_file(&folder.join("debug/big.bin"))?.0).context("a hot blob")?;
+        let physical = |path: &std::path::Path| -> Result<Option<u64>> {
+            Ok(crate::sys::fiemap::physical_at(&std::fs::File::open(path)?, 0))
+        };
+        match store.take_copied()[..] {
+            [] => {
+                assert_eq!(store.added.clones.load(std::sync::atomic::Ordering::Relaxed), 1);
+                assert!(physical(&blob)?.is_some());
+                assert_eq!(physical(&blob)?, physical(&folder.join("debug/big.bin"))?, "the blob is a clone");
+            }
+            // A file system without clones copies, and says so.
+            ref copied => {
+                assert_eq!(copied, [Ingest::Made(layr_objects::fsx::Made::Copy(layr_objects::fsx::Fallback::Unsupported))])
+            }
+        }
+        assert_eq!(std::fs::read(&blob)?, bytes);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]

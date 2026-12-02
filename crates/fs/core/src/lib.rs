@@ -140,6 +140,9 @@ pub struct FileClone {
     /// Checks the content of the new file before the writer publishes it (an object id check). An error makes the
     /// writer remove the new file.
     pub check: CloneCheck,
+    /// A step on a new clone, opened read-only, before anything else touches it: APFS clears the seal that a clone of a
+    /// sealed state's file carries. None: no step.
+    pub prepare: Option<fn(std::os::fd::BorrowedFd<'_>) -> std::io::Result<()>>,
 }
 /// The check of `FileClone`.
 pub type CloneCheck = Box<dyn Fn(&std::fs::File) -> Result<()> + Send + Sync>;

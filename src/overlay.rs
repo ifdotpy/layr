@@ -228,31 +228,13 @@ impl Props {
     pub fn value(&self, prop: &str) -> serde_json::Value {
         use serde_json::json;
         match prop {
-            "history" => self.history.map(|n| json!(n)).unwrap_or(json!(null)),
-            "quiet" => {
-                if self.quiet {
-                    json!(true)
-                } else {
-                    json!(null)
-                }
-            }
-            "merge" => {
-                if self.merge == MergeKind::ThreeWay {
-                    json!(null)
-                } else {
-                    json!(self.merge.name())
-                }
-            }
-            "prune" => self.prune.as_ref().map(|n| json!(n)).unwrap_or(json!(null)),
-            "platform" => self.platform.as_ref().map(|n| json!(n)).unwrap_or(json!(null)),
-            "trust" => self.trust.map(|t| json!(t.name())).unwrap_or(json!(null)),
-            "secret-index" => {
-                if self.secret_index {
-                    json!(null)
-                } else {
-                    json!(false)
-                }
-            }
+            "history" => json!(self.history),
+            "quiet" if self.quiet => json!(true),
+            "merge" if self.merge != MergeKind::ThreeWay => json!(self.merge.name()),
+            "prune" => json!(self.prune),
+            "platform" => json!(self.platform),
+            "trust" => json!(self.trust.map(|t| t.name())),
+            "secret-index" if !self.secret_index => json!(false),
             _ => json!(null),
         }
     }
@@ -739,6 +721,21 @@ pub fn read_meta(root: &(impl fsutil::Src + ?Sized)) -> Result<Meta> {
     Meta::parse(&fsutil::read_file(root, META_FILE)?)
 }
 
+/// The path from the root of a tree of overlays to `top`, bottom first, with `top`, by `parent`. A loop is an error.
+fn parent_path(top: &str, parent: &dyn Fn(&str) -> Result<Option<String>>) -> Result<Vec<String>> {
+    let mut out = vec![top.to_string()];
+    let mut cur = top.to_string();
+    while let Some(p) = parent(&cur)? {
+        if out.contains(&p) || out.len() > MAX_DEPTH {
+            bail!("the parents of overlay '{top}' form a loop; set one with 'layr overlay set <name> --parent <overlay>'");
+        }
+        out.push(p.clone());
+        cur = p;
+    }
+    out.reverse();
+    Ok(out)
+}
+
 /// The paths that the overlay state `root` hides (`Meta::removed`).
 pub fn removed_paths(root: &Path) -> Result<BTreeSet<String>> {
     Ok(read_meta(root)?.removed)
@@ -1119,17 +1116,7 @@ pub fn split(
     };
     // The root of the version of `p` that the view below overlay `i` shows: the nearest layer below that
     // holds it, unless a layer between hides it.
-    let below = |i: usize, p: &str| -> Option<PathBuf> {
-        for j in (0..i).rev() {
-            if removed[j].contains(p) {
-                return None;
-            }
-            if has_file(&roots[j], p) {
-                return Some(roots[j].clone());
-            }
-        }
-        has_file(shared, p).then(|| shared.to_path_buf())
-    };
+    let below = |i: usize, p: &str| below_root(shared, roots, &removed, i, p);
     let below_shows = |i: usize, p: &str| below(i, p).is_some();
     let mut s = Split {
         shared: Ops::default(),
@@ -2221,19 +2208,7 @@ impl<'a> Repo<'a> {
                 None => self.derived_parent(n),
             }
         };
-        let path_of = |top: &str| -> Result<Vec<String>> {
-            let mut out = vec![top.to_string()];
-            let mut cur = top.to_string();
-            while let Some(p) = parent(&cur)? {
-                if out.contains(&p) || out.len() > MAX_DEPTH {
-                    bail!("the parents of overlay '{top}' form a loop; set one with 'layr overlay set <name> --parent <overlay>'");
-                }
-                out.push(p.clone());
-                cur = p;
-            }
-            out.reverse();
-            Ok(out)
-        };
+        let path_of = |top: &str| parent_path(top, &parent);
         let mut last = None;
         for cand in nodes.iter().rev() {
             let path = path_of(cand)?;
@@ -2248,32 +2223,28 @@ impl<'a> Repo<'a> {
     /// The layers that layr before 0.44 kept for `line` in the setting `stack.<line id>`. Only
     /// `overlay migrate-parts` and a line that it did not move yet read them.
     pub fn old_stack(&self, line: &Line) -> Result<Vec<Layer>> {
-        let key = format!("stack.{}", line.id);
+        let value = self.line_setting(line, &format!("stack.{}", line.id))?;
+        Ok(value.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
+    }
+
+    /// The setting `key` of `line`: the one of this machine's line, else the one with the line's machine suffix, else
+    /// the overlay config.
+    fn line_setting(&self, line: &Line, key: &str) -> Result<Option<serde_json::Value>> {
         let value = if line.machine == self.p.store.machine.id {
-            self.p.config_value(&key)?
+            self.p.config_value(key)?
         } else {
             self.p.config_value(&format!("{key}@{}", line.machine))?
         };
-        let value = match value {
-            Some(value) => Some(value),
-            None => self.p.db.overlay_config(&key)?,
-        };
-        Ok(value.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
+        match value {
+            Some(value) => Ok(Some(value)),
+            None => self.p.db.overlay_config(key),
+        }
     }
 
     /// The view of the working folder of `line`: the names of the public overlays it shows,
     /// bottom first. None for a line without a view (it shows its stack).
     pub fn folder_view(&self, line: &Line) -> Result<Option<Vec<String>>> {
-        let key = view_key(&line.id);
-        let value = if line.machine == self.p.store.machine.id {
-            self.p.config_value(&key)?
-        } else {
-            self.p.config_value(&format!("{key}@{}", line.machine))?
-        };
-        let value = match value {
-            Some(value) => Some(value),
-            None => self.p.db.overlay_config(&key)?,
-        };
+        let value = self.line_setting(line, &view_key(&line.id))?;
         Ok(value.filter(|v| !v.is_null()).map(serde_json::from_value).transpose()?)
     }
 
@@ -2393,17 +2364,7 @@ impl<'a> Repo<'a> {
     /// The path of the tree from `main` to `top`, bottom first, without `main` and with `top`. A
     /// loop in the parents (records of two machines that crossed) is an error, never a view.
     pub fn overlay_path(&self, top: &str) -> Result<Vec<String>> {
-        let mut out = vec![top.to_string()];
-        let mut cur = top.to_string();
-        while let Some(p) = self.overlay_parent(&cur)? {
-            if out.contains(&p) || out.len() > MAX_DEPTH {
-                bail!("the parents of overlay '{top}' form a loop; set one with 'layr overlay set <name> --parent <overlay>'");
-            }
-            out.push(p.clone());
-            cur = p;
-        }
-        out.reverse();
-        Ok(out)
+        parent_path(top, &|name| self.overlay_parent(name))
     }
 
     /// The overlays whose path goes through `name` (its children, their children and so on).
@@ -2758,17 +2719,32 @@ impl<'a> Repo<'a> {
     /// that commit or `overlay move --cancel`, whatever happens to the index: until then the
     /// automatic states leave them out.
     pub fn pending_moves(&self, line: &Line) -> BTreeMap<String, String> {
-        let f = self.p.meta_dir().join("stage").join(format!("{}.moves", line.id));
-        std::fs::read(&f).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default()
+        self.read_pending_moves(line).unwrap_or_default()
+    }
+
+    fn pending_moves_path(&self, line: &Line) -> std::path::PathBuf {
+        self.p.meta_dir().join("stage").join(format!("{}.moves", line.id))
+    }
+
+    pub(crate) fn read_pending_moves(&self, line: &Line) -> Result<BTreeMap<String, String>> {
+        let path = self.pending_moves_path(line);
+        match std::fs::read(&path) {
+            Ok(data) => serde_json::from_slice(&data).with_context(|| format!("decode pending moves in {}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(error) => Err(error).with_context(|| format!("read pending moves in {}", path.display())),
+        }
     }
 
     pub fn set_pending_moves(&self, line: &Line, m: &BTreeMap<String, String>) -> Result<()> {
-        let f = self.p.meta_dir().join("stage").join(format!("{}.moves", line.id));
+        let path = self.pending_moves_path(line);
         if m.is_empty() {
-            let _ = std::fs::remove_file(&f);
-            return Ok(());
+            return match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error).with_context(|| format!("clear pending moves in {}", path.display())),
+            };
         }
-        fsutil::atomic_write(&f, serde_json::to_string(m)?.as_bytes(), 0o600)
+        fsutil::atomic_write(&path, serde_json::to_string(m)?.as_bytes(), 0o600)
     }
 
     /// Whether automatic states of `line` hold only the shared head (`working_snapshot_over`): its folder
@@ -3287,11 +3263,13 @@ impl<'a> Repo<'a> {
             return Ok(None);
         };
         let mut keep: BTreeSet<String> = BTreeSet::from([info.root.clone()]);
+        let mut live = BTreeSet::new();
         // An overlay keeps nothing for a line that is gone (docs/cache-overlays.md).
         for ol in orepo.p.db.lines()? {
             if orphan_overlay_line(&ol, &self.p.db)? {
                 continue;
             }
+            live.insert(ol.id.clone());
             let mut at = Some(ol.head.clone());
             for _ in 0..keep_n {
                 let Some(id) = at.take() else { break };
@@ -3302,6 +3280,19 @@ impl<'a> Repo<'a> {
         for l in stacks.values().flatten() {
             if l.overlay == name {
                 keep.insert(l.state.clone());
+            }
+        }
+        // The newest cache here of each toolchain of a line stays too: a line that goes back to a toolchain finds its
+        // output (`cache_source`); the cache limit still evicts by bytes. The overlay is the platform's.
+        let mut toolchains = BTreeSet::new();
+        for (id, _) in orepo.p.db.cache_states_known()? {
+            let Some(st) = orepo.p.db.state(&id)? else { continue };
+            let toolchain: Vec<_> = st.cache_key_parts.into_iter().filter(|(k, _)| k.starts_with("toolchain")).collect();
+            if st.line.as_ref().is_some_and(|l| live.contains(l))
+                && crate::cache_overlay::cache_readable(orepo, &id)?
+                && toolchains.insert((st.line, toolchain))
+            {
+                keep.insert(id);
             }
         }
         // The parts that the newest `history` states of each line name. A live line whose line on a cache overlay was
@@ -3540,40 +3531,19 @@ pub fn next_state(
         Err(error) => return Err(captured.abort(error)),
     };
     captured.release();
-    Ok(StateRec {
-        id,
-        kind: StateKind::Commit,
-        change_id: Some(ids::new_id()),
-        derived_from: None,
-        context: None,
-        parents,
-        line: line.map(|s| s.to_string()),
-        subvol: info.uuid,
-        author: ctx.author(),
-        message: message.to_string(),
-        time: ids::now_ms(),
-        running: false,
-        conflicts: Vec::new(),
-        caches: BTreeMap::new(),
-        cache_by: None,
-        cache_shared: false,
-        cache_platform: None,
-        cache_of: None,
-        tree: None,
-        times: None,
-        cache_key_parts: Default::default(),
-        parts: Default::default(),
-    })
+    let mut st = repo.state_record(ctx, id, StateKind::Commit, parents, message, None, info.uuid);
+    st.line = line.map(str::to_owned);
+    Ok(st)
 }
 
-/// The `union-theirs` merge of an overlay line (docs/cache-overlays.md, section 5): a writable
+/// The `union-theirs` merge of a file overlay line (docs/overlays.md): a writable
 /// snapshot of `ours`, every file of `theirs` copied over it (the incoming file wins), read-only.
 /// A file of `ours` where `theirs` has a folder, and the files of `ours` below a path where
 /// `theirs` has a file, go. No conflicts. No record is written.
 pub fn union_state(orepo: &Repo, ctx: &Ctx, ol: &Line, ours: &str, theirs: &str, message: &str) -> Result<StateRec> {
     let theirs_root = orepo.state_root(theirs)?;
     let ours_files: BTreeSet<String> = files_of(&orepo.state_root(ours)?)?.into_iter().collect();
-    let ops = union_ops_by_unit(&ours_files, files_of(&theirs_root)?, &crate::cache_hook::unit_of);
+    let ops = union_ops(&ours_files, files_of(&theirs_root)?);
     next_state(
         orepo,
         ctx,
@@ -3585,23 +3555,6 @@ pub fn union_state(orepo: &Repo, ctx: &Ctx, ol: &Line, ours: &str, theirs: &str,
         message,
         Some(&ol.id),
     )
-}
-
-/// `union_ops`, and each build unit whole from one side: a file of `ours` goes when `theirs` brings files of its
-/// unit (`unit`). Files of one unit from two builds (an rmeta of one, a fingerprint of the other) make a stale unit
-/// look fresh, or name a file that is not there.
-pub(crate) fn union_ops_by_unit(ours: &BTreeSet<String>, theirs: Vec<String>, unit: &dyn Fn(&str) -> Option<String>) -> Ops {
-    let incoming: BTreeSet<String> = theirs.iter().cloned().collect();
-    let units: BTreeSet<String> = theirs.iter().filter_map(|p| unit(p)).collect();
-    let mut ops = union_ops(ours, theirs);
-    if !units.is_empty() {
-        for q in ours.iter().filter(|q| !incoming.contains(*q)) {
-            if unit(q).is_some_and(|u| units.contains(&u)) {
-                ops.dels.insert(q.clone());
-            }
-        }
-    }
-    ops
 }
 
 /// The changes that put every file of `theirs` over a tree with the files `ours`.
@@ -3635,7 +3588,12 @@ pub fn move_overlay_line(
     head: &str,
     states: Vec<StateRec>,
 ) -> crate::db::PublishResult<()> {
-    locked.check(&orepo.p)?;
+    orepo.commit_record(locked, ctx, overlay_move(op, ol, head, states))?;
+    Ok(())
+}
+
+/// The record that moves the overlay line `ol` to `head` (`move_overlay_line`).
+pub fn overlay_move(op: &str, ol: &Line, head: &str, states: Vec<StateRec>) -> crate::model::DraftRecord {
     let mut rec = crate::model::DraftRecord::new(op);
     rec.states = states;
     let st = |h: &str| LineState { name: ol.name.clone(), head: h.to_string(), owner: ol.owner, machine: ol.machine.clone() };
@@ -3648,8 +3606,7 @@ pub fn move_overlay_line(
         },
     );
     rec.data = serde_json::json!({"line": ol.id});
-    orepo.commit_record(locked, ctx, rec)?;
-    Ok(())
+    rec
 }
 
 /// What a commit in a line with overlays made.
@@ -3878,6 +3835,14 @@ pub fn commit_layers(
     let shared = if s.shared.is_empty() && !(allow_empty && made.is_empty()) && !parts_only {
         None
     } else {
+        // This path makes no cache copies before the lock: the receipts of the parts that it saves come here.
+        let prepared = match repo.named_receipts(line) {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                discard(&made, &orepos);
+                return Err(e);
+            }
+        };
         match next_state(repo, ctx, &line.head, &new_tree.path, &s.shared, own, vec![line.head.clone()], message, Some(&line.id))
         {
             Ok(mut st) => {
@@ -3887,7 +3852,7 @@ pub fn commit_layers(
                 }
                 st.parts = parts;
                 // The parts of the build-output overlays (slice 6), as in a save without overlays.
-                for (overlay, part) in repo.save_named_cache_parts(locked, ctx, line, &st.id) {
+                for (overlay, part) in repo.save_named_cache_parts(locked, ctx, line, &st.id, &prepared) {
                     st.parts.entry(overlay).or_insert(part);
                 }
                 // Content conflicts stay listed while the committed file has markers.
@@ -4146,7 +4111,8 @@ pub fn rebase_patches(ctx: &Ctx, repo: &Repo, line: &Line) -> Result<Vec<String>
         let mut now = st.local_paths();
         now.extend(st.ignored.iter().cloned());
         now.extend(local.iter().flatten().cloned());
-        repo.apply_delta(&shown, &view.path, &repo.working(line), own, &now, false)?;
+        // The rebase wrote the folder again: its changes count for the merge's install check.
+        crate::cache_overlay::landed(&line.id, &repo.apply_delta(&shown, &view.path, &repo.working(line), own, &now, false)?);
         Ok(view)
     })();
     let view = match step {
@@ -4262,21 +4228,6 @@ mod tests {
         assert_eq!(Mode::parse("follow"), Some(Mode::Follow));
         assert_eq!(Mode::parse("shared").map(|m| m.name()), Some("shared"));
         assert_eq!(Mode::parse("ephemeral"), None);
-    }
-
-    #[test]
-    fn union_takes_each_unit_whole_from_theirs() {
-        let ours: BTreeSet<String> = ["t/d/deps/libx-1.rlib", "t/d/deps/libx-1.rmeta", "t/d/deps/liby-2.rlib", "t/a.txt"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let theirs = vec!["t/d/deps/libx-1.rmeta".to_string(), "t/b.txt".to_string()];
-        let unit = |p: &str| p.split("deps/lib").nth(1).and_then(|r| r.split('.').next()).map(str::to_string);
-        let ops = union_ops_by_unit(&ours, theirs, &unit);
-        assert!(ops.dels.contains("t/d/deps/libx-1.rlib"), "the old rlib of a unit that theirs rebuilt goes");
-        assert!(!ops.dels.contains("t/d/deps/liby-2.rlib"), "a unit theirs did not touch stays");
-        assert!(!ops.dels.contains("t/a.txt"));
-        assert!(ops.puts.contains("t/d/deps/libx-1.rmeta") && ops.puts.contains("t/b.txt"));
     }
 
     #[test]
@@ -4740,6 +4691,40 @@ mod read_open_tests {
             assert_eq!(made.name, expected);
             assert_eq!(crate::store::project_open_count(), before, "the reserved overlay must not be reopened");
         }
+        Ok(())
+    }
+
+    /// History keeps the newest cache here of each toolchain of a live line, whatever its other key parts: a newer record
+    /// of the same toolchain whose tree is not on this machine does not drop the older one that is.
+    #[test]
+    fn history_keeps_the_newest_readable_cache_of_each_toolchain() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let repo = Repo::open(&fixture.ctx, "p")?;
+        let orepo = repo.overlay_repo("private")?;
+        let info = json!({"root": fixture.head, "mode": "follow"}).to_string();
+        repo.p.db.test_connection().execute("INSERT INTO config (key,value,ord) VALUES ('overlay.private',?1,'1')", [info])?;
+        let db = orepo.p.db.test_connection();
+        let line = ids::new_id();
+        let state = |id: &str, time: i64, toolchain: &str, here: bool| -> Result<()> {
+            let rec = json!({"id":id,"kind":"cache","subvol":"","author":{"name":"r","email":""},"time":time,
+                "line":line,"cache_of":fixture.head,"layer_platform":format!("linux-x86_64-{time}"),
+                "cache_key_parts":{"toolchain":toolchain,"env:RUSTFLAGS":time.to_string()}});
+            db.execute("INSERT INTO states (id,kind,line,time,rec) VALUES (?1,'cache',?2,?3,?4)", (id, &line, time, rec.to_string()))?;
+            if here {
+                std::fs::create_dir_all(orepo.p.state_path(id))?;
+            }
+            Ok(())
+        };
+        let ids: Vec<String> = (0..5).map(|_| ids::new_id()).collect();
+        state(&ids[0], 1, "a", true)?;
+        state(&ids[1], 2, "a", false)?;
+        state(&ids[2], 3, "b", true)?;
+        state(&ids[3], 4, "b", true)?;
+        state(&ids[4], 5, "c", true)?;
+        db.execute("INSERT INTO lines (id,name,owner,machine,head,time,ord) VALUES (?1,'user-1000',1000,'m',?2,0,'1')", (&line, &ids[4]))?;
+        let keep = repo.history_kept(&orepo, "private", 1, &repo.lines()?, &BTreeMap::new())?.unwrap_or_default();
+        let kept: Vec<bool> = ids.iter().map(|id| keep.contains(id)).collect();
+        assert_eq!(kept, [true, false, false, true, true], "the newest here of a, of b, and the head (c)");
         Ok(())
     }
 

@@ -163,9 +163,7 @@ fn write_live(file: &Path, saved: &SavedLive) -> Result<()> {
 fn scan_digest(ours: &Ours, local: &str) -> Result<Option<String>> {
     let scan = crate::fs::observe_tree(&ours.root)?;
     if ours.capture.is_none() {
-        // Mount points are resolved paths. A list that cannot be read gives no key either.
-        let root = std::fs::canonicalize(&ours.root);
-        if root.and_then(|root| Ok(mounted_inside(&root, &crate::sys::mount_points()?))).unwrap_or(true) {
+        if mount_inside(&ours.root) {
             return Ok(None);
         }
         return live_digest(&scan, local, &ours.source, ours.started);
@@ -178,6 +176,12 @@ fn scan_digest(ours: &Ours, local: &str) -> Result<Option<String>> {
         .collect::<Result<Vec<_>>>()?;
     names.sort();
     live_digest(&capture_relative(scan), local, &format!("{}\0{}", ours.source, names.join("\0")), ours.started)
+}
+
+/// Whether something is mounted inside the folder `root` (`mounted_inside`), or the mount list cannot be read. Mount
+/// points are resolved paths.
+pub(crate) fn mount_inside(root: &Path) -> bool {
+    std::fs::canonicalize(root).and_then(|root| Ok(mounted_inside(&root, &crate::sys::mount_points()?))).unwrap_or(true)
 }
 
 /// Whether one of `mounts` is inside `root`. The scan leaves out what is on another device; a

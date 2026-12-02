@@ -42,24 +42,24 @@ before_other=$(cksum < target/debug/other.o)
 
 # 1. A dry run reports the bytes and changes nothing.
 out=$(l gc -n --dedup)
-has "dry run reports what it would share" "would share" "$out"
-case "$out" in *"would share 0 B"*) FAIL=$((FAIL + 1)); echo "FAIL dry run counted no bytes: $out" ;; *) PASS=$((PASS + 1)); echo "PASS dry run counted bytes" ;; esac
+has "dry run reports what it would remap" "would remap up to" "$out"
+case "$out" in *"would remap up to 0 B"*) FAIL=$((FAIL + 1)); echo "FAIL dry run counted no bytes: $out" ;; *) PASS=$((PASS + 1)); echo "PASS dry run counted bytes" ;; esac
 eq "dry run keeps the inode" "$before_inode" "$(inode target/debug/same.o)"
 eq "dry run keeps the mtime" "$before_mtime" "$(mtime target/debug/same.o)"
 
-# 2. Plain gc shares nothing: its dry run prints no share line, and its run keeps the inode.
+# 2. Plain gc remaps nothing: its dry run prints no remap line, and its run keeps the inode.
 out=$(l gc -n)
-case "$out" in *"would share"*) FAIL=$((FAIL + 1)); echo "FAIL plain gc -n prints a share line: $out" ;; *) PASS=$((PASS + 1)); echo "PASS plain gc -n prints no share line" ;; esac
+case "$out" in *"would remap"*) FAIL=$((FAIL + 1)); echo "FAIL plain gc -n prints a remap line: $out" ;; *) PASS=$((PASS + 1)); echo "PASS plain gc -n prints no remap line" ;; esac
 out=$(l gc)
-case "$out" in *"shared"*) FAIL=$((FAIL + 1)); echo "FAIL plain gc prints a share line: $out" ;; *) PASS=$((PASS + 1)); echo "PASS plain gc prints no share line" ;; esac
+case "$out" in *"remapped"*) FAIL=$((FAIL + 1)); echo "FAIL plain gc prints a remap line: $out" ;; *) PASS=$((PASS + 1)); echo "PASS plain gc prints no remap line" ;; esac
 eq "plain gc keeps the inode" "$before_inode" "$(inode target/debug/same.o)"
 
 # 3. gc --dedup shares the copy; content, mtime and mode stay; other content is untouched.
 out=$(l gc --dedup)
-has "gc reports the shared bytes" "shared " "$out"
+has "gc reports the remapped bytes" "remapped " "$out"
 has "only the file of its own overlay is shared" "in 1 cache file(s)" "$out"
 has "gc reports the time" " s" "$out"
-case "$out" in *"shared 0 B"*) FAIL=$((FAIL + 1)); echo "FAIL gc shared nothing: $out" ;; *) PASS=$((PASS + 1)); echo "PASS gc shared bytes" ;; esac
+case "$out" in *"remapped 0 B"*) FAIL=$((FAIL + 1)); echo "FAIL gc remapped nothing: $out" ;; *) PASS=$((PASS + 1)); echo "PASS gc remapped bytes" ;; esac
 eq "the content is the same" "$(cksum < $P/a/target/debug/same.o)" "$(cksum < target/debug/same.o)"
 eq "the mtime stays" "$before_mtime" "$(mtime target/debug/same.o)"
 eq "the mode stays" 640 "$(stat_field mode target/debug/same.o)"
@@ -72,6 +72,6 @@ eq "no temporary file is left" "" "$(ls -a target/debug | grep layr-dedup)"
 
 # 4. A second gc --dedup finds nothing new to share.
 out=$(l gc --dedup)
-has "a second gc shares nothing more" "shared 0 B" "$out"
+has "a second gc remaps nothing more" "remapped 0 B" "$out"
 
 finish

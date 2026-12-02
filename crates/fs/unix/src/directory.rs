@@ -125,7 +125,7 @@ impl DirectoryTree {
             Err(FsError::Io(error))
                 if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) =>
             {
-                return Ok(None)
+                return Ok(None);
             }
             Err(error) => return Err(error),
         };
@@ -161,9 +161,11 @@ impl DirectoryTree {
             Mode::empty(),
         ))?))
     }
-    /// A new file under a temporary name in `parent` with the content of `source`, open for reading and writing: a
-    /// clone where the file system can (`clonefile`, `FICLONE`), else a byte copy.
-    fn clone_temporary(&self, parent: &File, source: &File) -> Result<(CString, File)> {
+    /// A new file under a temporary name in `parent` with the content of `clone`'s file, open for reading and writing: a
+    /// clone where the file system can (`clonefile`, `FICLONE`), else a byte copy. Its `prepare` runs on a new clone
+    /// opened read-only before it is opened for writing.
+    fn clone_temporary(&self, parent: &File, clone: &FileClone) -> Result<(CString, File)> {
+        let source = &clone.file;
         let open = |name: &CString, flags: OFlags| -> Result<File> {
             Ok(File::from(sys(fs::openat(
                 parent,
@@ -184,7 +186,14 @@ impl DirectoryTree {
         };
         #[cfg(target_os = "macos")]
         if let Some(name) = cloned {
-            return match open(&name, OFlags::RDWR) {
+            // The clone has the source's mode (0444 too): its owner may write it from here on; the metadata step sets
+            // the mode that the tree asks for.
+            let prepared = open(&name, OFlags::RDONLY).and_then(|new| {
+                clone.prepare.map(|step| step(std::os::fd::AsFd::as_fd(&new))).transpose()?;
+                let mode = sys(fs::fstat(&new))?.st_mode;
+                Ok(sys(fs::fchmod(&new, Mode::from_raw_mode(mode) | Mode::RUSR | Mode::WUSR))?)
+            });
+            return match prepared.and_then(|_| open(&name, OFlags::RDWR)) {
                 Ok(file) => Ok((name, file)),
                 Err(error) => {
                     let _ = fs::unlinkat(parent, name.as_c_str(), AtFlags::empty());
@@ -349,7 +358,7 @@ fn attributes(
             if e.raw_os_error() == Some(rustix::io::Errno::NOTSUP.raw_os_error())
                 || e.raw_os_error() == Some(rustix::io::Errno::OPNOTSUPP.raw_os_error()) =>
         {
-            return Ok(Vec::new())
+            return Ok(Vec::new());
         }
         Err(e) => return Err(e),
     };
@@ -457,7 +466,7 @@ impl TreeRead for DirectoryTree {
                     Err(FsError::Io(error))
                         if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) =>
                     {
-                        return Ok(None)
+                        return Ok(None);
                     }
                     Err(error) => return Err(error),
                 };
@@ -554,7 +563,7 @@ impl DirectoryTree {
                 return Ok(());
             }
             EntryData::Clone(clone) => {
-                let temporary = self.clone_temporary(&parent, &clone.file)?;
+                let temporary = self.clone_temporary(&parent, clone)?;
                 let result = (|| {
                     sys(fs::seek(&temporary.1, fs::SeekFrom::Start(0)))?;
                     (clone.check)(&temporary.1)?;
@@ -723,13 +732,13 @@ mod tests {
                 }
             })
         };
-        let good = FileClone { file: File::open(root.join("blob"))?, check: checked(100_000) };
+        let good = FileClone { file: File::open(root.join("blob"))?, check: checked(100_000), prepare: None };
         tree.put(&RelPath::new("a")?, EntryData::Clone(&good), &attributes)?;
         assert_eq!(std::fs::read(root.join("out/a"))?, vec![7u8; 100_000]);
         let meta = std::fs::metadata(root.join("out/a"))?;
         assert_eq!(meta.mode() & 0o7777, 0o640);
         assert_eq!(meta.mtime(), 1_700_000_000);
-        let bad = FileClone { file: File::open(root.join("blob"))?, check: checked(5) };
+        let bad = FileClone { file: File::open(root.join("blob"))?, check: checked(5), prepare: None };
         assert!(tree.put(&RelPath::new("b")?, EntryData::Clone(&bad), &attributes).is_err());
         let names =
             std::fs::read_dir(root.join("out"))?.map(|e| e.map(|e| e.file_name())).collect::<std::io::Result<Vec<_>>>()?;

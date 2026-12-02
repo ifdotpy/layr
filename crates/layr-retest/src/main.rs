@@ -13,8 +13,8 @@ mod select;
 mod tools;
 
 use anyhow::{bail, Context, Result};
-use layr_cache::cargo::{built, cargo_profile_file, live_units, profile_scratch, settings, sweep_plans, Listed};
 use layr_cache::output;
+use layr_cache::retest::{cargo_profile_file, live_units, profile_scratch, settings, sweep_permit, sweep_plans, Listed, OtherDir};
 use record::{test_key, FileCov, Record, TestRec};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -388,11 +388,16 @@ fn hash_env(root: &Path) -> Result<Vec<(String, String)>> {
     Ok(env)
 }
 
+/// The target folders of the `sweep` entries with a `target_dir`, which the retest sweeps do not build: they stay whole.
+fn kept_dirs(root: &Path, others: &[OtherDir]) -> Vec<PathBuf> {
+    others.iter().map(|o| root.join("target").join(&o.dir)).collect()
+}
+
 /// The sweep after a retest build: the live units of the standard commands, the retest commands and the
 /// run's own command (`own`), in `target/retest`. A folder with a unit that is not fresh is not swept.
 fn sweep_after_build(root: &Path, target: &Path, hash: &[(String, String)], own: Vec<String>) {
     let t = std::time::Instant::now();
-    let cfg = match settings(&retest_host(), root) {
+    let cfg = match settings(&layr_cache::retest_host(), root) {
         Ok(c) if c.listed => c,
         Ok(_) => {
             return eprintln!("layr-retest: sweep skipped: no `sweep` list under [workspace.metadata.layr-retest] in Cargo.toml")
@@ -401,10 +406,17 @@ fn sweep_after_build(root: &Path, target: &Path, hash: &[(String, String)], own:
     };
     let mut env = hash.to_vec();
     env.extend(cfg.env.iter().cloned());
+    // The sweep reads cargo's private layout: only that of a tested cargo, the one that lists the live set.
+    let permit = match sweep_permit(&layr_cache::retest_host(), root, &env) {
+        Ok(permit) => permit,
+        Err(problem) => return eprintln!("layr-retest: sweep skipped, nothing removed: {}", problem.detail),
+    };
     let mut commands = cfg.commands;
+    let keep = kept_dirs(root, &cfg.other_dirs);
     commands.extend(cfg.retest);
     commands.push(own);
-    let live = match live_units(&retest_host(), root, target, &env, &commands) {
+    let live = match live_units(&layr_cache::retest_host(), root, target, &env, &commands) {
+        Ok(Listed::Fresh(live)) if live.is_empty() => return eprintln!("layr-retest: sweep skipped: no output named"),
         Ok(Listed::Fresh(live)) => live,
         Ok(Listed::NotFresh(why)) => {
             return eprintln!("layr-retest: sweep skipped: a unit is not fresh ({why}); run the standard build first")
@@ -413,47 +425,40 @@ fn sweep_after_build(root: &Path, target: &Path, hash: &[(String, String)], own:
         Err(e) => return eprintln!("layr-retest: sweep skipped, nothing removed: {e:#}"),
     };
     let listed = t.elapsed().as_secs_f32();
-    match sweep_plans(&live, false) {
-        Ok((n, 0)) => eprintln!(
+    match sweep_plans(&permit, &live, &keep, false) {
+        Err(problem) => eprintln!("layr-retest: sweep skipped, nothing removed: {}", problem.detail),
+        Ok(done) if done.busy == 0 && done.failed == 0 => eprintln!(
             "layr-retest: swept stale build output, freed {:.1} MB (artifact list {listed:.2}s, sweep {:.2}s)",
-            n as f64 / 1e6,
+            done.freed as f64 / 1e6,
             t.elapsed().as_secs_f32() - listed
         ),
-        Ok((_, busy)) => eprintln!("layr-retest: sweep skipped (build lock busy in {busy} profile folder(s))"),
-        Err(e) => eprintln!("layr-retest: sweep skipped: {e:#}"),
+        Ok(done) => eprintln!("layr-retest: {}", partly_swept("stale build output", &done, live.len())),
     }
 }
 
-/// The host of the retest commands: this process runs them, and each cargo command has a time limit (layr-cache).
-fn retest_host() -> layr_cache::LocalHost {
-    layr_cache::retest_host()
-}
-
 /// `layr retest prune <folder> [--adapter <name>]`: runs the cache adapter of `folder` by hand (layr-cache). Without
-/// `--adapter` the adapter is detected from the folder. Prints what it did. A skipped folder exits 0.
+/// `--adapter` the adapter is detected from the folder. Prints what it did. Exit 0 only when the build ran and its
+/// sweep was done, or when nothing was to run (`none`, no adapter); a skipped or partial sweep and a failed build exit 1.
 fn prune_cmd(args: &[String]) -> Result<i32> {
     let (folder, setting) = match args {
         [folder] => (folder, None),
         [folder, flag, name] if flag == "--adapter" => (folder, Some(name.as_str())),
         _ => {
-            eprintln!("usage: layr retest prune <folder> [--adapter cargo|pnpm|none]");
+            eprintln!("usage: layr retest prune <folder> [--adapter cargo|pnpm|npm|none]");
             return Ok(2);
         }
     };
-    match layr_cache::prune(setting, &std::env::current_dir()?.join(folder))? {
-        (adapter, layr_cache::Outcome::Pruned { freed }) => {
-            println!("{folder}: pruned with {adapter}, freed {:.1} MB", freed as f64 / 1e6)
-        }
-        (_, layr_cache::Outcome::Skipped { reason }) => println!("{folder}: skipped: {reason}"),
-    }
-    Ok(0)
+    let (adapter, outcome) = layr_cache::prune(setting, &std::env::current_dir()?.join(folder))?;
+    println!("{folder}: {}", outcome.text(Some(adapter)));
+    Ok(i32::from(!matches!(outcome, layr_cache::Outcome::Done { .. } | layr_cache::Outcome::Disabled(_))))
 }
 
 /// `layr retest sweep [--dry-run]`: remove the units that the commands of the workspace do not use.
 /// `target` takes the `sweep` list. `target/retest` takes the `sweep` and `retest` lists under the
 /// environment of the retest build, and is left as it is without a `retest` list. Every folder is
 /// listed before any removal. A folder with a unit that is not fresh is skipped, and no listing compiles.
-/// A missing `sweep` list and a skipped folder exit 0; a failing cargo exits 1.
+/// A missing `sweep` list, a skipped folder and a busy profile folder exit 0; a failing cargo and a removal that failed
+/// exit 1.
 fn sweep_cmd(args: &[String]) -> Result<i32> {
     let dry = match args {
         [] => false,
@@ -465,7 +470,7 @@ fn sweep_cmd(args: &[String]) -> Result<i32> {
     };
     let t0 = std::time::Instant::now();
     let root = std::env::current_dir()?;
-    let cfg = settings(&retest_host(), &root)?;
+    let cfg = settings(&layr_cache::retest_host(), &root)?;
     if !cfg.listed {
         eprintln!("layr-retest: sweep skipped: no `sweep` list under [workspace.metadata.layr-retest] in Cargo.toml");
         return Ok(0);
@@ -478,18 +483,34 @@ fn sweep_cmd(args: &[String]) -> Result<i32> {
         (root.join("target"), cfg.env.clone(), Some(cfg.commands.clone())),
         (root.join("target/retest"), retest_env, (!cfg.retest.is_empty()).then_some(retest_commands)),
     ];
-    let mut lists = Vec::new();
+    let (mut lists, keep) = (Vec::new(), kept_dirs(&root, &cfg.other_dirs));
     for (target, env, commands) in folders {
         let name = target.strip_prefix(&root).unwrap_or(&target).display().to_string();
-        if !built(&target) {
-            continue;
+        // No folder: nothing to sweep. A lookup that fails says why, as the listing does.
+        match std::fs::metadata(&target) {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                eprintln!("layr-retest: sweep skipped, nothing changed: {name}: {e}");
+                return Ok(1);
+            }
+            _ => continue,
         }
-        let Some(commands) = commands else {
+        let Some(commands) = commands.filter(|commands| !commands.is_empty()) else {
             eprintln!("layr-retest: {name}: no sweep command; left as is");
             continue;
         };
-        match live_units(&retest_host(), &root, &target, &env, &commands) {
-            Ok(Listed::Fresh(live)) => lists.push((name, live)),
+        // The sweep reads cargo's private layout (whether a build wrote the folder too): only that of a tested cargo,
+        // the one that lists the live set.
+        let permit = match sweep_permit(&layr_cache::retest_host(), &root, &env) {
+            Ok(permit) => permit,
+            Err(problem) => {
+                eprintln!("layr-retest: sweep skipped, nothing changed: {}", problem.detail);
+                return Ok(1);
+            }
+        };
+        match live_units(&layr_cache::retest_host(), &root, &target, &env, &commands) {
+            Ok(Listed::Fresh(live)) if live.is_empty() => eprintln!("layr-retest: {name}: sweep skipped: no output named"),
+            Ok(Listed::Fresh(live)) => lists.push((name, live, permit)),
             Ok(Listed::NotFresh(why)) => {
                 eprintln!("layr-retest: {name}: sweep skipped: a unit is not fresh ({why}); run the standard build first")
             }
@@ -500,23 +521,46 @@ fn sweep_cmd(args: &[String]) -> Result<i32> {
             }
         }
     }
-    for (name, live) in lists {
-        let (n, busy) = sweep_plans(&live, dry)?;
-        if busy > 0 {
-            eprintln!("layr-retest: {name}: sweep skipped (build lock busy in {busy} profile folder(s))");
-        }
+    let mut code = 0;
+    for (name, live, permit) in lists {
+        let done = match sweep_plans(&permit, &live, &keep, dry) {
+            Ok(done) => done,
+            Err(problem) => {
+                eprintln!("layr-retest: {name}: sweep skipped: {}", problem.detail);
+                code = 1;
+                continue;
+            }
+        };
         match dry {
-            true => eprintln!("layr-retest: {name}: would free {:.1} MB", n as f64 / 1e6),
-            false => eprintln!("layr-retest: swept {name}, freed {:.1} MB", n as f64 / 1e6),
+            true => eprintln!("layr-retest: {name}: would free {:.1} MB", done.freed as f64 / 1e6),
+            false if done.busy == 0 && done.failed == 0 => {
+                eprintln!("layr-retest: swept {name}, freed {:.1} MB", done.freed as f64 / 1e6)
+            }
+            false => eprintln!("layr-retest: {}", partly_swept(&name, &done, live.len())),
         }
+        // A removal that failed fails the sweep; a busy lock skips its profile folder only.
+        code = code.max(i32::from(done.failed > 0));
     }
     eprintln!("layr-retest: sweep took {:.2}s", t0.elapsed().as_secs_f32());
-    Ok(0)
+    Ok(code)
+}
+
+/// The line of a sweep that did not remove all it was to remove: skipped when no profile folder had a free lock.
+fn partly_swept(name: &str, done: &layr_cache::retest::Swept, profiles: usize) -> String {
+    if done.busy == profiles && done.failed == 0 {
+        return format!("{name}: sweep skipped (no free lock in {} profile folder(s))", done.busy);
+    }
+    format!(
+        "{name}: swept in part, freed {:.1} MB; {} entries could not be removed, {} profile folder(s) skipped (no free lock)",
+        done.freed as f64 / 1e6,
+        done.failed,
+        done.busy
+    )
 }
 
 /// Name and source file of every target of the workspace with the crate type `kind`.
 fn kind_targets(kind: &str) -> Result<Vec<(String, String)>> {
-    let meta = layr_cache::cargo::metadata(&retest_host(), &std::env::current_dir()?)?;
+    let meta = layr_cache::retest::metadata(&layr_cache::retest_host(), &std::env::current_dir()?)?;
     let targets = meta["packages"].as_array().into_iter().flatten().flat_map(|p| p["targets"].as_array().into_iter().flatten());
     Ok(targets
         .filter(|t| t["kind"].as_array().is_some_and(|k| k.iter().any(|k| k == kind)))
@@ -715,9 +759,9 @@ fn run(args: &[String]) -> Result<i32> {
     let tools = (llvm_tool("llvm-profdata")?, llvm_tool("llvm-cov")?);
     let runner_var = format!("CARGO_TARGET_{}_RUNNER", rustc_host()?.to_uppercase().replace('-', "_"));
     let hash = hash_env(&root)?;
-    let project_env = settings(&retest_host(), &root)?.env;
+    let project_env = settings(&layr_cache::retest_host(), &root)?.env;
     let cargo = |first: &[&str]| {
-        let mut c = layr_cache::cargo::cargo_cmd();
+        let mut c = layr_cache::retest::cargo_cmd();
         c.args(first).args(extra);
         // Cargo, build scripts and the list phase write here; the wrapper gives each test its own folder.
         c.env("LLVM_PROFILE_FILE", cargo_profile_file(&target));
@@ -905,6 +949,14 @@ fn run(args: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sweep_with_every_profile_folder_busy_is_skipped() {
+        let busy = layr_cache::retest::Swept { freed: 0, failed: 0, busy: 2 };
+        assert_eq!(partly_swept("target", &busy, 2), "target: sweep skipped (no free lock in 2 profile folder(s))");
+        let mixed = layr_cache::retest::Swept { freed: 0, failed: 0, busy: 1 };
+        assert!(partly_swept("target", &mixed, 2).contains("swept in part"));
+    }
 
     #[test]
     fn dylib_file_name_uses_underscores() {

@@ -96,8 +96,11 @@ ok "without the mark the next new line fetches the cache" cmp -s "$P/side/target
 (cd "$Y/s6" && head -c 1000 /dev/urandom > target/mine.bin && yl save --overlays -q)
 odb=$T/y/store/projects/p/meta/overlays/$TG/meta/db/layr.sqlite
 mine=$(python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT head FROM lines WHERE name=?", ("s6",)).fetchone()[0])' "$odb")
-chflags -R nouchg "$T/y/store/projects/p/meta/overlays/$TG/states/$mine" 2>/dev/null
-rm -rf "$T/y/store/projects/p/meta/overlays/$TG/states/$mine"
+# The native copy of a cache head stays next to its objects (docs/objects.md): remove it as gc would.
+d="$T/y/store/projects/p/meta/overlays/$TG/states/$mine"
+chflags -R nouchg "$d" 2>/dev/null
+rm -rf "$d" 2>/dev/null
+[ -e "$d" ] && btrfs property set -ts "$d" ro false 2>/dev/null && btrfs subvolume delete "$d" >/dev/null 2>&1
 python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("UPDATE states SET present=0 WHERE id=?", (sys.argv[2],)); c.commit()' "$odb" "$mine"
 out=$(yl fsck 2>&1); code=$?
 eq "fsck rejects an unpushed cache of this machine without a tree" 1 "$code"

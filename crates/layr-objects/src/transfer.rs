@@ -49,31 +49,29 @@ fn walk(store: &Store, id: &Id, seen: &mut HashSet<Id>, trees: &mut Vec<(Id, Kin
 /// The trees that `tree` reaches and the store lacks, as far as the store's trees go: a tree that
 /// is missing is named, its subtrees are not (they come with it).
 pub fn missing_trees(store: &Store, tree: &Id) -> Result<Vec<Id>> {
-    let mut seen = HashSet::new();
-    let mut missing = Vec::new();
-    let mut stack = vec![*tree];
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        if !store.has(&id) {
-            missing.push(id);
-            continue;
-        }
-        for entry in store.get_tree(&id)?.entries {
-            if let Node::Dir { tree } = entry.node {
-                stack.push(tree);
-            }
-        }
-    }
-    Ok(missing)
+    missing(store, tree, |id, stack| {
+        stack.extend(store.get_tree(id)?.entries.into_iter().filter_map(|e| match e.node {
+            Node::Dir { tree } => Some(tree),
+            _ => None,
+        }));
+        Ok(())
+    })
 }
 
 /// Missing folder times tables, stopping at a table the store does not have yet.
 pub fn missing_times(store: &Store, root: &Id) -> Result<Vec<Id>> {
-    let mut seen = HashSet::new();
-    let mut missing = Vec::new();
-    let mut stack = vec![*root];
+    missing(store, root, |id, stack| {
+        stack.extend(store.get_times(id)?.records.into_iter().filter_map(|record| match record {
+            crate::times::Record::Folder(child) => Some(child),
+            _ => None,
+        }));
+        Ok(())
+    })
+}
+
+/// The objects below `root` that the store lacks: `children` pushes the children of an object that it has.
+fn missing(store: &Store, root: &Id, children: impl Fn(&Id, &mut Vec<Id>) -> Result<()>) -> Result<Vec<Id>> {
+    let (mut seen, mut missing, mut stack) = (HashSet::new(), Vec::new(), vec![*root]);
     while let Some(id) = stack.pop() {
         if !seen.insert(id) {
             continue;
@@ -82,11 +80,7 @@ pub fn missing_times(store: &Store, root: &Id) -> Result<Vec<Id>> {
             missing.push(id);
             continue;
         }
-        for record in store.get_times(&id)?.records {
-            if let crate::times::Record::Folder(child) = record {
-                stack.push(child);
-            }
-        }
+        children(&id, &mut stack)?;
     }
     Ok(missing)
 }

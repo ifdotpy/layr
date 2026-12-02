@@ -23,7 +23,7 @@ l overlay set "$TG" --history 10 >/dev/null
 db() { python3 -c 'import sqlite3,sys; r=sqlite3.connect(sys.argv[1]).execute(sys.argv[2], sys.argv[3:]).fetchone(); print("" if r is None else r[0])' "$O/meta/db/layr.sqlite" "$@"; }
 head_of() { db "SELECT head FROM lines WHERE name=?" "$1"; }
 objects_of() { [ -e "$O/meta/objects/states/$1" ] && echo yes || echo no; }
-# Allocated bytes of the cache storage, as layr counts them: the object store and the state folders.
+# Allocated bytes of the object store and the state folders, every name counted (an upper bound of what layr counts).
 kb() { python3 - "$O" <<'EOF'
 import os, sys
 total = 0
@@ -75,7 +75,8 @@ has "gc -n names what it would drop" "over the limit 32.0 MiB (cache.local-limit
 eq "gc -n drops nothing" yes "$(objects_of "$c2")"
 out=$(l gc 2>&1); code=$?
 eq "gc works" 0 "$code"
-has "gc drops the caches used longest ago" "cache state(s) used longest ago, now" "$out"
+has "gc drops the caches used longest ago" "cache state(s) used longest ago (their own files" "$out"
+has "gc measures the storage again" ", now " "$out"
 eq "the objects of c2 went" no "$(objects_of "$c2")"
 eq "c2 has no folder here" "" "$(ls -d "$O/states/$c2" 2>/dev/null)"
 eq "the record of c2 stays" 0 "$(db "SELECT deleted FROM states WHERE id=?" "$c2")"

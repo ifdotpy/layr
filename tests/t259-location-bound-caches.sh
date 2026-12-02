@@ -10,7 +10,8 @@ export LAYR_ROOT=$FS/store
 mkdir -p "$LAYR_ROOT"
 
 sample "$T/src"
-echo 'target regenerable cache-location-bound' > "$T/src/.layrattributes"
+printf 'target regenerable cache-location-bound\na-first regenerable cache-location-bound\n' > "$T/src/.layrattributes"
+printf '/a-first/\n' >> "$T/src/.gitignore"
 printf '[package]\nname = "location"\nversion = "0.1.0"\n' > "$T/src/Cargo.toml"
 l init locations --from "$T/src" -q >/dev/null
 P=$LAYR_ROOT/projects/locations/lines
@@ -41,7 +42,28 @@ eq "the destination keeps its own compatible output" main "$(cat target/own)"
 out=$(l line move other "$FS/moved-other" 2>&1); rc=$?
 no "moving a live incompatible cache is refused" test "$rc" = 0
 eq "the refused move preserves the source cache" other "$(cat "$P/other/target/foreign")"
+ok "the refused move preserves the earlier marker-only cache" test -f "$P/other/a-first/.layr-cache-location"
+history=$(cd "$P/other" && l doctor 2>&1)
+no "the refused move records no cold start for it" sh -c 'echo "$1" | grep -q "Relocate"' _ "$history"
 no "the refused move publishes no destination" test -e "$FS/moved-other"
+
+# A marker that does not parse is refused before the line moves: the move's check and the final check agree.
+l line new -q garbled main >/dev/null
+mkdir -p "$P/garbled/a-first"; printf '{' > "$P/garbled/a-first/.layr-cache-location"
+out=$(l line move garbled "$FS/moved-garbled" 2>&1); rc=$?
+no "moving a line with a malformed cache marker is refused" test "$rc" = 0
+ok "the refused move keeps the line at its place" test -d "$P/garbled/a-first"
+eq "the malformed marker stays byte for byte" '{' "$(cat "$P/garbled/a-first/.layr-cache-location")"
+no "the refused move publishes no destination either" test -e "$FS/moved-garbled"
+# A marker this user cannot read is refused the same way (root reads any file).
+if [ "$(id -u)" != 0 ]; then
+    printf '{}' > "$P/garbled/a-first/.layr-cache-location"; chmod 000 "$P/garbled/a-first/.layr-cache-location"
+    out=$(l line move garbled "$FS/moved-unreadable" 2>&1); rc=$?
+    no "moving a line with an unreadable cache marker is refused" test "$rc" = 0
+    ok "the line stays at its place" test -d "$P/garbled/a-first"
+    no "and no destination is published" test -e "$FS/moved-unreadable"
+    chmod 644 "$P/garbled/a-first/.layr-cache-location"
+fi
 
 # A configured cache path may be a symlink; provenance must not write through it.
 mkdir "$T/outside"
@@ -84,7 +106,8 @@ cd "$P/main"
 l protect main --remove >/dev/null 2>&1 || true
 l config cache.portable '["target"]' >/dev/null
 l config regenerable '["target"]' >/dev/null
-echo portable > target/shared
+# A cargo profile folder (cargo relocation refuses a target folder in a layout that it does not know).
+mkdir -p target/debug/.fingerprint; echo portable > target/shared
 l save --overlays -q
 l line new -q portable main >/dev/null
 eq "the project path-list opt-in shares output" portable "$(cat "$P/portable/target/shared")"
@@ -92,8 +115,8 @@ eq "the project path-list opt-in shares output" portable "$(cat "$P/portable/tar
 # A real Cargo relocation error: a binary dep-info entry is a directory. Moving a unit whose
 # workspace manifest is unchanged reaches the read of that entry and fails even when run as root.
 l overlay set "$TG" --prune none >/dev/null
-mkdir -p target/debug/deps target/debug/.fingerprint/unit-aaa/dep-broken
-printf '%s/target/debug/deps/unit-aaa.d: %s/Cargo.toml\n' "$PWD" "$PWD" > target/debug/deps/unit-aaa.d
+mkdir -p target/debug/deps target/debug/.fingerprint/unit-aaaaaaaaaaaaaaaa/dep-broken
+printf '%s/target/debug/deps/unit-aaaaaaaaaaaaaaaa.d: %s/Cargo.toml\n' "$PWD" "$PWD" > target/debug/deps/unit-aaaaaaaaaaaaaaaa.d
 l save --overlays -q
 l overlay set "$TG" --prune cargo >/dev/null
 out=$(l line new broken main 2>&1)

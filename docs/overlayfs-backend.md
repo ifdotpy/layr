@@ -5,7 +5,7 @@ This page is part of the [Layr documentation](../README.md#documentation).
 The Linux `overlayfs` feature adds a backend for a VM with ext4 or XFS and root mount permission.
 See [the setup, transfer rules and limits](overlayfs.md).
 The default Linux build remains btrfs.
-Working caches are ordinary directories, so tools can remove and recreate them with `rm -rf`.
+Caches created in the working line are ordinary directories. Taken caches are writable mounts over their saved layers.
 Snapshots copy the upper layer and share unchanged lower layers.
 
 ### OverlayFS benchmark results

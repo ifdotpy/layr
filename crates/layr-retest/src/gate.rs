@@ -193,7 +193,7 @@ fn with_env<'a>(cmd: &'a mut Command, env: &[(String, String)]) -> &'a mut Comma
 /// The env of the gate: the project's `env` (none without `Cargo.toml`), and `RUSTC_WRAPPER` cleared.
 fn gate_env(root: &Path) -> Result<Vec<(String, String)>> {
     let mut env = if root.join("Cargo.toml").is_file() {
-        layr_cache::cargo::settings(&layr_cache::LocalHost::new(std::time::Duration::from_secs(3600)), root)?.env
+        layr_cache::retest::settings(&layr_cache::LocalHost::new(std::time::Duration::from_secs(3600)), root)?.env
     } else {
         Vec::new()
     };
@@ -247,7 +247,7 @@ pub fn run(args: &[String]) -> Result<i32> {
     let cargo = root.join("Cargo.toml").is_file();
     let env = gate_env(&root)?;
     if cargo {
-        match with_env(layr_cache::cargo::cargo_cmd().args(["fetch", "--locked"]), &env).status() {
+        match with_env(layr_cache::retest::cargo_cmd().args(["fetch", "--locked"]), &env).status() {
             Ok(s) if s.success() => {}
             Ok(s) => eprintln!("layr-retest gate: cargo fetch failed ({s}); the command may miss new crates"),
             Err(e) => eprintln!("layr-retest gate: cannot start cargo fetch: {e}; the command may miss new crates"),
@@ -276,7 +276,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             eprintln!("layr-retest gate: the command failed, so the sweep coverage of its cargo calls is not checked");
         } else {
             // Before the sweep: the sweep removes the units that no sweep command lists, the ones this check names.
-            match layr_cache::cargo::settings(&crate::retest_host(), &root) {
+            match layr_cache::retest::settings(&layr_cache::retest_host(), &root) {
                 Ok(settings) => {
                     let started = Instant::now();
                     let calls = crate::cover::read_calls(&s.log);

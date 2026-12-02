@@ -495,7 +495,8 @@ t58, t23, t37; unit test `prune_keeps_what_kept_states_reach_and_drops_the_rest`
    part of an overlay goes to the overlay's own object store (`meta/overlays/<overlay>/meta/objects`),
    written incrementally against the part before it (`objstore::enabled`, `record_states`). The
    immutable flag of sealed files is handled by the store's clone hook. A part gives up its native
-   copy once its objects are durable, and `layr gc` prunes what no kept state reaches ("Local space
+   copy once its objects are durable, except the head of each cache overlay line (a take is then one snapshot;
+   cache-overlays.md section 5), and `layr gc` prunes what no kept state reaches ("Local space
    and history of parts" above). Test t236.
 8. Layr Cloud: a state with parts needs no API change (checked 2026-11-12 against layr-cloud
    `crates/layr-gateway`). Each overlay is already its own layer scope (`overlays/<name>/`) with

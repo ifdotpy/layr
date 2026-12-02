@@ -13,8 +13,8 @@
 //! resumes without losing work. The gateway gives one runner per project and platform a scan at a
 //! time, so two runners never run the same check at once.
 
-use crate::errors::{error, Kind as ErrorKind};
 use crate::ctx::Ctx;
+use crate::errors::{error, Kind as ErrorKind};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -388,12 +388,13 @@ fn layr(root: &Path, args: &[&str]) -> Result<(i32, String)> {
     let exe = std::env::current_exe()?;
     let home = std::env::var("HOME").unwrap_or_default();
     let bin = exe.parent().map(|p| p.display().to_string()).unwrap_or_default();
+    let path = crate::cache_hook::owner_path_defaults(Path::new(&home));
     let output = std::process::Command::new(exe)
         .args(args)
         .env_clear()
         .env("HOME", &home)
         // This program's folder first: another layr on PATH may be another version.
-        .env("PATH", format!("{bin}:{home}/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin"))
+        .env("PATH", format!("{bin}:{path}"))
         .env("LAYR_ROOT", root)
         .env("LAYR_GATEWAY_TOKEN_FILE", dir(root).join("token"))
         .stdin(std::process::Stdio::null())

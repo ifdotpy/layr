@@ -2,8 +2,19 @@
 //! Exit code 0 when all is fine, 1 when there is a warning.
 
 use anyhow::Result;
+#[cfg(test)]
+use layr_cache::retest::{absolute_rerun_paths, compiled_path_hits, dot_git_rerun_paths};
+use layr_cache::{
+    retest::{
+        compiled_path_findings, metadata, no_compiled_paths, outside_source_findings, profile_dirs, prune_findings, rerun_checks,
+        rust_files, settings_from_metadata, shell_env_findings, test_part,
+    },
+    Finding,
+};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::process::Command;
 
 /// A record older than this many days is a warning: a run after it selects many tests.
@@ -11,17 +22,12 @@ const OLD_BASELINE_DAYS: u64 = 14;
 /// `target/retest` above this many bytes is a warning.
 const BIG_RETEST_BYTES: u64 = 20 << 30;
 
-#[derive(Debug, PartialEq)]
-pub struct Finding {
-    pub warn: bool,
-    pub text: String,
+fn ok(text: impl Into<String>) -> Finding {
+    Finding::new("retest.check", false, text)
 }
 
-fn ok(text: impl Into<String>) -> Finding {
-    Finding { warn: false, text: text.into() }
-}
 fn warn(text: impl Into<String>) -> Finding {
-    Finding { warn: true, text: text.into() }
+    Finding::new("retest.check", true, text)
 }
 
 pub fn fmt_size(b: u64) -> String {
@@ -72,41 +78,6 @@ pub fn bin_path_hits(src: &str, bins: &[String]) -> Vec<(usize, String)> {
     out
 }
 
-/// The cargo variables whose value is a path of this folder: `env!` of one compiles the path into the crate.
-const PATH_VARS: &[&str] = &["CARGO_MANIFEST_DIR", "CARGO_BIN_EXE_", "CARGO_TARGET_TMPDIR", "OUT_DIR"];
-
-/// Lines of a source that compile a path of this folder in: `env!` or `option_env!` of a path variable
-/// (`PATH_VARS`). Such a crate names the line's folder, so a cache taken at another path (another line,
-/// another machine) builds it again. `OUT_DIR` is in the target folder and moves with it: it is not listed.
-/// Returns (line number, line).
-pub fn compiled_path_hits(src: &str) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
-    for (i, l) in src.lines().enumerate() {
-        let t = l.trim();
-        if t.starts_with("//") {
-            continue;
-        }
-        let hit = ["env!(\"", "option_env!(\""].iter().any(|p| {
-            t.split(p).skip(1).any(|rest| {
-                let name = rest.split('"').next().unwrap_or("");
-                PATH_VARS.iter().any(|v| *v != "OUT_DIR" && (name == *v || (v.ends_with('_') && name.starts_with(v))))
-            })
-        });
-        if hit {
-            out.push((i + 1, t.to_string()));
-        }
-    }
-    out
-}
-
-/// The part of a source that holds tests: all of a file under `tests/`, else from `#[cfg(test)]` on.
-fn test_part<'a>(path: &Path, src: &'a str) -> &'a str {
-    if path.components().any(|c| c.as_os_str() == "tests") {
-        return src;
-    }
-    src.find("\n#[cfg(test)]").map_or("", |i| &src[i..])
-}
-
 /// One crate's test binaries: the integration tests (each is one more binary to link) and their sizes.
 pub struct CrateBins {
     pub package: String,
@@ -147,47 +118,12 @@ fn dir_size(p: &Path) -> u64 {
         .sum()
 }
 
-fn rust_files(dir: &Path, v: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let p = e.path();
-        let name = e.file_name();
-        if p.is_dir() {
-            if !matches!(name.to_str(), Some("target" | ".git" | "node_modules" | ".layr-retest")) {
-                rust_files(&p, v);
-            }
-        } else if p.extension().is_some_and(|x| x == "rs") {
-            v.push(p);
-        }
-    }
-}
-
-/// The profile folders under `root/target`: a folder with cargo's build output (`build` or `.fingerprint`), at most
-/// three levels down (`target/debug`, `target/<triple>/release`, `target/retest/debug`). A profile folder is not searched further.
-pub fn profile_dirs(root: &Path) -> Vec<PathBuf> {
-    fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        dirs.sort();
-        for p in dirs {
-            if p.join("build").is_dir() || p.join(".fingerprint").is_dir() {
-                out.push(p);
-            } else if depth < 3 {
-                walk(&p, depth + 1, out);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(&root.join("target"), 1, &mut out);
-    out
-}
-
 /// The newest executable `<name>-<hash>` in the `deps` folder of any profile folder under `target`.
 fn test_binary_size(root: &Path, name: &str) -> Option<u64> {
     let stem = name.replace('-', "_");
     profile_dirs(root)
         .iter()
-        .flat_map(|p| layr_cache::cargo::layout::Layout::output_dirs(p))
+        .flat_map(|p| layr_cache::retest::Layout::output_dirs(p))
         .filter_map(|dir| std::fs::read_dir(dir).ok())
         .flatten()
         .flatten()
@@ -200,77 +136,8 @@ fn test_binary_size(root: &Path, name: &str) -> Option<u64> {
         .map(|m| m.1)
 }
 
-/// A variable that changes the unit hash of a build: the incremental flag, the flags, and the profile and build
-/// settings of cargo. The sweep keeps the units of the project env only (`[workspace.metadata.layr-retest] env`).
-fn hash_var(name: &str) -> bool {
-    matches!(name, "CARGO_INCREMENTAL" | "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "RUSTC_WRAPPER" | "RUSTC_WORKSPACE_WRAPPER")
-        || name.starts_with("CARGO_PROFILE_")
-        || name.starts_with("CARGO_BUILD_")
-}
-
-/// A warning for each hash variable of the shell env whose value is not the value of the project env. Builds
-/// from that shell make units that the sweep does not keep (docs/cache-overlays.md, section 19).
-fn shell_env_findings(shell: &[(String, String)], project: &[(String, String)]) -> Vec<Finding> {
-    let keep = "builds from this shell make units that the sweep does not keep (docs/cache-overlays.md, section 19)";
-    shell
-        .iter()
-        .filter(|(k, _)| hash_var(k))
-        .filter_map(|(k, v)| match project.iter().find(|(pk, _)| pk == k) {
-            Some((_, pv)) if pv == v => None,
-            Some((_, pv)) => Some(warn(format!("shell sets {k}={v}, the project env sets {k}={pv}: {keep}"))),
-            None => Some(warn(format!("shell sets {k}={v}, the project env does not: {keep}"))),
-        })
-        .collect()
-}
-
-/// Whether the cargo prune can run on `root`: every `sweep` command of the project must be fresh in `target`. A
-/// stale unit makes the prune skip the folder at each save, and the garbage stays. The check lists the units
-/// without building (cargo stops at the first unit that is not fresh) and names the unit and the command.
-fn prune_findings(root: &Path) -> Vec<Finding> {
-    let host = crate::retest_host();
-    let Ok(cfg) = layr_cache::cargo::settings(&host, root) else {
-        return Vec::new();
-    };
-    let target = root.join("target");
-    if !cfg.listed {
-        return Vec::new();
-    }
-    if !layr_cache::cargo::built(&target) {
-        let build: Vec<String> = cfg.commands.iter().map(|a| format!("cargo {}", a.join(" "))).collect();
-        let text = format!("prune: no build output in target, so the sweep commands never ran; run `{}`", build.join("` and `"));
-        return vec![warn(text)];
-    }
-    let mut env = cfg.env.clone();
-    env.push(("CARGO_NET_OFFLINE".to_string(), "true".to_string()));
-    let mut out = Vec::new();
-    let groups = match layr_cache::cargo::live_by_profile(&host, root, &target, &env, &cfg.commands) {
-        Ok(g) => g,
-        Err(e) => return vec![warn(format!("prune skipped: {e:#}"))],
-    };
-    for (profile, cmds, listed) in groups {
-        match listed {
-            layr_cache::cargo::Listed::NotFresh(why) => {
-                let unit = why.trim_start_matches("Compiling ").trim_start_matches("Dirty ");
-                let build: Vec<String> = cmds.iter().map(|a| format!("cargo {}", a.join(" "))).collect();
-                out.push(warn(format!(
-                    "prune skipped for {profile}: unit {unit} is not fresh for the standard commands; build with `{}` or add it to [workspace.metadata.layr-retest] sweep",
-                    build.join("` and `")
-                )));
-            }
-            layr_cache::cargo::Listed::Busy(_) => {
-                out.push(ok(format!("prune: the {profile} build lock is busy; the check is skipped")))
-            }
-            layr_cache::cargo::Listed::Fresh(_) => {}
-        }
-    }
-    if out.is_empty() {
-        out.push(ok("prune: the standard commands are fresh in every profile folder"));
-    }
-    out
-}
-
 fn tool_checks(f: &mut Vec<Finding>) {
-    match out(layr_cache::cargo::cargo_cmd().args(["nextest", "--version"])) {
+    match out(layr_cache::retest::cargo_cmd().args(["nextest", "--version"])) {
         Some(v) => f.push(ok(format!("cargo-nextest: {}", v.lines().next().unwrap_or("").trim()))),
         None => f.push(warn("cargo-nextest is missing; run: cargo install cargo-nextest --locked")),
     }
@@ -288,86 +155,6 @@ fn tool_checks(f: &mut Vec<Finding>) {
                 _ => f.push(warn("cannot read the LLVM version of rustc or llvm-profdata")),
             }
         }
-    }
-}
-
-/// The `rerun-if-changed` values of the build script outputs in `target_dir`
-/// (`<target_dir>/build/<package>-<hash>/output`) that `want` accepts. Returns `(package, path)`
-/// without duplicates, and whether any build output was read.
-fn rerun_paths(target_dir: &Path, want: impl Fn(&str) -> bool) -> (Vec<(String, String)>, bool) {
-    let mut hits = Vec::new();
-    let mut seen = false;
-    for (package, path) in layr_cache::cargo::layout::Layout::build_script_outputs(target_dir) {
-        let Ok(text) = std::fs::read_to_string(path) else { continue };
-        seen = true;
-        for line in text.lines() {
-            let Some(v) = line.strip_prefix("cargo:rerun-if-changed=").or_else(|| line.strip_prefix("cargo::rerun-if-changed="))
-            else {
-                continue;
-            };
-            if want(v) {
-                let hit = (package.clone(), v.to_string());
-                if !hits.contains(&hit) {
-                    hits.push(hit);
-                }
-            }
-        }
-    }
-    (hits, seen)
-}
-
-/// Absolute `rerun-if-changed` paths under `root` in the build script outputs of `target_dir`.
-/// Every line has its own absolute path, so such a path makes cargo rebuild the build script and
-/// all crates after it in each new line.
-pub fn absolute_rerun_paths(target_dir: &Path, root: &Path) -> (Vec<(String, String)>, bool) {
-    rerun_paths(target_dir, |v| Path::new(v).is_absolute() && Path::new(v).starts_with(root))
-}
-
-/// `rerun-if-changed` paths with a `.git` component (relative or absolute) in the build script
-/// outputs of `target_dir`. Each layr line has its own `.git`, so such a path rebuilds the build
-/// script and all crates after it in each new line.
-pub fn dot_git_rerun_paths(target_dir: &Path) -> (Vec<(String, String)>, bool) {
-    rerun_paths(target_dir, |v| Path::new(v).components().any(|c| c.as_os_str() == ".git"))
-}
-
-fn rerun_checks(root: &Path, f: &mut Vec<Finding>) {
-    let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let mut seen = false;
-    let mut bad = false;
-    let mut reported: Vec<String> = Vec::new();
-    for d in profile_dirs(root) {
-        let (mut abs, s) = absolute_rerun_paths(&d, root);
-        if canon != root {
-            abs.extend(absolute_rerun_paths(&d, &canon).0);
-        }
-        let (git, _) = dot_git_rerun_paths(&d);
-        seen |= s;
-        let texts = abs
-            .into_iter()
-            .map(|(package, path)| {
-                format!(
-                    "{package}: build script prints an absolute rerun-if-changed path {path}; \
-                     print a path relative to CARGO_MANIFEST_DIR (an absolute path rebuilds it in every new line)"
-                )
-            })
-            .chain(git.into_iter().map(|(package, path)| {
-                format!(
-                    "{package}: build script watches {path} in .git, which rebuilds it in every new line; \
-                     take the version from the build environment (for example an env var set by the release build) instead of watching .git"
-                )
-            }));
-        for text in texts {
-            bad = true;
-            if !reported.contains(&text) {
-                reported.push(text.clone());
-                f.push(warn(text));
-            }
-        }
-    }
-    if !seen {
-        f.push(ok("build once to check build script paths"));
-    } else if !bad {
-        f.push(ok("no build script prints an absolute rerun-if-changed path or a path in .git"));
     }
 }
 
@@ -407,39 +194,6 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Units that name a source of another folder of the workspace by its absolute path (`relocate::outside_sources`).
-/// One finding per package, with the number of such files and the first ones.
-fn outside_source_findings(root: &Path) -> Vec<Finding> {
-    let target = root.join("target");
-    if !target.is_dir() {
-        return Vec::new();
-    }
-    let mut by_package: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = Default::default();
-    for (unit, path) in layr_cache::relocate::outside_sources(&target, root) {
-        // The lib, test and clippy units of a package name the same files.
-        let package = unit.rsplit_once('-').map_or(unit.as_str(), |(p, _)| p).to_string();
-        by_package.entry(package).or_default().insert(path);
-    }
-    if by_package.is_empty() {
-        return vec![ok("no unit names a file of another workspace folder by an absolute path")];
-    }
-    by_package
-        .into_iter()
-        .map(|(package, files)| {
-            let first: Vec<&str> = files.iter().take(3).map(String::as_str).collect();
-            let more = if files.len() > 3 { format!(" and {} more", files.len() - 3) } else { String::new() };
-            warn(format!(
-                "{package}: includes {} file(s) out of its package ({}{more}), which cargo names by an absolute path; \
-                 a copy of the workspace at another path builds it again, and a new line keeps it warm only when each file \
-                 has the same bytes there. Move a shared file into the package, or copy it to OUT_DIR in build.rs (watch it \
-                 with a relative rerun-if-changed path) and include it from env!(\"OUT_DIR\")",
-                files.len(),
-                first.join(", ")
-            ))
-        })
-        .collect()
-}
-
 pub fn check(root: &Path) -> Vec<Finding> {
     let mut f = Vec::new();
     if !root.join("Cargo.toml").is_file() {
@@ -447,13 +201,13 @@ pub fn check(root: &Path) -> Vec<Finding> {
         return f;
     }
     tool_checks(&mut f);
-    if let Ok(cfg) = layr_cache::cargo::settings(&crate::retest_host(), root) {
-        let shell: Vec<(String, String)> = std::env::vars().collect();
-        f.extend(shell_env_findings(&shell, &cfg.env));
+    let host = layr_cache::retest_host();
+    let meta = metadata(&host, root).ok();
+    if let Some(cfg) = meta.as_ref().and_then(|meta| settings_from_metadata(meta).ok()) {
+        f.extend(shell_env_findings(&host, &cfg.env));
+        f.extend(prune_findings(&host, root, &cfg));
     }
-    f.extend(prune_findings(root));
 
-    let meta: Option<Value> = layr_cache::cargo::metadata(&crate::retest_host(), root).ok();
     let Some(meta) = meta else {
         f.push(warn("cargo metadata failed; fix the workspace first"));
         return f;
@@ -486,48 +240,28 @@ pub fn check(root: &Path) -> Vec<Finding> {
     let advice: Vec<Finding> = crates.iter().filter_map(merge_advice).collect();
     f.extend(advice);
 
-    let mut files = Vec::new();
-    rust_files(root, &mut files);
-    let all_files = files.clone();
+    let mut paths = Vec::new();
     let mut hits = 0;
-    for p in files {
-        let Ok(src) = std::fs::read_to_string(&p) else { continue };
-        let part = test_part(&p, &src);
+    rust_files(root, &|path| path.file_name().is_some_and(|name| name == "node_modules"), &mut |p, src| {
+        let part = test_part(p, src);
         let skipped = src[..src.len() - part.len()].matches('\n').count();
-        for (n, l) in bin_path_hits(part, &bins) {
+        for (n, line) in bin_path_hits(part, &bins) {
             hits += 1;
             f.push(warn(format!(
-                "{}:{}: starts a bin by path or env variable, not instrumented, forces full runs; use std::env::var(\"CARGO_BIN_EXE_<name>\") (cargo and nextest set it when an integration test runs): {l}",
-                p.strip_prefix(root).unwrap_or(&p).display(),
+                "{}:{}: starts a bin by path or env variable, not instrumented, forces full runs; use std::env::var(\"CARGO_BIN_EXE_<name>\") (cargo and nextest set it when an integration test runs): {line}",
+                p.strip_prefix(root).unwrap_or(p).display(),
                 n + skipped
             )));
         }
-    }
+        paths.extend(compiled_path_findings(root, p, src));
+    });
     if hits == 0 {
         f.push(ok("no test starts a workspace bin by a path or an env variable"));
     }
-    let mut paths = 0;
-    for p in &all_files {
-        let Ok(src) = std::fs::read_to_string(p) else { continue };
-        let tests = test_part(p, &src);
-        let first_test_line = src[..src.len() - tests.len()].matches('\n').count();
-        for (n, l) in compiled_path_hits(&src) {
-            paths += 1;
-            let advice = if n > first_test_line {
-                "read it at run time with std::env::var (cargo and nextest set CARGO_MANIFEST_DIR for every test, and CARGO_BIN_EXE_<name> for integration tests)"
-            } else {
-                "take the path at run time (an argument, a config file or the executable's location)"
-            };
-            f.push(warn(format!(
-                "{}:{}: compiles a path of this folder in, so a cache taken at another path builds this crate again; {advice}: {l}",
-                p.strip_prefix(root).unwrap_or(p).display(),
-                n
-            )));
-        }
+    if paths.is_empty() {
+        paths.push(no_compiled_paths());
     }
-    if paths == 0 {
-        f.push(ok("no crate compiles a path of this folder in (env! of CARGO_MANIFEST_DIR or CARGO_BIN_EXE_*)"));
-    }
+    f.extend(paths);
 
     let recs: Vec<_> = std::fs::read_dir(root.join(".layr-retest"))
         .into_iter()
@@ -555,8 +289,8 @@ pub fn check(root: &Path) -> Vec<Finding> {
     } else {
         ok(text)
     });
-    rerun_checks(root, &mut f);
-    f.extend(outside_source_findings(root));
+    rerun_checks(root, &root.join("target"), &mut f);
+    f.extend(outside_source_findings(root, &root.join("target")));
     f.extend(gate_coverage_findings(root));
     f
 }
@@ -608,11 +342,7 @@ mod tests {
         assert_eq!(compiled_path_hits("let d = env!(\"CARGO_MANIFEST_DIR\");").len(), 1);
         assert_eq!(compiled_path_hits("let b = env!(\"CARGO_BIN_EXE_layr\");").len(), 1);
         assert_eq!(compiled_path_hits("let t = option_env!(\"CARGO_TARGET_TMPDIR\");").len(), 1);
-        assert_eq!(
-            compiled_path_hits("include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));").len(),
-            0,
-            "OUT_DIR moves with target"
-        );
+        assert_eq!(compiled_path_hits("include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));").len(), 1, "OUT_DIR builds again");
         assert_eq!(compiled_path_hits("let d = std::env::var(\"CARGO_MANIFEST_DIR\");").len(), 0, "the run-time form");
         assert_eq!(compiled_path_hits("// env!(\"CARGO_MANIFEST_DIR\")").len(), 0);
     }
@@ -693,7 +423,7 @@ mod tests {
     fn rerun_rule_reads_a_release_only_target() {
         let root = release_only_root("rerun");
         let mut f = Vec::new();
-        rerun_checks(&root, &mut f);
+        rerun_checks(&root, &root.join("target"), &mut f);
         let _ = std::fs::remove_dir_all(&root);
         assert!(f.iter().any(|x| x.warn && x.text.contains("absolute rerun-if-changed")), "{f:?}");
     }
@@ -761,27 +491,6 @@ mod tests {
         let got = profile_dirs(&t);
         let _ = std::fs::remove_dir_all(&t);
         assert_eq!(got, vec![target.join("debug"), target.join("release"), target.join("retest").join("debug"),]);
-    }
-
-    #[test]
-    fn warns_on_a_shell_hash_var_that_differs_from_the_project_env() {
-        let project = vec![("CARGO_INCREMENTAL".to_string(), "1".to_string())];
-        let shell = vec![
-            ("CARGO_INCREMENTAL".to_string(), "0".to_string()),
-            ("CARGO_PROFILE_DEV_DEBUG".to_string(), "2".to_string()),
-            ("HOME".to_string(), "/x".to_string()),
-        ];
-        let f = shell_env_findings(&shell, &project);
-        assert_eq!(f.len(), 2, "{f:?}");
-        assert!(f.iter().all(|x| x.warn));
-        assert!(f[0].text.contains("project env sets CARGO_INCREMENTAL=1"), "{}", f[0].text);
-    }
-
-    #[test]
-    fn same_value_as_the_project_env_is_fine() {
-        let project = vec![("CARGO_INCREMENTAL".to_string(), "1".to_string())];
-        let shell = vec![("CARGO_INCREMENTAL".to_string(), "1".to_string())];
-        assert!(shell_env_findings(&shell, &project).is_empty());
     }
 
     #[test]

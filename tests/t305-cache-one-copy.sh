@@ -39,9 +39,15 @@ head -c 8000000 /dev/urandom > target/debug/big.bin
 echo small > target/debug/small.txt
 echo a >> notes.txt
 ok "a named save saves the cache" l save -qam "first build"
-l gc -q >/dev/null 2>&1
+# Right after the save, before gc or a new line: the save cloned the new blob from the file of the sealed state
+# (fclonefileat), so the blob shares the state file's blocks and the state file keeps its seal.
 blob=$(find "$O/meta/objects/blobs" -type f -size +7000k 2>/dev/null | head -1)
 ok "the object store holds the large file as a hot blob" test -n "$blob"
+sync; sleep 1
+eq "the fresh blob shares all its blocks (private bytes)" 0 "$(private_bytes "$blob")"
+eq "the blob has the bytes of the build" "$(shasum < target/debug/big.bin)" "$(shasum < "$blob")"
+no "doctor names no copy of the save" grep -q 'storage\.' <<<"$(l doctor --json)"
+l gc -q >/dev/null 2>&1
 sync; sleep 1
 
 # A new line builds the cache folder from the objects when the native copy is gone, else clones the copy.

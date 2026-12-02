@@ -1,0 +1,13 @@
+id: tool-strings-node
+valid:
+  - 'fn name() { let node = "node-id"; }'
+  - '// pnpm-lock.yaml is for the adapter.'
+  - 'use crate::proc::run;'
+  - 'use crate::{fs::node, tree::Thing};'
+invalid:
+  - 'fn hook() { host.command("pnpm"); }'
+  - 'const MARK: &str = r#"node_modules"#;'
+  - 'use super::node::NPM as OtherTool;'
+  - 'use crate::node::{self as adapter, Tool};'
+  - 'use crate::{node::Adapter, fs};'
+  - 'use crate::{fs::{Tree}, node::Adapter};'

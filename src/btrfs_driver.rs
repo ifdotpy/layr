@@ -58,6 +58,11 @@ impl TreeRead for Reader {
     fn read_link(&self, path: &RelPath) -> Result<Vec<u8>> {
         self.directory.read_link(path)
     }
+    /// The file itself (opened without following links): an object write or a copy clones it, so the copy shares
+    /// its blocks. The clone holds the bytes of the moment it was made, as a read would.
+    fn file_clone(&self, path: &RelPath) -> Result<Option<FileClone>> {
+        Ok(Some(FileClone { file: self.directory.open_native_file(path)?, check: Box::new(|_| Ok(())), prepare: None }))
+    }
 }
 impl TreeWrite for Reader {
     fn put(&self, path: &RelPath, data: EntryData<'_>, attributes: &EntryAttributes) -> Result<()> {

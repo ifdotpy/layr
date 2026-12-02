@@ -188,11 +188,15 @@ pub(crate) fn save_expected_head(ctx: &Ctx, args: &[String], expected_head: Opti
             repo.authorize_line(ctx, &l, crate::repo::LineOp::Save)?;
         }
         let mut prepared = None;
+        let mut recorded = crate::source_times::Recorded::default();
         if a.has("--caches") {
             // A cache copy that a later cache fails to make leaves the earlier ones in the work folder.
             repo.hold(repo.pin(&[&l.head, &repo.save_base(&l)?])?);
-            let refused = match prepare_caches(repo, &l, &only) {
-                Ok(r) => r,
+            let refused = match prepare_caches(ctx, repo, &l, &only) {
+                Ok((r, made)) => {
+                    recorded = made;
+                    r
+                }
                 Err(e) => {
                     repo.discard_prepared();
                     return Err(e);
@@ -273,10 +277,16 @@ pub(crate) fn save_expected_head(ctx: &Ctx, args: &[String], expected_head: Opti
             }
         }
         if a.has("--caches") {
-            // A folder that an interrupted prune left damaged is not saved until a prune of it succeeds.
+            // A folder that an interrupted prune left damaged is not saved until a prune of it succeeds; one that the
+            // save names (`--folder`) is a refusal: the requested save did not happen.
             let damaged = repo.damaged_folders(&l)?;
             for p in caches.iter().filter(|p| damaged.contains(*p)) {
-                note(format!("{p}: skipped: damaged by an interrupted prune; run layr save --overlays again to prune it"));
+                let msg = format!("{p}: skipped: damaged by an interrupted prune; run layr save --overlays again to prune it");
+                if only.is_empty() {
+                    note(msg)
+                } else {
+                    refusals.push(msg)
+                }
             }
             caches.retain(|p| !damaged.contains(p));
         }
@@ -320,7 +330,7 @@ pub(crate) fn save_expected_head(ctx: &Ctx, args: &[String], expected_head: Opti
                     let shared = repo.policy().rule_for(&l.name).is_some();
                     // The line's caches as cache overlays (docs/cache-overlays.md): new lines from
                     // this line take them, whatever state the line's name selects.
-                    for (p, name, id) in repo.save_cache_overlays(&_lock, ctx, &l, &caches, shared, &s.id)? {
+                    for (p, name, id) in repo.save_cache_overlays(&_lock, ctx, &l, &caches, shared, &s.id, &recorded)? {
                         if json {
                             overlays.push(serde_json::json!({"path": p, "overlay": name, "state": id, "short": ids::short(&id)}));
                         } else if !a.has("-q") {
@@ -371,8 +381,8 @@ fn refuse(e: anyhow::Error, refusals: &mut Vec<String>) -> Result<()> {
 /// a cache already, a snapshot takes a copy with one rename, and unused copies go to the trash.
 /// The files of a cache are build output: a copy from a moment before the lock is as good.
 /// Prepare the copies of the line's caches before the lock; `only` (empty: all) names the paths.
-/// Returns the cache paths that it refused (a process uses them).
-fn prepare_caches(repo: &Repo, l: &Line, only: &[String]) -> Result<Vec<String>> {
+/// Returns the cache paths that it refused (a process uses them), and the receipts that it recorded.
+fn prepare_caches(ctx: &Ctx, repo: &Repo, l: &Line, only: &[String]) -> Result<(Vec<String>, crate::source_times::Recorded)> {
     repo.prepare_cache_locations(l)?;
     #[cfg(target_os = "macos")]
     if let Err(e) = cleanup_abandoned_cache_copies(repo) {
@@ -386,32 +396,29 @@ fn prepare_caches(repo: &Repo, l: &Line, only: &[String]) -> Result<Vec<String>>
             continue;
         }
         if let Err(e) = repo.convert_line_cache(l, &p) {
-            // A refused folder is refused again under the lock, where the save reports it. It is
-            // not pruned either: a process writes to it.
+            // A refused folder is refused again under the lock, where the save reports it.
             if e.downcast_ref::<crate::repo::CacheRefused>().is_none() {
                 return Err(e);
             }
             refused.push(p);
             continue;
         }
-        // Pruned before the copy and the save: the state keeps the pruned cache (docs/cache-overlays.md, section 19).
-        repo.prune_cache_folder(l, &p);
+        // A damaged folder is repaired first. No prune here: only a build that succeeded names what a folder needs
+        // (docs/cache-overlays.md, section 19).
+        repo.repair_cache_folder(ctx, l, &p);
         ready.push(p);
     }
-    // The source times that the caches saw go with them (docs/cache-overlays.md, section 20). A failure costs a build
-    // only, so it is a warning.
-    let (u, g) = repo.owner_ids(l);
-    if let Err(e) = crate::source_times::record_in(&w, &repo.cache_base(l, &w), &ready, (u, g)) {
-        eprintln!("warning: source file times of the caches not recorded: {e:#}");
-    }
+    // The source times that the caches saw go with them (docs/cache-overlays.md, section 20). A failure stops the
+    // save: a receipt of an earlier build that stays would describe this output.
+    let recorded = repo.capture_receipts(l, &ready)?;
     // The copy of each cache folder that the overlay save takes under the lock is made here, before it.
     for p in &ready {
         let cp = repo.cache_dir(l, &w, p)?;
-        if crate::fs::host().namespace.managed(&cp) {
+        if !recorded.read_only(&cp) && crate::fs::host().namespace.managed(&cp) {
             repo.prepare_capture(&cp)?;
         }
     }
-    Ok(refused)
+    Ok((refused, recorded))
 }
 
 /// A killed APFS cache save can leave its prepared snapshots in the project work folder.
@@ -2047,11 +2054,11 @@ pub fn gc(ctx: &Ctx, args: &[String]) -> Result<i32> {
     super::objects::maintain_for_gc(ctx, &h.repo, a.has("-n"), a.has("-q"))?;
     // The byte limit of the cache storage here (docs/cache-overlays.md, "Byte limit of cache storage").
     match crate::cache_limit::enforce(&h.repo, a.has("-n"), true) {
-        Ok(Some(report)) if report.needs_notice() => {
+        Ok(Some(report)) if report.notable() => {
             let msg = crate::cache_limit::summary(&report, a.has("-n"));
             if !a.has("-q") {
                 outln!(ctx, "{msg}");
-            } else if report.after > report.limit {
+            } else if report.over_after() {
                 eprintln!("{msg}");
             }
         }
@@ -2060,14 +2067,24 @@ pub fn gc(ctx: &Ctx, args: &[String]) -> Result<i32> {
     }
     // After the project lock is released: hashing and comparing cache files takes long.
     let shared = if a.has("--dedup") { Some(crate::dedup::run(&h.repo, a.has("-n"))?) } else { None };
-    if !a.has("-q") {
-        if let Some(r) = shared {
-            let verb = if a.has("-n") { "would share" } else { "shared" };
-            outln!(ctx, "{verb} {} of disk in {} cache file(s), {:.1} s", human_size(r.bytes), r.files, r.seconds);
+    if let Some(r) = &shared {
+        if !a.has("-q") {
+            let what = match r.bytes {
+                crate::dedup::Bytes::Candidates(n) => format!("would remap up to {}", human_size(n)),
+                crate::dedup::Bytes::Remapped(n) => format!("remapped {}", human_size(n)),
+            };
+            outln!(ctx, "{what} in {} cache file(s), {:.1} s", r.files, r.seconds);
+        }
+        if r.end == crate::dedup::End::Unsupported {
+            eprintln!("warning: gc --dedup: the file system cannot share ranges (FIDEDUPERANGE unsupported)");
+        }
+        if let Some(first) = &r.first_failure {
+            eprintln!("warning: gc --dedup: {} dedup error(s); first: {first}", r.failed);
         }
     }
     print_trash_errors(&ctx.store);
-    Ok(code)
+    // An explicit --dedup whose remap failed is no success.
+    Ok(if shared.is_some_and(|r| r.failed > 0) { code.max(1) } else { code })
 }
 
 /// The staging folders that a stopped command left (`stages::stale`), with the partial tree in each: a build of a
@@ -2916,7 +2933,7 @@ fn init_from_git(ctx: &Ctx, args: &[String]) -> Result<i32> {
     if backup.exists() {
         return Err(exit(1, format!("error: {} exists; move it away first", backup.display())));
     }
-    if !super::branch::same_filesystem(&src, &ctx.store.root.join("projects"))? {
+    if !crate::fs::same_filesystem(&src, &ctx.store.root.join("projects"))? {
         let root = ctx.store.root.canonicalize().unwrap_or_else(|_| ctx.store.root.clone());
         return Err(super::branch::cross_volume_error(&src, &root));
     }
@@ -3007,14 +3024,6 @@ fn init_from_git(ctx: &Ctx, args: &[String]) -> Result<i32> {
             outln!(ctx, "Cache folders: {}", caches.join(", "));
         }
         outln!(ctx, "The Git checkout is kept at {}; remove it when the line works.", backup.display());
-        // `retest init` changes files of the project, and the line is protected: it runs in a line
-        // of its own, which is merged like any change.
-        if src.join("Cargo.toml").is_file() {
-            outln!(
-                ctx,
-                "A Cargo workspace: set up the checks in a line of their own: layr line new retest-setup {line_name} && cd <its folder> && layr retest init, then merge it."
-            );
-        }
     }
     Ok(0)
 }
@@ -3057,8 +3066,7 @@ fn local_excludes(src: &std::path::Path, configured: &str, ctx: &Ctx) -> Result<
     Ok(patterns(&text))
 }
 
-/// The cache folders of a checkout: ignored `target` folders next to a Cargo.toml and ignored
-/// `node_modules` folders next to a package.json, at most three levels deep, not inside another.
+/// Ignored adapter-owned output folders of a checkout, at most three levels deep.
 fn git_caches(ctx: &Ctx, src: &std::path::Path) -> Result<Vec<String>> {
     let mut found = Vec::new();
     fn scan(dir: &std::path::Path, rel: &str, depth: usize, out: &mut Vec<String>) {
@@ -3072,16 +3080,13 @@ fn git_caches(ctx: &Ctx, src: &std::path::Path) -> Result<Vec<String>> {
             }
             let n = e.file_name().to_string_lossy().into_owned();
             let r = if rel.is_empty() { n.clone() } else { format!("{rel}/{n}") };
-            let marker = match n.as_str() {
-                "target" => Some("Cargo.toml"),
-                "node_modules" => Some("package.json"),
-                _ => None,
-            };
-            if let Some(m) = marker {
-                if dir.join(m).is_file() {
+            match crate::cache_hook::import(&e.path()) {
+                layr_adapter::Import::Cache => {
                     out.push(r);
+                    continue;
                 }
-                continue;
+                layr_adapter::Import::Ignore => continue,
+                layr_adapter::Import::Other => {}
             }
             if n == ".git" || depth == 0 {
                 continue;

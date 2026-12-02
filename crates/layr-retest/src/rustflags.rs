@@ -6,27 +6,9 @@
 //! docs/retest.md, "Project rustflags", has the measurements.
 
 use anyhow::{bail, Context, Result};
-use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 
-/// The cargo config files that apply to `root`: `$CARGO_HOME/config.toml`, then each folder from the
-/// top down to `root`. Each folder holds `.cargo/config.toml` and the older `.cargo/config`.
-pub fn config_files(root: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<Table>> {
-    let home = env("CARGO_HOME").map(PathBuf::from).or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".cargo")));
-    let mut dirs: Vec<PathBuf> = root.ancestors().map(|d| d.join(".cargo")).collect();
-    dirs.reverse();
-    let mut files = Vec::new();
-    for dir in home.into_iter().chain(dirs) {
-        for name in ["config.toml", "config"] {
-            let path = dir.join(name);
-            if path.is_file() {
-                let text = std::fs::read_to_string(&path)?;
-                files.push(toml::from_str(&text).with_context(|| path.display().to_string())?);
-            }
-        }
-    }
-    Ok(files)
-}
+pub use layr_cache::retest::config_files;
 
 /// The variable and value that give the instrumented cargo calls the rustflags that cargo would use
 /// for `host` in `files`, with `flags` appended. `env` reads an environment variable.

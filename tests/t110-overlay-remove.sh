@@ -6,26 +6,27 @@
 # overlay is refused. One user, so it runs on macOS and on Linux.
 . "$(dirname "$0")/lib.sh"
 
+cache=pkg/.layr-retest
 sample $T/src
-printf '.layr-retest/\n' >> $T/src/.gitignore
+printf '%s/\n' "$cache" >> $T/src/.gitignore
 l init p --from $T/src -q >/dev/null
 P=$LAYR_ROOT/projects/p/lines
 O=$LAYR_ROOT/projects/p/meta/overlays
 cd $P/main
 l protect main --remove >/dev/null 2>&1 || true
 # The name and the state of the folder overlay of line a (the overlay name is a hash here).
-name_of() { l overlay list | grep 'folder=\.layr-retest' | cut -f1 | sed 's/^[* ]*//'; }
-state_of() { l overlay list | grep 'folder=\.layr-retest' | cut -f6; }
+name_of() { l overlay list | grep -F "folder=$cache" | cut -f1 | sed 's/^[* ]*//'; }
+state_of() { l overlay list | grep -F "folder=$cache" | cut -f6; }
 
 # 1. Line a marks the folder regenerable and saves its cache: the overlay follows line a.
 l line new a main >/dev/null
 cd $P/a
-echo '.layr-retest regenerable' > .layrattributes
+printf '%s regenerable\n' "$cache" > .layrattributes
 # Establish this location before the build writes output.
 l save --overlays -q >/dev/null || exit 1
-mkdir -p .layr-retest && echo cached > .layr-retest/out.bin
+mkdir -p "$cache" && echo cached > "$cache/out.bin"
 out=$(l save --overlays)
-has "save --overlays names the folder overlay" ".layr-retest: overlay" "$out"
+has "save --overlays names the folder overlay" "$cache: overlay" "$out"
 name=$(name_of)
 eq "line a has the cache" "cache" "$(state_of)"
 
@@ -51,16 +52,47 @@ out=$(l overlay remove keys 2>&1)
 has "the refusal says the overlay holds history" "has no platform: remove takes only an overlay of build output" "$out"
 
 # 4. Remove the cache overlay: the folder stays in line a as a plain folder with its files.
+# The same cache path in main has a symlink ancestor and no saved cache.
+elsewhere=$T/elsewhere/${cache##*/}
+mkdir -p "$elsewhere" && echo outside > "$elsewhere/out.bin" && ln -s "$T/elsewhere" pkg || exit 1
+(cd "$P/a" && l add .layrattributes && l save -qm 'declare cache' && l line new -q warm a) || exit 1
+eq "a new line starts with the saved cache" cached "$(cat "$P/warm/$cache/out.bin")"
+echo warm > "$P/warm/$cache/out.bin" || exit 1
+if [ "$(uname -s)" = Linux ]; then
+    exec {writer}>>"$P/warm/$cache/out.bin" || exit 1
+    out=$(l overlay remove "$name" 2>&1); rc=$?
+    exec {writer}>&-
+    no "a cache with an open writer refuses removal" test "$rc" = 0
+    has "the refusal names the busy cache" "in use by" "$out"
+    eq "the overlay remains available for retry" "$name" "$(cd "$P/a" && name_of)"
+fi
+if [ -n "${LAYR_OVERLAYFS_TEST_ROOT:-}" ]; then
+    objects=$LAYR_ROOT/.layr-overlayfs/objects
+    ls -1 "$objects" | LC_ALL=C sort > "$T/objects-before"
+    exec {reader}<"$P/warm/$cache/out.bin" || exit 1
+    out=$(l overlay remove "$name" 2>&1); rc=$?
+    no "an open reader prevents conversion of the mount" test "$rc" = 0
+    has "the refusal names the open cache" "close files in the cache" "$out"
+    ls -1 "$objects" | LC_ALL=C sort > "$T/objects-after"
+    eq "the refused conversion leaves no new private object" "" "$(LC_ALL=C comm -13 "$T/objects-before" "$T/objects-after")"
+    eq "the store opens while the reader remains" "$name" "$(cd "$P/a" && name_of)"
+    ok "the taken cache remains writable" touch "$P/warm/$cache/out.bin"
+    exec {reader}<&-
+fi
 states_before=$(ls "$O/$name/states" | wc -l | tr -d ' ')
 ok "overlay remove removes the cache overlay" l overlay remove "$name"
-eq "the folder of line a keeps its files" "cached" "$(cat $P/a/.layr-retest/out.bin)"
-eq "no line shows the overlay (line a)" "0" "$(cd $P/a && l overlay list | grep -c 'folder=\.layr-retest')"
-eq "no line shows the overlay (main)" "0" "$(l overlay list | grep -c 'folder=\.layr-retest')"
+eq "a line with a symlink ancestor keeps its external file" outside "$(cat "$cache/out.bin")"
+rm pkg || exit 1
+eq "the folder of line a keeps its files" "cached" "$(cat "$P/a/$cache/out.bin")"
+eq "the taken cache keeps its own output" warm "$(cat "$P/warm/$cache/out.bin")"
+ok "the taken cache became a removable directory" rm -r "$P/warm/$cache"
+eq "no line shows the overlay (line a)" "0" "$(cd $P/a && l overlay list | grep -Fc "folder=$cache")"
+eq "no line shows the overlay (main)" "0" "$(l overlay list | grep -Fc "folder=$cache")"
 eq "remove names no overlay of the folder any more" "" "$(cd $P/a && name_of)"
 
 # 5. A new line does not get the overlay.
 l line new fresh main >/dev/null
-eq "a new line has no cache folder" "" "$(ls $P/fresh/.layr-retest 2>/dev/null)"
+eq "a new line has no cache folder" "" "$(ls "$P/fresh/$cache" 2>/dev/null)"
 
 # 6. The states of the removed overlay are freed by a plain gc (a user's gc and fsck saw nothing to free and
 # 2.6 GB stayed, 2026-11-15); only its empty first state stays, and fsck finds no leftover.
@@ -76,7 +108,7 @@ no "gc reports nothing of the overlay after the repair" grep -q "removed overlay
 # 7. A new save --overlays of the folder makes a cache overlay again.
 cd $P/a
 out=$(l save --overlays)
-has "save --overlays makes the overlay again" ".layr-retest: overlay" "$out"
+has "save --overlays makes the overlay again" "$cache: overlay" "$out"
 eq "line a shows the new cache" "cache" "$(state_of)"
 # The key manager who removed it made it again: the authority of the name moves to the new overlay. Before, every
 # read of the overlay authority failed with "conflicting overlay creator", also the fetch of every other machine

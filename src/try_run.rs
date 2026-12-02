@@ -36,7 +36,7 @@ pub fn with_try_copy<T>(
     if caches {
         // A check starts warm: the cache of the state, by the rules of `line new <state>`. A plain fetch takes only
         // the records of a cache overlay, so the cache comes now from the store remote.
-        crate::store_remote::fetch_caches_on_demand(ctx, repo, state, None, false);
+        crate::store_remote::fetch_caches_on_demand(ctx, repo, state, None, false, None);
     }
     let result = run(&dir);
     if keep {

@@ -65,10 +65,11 @@ This preserves the relationship between hard links when a process writes through
 
 ## Caches
 
-A working cache is an ordinary directory. Tools can remove it with `rm -rf` and create it again.
+A cache created by a build in its own line is an ordinary directory. Tools can remove it with `rm -rf` and create it again.
 The registry keeps the cache path. Snapshots exclude the contents at that path, including after directory replacement.
-Saved caches use separate copies. A restored cache has its own files and cannot change another line's cache.
-On ext4, these copies require additional space. XFS can use reflinks.
+Taking a saved cache mounts a writable layer over the saved files. Changes stay private to the receiving line.
+To rebuild, clear output inside the mounted directory. `layr overlay remove <name>` removes the cache overlay from
+the project and makes its working caches ordinary directories, preserving their files.
 
 The backend converts old cache mounts when it opens the store.
 It first makes the old cache read-only, saves a durable copy, and records the conversion before it removes the mount.
@@ -89,7 +90,7 @@ It preserves state identifiers and signed records. It does not send compressed e
 See the [delta snapshot measurements](../benchmarks/overlayfs-delta-20261016/README.md) for 10,000 files.
 The [first backend measurements](../benchmarks/overlayfs-20261016/README.md) describe the previous full-tree implementation.
 
-- Each line and state requires a mount. Working caches do not.
+- Lines, states and taken caches require mounts.
 - Snapshots still scan file metadata. A large upper layer increases the copy cost.
 - ext4 copies require more space than reflinks for files with allocated data.
 - Store paths cannot contain whitespace, commas, colons or backslashes.

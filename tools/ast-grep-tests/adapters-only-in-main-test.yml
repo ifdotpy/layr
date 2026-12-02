@@ -1,0 +1,8 @@
+id: adapters-only-in-main
+valid:
+  - 'use layr_adapter::{CacheAdapter, Host};'
+  - 'fn check() { crate::cache_hook::worker(); }'
+invalid:
+  - 'fn check() { layr_cache::adapters(); }'
+  - 'use layr_cache::{adapters as all, LocalHost};'
+  - 'extern crate layr_retest as test_runner;'

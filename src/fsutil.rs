@@ -1268,10 +1268,13 @@ thread_local! {
 }
 
 /// The names of the extended attributes of `file` that `keep` selects.
-fn xattr_names(file: &File, keep: impl Fn(&[u8]) -> bool) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn xattr_names(file: &File, keep: impl Fn(&[u8]) -> bool) -> Result<Vec<Vec<u8>>> {
     #[cfg(test)]
     XATTR_LISTS.with(|lists| lists.borrow_mut().push(std::os::fd::AsRawFd::as_raw_fd(file)));
     let size = rustix::fs::flistxattr_query(file)?;
+    if size == 0 {
+        return Ok(Vec::new());
+    }
     let mut bytes = vec![0; size];
     let size = rustix::fs::flistxattr(file, bytes.as_mut_slice())?;
     Ok(bytes[..size].split(|b| *b == 0).filter(|name| !name.is_empty() && keep(name)).map(<[u8]>::to_vec).collect())
@@ -1669,6 +1672,10 @@ pub enum ExtentKey {
     /// Data at a device address (btrfs disk_bytenr, or the FIEMAP physical address).
     #[cfg(target_os = "linux")]
     Disk(u64),
+    /// Compressed (encoded) FIEMAP data at a device address: its length is the file's, not its bytes on disk, so it
+    /// names the extent without giving its address range.
+    #[cfg(target_os = "linux")]
+    Encoded(u64),
     /// Inline btrfs data, which lives in metadata: snapshots that share the file share the item.
     #[cfg(all(target_os = "linux", not(feature = "overlayfs")))]
     Inline { ino: u64, offset: u64, generation: u64, payload: u64 },
@@ -1746,36 +1753,63 @@ fn fiemap_held(extents: &[crate::sys::fiemap::MappedExtent], dev: u64, ino: u64,
     // An inode key preserves hard-link sharing when FIEMAP has no physical address.
     let shared: Vec<_> = extents
         .iter()
-        .map(|x| (x.addr.map_or(ExtentKey::Unaddressed { dev, ino, offset: x.logical }, ExtentKey::Disk), x.len))
+        .map(|x| match x.addr {
+            Some(addr) if x.encoded => (ExtentKey::Encoded(addr), x.len),
+            Some(addr) => (ExtentKey::Disk(addr), x.len),
+            None => (ExtentKey::Unaddressed { dev, ino, offset: x.logical }, x.len),
+        })
         .collect();
     f(&Held { alloc, own, exclusive: 0, shared: &shared });
 }
 
+/// What a walk does with a folder or file that it may not read.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Denied {
+    /// Leave it out: a best-effort size (`layr du` of a line, the size of a copy).
+    Skip,
+    /// Fail: a total that decides something (the cache limit, `layr du --store`).
+    Fail,
+}
+
+#[cfg(target_os = "linux")]
+impl Denied {
+    /// Whether `error` ends the walk.
+    fn fails(self, error: &std::io::Error) -> bool {
+        self == Self::Fail || error.kind() != std::io::ErrorKind::PermissionDenied
+    }
+}
+
 /// Visit the files of a folder on Linux: the extents of each, shared ones by physical address.
 #[cfg(target_os = "linux")]
-pub fn fiemap_visit(root: &Path, f: &mut dyn FnMut(&Held)) -> Result<()> {
-    fn walk(dir: &Path, f: &mut dyn FnMut(&Held), seen: &mut std::collections::HashSet<(u64, u64)>) -> Result<()> {
+pub fn fiemap_visit(root: &Path, denied: Denied, f: &mut dyn FnMut(&Held)) -> Result<()> {
+    fn walk(
+        dir: &Path,
+        denied: Denied,
+        f: &mut dyn FnMut(&Held),
+        seen: &mut std::collections::HashSet<(u64, u64)>,
+    ) -> Result<()> {
         let entries = match fs::read_dir(dir) {
             Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
+            Err(e) if !denied.fails(&e) => return Ok(()),
             Err(e) => return Err(e).with_context(|| dir.display().to_string()),
         };
         for e in entries {
             let e = e?;
             let m = e.metadata()?;
             if m.is_dir() {
-                walk(&e.path(), f, seen)?;
+                walk(&e.path(), denied, f, seen)?;
             } else if m.is_file() && (m.nlink() <= 1 || seen.insert((m.dev(), m.ino()))) {
                 match File::open(e.path()).and_then(|file| crate::sys::fiemap::extents(&file)) {
                     Ok(extents) => fiemap_held(&extents, m.dev(), m.ino(), f),
-                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+                    Err(err) if !denied.fails(&err) => {}
                     Err(err) => return Err(err).with_context(|| e.path().display().to_string()),
                 }
             }
         }
         Ok(())
     }
-    walk(root, f, &mut Default::default())
+    walk(root, denied, f, &mut Default::default())
 }
 
 /// Visit just the files directly in a directory, sharing hard-link tracking with other units.
@@ -1783,12 +1817,13 @@ pub fn fiemap_visit(root: &Path, f: &mut dyn FnMut(&Held)) -> Result<()> {
 pub fn fiemap_visit_shallow(
     root: &Path,
     seen: &std::sync::Mutex<std::collections::HashSet<(u64, u64)>>,
+    denied: Denied,
     dirs: &mut dyn FnMut(std::path::PathBuf),
     f: &mut dyn FnMut(&Held, &File, u64),
 ) -> Result<()> {
     let entries = match fs::read_dir(root) {
         Ok(v) => v,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
+        Err(e) if !denied.fails(&e) => return Ok(()),
         Err(e) => return Err(e).with_context(|| root.display().to_string()),
     };
     for entry in entries {
@@ -1799,7 +1834,7 @@ pub fn fiemap_visit_shallow(
         } else if m.is_file() && (m.nlink() <= 1 || seen.lock().unwrap().insert((m.dev(), m.ino()))) {
             match File::open(entry.path()).and_then(|file| crate::sys::fiemap::extents(&file).map(|extents| (file, extents))) {
                 Ok((file, extents)) => fiemap_held(&extents, m.dev(), m.ino(), &mut |held| f(held, &file, m.dev())),
-                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(err) if !denied.fails(&err) => {}
                 Err(err) => return Err(err).with_context(|| entry.path().display().to_string()),
             }
         }
@@ -1811,7 +1846,7 @@ pub fn fiemap_visit_shallow(
 #[cfg(target_os = "linux")]
 pub fn fiemap_space(root: &Path) -> Result<Space> {
     let mut space = Space::default();
-    fiemap_visit(root, &mut |h| space.add(h))?;
+    fiemap_visit(root, Denied::Skip, &mut |h| space.add(h))?;
     Ok(space)
 }
 
@@ -2004,7 +2039,7 @@ mod range_tests {
         let mut keys = Vec::new();
         use crate::sys::fiemap::MappedExtent;
         for ino in [1, 1, 2] {
-            let extents = [MappedExtent { logical: 0, addr: None, len: 4096, shared: false }];
+            let extents = [MappedExtent { logical: 0, addr: None, len: 4096, shared: false, encoded: false }];
             super::fiemap_held(&extents, 7, ino, &mut |held| {
                 assert_eq!(held.own, 4096);
                 keys.extend_from_slice(held.shared);

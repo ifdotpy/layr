@@ -247,7 +247,7 @@ pub mod git {
             margs.extend(["--expect".into(), expected.into()]);
         }
         let pa = parse(&Spec::new().flag("--ff-only").flag("--no-ff").flag("-q|--quiet").value("--expect"), &margs[1..])?;
-        mergecmd::merge_rev(ctx, &h.repo, &line, &margs[0], &pa)
+        mergecmd::merge_rev(ctx, &h.repo, &line, &margs[0], &pa).inspect(|_| h.repo.install_required(&line.id, &[]))
     }
 
     /// Export the head without a remote. A native line also refreshes its `.git` folder.
@@ -1286,8 +1286,7 @@ fn exchange(ctx: &Ctx, args: &[String], op: &str) -> Result<i32> {
     };
     let mut updated_caches = Vec::new();
     if code == 0 {
-        let now = h.repo.line(&line.id)?;
-        match pull_line_caches(ctx, &h.repo, &now) {
+        match pull_line_caches(ctx, &h.repo, &line.id) {
             Ok(taken) => {
                 if !a.has("-q") && !a.has("--json") {
                     for (folder, id) in &taken {
@@ -1299,6 +1298,8 @@ fn exchange(ctx: &Ctx, args: &[String], op: &str) -> Result<i32> {
             Err(e) => eprintln!("warning: caches not updated: {e:#}"),
         }
     }
+    // A folder that kept its install while a file that the install reads changed is named (`install_required`).
+    h.repo.install_required(&line.id, &updated_caches.iter().map(|(folder, _)| folder.clone()).collect::<Vec<_>>());
     if !a.has("--json") {
         return Ok(code);
     }
@@ -1334,40 +1335,30 @@ fn has_foreign_cache_heads(repo: &crate::repo::Repo, line: &crate::model::Line) 
     Ok(false)
 }
 
-/// Materialize compatible cache overlays (including location-bound caches whose provenance matches `line`'s
-/// working path) after `layr pull`, and apply `.layr-times` so build tools stay warm.
-fn pull_line_caches(
-    ctx: &Ctx,
-    repo: &crate::repo::Repo,
-    line: &crate::model::Line,
-) -> Result<Vec<(String, String)>> {
+/// After `layr pull`: the line's own caches that another machine saved (`pull_caches`: each folder takes one whole
+/// cache or keeps its own, as in a merge), with their source times. Each folder alone: one that fails is a warning and
+/// leaves the others. Returns the folders that took a cache and its state.
+fn pull_line_caches(ctx: &Ctx, repo: &crate::repo::Repo, line_id: &str) -> Result<Vec<(String, String)>> {
+    use crate::cache_overlay::{Pulled, Source};
     use std::collections::BTreeSet;
-    if repo.p.is_overlay() {
-        return Ok(Vec::new());
-    }
-    let overlays = repo.folder_overlays()?;
-    if overlays.is_empty() && repo.view_cache_overlays()?.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut all_folders: BTreeSet<String> = overlays.iter().map(|(_, f)| f.clone()).collect();
-    for (_, f, _) in repo.view_cache_overlays()? {
-        all_folders.insert(f);
-    }
-    let mut taken = Vec::new();
-    for folder in &all_folders {
-        let skip: BTreeSet<String> = all_folders.iter().filter(|f| *f != folder).cloned().collect();
-        match repo.pull_caches(ctx, line, &crate::cache_overlay::Source::Line(line), &skip) {
-            Ok(mut pulled) => taken.append(&mut pulled),
+    // The shadow of a fast line goes before the cache build and line locks (`views::release_shadow`).
+    crate::views::release_shadow(&repo.p, line_id);
+    let _build = repo.cache_build_lock(&repo.line(line_id)?)?;
+    let _line = repo.line_lock(&repo.line(line_id)?)?;
+    let line = repo.line(line_id)?;
+    let mut folders: BTreeSet<String> = repo.folder_overlays()?.into_iter().map(|(_, f)| f).collect();
+    folders.extend(repo.view_cache_overlays()?.into_iter().map(|(_, f, _)| f));
+    let mut pulled = Vec::new();
+    for folder in &folders {
+        let skip = folders.iter().filter(|f| *f != folder).cloned().collect();
+        match repo.pull_caches(ctx, &line, &Source::Line(&line), &skip) {
+            Ok(mut done) => pulled.append(&mut done),
             Err(e) => eprintln!("warning: cache {folder}: {e:#}"),
         }
     }
-    if !taken.is_empty() {
-        let folders: Vec<String> = taken.iter().map(|(f, _)| f.clone()).collect();
-        if let Err(e) = crate::source_times::apply(&repo.working(line), &folders) {
-            eprintln!("warning: source file times of the caches not set: {e:#}");
-        }
-    }
-    Ok(taken)
+    repo.apply_source_times(ctx, &line, &pulled);
+    let taken = pulled.into_iter().filter_map(|(folder, p)| if let Pulled::Taken(id, _) = p { Some((folder, id)) } else { None });
+    Ok(taken.collect())
 }
 
 /// The layers of `--overlay <layer>[,<layer>]` of a transfer, or None for every layer. `main` names the

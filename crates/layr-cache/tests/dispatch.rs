@@ -1,9 +1,10 @@
 //! The entry point of the adapters: the detection of a folder and the setting `prune=<name>|none`.
 
+use layr_adapter::resolve;
 use layr_cache::{prune, Outcome};
 
 fn detect(folder: &std::path::Path) -> Option<&'static str> {
-    layr_cache::adapters().iter().find(|a| a.detects(folder)).map(|a| a.name())
+    resolve(&layr_cache::adapters(), None, folder).ok().map(|adapter| adapter.spec().name)
 }
 use std::path::PathBuf;
 
@@ -19,21 +20,9 @@ fn project(name: &str, files: &[&str], folder: &str) -> PathBuf {
 }
 
 #[test]
-fn detects_the_adapter_by_the_folder_name_and_its_project_file() {
-    assert_eq!(detect(&project("cargo", &["Cargo.toml"], "target")), Some("cargo"));
-    assert_eq!(detect(&project("pnpm", &["pnpm-lock.yaml"], "node_modules")), Some("pnpm"));
-    // Without the project file, or with another name, no adapter matches.
-    assert_eq!(detect(&project("nofile", &[], "target")), None);
-    assert_eq!(detect(&project("othername", &["Cargo.toml", "pnpm-lock.yaml"], "build")), None);
-}
-
-#[test]
 fn none_turns_pruning_off_and_an_unknown_name_is_an_error() {
     let folder = project("setting", &["Cargo.toml"], "target");
-    match prune(Some("none"), &folder).unwrap().1 {
-        Outcome::Skipped { reason } => assert!(reason.contains("prune=none"), "{reason}"),
-        other => panic!("expected a skip, got {other:?}"),
-    }
+    assert_eq!(prune(Some("none"), &folder).unwrap().1, Outcome::Disabled("the hook is off".into()));
     let err = prune(Some("maven"), &folder).unwrap_err();
     assert!(format!("{err:#}").contains("unknown prune adapter 'maven'"), "{err:#}");
 }
@@ -44,7 +33,7 @@ fn a_name_runs_its_adapter_even_when_detection_would_not() {
     let folder = project("named", &["Cargo.toml"], "build");
     assert_eq!(detect(&folder), None);
     match prune(Some("cargo"), &folder).unwrap().1 {
-        Outcome::Skipped { reason } => assert!(reason.contains("named target"), "{reason}"),
-        other => panic!("expected a skip, got {other:?}"),
+        Outcome::Failed { problem, .. } => assert!(problem.detail.contains("named target"), "{}", problem.detail),
+        other => panic!("expected a failure, got {other:?}"),
     }
 }

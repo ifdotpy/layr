@@ -16,7 +16,7 @@ After migration, source states remain usable without native state snapshots.
 Status, diff, and file reads use object trees directly.
 Operations that require native folders can create temporary copies.
 New saves write objects before they publish the state record.
-Derived states keep their native format. A part of an overlay (a cache too) goes to the overlay's own object store when its project has `objects.enabled`; its native copy goes once the objects are durable (docs/overlays.md section 1a, "Local space and history of parts"). Owner decision 2026-11-11: a cache is an
+Derived states keep their native format. A part of an overlay (a cache too) goes to the overlay's own object store when its project has `objects.enabled`; its native copy goes once the objects are durable, except the head of each cache overlay line, which stays so that a take or `line new` is one snapshot (docs/overlays.md section 1a, "Local space and history of parts"). Owner decision 2026-11-11: a cache is an
 ordinary overlay (an overlay), and its states go into v2 objects like any overlay; a state record then
 names one tree and one times table per overlay ([cache overlays](cache-overlays.md) section 2).
 Remote compatibility is separate (section 13 and `docs/remote-format.md`).

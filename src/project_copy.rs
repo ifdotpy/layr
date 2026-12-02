@@ -448,9 +448,15 @@ fn compare_contents(files: &[(PathBuf, PathBuf, String)]) -> Result<()> {
 fn same_content(s: &Path, d: &Path, a: &mut [u8], b: &mut [u8]) -> Result<bool> {
     let mut fs_ = File::open(s).with_context(|| format!("open {}", s.display()))?;
     let mut fd = File::open(d).with_context(|| format!("open {}", d.display()))?;
+    same_bytes(&mut fs_, &mut fd, a, b).with_context(|| format!("read {} and {}", s.display(), d.display()))
+}
+
+/// Whether the open files `s` and `d` hold the same bytes from their positions on. `a` and `b` are the read buffers
+/// (of one size).
+pub(crate) fn same_bytes(s: &mut File, d: &mut File, a: &mut [u8], b: &mut [u8]) -> std::io::Result<bool> {
     loop {
-        let n = read_full(&mut fs_, a).with_context(|| format!("read {}", s.display()))?;
-        let m = read_full(&mut fd, b).with_context(|| format!("read {}", d.display()))?;
+        let n = read_full(s, a)?;
+        let m = read_full(d, b)?;
         if n != m || a[..n] != b[..m] {
             return Ok(false);
         }

@@ -6,8 +6,12 @@ name = "layr-adapter"
 version = "0.1.0"
 edition = "2021"
 rust-version.workspace = true
-description = "Interface between layr core and the cache adapters (no dependencies)"
+description = "Interface between layr core and the cache adapters"
 license = "MIT"
 publish = false
 
 [dependencies]
+layr-types = { path = "../core/types" }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

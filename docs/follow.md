@@ -29,12 +29,10 @@ unless that cache explicitly opts into portable sharing.
 2. Stop when the remote state is the line head or an ancestor of it (result: up to date). If a cache folder has
    no cache saved with the head (an earlier pass stopped before its save, or a save moved the head), build and
    save the line's own caches as in step 5, with no other line as a source (result: up to date; caches saved
-   with the head). Unsaved work skips this save. A damaged folder waits for its prune. A local merge of a line
-   saves the caches with no build; on a followed line it leaves a mark (`meta/line-locks/<line>.unbuilt`), so
+   with the head). Unsaved work skips this save. A damaged folder is repaired before its build. A local merge of a
+   line saves no cache; on a followed line it leaves a mark (`meta/line-locks/<line>.unbuilt`), so
    this step builds and saves them on the next pass and removes the mark. A build that does not finish (its time
    limit, a compile error) leaves the mark too: the next pass builds again, and cargo goes on from the units it made.
-   The prune of the pass has a limit of 10 min (`BACKGROUND_PRUNE_LIMIT`), not the 120 s of a command: no one waits
-   for it, and a loaded machine makes a prune of seconds take minutes.
    For a Layr store with no unsaved work, each pass also checks for a shared compatible cache of the verified head. It can take a cache
    published after the head moved. The local record of each taken cache prevents a later pass from taking it again.
    A cache saved with an automatic state is accepted only when its source tree matches the verified head.
@@ -53,20 +51,22 @@ unless that cache explicitly opts into portable sharing.
      repository URL counts as that remote (`git@host:path`, `ssh://` and `https://` forms of one
      repository match), so a push over https is a source of a follow over ssh.
    - For each candidate, in order: a protected line needs its merge rule (`merge_met_rule`), and the
-     squash-safe content check (`caches_contained`, #133) must pass. Then `pull_caches` takes the
-     folders that the candidate has and no earlier candidate took. An error of one candidate (its
+     squash-safe content check (`caches_contained`, #133) must pass. Then `pull_caches` decides each folder
+     that no earlier candidate decided: it takes the candidate's cache whole or keeps its own
+     (docs/cache-overlays.md section 5). An error of one candidate (its
      cache names a state that is not on this machine, say) refuses only that candidate. When no
      candidate gave a cache, the result names the last refusal (`no cache taken: ...`).
    - The tracked files get the source times that the taken caches recorded (`.layr-times`,
      docs/cache-overlays.md section 20).
    - The build: the adapter of each folder overlay builds the project's standard commands into the
-     folder (`warm`, as the line owner, limit 120 min; cargo: the `sweep` list with the project env; pnpm:
-     `pnpm install --frozen-lockfile`, online, from a copy that a failure puts back). A
+     folder (`warm`, as the line owner, limit 120 min; cargo: the `sweep` list with the project env, and when every
+     command succeeded, the removal of what their messages do not name; pnpm: `pnpm install --frozen-lockfile`
+     and `pnpm prune`, online, from a copy that a failure puts back). Only a build that succeeded removes output
+     (docs/cache-overlays.md section 19). A
      change that came without a cache (a branch that no line here pushed) is built here. If the
      head moves during the build, the pass retries, at most three times. A failed build or a head
      that keeps moving leaves the line marked for the next pass. It does not save the cache.
-   - `layr save --overlays` for the line: it prunes each folder first (the adapter's `prune`). The
-     line lock keeps the checked head unchanged until the cache is saved and the mark is cleared. A separate
+   - `layr save --overlays` for the line. The line lock keeps the checked head unchanged until the cache is saved and the mark is cleared. A separate
      cache build lock prevents a cache save from overlapping the build. An ordinary head save
      can proceed during the build; follow then builds the new head again. Cache operations take
      the cache build lock before the line lock.

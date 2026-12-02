@@ -23,6 +23,42 @@ use std::{
     sync::Arc,
 };
 
+pub(crate) struct FilesystemId {
+    device: u64,
+    #[cfg(target_os = "linux")]
+    uuid: Option<[u8; 16]>,
+}
+
+impl FilesystemId {
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        if self.device == other.device {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Each Btrfs subvolume has a different device number on the same filesystem.
+            self.uuid.is_some() && self.uuid == other.uuid
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+}
+
+pub(crate) fn filesystem_id(path: &Path) -> std::io::Result<FilesystemId> {
+    use rustix::fs::{open, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+    let directory = std::fs::File::from(open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?);
+    Ok(FilesystemId {
+        device: directory.metadata()?.dev(),
+        #[cfg(target_os = "linux")]
+        uuid: crate::sys::filesystem_uuid(std::os::fd::AsFd::as_fd(&directory)).ok(),
+    })
+}
+
+pub(crate) fn same_filesystem(a: &Path, b: &Path) -> std::io::Result<bool> {
+    Ok(filesystem_id(a)?.same_as(&filesystem_id(b)?))
+}
+
 /// The application has selected a location it owns (temporary work or a project tree).
 /// Reading a user path never produces this authority; cleanup callers claim it explicitly.
 pub(crate) struct ManagedPath(PathBuf);

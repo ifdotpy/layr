@@ -136,82 +136,100 @@ pub fn os(bytes: &[u8]) -> &OsStr {
     OsStr::from_bytes(bytes)
 }
 
-/// Make `dst` (absent) a clone of the file `src`: `clonefile` on APFS, a reflink on btrfs and XFS.
-/// `Ok(false)`: the file system cannot clone; nothing was made.
-pub fn clone_file(src: &Path, dst: &Path) -> io::Result<bool> {
-    #[cfg(target_os = "macos")]
-    {
-        let source = File::open(src)?;
-        match rustix::fs::fclonefileat(&source, rustix::fs::CWD, dst, rustix::fs::CloneFlags::NOOWNERCOPY) {
-            Ok(()) => Ok(true),
-            Err(e) if e == rustix::io::Errno::NOTSUP || e == rustix::io::Errno::XDEV => Ok(false),
-            Err(e) => Err(e.into()),
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let source = File::open(src)?;
-        let target = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dst)?;
-        match rustix::fs::ioctl_ficlone(&target, &source) {
-            Ok(()) => Ok(true),
-            Err(e) => {
-                drop(target);
-                std::fs::remove_file(dst)?;
-                if e == rustix::io::Errno::NOTSUP
-                    || e == rustix::io::Errno::OPNOTSUPP
-                    || e == rustix::io::Errno::XDEV
-                    || e == rustix::io::Errno::INVAL
-                    || e == rustix::io::Errno::NOTTY
-                {
-                    Ok(false)
-                } else {
-                    Err(e.into())
-                }
-            }
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (src, dst);
-        Ok(false)
-    }
+/// Why the file system made a byte copy where a clone was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fallback {
+    /// The file system cannot clone (ext4, tmpfs, an old kernel).
+    Unsupported,
+    /// The source is on another file system.
+    CrossDevice,
 }
 
-/// Make `dst` (absent) a clone of the open file `source`, or a byte copy where the file system
-/// cannot clone. True for a clone. The source was opened by the caller, so the step that makes
-/// `dst` needs no right to the source's folder.
-pub fn clone_or_copy_from(source: &File, dst: &Path) -> io::Result<bool> {
-    use std::io::{Seek, SeekFrom};
-    #[cfg(target_os = "macos")]
-    {
-        match rustix::fs::fclonefileat(source, rustix::fs::CWD, dst, rustix::fs::CloneFlags::NOOWNERCOPY) {
-            Ok(()) => return Ok(true),
-            Err(e) if e == rustix::io::Errno::NOTSUP || e == rustix::io::Errno::XDEV => {}
-            Err(e) => return Err(e.into()),
-        }
+/// How `clone_or_copy_from` made its file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Made {
+    Clone,
+    Copy(Fallback),
+}
+
+/// The capability errors of a clone; any other error is a real failure.
+fn fallback(e: rustix::io::Errno) -> Option<Fallback> {
+    use rustix::io::Errno;
+    if e == Errno::XDEV {
+        return Some(Fallback::CrossDevice);
     }
+    #[cfg(target_os = "linux")]
+    let unsupported = [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::INVAL, Errno::NOTTY];
+    #[cfg(not(target_os = "linux"))]
+    let unsupported = [Errno::NOTSUP];
+    unsupported.contains(&e).then_some(Fallback::Unsupported)
+}
+
+/// Make `dst` (absent) a clone of the open file `source` (`clonefile` on APFS, a reflink on btrfs and XFS), or a
+/// byte copy where the file system cannot clone it. Another clone error is returned, and `dst` is gone. The source
+/// was opened by the caller, so the step that makes `dst` needs no right to the source's folder.
+pub fn clone_or_copy_from(source: &File, dst: &Path) -> io::Result<Made> {
+    use std::io::{Seek, SeekFrom};
     use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(target_os = "macos")]
+    let reason = match rustix::fs::fclonefileat(source, rustix::fs::CWD, dst, rustix::fs::CloneFlags::NOOWNERCOPY) {
+        Ok(()) => return Ok(Made::Clone),
+        Err(e) => fallback(e).ok_or(e)?,
+    };
     let mut target = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dst)?;
     #[cfg(target_os = "linux")]
-    if rustix::fs::ioctl_ficlone(&target, source).is_ok() {
-        return Ok(true);
-    }
+    let reason = match rustix::fs::ioctl_ficlone(&target, source) {
+        Ok(()) => return Ok(Made::Clone),
+        Err(e) => match fallback(e) {
+            Some(reason) => reason,
+            None => {
+                drop(target);
+                std::fs::remove_file(dst)?;
+                return Err(e.into());
+            }
+        },
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let reason = Fallback::Unsupported;
     let mut from = source;
     from.seek(SeekFrom::Start(0))?;
     io::copy(&mut from, &mut target)?;
-    Ok(false)
+    Ok(Made::Copy(reason))
 }
 
-/// `clone_file`, or a byte copy where the file system cannot clone. True for a clone.
-pub fn clone_or_copy(src: &Path, dst: &Path) -> io::Result<bool> {
-    if clone_file(src, dst)? {
-        return Ok(true);
+#[cfg(test)]
+mod clone_tests {
+    use super::*;
+
+    #[test]
+    fn only_capability_errors_make_a_copy() {
+        use rustix::io::Errno;
+        assert_eq!(fallback(Errno::XDEV), Some(Fallback::CrossDevice));
+        assert_eq!(fallback(Errno::NOTSUP), Some(Fallback::Unsupported));
+        for hard in [Errno::IO, Errno::NOSPC, Errno::ACCESS, Errno::BADF] {
+            assert_eq!(fallback(hard), None, "{hard:?} is a failure");
+        }
     }
-    let mut from = File::open(src)?;
-    let mut to = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
-    io::copy(&mut from, &mut to)?;
-    Ok(false)
+
+    /// A source on another file system (tmpfs) is copied, and says so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_source_on_another_file_system_is_a_copy() -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let shm = Path::new("/dev/shm");
+        let dir = crate::testutil::scratch("cross-device");
+        let source = shm.join(format!("layr-objects-cross-{}", std::process::id()));
+        let here = std::fs::metadata(&*dir)?.dev();
+        let other = std::fs::metadata(shm).is_ok_and(|m| m.dev() != here);
+        if !other || std::fs::write(&source, b"bytes on tmpfs").is_err() {
+            return Ok(());
+        }
+        let made = clone_or_copy_from(&File::open(&source)?, &dir.join("copy"));
+        std::fs::remove_file(&source)?;
+        assert_eq!(made?, Made::Copy(Fallback::CrossDevice));
+        assert_eq!(std::fs::read(dir.join("copy"))?, b"bytes on tmpfs");
+        Ok(())
+    }
 }
 
 #[cfg(test)]

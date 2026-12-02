@@ -6,19 +6,11 @@ pub mod bisect;
 pub mod branch;
 pub mod change;
 pub mod checks;
+pub mod doctor;
 pub mod du;
-pub mod help;
-pub mod followcmd;
 pub mod follow_engine;
-pub mod usage;
-pub mod service_host;
-pub mod store_maintenance;
-#[cfg(target_os = "macos")]
-#[path = "view_ops_macos.rs"]
-pub mod view_ops;
-#[cfg(target_os = "linux")]
-#[path = "view_ops_linux.rs"]
-pub mod view_ops;
+pub mod followcmd;
+pub mod help;
 pub mod history;
 pub mod layerpush;
 pub mod mergecmd;
@@ -37,15 +29,24 @@ pub mod remote;
 pub mod replicate;
 pub mod requests;
 pub mod review;
+pub mod service_host;
+pub mod store_maintenance;
 pub mod transfer;
+pub mod usage;
 pub mod view;
+#[cfg(target_os = "macos")]
+#[path = "view_ops_macos.rs"]
+pub mod view_ops;
+#[cfg(target_os = "linux")]
+#[path = "view_ops_linux.rs"]
+pub mod view_ops;
 pub mod volume;
 pub mod waitcmd;
 pub mod work;
 
-pub use crate::pathspec::{glob, matches};
 use crate::ctx::{Ctx, Loc};
 use crate::model::Line;
+pub use crate::pathspec::{glob, matches};
 use crate::repo::Repo;
 use anyhow::{bail, Result};
 
@@ -251,9 +252,8 @@ pub fn adopt_git(
     let Some((commit, state)) = crate::gitbridge::git_moved(ctx, repo, &line)? else { return Ok(None) };
     // The move leaves git's HEAD and its index as they are (`gitbridge::following_git`).
     FOLLOWING_GIT.set(true);
-    let moved = crate::gitbridge::following_git(&commit, || {
-        work::reset(ctx, &["--mixed".to_string(), "-q".to_string(), state.clone()])
-    });
+    let moved =
+        crate::gitbridge::following_git(&commit, || work::reset(ctx, &["--mixed".to_string(), "-q".to_string(), state.clone()]));
     FOLLOWING_GIT.set(false);
     match moved {
         Ok(0) => {
@@ -347,6 +347,7 @@ Lines and states:
    save [--note <text>] [--all-lines] [--running] [--force] [--overlays [--folder <path>]] [--keep <name>]
    keep [list [--json] | drop <name>... | drop --all]
    park [list/show/pop/apply/drop/clear]
+   doctor [--json]
    retest run [--full] [--save] [-- <nextest args>], retest init [--yes], retest doctor
    tag, merge, pick, invert, replay, undo, op, try, bisect run, adopt
    ref set/list/log/delete, release attach/files/get, attest, attestations, change list/show/log/diff/edit/close/reopen/numbering
@@ -385,7 +386,7 @@ const OVERLAY_READS: &[&str] =
 /// Public command names.
 pub const COMMANDS: &[&str] = &[
     "help", "--help", "-h", "version", "--version", "status", "diff", "show", "log", "rev-parse", "merge-base", "blame",
-    "index", "grep", "ls-files", "add", "rm", "mv", "apply", "restore", "reset", "retest", "park", "clean", "line", "tag", "adopt",
+    "index", "grep", "ls-files", "add", "rm", "mv", "apply", "restore", "reset", "retest", "doctor", "park", "clean", "line", "tag", "adopt",
     "merge", "pick", "invert", "replay", "save", "undo", "op", "try", "bisect", "access", "protect", "approve", "checks", "ref",
     "release", "queue", "request", "requests", "view", "attest", "attestations", "change", "comment", "react", "review", "probe", "gc", "du",
     "fsck", "reindex", "init", "projects", "debug", "config", "remote", "fetch", "pull", "push", "git", "clone", "login", "overlay",
@@ -408,7 +409,8 @@ pub fn run(ctx: &Ctx, argv: &[String]) -> Result<i32> {
         }
     };
     // A dry run and a check only report: they leave the temporary copies of dead processes to the next command.
-    let reports_only = cmd == "fsck" || objects::is_stat(argv) || rest.iter().any(|a| a == "-n" || a == "--dry-run");
+    let reports_only =
+        matches!(cmd, "fsck" | "doctor") || objects::is_stat(argv) || rest.iter().any(|a| a == "-n" || a == "--dry-run");
     crate::store::SWEEP_TEMPORARIES.store(!reports_only, std::sync::atomic::Ordering::SeqCst);
     // An overlay (`<project>%<overlay>`) is read through layr only: its history, by its readers.
     if ctx.env("LAYR_PROJECT").map(|p| p.contains('%')).unwrap_or(false) {
@@ -430,6 +432,7 @@ pub fn run(ctx: &Ctx, argv: &[String]) -> Result<i32> {
             Ok(0)
         }
         "status" => work::status(ctx, rest),
+        "doctor" => doctor::run(ctx, rest),
         "diff" => history::diff(ctx, rest),
         "show" => history::show(ctx, rest),
         "log" => history::log(ctx, rest),

@@ -174,6 +174,7 @@ const fn managed_entries() -> Option<ManagedEntries> {
         Some(ManagedEntries {
             contains: crate::overlayfs::contains_managed_tree,
             rename_plain: crate::overlayfs::rename_plain_tree,
+            uncache: crate::overlayfs::uncache,
         })
     }
     #[cfg(not(feature = "overlayfs"))]

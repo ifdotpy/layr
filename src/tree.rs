@@ -311,6 +311,15 @@ impl Tree {
         Ok(f)
     }
 
+    /// Gives the link `rel` itself the modification time `t` (the access time stays).
+    pub fn set_link_time(&self, rel: &str, t: (i64, i64)) -> Result<()> {
+        use rustix::fs::{Timespec, Timestamps, UTIME_OMIT};
+        let (d, n) = self.parent(rel)?;
+        let access = Timespec { tv_sec: 0, tv_nsec: UTIME_OMIT };
+        let times = Timestamps { last_access: access, last_modification: Timespec { tv_sec: t.0, tv_nsec: t.1 as _ } };
+        Ok(rustix::fs::utimensat(&d, n, &times, AtFlags::SYMLINK_NOFOLLOW)?)
+    }
+
     pub fn read_link(&self, rel: &str) -> Result<String> {
         let (d, n) = self.parent(rel)?;
         let t = rustix::fs::readlinkat(&d, n, Vec::new()).map_err(|e| anyhow!("readlink {rel}: {e}"))?;

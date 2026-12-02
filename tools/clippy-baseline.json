@@ -14,6 +14,7 @@
     "clippy::unwrap_used": 7
   },
   "layr-cache": {
+    "clippy::disallowed_methods": 0,
     "clippy::unwrap_used": 329,
     "clippy::expect_used": 3,
     "clippy::panic": 25,

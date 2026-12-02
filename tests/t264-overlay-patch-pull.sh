@@ -41,4 +41,22 @@ eq "the folder too" "two-up ten-pro" "$(sed -n '2p;$p' lib.c | paste -sd' ' -)"
 eq "the folder is clean after the pass" "" "$(l status --porcelain)"
 l follow --remove >/dev/null 2>&1
 
+# 3. The rebase of a patch of package.json writes the folder again: a kept install is named (install-required).
+cd $U; git pull -q origin main 2>/dev/null
+printf '{\n  "name": "r",\n  "version": "1.0.0",\n  "license": "MIT",\n  "private": true,\n  "main": "index.js",\n  "description": "up"\n}\n' > package.json
+echo '{"name":"r","lockfileVersion":3,"packages":{"":{"name":"r","version":"1.0.0"}}}' > package-lock.json
+printf 'node_modules/\n' > .gitignore; printf 'node_modules regenerable\n' > .layrattributes
+git add -A; git commit -qm npm; git push -q origin main
+cd $P/main
+l git pull origin main >/dev/null 2>&1 || exit 1
+mkdir -p node_modules && echo kept > node_modules/marker && l save --overlays -q || exit 1
+sed_inplace -e 's/"up"/"pro"/' package.json
+ok "a patch of package.json" l save -qam "patch the manifest"
+cd $U; sed_inplace -e 's/1\.0\.0/1.0.1/' package.json; git commit -qam up3; git push -q origin main
+cd $P/main
+out=$(l git pull origin main 2>&1)
+eq "the patch merged with the parent" '"version": "1.0.1", "description": "pro"' "$(sed -n '3p;7p' package.json | sed 's/^ *//' | paste -sd' ' -)"
+has "the kept install is named" "node_modules: install required: package.json changed" "$out"
+has "doctor keeps it" "recipe.install-required" "$(l doctor --json)"
+
 finish

@@ -145,9 +145,9 @@ l config objects.enabled true >/dev/null
 cd $U; git pull -q origin main; echo good > good.txt; echo gone > gone.txt; echo more > more.txt; git add good.txt gone.txt more.txt
 git commit -qm "squash good and gone"; git push -q origin main
 cd $P/main
-out=$(l follow --run 2>&1)
+out=$(l follow --run 2>&1); rc=$?
 has "the pass with a missing source state merges" "fast-forward" "$out"
-no "a missing source state does not stop the cache step" grep -q "caches not taken" <<<"$out"
+eq "a missing source state does not stop the cache step (a failed cache step fails the pass)" 0 "$rc"
 eq "main has the caches of the next source" bin-good "$(cat target/debug/x 2>/dev/null)"
 
 # 4c. A head with no cache saved with it (a pass of an older layr that saved nothing): the up-to-date pass saves

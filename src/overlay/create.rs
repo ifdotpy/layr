@@ -2,12 +2,11 @@
 
 use crate::ctx::Ctx;
 use crate::ids;
-use crate::model::{StateKind, StateRec};
+use crate::model::StateKind;
 use crate::overlay::{Mode, Props, PROPS};
 use crate::repo::Repo;
 use crate::store::Project;
 use anyhow::Result;
-use std::collections::BTreeMap;
 
 /// A removed overlay of this name is still in use: its setup is retried later, not failed.
 #[derive(Debug)]
@@ -100,30 +99,7 @@ pub(crate) fn make_overlay(
             Ok(info) => info,
             Err(error) => return Err(captured.abort(error).into()),
         };
-        let st = StateRec {
-            id: id.clone(),
-            kind: StateKind::Commit,
-            change_id: Some(ids::new_id()),
-            derived_from: None,
-            context: None,
-            parents: Vec::new(),
-            line: None,
-            subvol: info.uuid,
-            author: ctx.author(),
-            message: format!("overlay {name}"),
-            time: ids::now_ms(),
-            running: false,
-            conflicts: Vec::new(),
-            caches: BTreeMap::new(),
-            cache_by: None,
-            cache_shared: false,
-            cache_platform: None,
-            cache_of: None,
-            tree: None,
-            times: None,
-            cache_key_parts: Default::default(),
-            parts: Default::default(),
-        };
+        let st = orepo.state_record(ctx, id.clone(), StateKind::Commit, Vec::new(), &format!("overlay {name}"), None, info.uuid);
         let mut rec = crate::model::DraftRecord::new("commit");
         rec.states.push(st);
         match orepo.commit_record(&overlay_lock, ctx, rec) {

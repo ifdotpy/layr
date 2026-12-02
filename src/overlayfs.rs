@@ -472,31 +472,80 @@ pub fn recover(root: &Path) -> Result<()> {
         })
         .map(|(p, e)| (p.clone(), e.clone()))
         .collect();
-    for (path, mut e) in caches {
-        let id = state.new_object()?;
-        // Freeze the old cache before its durable migration record. Open
-        // writers make this fail rather than lose writes after the copy.
-        sys::overlay_mount(None, &path, None, libc::MS_REMOUNT | libc::MS_RDONLY, None)
-            .context("close writers in the cache before its migration")?;
-        let copied = (|| -> Result<()> {
-            let consistency = copy_stable(&path, &state.object(&id).join("data"), &HashSet::new())?;
-            report_consistency(&path, consistency);
-            sync_tree(&state.object(&id).join("data"))
-        })();
-        if let Err(error) = copied {
-            sys::overlay_mount(None, &path, None, libc::MS_REMOUNT, None)?;
-            return Err(error);
-        }
-        e.lower = id;
-        e.bases.clear();
-        e.plain = true;
-        e.restore_cache = true;
-        state.registry.trees.insert(path.clone(), e.clone());
-        state.save()?;
-        finish_cache_restore(&mut state, &path, &e)?;
+    for (path, entry) in caches {
+        migrate_cache_mount(&mut state, &path, entry, None)?;
     }
     Ok(())
 }
+
+fn migrate_cache_mount(state: &mut Locked, path: &Path, mut entry: Entry, owner: Option<(u32, u32)>) -> Result<()> {
+    let build = Building::begin(&state.home)?;
+    // Freeze the old cache before its durable migration record. Open
+    // writers make this fail rather than lose writes after the copy.
+    if let Err(error) = sys::overlay_mount(None, path, None, libc::MS_REMOUNT | libc::MS_RDONLY, None) {
+        build.discard();
+        return Err(error).context("close writers in the cache before its migration");
+    }
+    let data = build.dir.join("data");
+    let prepared = (|| -> Result<()> {
+        let consistency = copy_stable(path, &data, &HashSet::new(), owner)?;
+        report_consistency(path, consistency);
+        sync_tree(&data)?;
+        // Explicit uncache can leave the old registration in place if a reader prevents unmount.
+        // After a crash before publication, that registration still restores the original mount.
+        if owner.is_some() {
+            sys::overlay_unmount(path).context("close files in the cache before removing its overlay")?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = prepared {
+        build.discard();
+        sys::overlay_mount(None, path, None, libc::MS_REMOUNT, None)?;
+        return Err(error);
+    }
+    entry.lower = build.publish(&state.home)?;
+    entry.bases.clear();
+    entry.plain = true;
+    entry.restore_cache = true;
+    state.registry.trees.insert(path.to_path_buf(), entry.clone());
+    state.save()?;
+    finish_cache_restore(state, path, &entry)
+}
+
+/// Confirm the exact registration, including entries whose working directories were removed.
+pub(super) fn uncache(root: &Path, folder: &str, owner: (u32, u32)) -> Result<crate::fs::Uncache> {
+    use crate::fs::Uncache;
+    crate::fsutil::check_rel(folder)?;
+    let path = absolute(root)?.join(folder);
+    let mut state = lock(root)?;
+    let Some(entry) = state.registry.trees.get(&path).filter(|entry| !entry.info.readonly).cloned() else {
+        return Ok(Uncache::Unmanaged);
+    };
+    valid_path(&path)?;
+    anyhow::ensure!(
+        path.ancestors().skip(1).any(|p| state.registry.trees.get(p).is_some_and(|parent| !parent.info.readonly)),
+        "only a nested cache can become a plain OverlayFS directory"
+    );
+    let swap_plain = entry.plain && !entry.taken;
+    if entry.restore_cache {
+        finish_cache_restore(&mut state, &path, &entry)?;
+    } else if !entry.plain {
+        crate::repo::refuse_busy(root, folder)?;
+        migrate_cache_mount(&mut state, &path, entry, Some(owner))?;
+    }
+    if swap_plain {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => return Ok(Uncache::Swap),
+            Ok(_) => {}
+            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    state.registry.trees.remove(&path);
+    state.save()?;
+    Ok(Uncache::Unregistered)
+}
+
 fn finish_cache_restore(state: &mut Locked, path: &Path, entry: &Entry) -> Result<()> {
     if mounted(path)? {
         sys::overlay_unmount(path).context("close files in the cache before its migration")?;
@@ -617,7 +666,7 @@ fn scan(path: &Path, nested: &HashSet<PathBuf>) -> Result<BTreeMap<PathBuf, Fing
     Ok(out)
 }
 fn copy_tree(src: &Path, dst: &Path, nested: &HashSet<PathBuf>, links: &mut HashMap<(u64, u64), PathBuf>) -> Result<()> {
-    copy_tree_at(src, src, dst, nested, links, false)
+    copy_tree_at(src, src, dst, nested, links, false, None)
 }
 fn copy_tree_at(
     src: &Path,
@@ -626,6 +675,7 @@ fn copy_tree_at(
     nested: &HashSet<PathBuf>,
     links: &mut HashMap<(u64, u64), PathBuf>,
     root_exists: bool,
+    owner: Option<(u32, u32)>,
 ) -> Result<()> {
     let m = fs::symlink_metadata(src)?;
     if m.is_dir() {
@@ -641,7 +691,7 @@ fn copy_tree_at(
         if !nested.contains(logical) {
             for e in fs::read_dir(&anchored)? {
                 let name = e?.file_name();
-                copy_tree_at(&anchored.join(&name), &logical.join(&name), &dst.join(&name), nested, links, false)?;
+                copy_tree_at(&anchored.join(&name), &logical.join(&name), &dst.join(&name), nested, links, false, owner)?;
             }
         }
     } else if m.file_type().is_symlink() {
@@ -673,13 +723,18 @@ fn copy_tree_at(
     } else {
         bail!("cannot snapshot special file {}", src.display());
     }
-    rustix::fs::chownat(
-        rustix::fs::CWD,
-        dst,
-        Some(rustix::fs::Uid::from_raw(m.uid())),
-        Some(rustix::fs::Gid::from_raw(m.gid())),
-        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-    )?;
+    let chown = |uid, gid| {
+        rustix::fs::chownat(
+            rustix::fs::CWD,
+            dst,
+            Some(rustix::fs::Uid::from_raw(uid)),
+            Some(rustix::fs::Gid::from_raw(gid)),
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+    };
+    if owner.is_none() {
+        chown(m.uid(), m.gid())?;
+    }
     if !m.file_type().is_symlink() {
         fs::set_permissions(dst, fs::Permissions::from_mode(m.mode() & 0o7777))?;
     }
@@ -689,7 +744,11 @@ fn copy_tree_at(
         }
         sys::overlay_attribute(dst, &std::ffi::CString::new(name)?, Some(&value))?;
     }
-    sys::overlay_attribute(dst, c"trusted.layr.origin", Some(&native_file_identity(src)?))?;
+    sys::overlay_attribute(dst, ORIGIN_XATTR, Some(&native_file_identity(src)?))?;
+    // Explicit uncache changes ownership after copying metadata, like the plain-cache swap.
+    if let Some((uid, gid)) = owner {
+        chown(uid, gid)?;
+    }
     sys::overlay_mtime(dst, m.mtime(), m.mtime_nsec())?;
     Ok(())
 }
@@ -730,7 +789,7 @@ fn copy_cache_at(
     created(Some(&m));
     let anchored = PathBuf::from(format!("/proc/self/fd/{}/.", root.as_raw_fd()));
     let before = scan(src, &HashSet::new())?;
-    copy_tree_at(src, src, &anchored, &HashSet::new(), &mut HashMap::new(), true)?;
+    copy_tree_at(src, src, &anchored, &HashSet::new(), &mut HashMap::new(), true, None)?;
     if before != scan(src, &HashSet::new())? {
         bail!("cache source changed during restore");
     }
@@ -749,17 +808,18 @@ fn copy_cache_at(
 // copy, but publish only a copy whose before and after scans agree. When writers change the
 // source in every round, the last copy stays and the save marks its state as taken while
 // processes ran.
-fn copy_stable(src: &Path, dst: &Path, nested: &HashSet<PathBuf>) -> Result<CaptureConsistency> {
+fn copy_stable(src: &Path, dst: &Path, nested: &HashSet<PathBuf>, owner: Option<(u32, u32)>) -> Result<CaptureConsistency> {
+    let copy = || copy_tree_at(src, src, dst, nested, &mut HashMap::new(), false, owner);
     for _ in 0..3 {
         let before = scan(src, nested)?;
-        copy_tree(src, dst, nested, &mut HashMap::new())?;
+        copy()?;
         crate::repo::save_barrier("copy")?;
         if before == scan(src, nested)? {
             return Ok(CaptureConsistency::ValidatedCopy);
         }
         fs::remove_dir_all(dst)?;
     }
-    copy_tree(src, dst, nested, &mut HashMap::new())?;
+    copy()?;
     Ok(CaptureConsistency::UnsettledCopy)
 }
 // Persist the copied tree before publishing its registry entry. One filesystem
@@ -790,7 +850,7 @@ fn snapshot_layers(
         let pinned = pinned_directory(src)?;
         let anchored = PathBuf::from(format!("/proc/self/fd/{}/.", pinned.as_raw_fd()));
         let excluded = nested.iter().map(|p| anchored.join(p.strip_prefix(src).unwrap())).collect();
-        let consistency = copy_stable(&anchored, &data, &excluded)?;
+        let consistency = copy_stable(&anchored, &data, &excluded, None)?;
         sync_tree(&data)?;
         return Ok((Vec::new(), tree_has_links(&data)?, consistency));
     }
@@ -798,7 +858,7 @@ fn snapshot_layers(
     let bases: Vec<_> = std::iter::once(parent.lower.clone()).chain(parent.bases.iter().cloned()).collect();
     let option_bytes: usize = bases.iter().map(|id| object_path(home, id).as_os_str().len() + 6).sum();
     if hard_links || bases.len() >= 16 || option_bytes > 2800 {
-        let consistency = copy_stable(src, &data, nested)?;
+        let consistency = copy_stable(src, &data, nested, None)?;
         sync_tree(&data)?;
         return Ok((Vec::new(), hard_links, consistency));
     }
@@ -895,7 +955,7 @@ fn copy_delta(
     if attrs.iter().any(|(name, _)| name == b"trusted.overlay.redirect") {
         // Redirects refer to the old lower namespace. Materialize only this
         // moved directory, with an opaque marker to hide its previous target.
-        if copy_stable(visible, dst, nested)?.running() {
+        if copy_stable(visible, dst, nested, None)?.running() {
             *consistency = CaptureConsistency::UnsettledCopy;
         }
         sys::overlay_attribute(dst, c"trusted.overlay.opaque", Some(b"y"))?;
@@ -1501,8 +1561,10 @@ fn remove_missing(path: &Path, home: &Path) -> Result<()> {
     }
     state.collect()
 }
+pub(crate) const ORIGIN_XATTR: &std::ffi::CStr = c"trusted.layr.origin";
+
 pub(super) fn native_file_identity(path: &Path) -> Result<Vec<u8>> {
-    match sys::overlay_attribute(path, c"trusted.layr.origin", None) {
+    match sys::overlay_attribute(path, ORIGIN_XATTR, None) {
         Ok(v) => Ok(v),
         Err(e) if e.raw_os_error() == Some(libc::ENODATA) => {
             let m = fs::symlink_metadata(path)?;
@@ -2140,9 +2202,9 @@ mod tests {
         let before = fs::metadata(&saved)?;
         let after = fs::metadata(&taken)?;
         assert_eq!((after.mtime(), after.mtime_nsec()), (before.mtime(), before.mtime_nsec()));
-        assert!(!crate::repo::folder_changed_since(&taken, 20_000), "an unchanged cache keeps its inherited part");
+        assert!(!crate::repo::folder_changed_since(&taken, 20_000, crate::repo::Changed::Modified), "an unchanged cache keeps its inherited part");
         fs::remove_file(taken.join("output"))?;
-        assert!(crate::repo::folder_changed_since(&taken, 20_000), "deletion still changes the cache");
+        assert!(crate::repo::folder_changed_since(&taken, 20_000, crate::repo::Changed::Modified), "deletion still changes the cache");
         crate::fs::remove(&taken)?;
         crate::fs::remove(&saved)?;
         crate::fs::remove(&source)?;
@@ -2288,6 +2350,9 @@ mod tests {
         rename_tree(&source.join("group"), &source.join("moved"))?;
         assert!(managed_root(&source.join("moved/cache")));
         assert_eq!(fs::read(source.join("moved/cache/generated"))?, b"cache data");
+        fs::remove_dir_all(source.join("moved/cache"))?;
+        assert!(crate::repo::uncache(&source, "moved/cache", 0, 0)?);
+        assert!(!contains_managed_tree(&source.join("moved/cache")));
         crate::fs::remove(&source)?;
         Ok(())
     }
@@ -2318,10 +2383,13 @@ pub fn contains_managed_tree(path: &Path) -> bool {
 fn allocation_domain(path: &Path) -> io::Result<crate::fs::accounting::AllocationDomain> {
     use crate::fs::accounting::AllocationDomain;
     use std::os::fd::AsFd;
-    let backing = absolute(path).ok().and_then(|path| {
-        let state = lock(&path).ok()?;
-        state.registry.trees.get(&path).filter(|entry| !entry.plain).map(|_| state.home.clone())
-    });
+    let absolute = absolute(path).map_err(io::Error::other)?;
+    let backing = if let Ok(home) = home_of(&absolute) {
+        let state = lock_at(home).map_err(io::Error::other)?;
+        state.registry.trees.get(&absolute).filter(|entry| !entry.plain).map(|_| state.home.clone())
+    } else {
+        None
+    };
     let path = backing.as_deref().unwrap_or(path);
     if let Ok(file) = File::open(path) {
         return Ok(crate::sys::filesystem_uuid(file.as_fd())
@@ -2367,7 +2435,7 @@ pub(super) fn measure_space(path: &Path) -> Result<crate::fsutil::Space> {
 
 /// Visit physical entries for allocation attribution.
 fn visit_allocation(path: &Path, visit: &mut dyn FnMut(&crate::fsutil::Held)) -> Result<()> {
-    crate::fsutil::fiemap_visit(path, visit)
+    crate::fsutil::fiemap_visit(path, crate::fsutil::Denied::Fail, visit)
 }
 
 /// Bytes that a copy of `path` occupies on another file system: each distinct extent once. The
@@ -2376,7 +2444,7 @@ fn visit_allocation(path: &Path, visit: &mut dyn FnMut(&crate::fsutil::Held)) ->
 pub(super) fn copy_allocation(path: &Path) -> Result<u64> {
     let src = absolute(path)?;
     let mut keys: HashMap<crate::fsutil::ExtentKey, u64> = Default::default();
-    crate::fsutil::fiemap_visit(path, &mut |h| {
+    crate::fsutil::fiemap_visit(path, crate::fsutil::Denied::Skip, &mut |h| {
         for &(key, size) in h.shared {
             if !matches!(key, crate::fsutil::ExtentKey::Unaddressed { .. }) {
                 keys.entry(key).or_insert(size);
@@ -2388,7 +2456,7 @@ pub(super) fn copy_allocation(path: &Path) -> Result<u64> {
         for id in entry_objects(e) {
             let folder = state.home.join("objects").join(&id);
             if folder.is_dir() {
-                crate::fsutil::fiemap_visit(&folder, &mut |h| {
+                crate::fsutil::fiemap_visit(&folder, crate::fsutil::Denied::Skip, &mut |h| {
                     for &(key, size) in h.shared {
                         if !matches!(key, crate::fsutil::ExtentKey::Unaddressed { .. }) {
                             keys.entry(key).or_insert(size);
@@ -2404,7 +2472,7 @@ pub(super) fn copy_allocation(path: &Path) -> Result<u64> {
 /// Allocated bytes of `path` with shared data counted per file.
 pub(super) fn copy_flat_allocation(path: &Path) -> Result<u64> {
     let mut total = 0u64;
-    crate::fsutil::fiemap_visit(path, &mut |h| total += h.alloc)?;
+    crate::fsutil::fiemap_visit(path, crate::fsutil::Denied::Skip, &mut |h| total += h.alloc)?;
     Ok(total)
 }
 

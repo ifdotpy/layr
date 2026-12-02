@@ -14,24 +14,24 @@
 //!   older layr made, and the old cache fields of state records (`cache_by`, `cache_shared`).
 //! - Prune and size limits of the folder, and the cleanup of lines that are gone.
 
+use crate::cache_journal::{note, Action, Entry, Op};
 use crate::ctx::Ctx;
 use crate::errors::{error, Kind as ErrorKind};
 use crate::fsutil;
 use crate::ids;
 use crate::ignore_rules::Rules;
-use crate::model::{Line, LineChange, StateKind, StateRec};
-use crate::overlay::{files_of, MergeKind, Mode, Props};
+use crate::model::{Line, LineChange, StateKind};
+use crate::overlay::{MergeKind, Mode, Props};
 use crate::repo::Repo;
-use anyhow::{bail, Result};
+use crate::source_times::Receipt;
+use anyhow::{bail, Context, Result};
+use layr_adapter::{Cause, Outcome, Problem, Restore, Tools};
+
+/// The overlay whose readers may see a cache decision: its root state and name.
+type Scope = Result<(String, String)>;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-
-thread_local! {
-    /// The prune limit of this thread: `HOOK_LIMIT` (a command waits for the prune), or a longer one that
-    /// `Repo::with_prune_limit` sets for the background follow pass.
-    static PRUNE_LIMIT: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(crate::cache_hook::HOOK_LIMIT) };
-}
 
 /// The name of the build-output overlay of `folder` on `platform` (docs/overlays.md, section 1a,
 /// slices 3 and 6): `<folder>.<platform>` with `/` as `.`, or a hash when the folder has other
@@ -49,6 +49,38 @@ pub fn cache_overlay_name(folder: &str, platform: &str) -> String {
 thread_local! {
     /// The overlays of the view of a line that `line new` prepares, before its record names them.
     static VIEW_HINT: std::cell::RefCell<BTreeMap<String, Vec<String>>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+thread_local! {
+    /// What the relocation of a cache that `place_caches` put in a folder of a line, by line id and folder, gates on
+    /// later in the command: the tools that wrote the cache state, and those that the line's probes named.
+    static PLACED: std::cell::RefCell<BTreeMap<(String, String), (Tools, Tools)>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+/// The tools that wrote the cache that this command placed in `folder` of `line`, and those of the line (`PLACED`).
+/// Another tree is of an unknown writer.
+fn placed(line: &Line, folder: &str) -> (Tools, Tools) {
+    PLACED.with(|p| p.borrow().get(&(line.id.clone(), folder.to_owned())).cloned()).unwrap_or_default()
+}
+
+thread_local! {
+    /// The paths that merges of this command changed in each line (both names of a renamed one), by line id, until
+    /// `install_required` takes them.
+    static LANDED: std::cell::RefCell<BTreeMap<String, Vec<String>>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+/// The changes that a merge applied to the line `line_id` (`install_required`).
+/// The tools may have changed with them (a toolchain file): the probes run again.
+pub(crate) fn landed(line_id: &str, changes: &[crate::changes::EntryChange]) {
+    crate::cache_hook::clear_toolchain_probes();
+    let paths = changes.iter().flat_map(|c| [Some(c.path()), c.old_path()]).flatten().cloned();
+    LANDED.with(|l| l.borrow_mut().entry(line_id.to_owned()).or_default().extend(paths));
+}
+
+/// Start of a command: no cache is placed yet, and no merge landed.
+pub(crate) fn clear_placed() {
+    PLACED.with(|p| p.borrow_mut().clear());
+    LANDED.with(|l| l.borrow_mut().clear());
 }
 
 /// The overlays of the view of the new line `line_id` for the caches that it takes (`place_caches`).
@@ -104,6 +136,29 @@ pub enum Source<'s> {
     ExactState(&'s str, &'s str, Option<&'s str>),
 }
 
+/// What `pull_caches` did with a cache folder.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Pulled {
+    /// The folder took this cache state whole, with the source times that its copy recorded (`source_times::admit`;
+    /// none: no output, or a supplier whose tool compares no file by time).
+    Taken(String, Option<Receipt>),
+    /// The folder's saved cache already holds the incoming one.
+    Current,
+    /// The folder kept its own cache: it holds output that the incoming cache would replace.
+    Kept,
+    /// The folder kept its own output because the incoming cache's source times could not be set (`source_times::admit`).
+    /// Its receipt still gives newer times: another taken cache may hold output that its own receipt does not describe.
+    Refused(Option<Receipt>),
+}
+
+/// The choice of `pull_caches` for one folder.
+#[derive(Debug, PartialEq, Eq)]
+enum Pick {
+    Take,
+    Current,
+    Keep,
+}
+
 /// The platform key of a cache (docs/cache-overlays.md, section 6): `<os>-<arch>`, and with key
 /// parts the first 16 hex digits of the SHA-256 of their names and values.
 pub fn platform_key_of(parts: &BTreeMap<String, String>) -> String {
@@ -131,13 +186,14 @@ fn file_parts(w: &Path, key_files: &[String]) -> BTreeMap<String, String> {
 }
 
 /// The names of the parts in which `ours` and `theirs` differ. A toolchain that one side could not
-/// name (`-`: no toolchain command for that user, such as root without rustc) is no difference.
+/// name (`-`: no toolchain command for that user, such as root without rustc) is no difference. Another tool
+/// (`toolchain:<program>`, a package manager) that one side could not name is one: its output is its own.
 pub fn key_differences(ours: &BTreeMap<String, String>, theirs: &BTreeMap<String, String>) -> Vec<String> {
     let names: BTreeSet<&String> = ours.keys().chain(theirs.keys()).collect();
     let unknown = |v: Option<&String>| v.is_none_or(|v| v == "-");
     names
         .into_iter()
-        .filter(|n| ours.get(*n) != theirs.get(*n))
+        .filter(|n| ours.get(*n) != theirs.get(*n) || (n.starts_with("toolchain:") && unknown(ours.get(*n))))
         .filter(|n| !(n.as_str() == "toolchain" && (unknown(ours.get(*n)) || unknown(theirs.get(*n)))))
         .cloned()
         .collect()
@@ -183,18 +239,90 @@ struct Provenance {
 
 pub(crate) const PROVENANCE: &str = ".layr-cache-location";
 
-/// Remove the cache folder `folder` of `tree` (at `path`) when it holds only its provenance
-/// marker: a cache that a line move or a new checkout brought with it and no build has written.
-/// The rmdir is atomic, so output that a build writes meanwhile stays (the folder is then not
-/// empty and the caller refuses as before).
-fn only_provenance_goes(tree: &crate::tree::Tree, root: &Path, path: &Path, folder: &str) -> bool {
-    let is_dir = path.symlink_metadata().is_ok_and(|m| m.is_dir());
-    let only_marker = is_dir
-        && std::fs::read_dir(path).is_ok_and(|rd| {
-            let names: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.file_name())).collect();
-            names.len() == 1 && names[0] == PROVENANCE
-        });
-    only_marker && fsutil::remove_entry(root, &format!("{folder}/{PROVENANCE}")).is_ok() && tree.rmdir(folder)
+/// The marker of the live cache folder `dir` when the folder may be reset cold: `Some(None)` without a marker,
+/// `Some(Some(marker))` with a regular marker file that parses. None for any other marker (unreadable, no regular
+/// file, or not parsing): the folder stays.
+fn cold_marker(dir: &std::fs::File) -> Option<Option<Provenance>> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let mut file = match rustix::fs::openat(dir, PROVENANCE, flags, Mode::empty()) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Some(None),
+        Err(_) => return None,
+    };
+    let mut bytes = Vec::new();
+    file.metadata().ok().filter(std::fs::Metadata::is_file)?;
+    file.read_to_end(&mut bytes).ok()?;
+    Provenance::parse(&bytes).map(Some)
+}
+
+/// Removes the live cache folder `folder` of `tree` (opened as `dir`, with the marker that `cold_marker` read), with an
+/// empty-only `rmdir`: output that a build writes meanwhile stays, and the marker is put back.
+fn retire_cold(
+    tree: &crate::tree::Tree,
+    folder: &str,
+    dir: &std::fs::File,
+    marker: Option<Provenance>,
+    uid: u32,
+    gid: u32,
+) -> Result<bool> {
+    if marker.is_some() {
+        rustix::fs::unlinkat(dir, PROVENANCE, rustix::fs::AtFlags::empty())?;
+    }
+    if tree.rmdir(folder) {
+        return Ok(true);
+    }
+    if let Some(marker) = marker {
+        marker.write(dir, uid, gid)?;
+    }
+    Ok(false)
+}
+
+/// What `admit_copy` decided: Ok, the receipt that admitted the copy (None: nothing to check); Err, why not, with the
+/// receipt as read when it parsed.
+type Admitted = std::result::Result<Option<Receipt>, (Problem, Option<Receipt>)>;
+
+/// `source_times::admit` for the copy `cp` of a cache that a line takes, whose state was captured at `captured` (ms).
+/// A copy with output and no receipt fails too: the sources that it was built from are unknown (an older layr), so its
+/// output could look current for a file of other bytes with an older time. A refused receipt still gives newer times.
+/// `untimed`: the supplier's tool compares no file by time (`timed-files=[]`): a valid receipt gives no times.
+fn admit_copy(w: &Path, cp: &Path, captured: i64, untimed: bool, cache_root: Option<&Path>) -> Admitted {
+    // A refusal keeps its cause (`LinkOutside`); any other error is a receipt that cannot be used.
+    let refused = |e: anyhow::Error| e.downcast().unwrap_or_else(|e| Problem::new(Cause::ReceiptRefused, format!("{e:#}")));
+    let mut receipt = crate::source_times::read(&cp.join(crate::source_times::FILE)).map_err(|e| (refused(e), None))?;
+    let Some(r) = receipt.as_mut() else {
+        return match holds_output(cp) {
+            Ok(false) => Ok(None),
+            Ok(true) => Err((refused(anyhow::anyhow!("the cache records no source file times")), None)),
+            Err(e) => Err((refused(e), None)),
+        };
+    };
+    if untimed {
+        return Ok(None);
+    }
+    match crate::source_times::admit(w, r, captured, cache_root) {
+        Ok(()) => Ok(receipt),
+        Err(e) => Err((refused(e), receipt)),
+    }
+}
+
+/// Whether a live cache folder holds build output: an entry other than its marker and `.layr-times` files. Reads entries
+/// until the first such one. An absent folder holds none.
+pub(crate) fn holds_output(path: &Path) -> Result<bool> {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if (name != PROVENANCE && name != crate::source_times::FILE) || !entry.file_type()?.is_file() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl Provenance {
@@ -273,6 +401,9 @@ fn publish_relocated(dir: &std::fs::File, wanted: &Provenance, uid: u32, gid: u3
 pub struct CacheKey {
     pub key: String,
     pub parts: BTreeMap<String, String>,
+    allow_foreign: bool,
+    /// The tools that the probes named (not part of the key): the writer of a cache saved with this key.
+    pub tools: layr_adapter::Tools,
 }
 
 impl CacheKey {
@@ -282,7 +413,7 @@ impl CacheKey {
         let provenance =
             |parts: &BTreeMap<String, String>| parts.get("location").and_then(|value| Provenance::parse(value.as_bytes()));
         let (Some(ours), Some(theirs)) = (provenance(&self.parts), provenance(parts)) else { return false };
-        if !ours.fits(&theirs) {
+        if !ours.fits(&theirs) || (!self.allow_foreign && ours.location != theirs.location) {
             return false;
         }
         let mut theirs_parts = parts.clone();
@@ -311,15 +442,16 @@ fn cache_objects(orepo: &Repo, id: &str) -> Result<Option<(std::sync::Arc<layr_o
     crate::objstore::verified(&orepo.p, id)
 }
 
-fn cache_readable(orepo: &Repo, id: &str) -> Result<bool> {
+pub(crate) fn cache_readable(orepo: &Repo, id: &str) -> Result<bool> {
     Ok(orepo.p.has_state(id) || cache_objects(orepo, id)?.is_some())
 }
 
-/// Reuse an unchanged part only if its native tree is here or its objects are complete and
-/// rooted by the local state mapping that object GC uses.
-/// A failed availability check leaves the working folder eligible for a fresh capture.
+/// Reuse an unchanged part only if its objects are complete and rooted by the local state mapping
+/// that object GC uses, or, in an overlay without objects, if its native tree is here. A kept native
+/// head must not hide a missing mapping. A failed availability check leaves the working folder eligible
+/// for a fresh capture.
 pub(crate) fn cache_reusable(orepo: &Repo, id: &str) -> bool {
-    orepo.p.has_state(id)
+    (orepo.p.has_state(id) && !crate::objstore::enabled(&orepo.p).unwrap_or(true))
         || cache_objects(orepo, id)
             .and_then(|part| match part {
                 Some((store, refs)) => Ok(store.state_ref(id)? == Some(refs) && store.has_state_objects(&refs)?),
@@ -351,33 +483,47 @@ impl<'a> Repo<'a> {
     /// pins, else the caller's), and the output of the toolchain command, both named by the folder's
     /// cache adapter (docs/cache-overlays.md, section 6).
     pub fn cache_key(&self, ctx: &Ctx, name: &str, w: &Path, uid: u32) -> Result<CacheKey> {
-        self.cache_key_at(ctx, name, w, w, uid)
+        self.cache_key_at(ctx, name, w, w, uid, true)
     }
 
-    pub fn cache_key_at(&self, ctx: &Ctx, name: &str, w: &Path, at: &Path, uid: u32) -> Result<CacheKey> {
+    fn cache_key_at(&self, ctx: &Ctx, name: &str, w: &Path, at: &Path, uid: u32, probe: bool) -> Result<CacheKey> {
         let mut parts = file_parts(w, &self.key_files(name)?);
         let folder = self.overlay_setting(name, "folder")?.and_then(|v| v.as_str().map(str::to_owned));
         if let Some(folder) = folder.as_deref() {
             parts.insert("location".into(), serde_json::to_string(&self.provenance(folder, w, at)?)?);
         }
-        if let Some(path) = folder.and_then(|f| fsutil::safe_join(w, &f).ok()) {
+        let (mut allow_foreign, mut tools) = (true, layr_adapter::Tools::new());
+        if let Some((folder, path)) = folder.as_deref().and_then(|f| fsutil::safe_join(w, f).ok().map(|p| (f, p))) {
             let setting = self.overlay_props(name)?.prune;
-            if let Some(adapter) = crate::cache_hook::adapter_for(setting.as_deref(), &path) {
-                let pinned = adapter.pinned_env(&path);
+            let adapter = crate::cache_hook::adapter_for(setting.as_deref(), &path);
+            allow_foreign = self.cache_allows_foreign(folder, w, &path, adapter);
+            if let Some(adapter) = adapter {
+                let (spec, pins) = (adapter.spec(), adapter.pins(&path));
+                let pin = |name: &str| pins.iter().rfind(|(key, _)| key == name).map(|(_, value)| value.as_str());
                 let extra: Vec<String> =
                     self.p.config_value("cache.key-env")?.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
-                let names = adapter.key_env().iter().map(|n| n.to_string()).chain(extra);
+                let dynamic = ctx.env.keys().chain(pins.iter().map(|(name, _)| name)).filter(|name| (spec.key_env_like)(name));
+                let names: BTreeSet<&str> =
+                    spec.key_env.iter().copied().chain(extra.iter().chain(dynamic).map(String::as_str)).collect();
                 for n in names {
-                    let value = pinned.iter().find(|(k, _)| *k == n).map(|(_, v)| v.as_str()).or(ctx.env(&n));
+                    let value = pin(n).or_else(|| ctx.env.get(n).map(String::as_str));
                     parts.insert(format!("env:{n}"), value.map_or("-".to_string(), |v| short_hash(v.as_bytes())));
                 }
-                if let Some(t) = adapter.toolchain_command() {
-                    let out = crate::cache_hook::toolchain_output(&t, path.parent().unwrap_or(w), uid);
-                    parts.insert("toolchain".to_string(), out.map_or("-".to_string(), |o| short_hash(o.as_bytes())));
+                // A check's compiler runs inside its own environment. Its host identity is unknown here.
+                let outs = if probe {
+                    crate::cache_hook::toolchain_outputs(ctx, spec.probes, path.parent().unwrap_or(w), uid, &pins)
+                } else {
+                    vec![None; spec.probes.len()]
+                };
+                tools = crate::cache_hook::tools_of(spec.probes, &outs);
+                let keyed = spec.probes.iter().zip(outs).filter(|(p, _)| p.key);
+                for (i, (p, out)) in keyed.enumerate() {
+                    let part = if i == 0 { "toolchain".to_string() } else { format!("toolchain:{}", p.program) };
+                    parts.insert(part, out.map_or("-".to_string(), |o| short_hash(o.as_bytes())));
                 }
             }
         }
-        Ok(CacheKey { key: platform_key_of(&parts), parts })
+        Ok(CacheKey { key: platform_key_of(&parts), parts, allow_foreign, tools })
     }
 
     /// Caches are portable by default. A folder opts out with the `cache-location-bound` attribute or the
@@ -391,6 +537,22 @@ impl<'a> Repo<'a> {
         } else {
             CacheMobility::Portable
         }
+    }
+
+    fn cache_allows_foreign(
+        &self,
+        folder: &str,
+        root: &Path,
+        path: &Path,
+        adapter: Option<&dyn layr_adapter::CacheAdapter>,
+    ) -> bool {
+        let adapter = adapter.or_else(|| {
+            crate::cache_hook::import_adapter(path)
+                .and_then(|(adapter, kind)| (kind == layr_adapter::Import::Cache).then_some(adapter))
+        });
+        adapter.is_none_or(|adapter| adapter.spec().portable)
+            || self.p.config_strings("cache.portable").iter().any(|path| path == folder)
+            || Rules::attribute(root, "cache-portable").ignored(folder, true)
     }
 
     fn provenance(&self, folder: &str, root: &Path, at: &Path) -> Result<Provenance> {
@@ -432,15 +594,29 @@ impl<'a> Repo<'a> {
         }
         let path = fsutil::safe_join(root, folder)?;
         let tree = crate::tree::Tree::open(root)?;
-        if path.symlink_metadata().is_ok() {
-            anyhow::ensure!(access == CacheAccess::Prepared || tree.rmdir(folder) || only_provenance_goes(&tree, root, &path, folder),
-                "cache {folder}: incompatible or missing location provenance; cannot exclude active builds; output left intact. Stop builds and remove the cache folder. Before rebuilding, declare this exact folder regenerable (a literal .layrattributes rule or the regenerable config list), then rerun Layr to establish cold output; a wildcard alone cannot initialize an absent folder");
+        let moving = access == CacheAccess::Live && root != at;
+        if let Ok(meta) = path.symlink_metadata() {
             if access == CacheAccess::Prepared {
                 fsutil::remove_entry(root, folder)?;
+            } else {
+                // A folder with nothing but its marker is cold. Move preflight only checks it: every cache stays until
+                // the line moves.
+                let empty = meta.is_dir()
+                    && !holds_output(&path)?
+                    && path.join(crate::source_times::FILE).symlink_metadata().is_err()
+                    && {
+                        let dir = tree.open_folder(folder)?;
+                        match cold_marker(&dir) {
+                            Some(marker) => moving || retire_cold(&tree, folder, &dir, marker, uid, gid)?,
+                            None => false,
+                        }
+                    };
+                anyhow::ensure!(empty,
+                    "cache {folder}: incompatible or missing location provenance; cannot exclude active builds; output left intact. Stop builds and remove the cache folder. Before rebuilding, declare this exact folder regenerable (a literal .layrattributes rule or the regenerable config list), then rerun Layr to establish cold output; a wildcard alone cannot initialize an absent folder");
             }
         }
-        if access == CacheAccess::Live && root != at {
-            return Ok(()); // Move preflight: initialize only at the final build location.
+        if moving {
+            return Ok(()); // Preflight leaves every cache intact until the line moves.
         }
         // Unlike make_cache, creation must fail on a racing pre-existing directory: never stamp it.
         tree.mkdirs_for(folder, Some((uid, gid)))?;
@@ -545,19 +721,7 @@ impl<'a> Repo<'a> {
         }
         let orepo = self.overlay_repo(name)?;
         let _lock = orepo.p.lock_maintenance()?;
-        for ol in orepo.p.db.lines()? {
-            let mut rec = crate::model::DraftRecord::new("line.delete");
-            rec.lines.insert(
-                ol.id.clone(),
-                LineChange {
-                    transition: crate::model::LineTransition::Delete { before: Some(orepo.line_state(&ol, &ol.head)) },
-                    working_before: None,
-                    working_after: None,
-                },
-            );
-            rec.data = serde_json::json!({"name": ol.name});
-            orepo.commit_record(&_lock, ctx, rec)?;
-        }
+        self.drop_overlay_lines(&_lock, ctx, &orepo, name, &orepo.p.db.lines()?)?;
         let mut deleted = Vec::new();
         for (id, _) in orepo.p.db.present_states()? {
             if id != root && orepo.p.delete_state(&id)? {
@@ -654,17 +818,9 @@ impl<'a> Repo<'a> {
         Ok(out)
     }
 
-    /// The cache overlay of `folder`, made when missing. The caller holds the project lock.
+    /// The cache overlay of `folder`, made when missing (from `empty`, a prepared empty tree, if given). The caller holds
+    /// the project lock.
     pub(crate) fn ensure_cache_overlay(
-        &self,
-        locked: &crate::store::LockedProject<'_>,
-        ctx: &Ctx,
-        folder: &str,
-    ) -> Result<String> {
-        self.ensure_cache_overlay_prepared(locked, ctx, folder, None)
-    }
-
-    pub(crate) fn ensure_cache_overlay_prepared(
         &self,
         locked: &crate::store::LockedProject<'_>,
         ctx: &Ctx,
@@ -818,7 +974,7 @@ impl<'a> Repo<'a> {
     /// Save the nested layers at `paths` of the line's working folder as new states of their
     /// cache overlays, on the overlay line of this line. `shared`: saved on a protected line, so
     /// lines of other users may take them. The caller holds the project lock. Returns the folder,
-    /// the overlay and the new state of each.
+    /// the overlay and the new state of each. `recorded`: the receipts that the save recorded for them.
     pub fn save_cache_overlays(
         &self,
         locked: &crate::store::LockedProject<'_>,
@@ -827,6 +983,7 @@ impl<'a> Repo<'a> {
         paths: &[String],
         shared: bool,
         project_state: &str,
+        recorded: &crate::source_times::Recorded,
     ) -> Result<Vec<(String, String, String)>> {
         locked.check(&self.p)?;
         self.save_cache_overlays_in(
@@ -839,6 +996,8 @@ impl<'a> Repo<'a> {
             paths,
             shared,
             project_state,
+            true,
+            recorded,
         )
     }
 
@@ -855,6 +1014,8 @@ impl<'a> Repo<'a> {
         paths: &[String],
         shared: bool,
         project_state: &str,
+        probe_host: bool,
+        recorded: &crate::source_times::Recorded,
     ) -> Result<Vec<(String, String, String)>> {
         locked.check(&self.p)?;
         let mut out = Vec::new();
@@ -863,7 +1024,7 @@ impl<'a> Repo<'a> {
         let view = self.line_view_top(line)?;
         for p in paths {
             let cp = self.cache_dir(line, w, p)?;
-            if !crate::fs::host().namespace.managed(&cp) {
+            if recorded.read_only(&cp) || !crate::fs::host().namespace.managed(&cp) {
                 continue;
             }
             let Some(_cache) = self.cache_folder(build, &build.head, w, p)? else { continue };
@@ -872,43 +1033,51 @@ impl<'a> Repo<'a> {
                 "cache {p}: missing or incompatible location provenance; output left intact. Stop builds, discard this cache, declare its exact path regenerable with a literal rule or config entry, and rerun Layr before rebuilding; a wildcard alone cannot initialize an absent folder");
             let name = match &view {
                 Some(x) => self.ensure_view_cache_overlay(locked, ctx, p, x)?,
-                None => self.ensure_cache_overlay(locked, ctx, p)?,
+                None => self.ensure_cache_overlay(locked, ctx, p, None)?,
             };
             let info = self.need_overlay(&name)?;
             let orepo = self.overlay_repo(&name)?;
-            let CacheKey { key, parts } = self.cache_key_at(ctx, &name, w, at, line.owner)?;
+            let CacheKey { key, parts, tools, .. } = self.cache_key_at(ctx, &name, w, at, build.owner, probe_host)?;
             let id = ids::new_id();
             {
                 let _lock = orepo.p.lock_maintenance()?;
                 let ol = self.ensure_build_line(&_lock, ctx, &orepo, &name, &info, line, &info.root)?;
                 let dst = orepo.p.state_path(&id);
-                let captured = ctx.captures.snapshot(&cp, &dst)?;
+                let (captured, started) = ctx.captures.snapshot_since(&cp, &dst)?;
+                // Output that a build wrote after the receipts were recorded (a first build during the save), or a
+                // folder put in its place, has not the receipt of this save: it is not saved (docs/cache-overlays.md,
+                // section 20).
+                if !recorded.kept(&cp, &dst)? {
+                    captured.discard()?;
+                    self.decided(line, p, Op::Save, Action::NotSaved, Cause::LateOutput);
+                    let name = &line.name;
+                    eprintln!("warning: cache {p} of line {name} got output after its source times were recorded; not saved");
+                    continue;
+                }
+                // Test only (tests/t301-merge-selects-caches.sh): a build writes between the capture and the record.
+                if let Err(e) = crate::repo::save_barrier("cached") {
+                    return Err(captured.abort(e));
+                }
                 let sub = crate::fs::host().namespace.info(&dst)?;
-                let st = StateRec {
-                    id: id.clone(),
-                    kind: StateKind::Commit,
-                    change_id: Some(ids::new_id()),
-                    derived_from: None,
-                    context: None,
-                    parents: vec![ol.head.clone()],
-                    line: Some(ol.id.clone()),
-                    subvol: sub.uuid,
-                    author: ctx.author(),
-                    message: format!("cache {p} of line {}", line.name),
-                    time: ids::now_ms(),
-                    running: false,
-                    conflicts: Vec::new(),
-                    caches: Default::default(),
-                    cache_by: Some(self.cache_maker(ctx, line)),
-                    cache_shared: shared,
-                    cache_platform: Some(key),
-                    cache_key_parts: parts,
-                    parts: Default::default(),
-                    cache_of: Some(project_state.to_string()),
-                    tree: None,
-                    times: None,
-                };
-                if let Err(e) = crate::overlay::move_overlay_line(&_lock, &orepo, ctx, "commit", &ol, &id, vec![st]) {
+                let mut st = orepo.state_record(
+                    ctx,
+                    id.clone(),
+                    StateKind::Commit,
+                    vec![ol.head.clone()],
+                    &format!("cache {p} of line {}", line.name),
+                    Some(&ol),
+                    sub.uuid,
+                );
+                // The capture's start: a named save reuses this part only when the folder did not change since.
+                st.time = started;
+                st.cache_by = Some(self.cache_maker(ctx, line));
+                st.cache_shared = shared;
+                st.cache_platform = Some(key);
+                st.cache_key_parts = parts;
+                st.cache_tools = tools;
+                st.cache_of = Some(project_state.to_string());
+                let rec = captured_at(crate::overlay::overlay_move("commit", &ol, &id, vec![st]), started);
+                if let Err(e) = orepo.commit_record(&_lock, ctx, rec) {
                     if !matches!(e, crate::db::CommitResolution::NotCommitted(_)) {
                         captured.release();
                     }
@@ -917,6 +1086,7 @@ impl<'a> Repo<'a> {
                 captured.release();
             }
             self.after_overlay_move(ctx, &name);
+            self.note_copies(line, p, &id);
             out.push((p.clone(), name, id));
         }
         Ok(out)
@@ -944,9 +1114,9 @@ impl<'a> Repo<'a> {
 
     /// Says why a line takes no cache of overlay `name` (folder `folder`) from the line `from`: the
     /// newest cache of that line on this platform was made with other key parts (`ours`).
-    fn report_key_miss(&self, name: &str, folder: &str, from: &Source, uid: u32, ours: &BTreeMap<String, String>) {
-        let Source::Line(l) = from else { return };
-        let found = (|| -> Result<Option<(String, BTreeMap<String, String>)>> {
+    fn report_key_miss(&self, name: &str, folder: &str, from: &Source, uid: u32, key: &CacheKey) -> bool {
+        let Source::Line(l) = from else { return false };
+        let found = (|| -> Result<Option<(String, Option<String>, BTreeMap<String, String>)>> {
             let info = self.need_overlay(name)?;
             let orepo = self.overlay_repo(name)?;
             let Some(ol) = crate::overlay::find_overlay_line(&orepo.p.db, &info, l)? else { return Ok(None) };
@@ -954,19 +1124,22 @@ impl<'a> Repo<'a> {
             let allowed = uid == 0 || st.cache_shared || st.cache_by == Some(uid) || !self.trust_protected(name)?;
             let same_platform = st.cache_platform.as_deref().is_some_and(|p| !other_platform(Some(p)));
             Ok((ol.head != info.root && allowed && same_platform && !st.cache_key_parts.is_empty())
-                .then_some((ol.head, st.cache_key_parts)))
+                .then_some((ol.head, st.cache_platform, st.cache_key_parts)))
         })();
-        if let Ok(Some((id, theirs))) = found {
-            let differ = key_differences(ours, &theirs);
-            if !differ.is_empty() {
+        // A key that the admission check accepts (a portable cache of another place) is no difference.
+        if let Ok(Some((id, platform, theirs))) = found {
+            let differ = key_differences(&key.parts, &theirs);
+            if !differ.is_empty() && !key.fits(platform.as_deref(), &theirs) {
                 eprintln!(
                     "layr: {folder}: the cache of line {} is not taken (state {}): the key differs in {}",
                     l.name,
                     ids::short(&id),
                     differ.join(", ")
                 );
+                return true;
             }
         }
+        false
     }
 
     /// The cache state of overlay `name` that a line of `uid` takes: the newest cache of the
@@ -1113,15 +1286,19 @@ impl<'a> Repo<'a> {
     /// The cache folders of `line` with no cache saved with its head: a cache in the working folder whose
     /// newest saved state on this line's overlay line was saved with another state, or no state was saved.
     /// `save --overlays` with no named change saves with an automatic state over the head: that counts, unless the
-    /// save ran with no build (`set_unbuilt`). A damaged folder is left out: the save refuses it until a prune of it
-    /// succeeds.
+    /// save ran with no build (`set_unbuilt`). A damaged folder counts: the follow build repairs it first (the save
+    /// refuses it until then).
     pub fn caches_behind_head(&self, line: &Line) -> Result<Vec<String>> {
         let w = self.working(line);
         let damaged = self.damaged_folders(line)?;
         let unbuilt = self.unbuilt_file(line).exists();
         let mut out = Vec::new();
         for (name, folder) in self.folder_overlays()? {
-            if damaged.contains(&folder) || !self.cache_dir(line, &w, &folder).is_ok_and(|p| crate::fs::host().namespace.managed(&p)) {
+            if damaged.contains(&folder) {
+                out.push(folder);
+                continue;
+            }
+            if !self.cache_dir(line, &w, &folder).is_ok_and(|p| crate::fs::host().namespace.managed(&p)) {
                 continue;
             }
             // An overlay that is not on this machine has no cache here to save, as for `has_overlay_here`. Before, it
@@ -1168,20 +1345,17 @@ impl<'a> Repo<'a> {
 
     pub fn take_caches(&self, ctx: &Ctx, line: &Line, start: &str, source: Option<&Line>, w: &Path) -> Result<Vec<String>> {
         let mut taken = Vec::new();
-        for (name, folder, sid) in self.place_caches(ctx, line, start, source, w, &self.working(line))? {
+        for (name, folder, sid, placed) in self.place_caches(ctx, line, start, source, w, &self.working(line), true)? {
             let info = self.need_overlay(&name)?;
             let orepo = self.overlay_repo(&name)?;
             let _lock = orepo.p.lock_maintenance()?;
             let ol = self.ensure_build_line(&_lock, ctx, &orepo, &name, &info, line, &sid)?;
             // A line of the same name that an earlier line left starts again at the cache it takes.
             if ol.head != sid {
-                crate::overlay::move_overlay_line(&_lock, &orepo, ctx, "line.create", &ol, &sid, Vec::new())?;
+                let rec = captured_at(crate::overlay::overlay_move("line.create", &ol, &sid, Vec::new()), placed);
+                orepo.commit_record(&_lock, ctx, rec)?;
             }
             taken.push(folder);
-        }
-        // The new files have the time of the checkout; the ones the caches were built from get their time back.
-        if let Err(e) = crate::source_times::apply(w, &taken) {
-            eprintln!("warning: source file times of the caches not set: {e:#}");
         }
         Ok(taken)
     }
@@ -1189,15 +1363,11 @@ impl<'a> Repo<'a> {
     /// The caches of a folder `w` that only lives for one command (a check copy): as `take_caches`,
     /// without overlay lines, so the copy writes no record. Returns the folders that got a cache.
     pub fn copy_caches(&self, ctx: &Ctx, line: &Line, start: &str, w: &Path, at: &Path) -> Result<Vec<String>> {
-        let taken: Vec<String> =
-            self.place_caches(ctx, line, start, None, w, at)?.into_iter().map(|(_, folder, _)| folder).collect();
-        if let Err(e) = crate::source_times::apply(w, &taken) {
-            eprintln!("warning: source file times of the caches not set: {e:#}");
-        }
-        Ok(taken)
+        Ok(self.place_caches(ctx, line, start, None, w, at, false)?.into_iter().map(|(_, folder, ..)| folder).collect())
     }
 
-    /// The writable cache snapshots of `take_caches` in `w`: overlay name, folder and cache state.
+    /// The writable cache snapshots of `take_caches` in `w`: overlay name, folder, cache state and the time (ms) its copy
+    /// began. The tracked files then get the source times of the placed caches (docs/cache-overlays.md, section 20).
     #[allow(clippy::too_many_arguments)]
     fn place_caches(
         &self,
@@ -1207,13 +1377,18 @@ impl<'a> Repo<'a> {
         source: Option<&Line>,
         w: &Path,
         at: &Path,
-    ) -> Result<Vec<(String, String, String)>> {
+        probe: bool,
+    ) -> Result<Vec<(String, String, String, i64)>> {
         let mut taken = Vec::new();
+        // Only what this call places is in the line's folders now (a daemon thread serves many commands).
+        PLACED.with(|p| p.borrow_mut().retain(|(id, _), _| *id != line.id));
         if self.p.is_overlay() {
             return Ok(taken);
         }
-        let overlays = self.folder_overlays()?;
-        if overlays.is_empty() && self.view_cache_overlays()?.is_empty() {
+        // The receipts that the placed copies' admission checked; output without one gives no file an older time.
+        let (mut receipts, mut backdate) = (Vec::new(), true);
+        let (overlays, views) = (self.folder_overlays()?, self.view_cache_overlays()?);
+        if overlays.is_empty() && views.is_empty() {
             return Ok(taken);
         }
         // The start state (its caches are read) and the source head stay for the command.
@@ -1225,20 +1400,16 @@ impl<'a> Repo<'a> {
         // The folders of the caches of `main`, and of the views that the line's path holds.
         let mut folders = overlays;
         let (path, _) = self.cache_view_path(line)?;
-        for (n, f, v) in self.view_cache_overlays()? {
+        for (n, f, v) in views {
             if path.contains(&v) && !folders.iter().any(|(_, x)| *x == f) {
                 folders.push((n, f));
             }
         }
         for (name, folder) in folders {
-            // Versioned files win: a folder that the start state holds files in comes from the
-            // state. Otherwise the cache below replaces what the folder holds now: an old cache
-            // of the state (`states/<id>@<folder>`, applied before), else the line would start
-            // with that stale copy.
-            if !ignored.ignored(&folder, true) || crate::repo::holds_files_in(&self.state_src(start)?, &folder) {
-                continue;
-            }
-            if !self.applies_in(&name, &folder, w)? {
+            // Versioned files win: a folder that the start state, the stage or a layer holds files in comes from them
+            // (`cache_folder`). Otherwise the cache below replaces what the folder holds now: an old cache of the
+            // state (`states/<id>@<folder>`, applied before), else the line would start with that stale copy.
+            if !ignored.ignored(&folder, true) || !self.applies_in(&name, &folder, w)? {
                 continue;
             }
             let Some(cache) = self.cache_folder(line, start, w, &folder)? else { continue };
@@ -1246,6 +1417,7 @@ impl<'a> Repo<'a> {
             self.cold_cache(&cache, at, CacheAccess::Prepared, uid, gid)?;
             // A machine that does not read the overlay (no key here yet) starts this folder cold.
             if !self.has_overlay_here(&name, &folder) {
+                self.decided(line, &folder, Op::Take, Action::StartedCold, Cause::OverlayMissing);
                 continue;
             }
             let from = match source {
@@ -1256,24 +1428,29 @@ impl<'a> Repo<'a> {
             // nearest view below it whose key fits, else of `main`. The view of `main` takes only the cache of
             // `main`.
             let mut found = None;
+            let mut missing = false;
             for cand in self.cache_chain(line, &path, &folder)? {
                 if !self.has_overlay_here(&cand, &folder) {
+                    missing = true;
                     continue;
                 }
-                let key = self.cache_key_at(ctx, &cand, w, at, uid)?;
+                let key = self.cache_key_at(ctx, &cand, w, at, uid, probe)?;
                 if let Some(sid) = self.cache_source(&cand, &from, uid, &key)? {
-                    found = Some((cand, sid));
+                    found = Some((cand, sid, key.tools));
                     break;
                 }
             }
-            let Some((name, sid)) = found else {
-                let key = self.cache_key_at(ctx, &name, w, at, uid)?;
-                self.report_key_miss(&name, &folder, &from, uid, &key.parts);
+            let Some((name, sid, reader)) = found else {
+                let key = self.cache_key_at(ctx, &name, w, at, uid, probe)?;
+                let differs = self.report_key_miss(&name, &folder, &from, uid, &key);
+                let cause = if differs { Cause::KeyMismatch } else if missing { Cause::OverlayMissing } else { Cause::NoDonor };
+                self.decided(line, &folder, Op::Take, Action::StartedCold, cause);
                 continue;
             };
             let orepo = self.overlay_repo(&name)?;
             orepo.hold(orepo.pin(&[sid.as_str()])?);
             if !cache_here(&orepo, &sid, &folder)? {
+                self.decided(line, &folder, Op::Take, Action::StartedCold, Cause::Evicted);
                 continue;
             }
             let _t =
@@ -1289,25 +1466,57 @@ impl<'a> Repo<'a> {
                 fsutil::remove_entry(w, &folder)?;
             }
             fsutil::make_parents(&base, &folder, Some((uid, gid)))?;
+            let placed = ids::now_ms();
             let uniform = crate::fs::cache(&orepo.state_root(&sid)?, &cp)?;
-            let source_owner = orepo.p.db.state(&sid)?.and_then(|s| s.cache_by);
+            let (source_owner, captured) = made_by(&orepo, &sid)?;
             crate::repo::give_cache_tree(&cp, uniform == layr_fs_core::OwnerLayout::Uniform, source_owner, uid, gid)?;
             if fast {
                 crate::fast_cache::link(w, &folder, &cp, uid, gid)?;
             }
             crate::cache_limit::used(&orepo, &sid);
-            taken.push((name, folder, sid));
+            // As in a take (`pull_caches`): sources that the copy saw with other bytes get a time after its save, and a
+            // copy whose sources cannot be checked starts cold.
+            match self.admit_supplied(line, &folder, &name, w, &cp, captured) {
+                Ok(receipt) => receipts.extend(receipt),
+                Err((problem, receipt)) => {
+                    eprintln!("layr: cache {folder}: starts cold: source file times not set: {}", problem.detail);
+                    // Its receipt still gives newer times, never older ones (`Pulled::Refused`).
+                    if let Some(receipt) = receipt {
+                        receipts.push(receipt);
+                        backdate = false;
+                    }
+                    self.cold_cache(&cache, at, CacheAccess::Prepared, uid, gid)?;
+                    self.journal(line, &folder, Op::Take, Action::StartedCold, None, |e| e.with(Some(&problem)));
+                    continue;
+                }
+            }
+            let writer = orepo.p.db.state(&sid)?.map(|st| st.cache_tools).unwrap_or_default();
+            PLACED.with(|p| p.borrow_mut().insert((line.id.clone(), folder.clone()), (writer, reader)));
+            taken.push((name, folder, sid, placed));
+        }
+        // The new files have the time of the checkout; the ones the caches were built from get their time back.
+        if !taken.is_empty() {
+            let newer_only = || backdate.then(Vec::new);
+            if let Err(e) = crate::source_times::apply_receipts(w, &receipts.iter().collect::<Vec<_>>(), &newer_only) {
+                eprintln!("warning: source file times of the caches not set: {e:#}");
+                let not_set = |f: &String| self.decided(line, f, Op::SourceTimes, Action::TimesNotSet, Cause::TimesNotSet);
+                taken.iter().for_each(|(_, f, ..)| not_set(f));
+            }
         }
         Ok(taken)
     }
 
-    /// Bring the caches of `from` into the line (`merge` of a line): for each
-    /// folder overlay, a fast-forward of the line's overlay line, or a `union-theirs` state; the
-    /// files of the incoming state are copied over the line's folder (a missing or empty folder
-    /// gets one snapshot). The caller holds no project lock: each folder takes its cache overlay's
-    /// lock only, and the caller prunes the folders it gets (`prune_cache_folder`). Returns folder and new state.
-    /// Folders in `skip` keep their caches (a follow pass takes each folder from one line only).
-    pub fn pull_caches(&self, ctx: &Ctx, line: &Line, from: &Source, skip: &BTreeSet<String>) -> Result<Vec<(String, String)>> {
+    /// Bring the caches of `from` into the line (`merge` of a line, docs/cache-overlays.md, section 5): each folder
+    /// takes one whole cache, never a mix. The choice is made from the records and one bounded read of the live
+    /// folder, before any file of the incoming cache is read:
+    /// - a cold folder (absent, or only its marker and `.layr-times`) takes the incoming cache;
+    /// - a folder whose saved cache already holds the incoming one stays;
+    /// - a folder whose saved cache is older than the incoming one (an ancestor) or was made with another key takes
+    ///   the incoming cache when nothing in it changed since that save and no process writes to it;
+    /// - else the folder keeps its own cache (`Pulled::Kept`).
+    /// The caller holds no project lock: each folder takes its cache overlay's lock only. Folders in `skip` keep their
+    /// caches (a follow pass takes each folder from one line only).
+    pub fn pull_caches(&self, ctx: &Ctx, line: &Line, from: &Source, skip: &BTreeSet<String>) -> Result<Vec<(String, Pulled)>> {
         let mut out = Vec::new();
         if self.p.is_overlay() {
             return Ok(out);
@@ -1320,10 +1529,8 @@ impl<'a> Repo<'a> {
         self.prepare_cache_locations(line)?;
         let w = self.working(line);
         let (uid, gid) = self.owner_ids(line);
-        let own = self.own(line);
-        let shared = self.policy().rule_for(&line.name).is_some();
         // The caches of `main`, and the caches of the views that the path of the line holds (docs/overlays.md
-        // section 1, caches per view): a merge unites the caches of a view only in a line that shows it.
+        // section 1, caches per view): a merge takes the cache of a view only in a line that shows it.
         let mut list = self.folder_overlays()?;
         let path: Vec<String> = self.layers(line)?.into_iter().map(|l| l.overlay).collect();
         for (n, f, v) in self.view_cache_overlays()? {
@@ -1336,253 +1543,473 @@ impl<'a> Repo<'a> {
                 continue;
             }
             let Some(_cache) = self.cache_folder(line, &line.head, &w, &folder)? else { continue };
+            let fast = crate::fast_cache::root_for(self, line, &w).is_some();
+            let base = if fast { crate::fast_cache::ensure_root(self, line)? } else { w.clone() };
+            let cp = fsutil::safe_join(&base, &folder)?;
+            let populated = holds_output(&cp)?;
             let key = self.cache_key(ctx, &name, &w, uid)?;
-            let Some(sid) = self.cache_source(&name, from, uid, &key)? else {
-                self.report_key_miss(&name, &folder, from, uid, &key.parts);
-                continue;
-            };
             let info = self.need_overlay(&name)?;
             let orepo = self.overlay_repo(&name)?;
+            let ours = crate::overlay::find_overlay_line(&orepo.p.db, &info, line)?;
+            let ours = ours.map(|ol| placed_here(&orepo, ol, &info.root)).transpose()?;
+            let head = ours.as_ref().map_or(info.root.clone(), |ol| ol.head.clone());
+            let since = ours.as_ref().map(|ol| saved_at(&orepo, ol, &cp)).transpose()?.flatten();
+            // A plain fetch takes only the records of a cache overlay: the cache comes now, and only when the folder
+            // takes it by its record (a kept folder fetches nothing).
+            let wanted = match from {
+                Source::Line(l) => crate::overlay::find_overlay_line(&orepo.p.db, &info, l)?
+                    .map(|ol| ol.head)
+                    .filter(|id| !cache_readable(&orepo, id).unwrap_or(true))
+                    .map(|id| self.pick(&orepo, &info.root, &head, &id, &key, &cp, populated.then_some(since)))
+                    .transpose()?
+                    .is_some_and(|pick| pick == Pick::Take)
+                    .then_some(Some(*l)),
+                Source::State(_) => (!populated).then_some(None),
+                Source::ExactState(..) => None,
+            };
+            if let Some(source) = wanted {
+                crate::store_remote::fetch_caches_on_demand(ctx, self, &source_head, source, true, Some(&folder));
+            }
+            // A key that differs is one candidate's: a follow pass tries the next (only the terminal says it).
+            let Some(sid) = self.cache_source(&name, from, uid, &key)? else {
+                self.report_key_miss(&name, &folder, from, uid, &key);
+                continue;
+            };
+            // A cold folder restores its own cache when that one is newer and usable (an exact restore takes the state
+            // it asked for).
+            let own = !populated
+                && !matches!(from, Source::ExactState(..))
+                && head != info.root
+                && (head == sid || orepo.is_ancestor(&sid, &head)?)
+                && self.usable_cache(&orepo, &info.root, &head, uid, &key, self.trust_protected(&name)?)?;
+            let sid = if own { head.clone() } else { sid };
             orepo.hold(orepo.pin(&[sid.as_str()])?);
+            match self.pick(&orepo, &info.root, &head, &sid, &key, &cp, populated.then_some(since))? {
+                Pick::Take => {}
+                Pick::Current => {
+                    out.push((folder, Pulled::Current));
+                    continue;
+                }
+                Pick::Keep => {
+                    out.push((folder, Pulled::Kept));
+                    continue;
+                }
+            }
             if !cache_here(&orepo, &sid, &folder)? {
                 continue;
             }
-            // Relocate incoming portable output in an owner-readable private staging copy.
-            // A failing hook must not reset or damage the destination's live build output.
-            let mut incoming = orepo.state_root(&sid)?;
+            let incoming = orepo.state_root(&sid)?;
             crate::cache_limit::used(&orepo, &sid);
-            let mut staged = None;
+            let (source_owner, captured) = made_by(&orepo, &sid)?;
             let wanted = self.provenance(&folder, &w, &w)?;
             let have = Provenance::read(&incoming);
+            // Test only (tests/t301-merge-selects-caches.sh): `LAYR_TEST_CACHE_TAKE_FAIL=<folder>` fails its take here.
+            anyhow::ensure!(
+                std::env::var_os("LAYR_TEST_CACHE_TAKE_FAIL").is_none_or(|f| f != folder.as_str()),
+                "cache {folder}: injected failure"
+            );
             anyhow::ensure!(
                 have.as_ref().is_some_and(|have| wanted.fits(have)),
                 "cache {folder}: incoming cache has no compatible live provenance; output left intact"
             );
-            if have.as_ref() != Some(&wanted) {
-                // A fast line stages in its cache root: its mount cannot hold a cache tree.
-                let stage = match crate::fast_cache::root_for(self, line, &w) {
-                    Some(_) => crate::fast_cache::ensure_root(self, line)?,
-                    None => w.clone(),
-                };
-                let root = stage.join(format!(".layr-cache-take-{}", ids::new_id()));
-                std::fs::create_dir(&root)?;
-                fsutil::chown_nofollow(&root, uid, gid)?;
-                staged = Some(crate::repo::Temp::existing(root.clone())?);
-                let tree = crate::tree::Tree::open(&root)?;
-                let path = fsutil::safe_join(&root, &folder)?;
-                fsutil::make_parents(&root, &folder, Some((uid, gid)))?;
-                crate::fs::snapshot(&incoming, &path, false)?;
-                // The owner walk below decides each entry: no uniform-owner shortcut here.
-                let uniform = false;
-                let source_owner = orepo.p.db.state(&sid)?.and_then(|state| state.cache_by);
-                crate::repo::give_cache_tree(&path, uniform, source_owner, uid, gid)?;
-                let props = self.overlay_props(&name)?;
-                let adapter = crate::cache_hook::adapter_for(props.prune.as_deref(), &fsutil::safe_join(&w, &folder)?);
-                let setting = adapter.map(|a| a.name()).or(props.prune.as_deref());
-                // This private copy loses its old marker before relocation, never after the hook.
-                let dir = tree.open_folder(&folder)?;
-                preserve_directory_mtime(&dir, || Ok(rustix::fs::unlinkat(&dir, PROVENANCE, rustix::fs::AtFlags::empty())?))?;
-                let done = crate::cache_hook::relocate(setting, &path, &wanted.location.target, uid);
-                if !done.log.is_empty() {
-                    eprintln!("layr: relocate {}", done.log);
-                }
-                let crate::cache_hook::Relocation::Reused { changed } = done.outcome else {
-                    anyhow::bail!("cache {folder}: relocation failed; live output left intact");
-                };
-                let dir = tree.open_folder(&folder)?;
-                publish_relocated(&dir, &wanted, uid, gid, changed)?;
-                incoming = path;
+            // The tree's own marker, not only its record, must be allowed here: output of another place only when the
+            // folder takes foreign output (`CacheKey::fits`).
+            if !key.allow_foreign && have.as_ref().is_some_and(|have| have.location != wanted.location) {
+                continue;
             }
-            let made = {
+            // One private copy next to the live folder, relocated there when it was built at another place (a
+            // failing hook must not reset or damage the live output), then moved into place.
+            let root = base.join(format!(".layr-cache-take-{}", ids::new_id()));
+            std::fs::create_dir(&root)?;
+            fsutil::chown_nofollow(&root, uid, gid)?;
+            let staged = crate::repo::Temp::existing(root.clone())?;
+            let path = fsutil::safe_join(&root, &folder)?;
+            fsutil::make_parents(&root, &folder, Some((uid, gid)))?;
+            let owners = crate::fs::cache(&incoming, &path)?;
+            crate::repo::give_cache_tree(&path, owners == layr_fs_core::OwnerLayout::Uniform, source_owner, uid, gid)?;
+            if have.as_ref() != Some(&wanted) {
+                let tree = crate::tree::Tree::open(&root)?;
+                let prune = self.overlay_props(&name)?.prune;
+                let adapter = crate::cache_hook::adapter_for(prune.as_deref(), &fsutil::safe_join(&w, &folder)?);
+                let setting = adapter.map(|a| a.spec().name).or(prune.as_deref());
+                // A refused relocation takes nothing: the folder stays as it is, and the other folders go on.
+                let writer = orepo.p.db.state(&sid)?.map(|st| st.cache_tools).unwrap_or_default();
+                let (open, pair) = (|| tree.open_folder(&folder), (writer, key.tools.clone()));
+                if let Some(problem) = relocate_copy(Ok(setting), &folder, &path, open, &wanted, uid, gid, &pair)? {
+                    let action = if populated { Action::KeptLive } else { Action::StartedCold };
+                    self.journal(line, &folder, Op::Take, action, None, |e| e.with(Some(&problem)));
+                    // One candidate's: a follow pass tries the next for this folder (only the terminal says it).
+                    eprintln!("layr: cache {folder}: not taken: its relocation failed; live output left intact");
+                    continue;
+                }
+            }
+            // The caller holds the line lock: the line's head stays, and a folder that became versioned is no cache.
+            let now = self.line(&line.id)?;
+            if self.cache_folder(&now, &now.head, &w, &folder)?.is_none() {
+                return Err(error(ErrorKind::Failed, format!("error: {folder} holds files of the line's head; it is no cache")));
+            }
+            fsutil::make_parents(&base, &folder, Some((uid, gid)))?;
+            // Files that the incoming cache saw with other bytes get a time after its save before the cache is
+            // installed, so its build sees them: a failure later in this pull must not leave it looking current
+            // (docs/cache-overlays.md, section 20). Older times wait for `apply_source_times`.
+            let receipt = match self.admit_supplied(line, &folder, &name, &w, &path, captured) {
+                Ok(receipt) => receipt,
+                Err((problem, receipt)) => {
+                    let detail = &problem.detail;
+                    eprintln!("layr: cache {folder}: not taken: source file times not set: {detail}; live output left intact");
+                    let action = if populated { Action::KeptLive } else { Action::StartedCold };
+                    self.journal(line, &folder, Op::Take, action, None, |e| e.with(Some(&problem)));
+                    out.push((folder, Pulled::Refused(receipt)));
+                    continue;
+                }
+            };
+            // The old output waits next to the folder until the overlay line moved; a failure leaves it there.
+            let old = base.join(format!(".layr-cache-old-{}", ids::new_id()));
+            {
                 let _lock = orepo.p.lock_maintenance()?;
                 let ol = self.ensure_build_line(&_lock, ctx, &orepo, &name, &info, line, &info.root)?;
-                let me = orepo.p.store.machine.id.as_str();
-                let local_head = orepo
-                    .p
-                    .db
-                    .line_heads(&ol.id)?
-                    .into_iter()
-                    .find(|(m, _)| m == me)
-                    .map(|(_, h)| h);
-                let fast = crate::fast_cache::root_for(self, line, &w).is_some();
-                let base = if fast { crate::fast_cache::ensure_root(self, line)? } else { w.clone() };
-                let cp = fsutil::safe_join(&base, &folder)?;
-                let linked = |r: Result<()>| -> Result<()> {
-                    r?;
+                let ol = placed_here(&orepo, ol, &info.root)?;
+                // A save of the folder, output written since the choice, or a build that runs now keeps it: the next
+                // merge decides again.
+                let unchanged = ol.head == head
+                    && match populated {
+                        true => saved_at(&orepo, &ol, &cp)?.is_some_and(|t| unchanged(&orepo, &head, &cp, t).unwrap_or(false)),
+                        false => !holds_output(&cp)? && !writes_now(&cp)?,
+                    };
+                if !unchanged {
+                    out.push((folder, Pulled::Kept));
+                    continue;
+                }
+                // The old output moves aside whole and comes back when a later step fails; a crash between the two
+                // moves leaves the folder absent, which the next take fills.
+                if cp.symlink_metadata().is_ok() {
+                    fsutil::rename_tree(&cp, &old)?;
+                }
+                let placed = (|| -> crate::db::PublishResult<()> {
+                    fsutil::rename_tree(&path, &cp)?;
                     if fast {
                         crate::fast_cache::link(&w, &folder, &cp, uid, gid)?;
                     }
+                    if ol.head != sid {
+                        crate::overlay::move_overlay_line(&_lock, &orepo, ctx, TAKE_OP, &ol, &sid, Vec::new())?;
+                    }
                     Ok(())
-                };
-                let empty = cp.symlink_metadata().is_err()
-                    || (crate::fs::host().namespace.managed(&cp)
-                        && files_of(&cp)?.iter().all(|f| f == PROVENANCE));
-                let already_here = local_head
-                    .as_deref()
-                    .is_some_and(|lh| lh == sid || orepo.is_ancestor(&sid, lh).unwrap_or(false));
-                if ol.head == sid && matches!(from, Source::ExactState(_, _, _)) {
-                    if crate::repo::holds_files_in(&self.state_src(&line.head)?, &folder) {
-                        return Err(error(
-                            ErrorKind::Failed,
-                            format!("error: {folder} holds files of the line's head; it is no cache"),
-                        ));
-                    }
-                    let src = incoming.clone();
-                    if empty {
-                        if cp.symlink_metadata().is_ok() {
-                            fsutil::remove_entry(&base, &folder)?;
-                        }
-                        fsutil::make_parents(&base, &folder, Some((uid, gid)))?;
-                        crate::fs::snapshot(&src, &cp, false)?;
-                        linked(crate::repo::give_tree(&cp, uid, gid))?;
-                    } else {
-                        let ours: BTreeSet<String> = files_of(&cp)?.into_iter().collect();
-                        crate::overlay::union_ops(&ours, files_of(&src)?).apply(&cp, &src, own)?;
-                    }
-                    sid.clone()
-                } else if already_here && !empty {
-                    continue;
-                } else if ol.head == sid {
-                    // Another machine already moved the shared overlay line to `sid`, or this machine's
-                    // working cache folder is still cold/empty: materialize `sid` locally and record this
-                    // machine's head on `ol` so future pulls stay idempotent.
-                    if crate::repo::holds_files_in(&self.state_src(&line.head)?, &folder) {
-                        return Err(error(
-                            ErrorKind::Failed,
-                            format!("error: {folder} holds files of the line's head; it is no cache"),
-                        ));
-                    }
-                    let src = incoming.clone();
-                    let r = if empty {
-                        linked((|| -> Result<()> {
+                })();
+                if let Err(e) = placed {
+                    let back = matches!(e, crate::db::CommitResolution::NotCommitted(_))
+                        && (|| -> Result<()> {
                             if cp.symlink_metadata().is_ok() {
-                                fsutil::remove_entry(&base, &folder)?;
+                                fsutil::rename_tree(&cp, &path)?;
                             }
-                            fsutil::make_parents(&base, &folder, Some((uid, gid)))?;
-                            crate::fs::snapshot(&src, &cp, false)?;
-                            crate::repo::give_tree(&cp, uid, gid)
-                        })())
-                    } else {
-                        let ours: BTreeSet<String> = files_of(&cp)?.into_iter().collect();
-                        crate::overlay::union_ops(&ours, files_of(&src)?).apply(&cp, &src, own)
-                    };
-                    r?;
-                    if local_head.as_deref() != Some(sid.as_str()) {
-                        let before_ol = Line { head: local_head.unwrap_or_else(|| info.root.clone()), ..ol.clone() };
-                        crate::overlay::move_overlay_line(&_lock, &orepo, ctx, "merge", &before_ol, &sid, Vec::new())?;
-                    }
-                    sid.clone()
-                } else {
-                    let current = local_head.as_deref().unwrap_or(&ol.head);
-                    let compatible =
-                        orepo.p.db.state(current)?.is_some_and(|st| key.fits(st.cache_platform.as_deref(), &st.cache_key_parts));
-                    let fast = !compatible || current == info.root || orepo.is_ancestor(current, &sid)?;
-                    let (head, states) = if fast {
-                        (sid.clone(), Vec::new())
-                    } else {
-                        let mut st =
-                            crate::overlay::union_state(&orepo, ctx, &ol, current, &sid, &format!("cache {folder}: union"))?;
-                        st.cache_by = Some(self.cache_maker(ctx, line));
-                        st.cache_shared = shared;
-                        st.cache_platform = Some(key.key.clone());
-                        st.cache_key_parts = key.parts.clone();
-                        (st.id.clone(), vec![st])
-                    };
-                    // The working folder first: a failure leaves the overlay line where it was.
-                    let src = incoming.clone();
-                    let r = if crate::repo::holds_files_in(&self.state_src(&line.head)?, &folder) {
-                        Err(error(ErrorKind::Failed, format!("error: {folder} holds files of the line's head; it is no cache")))
-                    } else if empty {
-                        linked((|| -> Result<()> {
-                            if cp.symlink_metadata().is_ok() {
-                                fsutil::remove_entry(&base, &folder)?;
+                            if old.symlink_metadata().is_ok() {
+                                fsutil::rename_tree(&old, &cp)?;
                             }
-                            fsutil::make_parents(&base, &folder, Some((uid, gid)))?;
-                            crate::fs::snapshot(&src, &cp, false)?;
-                            crate::repo::give_tree(&cp, uid, gid)
-                        })())
-                    } else {
-                        let ours: BTreeSet<String> = files_of(&cp)?.into_iter().collect();
-                        crate::overlay::union_ops(&ours, files_of(&src)?).apply(&cp, &src, own)
-                    };
-                    if let Err(e) = r
-                        .map_err(crate::db::PublishError::from)
-                        .and_then(|_| crate::overlay::move_overlay_line(&_lock, &orepo, ctx, "merge", &ol, &head, states.clone()))
-                    {
-                        if matches!(e, crate::db::CommitResolution::NotCommitted(_)) {
-                            orepo.discard_states(&states);
-                        }
-                        return Err(e.into());
-                    }
-                    head
+                            Ok(())
+                        })()
+                        .is_ok();
+                    let e = anyhow::Error::from(e);
+                    return Err(match back || old.symlink_metadata().is_err() {
+                        true => e,
+                        false => e.context(format!("cache {folder}: its old output is kept at {}", old.display())),
+                    });
                 }
-            };
+            }
+            if old.symlink_metadata().is_ok() {
+                self.p.trash(&old)?;
+            }
             self.after_overlay_move(ctx, &name);
             self.relocate_caches(line, std::slice::from_ref(&folder), &w, CacheAccess::Live)?;
             drop(staged);
-            out.push((folder, made));
+            out.push((folder, Pulled::Taken(sid, receipt)));
+            // Test only (tests/t301-merge-selects-caches.sh): the folder changes before the source times are set.
+            crate::repo::save_barrier("taken")?;
         }
         Ok(out)
     }
 
-    /// The hook for a folder that the caller has in the working copy: the overlay is looked up from the folder
-    /// (no overlay yet: the adapter is detected).
-    pub fn prune_cache_folder(&self, line: &Line, folder: &str) {
-        match self.folder_overlay_of(folder) {
-            Ok(overlay) => {
-                let root = self.working(line);
-                self.prune_folder(line, overlay.as_deref(), folder, &root);
+    /// What a live cache folder at `cp`, whose overlay line is at `head`, does with the incoming cache `sid`
+    /// (`pull_caches`). `populated`: the folder holds output, saved at `since` (`saved_at`). Reads the records and the
+    /// folder's entries, never the incoming files.
+    #[allow(clippy::too_many_arguments)]
+    fn pick(
+        &self,
+        orepo: &Repo,
+        root: &str,
+        head: &str,
+        sid: &str,
+        key: &CacheKey,
+        cp: &Path,
+        populated: Option<Option<i64>>,
+    ) -> Result<Pick> {
+        let Some(since) = populated else { return Ok(Pick::Take) };
+        let (Some(saved), Some(since)) = (orepo.p.db.state(head)?.filter(|_| head != root), since) else {
+            return Ok(Pick::Keep);
+        };
+        let fits = key.fits(saved.cache_platform.as_deref(), &saved.cache_key_parts);
+        if fits && (head == sid || orepo.is_ancestor(sid, head)?) {
+            return Ok(Pick::Current);
+        }
+        let replaceable = !fits || orepo.is_ancestor(head, sid)?;
+        Ok(if replaceable && unchanged(orepo, head, cp, since)? { Pick::Take } else { Pick::Keep })
+    }
+
+    /// After `pull_caches`: when a folder took a cache, the tracked files get the times that the taken caches saw
+    /// (docs/cache-overlays.md, section 20), from the receipts that the take checked (`source_times::admit`), not the
+    /// files in the folders now. A file gets an older time only when every cache folder of the line with output took a
+    /// cache with a receipt or has a tool that does not compare that file by time (the overlay setting `timed-files`
+    /// names the files it does, else its adapter): a folder that kept its own output may have been built from other
+    /// bytes than its receipt says, so its tool's files with other bytes only get a newer time. The first folder
+    /// that keeps all files from older times is logged, with the reason.
+    pub fn apply_source_times(&self, ctx: &Ctx, line: &Line, pulled: &[(String, Pulled)]) {
+        // The folders whose take checked a receipt: any other folder with output (kept, or taken from an older layr
+        // without a receipt) may have been built from other bytes.
+        let mut covered = Vec::new();
+        let mut receipts = Vec::new();
+        let mut refused = None;
+        for (folder, p) in pulled {
+            match p {
+                Pulled::Taken(_, receipt) => {
+                    covered.extend(receipt.as_ref().map(|_| folder));
+                    receipts.extend(receipt);
+                }
+                // A refused cache's receipt gives newer times only.
+                Pulled::Refused(receipt) => {
+                    refused = refused.or(receipt.as_ref().map(|_| folder));
+                    receipts.extend(receipt);
+                }
+                Pulled::Current | Pulled::Kept => {}
             }
-            Err(e) => eprintln!("layr: prune {folder}: not pruned: {e:#}"),
+        }
+        // The folders that took a cache: a decision about all files is recorded for them.
+        let taken: Vec<&String> = pulled.iter().filter(|(_, p)| matches!(p, Pulled::Taken(..))).map(|(f, _)| f).collect();
+        if receipts.is_empty() || taken.is_empty() {
+            return;
+        }
+        let w = self.working(line);
+        // The files whose time the tool of a folder with output compares, by device and inode. Err: any, and why; an error, a folder that
+        // names none (no setting, no adapter list) and a named path outside `w` count as such.
+        let vetoed = |why: String| Problem::new(Cause::OlderTimesVetoed, why);
+        let timed = |f: &String| -> std::result::Result<Vec<(u64, u64)>, Problem> {
+            let text = |e: anyhow::Error| vetoed(format!("{e:#}"));
+            if !holds_output(&self.cache_dir(line, &w, f).map_err(text)?).map_err(text)? {
+                return Ok(Vec::new());
+            }
+            let path = fsutil::safe_join(&w, f).map_err(text)?;
+            // The overlay that supplies the output declares the files, else names the adapter.
+            let supplier = self.supplying_overlay(line, f).map_err(text)?;
+            let declared = supplier.as_deref().map(|name| self.timed_files(name)).transpose().map_err(text)?.flatten();
+            let files = match declared {
+                Some(files) => files.iter().map(|p| w.join(p)).collect(),
+                None => {
+                    let prune = supplier.map(|name| self.overlay_props(&name)).transpose().map_err(text)?.and_then(|p| p.prune);
+                    let adapter = crate::cache_hook::adapter_for(prune.as_deref(), &path)
+                        .filter(|adapter| adapter.spec().gates.iter().any(|row| row.op == layr_adapter::Op::Timed));
+                    let why = "it kept its output, and no overlay setting timed-files or adapter names the files its tool compares by time";
+                    let adapter = adapter.ok_or_else(|| vetoed(why.into()))?;
+                    // The tool that reads the folder next; its state's bytes are the writer's evidence (`timed`).
+                    let reader = crate::cache_hook::reader_tools(ctx, adapter, &path, line.owner);
+                    let permit = layr_adapter::gate(adapter.spec(), layr_adapter::Op::Timed, &reader, &reader)?;
+                    adapter.timed(&permit, &path)?
+                }
+            };
+            let inside = |p: &PathBuf| p.starts_with(&w) && p.components().all(|c| c != std::path::Component::ParentDir);
+            if !files.iter().all(inside) {
+                return Err(vetoed("its tool compares a file out of the line by time".into()));
+            }
+            // By device and inode (`apply_receipts`); one that is not there names no file.
+            use std::os::unix::fs::MetadataExt;
+            let mut ids = Vec::with_capacity(files.len());
+            for p in &files {
+                match std::fs::metadata(p) {
+                    Ok(m) => ids.push((m.dev(), m.ino())),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(vetoed(format!("{}: {e}", p.display()))),
+                }
+            }
+            Ok(ids)
+        };
+        // The files that get newer times only; None: all files (a refused receipt, folders that cannot be listed).
+        let newer_only = || {
+            // `folder`: the folder that keeps all files from older times.
+            let veto = |folder: &str, problem: Problem| {
+                eprintln!(
+                    "layr: source times: {folder}: {}; files with other bytes than a cache saw keep newer times",
+                    problem.detail
+                );
+                self.journal(line, folder, Op::SourceTimes, Action::NewerTimes, None, |e| e.with(Some(&problem)));
+                None
+            };
+            if let Some(f) = refused {
+                return veto(f, vetoed("its cache was refused".into()));
+            }
+            let (folders, _) = match self.line_cache_paths(line) {
+                Ok(paths) => paths,
+                Err(e) => return veto(taken[0], vetoed(format!("the cache folders cannot be listed: {e:#}"))),
+            };
+            let mut files = Vec::new();
+            for f in folders.iter().filter(|f| !covered.contains(f)) {
+                match timed(f) {
+                    Ok(more) => files.extend(more),
+                    Err(problem) => return veto(f, problem),
+                }
+            }
+            Some(files)
+        };
+        if let Err(e) = crate::source_times::apply_receipts(&w, &receipts, &newer_only) {
+            eprintln!("warning: source file times of the caches not set: {e:#}");
+            taken.iter().for_each(|f| self.decided(line, f, Op::SourceTimes, Action::TimesNotSet, Cause::TimesNotSet));
         }
     }
 
-    /// The build hook (`warm`) for `folder` of `line`: the adapter of its overlay (the `prune` property names it)
-    /// builds the project's standard commands into the folder. It never fails: the outcome is one log line. Returns
-    /// whether the build ran to its end.
-    pub fn warm_cache_folder(&self, line: &Line, folder: &str) -> bool {
-        let (uid, _) = self.owner_ids(line);
-        let setting = match self.folder_overlay_of(folder).and_then(|o| o.map(|name| self.overlay_props(&name)).transpose()) {
-            Ok(props) => props.and_then(|p| p.prune),
+    /// The build hook (`warm`) for `folder` of `line`, as a follow pass runs it: the adapter of its overlay (the
+    /// `prune` property names it) builds the project's standard commands into the folder as the line's owner, and
+    /// removes what a build that succeeded no longer needs. A damaged folder is repaired first. The folder is marked
+    /// damaged while the worker runs, so a save never takes output that a stopped build left (also when this process
+    /// goes); the mark goes when the outcome says the folder is consistent. A decision that fell short goes to the
+    /// journal. Never fails: returns whether the build ran to its end (a skipped or partial sweep leaves a consistent
+    /// build worth saving), and whether its cleanup has nothing left to retry.
+    pub fn warm_cache_folder(&self, ctx: &Ctx, line: &Line, folder: &str) -> (bool, bool) {
+        if !self.repair_cache_folder(ctx, line, folder) {
+            return (false, false);
+        }
+        let done = (|| -> Result<crate::cache_hook::Done> {
+            let path = fsutil::safe_join(&self.working(line), folder)?;
+            let (setting, _line) = (self.folder_prune(folder)?, self.prune_lock(line)?);
+            let _t = crate::trace::named(|| format!("warm {folder} of line {}", line.name));
+            // Under the line lock: a mark that another pass left since the repair above is not ours to clear.
+            anyhow::ensure!(!self.damaged_folders(line)?.contains(folder), "marked damaged meanwhile; the next pass repairs it");
+            // The overlay whose readers may see the decision, as it was when the build began.
+            let scope = self.journal_scope(line, folder);
+            // Marked only when a worker will start: a no-op stopped here leaves no mark that nothing could repair.
+            let adapter = layr_adapter::resolve(crate::cache_hook::registered(), setting.as_deref(), &path);
+            if self.owner_ids(line).0 != 0 && adapter.is_ok() {
+                self.set_damaged(line, folder, true).context("cannot mark the folder damaged while it builds")?;
+            }
+            let done = self.run_hook(ctx, line, crate::cache_hook::Mode::Warm, setting, &path, crate::cache_hook::WARM_LIMIT);
+            // The outcome decides, also for a worker that started without the mark above.
+            self.set_damaged(line, folder, done.outcome.uncertain()).context("cannot record the state of the folder")?;
+            let action = match &done.outcome {
+                Outcome::Done { .. } | Outcome::Disabled(_) => return Ok(done),
+                outcome if outcome.uncertain() => Action::MarkedDamaged,
+                outcome if outcome.built() => Action::Built,
+                _ => Action::NotBuilt,
+            };
+            let (adapter, restore, problem) = (done.adapter.clone(), done.outcome.restore(), done.outcome.problem());
+            self.journal(line, folder, Op::Warm, action, Some(scope), |e| Entry { adapter, restore, ..e }.with(problem));
+            Ok(done)
+        })();
+        match done {
+            // A sweep that ran in part or not at all for a build that failed is to be retried; a skipped one removed
+            // nothing and has nothing to retry.
+            Ok(done) => (done.outcome.built(), !matches!(done.outcome, Outcome::Partial { .. } | Outcome::Failed { .. })),
             Err(e) => {
                 eprintln!("layr: build {folder}: not built: {e:#}");
-                return false;
-            }
-        };
-        let path = match fsutil::safe_join(&self.working(line), folder) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("layr: build {folder}: not built: {e:#}");
-                return false;
-            }
-        };
-        let _line = match self.prune_lock(line) {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("layr: build {folder}: not built: {e:#}");
-                return false;
-            }
-        };
-        let _t = crate::trace::named(|| format!("warm {folder} of line {}", line.name));
-        let done = crate::cache_hook::with_scratch(Some(self.hook_scratch()), || {
-            crate::cache_hook::run_mode(
-                crate::cache_hook::Mode::Warm,
-                setting.as_deref(),
-                &path,
-                uid,
-                crate::cache_hook::WARM_LIMIT,
-            )
-        });
-        // Only a damage is recorded here: a mark from an earlier prune stays until a prune succeeds.
-        if !done.folder_ok {
-            if let Err(e) = self.set_damaged(line, folder, true) {
-                eprintln!("layr: build {folder}: cannot record the damaged state: {e:#}");
+                (false, false)
             }
         }
+    }
+
+    /// The overlay whose readers may see a decision about `folder` of `line`: on a line in a view, the cache overlay
+    /// of that view, where its saves go (a view's first build has none yet: unknown); else the overlay that supplies
+    /// the folder. Err: no scope can be established.
+    fn fact_scope(&self, line: &Line, folder: &str) -> Result<Option<String>> {
+        // A line being made has its view as a hint only: its scope is not known yet.
+        anyhow::ensure!(!self.cache_view_path(line)?.1, "the view of line {} is not recorded yet", line.name);
+        let Some(view) = self.line_view_top(line)? else { return self.supplying_overlay(line, folder) };
+        match self.view_cache_overlays()?.into_iter().find(|(_, f, v)| f == folder && *v == view) {
+            Some((name, ..)) => Ok(Some(name)),
+            None => bail!("the view of line {} has no cache of {folder} yet", line.name),
+        }
+    }
+
+    /// Records a decision about `folder` of `line` with one reason.
+    fn decided(&self, line: &Line, folder: &str, op: Op, action: Action, cause: Cause) {
+        self.journal(line, folder, op, action, None, |e| Entry { cause: Some(cause), ..e });
+    }
+
+    /// After a merge landed in `line` (`landed`): a folder that kept its own output (none of `taken`) while the merge
+    /// changed a file that a recipe of its name protects or reads (any adapter's: the change can remove the file that
+    /// detected it) is named and journaled (`recipe.install-required`): its install may not fit. Nothing is installed.
+    pub(crate) fn install_required(&self, line_id: &str, taken: &[String]) {
+        let Some(changed) = LANDED.with(|l| l.borrow_mut().remove(line_id)).filter(|c| !c.is_empty()) else { return };
+        let found = || -> Result<()> {
+            let line = &self.line(line_id)?;
+            let (w, (folders, _)) = (self.working(line), self.line_cache_paths(line)?);
+            for f in folders.iter().filter(|f| !taken.contains(f)) {
+                let (root, name) = f.rsplit_once('/').map_or(("", f.as_str()), |(root, name)| (root, name));
+                let specs = crate::cache_hook::registered().iter().map(|a| a.spec()).filter(|spec| spec.folder == name);
+                let files: Vec<&str> = specs
+                    .filter_map(|spec| spec.recipe.as_ref())
+                    .flat_map(|r| r.protect.iter().chain(r.inputs))
+                    .copied()
+                    .collect();
+                let input = |path: &String| match root {
+                    "" => files.contains(&path.as_str()),
+                    _ => path.strip_prefix(root).and_then(|p| p.strip_prefix('/')).is_some_and(|rel| files.contains(&rel)),
+                };
+                let Some(path) = changed.iter().find(|path| input(path)) else { continue };
+                if holds_output(&self.cache_dir(line, &w, f)?)? {
+                    eprintln!("layr: {f}: install required: {path} changed, and the folder kept its own output");
+                    self.decided(line, f, Op::Merge, Action::KeptLive, Cause::InstallRequired);
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = found() {
+            eprintln!("layr: the check for installs that a merge left behind failed: {e:#}");
+        }
+    }
+
+    /// Records each way other than a clone in which the new blobs of the saved cache state `id` of `folder` of `line`
+    /// got their bytes (`objstore::copied`).
+    pub(crate) fn note_copies(&self, line: &Line, folder: &str, id: &str) {
+        use layr_objects::{fsx::Fallback, fsx::Made, Ingest};
+        for copied in crate::objstore::copied(id) {
+            let cause = match copied {
+                Ingest::Made(Made::Copy(Fallback::CrossDevice)) => Cause::CloneCrossDevice,
+                Ingest::Made(_) => Cause::CloneUnsupported,
+                Ingest::Streamed => Cause::Streamed,
+            };
+            self.decided(line, folder, Op::Save, Action::Copied, cause);
+        }
+    }
+
+    /// Records a decision about `folder` of `line` (`cache_journal`). Its readers are those of `scope`, the overlay
+    /// (root, name) that a long operation took when it began; None: the folder's overlay now (`journal_scope`). A
+    /// decision without an overlay is not kept: no row is open to every project reader. `f` sets the other fields.
+    fn journal(&self, line: &Line, folder: &str, op: Op, action: Action, scope: Option<Scope>, f: impl FnOnce(Entry) -> Entry) {
+        let Some(entry) = Entry::new(&line.id, folder, op, action, None).map(f) else { return };
+        match scope.unwrap_or_else(|| self.journal_scope(line, folder)) {
+            Ok((root, name)) => note(&self.p, Entry { overlay: Some(name), overlay_root: Some(root), ..entry }),
+            Err(e) => eprintln!("layr: cache decision not recorded ({e:#}): {}", entry.text()),
+        }
+    }
+
+    /// The overlay whose readers may see a decision about `folder` of `line` (`fact_scope`): its root and name.
+    fn journal_scope(&self, line: &Line, folder: &str) -> Scope {
+        let name = self.fact_scope(line, folder)?.context("the folder has no cache overlay")?;
+        Ok((self.need_overlay(&name)?.root, name))
+    }
+
+    /// The cache hook `mode` on the cache folder `path` of `line`, as its owner, with the scratch folder of the hooks
+    /// (`hook_scratch`). Its log line is printed.
+    fn run_hook(
+        &self,
+        ctx: &Ctx,
+        line: &Line,
+        mode: crate::cache_hook::Mode,
+        setting: Option<String>,
+        path: &Path,
+        limit: std::time::Duration,
+    ) -> crate::cache_hook::Done {
+        let uid = self.owner_ids(line).0;
+        let own = crate::cache_hook::owner_request(ctx, uid);
+        let done = crate::cache_hook::run_mode(mode, setting.as_deref(), path, (uid, own), limit, &self.hook_scratch());
         if !done.log.is_empty() {
-            eprintln!("layr: build {}", done.log);
+            let verb = if mode == crate::cache_hook::Mode::Warm { "build" } else { "repair" };
+            eprintln!("layr: {verb} {}", done.log);
         }
-        done.built
+        done
     }
 
     /// The caller must identify private preparation copies explicitly; live rejections never delete output.
@@ -1626,31 +2053,24 @@ impl<'a> Repo<'a> {
             }
             if access == CacheAccess::Live || !have.as_ref().is_some_and(|have| wanted.fits(have)) {
                 self.cold_cache(&cache, working, access, uid, gid)?;
+                // A folder without a marker only got its first one; output of another place started cold. A move's
+                // preflight changes nothing (the move records the reset at the destination).
+                if have.is_some() && !(access == CacheAccess::Live && root != working) {
+                    self.decided(line, folder, Op::Relocate, Action::StartedCold, Cause::LocationMismatch);
+                }
                 continue;
             }
-            let setting = self.relocation_setting(line, folder);
             // Only a compatible private preparation copy reaches this relocation path.
-            let dir = tree.open_folder(folder)?;
-            preserve_directory_mtime(&dir, || Ok(rustix::fs::unlinkat(&dir, PROVENANCE, rustix::fs::AtFlags::empty())?))?;
-            let outcome = match setting {
-                Ok(setting) => {
-                    let done = crate::cache_hook::relocate(setting.as_deref(), &path, &wanted.location.target, uid);
-                    if !done.log.is_empty() {
-                        eprintln!("layr: relocate {}", done.log);
-                    }
-                    done.outcome
-                }
-                Err(e) => {
-                    eprintln!("layr: relocate {folder}: not relocated: {e:#}");
-                    crate::cache_hook::Relocation::Cold
-                }
+            let Some(setting) = self.relocation_for(line, folder, root, &path) else {
+                self.cold_cache(&cache, working, access, uid, gid)?;
+                continue;
             };
-            if let crate::cache_hook::Relocation::Reused { changed } = outcome {
-                let dir = tree.open_folder(folder)?;
-                publish_relocated(&dir, &wanted, uid, gid, changed)?;
-            } else {
+            let setting = setting.as_ref().map(Option::as_deref);
+            let pair = placed(line, folder);
+            if let Some(problem) = relocate_copy(setting, folder, &path, || tree.open_folder(folder), &wanted, uid, gid, &pair)? {
                 eprintln!("layr: {folder}: relocation failed; starting cold");
                 self.cold_cache(&cache, working, access, uid, gid)?;
+                self.journal(line, folder, Op::Relocate, Action::StartedCold, None, |e| e.with(Some(&problem)));
             }
         }
         Ok(())
@@ -1700,31 +2120,17 @@ impl<'a> Repo<'a> {
             return preserve_directory_mtime(&dir, || wanted.write(&dir, uid, gid));
         };
         anyhow::ensure!(access == CacheAccess::Prepared, "cache {folder}: incompatible or missing location provenance; cannot exclude active builds; output left intact. Stop builds and remove the cache folder. Before rebuilding, declare this exact folder regenerable (a literal .layrattributes rule or the regenerable config list), then rerun Layr to establish cold output; a wildcard alone cannot initialize an absent folder");
-        if !wanted.fits(&have) {
+        let project_folder = fsutil::safe_join(root, folder)?;
+        let Some(setting) = wanted.fits(&have).then(|| self.relocation_for(line, folder, root, &project_folder)).flatten() else {
             return self.cold_fast(line, folder, &wanted, uid, gid);
-        }
-        let dir = crate::fsutil::open_dir_nofollow(&tree_path)?;
-        preserve_directory_mtime(&dir, || Ok(rustix::fs::unlinkat(&dir, PROVENANCE, rustix::fs::AtFlags::empty())?))?;
-        let outcome = match self.relocation_setting(line, folder) {
-            Ok(setting) => {
-                let done = crate::cache_hook::relocate(setting.as_deref(), &tree_path, &wanted.location.target, uid);
-                if !done.log.is_empty() {
-                    eprintln!("layr: relocate {}", done.log);
-                }
-                done.outcome
-            }
-            Err(e) => {
-                eprintln!("layr: relocate {folder}: not relocated: {e:#}");
-                crate::cache_hook::Relocation::Cold
-            }
         };
-        if let crate::cache_hook::Relocation::Reused { changed } = outcome {
-            let dir = crate::fsutil::open_dir_nofollow(&tree_path)?;
-            publish_relocated(&dir, &wanted, uid, gid, changed)
-        } else {
-            eprintln!("layr: {folder}: relocation failed; starting cold");
-            self.cold_fast(line, folder, &wanted, uid, gid)
-        }
+        let setting = setting.as_ref().map(Option::as_deref);
+        let (open, pair) = (|| crate::fsutil::open_dir_nofollow(&tree_path), placed(line, folder));
+        let Some(problem) = relocate_copy(setting, folder, &tree_path, open, &wanted, uid, gid, &pair)? else { return Ok(()) };
+        eprintln!("layr: {folder}: relocation failed; starting cold");
+        self.cold_fast(line, folder, &wanted, uid, gid)?;
+        self.journal(line, folder, Op::Relocate, Action::StartedCold, None, |e| e.with(Some(&problem)));
+        Ok(())
     }
 
     /// A new empty cache tree for `folder` of fast line `line`, with its provenance and its link.
@@ -1742,22 +2148,45 @@ impl<'a> Repo<'a> {
         crate::fast_cache::link(&w, folder, &tree_path, uid, gid)
     }
 
+    /// The adapter setting that relocates the cache `folder` of `line` (at `project_folder` in `root`), as
+    /// `relocation_setting` gives it; None when the folder's output may not come from another place
+    /// (`cache_allows_foreign`), so the folder starts cold.
+    fn relocation_for(&self, line: &Line, folder: &str, root: &Path, project_folder: &Path) -> Option<Result<Option<String>>> {
+        let setting = self.relocation_setting(line, folder, project_folder);
+        let adapter = |s: &Option<String>| crate::cache_hook::adapter_for(s.as_deref(), project_folder);
+        let foreign = setting.as_ref().map_or(true, |s| self.cache_allows_foreign(folder, root, project_folder, adapter(s)));
+        foreign.then_some(setting)
+    }
+
     /// Use the settings of the part this line took, including a view-only cache or a fallback
-    /// from a lower view. An empty overlay line did not supply the output being relocated.
-    fn relocation_setting(&self, line: &Line, folder: &str) -> Result<Option<String>> {
+    /// from a lower view (`supplying_overlay`).
+    fn relocation_setting(&self, line: &Line, folder: &str, project_folder: &Path) -> Result<Option<String>> {
+        let setting =
+            self.supplying_overlay(line, folder)?.map(|name| self.overlay_props(&name)).transpose()?.and_then(|p| p.prune);
+        if setting.as_deref().is_none_or(|name| name == "none") {
+            Ok(crate::cache_hook::adapter_for(None, project_folder).map(|adapter| adapter.spec().name.to_owned()))
+        } else {
+            Ok(setting)
+        }
+    }
+
+    /// The overlay whose part `folder` of `line` holds: the first of its cache chain (a view-only cache, or a fallback
+    /// from a lower view) with a part on the line, else the folder overlay of `folder`. An empty overlay line supplied
+    /// no output.
+    fn supplying_overlay(&self, line: &Line, folder: &str) -> Result<Option<String>> {
         let (path, hinted) = self.cache_view_path(line)?;
         for name in self.cache_chain(line, &path, folder)? {
             // A copy of a view (`hint_view`) has no overlay lines: the first cache of its chain is the one it took.
             if hinted {
-                return Ok(self.overlay_props(&name)?.prune);
+                return Ok(Some(name));
             }
             let info = self.need_overlay(&name)?;
             let orepo = self.overlay_repo(&name)?;
             if crate::overlay::find_overlay_line(&orepo.p.db, &info, line)?.is_some_and(|part| part.head != info.root) {
-                return Ok(self.overlay_props(&name)?.prune);
+                return Ok(Some(name));
             }
         }
-        self.folder_overlay_of(folder)?.map(|name| self.overlay_props(&name)).transpose().map(|props| props.and_then(|p| p.prune))
+        self.folder_overlay_of(folder)
     }
 
     /// The overlays of the view of `line`, and whether they come from `hint_view`: the view of a line that
@@ -1773,83 +2202,91 @@ impl<'a> Repo<'a> {
         Ok((hint, hinted))
     }
 
-    /// Runs `f` with `limit` as the prune limit of this thread (the background follow pass), then restores it.
-    pub fn with_prune_limit<T>(limit: std::time::Duration, f: impl FnOnce() -> T) -> T {
-        let old = PRUNE_LIMIT.with(|l| l.replace(limit));
-        let out = f();
-        PRUNE_LIMIT.with(|l| l.set(old));
-        out
+    /// The `prune` property of the folder overlay of `folder`. None: no overlay, or it names no adapter.
+    fn folder_prune(&self, folder: &str) -> Result<Option<String>> {
+        Ok(self.folder_overlay_of(folder)?.map(|name| self.overlay_props(&name)).transpose()?.and_then(|p| p.prune))
     }
 
-    /// The prune limit of this thread (`with_prune_limit`).
-    pub fn prune_limit() -> std::time::Duration {
-        PRUNE_LIMIT.with(|l| l.get())
+    /// `admit_copy` for a copy that the overlay `name` supplies. A supplier that declares `timed-files=[]` has a tool
+    /// that compares no file by time: its copy gives no times (no bump, no rows, no floor), and its folder counts as
+    /// covered through that declaration (`apply_source_times`).
+    /// A declaration that is no list of paths in the line times the supplier in full, and doctor names it.
+    fn admit_supplied(&self, line: &Line, folder: &str, name: &str, w: &Path, cp: &Path, captured: i64) -> Admitted {
+        let untimed = self.timed_files(name).unwrap_or_else(|_| {
+            self.decided(line, folder, Op::SourceTimes, Action::NewerTimes, Cause::TimedInvalid);
+            None
+        });
+        let cache_root = crate::fast_cache::root_for(self, line, w);
+        admit_copy(w, cp, captured, untimed.is_some_and(|files| files.is_empty()), cache_root.as_deref())
     }
 
-    fn prune_folder(&self, line: &Line, overlay: Option<&str>, folder: &str, root: &Path) {
-        let (uid, gid) = self.owner_ids(line);
-        let setting = match overlay {
-            Some(name) => match self.overlay_props(name) {
-                Ok(p) => p.prune,
-                Err(e) => return eprintln!("layr: prune {folder}: not pruned: {e:#}"),
-            },
-            None => None,
-        };
-        let path = match fsutil::safe_join(root, folder) {
-            Ok(p) => p,
-            Err(e) => return eprintln!("layr: prune {folder}: not pruned: {e:#}"),
-        };
-        // The line lock is held while the hook runs. The project (store) lock is not: no caller holds it here.
-        let _line = match self.prune_lock(line) {
-            Ok(f) => f,
-            Err(e) => return eprintln!("layr: prune {folder}: not pruned: {e:#}"),
-        };
-        // A folder that an interrupted step left damaged is repaired first; it stays marked (and saves skip it) until
-        // the repair succeeds. A prune alone cannot tell a whole folder from one with missing files.
-        if self.damaged_folders(line).is_ok_and(|d| d.contains(folder)) {
-            let prepared = (|| -> Result<_> {
-                let tree = crate::tree::Tree::open(root)?;
-                let dir = tree.open_folder(folder)?;
-                let provenance = self.provenance(folder, root, root)?;
-                anyhow::ensure!(
-                    Provenance::read_at(&dir).as_ref() == Some(&provenance),
-                    "missing or incompatible location provenance; output left intact"
-                );
-                Ok((tree, provenance))
-            })();
-            let (tree, provenance) = match prepared {
-                Ok(prepared) => prepared,
-                Err(e) => return eprintln!("layr: repair {folder}: {e:#}"),
-            };
-            let fixed = crate::cache_hook::with_scratch(Some(self.hook_scratch()), || {
-                crate::cache_hook::run_mode(crate::cache_hook::Mode::Repair, setting.as_deref(), &path, uid, Self::prune_limit())
-            });
-            if !fixed.log.is_empty() {
-                eprintln!("layr: repair {}", fixed.log);
+    /// The files of the line that the tool of a folder compares by time, as the overlay `name` that supplies its
+    /// output declares them (`overlay.<name>.timed-files`, paths in the line; `[]`: none). None: no declaration.
+    fn timed_files(&self, name: &str) -> Result<Option<Vec<String>>> {
+        let Some(value) = self.overlay_setting(&name, "timed-files")? else { return Ok(None) };
+        let files: Vec<String> =
+            serde_json::from_value(value).map_err(|_| anyhow::anyhow!("overlay.{name}.timed-files is no list of paths"))?;
+        for f in &files {
+            anyhow::ensure!(
+                !f.is_empty() && fsutil::check_rel(f).is_ok(),
+                "overlay.{name}.timed-files names {f:?}, no path in the line"
+            );
+        }
+        Ok(Some(files))
+    }
+
+    /// Repairs `folder` of `line` when an interrupted build left it damaged (`CacheAdapter::repair`); it stays
+    /// marked (and saves skip it) until the repair succeeds. A build alone cannot tell a whole folder from one with
+    /// missing files. A save and the follow build call it first. Returns whether the folder is whole.
+    pub(crate) fn repair_cache_folder(&self, ctx: &Ctx, line: &Line, folder: &str) -> bool {
+        let whole = (|| -> Result<bool> {
+            // Marks that cannot be read count as damage: the folder is not whole.
+            if !self.damaged_folders(line).context("the damaged marks cannot be read")?.contains(folder) {
+                return Ok(true);
             }
-            if !fixed.folder_ok {
-                if let Some(dir) =
-                    tree.open_folder(folder).ok().filter(|dir| Provenance::read_at(dir).as_ref() == Some(&provenance))
-                {
+            // The line lock is held while the hook runs. The project (store) lock is not: no caller holds it here.
+            let (setting, _line) = (self.folder_prune(folder)?, self.prune_lock(line)?);
+            let root = self.working(line);
+            let tree = crate::tree::Tree::open(&root)?;
+            let provenance = self.provenance(folder, &root, &root)?;
+            anyhow::ensure!(
+                Provenance::read_at(&tree.open_folder(folder)?).as_ref() == Some(&provenance),
+                "missing or incompatible location provenance; output left intact"
+            );
+            let path = fsutil::safe_join(&root, folder)?;
+            let scope = self.journal_scope(line, folder);
+            let done = self.run_hook(ctx, line, crate::cache_hook::Mode::Repair, setting, &path, crate::cache_hook::HOOK_LIMIT);
+            let adapter = done.adapter.clone();
+            // Only a repair that ran makes the folder whole (its cleanup may have failed: a partial one); a disabled one (the
+            // hook off) keeps the mark.
+            if !matches!(done.outcome, Outcome::Done { .. } | Outcome::Partial { .. }) {
+                let (restore, problem) = (done.outcome.restore(), done.outcome.problem());
+                let more = |e| Entry { adapter, restore, ..e }.with(problem);
+                self.journal(line, folder, Op::Repair, Action::MarkedDamaged, Some(scope), more);
+                // A repair that changed nothing (the hook off, no adapter, a refusal before any change) leaves the folder as
+                // it was, its provenance too: the next repair can run.
+                let ours = tree.open_folder(folder).ok().filter(|dir| Provenance::read_at(dir).as_ref() == Some(&provenance));
+                let changed = matches!(done.outcome, Outcome::Failed { restore: Restore::Confirmed | Restore::Uncertain, .. });
+                if let Some(dir) = ours.filter(|_| changed) {
                     fsutil::unlink_at(&dir, PROVENANCE);
+                    eprintln!("layr: repair {folder} failed; output is unknown and left intact. Stop builds and remove the cache folder, then rerun Layr to initialize cold output before rebuilding");
                 }
-                return eprintln!("layr: repair {folder} failed; output is unknown and left intact. Stop builds and remove the cache folder, then rerun Layr to initialize cold output before rebuilding");
+                return Ok(false);
             }
             // A successful repair built output here, even when the installer replaced its directory.
-            let stamped = tree.open_folder(folder).and_then(|dir| provenance.write(&dir, uid, gid));
-            if let Err(e) = stamped {
-                return eprintln!("layr: repair {folder}: {e:#}; stop builds and remove the cache folder before rebuilding");
-            }
-        }
-        let done = crate::cache_hook::with_scratch(Some(self.hook_scratch()), || {
-            crate::cache_hook::run(setting.as_deref(), &path, uid, Self::prune_limit())
-        });
-        if let Err(e) = self.set_damaged(line, folder, !done.folder_ok) {
-            eprintln!("layr: prune {folder}: cannot record the damaged state: {e:#}");
-        }
-        if !done.log.is_empty() {
-            eprintln!("layr: prune {}", done.log);
-        }
+            let (uid, gid) = self.owner_ids(line);
+            tree.open_folder(folder)
+                .and_then(|dir| provenance.write(&dir, uid, gid))
+                .map_err(|e| anyhow::anyhow!("{e:#}; stop builds and remove the cache folder before rebuilding"))?;
+            self.set_damaged(line, folder, false).context("cannot clear the damaged state")?;
+            let cause = done.outcome.problem().map(|p| p.cause);
+            self.journal(line, folder, Op::Repair, Action::Repaired, Some(scope), |e| Entry { adapter, cause, ..e });
+            Ok(true)
+        })();
+        whole.unwrap_or_else(|e| {
+            eprintln!("layr: repair {folder}: {e:#}");
+            false
+        })
     }
 
     /// The folder for the temporary copies of the cache hooks: on the store's volume, outside every work tree.
@@ -1903,8 +2340,8 @@ impl<'a> Repo<'a> {
         }
         let path = self.damaged_file(line);
         if all.is_empty() {
-            let _ = std::fs::remove_file(&path);
-            return Ok(());
+            let gone = |e: std::io::Error| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e.into()) };
+            return std::fs::remove_file(&path).or_else(gone);
         }
         crate::fsutil::atomic_write(&path, &serde_json::to_vec(&all)?, 0o600)
     }
@@ -1980,7 +2417,7 @@ impl<'a> Repo<'a> {
             return Ok(false);
         }
         for (_, folder) in &folders {
-            if build_running(&fsutil::safe_join(&w, folder)?) {
+            if writes_now(&fsutil::safe_join(&w, folder)?)? {
                 return Ok(false);
             }
         }
@@ -2030,15 +2467,116 @@ impl<'a> Repo<'a> {
     }
 }
 
-/// Whether a build runs in the cache folder `dir`: a process holds the cargo build lock of one of its profile folders
-/// (`<dir>/<profile>/.cargo-lock`).
-fn build_running(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else { return false };
-    entries.flatten().any(|e| {
-        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(e.path().join(".cargo-lock")) else {
-            return false;
-        };
-        matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+/// Relocates the private cache copy `path` of `folder` (its directory opened by `open`) to the place of `wanted`: the
+/// old marker goes first, keeping the directory's time, then the adapter that `setting` names runs (`pair`: the tools
+/// that wrote the copy and those of the line that takes it), and on success the new marker is published. A problem:
+/// the relocation failed or was refused, and the copy is not to be used.
+#[allow(clippy::too_many_arguments)]
+fn relocate_copy(
+    setting: std::result::Result<Option<&str>, &anyhow::Error>,
+    folder: &str,
+    path: &Path,
+    open: impl Fn() -> Result<std::fs::File>,
+    wanted: &Provenance,
+    uid: u32,
+    gid: u32,
+    pair: &(Tools, Tools),
+) -> Result<Option<Problem>> {
+    use crate::cache_hook::Relocation;
+    let dir = open()?;
+    preserve_directory_mtime(&dir, || Ok(rustix::fs::unlinkat(&dir, PROVENANCE, rustix::fs::AtFlags::empty())?))?;
+    let outcome = match setting {
+        // Nothing to relocate (an adapter fails on a folder without its output).
+        _ if !holds_output(path)? => Relocation::Reused { changed: false },
+        Ok(setting) => {
+            let done = crate::cache_hook::relocate(setting, path, &wanted.location.target, uid, pair);
+            if !done.log.is_empty() {
+                eprintln!("layr: relocate {}", done.log);
+            }
+            done.outcome
+        }
+        Err(e) => {
+            eprintln!("layr: relocate {folder}: not relocated: {e:#}");
+            Relocation::Cold(Problem::new(Cause::RelocationFailed, format!("{e:#}")))
+        }
+    };
+    match outcome {
+        Relocation::Reused { changed } => publish_relocated(&open()?, wanted, uid, gid, changed).map(|()| None),
+        Relocation::Cold(problem) => Ok(Some(problem)),
+    }
+}
+
+/// Whether the live cache folder `cp` holds nothing that its save `head` at `since` (ms, `saved_at`) lacks: no entry
+/// written or changed since but a file with the bytes that the head's native tree has at its path
+/// (`Changed::Written`), and no build that writes now (`writes_now`).
+fn unchanged(orepo: &Repo, head: &str, cp: &Path, since: i64) -> Result<bool> {
+    let saved = orepo.p.state_path(head);
+    Ok(!crate::repo::folder_changed_since(cp, since, crate::repo::Changed::Written(&saved)) && !writes_now(cp)?)
+}
+
+/// Whether a process writes to the live cache folder `dir` now: a build that any adapter sees (`CacheAdapter::busy`,
+/// whatever the folder's name), or any writer that `busy::writer_of` sees.
+fn writes_now(dir: &Path) -> Result<bool> {
+    Ok(crate::cache_hook::busy(dir) || crate::busy::writer_of(dir)?.is_some())
+}
+
+/// The record operation of a whole-folder take (`pull_caches`). An older layr recorded a union as `merge`.
+const TAKE_OP: &str = "cache.take";
+
+/// The key in the data of the record of a cache save (`commit`) or a new line (`line.create`) for the time (ms) the
+/// capture or the copy of the folder began (`saved_at`).
+const CAPTURED: &str = "captured";
+
+/// Who made the cache state `sid` (unknown: None), and when it was captured (ms): its state's time, which is the
+/// capture's start since the capture time was recorded (an older layr's is later, which only adds forward times).
+/// Unknown: now.
+fn made_by(orepo: &Repo, sid: &str) -> Result<(Option<u32>, i64)> {
+    Ok(orepo.p.db.state(sid)?.map_or_else(|| (None, ids::now_ms()), |st| (st.cache_by, st.time)))
+}
+
+/// `rec`, the record of a cache save or a new line, with the time its capture or copy began.
+pub(crate) fn captured_at(mut rec: crate::model::DraftRecord, started: i64) -> crate::model::DraftRecord {
+    rec.data[CAPTURED] = started.into();
+    rec
+}
+
+/// The overlay line `ol` at the head that this machine placed last (the root: none yet). A fetch moves `ol.head` to
+/// another machine's head; the folder here still holds this machine's.
+fn placed_here(orepo: &Repo, ol: Line, root: &str) -> Result<Line> {
+    let here = &orepo.p.store.machine.id;
+    let head = orepo.p.db.line_heads(&ol.id)?.into_iter().find(|(m, _)| m == here).map_or_else(|| root.to_owned(), |(_, h)| h);
+    Ok(Line { head, ..ol })
+}
+
+/// The time after which a change in the live cache folder `cp` of the overlay line `ol` is output that its saved
+/// cache lacks, from the record of this machine that put the head into the folder whole: the record's time for a take
+/// (`cache.take`), which moves the copy into place just before; for a new line (`line.create`), the time its copy began
+/// (`CAPTURED`; the record's time for an older layr); for a save (`commit`) of
+/// this folder, whose head records the folder's own build location (a save-back of a check records the check's), the
+/// time its capture began (`CAPTURED`): a build may write between the capture and the record, also before the lock
+/// when the capture was prepared. None when no such record is among the newest ones, for a save of an older layr
+/// (no capture time), or for another record (a union of an older layr kept files that no save has): the folder is
+/// then kept.
+fn saved_at(orepo: &Repo, ol: &Line, cp: &Path) -> Result<Option<i64>> {
+    const RECENT: usize = 64;
+    let here = &orepo.p.store.machine.id;
+    let Some(record) = orepo.p.db.records(RECENT)?.into_iter().filter(|r| &r.machine == here).find(|r| {
+        r.lines.get(&ol.id).is_some_and(|change| {
+            change.after().is_some_and(|a| a.head == ol.head) && change.before().is_none_or(|b| b.head != ol.head)
+        })
+    }) else {
+        return Ok(None);
+    };
+    Ok(match record.op.as_str() {
+        TAKE_OP => Some(record.time),
+        // A watcher can write into the new line's folder while its source times are set, before the record.
+        "line.create" => Some(record.data.get(CAPTURED).and_then(serde_json::Value::as_i64).unwrap_or(record.time)),
+        "commit" => {
+            let built = orepo.p.db.state(&ol.head)?.and_then(|st| Provenance::parse(st.cache_key_parts.get("location")?.as_bytes()));
+            let here = built.is_some_and(|built| Provenance::read(cp).is_some_and(|here| here.location == built.location));
+            record.data.get(CAPTURED).and_then(serde_json::Value::as_i64).filter(|_| here)
+        }
+        _ => None,
     })
 }
 
@@ -2049,19 +2587,50 @@ mod tests {
     #[test]
     fn a_cache_folder_with_only_its_marker_goes_and_output_stays() -> anyhow::Result<()> {
         let root = std::env::temp_dir().join(format!("layr-cache-marker-{}", crate::ids::new_id()));
-        std::fs::create_dir_all(root.join("target"))?;
-        std::fs::create_dir_all(root.join("dist"))?;
-        std::fs::write(root.join("target").join(PROVENANCE), "{}")?;
-        std::fs::write(root.join("dist").join(PROVENANCE), "{}")?;
-        std::fs::write(root.join("dist/out"), "build output")?;
+        let (uid, gid) = (rustix::process::geteuid().as_raw(), rustix::process::getegid().as_raw());
+        for folder in ["empty", "output"] {
+            std::fs::create_dir_all(root.join(folder))?;
+            let tree = crate::tree::Tree::open(&root)?;
+            let dir = tree.open_folder(folder)?;
+            let marker = Provenance { location: BuildLocation::new(&root, folder)?, mobility: CacheMobility::Portable };
+            marker.write(&dir, uid, gid)?;
+            assert!(!holds_output(&root.join(folder))?);
+            let read = cold_marker(&dir).expect("a marker that parses");
+            assert_eq!(read.as_ref(), Some(&marker));
+            if folder == "output" {
+                // A writer wins between the check and the retirement.
+                std::fs::write(root.join(folder).join("built"), "build output")?;
+                assert!(!retire_cold(&tree, folder, &dir, read, uid, gid)?);
+                assert_eq!(Provenance::read_at(&dir), Some(marker));
+                assert!(root.join(folder).join("built").is_file());
+            } else {
+                assert!(retire_cold(&tree, folder, &dir, read, uid, gid)?);
+                assert!(!root.join(folder).exists());
+            }
+        }
+        // A marker that does not parse, cannot be read or is no file keeps its folder; no marker is cold.
         let tree = crate::tree::Tree::open(&root)?;
-        assert!(only_provenance_goes(&tree, &root, &root.join("target"), "target"));
-        assert!(!root.join("target").exists(), "a folder with only the marker goes");
-        assert!(!only_provenance_goes(&tree, &root, &root.join("dist"), "dist"));
-        assert!(root.join("dist/out").exists() && root.join("dist").join(PROVENANCE).exists(), "output and its marker stay");
+        for (folder, make) in [("garbled", 0), ("unreadable", 1), ("fifo", 2), ("none", 3)] {
+            std::fs::create_dir_all(root.join(folder))?;
+            let marker = root.join(folder).join(PROVENANCE);
+            match make {
+                0 => std::fs::write(&marker, b"{")?,
+                1 => {
+                    std::fs::write(&marker, b"{}")?;
+                    std::fs::set_permissions(&marker, std::os::unix::fs::PermissionsExt::from_mode(0o000))?;
+                }
+                2 => assert!(std::process::Command::new("mkfifo").arg(&marker).status()?.success()),
+                _ => {}
+            }
+            let read = cold_marker(&tree.open_folder(folder)?);
+            // Root reads a mode-000 file: there the unreadable case only parses as nothing.
+            assert_eq!(read.is_some(), make == 3, "{folder}");
+        }
+        assert_eq!(std::fs::read(root.join("garbled").join(PROVENANCE))?, b"{");
         std::fs::remove_dir_all(&root)?;
         Ok(())
     }
+
     use crate::overlay::folder_path;
 
     #[test]
@@ -2105,7 +2674,7 @@ mod tests {
     fn location_key(workspace: &str, target: &str, mobility: CacheMobility) -> CacheKey {
         let provenance = Provenance { location: BuildLocation::new(Path::new(workspace), target).unwrap(), mobility };
         let parts = BTreeMap::from([("location".into(), serde_json::to_string(&provenance).unwrap())]);
-        CacheKey { key: platform_key_of(&parts), parts }
+        CacheKey { key: platform_key_of(&parts), parts, allow_foreign: true, tools: Default::default() }
     }
 
     #[test]
@@ -2190,76 +2759,129 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    // Exercise the real Cargo adapter, including rewrites that restore every output mtime.
-    fn check_relocation_save_detection(dep_info: &str, expected_change: bool) -> Result<()> {
+    #[test]
+    fn relocation_counts_changed_output() -> Result<()> {
         let root = std::env::temp_dir().join(format!("layr-relocation-times-{}", ids::new_id()));
-        let target = root.join("target");
-        let old = root.join("old");
-        std::fs::create_dir_all(&old)?;
-        for line in [&root, &old] {
-            std::fs::write(line.join("Cargo.toml"), "[workspace]\n")?;
+        std::fs::create_dir(&root)?;
+        let (uid, gid) = (rustix::process::geteuid().as_raw(), rustix::process::getegid().as_raw());
+        for (folder, changed) in [("unchanged", false), ("stale", true)] {
+            let path = root.join(folder);
+            std::fs::create_dir(&path)?;
+            let dir = std::fs::File::open(&path)?;
+            let provenance = Provenance { location: BuildLocation::new(&root, folder)?, mobility: CacheMobility::Portable };
+            fsutil::set_mtime(&dir, 10, 123)?;
+            assert!(!crate::repo::folder_changed_since(&path, 20_000, crate::repo::Changed::Modified));
+            publish_relocated(&dir, &provenance, uid, gid, changed)?;
+            assert_eq!(Provenance::read_at(&dir), Some(provenance));
+            assert_eq!(crate::repo::folder_changed_since(&path, 20_000, crate::repo::Changed::Modified), changed);
         }
-        std::fs::create_dir_all(target.join("debug/deps"))?;
-        let fingerprint = target.join("debug/.fingerprint/probe-aaa");
-        std::fs::create_dir_all(&fingerprint)?;
-        let output = target.join("debug/deps/probe-aaa.d");
-        let text = format!(
-            "{}/target/debug/deps/probe-aaa.d: {}\n",
-            old.display(),
-            dep_info.replace("$OLD", &old.display().to_string())
-        );
-        std::fs::write(&output, &text)?;
-        let dir = crate::tree::Tree::open(&root)?.open_folder("target")?;
-        let provenance = Provenance { location: BuildLocation::new(&root, "target")?, mobility: CacheMobility::Portable };
-        let uid = rustix::process::geteuid().as_raw();
-        let gid = rustix::process::getegid().as_raw();
-        provenance.write(&dir, uid, gid)?;
-        for path in [
-            &output,
-            &fingerprint,
-            &target.join("debug/.fingerprint"),
-            &target.join("debug/deps"),
-            &target.join("debug"),
-            &target,
-        ] {
-            fsutil::set_mtime(&std::fs::File::open(path)?, 10, 123)?;
-        }
-        assert!(!crate::repo::folder_changed_since(&target, 20_000));
-        preserve_directory_mtime(&dir, || Ok(rustix::fs::unlinkat(&dir, PROVENANCE, rustix::fs::AtFlags::empty())?))?;
-        let before = std::fs::metadata(&output)?.modified()?;
-        let changed = layr_cache::relocate::relocate(&target, &target)? != 0;
-        assert_eq!(changed, expected_change);
-        assert_eq!(std::fs::metadata(&output)?.modified()?, before, "Cargo's dep-info time stays");
-        if dep_info.contains("CARGO_MANIFEST_DIR") {
-            assert!(!fingerprint.exists(), "the adapter deleted the foreign fingerprint");
-            assert!(crate::repo::folder_changed_since(&target, 20_000));
-        } else {
-            assert!(fingerprint.exists());
-            assert_eq!(std::fs::read_to_string(&output)? != text, expected_change);
-            assert!(!crate::repo::folder_changed_since(&target, 20_000), "rewrites retain all output times");
-        }
-        publish_relocated(&dir, &provenance, uid, gid, changed)?;
-        assert_eq!(Provenance::read_at(&dir), Some(provenance));
-        assert_eq!(crate::repo::folder_changed_since(&target, 20_000), expected_change);
-        // A second relocation at the destination changes nothing.
-        assert_eq!(layr_cache::relocate::relocate(&target, &target)?, 0);
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
 
     #[test]
-    fn noop_relocation_keeps_inherited_output() -> Result<()> {
-        check_relocation_save_detection("src/lib.rs", false)
-    }
+    fn only_a_file_written_again_with_the_saved_bytes_is_no_change() -> Result<()> {
+        use crate::repo::{folder_changed_since, Changed};
+        use std::os::unix::fs::MetadataExt;
+        use std::time::{Duration, Instant};
 
-    #[test]
-    fn relocation_rewrites_count_as_changed_output() -> Result<()> {
-        check_relocation_save_detection("$OLD/Cargo.toml", true)
-    }
-
-    #[test]
-    fn relocation_deletions_count_as_changed_output() -> Result<()> {
-        check_relocation_save_detection("src/lib.rs\n# env-dep:CARGO_MANIFEST_DIR=$OLD", true)
+        let root = std::env::temp_dir().join(format!("layr-written-again-{}", ids::new_id()));
+        let (live, saved) = (root.join("live"), root.join("saved"));
+        let mtime = |path: &Path, seconds| fsutil::set_mtime(&std::fs::File::open(path)?, seconds, 0);
+        for dir in [&live, &saved] {
+            std::fs::create_dir_all(dir.join("d"))?;
+            std::fs::write(dir.join("d/x"), "same")?;
+            std::fs::write(dir.join("t"), "top")?;
+            std::fs::write(dir.join("d/h"), "linked")?;
+            std::fs::hard_link(dir.join("d/h"), dir.join("d/h2"))?;
+            mtime(&dir.join("d/h"), 10)?;
+            mtime(&dir.join("d"), 10)?;
+        }
+        let ctime_ms = |path: &Path| -> Result<i64> {
+            let m = std::fs::metadata(path)?;
+            Ok(m.ctime() * 1_000 + m.ctime_nsec() / 1_000_000)
+        };
+        // The last setup change in live was to d. Wait until the filesystem can stamp later changes past it.
+        let since = ctime_ms(&live.join("d"))? + 1;
+        let probe = saved.join("t");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            std::fs::write(&probe, "top")?;
+            let observed = ctime_ms(&probe)?;
+            if observed >= since {
+                break;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "fixture ctime {observed} did not reach cutoff {since}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let write_recent = |path: &Path, bytes: &str| {
+            std::fs::write(path, bytes)?;
+            mtime(path, since / 1_000 + 1)
+        };
+        let changed = || folder_changed_since(&live, since, Changed::Written(&saved));
+        let unsaved = || folder_changed_since(&live, since, Changed::Written(&root.join("none")));
+        // An inherited ACL or a filesystem without the metadata operations cannot prove a rewrite equivalent.
+        let check_rewrite = |paths: &[&str], why: &str| -> Result<()> {
+            #[cfg(target_os = "linux")]
+            let unverified = paths.iter().try_fold(false, |unverified, path| -> Result<bool> {
+                use rustix::io::Errno;
+                let metadata = |dir: &Path| -> Result<_> {
+                    let f = std::fs::File::open(dir.join(path))?;
+                    match (rustix::fs::flistxattr_query(&f), rustix::fs::ioctl_getflags(&f)) {
+                        (Ok(0), Ok(flags)) => Ok(Some(flags)),
+                        (Ok(_) | Err(Errno::NOTSUP), Ok(_) | Err(Errno::NOTTY | Errno::NOTSUP)) => Ok(None),
+                        (Err(err), _) | (_, Err(err)) => Err(err.into()),
+                    }
+                };
+                Ok(unverified || !matches!((metadata(&live)?, metadata(&saved)?), (Some(l), Some(s)) if l == s))
+            })?;
+            #[cfg(not(target_os = "linux"))]
+            let unverified = {
+                let _ = paths;
+                false
+            };
+            assert_eq!(changed(), unverified, "{why} (metadata unverified: {unverified})");
+            Ok(())
+        };
+        assert!(!changed() && !unsaved(), "nothing changed");
+        std::fs::write(live.join(crate::source_times::FILE), "local receipt")?;
+        assert!(!changed(), "a receipt that is present on only one side is not build output");
+        std::fs::remove_file(live.join("t"))?;
+        assert!(changed() && unsaved(), "a file deleted at the top, with and without the saved tree");
+        write_recent(&live.join("t"), "top")?;
+        check_rewrite(&["t"], "the saved bytes written again at the top")?;
+        mtime(&live.join("d/x"), 10)?;
+        assert!(changed(), "a new inode time alone is a change");
+        mtime(&saved.join("d/x"), 10)?;
+        check_rewrite(&["t", "d/x"], "a new inode time with the saved time and bytes (a build linked it again)")?;
+        std::fs::write(live.join("d/x"), "diff")?;
+        mtime(&live.join("d/x"), 10)?;
+        assert!(changed(), "other bytes with the saved time");
+        write_recent(&live.join("d/x"), "same")?;
+        check_rewrite(&["t", "d/x"], "the saved bytes written again")?;
+        assert!(unsaved(), "no saved tree: any write is a change");
+        std::fs::hard_link(live.join("d/x"), root.join("link"))?;
+        assert!(changed(), "a second link");
+        std::fs::hard_link(saved.join("d/x"), root.join("saved-link"))?;
+        assert!(changed(), "the saved link count, but a name outside the folder");
+        std::fs::remove_file(root.join("link"))?;
+        std::fs::remove_file(root.join("saved-link"))?;
+        mtime(&live.join("d/h"), 10)?;
+        check_rewrite(&["t", "d/x", "d/h"], "both names of a file with two links, each the saved one's")?;
+        for (bytes, why) in [("diff", "other bytes"), ("longer", "another length")] {
+            write_recent(&live.join("d/x"), bytes)?;
+            assert!(changed(), "{why}");
+        }
+        write_recent(&live.join("d/x"), "same")?;
+        std::fs::remove_file(saved.join("d/x"))?;
+        assert!(changed(), "no saved file");
+        std::fs::write(saved.join("d/x"), "same")?;
+        check_rewrite(&["t", "d/x", "d/h"], "the saved file is back")?;
+        std::fs::write(live.join("d/y"), "new")?;
+        std::fs::remove_file(live.join("d/y"))?;
+        assert!(changed(), "a folder with the saved names and a new time that is not the saved folder (here a copy)");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -2270,11 +2892,11 @@ mod tests {
         old(&root.join("nested"))?;
         std::fs::write(root.join(PROVENANCE), "metadata")?;
         old(&root)?;
-        assert!(!crate::repo::folder_changed_since(&root, 20_000));
+        assert!(!crate::repo::folder_changed_since(&root, 20_000, crate::repo::Changed::Modified));
         for path in [root.join("nested").join(PROVENANCE), root.join(format!("{PROVENANCE}.tmp")), root.join("output")] {
             std::fs::write(&path, "output")?;
             old(path.parent().unwrap())?;
-            assert!(crate::repo::folder_changed_since(&root, 20_000), "{} is output", path.display());
+            assert!(crate::repo::folder_changed_since(&root, 20_000, crate::repo::Changed::Modified), "{} is output", path.display());
             std::fs::remove_file(&path)?;
             old(path.parent().unwrap())?;
         }
@@ -2318,6 +2940,22 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_with_output_and_no_receipt_is_not_admitted() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("layr-admit-copy-{}", std::process::id()));
+        let (w, cp) = (root.join("w"), root.join("copy"));
+        std::fs::create_dir_all(&w)?;
+        std::fs::create_dir_all(&cp)?;
+        std::fs::write(cp.join(PROVENANCE), "{}")?;
+        assert_eq!(admit_copy(&w, &cp, 0, false, None).map_err(|(e, _)| e)?, None, "only a marker: nothing to check");
+        std::fs::write(cp.join("out"), "built")?;
+        let e = admit_copy(&w, &cp, 0, false, None).unwrap_err().0.to_string();
+        assert!(e.contains("records no source file times"), "{e}");
+        assert!(admit_copy(&w, &cp, 0, true, None).is_err(), "a supplier that compares no file by time needs its receipt too");
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
     fn an_unknown_toolchain_is_no_difference() {
         let parts = |t: &str, env: &str| {
             let mut parts = location_key("/work", "target", CacheMobility::LocationBound).parts;
@@ -2327,7 +2965,18 @@ mod tests {
         assert!(key_differences(&parts("aa", "x"), &parts("-", "x")).is_empty(), "root without rustc");
         assert_eq!(key_differences(&parts("aa", "x"), &parts("bb", "x")), ["toolchain"]);
         assert_eq!(key_differences(&parts("-", "x"), &parts("-", "y")), ["env:CC"]);
-        let ours = CacheKey { key: platform_key_of(&parts("aa", "x")), parts: parts("aa", "x") };
+        let mut theirs = parts("aa", "x");
+        theirs.insert("toolchain:pnpm".into(), "-".into());
+        assert_eq!(key_differences(&parts("aa", "x"), &theirs), ["toolchain:pnpm"], "a donor of an unknown pnpm");
+        assert_eq!(key_differences(&theirs, &theirs), ["toolchain:pnpm"], "two unknown versions of pnpm");
+        theirs.insert("toolchain:pnpm".into(), "bb".into());
+        assert!(key_differences(&theirs, &theirs).is_empty(), "one known version");
+        let ours = CacheKey {
+            key: platform_key_of(&parts("aa", "x")),
+            parts: parts("aa", "x"),
+            allow_foreign: true,
+            tools: Default::default(),
+        };
         let base = crate::model::cache_platform();
         assert!(ours.fits(Some(&format!("{base}-0123456789abcdef")), &parts("-", "x")));
         assert!(!ours.fits(Some("plan9-mips-0123456789abcdef"), &parts("aa", "x")), "another platform");

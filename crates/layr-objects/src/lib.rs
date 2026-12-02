@@ -19,7 +19,7 @@ pub mod zstdx;
 pub use checkout::{checkout, checkout_as, checkout_with, CheckoutReport, Writer};
 pub use compare::{compare, compare_with, Comparison};
 pub use id::{Id, Keying, Kind};
-pub use store::{Form, Stat, StateRef, Store, Temperature};
+pub use store::{Form, Ingest, Stat, StateRef, Store, Temperature};
 pub use tree::{Entry, Node, Tree};
 pub use write::{write_tree, WriteOptions, WriteReport};
 

@@ -1,6 +1,6 @@
 //! Physical allocation scans; application attribution lives in fs::accounting.
 use crate::fs::accounting::*;
-use crate::fsutil::Space;
+use crate::fsutil::{Denied, Space};
 use anyhow::Result;
 use std::{
     collections::HashSet,
@@ -15,9 +15,13 @@ pub(super) fn line_spaces(paths: &[PathBuf]) -> Result<Vec<Result<Space>>> {
     crate::fsutil::work_queue(seed, |(i, path), add| {
         let walked = (|| -> Result<Space> {
             let mut space = Space::default();
-            crate::fsutil::fiemap_visit_shallow(&path, &seen[i], &mut |child| add((i, child)), &mut |held, _, _| {
-                space.add(held)
-            })?;
+            crate::fsutil::fiemap_visit_shallow(
+                &path,
+                &seen[i],
+                Denied::Skip,
+                &mut |child| add((i, child)),
+                &mut |held, _, _| space.add(held),
+            )?;
             Ok(space)
         })();
         let mut result = results[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -140,6 +144,7 @@ pub(super) fn allocations(root: &Path, parts: &[AllocationPart]) -> Result<Alloc
             crate::fsutil::fiemap_visit_shallow(
                 &path,
                 &seen[part],
+                Denied::Fail,
                 &mut |child| enqueue((part, child)),
                 &mut |held, file, dev| {
                     let file_domain = file_filesystem(metadata.dev(), dev, domain, || filesystem_fd(file, dev));

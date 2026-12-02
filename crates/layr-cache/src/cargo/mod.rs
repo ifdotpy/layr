@@ -2,11 +2,22 @@
 //! commands. The listing of their units compiles nothing, and it is the live set that `sweep` keeps.
 //! `prune` applies that to a `target` folder next to `Cargo.toml`. See docs/cache-overlays.md.
 
+pub(super) mod doctor;
 pub mod layout;
+#[cfg(test)]
+mod prune_tests;
+pub(super) mod relocate;
+pub(super) mod sweep;
 
-use crate::{kill_group, run, skip, sweep, wait_child};
+use crate::{fs::inspect, proc::cause_of, proc::LocalHost};
 use anyhow::{anyhow, bail, Context, Result};
-use layr_adapter::{CacheAdapter, Host, Outcome, Toolchain};
+use layr_adapter::{
+    gate,
+    process::{kill_group, run, wait_child},
+    transaction::copy_tree,
+    CacheAdapter, Cause, Gate, Host, Inspection, Op, Outcome, Permit, Probe, Problem, Relocated, Restore, Spec, ToolVersion,
+    Tools,
+};
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
@@ -38,12 +49,19 @@ fn with_color(mut c: Command) -> Command {
 
 /// The cargo command of the layr tools on this machine.
 pub fn cargo_cmd() -> Command {
-    with_color(Command::new("cargo"))
+    with_color(LocalHost::prepare("cargo"))
 }
 
 /// The cargo command of an adapter: the host's command for cargo, with the same color.
 pub(crate) fn host_cargo(host: &dyn Host) -> Result<Command> {
     Ok(with_color(host.command("cargo").map_err(|e| anyhow!("cannot run cargo: {e}"))?))
+}
+
+/// The host of the retest commands: the cargo listings and metadata stop at the limit. `LAYR_RETEST_CARGO_TIMEOUT`
+/// (seconds) sets it, and the default is 600.
+pub fn retest_host() -> LocalHost {
+    let secs = std::env::var("LAYR_RETEST_CARGO_TIMEOUT").ok().and_then(|s| s.parse().ok()).unwrap_or(600);
+    LocalHost::new(std::time::Duration::from_secs(secs))
 }
 
 /// `cargo metadata --no-deps` of the workspace at `root`. The host's time limit applies.
@@ -135,14 +153,48 @@ pub const KEY_ENV: &[&str] = &[
     "AR",
 ];
 
+fn target_rustflags(name: &str) -> bool {
+    name.strip_prefix("CARGO_TARGET_").and_then(|s| s.strip_suffix("_RUSTFLAGS")).is_some_and(|s| !s.is_empty())
+}
+
+fn cargo_home_dir(root: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    env("CARGO_HOME").map(|home| root.join(home)).or_else(|| env("HOME").map(|home| Path::new(&home).join(".cargo")))
+}
+
+/// Config files in low-to-high precedence, paired with their paths for paths relative to a config file.
+fn config_entries(root: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<(PathBuf, toml::Table)>> {
+    let mut dirs: Vec<_> = root.ancestors().map(|parent| parent.join(".cargo")).collect();
+    dirs.reverse();
+    let mut entries = Vec::new();
+    for dir in cargo_home_dir(root, env).into_iter().chain(dirs) {
+        // Cargo still prefers the extensionless config when both names exist.
+        let legacy = dir.join("config");
+        let path = if legacy.is_file() { legacy } else { dir.join("config.toml") };
+        if path.is_file() {
+            let text = std::fs::read_to_string(&path)?;
+            let table = toml::from_str(&text).with_context(|| path.display().to_string())?;
+            entries.push((path, table));
+        }
+    }
+    Ok(entries)
+}
+
+pub fn config_files(root: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<toml::Table>> {
+    Ok(config_entries(root, env)?.into_iter().map(|(_, table)| table).collect())
+}
+
 /// The names of the per-OS tables of the `env` table (`std::env::consts::OS`).
 const OS_TABLES: [&str; 2] = ["macos", "linux"];
 
 /// The `env` table of `[workspace.metadata.layr-retest]` in `<root>/Cargo.toml`, read without cargo: the env that
 /// retest and the gate pin for every cargo call. Empty when the file or the table is missing or bad.
 pub fn pinned_env(root: &Path) -> Vec<(String, String)> {
-    let Ok(text) = std::fs::read_to_string(root.join("Cargo.toml")) else { return Vec::new() };
-    let Ok(doc) = text.parse::<toml::Table>() else { return Vec::new() };
+    let doc = std::fs::read_to_string(root.join("Cargo.toml")).ok().and_then(|text| text.parse::<toml::Table>().ok());
+    doc.map(|doc| manifest_env(&doc)).unwrap_or_default()
+}
+
+/// `pinned_env` of a parsed manifest.
+fn manifest_env(doc: &toml::Table) -> Vec<(String, String)> {
     let env = doc.get("workspace").and_then(|w| w.get("metadata")).and_then(|m| m.get("layr-retest")).and_then(|r| r.get("env"));
     let Some(table) = env.and_then(|e| e.as_table()) else { return Vec::new() };
     let strings = |t: &toml::Table| t.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect::<Vec<_>>();
@@ -158,7 +210,10 @@ pub fn pinned_env(root: &Path) -> Vec<(String, String)> {
 /// the listing then runs cargo with the default env of a build. A default that the build does not use changes the
 /// unit hashes (release is not incremental by default), so `init` writes the env into the manifest instead.
 pub fn settings(host: &dyn Host, root: &Path) -> Result<Settings> {
-    let meta = metadata(host, root)?;
+    settings_from_metadata(&metadata(host, root)?)
+}
+
+pub fn settings_from_metadata(meta: &Value) -> Result<Settings> {
     let cfg = &meta["metadata"]["layr-retest"];
     let entries = |obj: &serde_json::Map<String, serde_json::Value>| -> Result<Vec<(String, String)>> {
         obj.iter()
@@ -260,7 +315,7 @@ pub enum Listed {
 /// The process that holds the lock file `lock`, named by pid and command. `except` is the pid of the waiting
 /// cargo, which also has the file open. Native process tables are tried before `lsof`.
 /// Diagnostics have a two-second budget. The text says `unknown` when neither finds a process.
-pub fn lock_holder(lock: &Path, except: u32) -> String {
+fn lock_holder(host: &dyn Host, lock: &Path, except: u32) -> String {
     let mut pids: std::collections::BTreeSet<u32> = Default::default();
     let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
     pids.extend(proc_locks(lock));
@@ -268,17 +323,18 @@ pub fn lock_holder(lock: &Path, except: u32) -> String {
     pids.extend(macos_openers(lock, until));
     pids.remove(&except);
     if pids.is_empty() && std::time::Instant::now() < until {
-        let mut command = Command::new("lsof");
-        command.args(["-n", "-P", "-t"]).arg(lock).process_group(0);
-        if let Ok(out) = run(&mut command, Some(until)) {
-            pids.extend(String::from_utf8_lossy(&out).lines().filter_map(|l| l.trim().parse::<u32>().ok()));
+        if let Ok(mut command) = host.command("lsof") {
+            command.args(["-n", "-P", "-t"]).arg(lock).process_group(0);
+            if let Ok(out) = run(&mut command, Some(until)) {
+                pids.extend(String::from_utf8_lossy(&out).lines().filter_map(|line| line.trim().parse::<u32>().ok()));
+            }
         }
         pids.remove(&except);
     }
     if pids.is_empty() {
         return format!("unknown (process tables and lsof name no process for {})", lock.display());
     }
-    let named: Vec<String> = pids.iter().map(|p| format!("pid {p} ({})", command_name(*p, until))).collect();
+    let named: Vec<String> = pids.iter().map(|p| format!("pid {p} ({})", command_name(host, *p, until))).collect();
     named.join(", ")
 }
 
@@ -329,11 +385,11 @@ fn proc_locks(lock: &Path) -> Vec<u32> {
 }
 
 /// The command name of `pid`, or `?`.
-fn command_name(pid: u32, until: std::time::Instant) -> String {
+fn command_name(host: &dyn Host, pid: u32, until: std::time::Instant) -> String {
     if std::time::Instant::now() >= until {
         return "?".into();
     }
-    let mut command = Command::new("ps");
+    let Ok(mut command) = host.command("ps") else { return "?".into() };
     command.args(["-o", "comm=", "-p", &pid.to_string()]).process_group(0);
     run(&mut command, Some(until))
         .ok()
@@ -395,9 +451,16 @@ fn cargo_lines(reader: impl BufRead, mut each: impl FnMut(String)) -> std::io::R
     Ok(())
 }
 
-fn validate_messages(lines: &[String], success: bool) -> Result<()> {
+/// The live set that the messages `out` of a successful build name: UTF-8, each line a known complete message.
+fn build_plans(target: &Path, out: &[u8]) -> Result<sweep::Plans> {
+    let text = std::str::from_utf8(out).context("Cargo output is no UTF-8")?;
+    validate_messages(text.lines(), true)?;
+    sweep::plan(target, text)
+}
+
+fn validate_messages<'a>(lines: impl IntoIterator<Item = &'a str>, success: bool) -> Result<()> {
     let mut finished = false;
-    for line in lines.iter().filter(|line| !line.trim().is_empty()) {
+    for line in lines.into_iter().filter(|line| !line.trim().is_empty()) {
         anyhow::ensure!(!finished, "Cargo output continues after completion");
         let message: Value = serde_json::from_str(line).context("invalid Cargo JSON output")?;
         match message["reason"].as_str() {
@@ -418,7 +481,7 @@ fn validate_messages(lines: &[String], success: bool) -> Result<()> {
             }
             Some("compiler-message") => {}
             Some("build-finished") => {
-                anyhow::ensure!(!finished && message["success"].as_bool() == Some(success), "invalid Cargo completion");
+                anyhow::ensure!(message["success"].as_bool() == Some(success), "invalid Cargo completion");
                 finished = true;
             }
             _ => bail!("unknown Cargo JSON message"),
@@ -457,7 +520,7 @@ fn list_units_with(
         match lock.try_lock() {
             Ok(()) => locks.push(lock),
             Err(std::fs::TryLockError::WouldBlock) => {
-                return Ok((Listed::Busy(lock_holder(&path, std::process::id())), Vec::new()))
+                return Ok((Listed::Busy(lock_holder(host, &path, std::process::id())), Vec::new()))
             }
             Err(std::fs::TryLockError::Error(e)) => return Err(e).context("cannot lock the cargo build lock"),
         }
@@ -551,14 +614,7 @@ fn list_snapshot(
             bail!("cannot safely list a target that is a symbolic link");
         }
         check_tree(target)?;
-        // macOS: the system cp by path. A PATH with GNU coreutils first (a check sandbox) has a cp without `-c`.
-        let mut cp = host.command(if cfg!(target_os = "macos") { "/bin/cp" } else { "cp" }).context("cannot run cp")?;
-        #[cfg(target_os = "macos")]
-        cp.args(["-cRp"]);
-        #[cfg(not(target_os = "macos"))]
-        cp.args(["-a", "--reflink=auto"]);
-        cp.arg(target).arg(&copy);
-        run(&mut cp, Some(host.deadline())).context("cannot copy cargo target for listing")?;
+        copy_tree(host, target, &copy).context("cannot copy cargo target for listing")?;
         check_tree(&copy)?;
     } else {
         std::fs::create_dir(&copy)?;
@@ -635,12 +691,7 @@ fn list_units_in(
                     // Stop cargo before doing potentially slow process diagnostics.
                     halt(&stop, pid, Listed::Busy(String::new()));
                 } else if t.starts_with("Blocking ") {
-                    let holder = if t.contains("package cache") {
-                        lock_holder(&home.join(".package-cache"), pid)
-                    } else {
-                        "unknown (layr does not know this lock)".to_string()
-                    };
-                    eprintln!("layr-retest: cargo waits: {t}; holder: {holder}");
+                    eprintln!("layr-retest: cargo waits: {t}");
                     *waited.lock().unwrap() =
                         Some((t.to_string(), t.contains("package cache").then(|| home.join(".package-cache"))));
                 } else if partial && (t.starts_with("Dirty ") || t.starts_with("Compiling ")) {
@@ -679,7 +730,7 @@ fn list_units_in(
             .take()
             .map(|(message, lock)| {
                 let holder =
-                    lock.map(|p| lock_holder(&p, pid)).unwrap_or_else(|| "unknown (layr does not know this lock)".into());
+                    lock.map(|p| lock_holder(host, &p, pid)).unwrap_or_else(|| "unknown (layr does not know this lock)".into());
                 format!("{message}; holder: {holder}")
             })
             .unwrap_or_default();
@@ -707,8 +758,8 @@ fn list_units_in(
     if !status.success() && !(partial && !dirty.is_empty() && expected_errors) {
         bail!("cargo {} failed", args.join(" "));
     }
-    validate_messages(&lines, status.success())?;
-    Ok((Listed::Fresh(sweep::plan(target, lines.join("\n").as_bytes())?), dirty))
+    validate_messages(lines.iter().map(String::as_str), status.success())?;
+    Ok((Listed::Fresh(sweep::plan(target, &lines.join("\n"))?), dirty))
 }
 
 /// The live units of the target folder. A partial listing keeps every workspace unit in the
@@ -737,14 +788,8 @@ pub fn live_units(
                             return Ok(Listed::NotFresh(format!("{why}; {} is not a workspace member", other.name)));
                         }
                         sweep::merge(&mut live, units);
-                        let selected = profile_folder(target, args)?;
-                        let host = target.join(profile_of(args));
-                        // A cross-target listing may not enumerate the host profile. Do not add
-                        // that profile to the sweep unless Cargo actually listed units there.
-                        if host != selected && live.contains_key(&host) {
-                            keep.insert(host);
-                        }
-                        keep.insert(selected);
+                        // A cross-target listing may not enumerate the host profile: below, only listed ones count.
+                        keep.extend([profile_folder(target, args)?, target.join(profile_of(args))]);
                     }
                     (Listed::NotFresh(more), _) => return Ok(Listed::NotFresh(format!("{why}; {more}"))),
                     (busy, _) => return Ok(busy),
@@ -755,16 +800,22 @@ pub fn live_units(
     }
     if let Some(workspace) = &members {
         let names: Vec<String> = workspace.iter().map(|member| member.name.clone()).collect();
+        // Only a profile that Cargo named an output in is swept: one with none is a skip, not an empty sweep.
         for profile in keep {
-            if !profile.try_exists()? {
+            let Some(members) = live.get_mut(&profile) else {
                 continue;
-            }
-            let mut members = sweep::Live::default();
-            for unit in layout::Layout::units(&profile) {
-                if names.iter().any(|name| name == &unit.name) { members.hashes.insert(unit.hash); }
+            };
+            for unit in layout::Layout::units(&profile)? {
+                if names.iter().any(|name| name == &unit.name) {
+                    members.hashes.insert(unit.hash);
+                }
             }
             members.crates.extend(names.iter().map(|name| name.replace('-', "_")));
-            sweep::merge(&mut live, sweep::Plans::from([(profile.clone(), members)]));
+            // A partly observed profile does not name every target: each incremental folder stays.
+            let incremental = layout::entries(&profile.join("incremental"))?;
+            members
+                .targets
+                .extend(incremental.into_iter().filter_map(|e| Some(e.file_name().to_str()?.rsplit_once('-')?.0.to_string())));
         }
     }
     Ok(Listed::Fresh(live))
@@ -797,15 +848,16 @@ fn workspace_members(host: &dyn Host, root: &Path) -> Result<Vec<WorkspaceMember
     Ok(members)
 }
 
-fn profile_folder(target: &Path, args: &[String]) -> Result<PathBuf> {
+/// The value of the cargo option `name` (`--target`) among the cargo arguments (before `--`): `--target <value>`, else
+/// `--target=<value>`.
+pub fn option_of(args: &[String], name: &str) -> Option<String> {
     let own = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
-    let triple = own
-        .iter()
-        .position(|a| a == "--target")
-        .and_then(|i| own.get(i + 1))
-        .cloned()
-        .or_else(|| own.iter().find_map(|a| a.strip_prefix("--target=")).map(String::from));
-    let base = match triple {
+    let separate = own.iter().position(|a| a == name).and_then(|i| own.get(i + 1)).cloned();
+    separate.or_else(|| own.iter().find_map(|a| a.strip_prefix(name)?.strip_prefix('=')).map(String::from))
+}
+
+fn profile_folder(target: &Path, args: &[String]) -> Result<PathBuf> {
+    let base = match option_of(args, "--target") {
         Some(t) => {
             anyhow::ensure!(
                 !t.is_empty() && t != "." && t != ".." && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
@@ -830,19 +882,20 @@ fn profile_folder(target: &Path, args: &[String]) -> Result<PathBuf> {
 /// is `release`), `--release` is `release`, and the default is `debug`. Only the cargo arguments count (before `--`).
 pub fn profile_of(args: &[String]) -> String {
     let own = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
-    let named = own
-        .iter()
-        .position(|a| a == "--profile")
-        .and_then(|i| own.get(i + 1))
-        .cloned()
-        .or_else(|| own.iter().find_map(|a| a.strip_prefix("--profile=")).map(String::from));
-    match named.as_deref() {
+    match option_of(args, "--profile").as_deref() {
         Some("dev") | Some("test") => "debug".to_string(),
         Some("bench") => "release".to_string(),
         Some(p) => p.to_string(),
-        None if own.iter().any(|a| a == "--release") => "release".to_string(),
+        None if own.first().is_some_and(|a| a == "bench") || own.iter().any(|a| release_flag(a)) => "release".to_string(),
         None => "debug".to_string(),
     }
+}
+
+fn release_flag(arg: &str) -> bool {
+    arg == "--release"
+        || arg
+            .strip_prefix('-')
+            .is_some_and(|flags| flags.contains('r') && flags.chars().all(|flag| matches!(flag, 'q' | 'v' | 'r')))
 }
 
 /// The live units of each profile folder, listed on its own: the commands of one profile name only that profile's
@@ -867,22 +920,42 @@ pub fn live_by_profile(
     Ok(out)
 }
 
-/// Sweeps each profile folder of `plans` under its cargo lock. Returns the freed bytes and the number of
-/// profile folders skipped because their lock is busy. A dry run counts only.
-pub fn sweep_plans(plans: &sweep::Plans, dry: bool) -> Result<(u64, usize)> {
-    let (mut freed, mut busy) = (0, 0);
-    for (profile, live) in plans {
-        let n = if dry {
-            Some(sweep::sweep(profile, live, true))
-        } else {
-            sweep::locked(profile, || sweep::sweep(profile, live, false))?
-        };
-        match n {
-            Some(n) => freed += n,
-            None => busy += 1,
+/// Sweeps each profile folder of `plans` under its cargo lock: the freed bytes, the entries that could not be removed
+/// (a lock that cannot be taken counts its folder), and the profile folders skipped because their lock is busy. A dry
+/// run counts only. Every folder is planned, under its lock, before the first removal: one that cannot be read removes
+/// nothing anywhere. Nothing that is or holds a folder of `keep` (target folders of commands that this sweep did not
+/// list) goes.
+pub fn sweep_plans(
+    permit: &Permit,
+    plans: &sweep::Plans,
+    keep: &[PathBuf],
+    dry: bool,
+) -> std::result::Result<sweep::Swept, Problem> {
+    permit.check(&SPEC, Op::Sweep)?;
+    let (mut all, mut locks) = (sweep::Swept::default(), Vec::new());
+    let mut planned = || {
+        let mut doomed = Vec::new();
+        for (profile, live) in plans {
+            if !dry {
+                match sweep::lock(profile) {
+                    Ok(Some(lock)) => locks.push(lock),
+                    // A busy lock, or one that cannot be taken: the folder stays, and the others go on.
+                    held => {
+                        (all.busy, all.failed) = (all.busy + usize::from(held.is_ok()), all.failed + usize::from(held.is_err()));
+                        continue;
+                    }
+                }
+            }
+            let unread = |e: std::io::Error| Problem::new(Cause::NoBuildMessages, format!("{}: {e}", profile.display()));
+            doomed.extend(sweep::doomed(profile, live).map_err(unread)?.into_iter().filter(|p| sweep::holds_no_profile(plans, keep, p)));
         }
-    }
-    Ok((freed, busy))
+        Ok(sweep::remove_all(&doomed, dry))
+    };
+    let swept = planned();
+    unlock_all(&locks);
+    let one = swept?;
+    (all.freed, all.failed) = (one.freed, all.failed + one.failed);
+    Ok(all)
 }
 
 /// Whether a build wrote a profile folder in `target` (`<target>/<profile>/.fingerprint`, any profile). The
@@ -916,23 +989,25 @@ fn listed_dirs(commands: &[Vec<String>]) -> std::collections::BTreeSet<String> {
 
 /// The newest modification time of `dir`, its entries and their entries. A build writes there (cargo's
 /// `.cargo-lock` and `.fingerprint`, the files of `doc`), so it tells when a build last used the folder.
-fn newest_write(dir: &Path) -> std::time::SystemTime {
-    let time = |p: &Path| std::fs::symlink_metadata(p).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-    let mut newest = time(dir);
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        newest = newest.max(time(&e.path()));
-        if e.file_type().is_ok_and(|t| t.is_dir()) {
-            for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
-                newest = newest.max(time(&f.path()));
+fn newest_write(dir: &Path) -> std::io::Result<std::time::SystemTime> {
+    let time = |p: &Path| std::fs::symlink_metadata(p).and_then(|m| m.modified());
+    let mut newest = time(dir)?;
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        newest = newest.max(time(&e.path())?);
+        if e.file_type()?.is_dir() {
+            for f in std::fs::read_dir(e.path())? {
+                newest = newest.max(time(&f?.path())?);
             }
         }
     }
-    newest
+    Ok(newest)
 }
 
 /// The top-level folders of `target` that no listed command makes and that no build wrote into for
 /// `UNLISTED_AGE` before `now`. Files and symbolic links at the top level stay.
-pub fn stale_unlisted(target: &Path, commands: &[Vec<String>], now: std::time::SystemTime) -> Vec<PathBuf> {
+#[cfg(test)]
+fn stale_unlisted(target: &Path, commands: &[Vec<String>], now: std::time::SystemTime) -> std::io::Result<Vec<PathBuf>> {
     stale_unlisted_but(target, commands, &[], now)
 }
 
@@ -942,142 +1017,210 @@ pub fn stale_unlisted_but(
     commands: &[Vec<String>],
     other: &[OtherDir],
     now: std::time::SystemTime,
-) -> Vec<PathBuf> {
+) -> std::io::Result<Vec<PathBuf>> {
     let mut listed = listed_dirs(commands);
     listed.extend(other.iter().filter_map(|o| o.dir.split('/').next().map(String::from)));
     let mut out = Vec::new();
-    for e in std::fs::read_dir(target).into_iter().flatten().flatten() {
+    for e in std::fs::read_dir(target)? {
+        let e = e?;
         let name = e.file_name().to_string_lossy().into_owned();
-        if listed.contains(&name) || !e.file_type().is_ok_and(|t| t.is_dir()) {
+        if listed.contains(&name) || !e.file_type()?.is_dir() {
             continue;
         }
-        if now.duration_since(newest_write(&e.path())).is_ok_and(|age| age >= UNLISTED_AGE) {
+        if now.duration_since(newest_write(&e.path())?).is_ok_and(|age| age >= UNLISTED_AGE) {
             out.push(e.path());
         }
     }
     out.sort();
-    out
-}
-
-/// The bytes of the files under `dir` (symbolic links are not followed).
-fn size_of(dir: &Path) -> u64 {
-    let mut n = 0;
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        match e.file_type() {
-            Ok(t) if t.is_dir() => n += size_of(&e.path()),
-            Ok(t) if t.is_file() => n += e.metadata().map(|m| m.len()).unwrap_or(0),
-            _ => {}
-        }
-    }
-    n
-}
-
-/// The cargo adapter for `target`: removes the entries that the `sweep` list does not need. The folder must be
-/// named `target` and have a `Cargo.toml` next to it. A unit that is not fresh, a busy build lock or any other
-/// failure skips the folder. A busy lock skips only its profile folder: the others are already swept.
-pub fn prune(host: &dyn Host, target: &Path) -> Outcome {
-    let named = target.file_name().is_some_and(|n| n == "target");
-    let Some(root) = target.parent().filter(|r| named && r.join("Cargo.toml").is_file()) else {
-        return skip("cargo needs a folder named target next to Cargo.toml");
-    };
-    prune_in(host, root, target).unwrap_or_else(|e| skip(format!("{e:#}")))
+    Ok(out)
 }
 
 /// The cargo adapter (`layr-adapter`): `target` next to `Cargo.toml`.
 pub struct Cargo;
 
+const TOOL_SELECTORS: &[&str] = &["RUSTUP_TOOLCHAIN", "RUSTUP_HOME", "CARGO_HOME"];
+
+pub static SPEC: Spec = Spec {
+    name: "cargo",
+    folder: "target",
+    beside: "Cargo.toml",
+    unless_beside: &[],
+    import_beside: "Cargo.toml",
+    bin_dirs: &[".cargo/bin", "/opt/homebrew/opt/rustup/bin"],
+    locks: &[".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"],
+    portable: true,
+    key_env: KEY_ENV,
+    key_env_like: |name| name == "CARGO_BUILD_RUSTFLAGS" || target_rustflags(name),
+    probes: &[
+        Probe { program: "rustc", args: &["-vV"], env: TOOL_SELECTORS, key: true },
+        // The writer of the formats that relocation and the sweep read; not part of the key.
+        Probe { program: "cargo", args: &["-V"], env: TOOL_SELECTORS, key: false },
+    ],
+    gates: &[
+        Gate { op: Op::Relocate, program: "cargo", from: [1, 100, 0], until: None, except: &[] },
+        Gate { op: Op::Sweep, program: "cargo", from: [1, 100, 0], until: None, except: &[] },
+    ],
+    recipe: None,
+};
+
+/// The permit to sweep what a cargo build of the project at `root` with `env` lists as live, before its private layout
+/// is read: `cargo -V` run as that build runs. That cargo is the reader of the profile folders, and its listing names
+/// all they keep; another writer's entries are not in it.
+pub fn sweep_permit<'a>(
+    host: &dyn Host,
+    root: &Path,
+    env: impl IntoIterator<Item = &'a (String, String)>,
+) -> std::result::Result<Permit, Problem> {
+    let version = host_cargo(host).and_then(|mut c| {
+        c.arg("-V").current_dir(root).envs(env.into_iter().map(|(k, v)| (k, v)));
+        Ok(run(&mut c, Some(host.deadline()))?)
+    });
+    let tools = version.ok().and_then(|out| ToolVersion::of("cargo", &String::from_utf8_lossy(&out)));
+    let tools: Tools = tools.map(|v| ("cargo".to_owned(), v)).into_iter().collect();
+    gate(&SPEC, Op::Sweep, &tools, &tools)
+}
+
 impl CacheAdapter for Cargo {
-    fn name(&self) -> &'static str {
-        "cargo"
+    fn spec(&self) -> &'static Spec {
+        &SPEC
     }
 
-    fn detects(&self, folder: &Path) -> bool {
-        folder.file_name().is_some_and(|n| n == "target") && folder.parent().is_some_and(|r| r.join("Cargo.toml").is_file())
-    }
-
-    fn prune(&self, host: &dyn Host, folder: &Path) -> Outcome {
-        prune(host, folder)
-    }
-
-    fn warm(&self, host: &dyn Host, folder: &Path) -> Result<(), String> {
-        warm(host, folder).map_err(|e| format!("{e:#}"))
-    }
-
-    fn key_env(&self) -> &'static [&'static str] {
-        KEY_ENV
-    }
-
-    fn pinned_env(&self, folder: &Path) -> Vec<(String, String)> {
+    fn pins(&self, folder: &Path) -> Vec<(String, String)> {
         folder.parent().map(pinned_env).unwrap_or_default()
     }
 
-    fn toolchain_command(&self) -> Option<Toolchain> {
-        // rustup takes the toolchain from these files (or its default); `rustc -vV` names the exact build.
-        Some(Toolchain { program: "rustc", args: &["-vV"], files: &["rust-toolchain.toml", "rust-toolchain"] })
+    fn warm(&self, host: &dyn Host, folder: &Path, _tools: &Tools) -> Outcome {
+        warm(host, folder)
     }
 
-    fn unit_of(&self, path: &str) -> Option<String> {
-        unit_of(path)
-    }
-
-    fn relocated(&self, folder: &Path, at: &Path) -> Result<usize, String> {
-        crate::relocate::relocate(folder, at).map_err(|e| format!("{e:#}"))
-    }
-
-    fn relocation_note(&self, folder: &Path) -> Option<String> {
-        let old = crate::relocate::foreign_registry(folder)?;
-        Some(format!(
-            "built with the cargo registry at {}, which this machine does not have: cargo builds every registry crate \
-             again. Use one CARGO_HOME path on every machine (docs/cache-overlays.md)",
-            old.display()
-        ))
-    }
-}
-
-/// The identity of a Cargo unit, shared by its fingerprint and outputs in either supported layout.
-pub fn unit_of(path: &str) -> Option<String> {
-    let unit = layout::Layout::path_unit(path)?;
-    Some(format!("{}/{}", unit.profile, unit.hash))
-}
-
-/// Builds the `sweep` commands of the project into `target`, with the project env. It may fetch crates (a merged
-/// change can add a dependency). A failed build leaves `target` consistent: cargo writes each output whole. Every
-/// command runs, also after one fails: a crate that does not compile leaves only the units of that command cold,
-/// not the other profiles and target folders. The error names each failed command.
-pub fn warm(host: &dyn Host, target: &Path) -> Result<()> {
-    let named = target.file_name().is_some_and(|n| n == "target");
-    let Some(root) = target.parent().filter(|r| named && r.join("Cargo.toml").is_file()) else {
-        bail!("cargo needs a folder named target next to Cargo.toml");
-    };
-    let cfg = settings(host, root)?;
-    if !cfg.listed {
-        bail!("no `sweep` list under [workspace.metadata.layr-retest] in Cargo.toml");
-    }
-    let mut failed = Vec::new();
-    for args in &cfg.commands {
-        let mut c = host_cargo(host)?;
-        c.args(keep_going(args)).current_dir(root).env("CARGO_TARGET_DIR", target).envs(cfg.env.iter().map(|(k, v)| (k, v)));
-        // The color again after the project's env: the parsers of later steps read plain text.
-        c.env("CARGO_TERM_COLOR", "never");
-        if let Err(e) = run(&mut c, Some(host.deadline())) {
-            failed.push(format!("cargo {}: {e:#}", args.join(" ")));
+    fn inspect(&self, host: &dyn Host, project: &Path, folders: &[&Path]) -> Inspection {
+        Inspection {
+            findings: inspect(host, || doctor::check(host, project, folders)).unwrap_or_default(),
+            store: inspect(host, || doctor::store(host, project)).flatten(),
         }
     }
-    for other in &cfg.other_dirs {
-        let mut c = host_cargo(host)?;
-        c.args(keep_going(&other.args))
-            .current_dir(root)
-            .env("CARGO_TARGET_DIR", target.join(&other.dir))
-            .envs(cfg.env.iter().chain(other.env.iter()).map(|(k, v)| (k, v)));
-        c.env("CARGO_TERM_COLOR", "never");
-        if let Err(e) = run(&mut c, Some(host.deadline())) {
-            failed.push(format!("cargo {} (target/{}): {e:#}", other.args.join(" "), other.dir));
+
+    fn relocate(&self, permit: &Permit, folder: &Path, at: &Path) -> std::result::Result<Relocated, Problem> {
+        permit.check(&SPEC, Op::Relocate)?;
+        // A refusal keeps its cause (`cargo.foreign-generated-output`).
+        relocate::relocate(folder, at)
+            .map_err(|e| e.downcast().unwrap_or_else(|e| Problem::new(Cause::RelocationFailed, format!("{e:#}"))))
+    }
+}
+
+/// Builds the `sweep` commands of the project into `target`, with the project env, then removes the output that
+/// they no longer need (docs/cache-overlays.md, section 19). It may fetch crates (a merged change can add a
+/// dependency). A failed build leaves `target` consistent: cargo writes each output whole, so nothing is to be put
+/// back. Every command runs, also after one fails: a crate that does not compile leaves only the units of that command
+/// cold, not the other profiles and target folders. The problem names each failed command. Only when every command
+/// succeeded and wrote cargo's messages do those messages name the live set, and the rest of each profile folder they
+/// name goes, with the old unlisted folders (issue #195); otherwise nothing is removed and the outcome says why. A busy
+/// lock skips only its profile folder.
+pub fn warm(host: &dyn Host, target: &Path) -> Outcome {
+    let not_built = |cause, detail: String| Outcome::failed(cause, detail, Restore::NotNeeded);
+    let Some(root) = SPEC.root(target) else {
+        return not_built(Cause::NotConfigured, "cargo needs a folder named target next to Cargo.toml".into());
+    };
+    let cfg = match settings(host, root) {
+        Ok(cfg) if cfg.listed && !(cfg.commands.is_empty() && cfg.other_dirs.is_empty()) => cfg,
+        Ok(_) => {
+            let detail = "no command in a `sweep` list under [workspace.metadata.layr-retest] in Cargo.toml";
+            return not_built(Cause::NotConfigured, detail.into());
+        }
+        Err(e) => return not_built(cause_of(&e, Cause::BuildFailed), format!("{e:#}")),
+    };
+    let builds = cfg.commands.iter().map(|args| (target.to_path_buf(), args, &[][..], format!("cargo {}", args.join(" "))));
+    let others = cfg.other_dirs.iter().map(|o| {
+        (target.join(&o.dir), &o.args, o.env.as_slice(), format!("cargo {} (target/{})", o.args.join(" "), o.dir))
+    });
+    // The failed commands, and whether each of them stopped at the deadline.
+    let (mut failed, mut timed_out) = (Vec::new(), true);
+    // The live set of each profile folder; the first reason why there is none. The permit of each environment's cargo
+    // comes before its private layout is read; one that is refused removes nothing.
+    let mut live: std::result::Result<sweep::Plans, Problem> = Ok(sweep::Plans::new());
+    let mut permit = None;
+    for (dir, args, extra, shown) in builds.chain(others) {
+        let (args, json) = with_messages(&keep_going(args));
+        let ran = host_cargo(host).and_then(|mut c| {
+            c.args(&args).current_dir(root).env("CARGO_TARGET_DIR", &dir).envs(cfg.env.iter().chain(extra).map(|(k, v)| (k, v)));
+            // The color again after the project's env: the parsers of later steps read plain text.
+            c.env("CARGO_TERM_COLOR", "never");
+            Ok(run(&mut c, Some(host.deadline()))?)
+        });
+        let out = match ran {
+            Ok(out) => out,
+            Err(e) => {
+                timed_out &= cause_of(&e, Cause::BuildFailed) == Cause::TimedOut;
+                failed.push(format!("{shown}: {e:#}"));
+                continue;
+            }
+        };
+        if live.is_ok() {
+            match sweep_permit(host, root, cfg.env.iter().chain(extra)) {
+                Ok(admitted) => permit = Some(admitted),
+                Err(problem) => live = Err(problem),
+            }
+        }
+        // Every line must be a known, complete message of a build that succeeded.
+        let plans = match json {
+            _ if live.is_err() => continue,
+            true => build_plans(&dir, &out),
+            false => Err(anyhow!("it writes no build messages")),
+        };
+        match (plans, &mut live) {
+            (Ok(plans), Ok(all)) => sweep::merge(all, plans),
+            (Err(e), Ok(_)) => live = Err(Problem::new(Cause::NoBuildMessages, format!("{shown}: {e:#}"))),
+            _ => {}
         }
     }
     if !failed.is_empty() {
-        bail!("{}", failed.join("\n"));
+        let cause = if timed_out { Cause::TimedOut } else { Cause::BuildFailed };
+        return Outcome::failed(cause, failed.join("\n"), Restore::NotNeeded);
     }
-    Ok(())
+    // Without a complete live set nothing goes, the old unlisted folders neither.
+    let (live, permit) = match (live, permit) {
+        (Ok(live), Some(permit)) if !live.is_empty() => (live, permit),
+        (Err(problem), _) => return Outcome::Skipped { problem },
+        _ => return Outcome::Skipped { problem: Problem::new(Cause::NoBuildMessages, "the build messages name no unit") },
+    };
+    // The folders that no listed command makes have no live set: an old one goes (issue #195), unless it holds a profile
+    // that the build named (a target of cargo's configuration). Planned before the first removal, as the profiles are.
+    let unlisted = match stale_unlisted_but(target, &cfg.commands, &cfg.other_dirs, std::time::SystemTime::now()) {
+        Ok(unlisted) => unlisted.into_iter().filter(|dir| sweep::holds_no_profile(&live, &[], dir)).collect::<Vec<_>>(),
+        Err(e) => {
+            return Outcome::Skipped { problem: Problem::new(Cause::NoBuildMessages, format!("{}: {e}", target.display())) }
+        }
+    };
+    let mut done = match sweep_plans(&permit, &live, &[], false) {
+        Ok(done) => done,
+        Err(problem) => return Outcome::Skipped { problem },
+    };
+    // Every profile folder busy: nothing was swept, and the unlisted folders wait too.
+    if done.busy == live.len() && done.failed == 0 {
+        return Outcome::Skipped { problem: Problem::new(Cause::LockUnavailable, "no profile folder has a free lock") };
+    }
+    let gone = sweep::remove_all(&unlisted, false);
+    (done.freed, done.failed) = (done.freed + gone.freed, done.failed + gone.failed);
+    let problem = match (done.failed, done.busy) {
+        (0, 0) => return Outcome::Done { freed: done.freed },
+        (0, busy) => Problem::new(Cause::LockUnavailable, format!("{busy} profile folder(s) not swept (no free lock)")),
+        (n, _) => Problem::new(Cause::RemoveFailed, format!("{n} entries could not be removed")),
+    };
+    Outcome::Partial { freed: done.freed, problem }
+}
+
+/// The arguments of a warm command with cargo's JSON messages on stdout (`--message-format
+/// json-render-diagnostics`, so the diagnostics stay text), and whether the command writes them: `build`, `check`,
+/// `clippy`, `test` and `bench` do. Other commands (such as `nextest list`) take their arguments as they are.
+fn with_messages(args: &[String]) -> (Vec<String>, bool) {
+    let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let build = matches!(args.first().map(String::as_str), Some("build" | "check" | "clippy" | "test" | "bench"));
+    // A command that names a format itself keeps it; the validator of the messages decides whether they name the build.
+    let mut out = args.to_vec();
+    if build && !args[..at].iter().any(|a| a.starts_with("--message-format")) {
+        out.insert(at, "--message-format=json-render-diagnostics".to_string());
+    }
+    (out, build)
 }
 
 /// The arguments of a warm command: `build`, `check`, `clippy` and `doc` get `--keep-going`, so a crate that
@@ -1095,77 +1238,21 @@ fn keep_going(args: &[String]) -> Vec<String> {
     out
 }
 
-fn prune_in(host: &dyn Host, root: &Path, target: &Path) -> Result<Outcome> {
-    let cfg = settings(host, root)?;
-    if !cfg.listed {
-        return Ok(skip("no `sweep` list under [workspace.metadata.layr-retest] in Cargo.toml"));
-    }
-    if !built(target) && !cfg.other_dirs.iter().any(|other| built(&target.join(&other.dir))) {
-        return Ok(skip("target has no build output"));
-    }
-    // The listings must not reach the network: a unit whose crate is not in the cargo cache fails the listing.
-    let mut env = cfg.env;
-    env.push(("CARGO_NET_OFFLINE".to_string(), "true".to_string()));
-    // Each profile folder is pruned on its own: a stale command of one profile keeps only that folder.
-    let mut ready = Vec::new();
-    let mut kept = Vec::new();
-    for (profile, _, listed) in live_by_profile(host, root, target, &env, &cfg.commands)? {
-        match listed {
-            Listed::Fresh(live) => {
-                ready.push((profile, live));
-            }
-            Listed::NotFresh(why) => {
-                // A registry source at another path is another CARGO_HOME: name the one that the listing used.
-                let home = match why.contains("the path to the source changed") {
-                    true => format!("; the listing used CARGO_HOME {}", cargo_home(&env).display()),
-                    false => String::new(),
-                };
-                kept.push(format!("{profile}: a unit is not fresh ({why}{home})"))
-            }
-            Listed::Busy(holder) => kept.push(format!("{profile}: build lock busy (holder: {holder})")),
+#[cfg(test)]
+mod profile_tests {
+    #[test]
+    fn profile_flags_and_bench_choose_the_right_folder() {
+        for (args, expected) in [
+            (&["bench"][..], "release"),
+            (&["build", "-r"], "release"),
+            (&["build", "-qr"], "release"),
+            (&["bench", "--profile=dev"], "debug"),
+            (&["test", "--", "-r"], "debug"),
+        ] {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).into()).collect();
+            assert_eq!(super::profile_of(&args), expected);
         }
     }
-    // A folder of an `OtherDir` entry has the live set of its own command and env. A folder that a test never
-    // built has nothing to prune.
-    for other in &cfg.other_dirs {
-        let dir = target.join(&other.dir);
-        if !built(&dir) {
-            continue;
-        }
-        let mut own = env.clone();
-        own.extend(other.env.iter().cloned());
-        for (profile, _, listed) in live_by_profile(host, root, &dir, &own, std::slice::from_ref(&other.args))? {
-            match listed {
-                Listed::Fresh(live) => {
-                    ready.push((format!("{}/{profile}", other.dir), live));
-                }
-                Listed::NotFresh(why) => kept.push(format!("{}/{profile}: a unit is not fresh ({why})", other.dir)),
-                Listed::Busy(holder) => kept.push(format!("{}/{profile}: build lock busy (holder: {holder})", other.dir)),
-            }
-        }
-    }
-    // Complete every listing before removing output: a later listing error must leave the target intact.
-    let mut freed = 0;
-    let mut fresh = 0;
-    for (profile, live) in ready {
-        let (n, busy) = sweep_plans(&live, false)?;
-        fresh += usize::from(!live.is_empty() && busy < live.len());
-        if busy > 0 {
-            kept.push(format!("{profile}: build lock busy during sweep"));
-        }
-        freed += n;
-    }
-    if fresh == 0 {
-        return Ok(skip(format!("no profile folder is fresh: {}; run the standard build first", kept.join("; "))));
-    }
-    // The folders that no listed command makes have no live set: an old one goes (issue #195).
-    for dir in stale_unlisted_but(target, &cfg.commands, &cfg.other_dirs, std::time::SystemTime::now()) {
-        let n = size_of(&dir);
-        if std::fs::remove_dir_all(&dir).is_ok() {
-            freed += n;
-        }
-    }
-    Ok(Outcome::Pruned { freed })
 }
 
 #[cfg(test)]
@@ -1204,20 +1291,7 @@ mod unlock_tests {
 
 #[cfg(test)]
 mod pinned_env_tests {
-    use super::{pinned_env, unit_of};
-
-    #[test]
-    fn the_files_of_one_unit_have_one_unit() {
-        let u = Some("target/debug/0123456789abcdef".to_string());
-        assert_eq!(unit_of("target/debug/deps/libfoo-0123456789abcdef.rlib"), u);
-        assert_eq!(unit_of("target/debug/deps/libfoo-0123456789abcdef.rmeta"), u);
-        assert_eq!(unit_of("target/debug/deps/foo-0123456789abcdef.d"), u);
-        assert_eq!(unit_of("target/debug/deps/foo-0123456789abcdef"), u);
-        assert_eq!(unit_of("target/debug/.fingerprint/foo-0123456789abcdef/lib-foo.json"), u);
-        assert_eq!(unit_of("target/debug/deps/foo-0123456789abcdee.d"), Some("target/debug/0123456789abcdee".into()));
-        assert_eq!(unit_of("node_modules/x/build/index.js"), None);
-        assert_eq!(unit_of("target/debug/foo"), None);
-    }
+    use super::pinned_env;
 
     #[test]
     fn the_table_of_this_os_applies_over_the_plain_values() {
@@ -1313,8 +1387,8 @@ mod other_dir_tests {
         std::fs::create_dir_all(target.join("provider-contract-compile/debug")).unwrap();
         std::fs::create_dir_all(target.join("old-unlisted")).unwrap();
         let later = std::time::SystemTime::now() + UNLISTED_AGE * 2;
-        let stale = stale_unlisted_but(&target, &[], &other, later);
-        assert_eq!(stale, vec![target.join("old-unlisted")]);
+        let stale = stale_unlisted_but(&target, &[], &other, later).ok();
+        assert_eq!(stale, Some(vec![target.join("old-unlisted")]));
         std::fs::remove_dir_all(&target).unwrap();
     }
 }

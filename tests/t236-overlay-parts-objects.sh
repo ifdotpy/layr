@@ -33,7 +33,7 @@ p1=$(part_of "$(l rev-parse head)")
 no "the state names a part" test -z "$p1"
 ok "the overlay has an object store" test -f "$P/meta/overlays/$G/meta/objects/config.json"
 ok "the part is a state of that object store" test -f "$P/meta/overlays/$G/meta/objects/states/$p1"
-no "the first part already retired its native copy" test -d "$P/meta/overlays/$G/states/$p1"
+ok "the first part keeps its native copy: it is the head of its overlay line" test -d "$P/meta/overlays/$G/states/$p1"
 first=$(objects_bytes)
 
 echo unchanged >> notes.txt
@@ -52,9 +52,10 @@ if [ -n "$p2" ] && [ "$p2" != "$p1" ]; then
 fi
 ok "a part of the same build adds under 100 KB" test $(( second - first )) -lt 100
 
-# The native copy of a build-output part goes once its objects are durable (docs/overlays.md section 1a, slice 7).
+# The native copy of a build-output part goes once its objects are durable, except the head of an overlay line
+# (docs/overlays.md section 1a, slice 7).
 cur=${p2:-$p1}
-no "the part of the head has no native copy" test -d "$P/meta/overlays/$G/states/$cur"
+ok "the part of the head keeps its native copy" test -d "$P/meta/overlays/$G/states/$cur"
 ok "its objects are in the overlay store" test -f "$P/meta/overlays/$G/meta/objects/states/$cur"
 
 # history=last dropped the first part; gc gives its objects back.

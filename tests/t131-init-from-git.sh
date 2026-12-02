@@ -57,7 +57,7 @@ eq "an unpushed local branch resolves" "$(git -C $B/co.before-layr rev-parse wip
 no "target output without provenance is reset" test -e rs/target/debug/x
 no "node_modules without provenance is reset" test -e web/node_modules/dep/index.js
 eq "the original unknown cache remains in the backup" built "$(cat "$B/co.before-layr/rs/target/debug/x")"
-mkdir -p rs/target/debug
+mkdir -p rs/target/debug/.fingerprint
 echo rebuilt > rs/target/debug/x
 l save --overlays -q
 before=$(l rev-parse head)

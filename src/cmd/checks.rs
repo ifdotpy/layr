@@ -1113,7 +1113,7 @@ fn copy_cache_folders(repo: &Repo, dir: &std::path::Path, private: &std::path::P
 /// leaves the check result as it is.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn save_back(ctx: &Ctx, repo: &Repo, line: &str, state: &str, dir: &std::path::Path, at: &std::path::Path) {
-    match save_back_caches_at(ctx, repo, line, state, dir, at) {
+    match save_back_caches_at(ctx, repo, line, state, dir, at, false) {
         Ok((_, saved)) if saved.is_empty() => {
             eprintln!("layr checks: caches of {state} not saved: the check left no cache folder")
         }
@@ -1154,7 +1154,7 @@ type SavedCaches = (String, Vec<(String, String, String)>);
 /// caches (folder, overlay, cache state). Empty when `dir` has no cache folder.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn save_back_caches(ctx: &Ctx, repo: &Repo, line: &str, state: &str, dir: &std::path::Path) -> Result<SavedCaches> {
-    save_back_caches_at(ctx, repo, line, state, dir, dir)
+    save_back_caches_at(ctx, repo, line, state, dir, dir, true)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1165,6 +1165,7 @@ fn save_back_caches_at(
     state: &str,
     dir: &std::path::Path,
     at: &std::path::Path,
+    probe_host: bool,
 ) -> Result<SavedCaches> {
     // The cache folders of the copy. A check that started cold made its folder as a plain folder (no cache
     // could warm it): it becomes a cache first, as in `save --overlays`, so the first build of a platform is saved.
@@ -1197,7 +1198,7 @@ fn save_back_caches_at(
     // The source times of this copy go with its build output (docs/cache-overlays.md, section 20). The
     // `.layr-times` that came with the cache names the sources of an older build: a line that takes this
     // cache would give a changed source an older time than the new build output, and the tool would skip it.
-    crate::source_times::record(dir, &folders, (ctx.caller.uid, gid))?;
+    let recorded = crate::source_times::record(dir, &folders, (ctx.caller.uid, gid))?;
     let _lock = repo.p.lock_maintenance()?;
     let checks_line = match repo.p.db.line_by_name(&name)? {
         Some(l) => l,
@@ -1210,7 +1211,8 @@ fn save_back_caches_at(
     }
     // The persistent recipient keeps its original head/view; classify the actual build instead.
     let build = build_context(repo, state, ctx.caller.uid);
-    let saved = repo.save_cache_overlays_in(&_lock, ctx, &checks_line, &build, dir, at, &folders, true, state)?;
+    let saved =
+        repo.save_cache_overlays_in(&_lock, ctx, &checks_line, &build, dir, at, &folders, true, state, probe_host, &recorded)?;
     Ok((name, saved))
 }
 

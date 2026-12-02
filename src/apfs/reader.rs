@@ -21,6 +21,14 @@ impl ApfsTree {
         }
         Ok(())
     }
+    /// The regular file at `path`, read-tracked and visible in this tree (`open_file`, `file_clone`).
+    fn open_native(&self, path: &RelPath) -> layr_fs_core::Result<fs::File> {
+        note_read(&self.path, [path.utf8()?]);
+        if !self.visible(&RelDir::Path(path.clone()))? {
+            return Err(FsError::Invalid("APFS file absent"));
+        }
+        self.directory.open_native_file(path)
+    }
     fn nested(path: &Path) -> layr_fs_core::Result<bool> {
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_dir() => {}
@@ -133,11 +141,12 @@ impl TreeRead for ApfsTree {
         self.directory.entries(dir, visit)
     }
     fn open_file(&self, path: &RelPath) -> layr_fs_core::Result<Box<dyn ReadSeek + '_>> {
-        note_read(&self.path, [path.utf8()?]);
-        if !self.visible(&RelDir::Path(path.clone()))? {
-            return Err(FsError::Invalid("APFS file absent"));
-        }
-        self.directory.open_file(path)
+        Ok(Box::new(self.open_native(path)?))
+    }
+    /// The file itself, as `open_file` opens it: an object write or a copy clones it (the clone's seal goes first).
+    fn file_clone(&self, path: &RelPath) -> layr_fs_core::Result<Option<layr_fs_core::FileClone>> {
+        let file = self.open_native(path)?;
+        Ok(Some(layr_fs_core::FileClone { file, check: Box::new(|_| Ok(())), prepare: Some(crate::sys::apfs_unseal_fd) }))
     }
     fn read_link(&self, path: &RelPath) -> layr_fs_core::Result<Vec<u8>> {
         note_read(&self.path, [path.utf8()?]);

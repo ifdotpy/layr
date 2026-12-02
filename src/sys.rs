@@ -800,11 +800,21 @@ struct DedupeArgs {
     reserved3: u32,
 }
 
+/// What `FIDEDUPERANGE` did with one range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(any(target_os = "macos", feature = "overlayfs"), allow(dead_code))]
+pub enum Dedupe {
+    /// The bytes were equal: `dst` now maps this many bytes of `src`'s extents.
+    Same(u64),
+    /// The bytes differ: nothing changed.
+    Differs,
+}
+
 /// Share a byte range of `src` with `dst` when the kernel finds the bytes equal (FIDEDUPERANGE).
 /// The kernel compares inside, so a write to either file during the call cannot lose data.
-/// Returns the bytes shared: 0 when the ranges differ. `dst` is open for writing.
+/// `dst` is open for writing.
 #[cfg_attr(any(target_os = "macos", feature = "overlayfs"), allow(dead_code))]
-pub fn dedupe_range(src: &impl AsFd, src_off: u64, len: u64, dst: &impl AsFd, dst_off: u64) -> io::Result<u64> {
+pub fn dedupe_range(src: &impl AsFd, src_off: u64, len: u64, dst: &impl AsFd, dst_off: u64) -> io::Result<Dedupe> {
     let mut a = DedupeArgs {
         src_offset: src_off,
         src_length: len,
@@ -819,9 +829,9 @@ pub fn dedupe_range(src: &impl AsFd, src_off: u64, len: u64, dst: &impl AsFd, ds
     };
     ioctl_ptr(src.as_fd(), FIDEDUPERANGE, &mut a)?;
     match a.status {
-        0 => Ok(a.bytes_deduped),
+        0 => Ok(Dedupe::Same(a.bytes_deduped)),
         e if e < 0 => Err(io::Error::from_raw_os_error(-e)),
-        _ => Ok(0),
+        _ => Ok(Dedupe::Differs),
     }
 }
 
@@ -838,6 +848,7 @@ pub mod fiemap {
     const FIEMAP_EXTENT_DELALLOC: u32 = 0x4;
     const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x200;
     const FIEMAP_EXTENT_SHARED: u32 = 0x2000;
+    const FIEMAP_EXTENT_ENCODED: u32 = 0x8;
 
     /// `struct fiemap_extent`.
     #[repr(C)]
@@ -941,6 +952,8 @@ pub mod fiemap {
         pub addr: Option<u64>,
         pub len: u64,
         pub shared: bool,
+        /// Compressed or otherwise encoded: `len` is the logical length, not the bytes on disk.
+        pub encoded: bool,
     }
 
     /// The extents of an open file: physical address, length, and whether another file or snapshot
@@ -957,6 +970,7 @@ pub mod fiemap {
             addr: (e.flags & FIEMAP_UNSTABLE == 0 && e.physical != 0).then_some(e.physical),
             len: e.length,
             shared: e.flags & FIEMAP_EXTENT_SHARED != 0,
+            encoded: e.flags & FIEMAP_EXTENT_ENCODED != 0,
         }
     }
 
@@ -979,7 +993,7 @@ pub mod fiemap {
             };
             assert_eq!(key(&[&[shared], &[last]]), Some(vec![(0, 8192, 4096), (4096, 16384, 4096)]));
             assert_eq!(key(&[&[extent(0, 0, 0)]]), Some(vec![(0, 0, 4096)]));
-            const ENCODED: u32 = 0x8;
+            const ENCODED: u32 = FIEMAP_EXTENT_ENCODED;
             for flags in [FIEMAP_EXTENT_DATA_INLINE, ENCODED, FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_LAST] {
                 let other = extent(4096, 16384, flags);
                 assert_eq!(key(&[&[shared, other]]), None, "flags {flags:#x}");
@@ -1007,6 +1021,8 @@ pub mod fiemap {
                     raw.flags
                 );
             }
+            assert!(mapped(&extent(0, 8192, FIEMAP_EXTENT_ENCODED)).encoded);
+            assert!(!mapped(&extent(0, 8192, FIEMAP_EXTENT_SHARED)).encoded);
         }
 
         /// A file of `blocks` blocks of incompressible data, each after a hole wider than any

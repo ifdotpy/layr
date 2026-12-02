@@ -16,21 +16,6 @@ use anyhow::Result;
 /// Merge `theirs` into `ours` with `base`. Returns the new state (snapshot written, no record)
 /// and the merge outcome.
 #[allow(clippy::too_many_arguments)]
-pub fn merge_states(
-    ctx: &Ctx,
-    repo: &Repo,
-    line: &Line,
-    base: &str,
-    ours: &str,
-    theirs: &str,
-    theirs_label: &str,
-    parents: Vec<String>,
-    message: &str,
-) -> Result<(StateRec, merge::Outcome)> {
-    merge_states_with_commands(ctx, repo, line, base, ours, theirs, theirs_label, parents, message, true, None)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn merge_states_with_commands(
     ctx: &Ctx,
     repo: &Repo,
@@ -162,7 +147,7 @@ pub(crate) fn trial_conflicts(ctx: &Ctx, repo: &Repo, line: &Line, theirs: &str)
 
 /// A merge computed before the store lock: the states are immutable, so their merge
 /// needs no lock. Copying and merging the trees took minutes under the lock in a large project,
-/// and every other command of the project waited. Under the lock `merge_states` takes this
+/// and every other command of the project waited. Under the lock `merge_states_with_commands` takes this
 /// result when the line, its head and the source did not move; else it merges again.
 struct PreparedMerge {
     line: String,
@@ -205,10 +190,10 @@ struct PreparedStep {
 }
 
 /// The prepared merges of a chain under the lock: each step hands its result to
-/// `merge_states` when it is the next one; the first step that is not drops the rest.
+/// `merge_states_with_commands` when it is the next one; the first step that is not drops the rest.
 type Steps = std::iter::Peekable<std::vec::IntoIter<PreparedStep>>;
 
-/// Give `merge_states` the prepared merge of (`base`, `theirs`) over `ours` when it is the next
+/// Give `merge_states_with_commands` the prepared merge of (`base`, `theirs`) over `ours` when it is the next
 /// one of `steps`. Its conflicts get the real state of `ours`.
 fn hand_over(steps: &mut Steps, line: &Line, base: &str, ours: &str, theirs: &str, label: &str) -> Result<Option<PreparedMerge>> {
     match steps.next_if(|s| s.base == base && s.theirs == theirs && s.label == label) {
@@ -446,7 +431,7 @@ fn plan_overlays(
             if rule.is_some() {
                 require_clean_inputs(&o, &[&base])?;
             }
-            let (st, out) = merge_states(
+            let (st, out) = merge_states_with_commands(
                 ctx,
                 &o,
                 &write_line,
@@ -456,6 +441,8 @@ fn plan_overlays(
                 label,
                 vec![ours_s.clone(), tl.state.clone()],
                 message,
+                true,
+                None,
             )?;
             m.conflicts += out.conflicts.len();
             m.messages.extend(out.messages.iter().map(|x| format!("overlay {}: {x}", tl.overlay)));
@@ -745,7 +732,6 @@ fn finish_merge(
     ctx: &Ctx,
     repo: &Repo,
     line: &Line,
-    guard: &crate::store::LineLeaseSet,
     commit: MergeCommit,
     local: &std::collections::BTreeSet<String>,
     data: serde_json::Value,
@@ -757,7 +743,7 @@ fn finish_merge(
     };
     // Save preparation can restore caches, so even it waits for conflict validation.
     let working =
-        repo.save_working(ctx, line, guard, if queue.is_some() { "before a queued merge" } else { "before a layr command" });
+        repo.save_working(ctx, line, leases, if queue.is_some() { "before a queued merge" } else { "before a layr command" });
     let (_commit, working) = match working {
         Ok(w) => w,
         Err(e) => {
@@ -968,7 +954,8 @@ fn check_approvals(
             ),
         ));
     }
-    if let Some((pattern, who)) = missing_owner(repo, rule, head, theirs, &subjects)? {
+    let approves = |owner: &_| Ok(!counted_approvers(repo, owner, head, theirs, &subjects)?.is_empty());
+    if let Some((pattern, who)) = missing_owner(repo, rule, head, theirs, approves)? {
         let from: Vec<String> = who.iter().map(|k| crate::access::show_principal(k)).collect();
         return Err(exit(
             1,
@@ -1102,24 +1089,9 @@ fn check_creator_approvals(
     if creator_approvers(repo, project, policy, rule, head, theirs, &subjects)?.len() < rule.approvals as usize {
         anyhow::bail!("not enough approvals of the source state");
     }
-    if !rule.owners.is_empty() {
-        let base = repo.merge_base(&repo.source_id(head)?, &repo.source_id(theirs)?)?.unwrap_or_else(|| head.to_owned());
-        let changed = changes::file_changes(&repo.state_src(&base)?, &repo.state_src(theirs)?)?;
-        let paths: Vec<_> =
-            changed.iter().flat_map(|c| [Some(c.path().as_str()), c.old_path().map(String::as_str)]).flatten().collect();
-        for (pattern, principals) in rule.owners_for(paths.iter().copied()) {
-            let mut approved = false;
-            for principal in principals {
-                let owner = crate::access::Rule { approvers: vec![principal], ..rule.clone() };
-                if !creator_approvers(repo, project, policy, &owner, head, theirs, &subjects)?.is_empty() {
-                    approved = true;
-                    break;
-                }
-            }
-            if !approved {
-                anyhow::bail!("missing owner approval for {pattern}");
-            }
-        }
+    let approves = |owner: &_| Ok(!creator_approvers(repo, project, policy, owner, head, theirs, &subjects)?.is_empty());
+    if let Some((pattern, _)) = missing_owner(repo, rule, head, theirs, approves)? {
+        anyhow::bail!("missing owner approval for {pattern}");
     }
     Ok(())
 }
@@ -1263,13 +1235,13 @@ fn counted_approvers(
 }
 
 /// The first owner group (`Rule::owners`) whose paths the change of `theirs` touches (since its merge base with
-/// `head`) and that has no approval by one of its principals.
+/// `head`) and that has no approval by one of its principals (`approves`).
 fn missing_owner(
     repo: &Repo,
     rule: &crate::access::Rule,
     head: &str,
     theirs: &str,
-    subjects: &[String],
+    approves: impl Fn(&crate::access::Rule) -> Result<bool>,
 ) -> Result<Option<(String, Vec<String>)>> {
     if rule.owners.is_empty() {
         return Ok(None);
@@ -1281,8 +1253,7 @@ fn missing_owner(
     for (pattern, who) in rule.owners_for(paths.iter().copied()) {
         let mut met = false;
         for principal in &who {
-            let owner = crate::access::Rule { approvers: vec![principal.clone()], ..rule.clone() };
-            if !counted_approvers(repo, &owner, head, theirs, subjects)?.is_empty() {
+            if approves(&crate::access::Rule { approvers: vec![principal.clone()], ..rule.clone() })? {
                 met = true;
                 break;
             }
@@ -1311,8 +1282,9 @@ pub(crate) fn merge_met_rule(repo: &Repo, rule: &crate::access::Rule, before: &s
         return Ok(true);
     }
     let subjects = approval_subjects(repo, rule, theirs, None)?;
+    let approves = |owner: &_| Ok(!counted_approvers(repo, owner, before, theirs, &subjects)?.is_empty());
     Ok(counted_approvers(repo, rule, before, theirs, &subjects)?.len() as u32 >= rule.approvals
-        && missing_owner(repo, rule, before, theirs, &subjects)?.is_none())
+        && missing_owner(repo, rule, before, theirs, approves)?.is_none())
 }
 
 /// Run the checks of a merge on the candidate state. Callers run it without the line lock
@@ -1335,6 +1307,21 @@ fn run_line_checks(
         }
         let privileged = privileged.as_deref().unwrap_or_default();
         let argv = layr_model::protection::check_argv(command);
+        let run = || -> Result<()> {
+            let code = super::admin::run_check(ctx, repo, candidate, &argv, command, quiet)?;
+            if code != 0 {
+                return Err(exit(
+                    1,
+                    format!(
+                        "error: check '{name}' failed (exit {code}) on {}, the state '{}' would take; the line stays at {}",
+                        ids::short(candidate),
+                        line.name,
+                        ids::short(head)
+                    ),
+                ));
+            }
+            Ok(())
+        };
         // A check with platforms (`checks.platforms`) needs a passing run on each of them: a run of this machine
         // counts for its own platform only, and another platform waits for its runner.
         let wants: Vec<String> = super::checks::platforms_of(&settled.platforms, name).into_iter().flatten().collect();
@@ -1365,18 +1352,7 @@ fn run_line_checks(
                         line.name
                     ))));
                 }
-                let code = super::admin::run_check(ctx, repo, candidate, &argv, command, quiet)?;
-                if code != 0 {
-                    return Err(exit(
-                        1,
-                        format!(
-                            "error: check '{name}' failed (exit {code}) on {}, the state '{}' would take; the line stays at {}",
-                            ids::short(candidate),
-                            line.name,
-                            ids::short(head)
-                        ),
-                    ));
-                }
+                run()?;
             }
             continue;
         }
@@ -1389,18 +1365,7 @@ fn run_line_checks(
         if super::attest::check_passed(repo, candidate, command)? {
             continue;
         }
-        let code = super::admin::run_check(ctx, repo, candidate, &argv, command, quiet)?;
-        if code != 0 {
-            return Err(exit(
-                1,
-                format!(
-                    "error: check '{name}' failed (exit {code}) on {}, the state '{}' would take; the line stays at {}",
-                    ids::short(candidate),
-                    line.name,
-                    ids::short(head)
-                ),
-            ));
-        }
+        run()?;
     }
     if let Some(q) = queue.filter(|q| q.run_probes) {
         let outcome = crate::probes::queue_run(ctx, repo, head, candidate)?;
@@ -1534,19 +1499,20 @@ pub fn merge(ctx: &Ctx, args: &[String]) -> Result<i32> {
     let code = merge_rev(ctx, &h.repo, &line, &rev, &a);
     h.repo.discard_prepared();
     let code = code?;
-    // The caches of a merged line go with it, taken and saved as the follow pass does (docs/cache-overlays.md,
-    // section 5). They are regenerable: a failure is reported and never undoes the merge.
+    // The caches of a merged line go with it: each folder takes the line's cache whole or keeps its own
+    // (docs/cache-overlays.md, section 5). They are regenerable: a failure is reported and never undoes the merge. A
+    // folder that keeps its install while a file that the install reads changed is named (`install_required`).
+    let mut folders = Vec::new();
     if let Some(theirs) = h.repo.p.db.line_by_name(&rev)? {
         let r = (|| -> Result<()> {
             let theirs = h.repo.localize(theirs)?;
-            // A plain fetch takes only the records of a cache overlay: the caches of the line come now.
-            crate::store_remote::fetch_caches_on_demand(ctx, &h.repo, &theirs.head, Some(&theirs), a.has("-q"));
             let now = h.repo.line(&line.id)?;
-            let (taken, refused) = h.repo.take_follow_caches(ctx, &now, vec![theirs], Some(&before), false)?;
+            let (taken, refused) = h.repo.take_follow_caches(ctx, &now, vec![theirs], Some(&before), false, &[])?;
+            folders.extend(
+                taken.iter().filter(|(_, how)| matches!(how, crate::cache_overlay::Pulled::Taken(..))).map(|(f, _)| f.clone()),
+            );
             if !a.has("-q") {
-                for (p, id) in &taken {
-                    outln!(ctx, "Merged cache {p}: {}", ids::short(id));
-                }
+                print_pulled(ctx, &taken);
                 if let (true, Some(reason)) = (taken.is_empty(), refused) {
                     outln!(ctx, "Caches of '{rev}' not merged: {reason}");
                 }
@@ -1574,6 +1540,7 @@ pub fn merge(ctx: &Ctx, args: &[String]) -> Result<i32> {
             }
         }
     }
+    h.repo.install_required(&line.id, &folders);
     Ok(code)
 }
 
@@ -1586,9 +1553,6 @@ fn caches_only(ctx: &Ctx, repo: &Repo, line: &Line, rev: &str, quiet: bool) -> R
     repo.hold(repo.pin(&[&theirs.head, &line.head])?);
     // No head moves, so the reviewed-state rule of a protected line does not apply.
     repo.authorize_line(ctx, line, crate::repo::LineOp::Merge { expect: true, hint: None })?;
-    // A plain fetch takes only the records of a cache overlay: the caches of the line come now from the store remote,
-    // before the lock.
-    crate::store_remote::fetch_caches_on_demand(ctx, repo, &theirs.head, Some(&theirs), quiet);
     let lock = repo.p.lock_maintenance()?;
     let line = repo.line(&line.id)?;
     if let Some(rule) = repo.policy().rule_for(&line.name) {
@@ -1600,20 +1564,29 @@ fn caches_only(ctx: &Ctx, repo: &Repo, line: &Line, rev: &str, quiet: bool) -> R
             return Err(exit(1, format!("error: caches of '{rev}' refused: {reason}")));
         }
     }
-    // The copies of build output take minutes: they hold only the lock of each cache overlay.
+    // The copies of build output take minutes: they hold only the lock of each cache overlay, after the cache build
+    // lock and the line lock (the line's head stays while the folders change).
     drop(lock);
+    let _build = repo.cache_build_lock(&line)?;
+    let _line = repo.line_lock(&line)?;
     let none = std::collections::BTreeSet::new();
-    let taken = repo.pull_caches(ctx, &line, &crate::cache_overlay::Source::Line(&theirs), &none)?;
-    let folders: Vec<String> = taken.iter().map(|(f, _)| f.clone()).collect();
-    if let Err(e) = crate::source_times::apply(&repo.working(&line), &folders) {
-        eprintln!("warning: source file times of the caches not set: {e:#}");
-    }
-    for (p, id) in &taken {
-        if !quiet {
-            outln!(ctx, "Merged cache {p}: {}", ids::short(id));
-        }
+    let pulled = repo.pull_caches(ctx, &line, &crate::cache_overlay::Source::Line(&theirs), &none)?;
+    repo.apply_source_times(ctx, &line, &pulled);
+    if !quiet {
+        print_pulled(ctx, &pulled);
     }
     Ok(0)
+}
+
+/// One line per folder: `Took cache <folder>: <state>`, or `Kept cache <folder>` when the folder kept its own output.
+fn print_pulled(ctx: &Ctx, pulled: &[(String, crate::cache_overlay::Pulled)]) {
+    for (folder, p) in pulled {
+        match p {
+            crate::cache_overlay::Pulled::Taken(id, _) => outln!(ctx, "Took cache {folder}: {}", ids::short(id)),
+            crate::cache_overlay::Pulled::Kept => outln!(ctx, "Kept cache {folder}: it holds output of its own"),
+            crate::cache_overlay::Pulled::Current | crate::cache_overlay::Pulled::Refused(_) => {}
+        }
+    }
 }
 
 /// The squash-safe check of a protected target: for each cache of the source, the changes from
@@ -1938,6 +1911,8 @@ pub fn merge_queued(
         merge_rev_inner(ctx, repo, line, &entry.state, &args, Some(&queue))
     })();
     repo.discard_prepared();
+    // A landed entry's installs that its changes left (`install_required`); a candidate lands nothing.
+    repo.install_required(&line.id, &[]);
     (result, queue.probes.into_inner())
 }
 
@@ -2068,6 +2043,13 @@ fn merge_rev_inner(
         platforms: repo.p.config_value("checks.platforms")?.unwrap_or_else(|| serde_json::json!({})),
         rev: queue.is_none().then(|| rev.to_string()),
     };
+    // Each result takes the line lease that the unlocked checks gave back.
+    let land = |held: Option<&crate::store::LineLeaseSet>, commit, local: &_, data| -> Result<Vec<changes::EntryChange>> {
+        let leases = held.ok_or_else(|| anyhow::anyhow!("missing line lease"))?;
+        let changes = finish_merge(leases, ctx, repo, line, commit, local, data, queue, &settled)?;
+        crate::cache_overlay::landed(&line.id, &changes);
+        Ok(changes)
+    };
     let head = line.head.clone();
     let label = theirs_line.as_ref().map(|l| l.name.clone()).unwrap_or_else(|| rev.to_string());
     let message = a.get("-m").map(|s| s.to_string()).unwrap_or_else(|| {
@@ -2105,17 +2087,11 @@ fn merge_rev_inner(
             if queue.is_some_and(|q| q.run_probes || q.checked_only) {
                 checks_unlocked(ctx, repo, line, &head, &head, &settled, true, queue, &mut held)?;
             }
-            finish_merge(
-                held.as_ref().ok_or_else(|| anyhow::anyhow!("missing line lease"))?,
-                ctx,
-                repo,
-                line,
-                held.as_ref().expect("merge line lock"),
+            land(
+                held.as_ref(),
                 commit,
                 &std::collections::BTreeSet::new(),
                 serde_json::json!({"theirs":theirs,"up_to_date":true}),
-                queue,
-                &settled,
             )?;
         } else {
             let (_commit, _) = repo.save_working(ctx, line, held.as_ref().expect("merge line lock"), "before a layr command")?;
@@ -2175,38 +2151,22 @@ fn merge_rev_inner(
             return Ok(0);
         }
         // Only the overlays changed: the shared set stays.
-        finish_merge(
-            held.as_ref().ok_or_else(|| anyhow::anyhow!("missing line lease"))?,
-            ctx,
-            repo,
-            line,
-            held.as_ref().expect("merge line lock"),
-            commit,
-            &local,
-            serde_json::json!({"theirs": theirs, "overlays_only": true}),
-            queue,
-            &settled,
-        )?;
+        land(held.as_ref(), commit, &local, serde_json::json!({"theirs": theirs, "overlays_only": true}))?;
         report(ctx);
         return Ok(if overlay_conflicts > 0 { 1 } else { 0 });
     }
+    // A result passes its path checks before the approvals of its source.
+    let approve = |result: &str| -> Result<()> {
+        check_paths(ctx, repo, line, rule.as_ref(), &head, result)?;
+        let checked = queue.is_some_and(|q| q.checked_only);
+        queue_approvals(ctx, repo, line, rule.as_ref(), &head, &theirs, checked, queue.map(|q| q.entry), None)
+    };
     let ff = repo.is_ancestor(&head, &theirs)?;
     let run_probes = queue.is_some_and(|q| q.run_probes);
     if ff && !a.has("--no-ff") && !a.has("--squash") {
         let commit =
             MergeCommit::new(repo, MergeCandidate { head: theirs.clone(), states: vec![], overlays: ovl }, rule.is_some())?;
-        check_paths(ctx, repo, line, rule.as_ref(), &head, &theirs)?;
-        queue_approvals(
-            ctx,
-            repo,
-            line,
-            rule.as_ref(),
-            &head,
-            &theirs,
-            queue.is_some_and(|q| q.checked_only),
-            queue.map(|q| q.entry),
-            None,
-        )?;
+        approve(&theirs)?;
         if queue.is_some_and(|q| q.candidate_only) {
             commit.candidate().discard(repo);
             return Err(anyhow::Error::from(CandidateReady(theirs.clone())));
@@ -2215,18 +2175,7 @@ fn merge_rev_inner(
         if !checks.is_empty() || run_probes {
             local = checks_unlocked(ctx, repo, line, &head, &theirs, &settled, quiet, queue, &mut held)?;
         }
-        finish_merge(
-            held.as_ref().ok_or_else(|| anyhow::anyhow!("missing line lease"))?,
-            ctx,
-            repo,
-            line,
-            held.as_ref().expect("merge line lock"),
-            commit,
-            &local,
-            serde_json::json!({"theirs": theirs, "fast_forward": true}),
-            queue,
-            &settled,
-        )?;
+        land(held.as_ref(), commit, &local, serde_json::json!({"theirs": theirs, "fast_forward": true}))?;
         if !quiet {
             outln!(ctx, "Updating {}..{}\nFast-forward", ids::short(&head), ids::short(&theirs));
             print_stat(ctx, repo, &head, &theirs)?;
@@ -2258,35 +2207,18 @@ fn merge_rev_inner(
         if let Some(sid) = recorded_candidate(ctx, repo, line, &head, &theirs, a.has("--squash"), &message, safe_only)? {
             let commit =
                 MergeCommit::new(repo, MergeCandidate { head: sid.clone(), states: vec![], overlays: ovl }, rule.is_some())?;
-            check_paths(ctx, repo, line, rule.as_ref(), &head, &sid)?;
-            queue_approvals(
-                ctx,
-                repo,
-                line,
-                rule.as_ref(),
-                &head,
-                &theirs,
-                queue.is_some_and(|q| q.checked_only),
-                queue.map(|q| q.entry),
-                None,
-            )?;
+            approve(&sid)?;
             if queue.is_some_and(|q| q.candidate_only) {
                 commit.candidate().discard(repo);
                 return Err(anyhow::Error::from(CandidateReady(sid)));
             }
             verify_candidate(queue, &sid)?;
             local = checks_unlocked(ctx, repo, line, &head, &sid, &settled, quiet, queue, &mut held)?;
-            finish_merge(
-                held.as_ref().ok_or_else(|| anyhow::anyhow!("missing line lease"))?,
-                ctx,
-                repo,
-                line,
-                held.as_ref().expect("merge line lock"),
+            land(
+                held.as_ref(),
                 commit,
                 &local,
                 serde_json::json!({"theirs": theirs, "base": base, "squash": a.has("--squash"), "conflicts": 0, "candidate": sid}),
-                queue,
-                &settled,
             )?;
             report(ctx);
             return Ok(0);
@@ -2327,19 +2259,7 @@ fn merge_rev_inner(
     let candidate = MergeCandidate { head: sid.clone(), states: vec![state], overlays: ovl };
     // A rewritten source can lack approvals and conflict with an earlier version already merged.
     // Keep the approval diagnostic first; neither refusal may record the proposed result.
-    if let Err(e) = check_paths(ctx, repo, line, rule.as_ref(), &head, &sid).and_then(|_| {
-        queue_approvals(
-            ctx,
-            repo,
-            line,
-            rule.as_ref(),
-            &head,
-            &theirs,
-            queue.is_some_and(|q| q.checked_only),
-            queue.map(|q| q.entry),
-            None,
-        )
-    }) {
+    if let Err(e) = approve(&sid) {
         candidate.discard(repo);
         return Err(e);
     }
@@ -2379,17 +2299,11 @@ fn merge_rev_inner(
         }
         local = checks_unlocked(ctx, repo, line, &head, &sid, &settled, quiet, queue, &mut held)?;
     }
-    finish_merge(
-        held.as_ref().ok_or_else(|| anyhow::anyhow!("missing line lease"))?,
-        ctx,
-        repo,
-        line,
-        held.as_ref().expect("merge line lock"),
+    land(
+        held.as_ref(),
         commit,
         &local,
         serde_json::json!({"theirs": theirs, "base": base, "squash": a.has("--squash"), "conflicts": nconf}),
-        queue,
-        &settled,
     )?;
     for m in &out.messages {
         outln!(ctx, "{m}");
@@ -2536,12 +2450,9 @@ fn pick(ctx: &Ctx, args: &[String], revert: bool) -> Result<i32> {
             )?;
             line = repo.line(&line.id)?;
             if !revert && n == 0 {
-                let taken =
+                let pulled =
                     repo.pull_caches(ctx, &line, &crate::cache_overlay::Source::State(&p), &std::collections::BTreeSet::new())?;
-                let folders = taken.iter().map(|(folder, _)| folder.clone()).collect::<Vec<_>>();
-                if let Err(error) = crate::source_times::apply(&repo.working(&line), &folders) {
-                    eprintln!("warning: source file times of the caches not set: {error:#}");
-                }
+                repo.apply_source_times(ctx, &line, &pulled);
             }
             for m in &out.messages {
                 outln!(ctx, "{m}");
@@ -2923,6 +2834,7 @@ mod tests {
             tree: None,
             times: None,
             cache_key_parts: Default::default(),
+            cache_tools: Default::default(),
             parts: Default::default(),
         };
         let base = state(StateKind::Commit, vec![]);

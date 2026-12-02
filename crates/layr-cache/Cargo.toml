@@ -13,8 +13,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 layr-adapter = { path = "../layr-adapter" }
+libc = "0.2"
+memchr = "2"
 serde_json = "1"
 toml = "0.8"
-
-[dev-dependencies]
-rustix = { version = "1", features = ["fs"] }

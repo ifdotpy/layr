@@ -306,7 +306,7 @@ impl Db {
     /// COMMIT, and a failure or a crash rolls the whole rebuild back. With `only_older`, nothing
     /// is reset when another process already rebuilt it; replay receives AlreadyCurrent.
     fn rebuild_rows<T>(&self, only_older: bool, replay: impl FnOnce(RebuildAction) -> Result<T>) -> Result<T> {
-        let version: i64 = self.conn.prepare_cached("PRAGMA user_version")?.query_row([], |r| r.get(0))?;
+        let version: i64 = self.one("PRAGMA user_version", [], |r| r.get(0))?;
         if only_older && version >= SCHEMA_VERSION {
             if version > SCHEMA_VERSION {
                 anyhow::bail!("written by a newer layr (schema {version})");
@@ -389,39 +389,57 @@ impl Db {
         }
     }
 
+    /// Statements are prepared once per connection: a replay runs them for every record, and
+    /// preparing each one again was most of the time.
+    fn exec(&self, sql: &str, p: impl rusqlite::Params) -> rusqlite::Result<usize> {
+        self.conn.prepare_cached(sql)?.execute(p)
+    }
+
+    fn one<T>(
+        &self,
+        sql: &str,
+        p: impl rusqlite::Params,
+        f: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        self.conn.prepare_cached(sql)?.query_row(p, f)
+    }
+
+    /// Every row of a cached query, in its order; the first row error is returned.
+    fn rows<T>(
+        &self,
+        sql: &str,
+        p: impl rusqlite::Params,
+        f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<Vec<T>> {
+        self.conn.prepare_cached(sql)?.query_map(p, f)?.collect()
+    }
+
     /// Insert a stored record line. Returns false if the record exists already.
     fn insert_record(&self, rec: &Record, line: &str) -> Result<bool> {
-        let n = self
-            .conn
-            .prepare_cached(
-                "INSERT OR IGNORE INTO records(id, machine, seq, time, op, actor_uid, raw) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            )?
-            .execute(params![rec.id, rec.machine, rec.seq as i64, rec.time, rec.op, rec.actor.uid as i64, line])?;
+        let n = self.exec(
+            "INSERT OR IGNORE INTO records(id, machine, seq, time, op, actor_uid, raw) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![rec.id, rec.machine, rec.seq as i64, rec.time, rec.op, rec.actor.uid as i64, line],
+        )?;
         Ok(n > 0)
     }
 
     pub fn last_seq(&self, machine: &str) -> Result<u64> {
-        let v: Option<i64> = self
-            .conn
-            .prepare_cached("SELECT MAX(seq) FROM records WHERE machine=?1")?
-            .query_row(params![machine], |r| r.get(0))?;
+        let v: Option<i64> = self.one("SELECT MAX(seq) FROM records WHERE machine=?1", params![machine], |r| r.get(0))?;
         Ok(v.unwrap_or(0) as u64)
     }
 
     /// Stored lines of one machine after a sequence number, in order.
     pub fn lines_after(&self, machine: &str, seq: u64) -> Result<Vec<String>> {
-        let mut st = self.conn.prepare_cached("SELECT raw FROM records WHERE machine=?1 AND seq>?2 ORDER BY seq")?;
-        let v = st.query_map(params![machine, seq as i64], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows("SELECT raw FROM records WHERE machine=?1 AND seq>?2 ORDER BY seq", params![machine, seq as i64], |r| {
+            r.get::<_, String>(0)
+        })?)
     }
 
     pub fn record_line(&self, machine: &str, seq: u64) -> Result<Option<String>> {
         #[cfg(test)]
         RECORD_READS.with(|count| count.set(count.get() + 1));
         Ok(self
-            .conn
-            .prepare_cached("SELECT raw FROM records WHERE machine=?1 AND seq=?2")?
-            .query_row(params![machine, seq as i64], |r| r.get(0))
+            .one("SELECT raw FROM records WHERE machine=?1 AND seq=?2", params![machine, seq as i64], |r| r.get(0))
             .optional()?)
     }
 
@@ -436,36 +454,27 @@ impl Db {
     }
 
     pub fn record_machines(&self) -> Result<Vec<String>> {
-        let mut st = self.conn.prepare_cached("SELECT DISTINCT machine FROM records ORDER BY machine")?;
-        let v = st.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows("SELECT DISTINCT machine FROM records ORDER BY machine", [], |r| r.get::<_, String>(0))?)
     }
 
     /// Each machine's chain as stored: its smallest and largest sequence number, its number of rows and its row 1.
     pub fn chains(&self) -> Result<Vec<Chain>> {
-        let mut st = self.conn.prepare_cached(
+        Ok(self.rows(
             "SELECT machine, MIN(seq), MAX(seq), COUNT(*), (SELECT raw FROM records f WHERE f.machine=c.machine AND f.seq=1) FROM records c GROUP BY machine",
-        )?;
-        let v = st
-            .query_map([], |r| Ok(Chain { min: r.get(1)?, max: r.get(2)?, count: r.get(3)?, first: r.get(4)? }))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+            [],
+            |r| Ok(Chain { min: r.get(1)?, max: r.get(2)?, count: r.get(3)?, first: r.get(4)? }),
+        )?)
     }
 
     /// The number of records and the newest row. Records are only added, so an equal mark means
     /// no record came in: everything derived from the records is unchanged.
     pub fn records_mark(&self) -> Result<(i64, i64)> {
-        Ok(self
-            .conn
-            .prepare_cached("SELECT count(*), coalesce(max(rowid), 0) FROM records")?
-            .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?)
+        Ok(self.one("SELECT count(*), coalesce(max(rowid), 0) FROM records", [], |r| Ok((r.get(0)?, r.get(1)?)))?)
     }
 
     /// All stored lines in apply order.
     pub fn all_lines(&self) -> Result<Vec<String>> {
-        let mut st = self.conn.prepare_cached("SELECT raw FROM records ORDER BY time, machine, seq")?;
-        let v = st.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows("SELECT raw FROM records ORDER BY time, machine, seq", [], |r| r.get::<_, String>(0))?)
     }
 
     /// Update the derived tables for one record. Runs inside the caller's transaction.
@@ -479,50 +488,45 @@ impl Db {
     /// machines are kept under `<key>@<machine>`.
     /// Derive database rows without releasing effects from a transaction that may roll back.
     fn derive_rows(&self, rec: &Record, state_present: &dyn Fn(&str) -> bool, local: &str) -> Result<()> {
-        let tx = &self.conn;
         let ord = crate::db::owners::record_ord(rec);
         let foreign = rec.machine != local;
         for s in &rec.states {
             // A state id names one state forever: a second record with the same id is refused
             // (the import checks this before; here it is a guard).
-            let exists: bool =
-                tx.prepare_cached("SELECT COUNT(*) FROM states WHERE id=?1")?.query_row(params![s.id], |r| r.get::<_, i64>(0))?
-                    > 0;
+            let exists: bool = self.one("SELECT COUNT(*) FROM states WHERE id=?1", params![s.id], |r| r.get::<_, i64>(0))? > 0;
             if exists {
                 anyhow::bail!("state {} is named by two records", s.id);
             }
             let present = state_present(&s.id);
-            tx.prepare_cached(
+            self.exec(
                 "INSERT INTO states(id, display, kind, line, time, rec, present, machine) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-            )?
-            .execute(params![
-                s.id,
-                ids::display(&s.id),
-                kind_str(s.kind),
-                s.line,
-                s.time,
-                serde_json::to_string(s)?,
-                present as i64,
-                rec.machine
-            ])?;
+                params![
+                    s.id,
+                    ids::display(&s.id),
+                    kind_str(s.kind),
+                    s.line,
+                    s.time,
+                    serde_json::to_string(s)?,
+                    present as i64,
+                    rec.machine
+                ],
+            )?;
             // A migration record can arrive first, or sort before its source due to clock skew.
-            let mappings: Vec<String> = tx
-                .prepare_cached(
-                    "SELECT raw FROM records WHERE op='state.tree' AND json_type(raw, '$.r.data.states.' || ?1)='object'",
-                )?
-                .query_map(params![s.id], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
+            let mappings: Vec<String> = self.rows(
+                "SELECT raw FROM records WHERE op='state.tree' AND json_type(raw, '$.r.data.states.' || ?1)='object'",
+                params![s.id],
+                |row| row.get(0),
+            )?;
             for raw in mappings {
                 let envelope: serde_json::Value = serde_json::from_str(&raw)?;
                 self.apply_state_trees(&serde_json::from_value(envelope["r"].clone())?)?;
             }
             // A `state.parts` record of `layr overlay migrate-parts` can arrive first too.
-            let parts: Vec<String> = tx
-                .prepare_cached(
-                    "SELECT raw FROM records WHERE op='state.parts' AND json_type(raw, '$.r.data.states.' || ?1)='object'",
-                )?
-                .query_map(params![s.id], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
+            let parts: Vec<String> = self.rows(
+                "SELECT raw FROM records WHERE op='state.parts' AND json_type(raw, '$.r.data.states.' || ?1)='object'",
+                params![s.id],
+                |row| row.get(0),
+            )?;
             for raw in parts {
                 let envelope: serde_json::Value = serde_json::from_str(&raw)?;
                 self.apply_state_parts(&serde_json::from_value::<Record>(envelope["r"].clone())?.data)?;
@@ -533,8 +537,7 @@ impl Db {
                 }
             }
             for (i, p) in s.parents.iter().enumerate() {
-                tx.prepare_cached("INSERT OR IGNORE INTO parents(state, parent, ord) VALUES(?1,?2,?3)")?
-                    .execute(params![s.id, p, i as i64])?;
+                self.exec("INSERT OR IGNORE INTO parents(state, parent, ord) VALUES(?1,?2,?3)", params![s.id, p, i as i64])?;
             }
             // Owners may name the state before its record arrives: it holds its parents now.
             self.owners_state_made(&s.id)?;
@@ -545,112 +548,108 @@ impl Db {
                 if self.state(&a.head)?.map(|s| s.kind.auxiliary()).unwrap_or(false) {
                     anyhow::bail!("line head cannot be a cache or derived state");
                 }
-                tx.prepare_cached(
+                self.exec(
                     "INSERT INTO line_heads(line, machine, head, time, ord) VALUES(?1,?2,?3,?4,?5)
                      ON CONFLICT(line, machine) DO UPDATE SET head=?3, time=?4, ord=?5 WHERE excluded.ord > line_heads.ord",
-                )?
-                .execute(params![id, rec.machine, a.head, rec.time, ord])?;
+                    params![id, rec.machine, a.head, rec.time, ord],
+                )?;
             }
             let row_machine: Option<String> =
-                tx.prepare_cached("SELECT machine FROM lines WHERE id=?1")?.query_row(params![id], |r| r.get(0)).optional()?;
+                self.one("SELECT machine FROM lines WHERE id=?1", params![id], |r| r.get(0)).optional()?;
             if foreign && row_machine.as_deref() == Some(local) {
                 continue;
             }
             match ch.after() {
                 Some(a) => {
-                    tx.prepare_cached(
+                    self.exec(
                         "INSERT INTO lines(id, name, owner, machine, head, deleted, time, ord) VALUES(?1,?2,?3,?4,?5,0,?6,?7)
                          ON CONFLICT(id) DO UPDATE SET name=?2, owner=?3, machine=?4, head=?5, deleted=0, time=?6, ord=?7
                          WHERE excluded.ord > lines.ord OR (lines.machine <> ?4 AND ?4 = ?8)",
-                    )?
-                    .execute(params![
-                        id,
-                        a.name,
-                        a.owner as i64,
-                        a.machine,
-                        a.head,
-                        rec.time,
-                        ord,
-                        local
-                    ])?;
+                        params![id, a.name, a.owner as i64, a.machine, a.head, rec.time, ord, local],
+                    )?;
                 }
                 None => {
-                    tx.prepare_cached(
+                    self.exec(
                         "INSERT INTO lines(id, name, owner, machine, head, deleted, time, ord) VALUES(?1,'',0,?3,'',1,?2,?4)
                          ON CONFLICT(id) DO UPDATE SET deleted=1, time=?2, ord=?4 WHERE excluded.ord > lines.ord",
-                    )?
-                    .execute(params![id, rec.time, rec.machine, ord])?;
+                        params![id, rec.time, rec.machine, ord],
+                    )?;
                 }
             }
         }
         if let Some(value) = rec.data.get("queue_change") {
             let change: QueueChange = serde_json::from_value(value.clone())?;
-            tx.prepare_cached(
+            self.exec(
                 "INSERT INTO queue_entries(id,rec,deleted,ord) VALUES(?1,?2,?3,?4)
                 ON CONFLICT(id) DO UPDATE SET rec=?2,deleted=?3,ord=?4 WHERE excluded.ord>queue_entries.ord",
-            )?
-            .execute(params![
-                change.id,
-                change.after.as_ref().map(serde_json::to_string).transpose()?,
-                change.after.is_none() as i64,
-                ord
-            ])?;
+                params![
+                    change.id,
+                    change.after.as_ref().map(serde_json::to_string).transpose()?,
+                    change.after.is_none() as i64,
+                    ord
+                ],
+            )?;
         }
         self.derive_attestation(rec, !foreign)?;
         if !foreign {
             if let Some(a) = rec.data.get("attestation") {
                 if a["kind"] == "revoke" {
                     for id in rec.data["revokes"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
-                        tx.prepare_cached("UPDATE approvals SET withdrawn=1 WHERE id=?1 AND (uid=?2 OR ?2=0)")?
-                            .execute(params![id, rec.actor.uid as i64])?;
+                        self.exec(
+                            "UPDATE approvals SET withdrawn=1 WHERE id=?1 AND (uid=?2 OR ?2=0)",
+                            params![id, rec.actor.uid as i64],
+                        )?;
                     }
                 }
                 if a["kind"] == "approval"
                     && rec.data.get("declassify").is_none()
                     && !a["signer"].as_str().is_some_and(|s| s.starts_with("person:"))
                 {
-                    tx.prepare_cached("INSERT OR IGNORE INTO approvals(id,state,uid,time) VALUES(?1,?2,?3,?4)")?
-                        .execute(params![rec.id, a["subject"]["id"].as_str(), rec.actor.uid as i64, rec.time])?;
+                    self.exec(
+                        "INSERT OR IGNORE INTO approvals(id,state,uid,time) VALUES(?1,?2,?3,?4)",
+                        params![rec.id, a["subject"]["id"].as_str(), rec.actor.uid as i64, rec.time],
+                    )?;
                 }
             }
         }
         if let Some(v) = rec.data.get("ref_change") {
             let ch: RefChange = serde_json::from_value(v.clone())?;
-            tx.prepare_cached("INSERT OR IGNORE INTO ref_history(id,name,rec,ord) VALUES(?1,?2,?3,?4)")?.execute(params![
-                rec.id,
-                ch.name,
-                serde_json::to_string(&ch)?,
-                ord
-            ])?;
-            tx.prepare_cached(
+            self.exec(
+                "INSERT OR IGNORE INTO ref_history(id,name,rec,ord) VALUES(?1,?2,?3,?4)",
+                params![rec.id, ch.name, serde_json::to_string(&ch)?, ord],
+            )?;
+            self.exec(
                 "INSERT INTO refs(name,target,expires_at,deleted,ord) VALUES(?1,?2,?3,?4,?5)
                 ON CONFLICT(name) DO UPDATE SET target=?2,expires_at=?3,deleted=?4,ord=?5 WHERE excluded.ord > refs.ord",
-            )?
-            .execute(params![
-                ch.name,
-                ch.after.as_ref().map(|v| &v.target),
-                ch.after.as_ref().and_then(|v| v.expires_at),
-                ch.after.is_none() as i64,
-                ord
-            ])?;
+                params![
+                    ch.name,
+                    ch.after.as_ref().map(|v| &v.target),
+                    ch.after.as_ref().and_then(|v| v.expires_at),
+                    ch.after.is_none() as i64,
+                    ord
+                ],
+            )?;
         }
         let d = &rec.data;
         let s = |k: &str| d.get(k).and_then(|v| v.as_str()).map(|x| x.to_string());
         match rec.op.as_str() {
             "machine" => {
-                tx.prepare_cached("INSERT OR IGNORE INTO machines(id, name, public_key) VALUES(?1,?2,?3)")?.execute(params![
-                    rec.machine,
-                    s("name"),
-                    s("public_key")
-                ])?;
+                self.exec(
+                    "INSERT OR IGNORE INTO machines(id, name, public_key) VALUES(?1,?2,?3)",
+                    params![rec.machine, s("name"), s("public_key")],
+                )?;
                 if !foreign {
-                    tx.prepare_cached("INSERT OR IGNORE INTO trusted(machine, public_key, by) VALUES(?1,?2,?1)")?
-                        .execute(params![rec.machine, s("public_key")])?;
+                    self.exec(
+                        "INSERT OR IGNORE INTO trusted(machine, public_key, by) VALUES(?1,?2,?1)",
+                        params![rec.machine, s("public_key")],
+                    )?;
                 }
             }
             "machine.trust" => {
-                tx.prepare_cached("INSERT OR IGNORE INTO trusted(machine, public_key, by) VALUES(?1,?2,?3)")?
-                    .execute(params![s("machine"), s("public_key"), rec.machine])?;
+                self.exec(
+                    "INSERT OR IGNORE INTO trusted(machine, public_key, by) VALUES(?1,?2,?3)",
+                    params![s("machine"), s("public_key"), rec.machine],
+                )?;
             }
             "project"
             | "config"
@@ -663,81 +662,71 @@ impl Db {
                     for (k, v) in obj {
                         let key = if foreign && local_key(k) { format!("{k}@{}", rec.machine) } else { k.clone() };
                         let val = if v.is_null() { None } else { Some(v.to_string()) };
-                        tx.prepare_cached(
+                        self.exec(
                             "INSERT INTO config(key, value, ord) VALUES(?1,?2,?3)
                              ON CONFLICT(key) DO UPDATE SET value=?2, ord=?3 WHERE excluded.ord > config.ord",
-                        )?
-                        .execute(params![key, val, ord])?;
+                            params![key, val, ord],
+                        )?;
                     }
                 }
             }
             "tag" => {
-                tx.prepare_cached("INSERT INTO tags(name, state, message, time, deleted, ord) VALUES(?1,?2,?3,?4,0,?5)
-                     ON CONFLICT(name) DO UPDATE SET state=?2, message=?3, time=?4, deleted=0, ord=?5 WHERE excluded.ord > tags.ord")?.execute(
+                self.exec("INSERT INTO tags(name, state, message, time, deleted, ord) VALUES(?1,?2,?3,?4,0,?5)
+                     ON CONFLICT(name) DO UPDATE SET state=?2, message=?3, time=?4, deleted=0, ord=?5 WHERE excluded.ord > tags.ord",
                     params![s("name"), s("state"), s("message"), rec.time, ord],
                 )?;
             }
             "tag.delete" => {
-                tx.prepare_cached(
+                self.exec(
                     "INSERT INTO tags(name, state, message, time, deleted, ord) VALUES(?1,NULL,NULL,?2,1,?3)
                      ON CONFLICT(name) DO UPDATE SET deleted=1, time=?2, ord=?3 WHERE excluded.ord > tags.ord",
-                )?
-                .execute(params![s("name"), rec.time, ord])?;
+                    params![s("name"), rec.time, ord],
+                )?;
             }
             "remote.remove" => {
                 // The refs of the removed remote become tombstones (state NULL), so an older import
                 // record that arrives later cannot bring them back.
                 if let Some(remote) = s("remote") {
-                    tx.prepare_cached(
+                    self.exec(
                         "UPDATE remote_refs SET state=NULL, gcommit=NULL, time=?2, ord=?3
                          WHERE substr(name, 1, length(?1)+1)=?1||'/' AND ord < ?3",
-                    )?
-                    .execute(params![remote, rec.time, ord])?;
+                        params![remote, rec.time, ord],
+                    )?;
                 }
             }
             "import" | "remote.ref" => {
                 if let (Some(name), Some(st)) = (s("ref"), s("state")) {
-                    tx.prepare_cached("INSERT INTO remote_refs(name, state, gcommit, time, ord) VALUES(?1,?2,?3,?4,?5)
-                         ON CONFLICT(name) DO UPDATE SET state=?2, gcommit=?3, time=?4, ord=?5 WHERE excluded.ord > remote_refs.ord")?.execute(
+                    self.exec("INSERT INTO remote_refs(name, state, gcommit, time, ord) VALUES(?1,?2,?3,?4,?5)
+                         ON CONFLICT(name) DO UPDATE SET state=?2, gcommit=?3, time=?4, ord=?5 WHERE excluded.ord > remote_refs.ord",
                         params![name, st, s("commit"), rec.time, ord],
                     )?;
                 }
                 if let (Some(st), Some(c)) = (s("state"), s("commit")) {
-                    tx.prepare_cached("INSERT OR IGNORE INTO git_map(state, gcommit) VALUES(?1,?2)")?.execute(params![st, c])?;
+                    self.exec("INSERT OR IGNORE INTO git_map(state, gcommit) VALUES(?1,?2)", params![st, c])?;
                 }
             }
             "export" => {
-                tx.prepare_cached(
+                self.exec(
                     "INSERT INTO exports(id, state, remote, branch, gcommit, status, time, ord) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
                      ON CONFLICT(id) DO UPDATE SET state=?2, remote=?3, branch=?4, gcommit=?5, status=?6, time=?7, ord=?8
                      WHERE excluded.ord > exports.ord",
-                )?
-                .execute(params![
-                    s("export"),
-                    s("state"),
-                    s("remote"),
-                    s("branch"),
-                    s("commit"),
-                    s("status"),
-                    rec.time,
-                    ord
-                ])?;
+                    params![s("export"), s("state"), s("remote"), s("branch"), s("commit"), s("status"), rec.time, ord],
+                )?;
                 if let (Some(st), Some(c)) = (s("state"), s("commit")) {
-                    tx.prepare_cached("INSERT OR IGNORE INTO git_map(state, gcommit) VALUES(?1,?2)")?.execute(params![st, c])?;
+                    self.exec("INSERT OR IGNORE INTO git_map(state, gcommit) VALUES(?1,?2)", params![st, c])?;
                 }
                 // The commits made for the ancestors of the exported state.
                 if let Some(m) = d.get("commits").and_then(|v| v.as_object()) {
                     for (st, c) in m {
                         if let Some(c) = c.as_str() {
-                            tx.prepare_cached("INSERT OR IGNORE INTO git_map(state, gcommit) VALUES(?1,?2)")?
-                                .execute(params![st, c])?;
+                            self.exec("INSERT OR IGNORE INTO git_map(state, gcommit) VALUES(?1,?2)", params![st, c])?;
                         }
                     }
                 }
                 if s("status").as_deref() == Some("pushed") {
                     if let (Some(r), Some(b), Some(st), Some(c)) = (s("remote"), s("branch"), s("state"), s("commit")) {
-                        tx.prepare_cached("INSERT INTO remote_refs(name, state, gcommit, time, ord) VALUES(?1,?2,?3,?4,?5)
-                             ON CONFLICT(name) DO UPDATE SET state=?2, gcommit=?3, time=?4, ord=?5 WHERE excluded.ord > remote_refs.ord")?.execute(
+                        self.exec("INSERT INTO remote_refs(name, state, gcommit, time, ord) VALUES(?1,?2,?3,?4,?5)
+                             ON CONFLICT(name) DO UPDATE SET state=?2, gcommit=?3, time=?4, ord=?5 WHERE excluded.ord > remote_refs.ord",
                             params![format!("{r}/{b}"), st, c, rec.time, ord],
                         )?;
                     }
@@ -747,7 +736,7 @@ impl Db {
                 if let Some(arr) = d.get("deleted").and_then(|v| v.as_array()) {
                     for id in arr.iter().filter_map(|v| v.as_str()) {
                         if !foreign && !state_present(id) {
-                            tx.prepare_cached("UPDATE states SET deleted=1, present=0 WHERE id=?1")?.execute(params![id])?;
+                            self.exec("UPDATE states SET deleted=1, present=0 WHERE id=?1", params![id])?;
                         }
                     }
                 }
@@ -757,9 +746,8 @@ impl Db {
                 // UUIDs, which a receiver checks). A record adds to the caches of the state and
                 // never drops one that an earlier record of the state gave it.
                 if let Some(st) = s("state") {
-                    let row: Option<(String, String)> = tx
-                        .prepare_cached("SELECT rec, machine FROM states WHERE id=?1")?
-                        .query_row(params![st], |r| Ok((r.get(0)?, r.get(1)?)))
+                    let row: Option<(String, String)> = self
+                        .one("SELECT rec, machine FROM states WHERE id=?1", params![st], |r| Ok((r.get(0)?, r.get(1)?)))
                         .optional()?;
                     if let Some((raw, machine)) = row {
                         if machine == rec.machine {
@@ -790,13 +778,13 @@ impl Db {
                             }
                             v["layer_by"] = serde_json::json!(rec.actor.uid);
                             v["layer_shared"] = serde_json::json!(d.get("shared").and_then(|x| x.as_bool()).unwrap_or(false));
-                            tx.prepare_cached("UPDATE states SET rec=?2 WHERE id=?1")?.execute(params![st, v.to_string()])?;
+                            self.exec("UPDATE states SET rec=?2 WHERE id=?1", params![st, v.to_string()])?;
                         }
                     }
                 }
             }
             "stash.drop" => {
-                tx.prepare_cached("UPDATE states SET dropped=1 WHERE id=?1")?.execute(params![s("state")])?;
+                self.exec("UPDATE states SET dropped=1 WHERE id=?1", params![s("state")])?;
             }
             layr_model::validation::STATE_TREE_OP => {
                 // The tree and times table of states in the object store (`layr migrate`). The state
@@ -804,21 +792,7 @@ impl Db {
                 // with the larger order key wins (`tree_ord` in the row), so the arrival order does
                 // not matter. A record that arrives before the record of its state has no effect
                 // until `layr reindex` replays both.
-                for (st, tree, times) in layr_model::validation::state_trees(d)? {
-                    let raw: Option<String> = tx
-                        .prepare_cached("SELECT rec FROM states WHERE id=?1")?
-                        .query_row(params![st], |r| r.get(0))
-                        .optional()?;
-                    let Some(raw) = raw else { continue };
-                    let mut v: serde_json::Value = serde_json::from_str(&raw)?;
-                    if v.get("tree_ord").and_then(|o| o.as_str()).is_some_and(|o| o >= ord.as_str()) {
-                        continue;
-                    }
-                    v["tree"] = serde_json::json!(tree);
-                    v["times"] = serde_json::json!(times);
-                    v["tree_ord"] = serde_json::json!(ord);
-                    tx.prepare_cached("UPDATE states SET rec=?2 WHERE id=?1")?.execute(params![st, v.to_string()])?;
-                }
+                self.apply_state_trees(rec)?;
             }
             layr_model::validation::STATE_PARTS_OP => {
                 // The parts of states saved before parts (docs/overlays.md, section 1a). The state
@@ -827,26 +801,16 @@ impl Db {
             }
             _ => {}
         }
-        // The overlays a line shows (`stack.<line id>`), from any record that changes them.
-        if let Some(st) = d.get("stack") {
-            if let (Some(line), Some(layers)) = (st.get("line").and_then(|v| v.as_str()), st.get("layers")) {
-                let key = if foreign { format!("stack.{line}@{}", rec.machine) } else { format!("stack.{line}") };
-                tx.prepare_cached(
+        // The overlays a line shows (`stack.<line id>`) and the overlays that its working folder shows
+        // (`view.<line id>`, slice 5), from any record that changes them.
+        for (field, list, prefix) in [("stack", "layers", "stack"), ("folder_view", "overlays", "view")] {
+            if let (Some(line), Some(value)) = (d[field]["line"].as_str(), d[field].get(list)) {
+                let key = if foreign { format!("{prefix}.{line}@{}", rec.machine) } else { format!("{prefix}.{line}") };
+                self.exec(
                     "INSERT INTO config(key, value, ord) VALUES(?1,?2,?3)
                      ON CONFLICT(key) DO UPDATE SET value=?2, ord=?3 WHERE excluded.ord > config.ord",
-                )?
-                .execute(params![key, layers.to_string(), ord])?;
-            }
-        }
-        // The overlays that the working folder of a line shows (`view.<line id>`, slice 5).
-        if let Some(v) = d.get("folder_view") {
-            if let (Some(line), Some(overlays)) = (v.get("line").and_then(|v| v.as_str()), v.get("overlays")) {
-                let key = if foreign { format!("view.{line}@{}", rec.machine) } else { format!("view.{line}") };
-                tx.prepare_cached(
-                    "INSERT INTO config(key, value, ord) VALUES(?1,?2,?3)
-                     ON CONFLICT(key) DO UPDATE SET value=?2, ord=?3 WHERE excluded.ord > config.ord",
-                )?
-                .execute(params![key, overlays.to_string(), ord])?;
+                    params![key, value.to_string(), ord],
+                )?;
             }
         }
         self.owners_after(rec, &ord, foreign)?;
@@ -856,29 +820,21 @@ impl Db {
     /// The subvolume UUID of a cache snapshot, from the signed save.caches record.
     #[cfg(test)]
     pub fn cache_uuid(&self, state: &str, name: &str) -> Result<Option<String>> {
-        let raw: Option<String> =
-            self.conn.prepare_cached("SELECT rec FROM states WHERE id=?1")?.query_row(params![state], |r| r.get(0)).optional()?;
+        let raw: Option<String> = self.one("SELECT rec FROM states WHERE id=?1", params![state], |r| r.get(0)).optional()?;
         Ok(raw
             .and_then(|r| serde_json::from_str::<serde_json::Value>(&r).ok())
             .and_then(|v| v["layer_uuids"][name].as_str().or_else(|| v["cache_uuids"][name].as_str()).map(|s| s.to_string())))
     }
 
     pub fn trusted(&self, machine: &str) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .prepare_cached("SELECT public_key FROM trusted WHERE machine=?1")?
-            .query_row(params![machine], |r| r.get(0))
-            .optional()?)
+        Ok(self.one("SELECT public_key FROM trusted WHERE machine=?1", params![machine], |r| r.get(0)).optional()?)
     }
 
     fn apply_state_trees(&self, rec: &Record) -> Result<()> {
         let ord = crate::db::owners::record_ord(rec);
         for (state, tree, times) in layr_model::validation::state_trees(&rec.data)? {
-            let raw: Option<String> = self
-                .conn
-                .prepare_cached("SELECT rec FROM states WHERE id=?1")?
-                .query_row(params![state], |row| row.get(0))
-                .optional()?;
+            let raw: Option<String> =
+                self.one("SELECT rec FROM states WHERE id=?1", params![state], |row| row.get(0)).optional()?;
             let Some(raw) = raw else { continue };
             let mut value: serde_json::Value = serde_json::from_str(&raw)?;
             if value.get("tree_ord").and_then(|o| o.as_str()).is_some_and(|o| o >= ord.as_str()) {
@@ -887,7 +843,7 @@ impl Db {
             value["tree"] = serde_json::json!(tree);
             value["times"] = serde_json::json!(times);
             value["tree_ord"] = serde_json::json!(ord);
-            self.conn.prepare_cached("UPDATE states SET rec=?2 WHERE id=?1")?.execute(params![state, value.to_string()])?;
+            self.exec("UPDATE states SET rec=?2 WHERE id=?1", params![state, value.to_string()])?;
         }
         Ok(())
     }
@@ -896,11 +852,8 @@ impl Db {
     /// names already keeps its part; a state that is not here yet gets them when it arrives.
     fn apply_state_parts(&self, data: &serde_json::Value) -> Result<()> {
         for (state, parts) in layr_model::validation::state_parts(data)? {
-            let raw: Option<String> = self
-                .conn
-                .prepare_cached("SELECT rec FROM states WHERE id=?1")?
-                .query_row(params![state], |row| row.get(0))
-                .optional()?;
+            let raw: Option<String> =
+                self.one("SELECT rec FROM states WHERE id=?1", params![state], |row| row.get(0)).optional()?;
             let Some(raw) = raw else { continue };
             let mut value: serde_json::Value = serde_json::from_str(&raw)?;
             let mut all = value.get("parts").and_then(|x| x.as_object()).cloned().unwrap_or_default();
@@ -912,7 +865,7 @@ impl Db {
                 continue;
             }
             value["parts"] = serde_json::Value::Object(all);
-            self.conn.prepare_cached("UPDATE states SET rec=?2 WHERE id=?1")?.execute(params![state, value.to_string()])?;
+            self.exec("UPDATE states SET rec=?2 WHERE id=?1", params![state, value.to_string()])?;
         }
         Ok(())
     }
@@ -920,8 +873,7 @@ impl Db {
     pub fn state(&self, id: &str) -> Result<Option<StateRec>> {
         #[cfg(test)]
         STATE_READS.with(|count| count.set(count.get() + 1));
-        let raw: Option<String> =
-            self.conn.prepare_cached("SELECT rec FROM states WHERE id=?1")?.query_row(params![id], |r| r.get(0)).optional()?;
+        let raw: Option<String> = self.one("SELECT rec FROM states WHERE id=?1", params![id], |r| r.get(0)).optional()?;
         Ok(match raw {
             Some(r) => Some(serde_json::from_str(&r)?),
             None => None,
@@ -930,66 +882,58 @@ impl Db {
 
     /// Every state id, with whether it is auxiliary (cache or derived): one query for a history walk.
     pub fn state_auxiliary(&self) -> Result<Vec<(String, bool)>> {
-        let mut st = self.conn.prepare_cached("SELECT id, kind IN (?1, ?2) FROM states")?;
-        let v = st
-            .query_map(params![kind_str(StateKind::Cache), kind_str(StateKind::Derived)], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows(
+            "SELECT id, kind IN (?1, ?2) FROM states",
+            params![kind_str(StateKind::Cache), kind_str(StateKind::Derived)],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
+        )?)
     }
 
     /// Every parent edge (state, parent), each state's parents in order: one query for a history walk.
     pub fn parent_edges(&self) -> Result<Vec<(String, String)>> {
-        let mut st = self.conn.prepare_cached("SELECT state, parent FROM parents ORDER BY state, ord")?;
-        let v = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows("SELECT state, parent FROM parents ORDER BY state, ord", [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?)
     }
 
     pub fn state_flags(&self, id: &str) -> Result<Option<(bool, bool)>> {
         Ok(self
-            .conn
-            .prepare_cached("SELECT present, deleted FROM states WHERE id=?1")?
-            .query_row(params![id], |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? != 0)))
+            .one("SELECT present, deleted FROM states WHERE id=?1", params![id], |r| {
+                Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? != 0))
+            })
             .optional()?)
     }
 
     fn set_present(&self, id: &str, present: bool) -> Result<()> {
-        self.conn
-            .prepare_cached("UPDATE states SET present=?2, deleted=CASE WHEN ?2=1 THEN 0 ELSE deleted END WHERE id=?1")?
-            .execute(params![id, present as i64])?;
+        self.exec(
+            "UPDATE states SET present=?2, deleted=CASE WHEN ?2=1 THEN 0 ELSE deleted END WHERE id=?1",
+            params![id, present as i64],
+        )?;
         Ok(())
     }
 
     pub fn states_by_prefix(&self, prefix: &str) -> Result<Vec<String>> {
-        let mut st = self.conn.prepare_cached("SELECT id FROM states WHERE display LIKE ?1 || '%' LIMIT 3")?;
-        let v = st.query_map(params![prefix], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows("SELECT id FROM states WHERE display LIKE ?1 || '%' LIMIT 3", params![prefix], |r| r.get::<_, String>(0))?)
     }
 
     /// Users of this machine whose approval of the exact subject still stands.
     pub fn approvals(&self, state: &str) -> Result<Vec<(u32, i64)>> {
-        let mut st = self.conn.prepare_cached("SELECT a.uid,MAX(json_extract(a.rec,'$.time')) FROM attestations a
+        Ok(self.rows("SELECT a.uid,MAX(json_extract(a.rec,'$.time')) FROM attestations a
             WHERE (a.local=1 OR EXISTS (SELECT 1 FROM approvals p WHERE p.id=a.id)) AND a.subject=?1 AND a.kind='approval' AND json_extract(a.rec,'$.signer') NOT LIKE 'person:%'
             AND NOT EXISTS (SELECT 1 FROM records scoped WHERE scoped.id=a.id AND json_type(scoped.raw,'$.r.data.declassify') IS NOT NULL) AND NOT EXISTS
             (SELECT 1 FROM attestation_revocations r WHERE r.target=a.id AND r.machine=a.machine AND r.uid=a.uid AND r.ord>a.ord)
-            GROUP BY a.machine,a.uid ORDER BY a.uid",
-        )?;
-        let v = st.query_map(params![state], |r| Ok((r.get::<_, i64>(0)? as u32, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+            GROUP BY a.machine,a.uid ORDER BY a.uid", params![state], |r| Ok((r.get::<_, i64>(0)? as u32, r.get(1)?)))?)
     }
 
     /// The machine that made a state.
     pub fn state_machine(&self, id: &str) -> Result<Option<String>> {
-        Ok(self.conn.prepare_cached("SELECT machine FROM states WHERE id=?1")?.query_row(params![id], |r| r.get(0)).optional()?)
+        Ok(self.one("SELECT machine FROM states WHERE id=?1", params![id], |r| r.get(0)).optional()?)
     }
 
     /// The state whose signed record names subvolume `uuid`.
     pub fn state_by_subvol(&self, uuid: &str) -> Result<Option<String>> {
         Ok(self
-            .conn
-            .prepare_cached("SELECT id FROM states WHERE json_extract(rec, '$.subvol')=?1 LIMIT 1")?
-            .query_row(params![uuid], |r| r.get(0))
+            .one("SELECT id FROM states WHERE json_extract(rec, '$.subvol')=?1 LIMIT 1", params![uuid], |r| r.get(0))
             .optional()?)
     }
 
@@ -1003,47 +947,48 @@ impl Db {
     /// The states that are here only as objects (`layr migrate` retired their native copy): not present, not deleted,
     /// and their record names a tree.
     pub fn object_only_states(&self) -> Result<Vec<String>> {
-        let mut st = self
-            .conn
-            .prepare_cached("SELECT id FROM states WHERE present=0 AND deleted=0 AND json_extract(rec, '$.tree') IS NOT NULL")?;
-        let v = st.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows(
+            "SELECT id FROM states WHERE present=0 AND deleted=0 AND json_extract(rec, '$.tree') IS NOT NULL",
+            [],
+            |r| r.get::<_, String>(0),
+        )?)
     }
 
     pub fn present_states(&self) -> Result<Vec<(String, bool)>> {
-        let mut st = self.conn.prepare_cached("SELECT id, deleted FROM states WHERE present=1")?;
-        let v = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows("SELECT id, deleted FROM states WHERE present=1", [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+        })?)
     }
 
     /// The present states of a cache overlay that name the project state they were saved with
     /// (`cache_of`), newest first: (state, project state).
     /// `cache_states`, also of the states that are not on this machine yet (a fetch plans with them).
     pub fn cache_states_known(&self) -> Result<Vec<(String, String)>> {
-        let mut st = self.conn.prepare_cached(
+        Ok(self.rows(
             "SELECT id, json_extract(rec, '$.cache_of') FROM states
              WHERE deleted=0 AND json_extract(rec, '$.cache_of') IS NOT NULL ORDER BY time DESC",
-        )?;
-        let v = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )?)
     }
 
     pub fn cache_states(&self) -> Result<Vec<(String, String)>> {
-        let mut st = self.conn.prepare_cached(
+        Ok(self.rows(
             "SELECT id, json_extract(rec, '$.cache_of') FROM states
              WHERE present=1 AND deleted=0 AND json_extract(rec, '$.cache_of') IS NOT NULL ORDER BY time DESC",
-        )?;
-        let v = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )?)
     }
 
     /// The newest local states, by time, whose folders the rollback check looks at.
     #[cfg_attr(not(all(target_os = "linux", not(feature = "overlayfs"))), allow(dead_code))]
     pub fn newest_present_states(&self, n: usize) -> Result<Vec<String>> {
-        let mut st =
-            self.conn.prepare_cached("SELECT id FROM states WHERE present=1 AND deleted=0 ORDER BY time DESC LIMIT ?1")?;
-        let v = st.query_map(params![n as i64], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows(
+            "SELECT id FROM states WHERE present=1 AND deleted=0 ORDER BY time DESC LIMIT ?1",
+            params![n as i64],
+            |r| r.get::<_, String>(0),
+        )?)
     }
 
     fn line_row(r: &rusqlite::Row) -> rusqlite::Result<Line> {
@@ -1052,36 +997,28 @@ impl Db {
 
     pub fn line_by_name(&self, name: &str) -> Result<Option<Line>> {
         Ok(self
-            .conn
-            .prepare_cached(
+            .one(
                 "SELECT id, name, owner, machine, head FROM lines WHERE name=?1 AND deleted=0 ORDER BY time DESC LIMIT 1",
-            )?
-            .query_row(params![name], Self::line_row)
+                params![name],
+                Self::line_row,
+            )
             .optional()?)
     }
 
     /// True when a deleted line of the project had the name `name` and no live line has it.
     pub fn lines_deleted_named(&self, name: &str) -> Result<bool> {
-        let n: i64 = self
-            .conn
-            .prepare_cached("SELECT COUNT(*) FROM lines WHERE name=?1 AND deleted=1")?
-            .query_row(params![name], |r| r.get(0))?;
+        let n: i64 = self.one("SELECT COUNT(*) FROM lines WHERE name=?1 AND deleted=1", params![name], |r| r.get(0))?;
         Ok(n > 0)
     }
 
     /// True when the project line `id` is deleted (its row is kept with the deleted flag).
     pub fn line_deleted(&self, id: &str) -> Result<bool> {
-        let deleted: Option<i64> =
-            self.conn.prepare_cached("SELECT deleted FROM lines WHERE id=?1")?.query_row(params![id], |r| r.get(0)).optional()?;
+        let deleted: Option<i64> = self.one("SELECT deleted FROM lines WHERE id=?1", params![id], |r| r.get(0)).optional()?;
         Ok(deleted == Some(1))
     }
 
     pub fn line_by_id(&self, id: &str) -> Result<Option<Line>> {
-        Ok(self
-            .conn
-            .prepare_cached("SELECT id, name, owner, machine, head FROM lines WHERE id=?1")?
-            .query_row(params![id], Self::line_row)
-            .optional()?)
+        Ok(self.one("SELECT id, name, owner, machine, head FROM lines WHERE id=?1", params![id], Self::line_row).optional()?)
     }
 
     /// The name of line `id`, also of a deleted line: the line row keeps the name, and a row that a
@@ -1091,12 +1028,12 @@ impl Db {
             return Ok(Some(name));
         }
         let name: Option<Option<String>> = self
-            .conn
-            .prepare_cached(
+            .one(
                 "SELECT json_extract(r.raw, '$.r.data.name') FROM record_lines l JOIN records r ON r.id=l.record_id
                  WHERE l.kind=1 AND l.line_id=?1 AND r.op='line.delete' ORDER BY l.time DESC, l.seq DESC LIMIT 1",
-            )?
-            .query_row(params![id], |r| r.get(0))
+                params![id],
+                |r| r.get(0),
+            )
             .optional()?;
         Ok(name.flatten().filter(|n| !n.is_empty()))
     }
@@ -1112,27 +1049,25 @@ impl Db {
     }
 
     pub fn line_heads(&self, line: &str) -> Result<Vec<(String, String)>> {
-        let mut st = self.conn.prepare_cached("SELECT machine, head FROM line_heads WHERE line=?1")?;
-        let v = st
-            .query_map(params![line], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows("SELECT machine, head FROM line_heads WHERE line=?1", params![line], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?)
     }
 
     /// Park entries of older layr versions (`stash` states that are not dropped) with their line,
     /// oldest first. They have the `park` owner kind, which has an index: a cheap check.
     pub fn old_park_entries(&self) -> Result<Vec<(String, String)>> {
-        let mut st = self.conn.prepare_cached(
+        Ok(self.rows(
             "SELECT o.state, o.holder FROM owners o JOIN states s ON s.id=o.state
              WHERE o.kind='park' AND s.deleted=0 AND s.dropped=0 ORDER BY s.time, s.id",
-        )?;
-        let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
     }
 
     /// States of a kind for a line, newest first.
     pub fn line_states(&self, line: &str, kind: StateKind) -> Result<Vec<StateRec>> {
-        self.state_recs(
+        self.json_rows(
             "SELECT rec FROM states WHERE line=?1 AND kind=?2 AND deleted=0 AND dropped=0 ORDER BY time DESC, id DESC",
             params![line, kind_str(kind)],
         )
@@ -1141,54 +1076,45 @@ impl Db {
     /// `line_states` made at `time` (milliseconds) or later, newest first. A separate statement, so
     /// the range uses the index `states_line(line, kind, time)`.
     pub fn line_states_since(&self, line: &str, kind: StateKind, time: i64) -> Result<Vec<StateRec>> {
-        self.state_recs(
+        self.json_rows(
             "SELECT rec FROM states WHERE line=?1 AND kind=?2 AND time>=?3 AND deleted=0 AND dropped=0 ORDER BY time DESC, id DESC",
             params![line, kind_str(kind), time],
         )
     }
 
-    /// The state records that `sql` selects (one `rec` column), in its order.
-    fn state_recs(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<StateRec>> {
-        let mut st = self.conn.prepare_cached(sql)?;
-        let v = st.query_map(params, |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    /// The JSON values that `sql` selects (one text column), in its order. Every row is read before
+    /// the first is decoded.
+    fn json_rows<T: serde::de::DeserializeOwned>(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<T>> {
+        let v = self.rows(sql, params, |r| r.get::<_, String>(0))?;
         v.into_iter().map(|r| Ok(serde_json::from_str(&r)?)).collect()
     }
 
     pub fn tag(&self, name: &str) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .prepare_cached("SELECT state FROM tags WHERE name=?1 AND deleted=0")?
-            .query_row(params![name], |r| r.get(0))
-            .optional()?)
+        Ok(self.one("SELECT state FROM tags WHERE name=?1 AND deleted=0", params![name], |r| r.get(0)).optional()?)
     }
 
     pub fn tags(&self) -> Result<Vec<(String, String, Option<String>)>> {
-        let mut st = self.conn.prepare_cached("SELECT name, state, message FROM tags WHERE deleted=0 ORDER BY name")?;
-        let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows("SELECT name, state, message FROM tags WHERE deleted=0 ORDER BY name", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?)
     }
 
     pub fn remote_ref(&self, name: &str) -> Result<Option<(String, Option<String>)>> {
         Ok(self
-            .conn
-            .prepare_cached("SELECT state, gcommit FROM remote_refs WHERE name=?1 AND state IS NOT NULL")?
-            .query_row(params![name], |r| Ok((r.get(0)?, r.get(1)?)))
+            .one("SELECT state, gcommit FROM remote_refs WHERE name=?1 AND state IS NOT NULL", params![name], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?)
     }
 
     pub fn remote_refs(&self) -> Result<Vec<(String, String, Option<String>)>> {
-        let mut st =
-            self.conn.prepare_cached("SELECT name, state, gcommit FROM remote_refs WHERE state IS NOT NULL ORDER BY name")?;
-        let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows("SELECT name, state, gcommit FROM remote_refs WHERE state IS NOT NULL ORDER BY name", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?)
     }
 
     pub fn git_commit_of(&self, state: &str) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .prepare_cached("SELECT gcommit FROM git_map WHERE state=?1 LIMIT 1")?
-            .query_row(params![state], |r| r.get(0))
-            .optional()?)
+        Ok(self.one("SELECT gcommit FROM git_map WHERE state=?1 LIMIT 1", params![state], |r| r.get(0)).optional()?)
     }
 
     /// One Git commit of each state that has one.
@@ -1205,37 +1131,41 @@ impl Db {
 
     /// Every Git commit that `git_map` holds for a state, squash commits included.
     pub fn git_commits_of(&self, state: &str) -> Result<Vec<String>> {
-        let mut st = self.conn.prepare_cached("SELECT gcommit FROM git_map WHERE state=?1")?;
-        let rows = st.query_map(params![state], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        Ok(self.rows("SELECT gcommit FROM git_map WHERE state=?1", params![state], |r| r.get::<_, String>(0))?)
     }
 
     /// The squash commits (`push --squash`) named by the exports of a state. Records written
     /// before the `squash` flag name their squash commit by a parent; the flag is absent there.
     pub fn squash_commits_of(&self, state: &str) -> Result<Vec<String>> {
-        let mut st = self.conn.prepare_cached("SELECT json_extract(raw, '$.r.data.commit') FROM records WHERE op='export' AND json_extract(raw, '$.r.data.state')=?1
+        let rows = self.rows("SELECT json_extract(raw, '$.r.data.commit') FROM records WHERE op='export' AND json_extract(raw, '$.r.data.state')=?1
              AND (json_extract(raw, '$.r.data.squash')=1 OR json_type(raw, '$.r.data.parent')='text')",
+            params![state],
+            |r| r.get::<_, Option<String>>(0),
         )?;
-        let rows = st.query_map(params![state], |r| r.get::<_, Option<String>>(0))?.collect::<Result<Vec<_>, _>>()?;
         Ok(rows.into_iter().flatten().collect())
     }
 
     pub fn has_git_history(&self) -> Result<bool> {
-        Ok(self.conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM git_map)")?.query_row([], |r| r.get(0))?)
+        Ok(self.one("SELECT EXISTS(SELECT 1 FROM git_map)", [], |r| r.get(0))?)
     }
 
     /// Exact Git objects are part of the signed import record, never a machine-local cache.
     pub fn git_import(&self, state: &str) -> Result<Option<serde_json::Value>> {
-        let raw: Option<String> = self.conn.prepare_cached("SELECT json_extract(raw, '$.r.data.git') FROM records WHERE op='import' AND json_extract(raw, '$.r.data.state')=?1 AND json_type(raw, '$.r.data.git')='object' LIMIT 1")?.query_row(
-            params![state], |r| r.get(0),
-        ).optional()?;
+        let raw: Option<String> = self
+            .one(
+                "SELECT json_extract(raw, '$.r.data.git') FROM records WHERE op='import' AND json_extract(raw, '$.r.data.state')=?1 AND json_type(raw, '$.r.data.git')='object' LIMIT 1",
+                params![state],
+                |r| r.get(0),
+            )
+            .optional()?;
         raw.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
     }
 
     /// True when the record of an imported state holds its Git objects (`git_import`), without
     /// parsing them.
     pub fn has_git_import(&self, state: &str) -> Result<bool> {
-        Ok(self.conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM records WHERE op='import' AND json_extract(raw, '$.r.data.state')=?1 AND json_type(raw, '$.r.data.git')='object')")?.query_row(
+        Ok(self.one(
+            "SELECT EXISTS(SELECT 1 FROM records WHERE op='import' AND json_extract(raw, '$.r.data.state')=?1 AND json_type(raw, '$.r.data.git')='object')",
             params![state],
             |r| r.get(0),
         )?)
@@ -1243,11 +1173,11 @@ impl Db {
 
     /// The Git commits of the imported states, sorted.
     pub fn import_commits(&self) -> Result<Vec<String>> {
-        let mut st = self.conn.prepare_cached(
+        Ok(self.rows(
             "SELECT DISTINCT g.gcommit FROM git_map g JOIN states s ON s.id=g.state WHERE s.kind='import' ORDER BY g.gcommit",
-        )?;
-        let v = st.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+            [],
+            |r| r.get::<_, String>(0),
+        )?)
     }
 
     /// Fill the base rows of the layers on disk. Runs inside the rebuild transaction (`rebuild`),
@@ -1275,63 +1205,56 @@ impl Db {
 
     /// The base states of the thin layers that are on disk (`bases` rows of present layers).
     pub fn present_layer_bases(&self) -> Result<Vec<String>> {
-        let mut st =
-            self.conn.prepare_cached("SELECT DISTINCT b.base FROM bases b JOIN states s ON s.id=b.state WHERE s.present=1")?;
-        let v = st.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows("SELECT DISTINCT b.base FROM bases b JOIN states s ON s.id=b.state WHERE s.present=1", [], |r| {
+            r.get::<_, String>(0)
+        })?)
     }
 
     pub fn state_of_commit(&self, prefix: &str) -> Result<Vec<String>> {
         if prefix.len() == 40 {
-            let mut st = self.conn.prepare_cached("SELECT DISTINCT state FROM git_map WHERE gcommit=?1")?;
-            return Ok(st.query_map(params![prefix], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?);
+            return Ok(
+                self.rows("SELECT DISTINCT state FROM git_map WHERE gcommit=?1", params![prefix], |r| r.get::<_, String>(0))?
+            );
         }
-        let mut st = self.conn.prepare_cached("SELECT DISTINCT state FROM git_map WHERE gcommit LIKE ?1 || '%' LIMIT 3")?;
-        let v = st.query_map(params![prefix], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows("SELECT DISTINCT state FROM git_map WHERE gcommit LIKE ?1 || '%' LIMIT 3", params![prefix], |r| {
+            r.get::<_, String>(0)
+        })?)
     }
 
     pub fn exports(&self) -> Result<Vec<(String, String, String, String, String, String)>> {
-        let mut st = self.conn.prepare_cached("SELECT id, state, remote, branch, gcommit, status FROM exports ORDER BY time")?;
-        let v = st
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows("SELECT id, state, remote, branch, gcommit, status FROM exports ORDER BY time", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })?)
     }
 
     /// Active value declassifications, across all state subjects in this project.
     pub fn declassifications(&self) -> Result<Vec<Record>> {
-        let mut st = self.conn.prepare_cached("SELECT r.raw FROM attestations a JOIN records r ON r.id=a.id
+        let raw = self.rows("SELECT r.raw FROM attestations a JOIN records r ON r.id=a.id
             WHERE a.kind='approval' AND json_extract(r.raw,'$.r.data.declassify') IS NOT NULL
-            AND NOT EXISTS (SELECT 1 FROM attestation_revocations v WHERE v.target=a.id AND v.machine=a.machine AND v.uid=a.uid AND v.ord>a.ord)")?;
-        let raw = st.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+            AND NOT EXISTS (SELECT 1 FROM attestation_revocations v WHERE v.target=a.id AND v.machine=a.machine AND v.uid=a.uid AND v.ord>a.ord)",
+            [],
+            |r| r.get::<_, String>(0),
+        )?;
         raw.into_iter().map(|r| Ok(crate::oplog::parse_line(&r)?.record)).collect()
     }
 
     pub fn checks(&self, state: &str) -> Result<Vec<(String, i64, i64, String)>> {
-        let mut st = self.conn.prepare_cached("SELECT json_extract(r.raw,'$.r.data.check.command'),
+        Ok(self.rows("SELECT json_extract(r.raw,'$.r.data.check.command'),
             COALESCE(json_extract(r.raw,'$.r.data.check.exit'),-1),r.time,json_extract(r.raw,'$.r.actor.name')
             FROM attestations a JOIN records r ON r.id=a.id WHERE a.subject=?1 AND a.kind='check'
             AND NOT EXISTS (SELECT 1 FROM attestation_revocations v WHERE v.target=a.id AND v.machine=a.machine AND v.uid=a.uid AND v.ord>a.ord)
-            ORDER BY a.ord")?;
-        let v = st
-            .query_map(params![state], |r| {
+            ORDER BY a.ord", params![state], |r| {
                 Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+            })?)
     }
 
     /// Match command arguments, not their display text. With no requested exit, use the newest result.
     pub fn check_exit(&self, state: &str, argv: &[String], wanted_exit: Option<i64>) -> Result<Option<i64>> {
-        let mut statement=self.conn.prepare_cached("SELECT json_extract(r.raw,'$.r.data.check'),
+        let rows = self.rows("SELECT json_extract(r.raw,'$.r.data.check'),
             json_extract(r.raw,'$.r.data')
             FROM attestations a JOIN records r ON r.id=a.id WHERE a.subject=?1 AND a.kind='check'
             AND NOT EXISTS (SELECT 1 FROM attestation_revocations v WHERE v.target=a.id AND v.machine=a.machine AND v.uid=a.uid AND v.ord>a.ord)
-            ORDER BY a.ord DESC")?;
-        let rows = statement
-            .query_map(params![state], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
+            ORDER BY a.ord DESC", params![state], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)))?;
         for (row, data) in rows {
             // A check attestation without a check result (`layr attest check`) names no command.
             let Some(row) = row else { continue };
@@ -1357,7 +1280,8 @@ impl Db {
         if let Some(v) = rec.data.get("attestation") {
             let a = serde_json::from_value::<Attestation>(v.clone())?;
             let signer = if a.signer.starts_with("person:") { &a.signer } else { &rec.machine };
-            self.conn.prepare_cached("INSERT INTO attestations(id,subject,kind,rec,machine,uid,ord,local) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET local=MAX(attestations.local,excluded.local)")?.execute(
+            self.exec(
+                "INSERT INTO attestations(id,subject,kind,rec,machine,uid,ord,local) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET local=MAX(attestations.local,excluded.local)",
                 params![
                     a.attestation_id,
                     a.subject.id(),
@@ -1371,14 +1295,13 @@ impl Db {
             )?;
             if a.kind == "revoke" {
                 for id in rec.data["revokes"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
-                    self.conn
-                        // Root of the signing machine revokes for every user of it: the row takes the
-                        // target's user, so the revocation matches it (only on the same machine).
-                        .prepare_cached(
-                            "INSERT OR IGNORE INTO attestation_revocations(id,target,machine,uid,ord)
+                    // Root of the signing machine revokes for every user of it: the row takes the
+                    // target's user, so the revocation matches it (only on the same machine).
+                    self.exec(
+                        "INSERT OR IGNORE INTO attestation_revocations(id,target,machine,uid,ord)
                          SELECT ?1,?2,?3,CASE WHEN ?4=0 AND machine=?3 THEN uid ELSE ?4 END,?5 FROM attestations WHERE id=?2 AND subject=?6",
-                        )?
-                        .execute(params![a.attestation_id, id, signer, rec.actor.uid as i64, ord, a.subject.id()])?;
+                        params![a.attestation_id, id, signer, rec.actor.uid as i64, ord, a.subject.id()],
+                    )?;
                 }
             }
         }
@@ -1386,36 +1309,32 @@ impl Db {
     }
 
     pub fn attestation(&self, id: &str) -> Result<Option<Attestation>> {
-        let raw: Option<String> = self
-            .conn
-            .prepare_cached("SELECT rec FROM attestations WHERE id=?1")?
-            .query_row(params![id], |r| r.get(0))
-            .optional()?;
+        let raw: Option<String> = self.one("SELECT rec FROM attestations WHERE id=?1", params![id], |r| r.get(0)).optional()?;
         raw.map(|r| Ok(serde_json::from_str(&r)?)).transpose()
     }
 
     pub fn attestations(&self, subject: &str, kind: Option<&str>) -> Result<Vec<Attestation>> {
-        let mut st = self
-            .conn
-            .prepare_cached("SELECT rec FROM attestations WHERE subject=?1 AND (?2 IS NULL OR kind=?2) ORDER BY ord,id")?;
-        let raw = st.query_map(params![subject, kind], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        raw.into_iter().map(|r| Ok(serde_json::from_str(&r)?)).collect()
+        self.json_rows(
+            "SELECT rec FROM attestations WHERE subject=?1 AND (?2 IS NULL OR kind=?2) ORDER BY ord,id",
+            params![subject, kind],
+        )
     }
 
     /// The attestations of `subject` that `machine` made for `uid` (any user when None), but revokes.
     pub fn own_attestations(&self, subject: &str, machine: &str, uid: Option<u32>, kind: Option<&str>) -> Result<Vec<String>> {
-        let mut st = self.conn.prepare_cached("SELECT id FROM attestations WHERE subject=?1 AND machine=?2 AND (?3 IS NULL OR uid=?3) AND (?4 IS NULL OR kind=?4) AND kind<>'revoke'")?;
-        let v =
-            st.query_map(params![subject, machine, uid.map(i64::from), kind], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows(
+            "SELECT id FROM attestations WHERE subject=?1 AND machine=?2 AND (?3 IS NULL OR uid=?3) AND (?4 IS NULL OR kind=?4) AND kind<>'revoke'",
+            params![subject, machine, uid.map(i64::from), kind],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn refs(&self, prefix: &str, now: i64) -> Result<Vec<RefState>> {
-        let mut st = self.conn.prepare_cached("SELECT name,target,expires_at FROM refs WHERE deleted=0 AND substr(name,1,length(?1))=?1 AND (expires_at IS NULL OR expires_at>?2) ORDER BY name")?;
-        let v = st
-            .query_map(params![prefix, now], |r| Ok(RefState { name: r.get(0)?, target: r.get(1)?, expires_at: r.get(2)? }))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows(
+            "SELECT name,target,expires_at FROM refs WHERE deleted=0 AND substr(name,1,length(?1))=?1 AND (expires_at IS NULL OR expires_at>?2) ORDER BY name",
+            params![prefix, now],
+            |r| Ok(RefState { name: r.get(0)?, target: r.get(1)?, expires_at: r.get(2)? }),
+        )?)
     }
 
     pub fn ref_value(&self, name: &str, now: i64) -> Result<Option<RefState>> {
@@ -1423,41 +1342,32 @@ impl Db {
     }
 
     pub fn expired_refs(&self, now: i64) -> Result<Vec<RefState>> {
-        let mut st = self
-            .conn
-            .prepare_cached("SELECT name,target,expires_at FROM refs WHERE deleted=0 AND expires_at<=?1 ORDER BY name")?;
-        let v = st
-            .query_map(params![now], |r| Ok(RefState { name: r.get(0)?, target: r.get(1)?, expires_at: r.get(2)? }))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows(
+            "SELECT name,target,expires_at FROM refs WHERE deleted=0 AND expires_at<=?1 ORDER BY name",
+            params![now],
+            |r| Ok(RefState { name: r.get(0)?, target: r.get(1)?, expires_at: r.get(2)? }),
+        )?)
     }
 
     pub fn ref_log(&self, name: &str) -> Result<Vec<RefChange>> {
-        let mut st = self.conn.prepare_cached("SELECT rec FROM ref_history WHERE name=?1 ORDER BY ord DESC,id DESC")?;
-        let raw = st.query_map(params![name], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        raw.into_iter().map(|r| Ok(serde_json::from_str(&r)?)).collect()
+        self.json_rows("SELECT rec FROM ref_history WHERE name=?1 ORDER BY ord DESC,id DESC", params![name])
     }
 
     pub fn queue_entries(&self, target: Option<&str>) -> Result<Vec<QueueEntry>> {
-        let mut st=self.conn.prepare_cached("SELECT rec FROM queue_entries WHERE deleted=0 AND (?1 IS NULL OR json_extract(rec,'$.target_line')=?1) ORDER BY json_extract(rec,'$.time'),id")?;
-        let rows = st.query_map(params![target], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        rows.into_iter().map(|raw| Ok(serde_json::from_str(&raw)?)).collect()
+        self.json_rows(
+            "SELECT rec FROM queue_entries WHERE deleted=0 AND (?1 IS NULL OR json_extract(rec,'$.target_line')=?1) ORDER BY json_extract(rec,'$.time'),id",
+            params![target],
+        )
     }
 
     pub fn queue_entry(&self, id: &str) -> Result<Option<QueueEntry>> {
-        let raw: Option<String> = self
-            .conn
-            .prepare_cached("SELECT rec FROM queue_entries WHERE id=?1 AND deleted=0")?
-            .query_row(params![id], |r| r.get(0))
-            .optional()?;
+        let raw: Option<String> =
+            self.one("SELECT rec FROM queue_entries WHERE id=?1 AND deleted=0", params![id], |r| r.get(0)).optional()?;
         raw.map(|raw| Ok(serde_json::from_str(&raw)?)).transpose()
     }
 
     pub fn change_versions(&self, id: &str) -> Result<Vec<StateRec>> {
-        let mut st =
-            self.conn.prepare_cached("SELECT rec FROM states WHERE json_extract(rec,'$.change_id')=?1 ORDER BY time,id")?;
-        let raw = st.query_map(params![id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        raw.into_iter().map(|r| Ok(serde_json::from_str(&r)?)).collect()
+        self.json_rows("SELECT rec FROM states WHERE json_extract(rec,'$.change_id')=?1 ORDER BY time,id", params![id])
     }
 
     /// The newest version of each change (`change_versions(..).pop()` for every change), with one read of the
@@ -1479,16 +1389,16 @@ impl Db {
     }
 
     pub fn changes(&self) -> Result<Vec<String>> {
-        let mut st = self.conn.prepare_cached("SELECT DISTINCT json_extract(rec,'$.change_id') FROM states WHERE json_extract(rec,'$.change_id') IS NOT NULL ORDER BY 1")?;
-        let v = st.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows(
+            "SELECT DISTINCT json_extract(rec,'$.change_id') FROM states WHERE json_extract(rec,'$.change_id') IS NOT NULL ORDER BY 1",
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn config(&self, key: &str) -> Result<Option<serde_json::Value>> {
         let v: Option<String> = self
-            .conn
-            .prepare_cached("SELECT value FROM config WHERE key=?1")?
-            .query_row(params![key], |r| r.get::<_, Option<String>>(0))
+            .one("SELECT value FROM config WHERE key=?1", params![key], |r| r.get::<_, Option<String>>(0))
             .optional()?
             .flatten();
         Ok(match v {
@@ -1498,9 +1408,7 @@ impl Db {
     }
 
     pub fn config_all(&self) -> Result<Vec<(String, String)>> {
-        let mut st = self.conn.prepare_cached("SELECT key, value FROM config WHERE value IS NOT NULL ORDER BY key")?;
-        let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows("SELECT key, value FROM config WHERE value IS NOT NULL ORDER BY key", [], |r| Ok((r.get(0)?, r.get(1)?)))?)
     }
 
     /// Overlay policy and metadata follow their signed records across machines.
@@ -1508,19 +1416,17 @@ impl Db {
         // `key` and `key@<machine>`. The range ('@' to 'A') reads the primary key index; a
         // `substr` test read the whole table on every call.
         let value: Option<Option<String>> = self
-            .conn
-            .prepare_cached("SELECT value FROM config WHERE key=?1 OR (key>=?1||'@' AND key<?1||'A') ORDER BY ord DESC LIMIT 1")?
-            .query_row(params![key], |row| row.get(0))
+            .one(
+                "SELECT value FROM config WHERE key=?1 OR (key>=?1||'@' AND key<?1||'A') ORDER BY ord DESC LIMIT 1",
+                params![key],
+                |row| row.get(0),
+            )
             .optional()?;
         value.flatten().map(|value| serde_json::from_str(&value).map_err(Into::into)).transpose()
     }
 
     pub fn machine_key(&self, id: &str) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .prepare_cached("SELECT public_key FROM machines WHERE id=?1")?
-            .query_row(params![id], |r| r.get(0))
-            .optional()?)
+        Ok(self.one("SELECT public_key FROM machines WHERE id=?1", params![id], |r| r.get(0)).optional()?)
     }
 
     /// The name in a machine's first record.
@@ -1544,14 +1450,11 @@ impl Db {
     }
 
     pub fn machines(&self) -> Result<Vec<(String, String)>> {
-        let mut st = self.conn.prepare_cached("SELECT id, COALESCE(name, '') FROM machines ORDER BY id")?;
-        let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows("SELECT id, COALESCE(name, '') FROM machines ORDER BY id", [], |r| Ok((r.get(0)?, r.get(1)?)))?)
     }
 
     pub fn record(&self, id: &str) -> Result<Option<Record>> {
-        let raw: Option<String> =
-            self.conn.prepare_cached("SELECT raw FROM records WHERE id=?1")?.query_row(params![id], |r| r.get(0)).optional()?;
+        let raw: Option<String> = self.one("SELECT raw FROM records WHERE id=?1", params![id], |r| r.get(0)).optional()?;
         match raw {
             Some(l) => Ok(Some(crate::oplog::parse_line(&l)?.record)),
             None => Ok(None),
@@ -1560,8 +1463,9 @@ impl Db {
 
     /// The head a line was created at, from its `line.create` record.
     pub fn line_start(&self, line: &str) -> Result<Option<String>> {
-        let mut st = self.conn.prepare_cached("SELECT raw FROM records WHERE op='line.create' AND instr(raw, ?1) > 0")?;
-        let v = st.query_map(params![line], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        let v = self.rows("SELECT raw FROM records WHERE op='line.create' AND instr(raw, ?1) > 0", params![line], |r| {
+            r.get::<_, String>(0)
+        })?;
         for l in v {
             let rec = crate::oplog::parse_line(&l)?.record;
             if let Some(after) = rec.lines.get(line).and_then(|c| c.after()) {
@@ -1573,8 +1477,9 @@ impl Db {
 
     /// Records newest first.
     pub fn records(&self, limit: usize) -> Result<Vec<Record>> {
-        let mut st = self.conn.prepare_cached("SELECT raw FROM records ORDER BY time DESC, seq DESC LIMIT ?1")?;
-        let v = st.query_map(params![limit as i64], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        let v = self.rows("SELECT raw FROM records ORDER BY time DESC, seq DESC LIMIT ?1", params![limit as i64], |r| {
+            r.get::<_, String>(0)
+        })?;
         v.into_iter().map(|l| Ok(crate::oplog::parse_line(&l)?.record)).collect()
     }
 
@@ -1599,7 +1504,7 @@ impl Db {
     pub fn log_records(&self, line: Option<&str>, limit: usize) -> Result<Vec<Record>> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows = if let Some(line) = line {
-            let mut st = self.conn.prepare_cached(
+            self.rows(
                 "SELECT records.raw FROM (
                  SELECT time, seq, record_order, record_id FROM record_lines WHERE kind=1 AND line_id=?1
                  UNION ALL
@@ -1607,39 +1512,42 @@ impl Db {
                  ORDER BY time DESC, seq DESC, record_order DESC LIMIT ?2
                  ) AS selected JOIN records ON records.id=selected.record_id
                  ORDER BY selected.time DESC, selected.seq DESC, selected.record_order DESC",
-            )?;
-            let rows = st.query_map(params![line, limit], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-            rows
+                params![line, limit],
+                |r| r.get::<_, String>(0),
+            )?
         } else {
-            let mut st = self.conn.prepare_cached("SELECT raw FROM records ORDER BY time DESC, seq DESC, rowid DESC LIMIT ?1")?;
-            let rows = st.query_map(params![limit], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-            rows
+            self.rows("SELECT raw FROM records ORDER BY time DESC, seq DESC, rowid DESC LIMIT ?1", params![limit], |r| {
+                r.get::<_, String>(0)
+            })?
         };
         rows.into_iter().map(|raw| Ok(crate::oplog::parse_line(&raw)?.record)).collect()
     }
 
     /// The newest records whose text names `needle` (a line id), newest first, at most `limit`.
     pub fn records_naming(&self, needle: &str, limit: usize) -> Result<Vec<Record>> {
-        let mut st =
-            self.conn.prepare_cached("SELECT raw FROM records WHERE instr(raw, ?1) > 0 ORDER BY time DESC, seq DESC LIMIT ?2")?;
-        let v = st.query_map(params![needle, limit as i64], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        let v = self.rows(
+            "SELECT raw FROM records WHERE instr(raw, ?1) > 0 ORDER BY time DESC, seq DESC LIMIT ?2",
+            params![needle, limit as i64],
+            |r| r.get::<_, String>(0),
+        )?;
         v.into_iter().map(|l| Ok(crate::oplog::parse_line(&l)?.record)).collect()
     }
 
     /// The records with one operation name, oldest first.
     pub fn records_with_op(&self, op: &str) -> Result<Vec<Record>> {
-        let mut st = self.conn.prepare_cached("SELECT raw FROM records WHERE op=?1 ORDER BY time, machine, seq")?;
-        let v = st.query_map(params![op], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        let v =
+            self.rows("SELECT raw FROM records WHERE op=?1 ORDER BY time, machine, seq", params![op], |r| r.get::<_, String>(0))?;
         v.into_iter().map(|l| Ok(crate::oplog::parse_line(&l)?.record)).collect()
     }
 
     /// The project creator and the trust records (`machine.trust`, `machine.untrust`, `trust.delegate`), for
     /// `layr_store::trust`.
     pub fn trust_history(&self) -> Result<(Option<String>, Vec<Record>)> {
-        let mut st = self.conn.prepare_cached(
+        let raw = self.rows(
             "SELECT raw FROM records WHERE op IN ('project','machine.trust','machine.untrust','trust.delegate') ORDER BY time, machine, seq",
+            [],
+            |r| r.get::<_, String>(0),
         )?;
-        let raw = st.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
         let mut creator = None;
         let mut records = Vec::new();
         for line in raw {
@@ -1655,34 +1563,32 @@ impl Db {
 
     /// The machine whose record made line `id`.
     pub fn line_machine(&self, id: &str) -> Result<Option<String>> {
-        Ok(self.conn.prepare_cached("SELECT machine FROM lines WHERE id=?1")?.query_row(params![id], |r| r.get(0)).optional()?)
+        Ok(self.one("SELECT machine FROM lines WHERE id=?1", params![id], |r| r.get(0)).optional()?)
     }
 
     /// The trusted machines and their public keys (hex).
     pub fn trusted_keys(&self) -> Result<Vec<(String, String)>> {
-        let mut st = self.conn.prepare_cached("SELECT machine, public_key FROM trusted")?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        Ok(self.rows("SELECT machine, public_key FROM trusted", [], |r| Ok((r.get(0)?, r.get(1)?)))?)
     }
 
     /// The records from `time` on, oldest first (`layr follow` reads its exports of the last days).
     pub fn records_since(&self, time: i64) -> Result<Vec<Record>> {
-        let mut st = self.conn.prepare_cached("SELECT raw FROM records WHERE time>=?1 ORDER BY time")?;
-        let v = st.query_map(params![time], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        let v = self.rows("SELECT raw FROM records WHERE time>=?1 ORDER BY time", params![time], |r| r.get::<_, String>(0))?;
         v.into_iter().map(|l| Ok(crate::oplog::parse_line(&l)?.record)).collect()
     }
 
     pub fn max_seqs(&self) -> Result<Vec<(String, u64)>> {
-        let mut st = self.conn.prepare_cached("SELECT machine, MAX(seq) FROM records GROUP BY machine")?;
-        let v = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows("SELECT machine, MAX(seq) FROM records GROUP BY machine", [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+        })?)
     }
 
     pub fn undone(&self, id: &str) -> Result<bool> {
-        let n: i64 = self
-            .conn
-            .prepare_cached("SELECT COUNT(*) FROM records WHERE op='undo' AND json_extract(raw, '$.r.data.undo')=?1")?
-            .query_row(params![id], |r| r.get(0))?;
+        let n: i64 = self.one(
+            "SELECT COUNT(*) FROM records WHERE op='undo' AND json_extract(raw, '$.r.data.undo')=?1",
+            params![id],
+            |r| r.get(0),
+        )?;
         Ok(n > 0)
     }
 }
@@ -2257,6 +2163,7 @@ mod tests {
             tree: None,
             times: None,
             cache_key_parts: Default::default(),
+            cache_tools: Default::default(),
             parts: Default::default(),
         });
         r

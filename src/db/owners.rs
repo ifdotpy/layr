@@ -102,25 +102,6 @@ pub fn deleted_entry(rec: &Record, ord: &str) -> Vec<(String, Vec<String>)> {
 }
 
 impl Db {
-    /// Statements of the owners code are prepared once per connection: a replay runs them for
-    /// every record, and preparing each one again was most of the time.
-    fn cached(&self, sql: &str) -> rusqlite::Result<rusqlite::CachedStatement<'_>> {
-        self.conn.prepare_cached(sql)
-    }
-
-    fn exec(&self, sql: &str, p: impl rusqlite::Params) -> rusqlite::Result<usize> {
-        self.conn.prepare_cached(sql)?.execute(p)
-    }
-
-    fn one<T>(
-        &self,
-        sql: &str,
-        p: impl rusqlite::Params,
-        f: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
-    ) -> rusqlite::Result<T> {
-        self.conn.prepare_cached(sql)?.query_row(p, f)
-    }
-
     /// True when a row of this kind and holder exists.
     pub fn holder_exists(&self, kind: &str, holder: &str) -> Result<bool> {
         Ok(self.one("SELECT EXISTS(SELECT 1 FROM owners WHERE kind=?1 AND holder=?2)", params![kind, holder], |r| r.get(0))?)
@@ -231,12 +212,11 @@ impl Db {
             }
             if n > 0 && !self.owners_live(&s)? {
                 self.mark_dead(&s)?;
-                let mut st = self.cached(
+                let held = self.rows(
                     "SELECT state, kind, holder FROM owners WHERE holder=?1 AND kind IN ('parent','derived','conflict')",
+                    params![s],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
                 )?;
-                let held = st
-                    .query_map(params![s], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
-                    .collect::<Result<Vec<_>, _>>()?;
                 work.extend(held);
             }
         }
@@ -245,7 +225,7 @@ impl Db {
 
     /// The states of one holder, after `kind` (the holder of a row is its owner's name).
     fn holder_states(&self, kind: &str, holder: &str) -> Result<BTreeSet<String>> {
-        let mut st = self.cached("SELECT state FROM owners WHERE kind=?1 AND holder=?2")?;
+        let mut st = self.conn.prepare_cached("SELECT state FROM owners WHERE kind=?1 AND holder=?2")?;
         let v = st.query_map(params![kind, holder], |r| r.get::<_, String>(0))?.collect::<Result<BTreeSet<_>, _>>()?;
         Ok(v)
     }
@@ -263,10 +243,11 @@ impl Db {
     }
 
     fn holders(&self, kind: &str, lo: &str, hi: &str) -> Result<Vec<String>> {
-        let mut st =
-            self.cached("SELECT DISTINCT holder FROM owners WHERE kind=?1 AND holder>=?2 AND holder<?3 ORDER BY holder")?;
-        let v = st.query_map(params![kind, lo, hi], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows(
+            "SELECT DISTINCT holder FROM owners WHERE kind=?1 AND holder>=?2 AND holder<?3 ORDER BY holder",
+            params![kind, lo, hi],
+            |r| r.get::<_, String>(0),
+        )?)
     }
 
     fn all_holders(&self, kind: &str) -> Result<Vec<String>> {
@@ -292,21 +273,21 @@ impl Db {
         // At least one: the newest automatic state of a live line always stays (docs/ownership.md).
         let keep = self.ring_size(KEY_AUTO, AUTO_RING_DEFAULT).max(1);
         let autos = if alive {
-            let mut st = self.cached("SELECT id FROM states WHERE line=?1 AND kind=?2 ORDER BY time DESC, id DESC LIMIT ?3")?;
-            let v = st
-                .query_map(params![line, kind_str(StateKind::Auto), keep as i64], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            v
+            self.rows(
+                "SELECT id FROM states WHERE line=?1 AND kind=?2 ORDER BY time DESC, id DESC LIMIT ?3",
+                params![line, kind_str(StateKind::Auto), keep as i64],
+                |r| r.get::<_, String>(0),
+            )?
         } else {
             vec![]
         };
         self.set_owners("auto", line, &autos)?;
         let parks = if alive {
-            let mut st = self.cached("SELECT id FROM states WHERE line=?1 AND kind=?2 AND dropped=0")?;
-            let v = st
-                .query_map(params![line, kind_str(StateKind::Stash)], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            v
+            self.rows(
+                "SELECT id FROM states WHERE line=?1 AND kind=?2 AND dropped=0",
+                params![line, kind_str(StateKind::Stash)],
+                |r| r.get::<_, String>(0),
+            )?
         } else {
             vec![]
         };
@@ -388,9 +369,7 @@ impl Db {
     /// Rebuild the undo and deleted rings from the stored records. Used when a ring size changes:
     /// a ring that shrank had dropped its oldest records, which a bigger ring must bring back.
     fn resync_rings(&self) -> Result<()> {
-        let mut st = self.cached("SELECT id FROM lines")?;
-        let lines = st.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        drop(st);
+        let lines = self.rows("SELECT id FROM lines", [], |r| r.get::<_, String>(0))?;
         for line in &lines {
             self.sync_line(line)?;
         }
@@ -413,9 +392,10 @@ impl Db {
                 }
             }
         }
-        let mut st = self.cached("SELECT DISTINCT substr(holder, 1, instr(holder, '|') - 1) FROM owners WHERE kind='undo'")?;
-        let undo_lines = st.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        drop(st);
+        let undo_lines =
+            self.rows("SELECT DISTINCT substr(holder, 1, instr(holder, '|') - 1) FROM owners WHERE kind='undo'", [], |r| {
+                r.get::<_, String>(0)
+            })?;
         for line in &undo_lines {
             self.trim_undo(line)?;
         }
@@ -536,16 +516,14 @@ impl Db {
         Ok(())
     }
 
+    /// Make the state that `sql` selects (at most one row, one nullable column) the only owned state of a holder.
+    fn sync_holder(&self, kind: &str, holder: &str, sql: &str, p: impl rusqlite::Params) -> Result<()> {
+        let target = self.one(sql, p, |r| r.get::<_, Option<String>>(0)).optional()?.flatten();
+        self.set_owners(kind, holder, target.as_slice())
+    }
+
     fn sync_ref(&self, name: &str) -> Result<()> {
-        let target: Vec<String> = self
-            .conn
-            .prepare_cached("SELECT target FROM refs WHERE name=?1 AND deleted=0")?
-            .query_row(params![name], |r| r.get::<_, Option<String>>(0))
-            .optional()?
-            .flatten()
-            .into_iter()
-            .collect();
-        self.set_owners("ref", name, &target)
+        self.sync_holder("ref", name, "SELECT target FROM refs WHERE name=?1 AND deleted=0", params![name])
     }
 
     /// A pending queue entry keeps its state (`queue` owner): the merge runs on it later, also when no line
@@ -553,35 +531,24 @@ impl Db {
     /// runner then refused them with "refers to a collected state" (2026-11-15). Done, failed and removed
     /// entries release it.
     fn sync_queue(&self, id: &str) -> Result<()> {
-        let target: Vec<String> = self
-            .conn
-            .prepare_cached(
-                "SELECT json_extract(rec,'$.state') FROM queue_entries WHERE id=?1 AND deleted=0 AND json_extract(rec,'$.status')='pending'",
-            )?
-            .query_row(params![id], |r| r.get::<_, Option<String>>(0))
-            .optional()?
-            .flatten()
-            .into_iter()
-            .collect();
-        self.set_owners("queue", id, &target)
+        self.sync_holder(
+            "queue",
+            id,
+            "SELECT json_extract(rec,'$.state') FROM queue_entries WHERE id=?1 AND deleted=0 AND json_extract(rec,'$.status')='pending'",
+            params![id],
+        )
     }
 
     fn sync_tag(&self, name: &str) -> Result<()> {
-        let target: Vec<String> = self
-            .conn
-            .prepare_cached("SELECT state FROM tags WHERE name=?1 AND deleted=0")?
-            .query_row(params![name], |r| r.get::<_, Option<String>>(0))
-            .optional()?
-            .flatten()
-            .into_iter()
-            .collect();
-        self.set_owners("tag", name, &target)
+        self.sync_holder("tag", name, "SELECT state FROM tags WHERE name=?1 AND deleted=0", params![name])
     }
 
     /// The refs of a removed remote have no owner.
     fn clear_remote_refs_of(&self, remote: &str) -> Result<()> {
-        let mut st = self.conn.prepare_cached("SELECT name FROM remote_refs WHERE substr(name, 1, length(?1)+1)=?1||'/'")?;
-        let names = st.query_map(params![remote], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        let names =
+            self.rows("SELECT name FROM remote_refs WHERE substr(name, 1, length(?1)+1)=?1||'/'", params![remote], |r| {
+                r.get::<_, String>(0)
+            })?;
         for name in names {
             self.set_owners("remote-ref", &name, &Vec::<String>::new())?;
         }
@@ -589,37 +556,24 @@ impl Db {
     }
 
     fn sync_remote_ref(&self, name: &str) -> Result<()> {
-        let target: Vec<String> = self
-            .conn
-            .prepare_cached("SELECT state FROM remote_refs WHERE name=?1")?
-            .query_row(params![name], |r| r.get::<_, Option<String>>(0))
-            .optional()?
-            .flatten()
-            .into_iter()
-            .collect();
-        self.set_owners("remote-ref", name, &target)
+        self.sync_holder("remote-ref", name, "SELECT state FROM remote_refs WHERE name=?1", params![name])
     }
 
     /// The newest export of a branch (by record order), whatever its status.
     fn sync_export(&self, remote: &str, branch: &str) -> Result<()> {
-        let target: Vec<String> = self
-            .conn
-            .prepare_cached("SELECT state FROM exports WHERE remote=?1 AND branch=?2 ORDER BY ord DESC LIMIT 1")?
-            .query_row(params![remote, branch], |r| r.get::<_, Option<String>>(0))
-            .optional()?
-            .flatten()
-            .into_iter()
-            .collect();
-        self.set_owners("export", &format!("{remote}|{branch}"), &target)
+        self.sync_holder(
+            "export",
+            &format!("{remote}|{branch}"),
+            "SELECT state FROM exports WHERE remote=?1 AND branch=?2 ORDER BY ord DESC LIMIT 1",
+            params![remote, branch],
+        )
     }
 
     /// Owners as stored, sorted.
     pub fn owner_rows(&self) -> Result<Vec<Row>> {
-        let mut st = self.cached("SELECT state, kind, holder FROM owners ORDER BY state, kind, holder")?;
-        let v = st
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows("SELECT state, kind, holder FROM owners ORDER BY state, kind, holder", [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?)
     }
 
     /// Whether native retirement has reservations to recover, even without markers.
@@ -628,9 +582,7 @@ impl Db {
     }
 
     pub(crate) fn drop_rows(&self) -> Result<Vec<(String, String)>> {
-        let mut st = self.cached("SELECT state, holder FROM owners WHERE kind='drop'")?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        Ok(self.rows("SELECT state, holder FROM owners WHERE kind='drop'", [], |r| Ok((r.get(0)?, r.get(1)?)))?)
     }
 
     /// The owners that the stored records give: a replay into a temporary database of the records that `counts`
@@ -705,9 +657,7 @@ impl Db {
 
     /// The states in the free queue: dead states whose storage may still be on disk.
     pub fn queued_frees(&self) -> Result<Vec<String>> {
-        let mut st = self.cached("SELECT state FROM free_queue ORDER BY state")?;
-        let v = st.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows("SELECT state FROM free_queue ORDER BY state", [], |r| r.get::<_, String>(0))?)
     }
 
     /// Remove states from the free queue (their storage is gone, or they are live again).
@@ -720,22 +670,20 @@ impl Db {
 
     /// Present states that no owner names. Only a replay of an old database or a crash leaves them.
     pub fn leaked_states(&self) -> Result<Vec<String>> {
-        let mut st = self
-            .cached("SELECT id FROM states WHERE present=1 AND deleted=0 AND id NOT IN (SELECT state FROM owners) ORDER BY id")?;
-        let v = st.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(v)
+        Ok(self.rows(
+            "SELECT id FROM states WHERE present=1 AND deleted=0 AND id NOT IN (SELECT state FROM owners) ORDER BY id",
+            [],
+            |r| r.get::<_, String>(0),
+        )?)
     }
 
     /// The `undo` owners that `undo_allowed` refuses: a deleted line outside the deleted ring. A
     /// store written before the rule keeps them; `gc --repair` releases them.
     pub fn stale_undo_rows(&self) -> Result<Vec<Row>> {
-        let rows: Vec<Row> = {
-            let mut st = self.cached("SELECT state, kind, holder FROM owners WHERE kind='undo' ORDER BY state, holder")?;
-            let v = st
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
-                .collect::<Result<Vec<Row>, _>>()?;
-            v
-        };
+        let rows: Vec<Row> =
+            self.rows("SELECT state, kind, holder FROM owners WHERE kind='undo' ORDER BY state, holder", [], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })?;
         let mut out = Vec::new();
         for row in rows {
             if !self.undo_allowed(&row.2)? {
@@ -749,8 +697,7 @@ impl Db {
     /// so `gc --repair` frees them.
     pub fn unowned_by(&self, rows: &[Row]) -> Result<Vec<String>> {
         let named: BTreeSet<&str> = rows.iter().map(|r| r.0.as_str()).collect();
-        let mut st = self.cached("SELECT id FROM states WHERE present=1 AND deleted=0 ORDER BY id")?;
-        let all = st.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        let all = self.rows("SELECT id FROM states WHERE present=1 AND deleted=0 ORDER BY id", [], |r| r.get::<_, String>(0))?;
         Ok(all.into_iter().filter(|s| !named.contains(s.as_str())).collect())
     }
 
@@ -759,13 +706,11 @@ impl Db {
     /// by a replay (`fill_only`) or a crash. The daemon runs this hourly, so leaks need no `gc --repair`.
     /// The free step of the next command moves their storage. Returns how many states it marked.
     pub(super) fn free_old_leaks(&self, before_ms: i64) -> Result<usize> {
-        let old: Vec<String> = {
-            let mut st = self.cached(
-                "SELECT id FROM states WHERE present=1 AND deleted=0 AND time<?1 AND id NOT IN (SELECT state FROM owners) ORDER BY id",
-            )?;
-            let v = st.query_map(params![before_ms], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-            v
-        };
+        let old: Vec<String> = self.rows(
+            "SELECT id FROM states WHERE present=1 AND deleted=0 AND time<?1 AND id NOT IN (SELECT state FROM owners) ORDER BY id",
+            params![before_ms],
+            |r| r.get::<_, String>(0),
+        )?;
         if !old.is_empty() {
             self.free_leaks(&old)?;
         }
@@ -875,20 +820,17 @@ impl Db {
 
     /// The keeps of `line`: (name, state), by name.
     pub fn keeps(&self, line: &str) -> Result<Vec<(String, String)>> {
-        let mut st = self.cached("SELECT name, state FROM keeps WHERE line=?1 ORDER BY name")?;
-        let rows = st.query_map(params![line], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        Ok(self
+            .rows("SELECT name, state FROM keeps WHERE line=?1 ORDER BY name", params![line], |r| Ok((r.get(0)?, r.get(1)?)))?)
     }
 
     /// Give the keeps of `from` (the project database) their owners here, after a replay into this
     /// database (a rebuild, or the replay of the owners check): a replay makes no keep, and a kept
     /// state the ring dropped holds its parents again. A keep of a deleted line is left out.
     pub(super) fn restore_keeps(&self, from: &Db) -> Result<()> {
-        let mut st = from.cached("SELECT line, name, state FROM keeps")?;
-        let keeps = st
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(st);
+        let keeps = from.rows("SELECT line, name, state FROM keeps", [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?;
         for (line, name, state) in keeps {
             if self.line_alive(&line)? {
                 self.set_owners("keep", &format!("{line}/{name}"), &[state])?;
@@ -905,14 +847,11 @@ impl Db {
     /// Release every pin of one holder (its process is gone).
     pub fn release_holder(&self, holder: &str) -> Result<()> {
         self.with_pin_tx(|| {
-            let mut st = self.cached("SELECT state FROM owners WHERE kind='pin' AND holder=?1")?;
-            let rows: Vec<Row> = st
-                .query_map(params![holder], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?
+            let rows: Vec<Row> = self
+                .rows("SELECT state FROM owners WHERE kind='pin' AND holder=?1", params![holder], |r| r.get::<_, String>(0))?
                 .into_iter()
                 .map(|s| (s, "pin".to_string(), holder.to_string()))
                 .collect();
-            drop(st);
             self.remove_rows(rows)
         })
     }
@@ -963,6 +902,7 @@ mod tests {
             tree: None,
             times: None,
             cache_key_parts: Default::default(),
+            cache_tools: Default::default(),
             parts: Default::default(),
         }
     }

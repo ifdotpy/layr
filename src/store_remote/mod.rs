@@ -439,12 +439,20 @@ fn restore_overlay_state(orepo: &Repo, id: &str) -> Result<()> {
 /// a check takes its caches (`take_caches`, `pull_caches`, `copy_caches`, `take_follow_caches`). It reads only the
 /// records and the named cache states, and nothing when every such cache is here. The caller holds no project lock.
 /// A failure leaves the folder cold, with a warning; the command goes on. `quiet` leaves out the progress line.
+/// `folder` limits it to the cache of that folder (a merge fetches only a cache that a folder takes).
 ///
 /// It must not make each command wait: connections are quick (`gateway::quick`), a remote that failed is not asked
 /// again for `FAILED_FOR`, and a cache that a remote did not give is not asked of it again for `ABSENT_FOR`
 /// (`on-demand.json` in the remote's local folder).
-pub fn fetch_caches_on_demand(ctx: &Ctx, repo: &Repo, start: &str, source: Option<&crate::model::Line>, quiet: bool) {
-    if let Err(e) = gateway::quick(|| fetch_caches_inner(ctx, repo, start, source, quiet)) {
+pub fn fetch_caches_on_demand(
+    ctx: &Ctx,
+    repo: &Repo,
+    start: &str,
+    source: Option<&crate::model::Line>,
+    quiet: bool,
+    folder: Option<&str>,
+) {
+    if let Err(e) = gateway::quick(|| fetch_caches_inner(ctx, repo, start, source, quiet, folder)) {
         eprintln!("layr: caches not fetched from the store remote: {e:#}");
     }
 }
@@ -478,7 +486,14 @@ fn write_on_demand_marks(repo: &Repo, url: &str, marks: &mut OnDemandMarks) -> R
     crate::fsutil::atomic_write(&path, &serde_json::to_vec(marks)?, 0o600)
 }
 
-fn fetch_caches_inner(ctx: &Ctx, repo: &Repo, start: &str, source: Option<&crate::model::Line>, quiet: bool) -> Result<()> {
+fn fetch_caches_inner(
+    ctx: &Ctx,
+    repo: &Repo,
+    start: &str,
+    source: Option<&crate::model::Line>,
+    quiet: bool,
+    folder: Option<&str>,
+) -> Result<()> {
     if repo.p.is_overlay() {
         return Ok(());
     }
@@ -487,7 +502,10 @@ fn fetch_caches_inner(ctx: &Ctx, repo: &Repo, start: &str, source: Option<&crate
     };
     // The caches that the line takes, from the records: absent here, and usable by the caller (`usable_cache`).
     let mut want: std::collections::BTreeMap<String, (String, Repo)> = std::collections::BTreeMap::new();
-    for (name, _folder) in repo.folder_overlays()? {
+    for (name, of) in repo.folder_overlays()? {
+        if folder.is_some_and(|f| f != of) {
+            continue;
+        }
         let Ok(orepo) = repo.overlay_repo(&name) else { continue };
         let ids = match source {
             Some(line) => fetch::caches_of_lines_for(repo, &orepo, std::slice::from_ref(&line.name), Some(ctx.caller.uid))?,

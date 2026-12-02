@@ -1,9 +1,8 @@
 #!/bin/bash
 # ci: macos overlayfs
-# The cache adapter hook (issue #167, docs/cache-overlays.md section 19). The hook prunes the cache folders
-# that `line new`, `merge --overlays-only`, a merge, a follow pass and `save --overlays` take, to the live set of the
-# cargo adapter, before the next step. `prune=none` keeps a folder. An unknown adapter name is logged and does
-# not fail the command.
+# The cache adapter hook (issue #167, docs/cache-overlays.md section 19). Only a build that succeeded prunes a
+# cache folder (the follow pass, `layr retest prune`): `line new`, `merge --overlays-only` and `save --overlays`
+# take and save a folder as it is. `prune=none` keeps a folder. An unknown adapter name does not fail a command.
 #
 # The hook runs as the line's owner, and root is never pruned. On a non-root run (macOS, Linux as a user) the lines
 # belong to the user. On a root run (the Linux CI job) the lines belong to a test user, so the checks run as that
@@ -22,10 +21,7 @@ if [ "$(id -u)" = 0 ]; then
     # The owner runs the binary from the test folder (the checkout of the runner is not readable by the user).
     cp "$LAYR" "$T/layr" && chmod 755 "$T/layr" && LAYR=$T/layr
     # Cargo of the owner: the cargo of this machine, with a cargo home that the owner can write.
-    REAL_CARGO=$(rustup which cargo 2>/dev/null || command -v cargo || true)
-    [ -n "$REAL_CARGO" ] || { echo "FATAL: no cargo for the test owner (run with the PATH of the runner)" >&2; exit 1; }
-    TOOLS=$(dirname "$REAL_CARGO")
-    owner_cargo $OWN
+    owner_cargo "$OWN" || exit 1
     OWN_HOME=$(getent passwd $OWN | cut -d: -f6)
     owned() { runuser -u $OWN -- env PATH=$OWN_HOME/.cargo/bin:/usr/bin:/bin "$@"; }
     OWNER_ARG="--owner $OWN"
@@ -114,12 +110,6 @@ base=$(units $P/main/target)
 # The times are compared before any cargo runs in a line: a cargo run rewrites the files it compiles.
 export LAYR_CACHE_STATES=$LAYR_ROOT/projects/p/meta/overlays/$TG/states
 
-# The union copy alone, with the prune off: the copied times are the source's (cargo compares them).
-new_line other2 main
-ok "the owner sets prune=none for the union check" l overlay set $TG --prune none
-(cd "$P/other2" && l merge main --overlays-only -q >/dev/null 2>&1)
-eq "the union copy keeps the times without a prune" "0" "$(times_mismatch $P/main/target $P/other2/target)"
-ok "the owner sets prune to auto after the union check" l overlay set $TG --prune auto
 new_line other main
 
 # 1. Stale units in the saved cache of main: prune is off while they are saved.
@@ -131,27 +121,27 @@ stale=$(units $P/main/target)
 eq "prune=none keeps the stale units in the working copy" "$stale" "$(units $P/main/target)"
 ok "the owner sets prune to auto" l overlay set $TG --prune auto
 
-# 2. `line new` takes the cache as it is: no adapter runs, so the stale units come along. The next save prunes them.
+# 2. `line new` takes the cache as it is: no adapter runs, so the stale units come along. A save keeps them.
 out=$(l line new $OWNER_ARG fresh main 2>&1)
 no "line new prints no prune line" sh -c "echo \"\$1\" | grep -q 'layr: prune'" _ "$out"
 eq "line new takes the stale units (no prune at take)" "$stale" "$(units $P/fresh/target)"
 (cd "$P/fresh" && l save --overlays -q)
-eq "save --overlays of the new line prunes its cache" "$base" "$(units $P/fresh/target)"
+eq "save --overlays of the new line prunes nothing" "$stale" "$(units $P/fresh/target)"
 rebuilt=$(cb "$P/fresh" build --workspace)
 case "$rebuilt" in *Compiling*) FAIL=$((FAIL + 1)); echo "FAIL the next build of the new line compiled" ;; *) PASS=$((PASS + 1)); echo "PASS the next build of the new line compiles nothing" ;; esac
 
-# 3. `merge --overlays-only` takes the units of main into `other` (union), with no prune. The next save of `other`
-# prunes the union to the live set: the saved cache has only the units of the standard build.
+# 3. `merge --overlays-only` takes the newer cache of main into `other` whole, with no prune. The next save of `other`
+# prunes nothing either.
 out=$(cd "$P/other" && l merge main --overlays-only 2>&1)
 no "merge --overlays-only prints no prune line" sh -c "echo \"\$1\" | grep -q 'layr: prune'" _ "$out"
 merged=$(units $P/other/target)
 mismatch=$(times_mismatch $P/main/target $P/other/target)
-eq "merge --overlays-only keeps the units of both sides until the next save" "$stale" "$merged"
-eq "the union merge keeps the times of the cache" "0" "$mismatch"
+eq "merge --overlays-only takes the cache of main whole" "$stale" "$merged"
+eq "the take keeps the times of the cache" "0" "$mismatch"
 (cd "$P/other" && l save --overlays -q)
-eq "save --overlays after the union merge keeps only the live units" "$base" "$(units $P/other/target)"
+eq "save --overlays after the take prunes nothing" "$stale" "$(units $P/other/target)"
 rebuilt=$(cb "$P/other" build --workspace)
-case "$rebuilt" in *Compiling*) FAIL=$((FAIL + 1)); echo "FAIL the next build after the union merge compiled" ;; *) PASS=$((PASS + 1)); echo "PASS the next build after the union merge compiles nothing" ;; esac
+case "$rebuilt" in *Compiling*) FAIL=$((FAIL + 1)); echo "FAIL the next build after the take compiled" ;; *) PASS=$((PASS + 1)); echo "PASS the next build after the take compiles nothing" ;; esac
 
 # 4. prune=none keeps the folder: a new line from the stale cache keeps its stale units.
 ok "the owner sets prune=none again" l overlay set $TG --prune none
@@ -166,32 +156,36 @@ if [ "$(id -u)" = 0 ]; then
     no "a root-owned line prints no prune line" sh -c "echo \"\$1\" | grep -q 'layr: prune'" _ "$rootsave$rootout"
 fi
 
-# 5. A plain `save --overlays` prunes the folder before it saves: the saved cache has no stale units.
+# 5. `save --overlays` saves the folder as it is. `layr retest prune` builds the standard commands and removes what
+#    their messages do not name; the next save has no stale units.
 ok "the owner sets prune to auto" l overlay set $TG --prune auto
 cb "$P/main" build --workspace --features extra -q >/dev/null
 eq "the working copy has stale units before the save" "$stale" "$(units $P/main/target)"
 (cd "$P/main" && l save --overlays -q)
-eq "save --overlays prunes the working copy first" "$base" "$(units $P/main/target)"
+eq "save --overlays prunes nothing" "$stale" "$(units $P/main/target)"
+(cd "$P/main" && owned env $PENV "$LAYR" retest prune target) > "$T/byhand" 2>&1 || true
+has "retest prune builds and prunes by hand" "pruned with cargo" "$(cat "$T/byhand")"
+eq "only the live units stay" "$base" "$(units $P/main/target)"
+(cd "$P/main" && l save --overlays -q)
 new_line after main
-eq "the cache that the save made has no stale units" "$base" "$(units $P/after/target)"
+eq "the cache that the next save made has no stale units" "$base" "$(units $P/after/target)"
 
 # 6. An unknown adapter name does not fail the command; the log names it.
 ok "the owner sets an adapter name that does not exist" l overlay set $TG --prune nosuch
 out=$(l line new $OWNER_ARG bad main 2>&1); rc=$?
 eq "line new succeeds with an unknown adapter" "0" "$rc"
 eq "the line is there" "1" "$(l line list | grep -c '^ *bad$' | tr -d ' ')"
-# The hook runs at the save: the log names the unknown adapter, and the save still succeeds.
 out=$(cd "$P/bad" && l save --overlays 2>&1); rc=$?
 eq "save --overlays succeeds with an unknown adapter" "0" "$rc"
-has "the log names the unknown adapter" "unknown prune adapter 'nosuch'" "$out"
 ok "the owner sets prune to auto again" l overlay set $TG --prune auto
 
-# 7. A cargo that the owner cannot run: the adapter names the reason, and the folder is not pruned. (retest finds
-#    a rustup install outside PATH, so the check puts a cargo that fails first on PATH.)
+# 7. A cargo that the owner cannot run: the adapter names the reason, the folder is not pruned, and the prune by hand
+#    fails. (retest finds a rustup install outside PATH, so the check puts a cargo that fails first on PATH.)
 ok "the owner sets prune to auto for the cargo-missing check" l overlay set $TG --prune auto
 mkdir -p "$T/badcargo" && printf '#!/bin/sh\necho "cargo: not installed" >&2\nexit 127\n' > "$T/badcargo/cargo" && chmod 755 "$T/badcargo" "$T/badcargo/cargo"
-(cd "$P/other" && owned env PATH="$T/badcargo:/usr/bin:/bin" "$LAYR" retest prune target) > "$T/nocargo" 2>&1 || true
-has "a missing cargo prints the reason" "skipped: cargo metadata: cargo failed: cargo: not installed" "$(cat "$T/nocargo")"
-eq "a missing cargo keeps the units" "$base" "$(units $P/other/target)"
+(cd "$P/other" && owned env PATH="$T/badcargo:/usr/bin:/bin" "$LAYR" retest prune target) > "$T/nocargo" 2>&1
+eq "a prune by hand that could not build fails" 1 "$?"
+has "a missing cargo prints the reason" "not built with cargo: cargo metadata: cargo failed: cargo: not installed" "$(cat "$T/nocargo")"
+eq "a missing cargo keeps the units" "$stale" "$(units $P/other/target)"
 
 finish

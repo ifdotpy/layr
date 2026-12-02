@@ -235,8 +235,8 @@ impl Run<'_> {
             if len != size {
                 bail!("blob {blob} has {len} bytes, the tree says {size}");
             }
-            let cloned = self.w(|| fsx::clone_or_copy_from(&source, path))?;
-            let counter = if cloned { &self.clones } else { &self.copies };
+            let made = self.w(|| fsx::clone_or_copy_from(&source, path))?;
+            let counter = if made == fsx::Made::Clone { &self.clones } else { &self.copies };
             counter.fetch_add(1, Ordering::Relaxed);
             // The caller sets the tree's mode next.
             return Ok(());

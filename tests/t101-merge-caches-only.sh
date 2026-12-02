@@ -26,7 +26,7 @@ l save --overlays -q
 cd $P/main
 before=$(l rev-parse head)
 out=$(l merge work --overlays-only 2>&1)
-has "the merge reports the taken cache" "Merged cache target" "$out"
+has "the merge reports the taken cache" "Took cache target" "$out"
 eq "main head did not move" "$before" "$(l rev-parse head)"
 eq "main has the cache of work" bin1 "$(cat target/debug/x)"
 no "main has no file of work" test -e code.txt

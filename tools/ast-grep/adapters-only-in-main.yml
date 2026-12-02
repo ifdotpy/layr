@@ -1,0 +1,11 @@
+id: adapters-only-in-main
+language: Rust
+severity: error
+message: Core uses the cache adapter interface. Register implementations in main.rs.
+files:
+  - src/**/*.rs
+ignores:
+  - src/main.rs
+rule:
+  kind: identifier
+  regex: '^(r#)?(layr_cache|layr_retest)$'

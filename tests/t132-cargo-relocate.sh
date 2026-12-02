@@ -1,5 +1,5 @@
 #!/bin/bash
-# ci: macos overlayfs
+# ci: macos overlayfs canary
 # Location-bound cargo caches start cold in a new line, including generated OUT_DIR paths.
 # Portable caches (the default) keep the best-effort relocation; `cache-location-bound` opts a folder out.
 #
@@ -31,6 +31,7 @@ else
     REAL_CARGO=$(rustup which cargo 2>/dev/null || command -v cargo || true)
     [ -n "$REAL_CARGO" ] || { echo "FATAL: no cargo found (install rustup or add its bin folder to PATH)" >&2; exit 1; }
     export PATH="$(dirname "$REAL_CARGO"):$PATH"
+    release_cargo
     owned() { "$@"; }
     OWNER_ARG=""
 fi
@@ -83,13 +84,36 @@ out=$(cb "$P/main" test --workspace -- --nocapture)
 no "main builds nothing again" grep -q "Compiling" <<<"$out"
 # Portable output is explicitly unsafe for generated paths; exercise the opted-in relocation path.
 echo 'target regenerable cache-portable' > "$SRC/.layrattributes"
+# A binary that prints its compiled-in folder, for the target folders of their own below target. It is in `dep`, which
+# has no build script: a build script that runs again in the new line would build the binary again anyway.
+mkdir -p "$SRC/dep/src/bin" && echo 'fn main() { println!("{}", env!("CARGO_MANIFEST_DIR")); }' > "$SRC/dep/src/bin/where.rs"
 l init portable-project --from "$SRC" $OWNER_ARG -q >/dev/null
 PP=$LAYR_ROOT/projects/portable-project/lines
 (cd "$PP/main" && l protect main --remove >/dev/null 2>&1) || true
 cb "$PP/main" test --workspace --no-run >/dev/null
+# A target folder of its own below target (a sweep target_dir), and some inside the profile folder target/debug.
+NESTED="checks/api debug/checks/api debug/examples/checks"
+for d in $NESTED; do cb "$PP/main" build -p dep --bin where --target-dir "target/$d" >/dev/null; done
+ok "the nested binary names main" test "$("$PP/main/target/checks/api/debug/where")" = "$(cd "$PP/main" && pwd -P)/dep"
 (cd "$PP/main" && l save --overlays -q)
 err=$(cd "$PP/main" && new_line portable main 2>&1 >/dev/null)
-has "the opt-in runs relocation" "units named the old path" "$err"
+has "the opt-in runs relocation" "units rewritten " "$err"
+for d in $NESTED; do
+    ok "target/$d was taken" test -x "$PP/portable/target/$d/debug/where"
+    cb "$PP/portable" build -p dep --bin where --target-dir "target/$d" >/dev/null
+    ok "the binary of target/$d names the new line" test "$("$PP/portable/target/$d/debug/where")" = "$(cd "$PP/portable" && pwd -P)/dep"
+done
 # Cargo 1.100 keeps unit output in build/<package>/<hash>; older Cargo in deps.
 ok "the portable dependency output is copied" test -d "$PP/portable/target/debug/deps" -o -d "$PP/portable/target/debug/build"
+
+# A profile in a layout that layr does not know (here: its fingerprints in a folder of another name) next to the
+# real one: its units cannot be checked, so the whole folder starts cold at the new path, with the reason.
+mkdir -p "$PP/main/target/legacy/deps" "$PP/main/target/legacy/.fingerprints/where-0123456789abcdef"
+printf '%s/target/legacy/deps/where-0123456789abcdef.d: dep/src/bin/where.rs\n\n# env-dep:CARGO_MANIFEST_DIR=%s/dep\n' \
+    "$PP/main" "$PP/main" > "$PP/main/target/legacy/deps/where-0123456789abcdef.d"
+(cd "$PP/main" && l save --overlays -q)
+err=$(cd "$PP/main" && new_line unknown main 2>&1 >/dev/null)
+has "an unknown layout is not relocated" "legacy holds cargo output in a layout that layr does not know" "$err"
+no "the new line does not get that folder" test -e "$PP/unknown/target/legacy"
+no "nor the known profile next to it" test -e "$PP/unknown/target/debug"
 finish

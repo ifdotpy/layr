@@ -56,25 +56,6 @@ pub fn line(ctx: &Ctx, args: &[String]) -> Result<i32> {
     line_command(ctx, rest, sub)
 }
 
-/// True when `a` and `b` reside on the same filesystem/volume (supporting APFS/btrfs reflink clones).
-pub(crate) fn same_filesystem(a: &std::path::Path, b: &std::path::Path) -> Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    if std::fs::metadata(a)?.dev() == std::fs::metadata(b)?.dev() {
-        return Ok(true);
-    }
-    #[cfg(all(target_os = "linux", not(feature = "overlayfs")))]
-    {
-        // Btrfs gives each subvolume a distinct device number.
-        use std::os::fd::AsFd;
-        let source = std::fs::File::open(a)?;
-        let target = std::fs::File::open(b)?;
-        if let (Ok(fa), Ok(fb)) = (crate::sys::filesystem_uuid(source.as_fd()), crate::sys::filesystem_uuid(target.as_fd())) {
-            return Ok(fa == fb);
-        }
-    }
-    Ok(false)
-}
-
 /// Clear early diagnostic when a working folder and `LAYR_ROOT` / store reside on different filesystems/volumes.
 pub(crate) fn cross_volume_error(target: &std::path::Path, store: &std::path::Path) -> anyhow::Error {
     exit(
@@ -133,7 +114,7 @@ pub(crate) fn move_target(ctx: &Ctx, repo: &crate::repo::Repo, from: &std::path:
     if to.starts_with(from) {
         return Err(fail("the target is inside the folder of the line".into()));
     }
-    if !same_filesystem(&parent, &repo.p.lines_dir())? {
+    if !crate::fs::same_filesystem(&parent, &repo.p.lines_dir())? {
         return Err(cross_volume_error(&parent, &root));
     }
     if crate::linepaths::index(&ctx.store.root).iter().any(|e| e.path.starts_with(&to) || to.starts_with(&e.path)) {
@@ -842,7 +823,7 @@ fn line_command(ctx: &Ctx, args: &[String], sub: &str) -> Result<i32> {
         };
         // A plain fetch or clone takes only the records of a cache overlay: the cache that the new lines start from
         // comes now from the store remote, before the lock.
-        crate::store_remote::fetch_caches_on_demand(ctx, repo, &from, from_line, a.has("-q") || a.has("--json"));
+        crate::store_remote::fetch_caches_on_demand(ctx, repo, &from, from_line, a.has("-q") || a.has("--json"), None);
         let prepared = repo.prepare_named_lines(ctx, names, &from, owner, from_line, view)?;
         // Test hook: wait after the prepare step, so a test can move the start before the commit.
         if let Some(ms) = std::env::var("LAYR_TEST_LINE_NEW_PAUSE_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
@@ -1046,7 +1027,7 @@ pub fn adopt(ctx: &Ctx, args: &[String]) -> Result<i32> {
     // The caches of the line: a plain fetch takes only the records of a cache overlay, so they come now from the
     // store remote, before the lock (`take_caches` below runs under it).
     if !repo.working(&l).exists() {
-        crate::store_remote::fetch_caches_on_demand(ctx, repo, &l.head, Some(&l), false);
+        crate::store_remote::fetch_caches_on_demand(ctx, repo, &l.head, Some(&l), false, None);
     }
     let _lock = repo.p.lock_maintenance()?;
     let w = repo.working(&l);
@@ -1065,7 +1046,7 @@ pub fn adopt(ctx: &Ctx, args: &[String]) -> Result<i32> {
     }
     // Fail early with a clear diagnostic if the target working folder resides on another volume than LAYR_ROOT.
     if let Some(ancestor) = w.ancestors().find(|p| p.exists()) {
-        if !same_filesystem(ancestor, &repo.p.lines_dir())? {
+        if !crate::fs::same_filesystem(ancestor, &repo.p.lines_dir())? {
             let root = ctx.store.root.canonicalize().unwrap_or_else(|_| ctx.store.root.clone());
             return Err(cross_volume_error(&w, &root));
         }

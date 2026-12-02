@@ -665,13 +665,62 @@ fn remove(ctx: &Ctx, args: &[String]) -> Result<i32> {
             format!("error: overlay '{name}' has no platform: remove takes only an overlay of build output (property platform), its files are history"),
         ));
     }
+    let folder = repo.overlay_setting(&name, "folder")?;
     let orepo = repo.overlay_repo(&name)?;
-    if !orepo.is_admin(ctx) {
-        return Err(exit(1, format!("permission denied: only the owner of overlay '{name}' removes it")));
+    let authorize = || -> Result<()> {
+        if !orepo.is_admin(ctx) {
+            return Err(exit(1, format!("permission denied: only the owner of overlay '{name}' removes it")));
+        }
+        crate::overlay_managers::of(repo, &name)?.require(&ctx.store.machine.id)
+    };
+    authorize()?;
+    let leases = repo.p.line_leases(repo.lines()?.into_iter().map(|line| (line.id, line.name)))?;
+    let _lock = leases.lock(&repo.p)?;
+    anyhow::ensure!(
+        visible_info(ctx, repo, &name)?.root == info.root
+            && repo.regenerable_overlay(&name)?
+            && repo.overlay_setting(&name, "folder")? == folder,
+        "cache overlay '{name}' changed while waiting for the project lock; retry removal"
+    );
+    authorize()?;
+    let lines = repo.lines()?;
+    for line in &lines {
+        leases
+            .require_line(&repo.p, &line.id)
+            .map_err(|_| anyhow::anyhow!("the project's lines changed while waiting for the project lock; retry removal"))?;
     }
-    crate::overlay_managers::of(repo, &name)?.require(&ctx.store.machine.id)?;
-    let folder = repo.overlay_setting(&name, "folder")?.and_then(|v| v.as_str().map(str::to_owned));
-    let _lock = repo.p.lock_maintenance()?;
+    // Keep the overlay discoverable if a busy cache or a failed conversion requires a retry.
+    if let Some(folder) = folder.as_ref().and_then(|v| v.as_str()) {
+        for line in &lines {
+            if line.machine != ctx.store.machine.id || !repo.working(line).exists() {
+                continue;
+            }
+            if repo.authorize_line(ctx, line, crate::repo::LineOp::Save).is_err() {
+                eprintln!("warning: line {} keeps {folder} as a cache: its owner saves it as a plain folder", line.name);
+                continue;
+            }
+            repo.uncache_line(line, folder)?;
+        }
+    }
+    // The stacks of the lines drop the overlay, and pending moves into it are cancelled.
+    for line in &lines {
+        let layers = repo.layers(line)?;
+        if layers.iter().any(|l| l.overlay == name) {
+            let kept: Vec<Layer> = layers.into_iter().filter(|l| l.overlay != name).collect();
+            let mut rec = crate::model::DraftRecord::new("overlay.use");
+            rec.data = serde_json::json!({
+                "folder_view": repo.public_view_data(&line.id, &kept)?,
+            });
+            repo.commit_record(&_lock, ctx, rec)?;
+        }
+        if line.machine == ctx.store.machine.id {
+            let mut pending = repo.read_pending_moves(line)?;
+            if pending.values().any(|o| *o == name) {
+                pending.retain(|_, o| *o != name);
+                repo.set_pending_moves(line, &pending)?;
+            }
+        }
+    }
     // The overlay's settings go (null deletes a setting); the marker keeps its root for gc. The
     // marker is a string, not an object: an object would read as an overlay of that name.
     let prefix = format!("overlay.{name}");
@@ -686,39 +735,6 @@ fn remove(ctx: &Ctx, args: &[String]) -> Result<i32> {
     let mut rec = crate::model::DraftRecord::new("config");
     rec.data = serde_json::json!({"config": cfg});
     repo.commit_record(&_lock, ctx, rec)?;
-    // The stacks of the lines drop the overlay, and pending moves into it are cancelled.
-    for line in repo.lines()? {
-        let layers = repo.layers(&line)?;
-        if layers.iter().any(|l| l.overlay == name) {
-            let kept: Vec<Layer> = layers.into_iter().filter(|l| l.overlay != name).collect();
-            let mut rec = crate::model::DraftRecord::new("overlay.use");
-            rec.data = serde_json::json!({
-                "folder_view": repo.public_view_data(&line.id, &kept)?,
-            });
-            repo.commit_record(&_lock, ctx, rec)?;
-        }
-        if line.machine == ctx.store.machine.id {
-            let mut pending = repo.pending_moves(&line);
-            if pending.values().any(|o| *o == name) {
-                pending.retain(|_, o| *o != name);
-                repo.set_pending_moves(&line, &pending)?;
-            }
-        }
-    }
-    // The cache folders of the working folders of this machine become plain folders with their files.
-    if let Some(folder) = folder {
-        for line in repo.lines()? {
-            let w = repo.working(&line);
-            if line.machine != ctx.store.machine.id || !w.exists() {
-                continue;
-            }
-            if repo.authorize_line(ctx, &line, crate::repo::LineOp::Save).is_err() {
-                eprintln!("warning: line {} keeps {folder} as a cache: its owner saves it as a plain folder", line.name);
-                continue;
-            }
-            repo.uncache_line(&line, &folder)?;
-        }
-    }
     outln!(ctx, "Removed cache overlay {name}");
     Ok(0)
 }

@@ -147,7 +147,6 @@ impl Store {
     /// damage, or a kept state that cannot be read, changes nothing (fsck reports it). Returns the new packs and
     /// objects, and in `removed` the packs that went.
     pub fn compact_packs(&self, keep: &std::collections::BTreeSet<String>, blobs: &HashSet<Id>) -> Result<PackReport> {
-        use rayon::prelude::*;
         ensure!(self.pruning.load(std::sync::atomic::Ordering::SeqCst), "only a pruning handle compacts packs");
         let mut roots = Vec::new();
         for entry in fs::read_dir(self.root.join("states"))? {
@@ -191,16 +190,7 @@ impl Store {
         let codec = crate::zstdx::Codec { level: self.options.pack_level, long: self.options.pack_long, dict: None };
         let mut builder = Builder::new(self.options.block_size);
         let mut full: Vec<Builder> = Vec::new();
-        let flush = |full: &mut Vec<Builder>, report: &mut PackReport| -> Result<()> {
-            let done =
-                std::mem::take(full).into_par_iter().map(|b| self.write_pack(b, &codec)).collect::<Result<Vec<PackReport>>>()?;
-            for d in done {
-                report.packs += d.packs;
-                report.objects += d.objects;
-                report.pack_bytes += d.pack_bytes;
-            }
-            Ok(())
-        };
+        let flush = |full: &mut Vec<Builder>, report: &mut PackReport| self.flush_packs(full, &codec, report, false);
         // A live object of an old pack that another pack keeps is not written twice.
         let compacted: HashSet<u32> = old.iter().map(|(n, _)| *n).collect();
         let mut seen: HashSet<Id> = HashSet::new();

@@ -36,13 +36,26 @@ cast_possible_wrap = "warn"
 fn_params_excessive_bools = "warn"
 struct_excessive_bools = "warn"
 manual_let_else = "warn"
+disallowed_methods = "warn"
 undocumented_unsafe_blocks = "deny"
 
 # Lower numbers may not depend on higher numbers. Leaf packages also reject heavy dependencies.
 [workspace.metadata.layers]
-layr-adapter = { layer = 0, dependencies = [], leaf = true }
+layr-adapter = { layer = 0, dependencies = [
+  "layr-types",
+], leaf = true, normal-dependencies = [
+  "layr-types",
+  "libc",
+  "serde",
+  "serde_json",
+] }
 layr-api = { layer = 0, dependencies = [], leaf = true }
-layr-fs-unix = { layer = 1, dependencies = ["layr-fs-core"], leaf = true, normal-dependencies = ["layr-fs-core", "rustix"] }
+layr-fs-unix = { layer = 1, dependencies = [
+  "layr-fs-core",
+], leaf = true, normal-dependencies = [
+  "layr-fs-core",
+  "rustix",
+] }
 layr-fs-common = { layer = 1, dependencies = ["layr-fs-core"], leaf = true, normal-dependencies = ["layr-fs-core"] }
 layr-fs-plain = { layer = 2, dependencies = ["layr-fs-core", "layr-fs-common", "layr-fs-unix"] }
 layr-fs-core = { layer = 0, dependencies = [], leaf = true, normal-dependencies = ["serde"] }
@@ -67,7 +80,15 @@ layr-zstd-frame = { layer = 0, dependencies = [
   "zstd-safe",
 ] }
 layr-store = { layer = 1, dependencies = ["layr-hashers", "layr-object-format", "layr-zstd-frame"] }
-layr-cache = { layer = 1, dependencies = ["layr-adapter"] }
+layr-cache = { layer = 1, dependencies = [
+  "layr-adapter",
+], normal-dependencies = [
+  "layr-adapter",
+  "anyhow",
+  "libc",
+  "serde_json",
+  "toml",
+] }
 layr-model = { layer = 2, dependencies = ["layr-hashers", "layr-store", "layr-types"] }
 layr-matching = { layer = 0, dependencies = [], leaf = true, normal-dependencies = [] }
 layr-objects = { layer = 2, dependencies = ["layr-fs-core", "layr-hashers", "layr-object-format", "layr-zstd-frame"] }

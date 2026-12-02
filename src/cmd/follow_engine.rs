@@ -4,7 +4,7 @@
 
 use layr_store::sync::RemoteSync;
 
-use crate::cache_overlay::Source;
+use crate::cache_overlay::{Pulled, Source};
 use crate::cmd::{admin, mergecmd, remote};
 use crate::ctx::{Caller, Ctx};
 use crate::ids;
@@ -300,11 +300,12 @@ impl<'a> Repo<'a> {
             if behind.is_empty() && cache_error.is_some() {
                 return Ok(Some(format!("up to date; remote cache not taken: {:#}", cache_error.unwrap())));
             }
-            return Ok(Some(match self.take_follow_caches(ctx, line, Vec::new(), Some(&head), true) {
-                Ok(_) if cache_error.is_some() => format!("up to date; remote cache not taken: {:#}", cache_error.unwrap()),
-                Ok(_) if remote_taken && behind.is_empty() => "up to date; remote caches taken and saved".into(),
-                Ok(_) => format!("up to date; caches saved with the head ({})", behind.join(", ")),
-                Err(e) => format!("up to date; caches not saved: {e:#}"),
+            // A cache build or save that failed fails the pass (its retry stays due).
+            self.take_follow_caches(ctx, line, Vec::new(), Some(&head), true, &[]).context("up to date")?;
+            return Ok(Some(match cache_error {
+                Some(e) => format!("up to date; remote cache not taken: {e:#}"),
+                None if remote_taken && behind.is_empty() => "up to date; remote caches taken and saved".into(),
+                None => format!("up to date; caches saved with the head ({})", behind.join(", ")),
             }));
         }
         if !explicit && refused.is_some_and(|r| r.remote == fetched && r.line == head) {
@@ -333,15 +334,18 @@ impl<'a> Repo<'a> {
         let after = self.line(&line.id)?.head;
         let short = ids::short(&fetched);
         let mut text = if after == fetched { format!("fast-forward to {short}") } else { format!("merged {short}") };
-        let cache_error =
-            if is_store && after == fetched { self.take_store_follow_caches(ctx, line, remote, &fetched).err() } else { None };
-        if let Some(e) = cache_error {
+        let store = (is_store && after == fetched).then(|| self.take_store_follow_caches(ctx, line, remote, &fetched));
+        let taken = store.unwrap_or(Ok(Vec::new())).unwrap_or_else(|e| {
             text.push_str(&format!("; remote cache not taken: {e:#}"));
-        }
-        match self.follow_caches(ctx, line, remote, &head) {
+            Vec::new()
+        });
+        // A cache build or save that failed fails the pass after the merge and the cleanup below (the merge stays; the
+        // build's retry stays due).
+        let caches = self.follow_caches(ctx, line, remote, &head, &taken);
+        match &caches {
             Ok((taken, Some(reason))) if taken.is_empty() => text.push_str(&format!("; no cache taken: {reason}")),
             Ok(_) => {}
-            Err(e) => text.push_str(&format!("; caches not taken: {e:#}")),
+            Err(e) => text.push_str(&format!("; {e:#}")),
         }
         // A merge on the remote (a merge queue, a squash of a pull request) brought the work of local lines: their
         // caches go (docs/cache-overlays.md, section 22). An error keeps the caches of that line only.
@@ -353,6 +357,10 @@ impl<'a> Repo<'a> {
             for e in errors {
                 let _t = crate::trace::span(e);
             }
+        }
+        if caches.is_err() {
+            *pending = None;
+            bail!("{text}");
         }
         Ok(Some(text))
     }
@@ -393,6 +401,7 @@ impl<'a> Repo<'a> {
         let overlays = self.folder_overlays()?;
         let all: BTreeSet<String> = overlays.iter().map(|(_, folder)| folder.clone()).collect();
         let mut folders = Vec::new();
+        let mut pulled = Vec::new();
         let source = Source::ExactState(head, &line.id, None);
         for (name, folder) in overlays {
             let key = self.cache_key(ctx, &name, &self.working(&now), self.owner_ids(&now).0)?;
@@ -403,13 +412,14 @@ impl<'a> Repo<'a> {
             let skip = all.iter().filter(|f| *f != &folder).cloned().collect();
             let exact = Source::ExactState(head, &line.id, Some(&id));
             let taken = self.pull_caches(ctx, &now, &exact, &skip)?;
-            if !taken.is_empty() {
+            if taken.iter().any(|(_, pulled)| matches!(pulled, Pulled::Taken(..))) {
                 recorded.folders.entry(folder.clone()).and_modify(|seen| seen.insert(id.clone())).or_insert(SeenCaches::One(id));
                 crate::fsutil::atomic_write(&path, &serde_json::to_vec(&recorded)?, 0o600)?;
                 folders.push(folder);
             }
+            pulled.extend(taken);
         }
-        crate::source_times::apply(&self.working(line), &folders)?;
+        self.apply_source_times(ctx, &now, &pulled);
         Ok(folders)
     }
 
@@ -420,16 +430,18 @@ impl<'a> Repo<'a> {
         line: &Line,
         remote: &str,
         before: &str,
-    ) -> Result<(Vec<(String, String)>, Option<String>)> {
-        self.take_follow_caches(ctx, line, self.cache_sources(remote)?, Some(before), true)
+        store_taken: &[String],
+    ) -> Result<(Vec<(String, Pulled)>, Option<String>)> {
+        self.take_follow_caches(ctx, line, self.cache_sources(remote)?, Some(before), true, store_taken)
     }
 
-    /// Takes the caches of `sources` (newest first) into `line`, then saves them as `save --overlays` does (prune,
-    /// then save). The follow pass and a local merge both use it. `warm`: the adapters build the standard commands
-    /// into each cache folder before the prune (the follow pass; a change from the remote may come without a
-    /// cache). `before` is the head before the merge: the rule
-    /// of a protected line is checked against it. Returns the folder and the state of each cache taken, and the reason
-    /// a candidate was refused (the last one).
+    /// Takes the caches of `sources` (newest first) into `line` (`pull_caches`: each folder takes one whole cache or
+    /// keeps its own). The follow pass and a local merge both use it. `warm` (the follow pass; a change from the
+    /// remote may come without a cache): the adapters build the standard commands into each cache folder (a build
+    /// that succeeded removes what the folder no longer needs), and the caches are saved. A local merge saves nothing: a taken folder is the
+    /// incoming state, and a kept one stays what it was. `before` is the head before the merge: the rule of a
+    /// protected line is checked against it. Returns what happened to each folder, and the reason a candidate was
+    /// refused (the last one).
     pub(crate) fn take_follow_caches(
         &self,
         ctx: &Ctx,
@@ -437,7 +449,8 @@ impl<'a> Repo<'a> {
         sources: Vec<Line>,
         before: Option<&str>,
         warm: bool,
-    ) -> Result<(Vec<(String, String)>, Option<String>)> {
+        store_taken: &[String],
+    ) -> Result<(Vec<(String, Pulled)>, Option<String>)> {
         // Cache saves wait for this build, while ordinary head saves can trigger a retry.
         let _cache_lock = self.cache_build_lock(line)?;
         // The line lock comes before the shadow of a fast line (`views::release_shadow`).
@@ -464,9 +477,9 @@ impl<'a> Repo<'a> {
             let name = cand.name.clone();
             match self.take_candidate_caches(ctx, line, cand, before, &done) {
                 Ok(Ok(pulled)) => {
-                    for (folder, state) in pulled {
+                    for (folder, pulled) in pulled {
                         done.insert(folder.clone());
-                        taken.push((folder, state));
+                        taken.push((folder, pulled));
                     }
                 }
                 Ok(Err(reason)) => refusal = Some(reason),
@@ -474,26 +487,31 @@ impl<'a> Repo<'a> {
             }
         }
         // The merge wrote the changed files with a new time; the ones the taken caches were built from get their time
-        // back (docs/cache-overlays.md, section 20), before the prune reads them.
-        let folders_taken: Vec<String> = done.iter().cloned().collect();
-        if let Err(e) = crate::source_times::apply(&self.working(line), &folders_taken) {
-            eprintln!("warning: source file times of the caches not set: {e:#}");
-        }
-        // A change without a cache (a merge on the remote of a branch with no line here) leaves units to build. The
-        // build runs once here, so the lines from this line start warm (docs/follow.md).
-        // Cache transfer is complete. Allow a head save during the build and check it again.
+        // back (docs/cache-overlays.md, section 20), before a build reads them.
+        self.apply_source_times(ctx, line, &taken);
+        // The installs that the follow pass's merge left: named before the build (`install_required`).
         if warm {
+            let pulled = taken.iter().filter(|(_, how)| matches!(how, Pulled::Taken(..))).map(|(f, _)| f.clone());
+            self.install_required(&line.id, &pulled.chain(store_taken.iter().cloned()).collect::<Vec<_>>());
+            // A change without a cache (a merge on the remote of a branch with no line here) leaves units to build. The
+            // build runs once here, so the lines from this line start warm (docs/follow.md).
+            // Cache transfer is complete. Allow a head save during the build and check it again.
             // The shadow of a fast line goes before its line lock (`views::release_shadow`): the
             // build takes minutes, and every command on the line reads the shadow.
             crate::views::release_shadow(&self.p, &line.id);
             drop(preparation_lock);
         }
         let mut paused = false;
+        // Every folder's cleanup was done; else the pass saves the build and fails, and the next pass retries.
+        let mut clean = true;
         let built_head = if warm {
             build_for_stable_head(
                 || Ok(self.line(&line.id)?.head),
                 || {
-                    let built = folders.iter().fold(true, |all, folder| self.warm_cache_folder(line, folder) & all);
+                    // Every folder builds; the pass is clean when every cleanup was.
+                    let (built, swept) = (folders.iter().map(|folder| self.warm_cache_folder(ctx, line, folder)))
+                        .fold((true, true), |all, one| (all.0 & one.0, all.1 & one.1));
+                    clean = swept;
                     if !paused {
                         if let Some(ms) =
                             std::env::var("LAYR_TEST_FOLLOW_AFTER_BUILD_PAUSE_MS").ok().and_then(|v| v.parse::<u64>().ok())
@@ -510,9 +528,6 @@ impl<'a> Repo<'a> {
         } else {
             None
         };
-        // Prunes each taken folder, then saves the caches of the line.
-        // The follow pass runs in the background, so its prune may take long on a loaded machine.
-        let save = || admin::save(ctx, &["--overlays".to_string(), "-q".to_string()]);
         if warm {
             if let Some(ms) = std::env::var("LAYR_TEST_FOLLOW_BEFORE_PUBLISH_PAUSE_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
                 eprintln!("layr: test pause before follow cache publish");
@@ -533,22 +548,21 @@ impl<'a> Repo<'a> {
                 }
             }
             let now = self.line(&line.id)?;
+            self.set_unbuilt(&now, true)?;
             if built_head.as_deref() != Some(now.head.as_str()) {
-                self.set_unbuilt(&now, true)?;
                 bail!("cache build did not finish for the current head; the next follow pass will retry");
             }
-            self.set_unbuilt(&now, true)?;
-            Repo::with_prune_limit(crate::cache_hook::BACKGROUND_PRUNE_LIMIT, || {
-                admin::save_expected_head(ctx, &["--overlays".to_string(), "-q".to_string()], Some(&now.head))
-            })?;
+            // The save names the tools of the checkout that was built: another command may have changed it since the
+            // transfer probed.
+            crate::cache_hook::clear_toolchain_probes();
+            admin::save_expected_head(ctx, &["--overlays".to_string(), "-q".to_string()], Some(&now.head))?;
+            // The build is saved; a cleanup that failed keeps the mark, so the next pass builds and sweeps again.
+            if !clean {
+                bail!("the cache cleanup failed; the next follow pass retries");
+            }
             self.set_unbuilt(&now, false)?;
-            return Ok((taken, refusal));
         }
-        save()?;
-        // A local merge saves without a build. A followed line must build again on its next pass.
-        if target(self, line)?.is_some() {
-            self.set_unbuilt(line, true)?;
-        }
+        // A local merge does not build: a followed line stays marked unbuilt for its next pass.
         Ok((taken, refusal))
     }
 
@@ -561,7 +575,7 @@ impl<'a> Repo<'a> {
         cand: Line,
         before: Option<&str>,
         done: &BTreeSet<String>,
-    ) -> Result<std::result::Result<Vec<(String, String)>, String>> {
+    ) -> Result<std::result::Result<Vec<(String, Pulled)>, String>> {
         let theirs = self.localize(cand)?;
         let refused = {
             let _lock = self.p.lock_maintenance()?;
@@ -712,93 +726,6 @@ mod tests {
         assert_eq!(got["LAYR_GATEWAY_TOKEN_FILE"], "/home/u/.config/token");
         assert!(daemon_credentials(|_| None).is_empty());
     }
-    use crate::repo::Repo;
-    use std::time::Duration;
-
-    #[test]
-    #[cfg_attr(feature = "overlayfs", ignore = "OverlayFS registry requires root")]
-    fn a_local_merge_can_save_caches_under_its_preparation_leases() -> anyhow::Result<()> {
-        // The OverlayFS registry of a temporary store needs the root service (overlayfs.sh runs ignored tests too).
-        if cfg!(feature = "overlayfs") {
-            return Ok(());
-        }
-        use crate::ctx::{Caller, Ctx};
-        use crate::model::{Line, LineChange};
-        use crate::store::{db_file, Project, Store};
-        let root = crate::repo::Temp::directory(
-            std::env::temp_dir().join(format!("layr-local-cache-leases-{}", crate::ids::new_id())),
-            0o700,
-        )?;
-        if !crate::fs::host().namespace.supported(&root.path) {
-            return Ok(());
-        }
-        let store = Store::open(&root.path.join("store"))?;
-        let dir = store.project_dir("p")?;
-        crate::store::mkdir_mode(&dir.join("meta"), 0o700)?;
-        crate::store::mkdir_mode(&dir.join("meta/db"), 0o700)?;
-        crate::store::mkdir_mode(&dir.join("states"), 0o700)?;
-        crate::store::mkdir_mode(&dir.join("lines"), 0o711)?;
-        let working = dir.join("lines/main");
-        crate::fs::create(&working)?;
-        let ctx = Ctx {
-            store,
-            caller: Caller::from_uid(rustix::process::geteuid().as_raw()),
-            cwd: working,
-            env: std::collections::HashMap::from([("LAYR_PROJECT".into(), "p".into()), ("LAYR_LINE".into(), "main".into())]),
-            out: std::cell::RefCell::new(Box::new(std::io::sink())),
-            author: Default::default(),
-            captures: Default::default(),
-        };
-        let p = Project {
-            lease: Default::default(),
-            store: &ctx.store,
-            name: "p".into(),
-            dir: dir.clone(),
-            id: crate::ids::new_id(),
-            db: crate::db::Db::open(&db_file(&dir))?,
-        };
-        let line = Line {
-            id: crate::ids::new_id(),
-            name: "main".into(),
-            head: crate::ids::new_id(),
-            owner: ctx.caller.uid,
-            machine: ctx.store.machine.id.clone(),
-        };
-        // An object-backed head avoids requiring privileged native send streams.
-        let objects = crate::objstore::open(&p)?;
-        let tree = objects.put_tree(&layr_objects::Tree::default())?;
-        let times = objects.put_times(&layr_objects::times::Times { own: 0, records: Vec::new() })?;
-        let repo = Repo { restore_from_remote: true, p, ctx: Some(&ctx) };
-        {
-            let locked = repo.p.lock_maintenance()?;
-            let mut project = crate::model::DraftRecord::new("project");
-            project.data = serde_json::json!({"id":repo.p.id,"name":"p","config":{
-                "access":{format!("user:{}",ctx.caller.uid):"admin"}, "protect":{"main":{}}
-            }});
-            locked.append(project, &ctx.actor())?;
-            let mut state = crate::model::DraftRecord::new("state");
-            state.states.push(serde_json::from_value(serde_json::json!({"id":line.head,"kind":"commit", "subvol":"",
-                "author":ctx.author(),"time":crate::ids::now_ms(),"tree":tree.hex(),"times":times.hex()}))?);
-            locked.append(state, &ctx.actor())?;
-            let mut creation = crate::model::DraftRecord::new("line.create");
-            creation.lines.insert(
-                line.id.clone(),
-                LineChange {
-                    transition: crate::model::LineTransition::Create { after: repo.line_state(&line, &line.head) },
-                    working_before: None,
-                    working_after: None,
-                },
-            );
-            locked.append(creation, &ctx.actor())?;
-        }
-        let before = repo.p.db.last_seq(&ctx.store.machine.id)?;
-        let result = repo.take_follow_caches(&ctx, &line, Vec::new(), None, false);
-        crate::free::finish(&ctx);
-        assert_eq!(result?, (Vec::new(), None));
-        assert!(repo.p.db.last_seq(&ctx.store.machine.id)? > before, "the nested save published its cache state");
-        Ok(())
-    }
-
     #[test]
     fn a_follow_build_retries_a_moved_head_and_stops_after_three_moves() {
         use std::cell::{Cell, RefCell};
@@ -867,15 +794,6 @@ mod tests {
         assert!(restored.folders["target"].contains("old"));
         assert!(restored.folders["target"].contains("new"));
         assert!(!restored.folders["target"].contains("other"));
-    }
-
-    #[test]
-    fn the_background_prune_limit_holds_inside_and_is_restored_after() {
-        let inside =
-            Repo::with_prune_limit(Duration::from_secs(600), || Repo::with_prune_limit(Duration::from_secs(5), || 1) + 1);
-        assert_eq!(inside, 2);
-        assert_eq!(Repo::prune_limit(), crate::cache_hook::HOOK_LIMIT);
-        assert_eq!(Repo::with_prune_limit(Duration::from_secs(600), Repo::prune_limit), Duration::from_secs(600));
     }
 
     #[test]

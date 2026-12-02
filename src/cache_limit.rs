@@ -5,12 +5,13 @@
 //! longest ago, until it fits. A dropped cache keeps its record: a command that takes it fetches it from a store
 //! remote, or the folder starts cold. The newest cache of each line with a working folder here stays, and so does a
 //! cache that a running command pinned.
+use crate::cache_journal::Action;
 use crate::repo::Repo;
 use crate::store::Project;
 use anyhow::{Context, Result};
+use layr_adapter::Cause;
 use layr_objects::{Id, Node, Store};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
 
 /// Project config key: a size (`50G`, `800M`, a number of bytes), or `off`.
 pub(crate) const KEY: &str = "cache.local-limit";
@@ -88,42 +89,62 @@ fn last_use(p: &Project, id: &str, saved: i64) -> i64 {
     noted.max(saved)
 }
 
-/// The bytes that the cache storage of the overlay project `p` takes here: its object store and its state folders, as
-/// allocated blocks. A clone of a blob in a state folder counts twice (APFS and btrfs share its blocks).
-pub(crate) fn local_bytes(p: &Project) -> u64 {
-    [crate::objstore::dir(p), p.dir.join("states"), p.dir.join("deltas")].iter().map(|dir| allocated(dir)).sum()
+/// Bytes on disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Allocated(pub u64);
+
+/// Bytes of file content (the sizes of blobs), whatever they take on disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Logical(pub u64);
+
+/// The disk bytes of the cache storage of the project here: the object stores and the state folders of all its cache
+/// overlays, each extent once, also when a state, a hot blob, another overlay or a live line shares it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Footprint {
+    Measured {
+        /// Data at known places on disk, each place once.
+        located: Allocated,
+        /// Data without a disk location (inline, compressed or unplaced FIEMAP data), at its length, once per file of
+        /// each snapshot: an upper bound of its disk bytes.
+        unlocated: Allocated,
+    },
+    /// The scan of a folder failed: no bound.
+    Unknown(String),
 }
 
-fn allocated(dir: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    let mut total = 0;
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(folder) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
-        for entry in entries.flatten() {
-            let Ok(meta) = entry.path().symlink_metadata() else { continue };
-            total += meta.blocks() * 512;
-            if meta.is_dir() {
-                pending.push(entry.path());
-            }
+/// How a footprint compares with the limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fit {
+    Under,
+    Over(Allocated),
+    /// Only an upper estimate, or nothing known, is over the limit: no cache is dropped on that.
+    Uncertain,
+}
+
+impl Footprint {
+    fn fit(&self, limit: u64) -> Fit {
+        match self {
+            Self::Measured { located, .. } if located.0 > limit => Fit::Over(*located),
+            Self::Measured { located, unlocated } if located.0.saturating_add(unlocated.0) <= limit => Fit::Under,
+            Self::Measured { .. } | Self::Unknown(_) => Fit::Uncertain,
         }
     }
-    total
 }
 
 /// One cache overlay of the project.
 struct Overlay<'a> {
     name: String,
     repo: Repo<'a>,
-    bytes: u64,
 }
 
 /// What a run did, or would do with `dry`.
-#[derive(Default)]
 pub(crate) struct Report {
     pub limit: u64,
-    pub before: u64,
-    pub after: u64,
+    pub before: Footprint,
+    /// The file bytes that only the dropped states named: the planner's estimate, not freed disk.
+    pub estimate: Logical,
+    /// Measured again after the states went; none for a dry run.
+    pub after: Option<Footprint>,
     /// Overlay and state of each cache that went (would go).
     pub dropped: Vec<(String, String)>,
     /// Overlays that a running command used: they stay for the next run.
@@ -131,10 +152,21 @@ pub(crate) struct Report {
 }
 
 impl Report {
-    /// Whether this run dropped caches or remains over `cache.local-limit` (e.g. active live line heads
-    /// alone exceed the limit) and should report an actionable notice.
-    pub(crate) fn needs_notice(&self) -> bool {
-        !self.dropped.is_empty() || self.after > self.limit
+    /// Worth a line: something went (would go), the limit may be crossed and nothing went for that, or the live
+    /// caches alone stay over it.
+    pub(crate) fn notable(&self) -> bool {
+        !self.dropped.is_empty() || self.before.fit(self.limit) == Fit::Uncertain || self.over_after()
+    }
+
+    /// Over the limit after the run: measured again, or (a dry run that would drop nothing) as before. What stays is
+    /// live: only a higher limit helps.
+    pub(crate) fn over_after(&self) -> bool {
+        let left = match &self.after {
+            Some(after) => after,
+            None if self.dropped.is_empty() => &self.before,
+            None => return false,
+        };
+        matches!(left.fit(self.limit), Fit::Over(_))
     }
 }
 
@@ -142,14 +174,37 @@ impl Report {
 fn overlays<'a>(repo: &Repo<'a>) -> Result<Vec<Overlay<'a>>> {
     let mut out = Vec::new();
     for name in repo.overlay_names()? {
-        if !repo.cache_data_overlay(&name)? || !repo.p.store.project_dir(&format!("{}%{name}", repo.p.name))?.exists() {
+        if !repo.cache_data_overlay(&name)? || !repo.p.store.project_dir(&format!("{}%{name}", repo.p.name))?.try_exists()? {
             continue;
         }
-        let Ok(orepo) = repo.overlay_repo(&name) else { continue };
-        let bytes = local_bytes(&orepo.p);
-        out.push(Overlay { name, repo: orepo, bytes });
+        let orepo = repo.overlay_repo(&name).with_context(|| format!("open cache overlay {name}"))?;
+        out.push(Overlay { name, repo: orepo });
     }
     Ok(out)
+}
+
+/// One scan of the object store and the state folders of every overlay (the accounting of `layr du --store`).
+fn measure(repo: &Repo, overlays: &[Overlay]) -> Footprint {
+    use crate::fs::accounting::{AllocationPart, Disappearance};
+    let parts: Vec<AllocationPart> = overlays
+        .iter()
+        .flat_map(|o| [crate::objstore::dir(&o.repo.p), o.repo.p.dir.join("states"), o.repo.p.dir.join("deltas")])
+        // A state that a command drops during the scan is gone, not an error.
+        .map(|path| AllocationPart { path, disappearance: Disappearance::Ignore })
+        .collect();
+    let report = match crate::fs::host().accounting.allocations(&repo.p.store.root, &parts) {
+        Ok(report) => report,
+        Err(error) => return Footprint::Unknown(format!("{error:#}")),
+    };
+    let mut total = report.shared;
+    for (part, space) in parts.iter().zip(report.parts) {
+        match space {
+            Ok(space) => total += space.own + space.sole,
+            Err(error) => return Footprint::Unknown(format!("{}: {error:#}", part.path.display())),
+        }
+    }
+    let unlocated = report.unlocated.min(total);
+    Footprint::Measured { located: Allocated(total - unlocated), unlocated: Allocated(unlocated) }
 }
 
 /// A cache state that the limit may drop.
@@ -168,7 +223,7 @@ fn candidates(
     o: &Overlay,
     at: usize,
     lines: &[crate::model::Line],
-    counts: &mut HashMap<(usize, Id), (u32, u64)>,
+    counts: &mut References,
 ) -> Result<Vec<Candidate>> {
     let Some(info) = repo.overlay_info(&o.name)? else { return Ok(Vec::new()) };
     let db = &o.repo.p.db;
@@ -228,6 +283,24 @@ fn candidates(
     Ok(out)
 }
 
+/// The references of kept states to each blob of an overlay (`(overlay, blob)`), with the blob's size.
+type References = HashMap<(usize, Id), (u32, u64)>;
+
+/// Take away the references of one state of the overlay `overlay` to `blobs`: the sizes of the blobs whose last
+/// reference that was.
+fn release(references: &mut References, overlay: usize, blobs: &HashSet<Id>) -> u64 {
+    let mut frees = 0;
+    for blob in blobs {
+        if let Some((count, size)) = references.get_mut(&(overlay, *blob)) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                frees += *size;
+            }
+        }
+    }
+    frees
+}
+
 /// The file blobs below the tree `root` and their sizes.
 fn tree_blobs(store: &Store, root: &Id) -> Result<(HashSet<Id>, HashMap<Id, u64>)> {
     let (mut blobs, mut sizes, mut seen) = (HashSet::new(), HashMap::new(), HashSet::new());
@@ -252,23 +325,20 @@ fn tree_blobs(store: &Store, root: &Id) -> Result<(HashSet<Id>, HashMap<Id, u64>
 
 /// Bring the cache storage of `repo` under its limit (`limit`). With `dry`, only report what would go. With `wait`,
 /// wait for the locks of each overlay (`layr gc`); else an overlay that a command uses stays for the next run.
-/// None: no limit, or no cache overlay here.
+/// None: no limit, or no cache overlay here. Caches go only while a measured footprint is over the limit.
 pub(crate) fn enforce(repo: &Repo, dry: bool, wait: bool) -> Result<Option<Report>> {
     let Some(limit) = limit(repo) else { return Ok(None) };
     let all = overlays(repo)?;
     if all.is_empty() {
         return Ok(None);
     }
-    let before: u64 = all.iter().map(|o| o.bytes).sum();
-    let mut report = Report { limit, before, after: before, ..Default::default() };
+    let mut footprint = measure(repo, &all);
+    let mut report =
+        Report { limit, before: footprint.clone(), estimate: Logical(0), after: None, dropped: Vec::new(), busy: Vec::new() };
     let lines = repo.lines()?;
     let mut gone: BTreeSet<(usize, String)> = BTreeSet::new();
     for _ in 0..PASSES {
-        let current: u64 = overlays(repo)?.iter().map(|o| o.bytes).sum();
-        report.after = current;
-        if current <= limit {
-            break;
-        }
+        let Fit::Over(current) = footprint.fit(limit) else { break };
         // The estimate of what each cache frees: the sizes of the blobs that no other kept state names.
         let mut counts = HashMap::new();
         let mut list = Vec::new();
@@ -278,25 +348,27 @@ pub(crate) fn enforce(repo: &Repo, dry: bool, wait: bool) -> Result<Option<Repor
             );
         }
         list.sort_by(|a, b| (a.used, &a.id).cmp(&(b.used, &b.id)));
+        // The references before the choice: the estimate counts a blob when the states that went held its last ones.
+        let mut held = counts.clone();
         let mut freed = 0u64;
         let mut picked = Vec::new();
         for c in list {
-            if current.saturating_sub(freed) <= limit {
+            if current.0.saturating_sub(freed) <= limit {
                 break;
             }
-            for blob in &c.blobs {
-                if let Some((count, size)) = counts.get_mut(&(c.overlay, *blob)) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        freed += *size;
-                    }
-                }
-            }
+            let frees = release(&mut counts, c.overlay, &c.blobs);
+            freed += frees;
+            // A folder whose bytes are unknown (it may share every extent): drop it alone, then measure again.
+            let unknown = frees == 0 && all[c.overlay].repo.p.has_state(&c.id);
             picked.push(c);
+            if unknown {
+                break;
+            }
         }
         // A cache whose blobs all stay (newer caches that stay name them) and that has no folder frees nothing: it
         // stays. Two caches that share a blob both go when the blob must.
         let mut chosen: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        let mut blobs_of: HashMap<(usize, String), HashSet<Id>> = HashMap::new();
         for c in picked {
             let frees = all[c.overlay].repo.p.has_state(&c.id)
                 || c.blobs.iter().any(|blob| counts.get(&(c.overlay, *blob)).is_some_and(|(count, _)| *count == 0));
@@ -304,35 +376,53 @@ pub(crate) fn enforce(repo: &Repo, dry: bool, wait: bool) -> Result<Option<Repor
                 eprintln!("trace cache limit: {} {} used {} frees {frees}", all[c.overlay].name, c.id, c.used);
             }
             if frees {
-                chosen.entry(c.overlay).or_default().push(c.id);
+                chosen.entry(c.overlay).or_default().push(c.id.clone());
+                blobs_of.insert((c.overlay, c.id), c.blobs);
             }
         }
         if chosen.is_empty() {
             break;
         }
+        let before = report.dropped.len();
         for (at, ids) in chosen {
             let o = &all[at];
-            if dry {
-                report.dropped.extend(ids.iter().map(|id| (o.name.clone(), id.clone())));
-                gone.extend(ids.into_iter().map(|id| (at, id)));
-                continue;
-            }
-            match drop_caches(&o.repo, &ids, wait)? {
-                Some(dropped) => {
-                    report.dropped.extend(dropped.iter().map(|id| (o.name.clone(), id.clone())));
-                    gone.extend(dropped.into_iter().map(|id| (at, id)));
+            let dropped = if dry {
+                ids
+            } else {
+                match drop_caches(&o.repo, &ids, wait)? {
+                    Some(dropped) => dropped,
+                    None => {
+                        report.busy.push(o.name.clone());
+                        continue;
+                    }
                 }
-                None => report.busy.push(o.name.clone()),
+            };
+            for id in dropped {
+                if let Some(blobs) = blobs_of.get(&(at, id.clone())) {
+                    report.estimate.0 += release(&mut held, at, blobs);
+                }
+                report.dropped.push((o.name.clone(), id.clone()));
+                gone.insert((at, id));
             }
+        }
+        // Nothing went (every overlay was busy): the next run tries again.
+        if report.dropped.len() == before {
+            break;
         }
         if dry {
             // A dry run frees nothing: the estimate is its answer.
-            report.after = current.saturating_sub(freed);
             break;
         }
+        footprint = measure(repo, &all);
     }
     if !dry {
-        report.after = overlays(repo)?.iter().map(|o| o.bytes).sum();
+        // Over the limit by an upper estimate or an unknown measure: no cache went for that (docs section 25).
+        if footprint.fit(limit) == Fit::Uncertain {
+            let cause = if matches!(footprint, Footprint::Unknown(_)) { Cause::LimitUnreadable } else { Cause::LimitUncertain };
+            let names = all.iter().map(|o| o.name.as_str());
+            crate::cache_journal::note_storage(repo, names, crate::cache_journal::Op::Limit, Action::Withheld, cause);
+        }
+        report.after = Some(footprint);
         for o in &all {
             forget_notes(&o.repo.p);
         }
@@ -433,43 +523,67 @@ pub(crate) fn periodic(repo: &Repo) {
     if now.saturating_sub(last) < PERIOD_MS {
         return;
     }
+    #[cfg(feature = "overlayfs")]
+    let backend = crate::overlayfs::NonBlocking::new();
+    let result = enforce(repo, false, false);
+    #[cfg(feature = "overlayfs")]
+    if backend.contended() {
+        return;
+    }
     let _ = crate::fsutil::atomic_write(&stamp, now.to_string().as_bytes(), 0o600);
-    match enforce(repo, false, false) {
-        Ok(Some(report)) if report.needs_notice() => eprintln!("layr: {}: {}", repo.p.name, summary(&report, false)),
+    match result {
+        Ok(Some(report)) if report.notable() => eprintln!("layr: {}: {}", repo.p.name, summary(&report, false)),
         Ok(_) => {}
         Err(error) => eprintln!("layr: cache limit ({}): {error:#}", repo.p.name),
     }
 }
 
-/// One line about a run: `cache storage 61.2 GiB here, over the limit 50.0 GiB: dropped 3 cache(s) here, now 47.9 GiB`,
-/// or an actionable warning naming `layr config cache.local-limit <size>` when active live caches alone exceed it.
+fn footprint_text(footprint: &Footprint) -> String {
+    let size = crate::byte_size::human_size;
+    match footprint {
+        Footprint::Measured { located, unlocated } if unlocated.0 == 0 => size(located.0),
+        Footprint::Measured { located, unlocated } => {
+            format!("{} (and up to {} without a disk location)", size(located.0), size(unlocated.0))
+        }
+        Footprint::Unknown(error) => format!("unknown ({error})"),
+    }
+}
+
+/// One line about a run: `cache storage 61.2 GiB here, over the limit 50.0 GiB (cache.local-limit): dropped 3 cache
+/// state(s) used longest ago (their own files 9.1 GiB), now 47.9 GiB`. The footprint counts each extent once; the
+/// files of the dropped states are the planner's estimate; `now` is measured again.
 pub(crate) fn summary(report: &Report, dry: bool) -> String {
     let size = crate::byte_size::human_size;
-    if report.dropped.is_empty() && report.after > report.limit {
-        let mut line = format!(
-            "warning: cache storage {} here exceeds the limit {} ({KEY}), but active live line head caches were kept intact; raise it with 'layr config {KEY} <size>' (or 'off')",
-            size(report.after),
-            size(report.limit),
+    let before = footprint_text(&report.before);
+    if report.before.fit(report.limit) == Fit::Uncertain {
+        return format!(
+            "cache storage {before} here, the limit {} ({KEY}) may be crossed: no cache state dropped on an estimate",
+            size(report.limit)
         );
-        if !report.busy.is_empty() {
-            line.push_str(&format!("; in use, for the next run: {}", report.busy.join(", ")));
+    }
+    let raise = format!("raise it with 'layr config {KEY} <size>' (or 'off')");
+    let mut line = if report.dropped.is_empty() && report.over_after() {
+        format!(
+            "warning: cache storage {} here exceeds the limit {} ({KEY}), but active live line head caches were kept intact; {raise}",
+            footprint_text(report.after.as_ref().unwrap_or(&report.before)),
+            size(report.limit)
+        )
+    } else {
+        let verb = if dry { "would drop" } else { "dropped" };
+        let mut line = format!(
+            "cache storage {before} here, over the limit {} ({KEY}): {verb} {} cache state(s) used longest ago (their own files {})",
+            size(report.limit),
+            report.dropped.len(),
+            size(report.estimate.0)
+        );
+        if let Some(after) = &report.after {
+            line.push_str(&format!(", now {}", footprint_text(after)));
         }
-        return line;
-    }
-    let verb = if dry { "would drop" } else { "dropped" };
-    let now = if dry { "about" } else { "now" };
-    let mut line = format!(
-        "cache storage {} here, over the limit {} ({KEY}): {verb} {} cache state(s) used longest ago, {now} {}",
-        size(report.before),
-        size(report.limit),
-        report.dropped.len(),
-        size(report.after)
-    );
-    if report.after > report.limit {
-        line.push_str(&format!(
-            "; active live line head caches remain over the limit — raise it with 'layr config {KEY} <size>' (or 'off')"
-        ));
-    }
+        if report.over_after() {
+            line.push_str(&format!("; active live line head caches remain over the limit — {raise}"));
+        }
+        line
+    };
     if !report.busy.is_empty() {
         line.push_str(&format!("; in use, for the next run: {}", report.busy.join(", ")));
     }
@@ -479,6 +593,19 @@ pub(crate) fn summary(report: &Report, dry: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A blob counts for the estimate only when the states that went held its last references: when a pin keeps the
+    /// first of two states that share it, dropping the second frees nothing.
+    #[test]
+    fn a_shared_blob_counts_when_its_last_reference_goes() {
+        let (shared, own) = (Id([1; 32]), Id([2; 32]));
+        let references: References = HashMap::from([((0, shared), (2, 100)), ((0, own), (1, 7))]);
+        let second = HashSet::from([shared, own]);
+        let mut only_second = references.clone();
+        assert_eq!(release(&mut only_second, 0, &second), 7);
+        let mut both = references;
+        assert_eq!(release(&mut both, 0, &HashSet::from([shared])) + release(&mut both, 0, &second), 107);
+    }
 
     #[test]
     fn a_limit_is_a_size_or_off() {
@@ -498,14 +625,16 @@ mod tests {
 
     #[test]
     fn summary_warns_actionably_when_active_live_caches_exceed_limit() {
+        let gib = |n: u64| Footprint::Measured { located: Allocated(n << 30), unlocated: Allocated(0) };
         let report = Report {
             limit: 50 << 30,
-            before: 64 << 30,
-            after: 64 << 30,
+            before: gib(64),
+            estimate: Logical(0),
+            after: Some(gib(64)),
             dropped: Vec::new(),
             busy: Vec::new(),
         };
-        assert!(report.needs_notice());
+        assert!(report.notable());
         let text = summary(&report, false);
         assert!(text.contains("cache.local-limit"), "{text}");
         assert!(text.contains("layr config cache.local-limit <size>"), "{text}");
@@ -513,12 +642,13 @@ mod tests {
 
         let partial = Report {
             limit: 50 << 30,
-            before: 80 << 30,
-            after: 64 << 30,
+            before: gib(80),
+            estimate: Logical(16 << 30),
+            after: Some(gib(64)),
             dropped: vec![("o".into(), "s".into())],
             busy: Vec::new(),
         };
-        assert!(partial.needs_notice());
+        assert!(partial.notable());
         let text = summary(&partial, false);
         assert!(text.contains("dropped 1 cache state(s)"), "{text}");
         assert!(text.contains("layr config cache.local-limit <size>"), "{text}");
