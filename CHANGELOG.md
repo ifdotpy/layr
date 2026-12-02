@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.62.1](https://github.com/ifdotpy/layr/compare/v0.62.0...v0.62.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **s3:** download large S3 objects in retryable 16 MiB range chunks
+
+
 ## [0.62.0](https://github.com/ifdotpy/layr/compare/v0.61.0...v0.62.0) (2026-12-01)
 
 
