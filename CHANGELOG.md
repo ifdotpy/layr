@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.62.2](https://github.com/ifdotpy/layr/compare/v0.62.1...v0.62.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* **fetch:** never take a freed state as the base of a restore
+
+
+## [0.62.1](https://github.com/ifdotpy/layr/compare/v0.62.0...v0.62.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **s3:** download large S3 objects in retryable 16 MiB range chunks
+
 ## [0.62.0](https://github.com/ifdotpy/layr/compare/v0.61.0...v0.62.0) (2026-12-01)
 
 
