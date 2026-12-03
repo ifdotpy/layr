@@ -274,7 +274,7 @@ struct SettingsView: View {
         Form {
             Section("layr") {
                 TextField("layr binary", text: $layrPath, prompt: Text(Layr.binary))
-                TextField("Store (LAYR_ROOT)", text: $layrRoot, prompt: Text("default store"))
+                TextField("Store (LAYR_ROOT)", text: $layrRoot, prompt: Text(Layr.daemonRoot ?? "default store"))
                 TextField("Gateway token file", text: $tokenFile, prompt: Text("none"))
                 TextField("Remote for queue pushes", text: $remote)
             }

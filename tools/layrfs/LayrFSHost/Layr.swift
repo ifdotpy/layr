@@ -103,10 +103,21 @@ enum Layr {
 
     static var installed: Bool { FileManager.default.isExecutableFile(atPath: binary) }
 
-    /// The store root: LAYR_ROOT from Settings, else layr's own default (it has none in the app's environment).
+    /// The store root: LAYR_ROOT from Settings, else the daemon's, else layr's own default. An app opened from Finder
+    /// has no LAYR_ROOT of the shell; without the daemon's it showed an empty store and "project 'layr' not found".
     static var root: String? {
         let set = UserDefaults.standard.string(forKey: Prefs.layrRoot) ?? ""
-        return set.isEmpty ? nil : (set as NSString).expandingTildeInPath
+        if !set.isEmpty { return (set as NSString).expandingTildeInPath }
+        return daemonRoot
+    }
+
+    /// LAYR_ROOT in the environment of the daemon job (~/Library/LaunchAgents/ws.layr.daemon.plist).
+    static var daemonRoot: String? {
+        guard let data = FileManager.default.contents(atPath: "\(home)/Library/LaunchAgents/ws.layr.daemon.plist"),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let env = plist["EnvironmentVariables"] as? [String: String],
+              let root = env["LAYR_ROOT"], !root.isEmpty else { return nil }
+        return (root as NSString).expandingTildeInPath
     }
 
     static func environment() -> [String: String] {
