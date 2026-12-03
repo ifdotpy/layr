@@ -1883,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "layr"
-version = "0.63.0"
+version = "0.63.1"
 dependencies = [
  "age",
  "anyhow",
@@ -1956,7 +1956,7 @@ dependencies = [
 
 [[package]]
 name = "layr-api"
-version = "0.63.0"
+version = "0.63.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1976,14 +1976,14 @@ dependencies = [
 
 [[package]]
 name = "layr-fs-common"
-version = "0.63.0"
+version = "0.63.1"
 dependencies = [
  "layr-fs-core",
 ]
 
 [[package]]
 name = "layr-fs-core"
-version = "0.63.0"
+version = "0.63.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1991,7 +1991,7 @@ dependencies = [
 
 [[package]]
 name = "layr-fs-plain"
-version = "0.63.0"
+version = "0.63.1"
 dependencies = [
  "layr-fs-common",
  "layr-fs-core",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "layr-fs-unix"
-version = "0.63.0"
+version = "0.63.1"
 dependencies = [
  "layr-fs-core",
  "rustix",
@@ -2110,14 +2110,14 @@ dependencies = [
 
 [[package]]
 name = "layr-stream-codec"
-version = "0.63.0"
+version = "0.63.1"
 dependencies = [
  "criterion 0.8.2",
 ]
 
 [[package]]
 name = "layr-types"
-version = "0.63.0"
+version = "0.63.1"
 dependencies = [
  "hex",
  "serde",
