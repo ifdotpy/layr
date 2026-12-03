@@ -88,7 +88,7 @@ impl FinalIndex {
         let current = repo.current_stage(line)?;
         match (&mut self.fence, &current) {
             (Some(fence), Some(path)) => fence.verify(path, |_| Ok(()))?,
-            (None, Some(path)) => walk_entries(path, Boundary::Final, |_| Ok(()), |_, _| ())?,
+            (None, Some(path)) => walk_entries(path, Boundary::Final, &[], |_| Ok(()), |_, _| ())?,
             (_, None) => {}
         }
         ensure!(current == self.path, StalePreparation);
@@ -339,17 +339,28 @@ struct Fence {
     // The number of the last walk that visited the entry: a path visited twice is stale.
     entries: HashMap<PathBuf, (Entry, u32)>,
     boundary: Boundary,
+    /// Cache folders below the root, compared by identity only (`walk_entries`).
+    caches: Vec<PathBuf>,
     walks: u32,
 }
 impl Fence {
     fn read(root: &Path, boundary: Boundary, before_entry: impl FnMut(&Path) -> Result<()>) -> Result<Self> {
+        Self::read_with(root, boundary, Vec::new(), before_entry)
+    }
+
+    fn read_with(
+        root: &Path,
+        boundary: Boundary,
+        caches: Vec<PathBuf>,
+        before_entry: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<Self> {
         let mut entries = HashMap::new();
-        walk_entries(root, boundary, before_entry, |rel, entry| {
+        walk_entries(root, boundary, &caches, before_entry, |rel, entry| {
             entries.insert(rel.to_path_buf(), (entry, 0));
         })?;
         #[cfg(test)]
         RECORDED.with(|n| n.set(n.get() + entries.len()));
-        Ok(Self { entries, boundary, walks: 0 })
+        Ok(Self { entries, boundary, caches, walks: 0 })
     }
 
     /// Stale unless this walk of `root` visits each recorded entry once, unchanged, and nothing else.
@@ -360,7 +371,7 @@ impl Fence {
         let (walk, mut visited, mut differs) = (self.walks, 0, false);
         #[cfg(test)]
         VERIFIED.with(|n| n.set(n.get() + 1));
-        walk_entries(root, self.boundary, before_entry, |rel, entry| {
+        walk_entries(root, self.boundary, &self.caches, before_entry, |rel, entry| {
             if first_match(&mut self.entries, rel, &entry, walk) {
                 visited += 1;
             } else {
@@ -411,9 +422,14 @@ fn validation_scan(scan: Result<Fence>) -> Result<Validation> {
     }
 }
 
+/// Walk `root` for a fence. A folder in `caches` counts by its identity and permissions only, as a nested storage
+/// root: the state leaves cache folders out, and save preparation writes into them (the receipt `.layr-times` of
+/// `capture_receipts`). With their contents in the fence, every final save of a line whose cache folder held
+/// output was stale, and `line delete` failed with "moved during the command (head X -> X)" (2026-12-03).
 fn walk_entries(
     root: &Path,
     boundary: Boundary,
+    caches: &[PathBuf],
     mut before_entry: impl FnMut(&Path) -> Result<()>,
     mut visit: impl FnMut(&Path, Entry),
 ) -> Result<()> {
@@ -433,7 +449,7 @@ fn walk_entries(
             scan_io(roots.as_ref().expect("scan boundaries").classify(&path, &m))? == crate::fsutil::StorageRoot::Managed
         } else {
             false
-        };
+        } || (m.is_dir() && caches.iter().any(|cache| *cache == rel));
         visit(
             &rel,
             Entry {
@@ -602,7 +618,8 @@ impl Repo<'_> {
         // saves may retain a running capture and try newer content on the next tick.
         let boundary = if final_delete { Boundary::Final } else { Boundary::Source };
         let before = if (final_delete || !running) && root.exists() {
-            validation_scan(Fence::read(&root, boundary, pause_at("scan_before")))?
+            let caches = self.cache_candidates(&root)?.into_iter().map(PathBuf::from).collect();
+            validation_scan(Fence::read_with(&root, boundary, caches, pause_at("scan_before")))?
         } else {
             Validation::Captured
         };

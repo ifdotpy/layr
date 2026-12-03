@@ -540,6 +540,13 @@ fn line_command(ctx: &Ctx, args: &[String], sub: &str) -> Result<i32> {
             #[cfg(target_os = "linux")]
             crate::views::ensure_no_pending_move(repo, &l)?;
             let made = target.has_folder();
+            if made {
+                for folder in repo.discard_unplaced_caches(&l)? {
+                    eprintln!(
+                        "warning: line {name}: cache {folder} holds output without the location provenance of this folder; it goes with the line"
+                    );
+                }
+            }
             let (_lock, _fresh, last, staged) = prepare_deletion(ctx, repo, &l, line_lock, made, discard, || {
                 let fresh = target.validate(repo)?;
                 repo.authorize_line(ctx, &fresh, crate::repo::LineOp::Manage)?;

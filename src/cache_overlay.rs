@@ -647,6 +647,39 @@ impl<'a> Repo<'a> {
         Ok(())
     }
 
+    /// Before `line delete` of a folder line: a live cache folder that holds output but whose location provenance is
+    /// missing or does not fit makes `relocate_folders` refuse every save, so the final save of the delete failed
+    /// ("incompatible or missing location provenance"). Folders that an older layr made have no marker: on
+    /// 2026-12-03, 40 of 44 lines of a project could not be deleted until a person removed `web/node_modules` by hand.
+    /// The line goes and its folder goes to the trash after the record, so such a folder goes into the trash now and
+    /// the final save starts that cache cold. The caller holds the line lock. Returns the folders that went.
+    pub(crate) fn discard_unplaced_caches(&self, line: &Line) -> Result<Vec<String>> {
+        let root = self.working(line);
+        if self.p.is_overlay() || !root.is_dir() || crate::fast_cache::root_for(self, line, &root).is_some() {
+            return Ok(Vec::new());
+        }
+        let mut gone = Vec::new();
+        for folder in self.cache_candidates(&root)? {
+            if self.cache_folder(line, &line.head, &root, &folder)?.is_none() {
+                continue;
+            }
+            let path = fsutil::safe_join(&root, &folder)?;
+            if !path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+                continue;
+            }
+            if Provenance::read(&path) == Some(self.provenance(&folder, &root, &root)?) {
+                continue;
+            }
+            // The same test as `cold_cache`: a folder with nothing but its marker is cold and stays.
+            if !holds_output(&path)? && path.join(crate::source_times::FILE).symlink_metadata().is_err() {
+                continue;
+            }
+            self.p.trash_background(&path)?;
+            gone.push(folder);
+        }
+        Ok(gone)
+    }
+
     pub(crate) fn prepare_cache_locations(&self, line: &Line) -> Result<()> {
         self.validate_cache_locations(line, &self.working(line), &self.working(line), CacheAccess::Live)
     }
