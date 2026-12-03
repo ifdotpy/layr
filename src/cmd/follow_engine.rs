@@ -700,10 +700,10 @@ fn with_repo<T>(root: &Path, caller: &Caller, cwd: PathBuf, name: &str, f: impl 
     f(&repo, &ctx)
 }
 
-/// The gateway credentials of the daemon's own environment (its LaunchAgent or unit), for the follow pass.
-/// The pass had an empty environment, so a follow of a gateway remote got HTTP 401 on every tick
-/// (2026-11-15): only a person session of `layr login` reached it, and an owner gateway has none.
-fn daemon_credentials(get: impl Fn(&str) -> Option<String>) -> HashMap<String, String> {
+/// The gateway credentials of the daemon's own environment (its LaunchAgent or unit), for the follow pass and the
+/// cache sweep (`store_remote::sweep_tick`). The pass had an empty environment, so a follow of a gateway remote got
+/// HTTP 401 on every tick (2026-11-15): only a person session of `layr login` reached it, and an owner gateway has none.
+pub(crate) fn daemon_credentials(get: impl Fn(&str) -> Option<String>) -> HashMap<String, String> {
     ["LAYR_GATEWAY_TOKEN_FILE", "LAYR_GATEWAY_CA_FILE"]
         .into_iter()
         .filter_map(|name| get(name).filter(|value| !value.is_empty()).map(|value| (name.to_string(), value)))

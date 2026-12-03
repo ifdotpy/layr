@@ -1606,7 +1606,9 @@ impl<'a> RemoteSync<Ctx, Repo<'a>, Options> for Store {
 
 /// The daemon's pass (docs/cache-overlays.md): for each project of the store at `root` and each of its
 /// store remotes, delete the dead cache states, so a remote that nobody pushes to loses them too. A
-/// remote that cannot be reached now is tried at the next pass.
+/// remote that cannot be reached now is tried at the next pass. The pass connects with the gateway credentials
+/// of the daemon (`daemon_credentials`): with an empty environment every gateway remote refused it, HTTP 401 for
+/// a public project and 404 for a private one, on each hourly pass (2026-12-03).
 pub fn sweep_tick(root: &std::path::Path, caller: crate::ctx::Caller) {
     let Ok(names) = crate::store::Store::open(root).and_then(|s| s.project_names()) else { return };
     for project in names.into_iter().filter(|n| !n.contains('%')) {
@@ -1617,7 +1619,7 @@ pub fn sweep_tick(root: &std::path::Path, caller: crate::ctx::Caller) {
             },
             caller: caller.clone(),
             cwd: std::path::PathBuf::from("/"),
-            env: std::collections::HashMap::new(),
+            env: crate::cmd::follow_engine::daemon_credentials(|name| std::env::var(name).ok()),
             author: Default::default(),
             captures: Default::default(),
             out: std::cell::RefCell::new(Box::new(std::io::sink())),
