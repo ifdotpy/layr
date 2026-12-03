@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.63.2](https://github.com/ifdotpy/layr/compare/v0.63.1...v0.63.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* **daemon:** sweep remote caches with the daemon's gateway credentials
+* **delete:** delete a line whose cache folder holds output
+
+
+## [0.63.1](https://github.com/ifdotpy/layr/compare/v0.63.0...v0.63.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **macos:** use the daemon's store when Layr.app has no store set
+
 ## [0.63.0](https://github.com/ifdotpy/layr/compare/v0.62.2...v0.63.0) (2026-12-02)
 
 
