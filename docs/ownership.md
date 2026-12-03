@@ -151,6 +151,12 @@ history. With `gc.evict on`, `gc --repair` evicts a state whose only owners are 
 (`parent`, `derived`, `conflict`, `ref`, `tag`, `remote-ref`, `export`, `store`): the tree goes, the
 record stays, and a read fetches it back. Git is never a source.
 
+A copy counts while a store remote of the project names the same store (the same URL, under any
+remote name) and this machine has read that store: with its own key, an access epoch of the
+gateway, or as a keyless (Private or Public) store. On APFS a state to evict is often the base of a
+thin layer that stays (a line head, an `undo` state): `gc --repair` gives each such layer a complete
+tree, at most 64 per run, and then the base goes.
+
 A cache state of a cache overlay is evicted by other rules, because a cache is the content of an
 overlay and its `head` and `undo` owners (the recent caches of an overlay line) are no reason to keep
 a copy on every machine. With `gc.evict on`, `gc --repair` evicts a cache state when a successful

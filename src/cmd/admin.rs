@@ -1517,12 +1517,50 @@ fn evict_stored(repo: &Repo, stores: &[crate::store_remote::CacheStore]) -> Resu
     let (gone, bytes) = drop_trees_measured(repo, &evict)?;
     out.states = gone;
     out.bytes = bytes;
+    #[cfg(target_os = "macos")]
+    {
+        let (gone, bytes) = evict_bases(repo, &evict)?;
+        out.states += gone;
+        out.bytes += bytes;
+    }
     if !repo.p.is_overlay() {
         let (gone, bytes) = evict_caches(repo, stores)?;
         out.caches = gone;
         out.bytes += bytes;
     }
     Ok(out)
+}
+
+/// The most layers that one `gc` gives a complete tree for eviction (`evict_bases`); the rest wait for the next `gc`.
+#[cfg(target_os = "macos")]
+const EVICTION_KEYFRAMES: usize = 64;
+
+/// A state to evict that is the base of a thin layer that stays keeps its tree (`thin::delete_states`). On APFS nearly
+/// every saved state is such a base, so eviction freed almost nothing: 0 of 6 states in a test store, and 1077 states
+/// that `cloud` holds stayed in project layr (2026-12-03). Each layer that stays and stands on such a base gets a
+/// complete tree (`thin::make_keyframe`, as `gc` does for a long chain), then the bases go. The project lock is held.
+#[cfg(target_os = "macos")]
+fn evict_bases(repo: &Repo, evict: &[String]) -> Result<(usize, u64)> {
+    let kept: BTreeSet<&str> = evict.iter().map(String::as_str).filter(|id| repo.p.has_state(id)).collect();
+    if kept.is_empty() {
+        return Ok((0, 0));
+    }
+    let wanted: BTreeSet<&str> = evict.iter().map(String::as_str).collect();
+    let base_of = crate::thin::bases(&repo.p)?;
+    let upper: Vec<&String> = base_of
+        .iter()
+        .filter(|(layer, base)| kept.contains(base.as_str()) && !wanted.contains(layer.as_str()))
+        .map(|(layer, _)| layer)
+        .take(EVICTION_KEYFRAMES)
+        .collect();
+    if upper.is_empty() {
+        return Ok((0, 0));
+    }
+    for layer in upper {
+        crate::thin::make_keyframe(&repo.p, layer)?;
+    }
+    let again: Vec<String> = kept.into_iter().map(str::to_owned).collect();
+    drop_trees_measured(repo, &again)
 }
 
 /// `drop_trees`, with the bytes that only the trees that went held: the number of states that lost

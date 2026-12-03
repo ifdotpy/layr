@@ -2,7 +2,8 @@
 # ci: macos overlayfs
 # Eviction: gc removes the tree of a state that a store remote holds and keeps its record. The
 # next command that reads the tree fetches it back. Offline, the command names the remote that
-# holds it. A base of a line's layer chain and a state with unsaved work stay on disk.
+# holds it. A state with unsaved work stays on disk; a base of a line's layer chain goes once the layers
+# over it have complete trees.
 . "$(dirname "$0")/lib.sh"
 set -e
 sample "$T/source"
@@ -53,11 +54,8 @@ ok "gc runs" l gc --repair -q
 ok "gc removes trees" test "$(trees)" -lt "$before"
 no "a deleted line's final state is evicted" on_disk "$t1"
 ok "the head keeps its tree" on_disk "$s3"
-if [ "$(uname -s)" = Darwin ]; then
-    ok "a base of the head's layer chain stays" on_disk "$s1"
-else
-    no "a pushed history state is evicted" on_disk "$s1"
-fi
+# On APFS the head is a thin layer over the history: gc gives it a complete tree, then its base goes too.
+no "a pushed history state is evicted" on_disk "$s1"
 ok "the automatic state with unsaved work keeps its tree" on_disk "$u"
 ok "fsck is clean after eviction" l fsck
 

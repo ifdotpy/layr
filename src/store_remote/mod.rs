@@ -317,27 +317,49 @@ pub fn open_named(name: &str, repo: &Repo) -> Result<Store> {
     Ok(store)
 }
 
-/// The store remotes whose successful push records name each state: state id to remote names.
-/// A state a store holds is recoverable from it (`restore_state`). A copy counts only while the
-/// remote under the recorded name still has the recorded URL, and this machine has read that store
-/// with its own key (`mark_read`). Removing or changing the remote ends the guarantee.
+/// The store remotes whose successful push records name each state: state id to the names of the remotes of the
+/// project now that reach that store. A state a store holds is recoverable from it (`restore_state`). A copy counts
+/// while a remote of the project names the same store (`store_identity` of its URL), under any name, and this machine
+/// has read that store (`mark_read`). Removing the remote or pointing it at another store ends the guarantee. The
+/// name in the record does not matter: project layr pushed 10134 states as `origin`, then named the same store
+/// `cloud`, and eviction kept all of them (2026-12-03).
 pub fn store_copies(repo: &Repo) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
     let mut copies: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    // Each store remote of the project now: its name, the identity of its store and whether this machine read it.
+    let mut current: Vec<(String, String, bool)> = Vec::new();
+    for (key, _) in repo.p.db.config_all()? {
+        let Some(name) = key.split('@').next().and_then(|k| k.strip_prefix("cloud.remote.")?.strip_suffix(".url")) else {
+            continue;
+        };
+        let Ok(url) = crate::remote_config::remote_url(repo, name) else { continue };
+        if matches!(crate::remote_config::kind(&url), Ok(crate::remote_config::Kind::Store))
+            && !current.iter().any(|(n, _, _)| n == name)
+        {
+            current.push((name.to_string(), store_identity(&url), store_dir(repo, &url).join("read").is_file()));
+        }
+    }
     for rec in repo.p.db.records_with_op("push")? {
         let data = &rec.data;
-        let (Some(name), Some(url)) = (data["remote"].as_str(), data["url"].as_str()) else { continue };
+        let Some(url) = data["url"].as_str() else { continue };
         if data["result"] != "success" || !matches!(crate::remote_config::kind(url), Ok(crate::remote_config::Kind::Store)) {
             continue;
         }
-        if crate::remote_config::remote_url(repo, name).ok().as_deref() != Some(url)
-            || !store_dir(repo, url).join("read").is_file()
-        {
+        let identity = store_identity(url);
+        let read = store_dir(repo, url).join("read").is_file();
+        let holders: Vec<&str> = current
+            .iter()
+            .filter(|(_, id, now_read)| *id == identity && (*now_read || read))
+            .map(|(n, _, _)| n.as_str())
+            .collect();
+        if holders.is_empty() {
             continue;
         }
         for id in data["state_ids_sent"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
             let names = copies.entry(id.to_string()).or_default();
-            if !names.iter().any(|n| n == name) {
-                names.push(name.to_string());
+            for name in &holders {
+                if !names.iter().any(|n| n == name) {
+                    names.push(name.to_string());
+                }
             }
         }
     }
@@ -785,8 +807,8 @@ fn store_identity(url: &str) -> String {
     url.to_string()
 }
 
-/// Records that this machine read the store with its own key. `store_copies` counts a copy only
-/// for a store this machine can read.
+/// Records that this machine read the store: with its own key, an access epoch, or as a keyless store.
+/// `store_copies` counts a copy only for a store this machine can read.
 fn mark_read(dir: &std::path::Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join("read"), b"")?;
@@ -1289,13 +1311,18 @@ impl Store {
     }
 
     fn identity(&self, descriptor: &Descriptor, paper: Option<&str>) -> Result<String> {
-        // A Private or Public store has no keys: the server's access list decides who reads and writes.
+        // A Private or Public store has no keys: the server's access list decides who reads and writes. This machine
+        // read its descriptor, so it reads the store (`mark_read`); without the mark, eviction never counted a copy in
+        // such a store (`store_copies`).
         if !descriptor.mode.is_secret() {
             self.public_reader.store(self.force_public, std::sync::atomic::Ordering::SeqCst);
+            mark_read(&self.dir)?;
             return Ok(keys::PLAIN.to_string());
         }
+        // An access epoch of the gateway gives this machine its read identity.
         if let Some(epoch) = &self.epoch {
             self.public_reader.store(self.epoch_public, std::sync::atomic::Ordering::SeqCst);
+            mark_read(&self.dir)?;
             return Ok(epoch.identity.clone());
         }
         self.public_reader.store(false, std::sync::atomic::Ordering::SeqCst);
