@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.64.0](https://github.com/ifdotpy/layr/compare/v0.63.2...v0.64.0) (2026-12-03)
+
+
+### Features
+
+* **store:** find the stores with layr store list and show all of them in Layr.app
+
+
+### Bug Fixes
+
+* **gc:** evict the states that a store remote holds
+
+
 ## [0.63.2](https://github.com/ifdotpy/layr/compare/v0.63.1...v0.63.2) (2026-12-03)
 
 
