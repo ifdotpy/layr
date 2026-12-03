@@ -55,16 +55,19 @@ pub(crate) fn project_open_count() -> usize {
 }
 
 pub fn default_root() -> PathBuf {
-    std::env::var_os("LAYR_ROOT").map(PathBuf::from).unwrap_or_else(|| {
-        #[cfg(target_os = "macos")]
-        {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/layr")
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            PathBuf::from("/var/lib/layr")
-        }
-    })
+    std::env::var_os("LAYR_ROOT").map(PathBuf::from).unwrap_or_else(builtin_root)
+}
+
+/// The store without LAYR_ROOT.
+pub fn builtin_root() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/layr")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        PathBuf::from("/var/lib/layr")
+    }
 }
 
 pub(crate) fn mkdir_mode(p: &Path, mode: u32) -> Result<()> {

@@ -1,4 +1,5 @@
-//! `layr store remove <path>`: delete a whole store folder (docs/commands.md, "Remove a store").
+//! `layr store remove <path>`: delete a whole store folder (docs/commands.md, "Remove a store"). The command
+//! `layr store list` is in store_list.rs.
 //!
 //! Layr seals store entries (on macOS the immutable flag and a deny entry in the ACL; on btrfs read-only
 //! subvolumes), so `rm -rf` of a store fails. This command checks that the folder is a layr store that no
@@ -12,13 +13,14 @@ use std::fs;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: layr store remove <path> [--force] [-q]";
+const USAGE: &str = "usage: layr store remove <path> [--force] [-q]\n       layr store list [--json]";
 
 pub fn run(args: &[String]) -> Result<i32> {
-    let a = parse(&Spec::new().flag("-f|--force").flag("-q|--quiet"), args)?;
+    let a = parse(&Spec::new().flag("-f|--force").flag("-q|--quiet").flag("--json"), args)?;
     let rest = a.rest();
     match rest.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["remove", path] => {
+        ["list"] if !a.has("-f") && !a.has("-q") => crate::store_list::run(a.has("--json")),
+        ["remove", path] if !a.has("--json") => {
             let root = remove(Path::new(path), a.has("-f"))?;
             if !a.has("-q") {
                 println!("Removed store {}", root.display());

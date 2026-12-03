@@ -80,7 +80,7 @@ struct OverviewView: View {
                     engine
                     layrfs
                     updates
-                    store
+                    storesCard
                     queue
                     jobs
                 }
@@ -104,7 +104,7 @@ struct OverviewView: View {
                 Text("daemon \(v.daemon?.text ?? "not running"), store format \(v.store.version)")
                     .font(.callout).foregroundStyle(.secondary)
                 if !v.compatible { Text("Store: \(v.state)").foregroundStyle(.red) }
-            } else if let e = model.storeError {
+            } else if let e = model.storeErrors.values.first {
                 Text(e).foregroundStyle(.red).font(.callout)
             }
             HStack {
@@ -170,29 +170,40 @@ struct OverviewView: View {
         }
     }
 
-    private var store: some View {
-        Card(title: "Store", icon: "internaldrive") {
-            Text(Layr.root ?? "the default store of layr").font(.callout).textSelection(.enabled)
-            Text("\(model.projects.count) projects, \(model.projects.map(\.lines).reduce(0, +)) lines")
-            if let free = model.freeSpace {
-                HStack {
-                    StatusDot(ok: free >= 20_000_000_000)
-                    Text("\(free.bytes) free on its disk")
+    private var storesCard: some View {
+        Card(title: model.stores.count == 1 ? "Store" : "Stores", icon: "internaldrive") {
+            ForEach(model.stores) { store in
+                let projects = model.projects.filter { $0.store == store.path }
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        if let free = model.freeSpace[store.path] { StatusDot(ok: free >= 20_000_000_000) }
+                        Text(store.path).font(.callout).textSelection(.enabled)
+                    }
+                    Text(storeText(store, projects)).font(.caption).foregroundStyle(.secondary)
                 }
             }
+            if model.stores.isEmpty { Text("Looking for stores…").foregroundStyle(.secondary) }
             Button("Show Caches") { model.section = .caches }
         }
     }
 
+    private func storeText(_ store: FoundStore, _ projects: [ProjectRef]) -> String {
+        var parts = ["\(projects.count) projects, \(projects.map(\.lines).reduce(0, +)) lines"]
+        if store.daemon { parts.append("daemon") }
+        if let free = model.freeSpace[store.path] { parts.append("\(free.bytes) free") }
+        return parts.joined(separator: ", ")
+    }
+
     private var queue: some View {
-        Card(title: "Merge Queue (\(model.project))", icon: "tray.full") {
-            Text("\(model.queue.filter { $0.status == "pending" }.count) pending, \(model.myPending.count) of them yours")
+        Card(title: "Merge Queue", icon: "tray.full") {
+            Text("\(model.queue.filter { $0.item.status == "pending" }.count) pending in \(model.projects.count) projects, "
+                + "\(model.myPending.count) of them yours")
             if model.myFailedToday.isEmpty {
                 Text("None of your entries failed today.").foregroundStyle(.secondary)
             } else {
                 Text("\(model.myFailedToday.count) of your entries failed today.").foregroundStyle(.orange)
             }
-            if let e = model.queueError { Text(e).foregroundStyle(.red).font(.caption) }
+            ForEach(model.queueErrors, id: \.self) { Text($0).foregroundStyle(.red).font(.caption) }
             Button("Show Queue") { model.section = .queue }
         }
     }
@@ -235,12 +246,12 @@ struct MenuBarView: View {
             Divider()
             HStack { StatusDot(ok: model.daemon.map(\.running)); Text("Daemon") }
             HStack { StatusDot(ok: model.fsState.map { $0 == .enabled }); Text("LayrFS") }
-            Text("Queue \(model.project): \(model.myPending.count) of yours pending")
-            if let free = model.freeSpace { Text("\(free.bytes) free") }
+            Text("Queue: \(model.myPending.count) of yours pending")
+            if let free = model.freeSpace.values.min() { Text("\(free.bytes) free") }
             if !model.myPending.isEmpty {
                 Divider()
                 ForEach(model.myPending.prefix(5)) { e in
-                    Text("• \(e.label)").lineLimit(1).font(.callout)
+                    Text("• \(e.item.label) (\(model.label(e.project)))").lineLimit(1).font(.callout)
                 }
             }
             Divider()
@@ -274,7 +285,9 @@ struct SettingsView: View {
         Form {
             Section("layr") {
                 TextField("layr binary", text: $layrPath, prompt: Text(Layr.binary))
-                TextField("Store (LAYR_ROOT)", text: $layrRoot, prompt: Text(Layr.daemonRoot ?? "default store"))
+                TextField("Extra store (LAYR_ROOT)", text: $layrRoot, prompt: Text("none"))
+                Text("The app shows the projects of all stores that `layr store list` finds. Add a store here that it does not find.")
+                    .font(.caption).foregroundStyle(.secondary)
                 TextField("Gateway token file", text: $tokenFile, prompt: Text("none"))
                 TextField("Remote for queue pushes", text: $remote)
             }

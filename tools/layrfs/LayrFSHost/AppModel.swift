@@ -1,4 +1,5 @@
-// The state the windows and the menu bar show, refreshed from the layr CLI on a timer.
+// The state the windows and the menu bar show, refreshed from the layr CLI on a timer: the projects of all stores
+// that `layr store list` finds, without a choice of store or project.
 
 import AppKit
 import FSKit
@@ -54,39 +55,48 @@ struct ConsoleRun: Identifiable {
     var status: Int32?
 }
 
+/// Where a command of an action runs: a project of a store, or a store alone.
+struct Target: Hashable {
+    let root: String?
+    let project: String?
+    init(root: String? = nil, project: String? = nil) { self.root = root; self.project = project }
+    init(_ p: ProjectRef) { self.init(root: p.store, project: p.name) }
+}
+
 @MainActor
 @Observable
 final class AppModel {
     /// The pane the window shows; it opens on the last one (`-pane Queue` on the command line picks one).
     var section: Pane = Pane(rawValue: UserDefaults.standard.string(forKey: "pane") ?? "") ?? .overview {
-        didSet { UserDefaults.standard.set(section.rawValue, forKey: "pane") }
-    }
-    var projects: [Project] = []
-    var project: String = UserDefaults.standard.string(forKey: Prefs.project) ?? "" {
         didSet {
-            UserDefaults.standard.set(project, forKey: Prefs.project)
-            lines = []; disk = [:]; queue = []; overlays = []; remotes = nil
-            Task { await refreshProject() }
+            UserDefaults.standard.set(section.rawValue, forKey: "pane")
+            if section == .machines { Task { await refreshRemotes() } }
         }
     }
 
-    var storeVersion: StoreVersion?
-    var storeError: String?
+    /// The stores that layr finds on this Mac (`layr store list`), and the projects of all of them.
+    var stores: [FoundStore] = []
+    var projects: [ProjectRef] = []
+    var storeVersions: [String: StoreVersion] = [:]
+    var storeErrors: [String: String] = [:]
     var fsState: ModuleState?
     var jobs: [Job] = []
-    var lines: [Line] = []
-    var linesError: String?
-    var disk: [String: DiskUse] = [:]
+    var lines: [Scoped<Line>] = []
+    var linesErrors: [String] = []
+    /// The disk use of each line, by the path of the line.
+    var disk: [String: Scoped<DiskUse>] = [:]
     var diskLoading = false
-    var overlays: [Overlay] = []
-    var overlaysError: String?
-    var queue: [QueueEntry] = []
-    var queueError: String?
-    var remotes: RemoteList?
-    var remotesError: String?
+    var overlays: [Scoped<Overlay>] = []
+    var overlaysErrors: [String] = []
+    var queue: [Scoped<QueueEntry>] = []
+    var queueErrors: [String] = []
+    /// The remotes and machines of each project, by `ProjectRef.id`; read when the Machines pane shows.
+    var remotes: [String: RemoteList] = [:]
+    var remotesErrors: [String] = []
     var release: Release?
     var releaseError: String?
-    var freeSpace: Int64?
+    /// The free space on the volume of each store, by the path of the store.
+    var freeSpace: [String: Int64] = [:]
     var lastRefresh: Date?
     var refreshing = false
     var console: ConsoleRun?
@@ -103,24 +113,45 @@ final class AppModel {
 
     var daemon: Job? { jobs.first { $0.label == "ws.layr.daemon" && $0.movedTo == nil } }
 
+    /// The versions of the store that the daemon serves, else of the first store.
+    var storeVersion: StoreVersion? {
+        let main = stores.first(where: \.daemon) ?? stores.first
+        return main.flatMap { storeVersions[$0.path] } ?? storeVersions.values.first
+    }
+
     var updateAvailable: Bool {
         guard let release, let have = storeVersion?.binary.version else { return false }
         return Updates.newer(release.version, than: have)
     }
 
-    var myPending: [QueueEntry] { queue.filter { $0.mine && $0.status == "pending" } }
-    var myFailedToday: [QueueEntry] {
-        queue.filter { $0.mine && $0.status == "failed" && $0.date > Date().addingTimeInterval(-86_400) }
+    var myPending: [Scoped<QueueEntry>] { queue.filter { $0.item.mine && $0.item.status == "pending" } }
+    var myFailedToday: [Scoped<QueueEntry>] {
+        queue.filter { $0.item.mine && $0.item.status == "failed" && $0.item.date > Date().addingTimeInterval(-86_400) }
     }
+
+    /// The name of a project, with its store when projects of more than one store show.
+    func label(_ p: ProjectRef) -> String {
+        Set(projects.map(\.store)).count > 1 ? "\(p.name) (\(p.storeName))" : p.name
+    }
+
+    /// The project that most actions start from: the one with the most lines.
+    var mainProject: ProjectRef? { projects.max { $0.lines < $1.lines } }
 
     var issues: [Issue] {
         var out: [Issue] = []
         if !Layr.installed {
             out.append(Issue(level: .error, text: "layr is not installed at \(Layr.binary)", section: .overview))
         }
-        if let storeError { out.append(Issue(level: .error, text: "Store: \(storeError)", section: .troubleshoot)) }
-        if let s = storeVersion, !s.compatible {
-            out.append(Issue(level: .error, text: "The store is \(s.state) with layr \(s.binary.version)", section: .troubleshoot))
+        for store in stores {
+            if let e = storeErrors[store.path] {
+                out.append(Issue(level: .error, text: "Store \(store.path): \(e)", section: .troubleshoot))
+            } else if let v = storeVersions[store.path], !v.compatible {
+                out.append(Issue(level: .error, text: "The store \(store.path) is \(v.state) with layr \(v.binary.version)",
+                                 section: .troubleshoot))
+            }
+        }
+        if stores.isEmpty == false && projects.isEmpty {
+            out.append(Issue(level: .warning, text: "layr found no project in \(stores.count) stores", section: .overview))
         }
         if let d = daemon, !d.running {
             out.append(Issue(level: .error, text: "The layr daemon is not running (\(d.stateText))", section: .jobs))
@@ -136,8 +167,8 @@ final class AppModel {
         if !myFailedToday.isEmpty {
             out.append(Issue(level: .warning, text: "\(myFailedToday.count) of your queue entries failed today", section: .queue))
         }
-        if let free = freeSpace, free < 20_000_000_000 {
-            out.append(Issue(level: .warning, text: "Only \(free.bytes) free on the store disk", section: .caches))
+        for (path, free) in freeSpace.sorted(by: { $0.key < $1.key }) where free < 20_000_000_000 {
+            out.append(Issue(level: .warning, text: "Only \(free.bytes) free on the disk of \(path)", section: .caches))
         }
         if updateAvailable, let release {
             out.append(Issue(level: .info, text: "layr \(release.version) is available", section: .overview))
@@ -156,7 +187,6 @@ final class AppModel {
             if UserDefaults.standard.object(forKey: Prefs.notify) as? Bool ?? true { _ = await Self.enableNotifications() }
         }
         Task {
-            await refreshProjects()
             await refresh()
             await checkUpdates()
         }
@@ -178,30 +208,46 @@ final class AppModel {
         guard !refreshing else { return }
         refreshing = true
         defer { refreshing = false; lastRefresh = Date() }
-        async let version: Void = refreshStore()
+        await refreshStores()
         async let fs: Void = refreshFS()
         async let jobsDone: Void = refreshJobs()
-        async let projectDone: Void = refreshProject()
-        _ = await (version, fs, jobsDone, projectDone)
-        refreshFreeSpace()
+        async let lists: Void = refreshLists()
+        _ = await (fs, jobsDone, lists)
+        if section == .machines { await refreshRemotes() }
     }
 
-    func refreshProjects() async {
-        let result = await Layr.run(["projects"])
-        projects = Project.parse(result.text).sorted { $0.name < $1.name }
-        if project.isEmpty || !projects.contains(where: { $0.name == project }),
-           let best = projects.max(by: { $0.lines < $1.lines }) {
-            project = best.name
+    /// The stores (`layr store list`), their versions and free space, and the projects of each (`layr projects`).
+    func refreshStores() async {
+        var found = ((try? await Layr.json([FoundStore].self, ["store", "list", "--json"], timeout: 30)) ?? []).filter(\.store)
+        if found.isEmpty {
+            // A layr before `store list`: the store of `Layr.root` alone.
+            found = [FoundStore(path: Layr.root ?? Layr.builtinRoot, current: true, store: true, projects: nil, daemon: false,
+                                sources: ["LAYR_ROOT"])]
         }
-    }
-
-    func refreshStore() async {
-        do {
-            storeVersion = try await Layr.json(StoreVersion.self, ["store-version", "--json"], timeout: 30)
-            storeError = nil
-        } catch {
-            storeError = error.localizedDescription
+        let results = await Self.each(found) { store in
+            async let version = Self.load(StoreVersion.self, ["store-version", "--json"], root: store.path, timeout: 30)
+            async let listed = Layr.run(["projects"], root: store.path, timeout: 60)
+            return await (version, listed)
         }
+        var versions: [String: StoreVersion] = [:], errors: [String: String] = [:], found2: [ProjectRef] = []
+        for (store, (version, listed)) in results {
+            switch version {
+            case .success(let v): versions[store.path] = v
+            case .failure(let e): errors[store.path] = e.localizedDescription
+            }
+            found2 += Project.parse(listed.text).map { ProjectRef(store: store.path, name: $0.name, lines: $0.lines) }
+        }
+        let order = Dictionary(found.enumerated().map { ($1.path, $0) }, uniquingKeysWith: { a, _ in a })
+        stores = found
+        storeVersions = versions
+        storeErrors = errors
+        projects = found2.sorted { (order[$0.store] ?? 0, $0.name) < (order[$1.store] ?? 0, $1.name) }
+        var free: [String: Int64] = [:]
+        for store in found {
+            let values = try? URL(fileURLWithPath: store.path).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            if let v = values?.volumeAvailableCapacityForImportantUsage { free[store.path] = v }
+        }
+        freeSpace = free
     }
 
     func refreshFS() async {
@@ -217,68 +263,93 @@ final class AppModel {
         jobs = await Jobs.load()
     }
 
-    func refreshProject() async {
-        guard !project.isEmpty else { return }
-        async let l: Void = refreshLines()
-        async let q: Void = refreshQueue()
-        async let o: Void = refreshOverlays()
-        async let r: Void = refreshRemotes()
-        _ = await (l, q, o, r)
+    /// The lines, the merge queue and the overlays of all projects.
+    func refreshLists() async {
+        let results = await Self.each(projects) { p in
+            async let l = Self.load([Line].self, ["line", "list", "--json"], in: p, timeout: 60)
+            async let q = Self.load([QueueEntry].self, ["queue", "list", "--json"], in: p, timeout: 120)
+            async let o = Self.load([Overlay].self, ["overlay", "list", "--json"], in: p, timeout: 60)
+            return await (l, q, o)
+        }
+        var l: [Scoped<Line>] = [], q: [Scoped<QueueEntry>] = [], o: [Scoped<Overlay>] = []
+        var le: [String] = [], qe: [String] = [], oe: [String] = []
+        for (p, (lines, entries, overlays)) in results {
+            collect(lines, p, &l, &le)
+            collect(entries, p, &q, &qe)
+            collect(overlays, p, &o, &oe)
+        }
+        let order = Dictionary(projects.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+        lines = l.sorted {
+            (order[$0.project.id] ?? 0, $0.item.name.lowercased()) < (order[$1.project.id] ?? 0, $1.item.name.lowercased())
+        }
+        linesErrors = le.sorted()
+        // A project in two stores (the runner store holds a copy of a project) has one queue: show each entry once,
+        // from the store listed first (the daemon's).
+        var seen = Set<String>()
+        queue = q.sorted { (order[$0.project.id] ?? 0) < (order[$1.project.id] ?? 0) }
+            .filter { seen.insert($0.item.id).inserted }
+            .sorted { $0.item.time > $1.item.time }
+        queueErrors = qe.sorted()
+        overlays = o.sorted { (order[$0.project.id] ?? 0, $0.item.name) < (order[$1.project.id] ?? 0, $1.item.name) }
+        overlaysErrors = oe.sorted()
+        notifyQueue(q)
+        if disk.isEmpty && !diskLoading { Task { await refreshDisk() } }
     }
 
-    func refreshLines() async {
-        do {
-            lines = try await Layr.json([Line].self, ["line", "list", "--json"], project: project, timeout: 60)
-                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-            linesError = nil
-        } catch {
-            linesError = error.localizedDescription
+    private func collect<T>(_ result: Result<[T], Error>, _ p: ProjectRef, _ rows: inout [Scoped<T>], _ errors: inout [String]) {
+        switch result {
+        case .success(let items): rows += items.map { Scoped(project: p, item: $0) }
+        case .failure(let e): errors.append("\(label(p)): \(e.localizedDescription)")
         }
-        if disk.isEmpty && !diskLoading { Task { await refreshDisk() } }
     }
 
     func refreshDisk() async {
         guard !diskLoading else { return }
         diskLoading = true
         defer { diskLoading = false }
-        if let rows = try? await Layr.json([DiskUse].self, ["du", "--json"], project: project, timeout: 600) {
-            disk = Dictionary(rows.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+        let results = await Self.each(projects) { p in await Self.load([DiskUse].self, ["du", "--json"], in: p, timeout: 600) }
+        var rows: [String: Scoped<DiskUse>] = [:]
+        for (p, result) in results {
+            for d in (try? result.get()) ?? [] { rows[d.path] = Scoped(project: p, item: d) }
         }
-    }
-
-    func refreshQueue() async {
-        do {
-            let entries = try await Layr.json([QueueEntry].self, ["queue", "list", "--json"], project: project, timeout: 120)
-            queue = entries.sorted { $0.time > $1.time }
-            queueError = nil
-            notifyQueue(entries)
-        } catch {
-            queueError = error.localizedDescription
-        }
-    }
-
-    func refreshOverlays() async {
-        do {
-            overlays = try await Layr.json([Overlay].self, ["overlay", "list", "--json"], project: project, timeout: 60)
-            overlaysError = nil
-        } catch {
-            overlaysError = error.localizedDescription
-        }
+        disk = rows
     }
 
     func refreshRemotes() async {
-        do {
-            remotes = try await Layr.json(RemoteList.self, ["remote", "list", "--json"], project: project, timeout: 120)
-            remotesError = nil
-        } catch {
-            remotesError = error.localizedDescription
+        let results = await Self.each(projects) { p in await Self.load(RemoteList.self, ["remote", "list", "--json"], in: p, timeout: 120) }
+        var lists: [String: RemoteList] = [:], errors: [String] = []
+        for (p, result) in results {
+            switch result {
+            case .success(let list): lists[p.id] = list
+            case .failure(let e): errors.append("\(label(p)): \(e.localizedDescription)")
+            }
+        }
+        remotes = lists
+        remotesErrors = errors.sorted()
+    }
+
+    /// Runs `body` for each item at the same time.
+    nonisolated static func each<T, R>(_ items: [T], _ body: @escaping @Sendable (T) async -> R) async -> [(T, R)] {
+        await withTaskGroup(of: (Int, R).self) { group in
+            for (i, item) in items.enumerated() { group.addTask { (i, await body(item)) } }
+            var out: [(Int, R)] = []
+            for await r in group { out.append(r) }
+            return out.sorted { $0.0 < $1.0 }.map { (items[$0.0], $0.1) }
         }
     }
 
-    func refreshFreeSpace() {
-        let path = Layr.root ?? projects.first.map { ($0.path as NSString).deletingLastPathComponent } ?? Layr.home
-        let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        freeSpace = values?.volumeAvailableCapacityForImportantUsage
+    nonisolated static func load<T: Decodable>(_ type: T.Type, _ args: [String], in p: ProjectRef, timeout: TimeInterval)
+        async -> Result<T, Error> {
+        await load(type, args, root: p.store, project: p.name, timeout: timeout)
+    }
+
+    nonisolated static func load<T: Decodable>(_ type: T.Type, _ args: [String], root: String?, project: String? = nil,
+                                               timeout: TimeInterval) async -> Result<T, Error> {
+        do {
+            return .success(try await Layr.json(type, args, root: root, project: project, timeout: timeout))
+        } catch {
+            return .failure(error)
+        }
     }
 
     func checkUpdates() async {
@@ -297,53 +368,67 @@ final class AppModel {
 
     // MARK: actions
 
-    /// Runs a command for a person and shows its output in the console sheet; refreshes after it ends.
-    func perform(_ title: String, program: String? = nil, _ args: [String], project: String? = nil, cwd: String? = nil) {
-        let display = program.map { ([$0] + args).joined(separator: " ") } ?? Layr.display(args, project: project)
-        console = ConsoleRun(title: title, command: display)
+    /// Runs a command for a person in each target, one after the other, and shows the output in the console sheet;
+    /// refreshes after the last one ends.
+    func perform(_ title: String, program: String? = nil, _ args: [String], in targets: [Target] = [Target()],
+                 cwd: String? = nil) {
+        let commands = targets.map { t in
+            program.map { ([$0] + args).joined(separator: " ") } ?? Layr.display(args, root: t.root, project: t.project)
+        }
+        console = ConsoleRun(title: title, command: commands.joined(separator: "\n"))
         let id = console!.id
         Task {
-            let result: CommandResult
-            if let program {
-                result = await Shell.run(program, args, cwd: cwd, timeout: 3600)
-            } else {
-                result = await Layr.run(args, project: project, cwd: cwd, timeout: 3600)
+            var output: [String] = []
+            var status: Int32 = 0
+            for (target, command) in zip(targets, commands) {
+                let result: CommandResult
+                if let program {
+                    result = await Shell.run(program, args, cwd: cwd, timeout: 3600)
+                } else {
+                    result = await Layr.run(args, root: target.root, project: target.project, cwd: cwd, timeout: 3600)
+                }
+                let text = result.combined.isEmpty ? "(no output)" : result.combined
+                output.append(targets.count > 1 ? "$ \(command)\n\(text)" : text)
+                if !result.ok { status = result.status }
             }
             if console?.id == id {
-                console?.output = result.combined.isEmpty ? "(no output)" : result.combined
-                console?.status = result.status
+                console?.output = output.joined(separator: "\n\n")
+                console?.status = status
                 console?.running = false
             }
             await refresh()
         }
     }
 
-    func requeue(_ entry: QueueEntry, title: String) {
+    func perform(_ title: String, _ args: [String], in projects: [ProjectRef]) {
+        perform(title, args, in: projects.map(Target.init))
+    }
+
+    func requeue(_ entry: Scoped<QueueEntry>, title: String) {
         let remote = UserDefaults.standard.string(forKey: Prefs.remote).flatMap { $0.isEmpty ? nil : $0 } ?? "cloud"
-        let project = self.project
-        console = ConsoleRun(title: "Queue again", command: Layr.display(
-            ["queue", "add", entry.state, "--into", entry.target, "--no-run-queue", "-m", title], project: project)
-            + " && " + Layr.display(["push", remote, "--overlay", "main", "--no-cache-sweep"], project: project))
+        let p = entry.project, e = entry.item
+        let add = ["queue", "add", e.state, "--into", e.target, "--no-run-queue", "-m", title]
+        // `--overlay main` names the bottom layer (the code), whatever line the entry goes into.
+        let push = ["push", remote, "--overlay", "main", "--no-cache-sweep"]
+        console = ConsoleRun(title: "Queue again", command: Layr.display(add, root: p.store, project: p.name)
+            + " && " + Layr.display(push, root: p.store, project: p.name))
         let id = console!.id
         Task {
             var log = ""
-            let add = await Layr.run(["queue", "add", entry.state, "--into", entry.target, "--no-run-queue", "-m", title],
-                                     project: project, timeout: 600)
-            log += add.combined + "\n"
-            var status = add.status
-            if add.ok {
-                // `--overlay main` names the bottom layer (the code), whatever line the entry goes into.
-                let push = await Layr.run(["push", remote, "--overlay", "main", "--no-cache-sweep"],
-                                          project: project, timeout: 1800)
-                log += push.combined
-                status = push.status
+            let added = await Layr.run(add, in: p, timeout: 600)
+            log += added.combined + "\n"
+            var status = added.status
+            if added.ok {
+                let pushed = await Layr.run(push, in: p, timeout: 1800)
+                log += pushed.combined
+                status = pushed.status
             }
             if console?.id == id {
                 console?.output = log
                 console?.status = status
                 console?.running = false
             }
-            await refreshQueue()
+            await refreshLists()
         }
     }
 
@@ -366,8 +451,8 @@ final class AppModel {
     }
 
     /// A notification when one of this person's queue entries is merged or fails.
-    private func notifyQueue(_ entries: [QueueEntry]) {
-        let mine = entries.filter(\.mine)
+    private func notifyQueue(_ entries: [Scoped<QueueEntry>]) {
+        let mine = entries.map(\.item).filter(\.mine)
         let now = Dictionary(mine.map { ($0.id, $0.status) }, uniquingKeysWith: { a, _ in a })
         defer { seenQueue = now }
         guard let before = seenQueue else { return }

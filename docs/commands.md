@@ -29,7 +29,7 @@ This page is part of the [Layr documentation](../README.md#documentation).
 | person        | `person keys [--paper-key-out <path>] [--site <url>] [--store <url>]`, `person show [--json]`, `person accept`, `access person-key <login> <public-key>` |
 | setup         | `init [--allow-root-snapshots] [--volume <name>]`, `init [<project>] --from-git <checkout> [--line <name>] [--snapshots]`, `projects`, `project delete <project>` (a project without lines, admin only), `config`, `daemon [--allow-root-snapshots]`                             |
 | volumes       | `volume add <name> <path>`, `volume list [--json]`, `volume remove <name>`, `volume default <name>`, `project move <project> <volume>`, `clone <url> [<project>] --volume <name>`, `git clone <url> [<project>] --volume <name>` ([volumes](volumes.md)) |
-| store         | `store remove <path> [--force] [-q]` (deletes a whole store folder; see [Remove a store](#remove-a-store)), `store-version [--json]` ([store version](local-store-version.md)) |
+| store         | `store list [--json]` (the stores of this user; see [Find the stores](#find-the-stores)), `store remove <path> [--force] [-q]` (deletes a whole store folder; see [Remove a store](#remove-a-store)), `store-version [--json]` ([store version](local-store-version.md)) |
 | JSON schemas  | `schema` (lists the schemas), `schema <name>` (prints one; see [JSON output](json.md)) |
 
 ### Status validation
@@ -467,6 +467,27 @@ content are the same on every machine and in git. `layr rev-parse <rev>^{tree}` 
 folder, a blob for a file, the root tree for `<rev>:`. `./` and `../` resolve against the current
 folder. A path that the exported commit does not have fails with exit 128.
 
+
+## Find the stores
+
+A program that does not run in your shell (Layr.app opened from Finder, a launchd job) does not get the `LAYR_ROOT`
+of the shell. It finds only the default store. `layr store list` shows the stores that layr finds:
+
+```sh
+$ layr store list
+* /Users/me/Library/Application Support/layr	0 projects	(default)
+  /Users/me/Projects/layr-store	13 projects, daemon	(launchd ws.layr.daemon, launchd ws.layr.approve.p)
+```
+
+- The sources are `LAYR_ROOT`, the default store, and `LAYR_ROOT` in the service jobs of layr: launchd agents in
+  `~/Library/LaunchAgents` on macOS, and systemd units in `~/.config/systemd/user` and `/etc/systemd/system` on Linux.
+- `*` marks the store of this command (`LAYR_ROOT`, else the default store). `daemon` marks a store that a
+  `layr daemon` job serves.
+- `--json` prints a list of objects with `path`, `current`, `store`, `projects` (null for a folder that is not a
+  store), `daemon` and `sources`.
+- The command does not open a store.
+
+Layr.app shows the projects of all stores that this command finds, without a choice of store.
 
 ## Remove a store
 

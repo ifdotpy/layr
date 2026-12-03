@@ -103,8 +103,9 @@ enum Layr {
 
     static var installed: Bool { FileManager.default.isExecutableFile(atPath: binary) }
 
-    /// The store root: LAYR_ROOT from Settings, else the daemon's, else layr's own default. An app opened from Finder
-    /// has no LAYR_ROOT of the shell; without the daemon's it showed an empty store and "project 'layr' not found".
+    /// The store of the commands of no project (`store list`, `store-version`): LAYR_ROOT from Settings, else the
+    /// daemon's, else layr's own default. An app opened from Finder has no LAYR_ROOT of the shell; without the daemon's
+    /// it showed an empty store and "project 'layr' not found". The views show the projects of all stores.
     static var root: String? {
         let set = UserDefaults.standard.string(forKey: Prefs.layrRoot) ?? ""
         if !set.isEmpty { return (set as NSString).expandingTildeInPath }
@@ -120,7 +121,10 @@ enum Layr {
         return (root as NSString).expandingTildeInPath
     }
 
-    static func environment() -> [String: String] {
+    /// The default store of layr: the store without LAYR_ROOT.
+    static var builtinRoot: String { "\(home)/Library/Application Support/layr" }
+
+    static func environment(root: String? = Layr.root) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         // An app started from Finder has a short PATH; layr runs git and other tools.
         let extra = ["\(home)/.local/bin", "/usr/local/bin", "/opt/homebrew/bin"]
@@ -133,25 +137,42 @@ enum Layr {
         return env
     }
 
-    static func run(_ args: [String], project: String? = nil, cwd: String? = nil, timeout: TimeInterval = 300) async -> CommandResult {
+    /// Runs layr in the store `root` (nil: `Layr.root`), for `project` when one is given.
+    static func run(_ args: [String], root: String? = nil, project: String? = nil, cwd: String? = nil,
+                    timeout: TimeInterval = 300) async -> CommandResult {
         var full = args
         if let project { full = ["--project", project] + args }
-        return await Shell.run(binary, full, cwd: cwd, timeout: timeout)
+        return await Shell.run(binary, full, cwd: cwd, env: environment(root: root ?? Layr.root), timeout: timeout)
+    }
+
+    static func run(_ args: [String], in project: ProjectRef, cwd: String? = nil, timeout: TimeInterval = 300) async -> CommandResult {
+        await run(args, root: project.store, project: project.name, cwd: cwd, timeout: timeout)
     }
 
     /// Runs a command that prints JSON and decodes it.
-    static func json<T: Decodable>(_ type: T.Type, _ args: [String], project: String? = nil, cwd: String? = nil,
-                                   timeout: TimeInterval = 300) async throws -> T {
-        let result = await run(args, project: project, cwd: cwd, timeout: timeout)
-        guard result.ok else { throw CommandError(command: "layr " + args.joined(separator: " "), result: result) }
+    static func json<T: Decodable>(_ type: T.Type, _ args: [String], root: String? = nil, project: String? = nil,
+                                   cwd: String? = nil, timeout: TimeInterval = 300) async throws -> T {
+        let result = await run(args, root: root, project: project, cwd: cwd, timeout: timeout)
+        guard result.ok else {
+            throw CommandError(command: display(args, root: root, project: project), result: result)
+        }
         return try JSONDecoder().decode(T.self, from: result.stdout)
     }
 
-    static func display(_ args: [String], project: String? = nil) -> String {
+    static func json<T: Decodable>(_ type: T.Type, _ args: [String], in project: ProjectRef, timeout: TimeInterval = 300)
+        async throws -> T {
+        try await json(type, args, root: project.store, project: project.name, timeout: timeout)
+    }
+
+    /// The command as a person types it; a store other than `Layr.root` comes as LAYR_ROOT=.
+    static func display(_ args: [String], root: String? = nil, project: String? = nil) -> String {
         var full = ["layr"]
         if let project { full += ["--project", project] }
-        return (full + args).map { $0.contains(" ") ? "'\($0)'" : $0 }.joined(separator: " ")
+        let env = root.flatMap { $0 == Layr.root ? nil : "LAYR_ROOT=\(quote($0)) " } ?? ""
+        return env + (full + args).map(quote).joined(separator: " ")
     }
+
+    private static func quote(_ s: String) -> String { s.contains(" ") ? "'\(s)'" : s }
 }
 
 enum Launchd {
@@ -169,7 +190,6 @@ enum Prefs {
     static let remote = "remote"
     static let interval = "refreshSeconds"
     static let notify = "notifications"
-    static let project = "project"
 }
 
 extension String {

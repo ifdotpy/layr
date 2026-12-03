@@ -1,25 +1,27 @@
-// Lines: the folders of a project, like the containers of Docker. Each row can open its folder, show its changes
-// and history, and be deleted; a new line starts from a revision.
+// Lines: the folders of all projects of all stores, like the containers of Docker. Each row can open its folder,
+// show its changes and history, and be deleted; a new line starts from a revision.
 
 import SwiftUI
 
 struct LinesView: View {
     @Environment(AppModel.self) private var model
-    @State private var selection: Line.ID?
+    @State private var selection: LineRow.ID?
     @State private var search = ""
     @State private var mineOnly = false
     @State private var creating = false
-    @State private var deleting: Line?
+    @State private var deleting: Scoped<Line>?
     @State private var sort = [KeyPathComparator(\LineRow.name)]
 
     var body: some View {
         HSplitView {
             VStack(spacing: 0) {
-                if let e = model.linesError { ErrorBanner(text: e) }
+                ErrorBanners(errors: model.linesErrors)
                 Table(rows, selection: $selection, sortOrder: $sort) {
                     TableColumn("Line", value: \.name) { r in
                         Text(r.name).fontWeight(r.name == "main" ? .semibold : .regular)
                     }
+                    TableColumn("Project", value: \.projectName) { r in Text(model.label(r.line.project)).foregroundStyle(.secondary) }
+                        .width(min: 80, ideal: 120)
                     TableColumn("Size", value: \.unique) { r in
                         Text(r.unique > 0 ? r.unique.bytes : (model.diskLoading ? "…" : "")).monospacedDigit()
                     }
@@ -35,7 +37,7 @@ struct LinesView: View {
                     TableColumn("Owner", value: \.ownerName) { r in Text(r.ownerName) }
                         .width(min: 60, ideal: 80)
                 }
-                .contextMenu(forSelectionType: Line.ID.self) { ids in
+                .contextMenu(forSelectionType: LineRow.ID.self) { ids in
                     if let line = model.lines.first(where: { ids.contains($0.id) }) { LineActions(line: line, deleting: $deleting) }
                 }
                 Divider()
@@ -52,7 +54,7 @@ struct LinesView: View {
             .frame(minWidth: 520)
             Group {
                 if let line = model.lines.first(where: { $0.id == selection }) {
-                    LineDetail(line: line, deleting: $deleting).id(line.id)
+                    LineDetail(scoped: line, deleting: $deleting).id(line.id)
                 } else {
                     Text("Select a line").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -61,58 +63,63 @@ struct LinesView: View {
         }
         .searchable(text: $search, prompt: "Filter lines")
         .navigationTitle("Lines")
-        .sheet(isPresented: $creating) { NewLineSheet() }
-        .confirmationDialog("Delete line \(deleting?.name ?? "")?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
+        .sheet(isPresented: $creating) {
+            NewLineSheet(project: model.lines.first(where: { $0.id == selection })?.project ?? model.mainProject)
+        }
+        .confirmationDialog("Delete line \(deleting?.item.name ?? "")?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
             if let line = deleting {
                 Button("Delete", role: .destructive) {
-                    model.perform("Delete line \(line.name)", ["line", "delete", line.name], project: model.project)
+                    model.perform("Delete line \(line.item.name)", ["line", "delete", line.item.name], in: [line.project])
                 }
                 Button("Delete and Discard Changes", role: .destructive) {
-                    model.perform("Delete line \(line.name)", ["line", "delete", line.name, "--discard"], project: model.project)
+                    model.perform("Delete line \(line.item.name)", ["line", "delete", line.item.name, "--discard"], in: [line.project])
                 }
             }
         } message: {
             Text("layr line delete removes the folder. Its saved states stay in the store.")
         }
-        .task { if model.lines.isEmpty { await model.refreshLines() } }
+        .task { if model.lines.isEmpty { await model.refreshLists() } }
     }
 
     private var rows: [LineRow] {
         model.lines
-            .filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
-            .filter { !mineOnly || $0.owner == Int(getuid()) }
-            .map { LineRow(line: $0, disk: model.disk[$0.path]) }
+            .filter {
+                search.isEmpty || $0.item.name.localizedCaseInsensitiveContains(search)
+                    || model.label($0.project).localizedCaseInsensitiveContains(search)
+            }
+            .filter { !mineOnly || $0.item.owner == Int(getuid()) }
+            .map { LineRow(line: $0, disk: model.disk[$0.item.path]?.item) }
             .sorted(using: sort)
     }
 }
 
 struct LineRow: Identifiable {
-    let line: Line
+    let line: Scoped<Line>
     let disk: DiskUse?
     var id: String { line.id }
-    var name: String { line.name }
+    var name: String { line.item.name }
+    var projectName: String { line.project.name + " " + line.project.storeName }
     var unique: Int64 { disk?.unique ?? 0 }
     var total: Int64 { disk?.total ?? 0 }
-    var headShort: String { line.head?.short ?? "" }
+    var headShort: String { line.item.head?.short ?? "" }
     var ownerName: String {
-        guard let owner = line.owner else { return "" }
+        guard let owner = line.item.owner else { return "" }
         if owner == 0 { return "root" }
         return owner == Int(getuid()) ? NSUserName() : String(owner)
     }
 }
 
 struct LineActions: View {
-    @Environment(AppModel.self) private var model
-    let line: Line
-    @Binding var deleting: Line?
+    let line: Scoped<Line>
+    @Binding var deleting: Scoped<Line>?
 
     var body: some View {
-        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: line.path)]) }
-        Button("Open in Terminal") { openTerminal(line.path) }
-        Button("Copy Path") { copy(line.path) }
-        Button("Copy Head") { copy(line.head ?? "") }
+        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: line.item.path)]) }
+        Button("Open in Terminal") { openTerminal(line.item.path) }
+        Button("Copy Path") { copy(line.item.path) }
+        Button("Copy Head") { copy(line.item.head ?? "") }
         Divider()
-        Button("Delete…", role: .destructive) { deleting = line }.disabled(line.name == "main")
+        Button("Delete…", role: .destructive) { deleting = line }.disabled(line.item.name == "main")
     }
 }
 
@@ -130,8 +137,9 @@ func openTerminal(_ path: String) {
 
 struct LineDetail: View {
     @Environment(AppModel.self) private var model
-    let line: Line
-    @Binding var deleting: Line?
+    let scoped: Scoped<Line>
+    @Binding var deleting: Scoped<Line>?
+    private var line: Line { scoped.item }
     @State private var status: LineStatus?
     @State private var statusError: String?
     @State private var log = ""
@@ -140,15 +148,16 @@ struct LineDetail: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 Text(line.name).font(.title2.bold())
+                Text("Project \(model.label(scoped.project)), store \(scoped.project.store)").foregroundStyle(.secondary)
                 Text(line.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 HStack {
                     Button("Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: line.path)]) }
                     Button("Terminal") { openTerminal(line.path) }
                     Button("Copy Path") { copy(line.path) }
                     Spacer()
-                    Button("Delete…", role: .destructive) { deleting = line }.disabled(line.name == "main")
+                    Button("Delete…", role: .destructive) { deleting = scoped }.disabled(line.name == "main")
                 }
-                if let d = model.disk[line.path] {
+                if let d = model.disk[line.path]?.item {
                     Text("\(d.unique.bytes) of its own, \(d.total.bytes) in all").foregroundStyle(.secondary)
                 }
                 GroupBox("Changes") {
@@ -201,11 +210,11 @@ struct LineDetail: View {
         do {
             // Without overlaps: the overlap radar of a large project takes many seconds.
             status = try await Layr.json(LineStatus.self, ["status", "--json", "--no-overlaps", "--no-ignored"],
-                                         cwd: line.path, timeout: 120)
+                                         root: scoped.project.store, cwd: line.path, timeout: 120)
         } catch {
             statusError = error.localizedDescription
         }
-        let r = await Layr.run(["log", "--oneline", "-20"], cwd: line.path, timeout: 60)
+        let r = await Layr.run(["log", "--oneline", "-20"], root: scoped.project.store, cwd: line.path, timeout: 60)
         log = r.ok ? r.text : r.error
     }
 }
@@ -213,14 +222,18 @@ struct LineDetail: View {
 struct NewLineSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @State var project: ProjectRef?
     @State private var name = ""
     @State private var from = "main"
 
     var body: some View {
         Form {
+            Picker("Project", selection: $project) {
+                ForEach(model.projects) { p in Text(model.label(p)).tag(Optional(p)) }
+            }
             TextField("Name", text: $name)
             TextField("From (line or state)", text: $from)
-            Text("layr --project \(model.project) line new \(name.isEmpty ? "<name>" : name) \(from)")
+            Text(Layr.display(["line", "new", name.isEmpty ? "<name>" : name, from], root: project?.store, project: project?.name))
                 .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
         }
         .formStyle(.grouped)
@@ -230,9 +243,9 @@ struct NewLineSheet: View {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Create") {
                     dismiss()
-                    model.perform("New line \(name)", ["line", "new", name, from], project: model.project)
+                    if let project { model.perform("New line \(name)", ["line", "new", name, from], in: [project]) }
                 }
-                .disabled(name.isEmpty || name.contains(" "))
+                .disabled(project == nil || name.isEmpty || name.contains(" "))
             }
         }
     }

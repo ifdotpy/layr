@@ -119,20 +119,16 @@ struct TroubleshootView: View {
                 action("Restart the daemon", "Stops and starts ws.layr.daemon. Lines stay mounted by LayrFS.", "arrow.clockwise.circle") {
                     model.perform("Restart the daemon", program: "/bin/launchctl", ["kickstart", "-k", "\(Launchd.domain)/ws.layr.daemon"])
                 }
-                action("Check the store", "layr fsck reads the store of \(model.project) and names damaged states.", "checkmark.shield") {
-                    model.perform("layr fsck", ["fsck"], project: model.project)
-                }
-                action("Check overlays", "layr fsck --overlays checks the caches and overlays of \(model.project).", "square.stack.3d.up") {
-                    model.perform("layr fsck --overlays", ["fsck", "--overlays"], project: model.project)
-                }
-                action("Repair the store", "layr gc --repair frees broken parts and rebuilds what it can (\(model.project)).", "wrench.and.screwdriver") {
-                    model.perform("layr gc --repair", ["gc", "--repair"], project: model.project)
-                }
-                action("Rebuild the index", "layr reindex rebuilds the database of \(model.project) from its records.", "arrow.triangle.2.circlepath") {
-                    model.perform("layr reindex", ["reindex"], project: model.project)
-                }
-                action("Store version", "Shows the versions of layr, the daemon and the store format.", "info.circle") {
-                    model.perform("layr store-version", ["store-version"])
+                projectAction("Check the store", "layr fsck reads the store of a project and names damaged states.",
+                              "checkmark.shield") { model.perform("layr fsck", ["fsck"], in: $0) }
+                projectAction("Check overlays", "layr fsck --overlays checks the caches and overlays of a project.",
+                              "square.stack.3d.up") { model.perform("layr fsck --overlays", ["fsck", "--overlays"], in: $0) }
+                projectAction("Repair the store", "layr gc --repair frees broken parts and rebuilds what it can.",
+                              "wrench.and.screwdriver") { model.perform("layr gc --repair", ["gc", "--repair"], in: $0) }
+                projectAction("Rebuild the index", "layr reindex rebuilds the database of a project from its records.",
+                              "arrow.triangle.2.circlepath") { model.perform("layr reindex", ["reindex"], in: $0) }
+                action("Store version", "Shows the versions of layr, the daemon and the format of each store.", "info.circle") {
+                    model.perform("layr store-version", ["store-version"], in: model.stores.map { Target(root: $0.path) })
                 }
                 action("LayrFS settings", "Opens File System Extensions in System Settings.", "gearshape") {
                     _ = FSClient.shared.openFileSystemExtensionsSettings()
@@ -152,15 +148,29 @@ struct TroubleshootView: View {
     private var diagnostics: String {
         var lines = ["Layr.app \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")",
                      "layr \(model.storeVersion?.binary.text ?? "?") at \(Layr.binary)",
-                     "daemon \(model.storeVersion?.daemon?.text ?? "none"), store \(model.storeVersion?.state ?? "?")",
-                     "LayrFS \(model.fsState?.rawValue ?? "?")",
-                     "free \(model.freeSpace?.bytes ?? "?")", "", "Issues:"]
+                     "daemon \(model.storeVersion?.daemon?.text ?? "none")",
+                     "LayrFS \(model.fsState?.rawValue ?? "?")", "", "Stores:"]
+        lines += model.stores.map { store in
+            let projects = model.projects.filter { $0.store == store.path }.count
+            return "- \(store.path): \(model.storeVersions[store.path]?.state ?? "?"), \(projects) projects, "
+                + "free \(model.freeSpace[store.path]?.bytes ?? "?") (\(store.sources.joined(separator: ", ")))"
+        }
+        lines += ["", "Issues:"]
         lines += model.issues.map { "- \($0.text)" }
         lines += ["", "Jobs:"] + model.jobs.map { "- \($0.label): \($0.stateText)" }
         return lines.joined(separator: "\n")
     }
 
+    private func projectAction(_ title: String, _ detail: String, _ icon: String,
+                               run: @escaping ([ProjectRef]) -> Void) -> some View {
+        row(title, detail, icon) { ProjectMenu("Run", action: run) }
+    }
+
     private func action(_ title: String, _ detail: String, _ icon: String, run: @escaping () -> Void) -> some View {
+        row(title, detail, icon) { Button("Run", action: run) }
+    }
+
+    private func row<Run: View>(_ title: String, _ detail: String, _ icon: String, @ViewBuilder run: () -> Run) -> some View {
         HStack(spacing: 12) {
             Image(systemName: icon).font(.title2).frame(width: 32)
             VStack(alignment: .leading) {
@@ -168,7 +178,7 @@ struct TroubleshootView: View {
                 Text(detail).foregroundStyle(.secondary)
             }
             Spacer()
-            Button("Run", action: run)
+            run()
         }
         .padding(12)
         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))

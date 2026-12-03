@@ -107,11 +107,6 @@ struct MainView: View {
                 }
             }
             .toolbar {
-                ToolbarItem(placement: .navigation) {
-                    if model.section != .overview && model.section != .jobs && model.section != .troubleshoot {
-                        ProjectPicker()
-                    }
-                }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         Task { await model.refresh() }
@@ -134,17 +129,33 @@ struct MainView: View {
     }
 }
 
-struct ProjectPicker: View {
+/// A menu that runs an action for one project or for all of them.
+struct ProjectMenu: View {
     @Environment(AppModel.self) private var model
+    let title: String
+    let action: ([ProjectRef]) -> Void
+
+    init(_ title: String, action: @escaping ([ProjectRef]) -> Void) {
+        self.title = title
+        self.action = action
+    }
 
     var body: some View {
-        @Bindable var model = model
-        Picker("Project", selection: $model.project) {
-            ForEach(model.projects) { p in
-                Text("\(p.name)  (\(p.lines))").tag(p.name)
-            }
+        Menu(title) {
+            Button("All Projects") { action(model.projects) }
+            Divider()
+            ForEach(model.projects) { p in Button(model.label(p)) { action([p]) } }
         }
-        .frame(minWidth: 220)
+        .fixedSize()
+        .disabled(model.projects.isEmpty)
+    }
+}
+
+/// The errors of a list, one per project.
+struct ErrorBanners: View {
+    let errors: [String]
+    var body: some View {
+        ForEach(errors, id: \.self) { ErrorBanner(text: $0) }
     }
 }
 

@@ -230,20 +230,28 @@ By default the script creates `<source>/.metadata_never_index` for the run, to k
 
 ## Layr.app
 
-The app carries the extension and shows the layr store of this Mac, as Docker Desktop shows containers.
+The app carries the extension and shows the layr stores of this Mac, as Docker Desktop shows containers.
 It reads everything with `layr ... --json` and acts with layr and `launchctl` commands, so it shows what the
 CLI shows. A menu bar icon turns yellow or red when something needs attention.
 
+There is no choice of store or project. The app shows all projects of all stores that `layr store list` finds:
+`LAYR_ROOT` of the daemon and the other layr jobs, and the default store. Each row names its project, and its
+store when more than one store has projects. An action on one project runs with that store and project
+(`LAYR_ROOT=<store> layr --project <name> ...`); a project menu runs it for one project or for all. A queue
+entry of a project that two stores hold (the runner store keeps a copy) shows once.
+
 | Pane | Shows | Actions |
 |---|---|---|
-| Overview | Problems, the daemon, LayrFS, the newest release, free disk, queue and jobs | Restart the daemon, download and install the pkg (SHA-256 checked) |
-| Lines | The lines of a project: size, head, owner; changes and history of one line | Finder, Terminal, new line, delete |
+| Overview | Problems, the daemon, LayrFS, the newest release, the stores and their free disk, queue and jobs | Restart the daemon, download and install the pkg (SHA-256 checked) |
+| Lines | The lines of all projects: project, size, head, owner; changes and history of one line | Finder, Terminal, new line, delete |
 | Caches | Overlays and the disk use of each line | `gc -n`, `gc`, `gc --repair`, `fsck --overlays` |
 | Queue | The merge queue: why an entry waits or failed, the checks of its state | Queue again (add and push), remove |
 | Machines | Remotes, machines and their trust, the copies of the store | Fetch |
 | Jobs | The launchd jobs `ws.layr.*` of this Mac, their state and log | Run now, load, unload |
 | Troubleshoot | Repair commands and diagnostics | `fsck`, `gc --repair`, `reindex`, copy diagnostics |
 
-Settings set the layr binary, `LAYR_ROOT`, a gateway token file, the remote of queue pushes and the refresh
-interval. Notifications tell when one of your queue entries merges or fails, and when a new release is out.
+Settings set the layr binary, an extra store (`LAYR_ROOT`) that `layr store list` does not find, a gateway token
+file, the remote of queue pushes and the refresh interval. Commands of no project (`store list`, `store-version`)
+run with that store, else with the `LAYR_ROOT` of the daemon agent (`~/Library/LaunchAgents/ws.layr.daemon.plist`).
+Notifications tell when one of your queue entries merges or fails, and when a new release is out.
 `Layr --status` and `Layr --open-settings` still work without a window.

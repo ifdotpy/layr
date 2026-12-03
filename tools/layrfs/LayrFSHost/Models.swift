@@ -46,6 +46,23 @@ struct Project: Identifiable, Hashable {
     }
 }
 
+/// A project of one store. The app shows the projects of all stores that `layr store list` finds.
+struct ProjectRef: Identifiable, Hashable {
+    let store: String
+    let name: String
+    let lines: Int
+    var id: String { store + "\n" + name }
+    /// The folder name of the store, to tell the projects of two stores apart.
+    var storeName: String { (store as NSString).lastPathComponent }
+}
+
+/// A row of one project: a line, a queue entry, an overlay or the disk use of a line.
+struct Scoped<T: Identifiable & Hashable>: Identifiable, Hashable where T.ID == String {
+    let project: ProjectRef
+    let item: T
+    var id: String { project.id + "\n" + item.id }
+}
+
 struct Line: Decodable, Identifiable, Hashable {
     let id: String
     let name: String
@@ -55,11 +72,12 @@ struct Line: Decodable, Identifiable, Hashable {
     let machine: String?
 }
 
-struct DiskUse: Decodable, Hashable {
+struct DiskUse: Decodable, Identifiable, Hashable {
     let line: String
     let path: String
     let total: Int64
     let unique: Int64
+    var id: String { path }
 }
 
 struct Change: Decodable, Hashable {
@@ -154,6 +172,17 @@ struct Version: Decodable, Hashable {
     let version: String
     let build: String?
     var text: String { build.map { "\(version) (\($0))" } ?? version }
+}
+
+/// A store that `layr store list --json` found: LAYR_ROOT, the default store, or LAYR_ROOT of a launchd job.
+struct FoundStore: Decodable, Identifiable, Hashable {
+    let path: String
+    let current: Bool
+    let store: Bool
+    let projects: Int?
+    let daemon: Bool
+    let sources: [String]
+    var id: String { path }
 }
 
 struct StoreVersion: Decodable {

@@ -115,6 +115,7 @@ mod write_source;
 #[cfg(layr_doctest)]
 pub use store::Project;
 mod store_remote;
+mod store_list;
 mod store_remove;
 mod store_version;
 #[cfg(any(all(target_os = "linux", not(feature = "overlayfs")), test))]
@@ -287,7 +288,8 @@ fn main() {
                 std::process::exit(128);
             }
         },
-        // Neither opens a store: `schema` prints a built-in file, and `store remove` deletes a store folder.
+        // Neither opens a store: `schema` prints a built-in file, `store remove` deletes a store folder, and
+        // `store list` reads where the stores are.
         Some("schema") => match schemas::run(&argv[1..]) {
             Ok(code) => std::process::exit(code),
             Err(error) => {
