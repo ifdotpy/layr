@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.65.0](https://github.com/ifdotpy/layr/compare/v0.64.0...v0.65.0) (2026-12-04)
+
+
+### Features
+
+* **build-cache:** add stateless layr-cc compiler cache with process-group detach and L2/passthrough diagnostics
+
+
 ## [0.64.0](https://github.com/ifdotpy/layr/compare/v0.63.2...v0.64.0) (2026-12-03)
 
 
