@@ -9,6 +9,7 @@
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod busy;
+mod build_cache;
 mod pools;
 #[macro_use]
 mod ctx;
@@ -141,9 +142,13 @@ mod cache_hook;
 
 fn main() {
     crate::sys::raise_open_files_limit();
-    // Started as `rg` or `find` (a link on an agent's PATH): LayrFS answers from its index.
+    // Started as `rg`, `find` (LayrFS) or `layr-cc` (build-cache wrapper): dispatch immediately.
     let argv0 = std::env::args_os().next().map(std::path::PathBuf::from);
     if let Some(tool) = argv0.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+        if tool == build_cache::MULTICALL_NAME {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            std::process::exit(build_cache::run_multicall(&args));
+        }
         if layrfs::TOOLS.contains(&tool) {
             let args: Vec<String> = std::env::args().skip(1).collect();
             std::process::exit(layrfs::run_tool(tool, &args));
@@ -181,6 +186,10 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+    // `layr build-cache ...`: before global options so compiler flags (-C, -c, -h) belong to the compiler.
+    if argv.first().map(String::as_str) == Some("build-cache") {
+        std::process::exit(build_cache::run_cli(&argv[1..]));
     }
     // `layr tool <rg|find> <args>`: before the global options and help, because the tool's own
     // arguments (`rg -h`, `find -C`) belong to the tool.

@@ -364,6 +364,9 @@ Remotes:
 LayrFS (tree tools of agents from an in-memory index):
    fs serve, fs warm [<dir>] [--wait], fs status, fs stop
    tool rg|find [<args>]; or a link named rg or find to layr
+Build cache (stateless C/C++/Rust compilation cache with local reflink + optional S3):
+   build-cache exec [--] <compiler> [<args>...]; or a link named layr-cc to layr
+   build-cache stats [--json], build-cache zero-stats, build-cache gc [--limit <size>]
 Git bridge:
    git remote, fetch, pull, push, clone, sync
    queue add/list/remove/run
@@ -392,7 +395,7 @@ pub const COMMANDS: &[&str] = &[
     "fsck", "reindex", "init", "projects", "debug", "config", "remote", "fetch", "pull", "push", "git", "clone", "login", "overlay",
     "export", "sync", "serve-peer", "person", "mount", "daemon", "follow", "wait", "volume", "project",
     "usage", "keep", "objects",
-    "migrate", "fs", "tool",
+    "migrate", "fs", "tool", "build-cache",
     // Handled in main.rs before a store opens; listed for `--help`.
     "store", "store-version", "schema",
 ];

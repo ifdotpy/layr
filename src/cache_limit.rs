@@ -35,7 +35,7 @@ pub(crate) fn parse(value: &serde_json::Value) -> Result<Option<u64>> {
 }
 
 /// `50G`, `50GiB`, `800M`, `1T`, `4096`: binary units; K, M, G and T.
-fn parse_size(text: &str) -> Option<u64> {
+pub(crate) fn parse_size(text: &str) -> Option<u64> {
     let text = text.trim();
     let split = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
     let (number, unit) = text.split_at(split);
