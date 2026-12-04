@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.0.0](https://github.com/ifdotpy/layr/releases/tag/v2.0.0) (2026-12-04)
+
+### Features
+
+* **v2:** daemonless SQLite WAL + Git-compatible stacked-layer VCS (`main` + encrypted private layers, zero-copy FUSE3 `io_uring` & macOS 27 FSKit VFS)
+* **cache:** first-class content-addressed build caches (`layr cache`, `layr-cc` multicall compiler cache) and atomic warm merges
+* **mesh:** symmetric `peer://`, `layr://`, `s3://`, and `git://` remotes with Ed25519 + Bearer auth and `layr run --on <peer>`
+* **migration:** built-in `layr migrate-v1` with automatic packing of unpacked v1 Git objects
+
 ## [0.66.1](https://github.com/ifdotpy/layr/compare/v0.66.0...v0.66.1) (2026-12-04)
 
 

@@ -1295,6 +1295,46 @@ pub struct PeerClient {
     base_url: String,
     local_peer: LocalPeerConfig,
     client: reqwest::Client,
+    bearer_token: Option<String>,
+}
+
+fn resolve_bearer_token(explicit: Option<&str>) -> Option<String> {
+    let read_token_value = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(path) = trimmed
+            .strip_prefix("file:")
+            .or_else(|| trimmed.strip_prefix('@'))
+        {
+            let content = std::fs::read_to_string(path.trim()).ok()?;
+            let tok = content.trim().to_string();
+            return if tok.is_empty() { None } else { Some(tok) };
+        }
+        Some(trimmed.to_string())
+    };
+
+    if let Some(tok) = explicit.and_then(read_token_value) {
+        return Some(tok);
+    }
+    if let Ok(val) = std::env::var("LAYR_GATEWAY_TOKEN") {
+        if let Some(tok) = read_token_value(&val) {
+            return Some(tok);
+        }
+    }
+    if let Ok(path) = std::env::var("LAYR_GATEWAY_TOKEN_FILE") {
+        let path = path.trim();
+        if !path.is_empty() {
+            if let Ok(content) = std::fs::read_to_string(path) {
+                let tok = content.trim().to_string();
+                if !tok.is_empty() {
+                    return Some(tok);
+                }
+            }
+        }
+    }
+    None
 }
 
 impl std::fmt::Debug for PeerClient {
@@ -1310,11 +1350,20 @@ impl PeerClient {
     pub fn new(base_url: impl Into<String>, local_peer: LocalPeerConfig) -> Result<Self> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let client = build_http_client()?;
+        let bearer_token = resolve_bearer_token(None);
         Ok(Self {
             base_url,
             local_peer,
             client,
+            bearer_token,
         })
+    }
+
+    /// Attach an explicit Bearer token (inline token or `@/path/to/file` / `file:/path/to/file`),
+    /// falling back to `LAYR_GATEWAY_TOKEN` / `LAYR_GATEWAY_TOKEN_FILE` if `None`.
+    pub fn with_bearer_token(mut self, token: Option<String>) -> Self {
+        self.bearer_token = resolve_bearer_token(token.as_deref());
+        self
     }
 
     pub fn base_url(&self) -> &str {
@@ -1336,6 +1385,9 @@ impl PeerClient {
             .header(HEADER_PEER, auth.peer_id)
             .header(HEADER_TS, auth.ts)
             .header(HEADER_SIG, auth.sig);
+        if let Some(tok) = &self.bearer_token {
+            req = req.header("authorization", format!("Bearer {tok}"));
+        }
         if let Some(ct) = content_type {
             req = req.header("content-type", ct);
         }

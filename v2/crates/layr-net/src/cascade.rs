@@ -82,7 +82,7 @@ impl ReadThroughCascade {
             };
             match transport {
                 RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
-                    if let Ok(client) = PeerClient::new(base_url, cfg.peer.clone()) {
+                    if let Ok(client) = PeerClient::new(base_url, cfg.peer.clone()).map(|c| c.with_bearer_token(policy.auth_token.clone())) {
                         remotes.push(CascadeRemote {
                             name: name.clone(),
                             priority: policy.priority,

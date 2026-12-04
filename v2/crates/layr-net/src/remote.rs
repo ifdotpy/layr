@@ -570,7 +570,7 @@ pub fn sync_push_layers(
             let snapshot = read_project_meta_snapshot(repo, Some(&allowed_layers), include_caches)?;
             let (blobs, git_oids, private_blobs) = collect_push_objects(repo, &snapshot, include_caches)?;
 
-            let client = PeerClient::new(base_url.clone(), cfg.peer)?;
+            let client = PeerClient::new(base_url.clone(), cfg.peer)?.with_bearer_token(policy.auth_token.clone());
             let blob_vec: Vec<ObjectId> = blobs.iter().copied().collect();
             let git_vec: Vec<GitOid> = git_oids.iter().copied().collect();
 
@@ -743,7 +743,7 @@ pub fn sync_pull(
         RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
             let allowed_layers = compute_allowed_layers(&policy, None);
             let layers_vec: Vec<String> = allowed_layers.iter().cloned().collect();
-            let client = PeerClient::new(base_url.clone(), cfg.peer)?;
+            let client = PeerClient::new(base_url.clone(), cfg.peer)?.with_bearer_token(policy.auth_token.clone());
             let snap = client.get_project_meta_blocking(
                 &repo.project,
                 Some(&layers_vec),
@@ -901,7 +901,7 @@ pub fn lazy_clone_project(
 
     let (snap, transport_label) = match &transport {
         RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
-            let client = PeerClient::new(base_url.clone(), cfg.peer.clone())?;
+            let client = PeerClient::new(base_url.clone(), cfg.peer.clone())?.with_bearer_token(policy.auth_token.clone());
             let snap = client.get_project_meta_blocking(&repo.project, None, true)?;
             let lbl = if matches!(transport, RemoteTransport::LayrCloud { .. }) {
                 "layr"

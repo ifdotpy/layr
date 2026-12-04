@@ -280,6 +280,8 @@ enum Cmd {
         #[arg(long, default_value_t = 1000)]
         interval_ms: u64,
     },
+    /// Print layr version and build identity
+    Version,
     /// Git `core.fsmonitor` v2 hook (`ADR-0005`)
     Fsmonitor {
         version: u32,
@@ -774,6 +776,16 @@ fn run_cli(cli: Cli) -> Result<i32> {
             priority,
         } => cmd_net::cmd_clone(&ctx, source, project, lazy, remote_name, priority)?,
         Cmd::Watch { once, interval_ms } => cmd_vcs::cmd_watch(&ctx, once, interval_ms)?,
+        Cmd::Version => {
+            let build_id = option_env!("LAYR_BUILD_ID").unwrap_or("dev");
+            println!(
+                "layr version {} ({} {}-{})",
+                env!("CARGO_PKG_VERSION"),
+                build_id,
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
+        }
         Cmd::Fsmonitor { version, token } => cmd_vcs::cmd_fsmonitor(&ctx, version, token)?,
         Cmd::Host { sub } => match sub {
             HostCmd::Start { listen } => cmd_net::cmd_host_start(&ctx, listen)?,

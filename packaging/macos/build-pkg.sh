@@ -39,7 +39,15 @@ unregister_build_apps() {
 trap unregister_build_apps EXIT
 UNSIGNED=${UNSIGNED:-}
 LAYR_BIN=${LAYR_BIN:-}
-VERSION=$(awk -F'"' '/^version *=/ { print $2; exit }' $REPO/Cargo.toml)
+LAYR_V2=${LAYR_V2:-}
+if [ -n "$LAYR_BIN" ] && [[ "$("$LAYR_BIN" version 2>/dev/null || true)" == "layr version 2."* ]]; then
+    LAYR_V2=1
+fi
+if [ -n "$LAYR_V2" ] && [ -f "$REPO/v2/Cargo.toml" ]; then
+    VERSION=$(awk -F'"' '/^version *=/ { print $2; exit }' $REPO/v2/Cargo.toml)
+else
+    VERSION=$(awk -F'"' '/^version *=/ { print $2; exit }' $REPO/Cargo.toml)
+fi
 PKG=$OUT/layr-$VERSION.pkg
 [ "$(uname -m)" = arm64 ] || { echo "build on Apple silicon" >&2; exit 1; }
 
@@ -64,8 +72,13 @@ mkdir -p $OUT/root/usr/local/bin $OUT/root/Applications $OUT/scripts
 
 echo "layr $VERSION"
 if [ -z "$LAYR_BIN" ]; then
-    (cd $REPO && cargo build --release --locked -q)
-    LAYR_BIN=$REPO/target/release/layr
+    if [ -n "$LAYR_V2" ] && [ -f "$REPO/v2/Cargo.toml" ]; then
+        (cd $REPO/v2 && cargo build --release --locked -q -p layr-cli)
+        LAYR_BIN=$REPO/v2/target/release/layr
+    else
+        (cd $REPO && cargo build --release --locked -q)
+        LAYR_BIN=$REPO/target/release/layr
+    fi
 fi
 [[ "$("$LAYR_BIN" version)" == "layr version $VERSION "* ]] ||
     { echo "$LAYR_BIN is not layr $VERSION" >&2; exit 1; }
