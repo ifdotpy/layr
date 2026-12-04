@@ -237,6 +237,55 @@ fn main() {
         "7. Incremental build mtime check:              {need_rebuild} rebuilt, {skipped} skipped (0 false rebuilds!)"
     );
 
+    // 7b. In-memory LRU ChunkCache speedup on repeated reads of an 8 MiB multi-chunk blob!
+    {
+        let big_data: Vec<u8> = (0usize..(8 * 1024 * 1024))
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 8)) & 0xFF) as u8)
+            .collect();
+        let big_blob_id = pool.put_blob(&big_data).unwrap();
+        let mut tree = layr_objects::Tree::default();
+        tree.entries.insert(
+            "model.bin".to_string(),
+            layr_objects::TreeEntry {
+                name: "model.bin".to_string(),
+                kind: layr_objects::EntryKind::File,
+                mode: 0o644,
+                size: big_data.len() as u64,
+                mtime: baseline_mtime,
+                git_oid: None,
+                object_id: Some(big_blob_id),
+                symlink_target: None,
+            },
+        );
+        let big_tree_id = pool.put_blob(&tree.encode().unwrap()).unwrap();
+        let cc_cfg = LineConfig::new(
+            "chunk-bench",
+            home.join("pvfs-state/chunk-bench"),
+            pool.clone(),
+            tc.clone(),
+            vec![LayerSpec::layr("artifacts", big_tree_id)],
+            baseline_mtime,
+        );
+        let cc_vfs = LineVfs::open(cc_cfg).unwrap();
+        let mf = cc_vfs.lookup(ROOT_INO, "model.bin").unwrap();
+
+        let t_cold = Instant::now();
+        let b1 = cc_vfs.read(mf.ino, 0, big_data.len() as u32).unwrap();
+        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(b1.len(), big_data.len());
+
+        let t_hot = Instant::now();
+        let b2 = cc_vfs.read(mf.ino, 0, big_data.len() as u32).unwrap();
+        let hot_ms = t_hot.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(b2.len(), big_data.len());
+        let cc_stats = tc.chunk_cache().stats();
+        println!(
+            "7b. ChunkCache 8 MiB blob read:                cold={cold_ms:.2} ms -> hot={hot_ms:.2} ms ({:.1}x faster, hits={})",
+            cold_ms / hot_ms.max(0.01),
+            cc_stats.hits
+        );
+    }
+
     // 8. On Linux: LIVE kernel FUSE3 mount benchmark (both current io_uring state and walk!)
     #[cfg(target_os = "linux")]
     {

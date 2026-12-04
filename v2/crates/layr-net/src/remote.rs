@@ -847,6 +847,129 @@ pub fn sync_pull(
     }
 }
 
+/// Summary returned by [`lazy_clone_project`] (zero-blob metadata-only clone).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LazyCloneReport {
+    pub project: String,
+    pub remote: String,
+    pub transport: String,
+    pub commits_synced: usize,
+    pub refs_synced: usize,
+    pub layers_synced: usize,
+    pub caches_indexed: usize,
+    pub blobs_downloaded: usize,
+    pub main_oid: Option<String>,
+}
+
+/// Zero-blob lazy clone (`layr2 clone --lazy <url|remote> <project>`):
+/// Fetches ONLY project metadata (`meta.sqlite`: commits, refs, wrapped layer keys, cache index)
+/// with **0 object blobs downloaded**. Files, chunks, and warm caches stream transparently on
+/// first access via [`crate::ReadThroughCascade`] attached to `ObjectPool`.
+pub fn lazy_clone_project(
+    home: impl AsRef<Path>,
+    project: &str,
+    remote_name: &str,
+    remote_url_opt: Option<&str>,
+    priority: u32,
+) -> Result<LazyCloneReport> {
+    let home = home.as_ref();
+    let mut cfg = GlobalConfig::load_or_init(home)?;
+
+    if let Some(url) = remote_url_opt {
+        cfg.remotes
+            .entry(remote_name.to_string())
+            .or_insert_with(|| RemotePolicyConfig {
+                url: url.to_string(),
+                priority,
+                caches: CacheSyncPolicy::OnDemand,
+                layers: vec!["main".to_string(), "private".to_string()],
+                peer_id: None,
+                auth_token: None,
+            });
+        cfg.save(home)?;
+    }
+
+    let policy = cfg
+        .remotes
+        .get(remote_name)
+        .cloned()
+        .ok_or_else(|| anyhow!("remote '{remote_name}' not configured"))?;
+    let transport = RemoteTransport::parse(&policy.url)?;
+
+    let repo = Repo::open(home, project).or_else(|_| Repo::init(home, project))?;
+    let allowed_layers = compute_allowed_layers(&policy, None);
+
+    let (snap, transport_label) = match &transport {
+        RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
+            let client = PeerClient::new(base_url.clone(), cfg.peer.clone())?;
+            let snap = client.get_project_meta_blocking(&repo.project, None, true)?;
+            let lbl = if matches!(transport, RemoteTransport::LayrCloud { .. }) {
+                "layr"
+            } else {
+                "peer"
+            };
+            (snap, lbl.to_string())
+        }
+        RemoteTransport::S3 { .. } => {
+            let s3 = S3Store::from_transport(&transport, policy.auth_token.clone())?;
+            let snap = s3
+                .get_project_meta(&repo.project)?
+                .ok_or_else(|| anyhow!("project '{project}' not found in S3 remote '{remote_name}'"))?;
+            (snap, "s3".to_string())
+        }
+        RemoteTransport::Git { .. } => {
+            bail!("--lazy zero-blob clone requires a peer://, layr://, or s3:// remote (git:// transfers packs)");
+        }
+    };
+
+    let filtered = filter_snapshot_by_layers(&snap, &allowed_layers, true);
+    let full_req = ProjectPushRequest {
+        layers: filtered.layers,
+        refs: filtered.refs,
+        commits: filtered.commits,
+        cache_entries: filtered.cache_entries,
+        changes: filtered.changes,
+        attachments: filtered.attachments,
+    };
+    let applied = apply_project_meta_checked(&repo, &full_req, None)
+        .map_err(|e| anyhow!("apply metadata during lazy clone: {}", e.message))?;
+
+    // Point `main` line heads at the fetched remote refs WITHOUT downloading or materializing blobs!
+    let main_oid = repo
+        .get_ref("main", "refs/heads/main")?
+        .map(|r| r.target_oid);
+    let mut layer_heads = std::collections::BTreeMap::new();
+    if let Some(ref oid) = main_oid {
+        layer_heads.insert("main".to_string(), oid.clone());
+    }
+    if let Ok(keys) = repo.layer_keys() {
+        for lname in keys.keys() {
+            if let Ok(Some(r)) = repo.get_ref(lname, &format!("refs/layers/{lname}/heads/main")) {
+                layer_heads.insert(lname.clone(), r.target_oid);
+            }
+        }
+    }
+    repo.db.write(|tx| {
+        tx.execute(
+            "UPDATE lines SET layer_heads_json = ?1, mount_kind = 'lazy' WHERE name = 'main'",
+            rusqlite::params![serde_json::to_string(&layer_heads)?],
+        )?;
+        Ok(())
+    })?;
+
+    Ok(LazyCloneReport {
+        project: project.to_string(),
+        remote: remote_name.to_string(),
+        transport: transport_label,
+        commits_synced: applied.accepted_commits,
+        refs_synced: applied.accepted_refs,
+        layers_synced: applied.accepted_layers,
+        caches_indexed: applied.accepted_caches,
+        blobs_downloaded: 0,
+        main_oid,
+    })
+}
+
 // =============================================================================
 // Object Closure Collection & Pull Helpers
 // =============================================================================

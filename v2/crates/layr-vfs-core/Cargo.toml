@@ -9,6 +9,7 @@ layr-objects.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 crc32fast.workspace = true
+globset.workspace = true
 libc.workspace = true
 rand.workspace = true
 serde.workspace = true

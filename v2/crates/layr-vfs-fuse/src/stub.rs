@@ -6,7 +6,7 @@
 
 use crate::FuseMountConfig;
 use anyhow::{anyhow, Result};
-use layr_vfs_core::{LineVfs, OverlapRegistry, TreeCache};
+use layr_vfs_core::{LayerSpec, LineVfs, OverlapRegistry, TreeCache};
 use std::sync::Arc;
 
 const UNSUPPORTED_MSG: &str = "Unsupported on this OS (Linux FUSE only)";
@@ -85,6 +85,24 @@ impl FuseHub {
     }
 
     pub fn fsmonitor_query_v2(&self, _name: &str, _token: &str) -> Result<(String, Vec<String>)> {
+        Err(anyhow!(UNSUPPORTED_MSG))
+    }
+
+    pub fn checkpoint_line(&self, _name: &str, _label: &str) -> Result<u64> {
+        Err(anyhow!(UNSUPPORTED_MSG))
+    }
+
+    pub fn rollback_line(&self, _name: &str, _epoch: u64) -> Result<usize> {
+        Err(anyhow!(UNSUPPORTED_MSG))
+    }
+
+    pub fn switch_base_line(
+        &self,
+        _name: &str,
+        _layers: Vec<LayerSpec>,
+        _baseline_mtime: Option<i64>,
+        _reset_upper: bool,
+    ) -> Result<usize> {
         Err(anyhow!(UNSUPPORTED_MSG))
     }
 }

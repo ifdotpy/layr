@@ -155,6 +155,15 @@ enum Cmd {
         save_caches: bool,
         #[arg(long)]
         keep: bool,
+        /// Enforce OS-level process sandbox (macOS Seatbelt / Linux Landlock LSM)
+        #[arg(long)]
+        sandbox: bool,
+        /// Hide private/encrypted layers from the workspace
+        #[arg(long)]
+        no_private: bool,
+        /// Block network access inside `--sandbox`
+        #[arg(long)]
+        no_net: bool,
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -248,6 +257,22 @@ enum Cmd {
         #[arg(long)]
         caches: bool,
     },
+    /// Clone a project from a remote (supports `--lazy` zero-blob instant clone over LAN/S3)
+    Clone {
+        /// Remote name (already paired) or URL (`peer://...`, `layr://...`, `s3://...`)
+        source: String,
+        /// Project name
+        project: String,
+        /// Metadata-only zero-blob clone; files & chunks stream transparently on first read
+        #[arg(long)]
+        lazy: bool,
+        /// Remote alias to save when `source` is a URL (default: `origin`)
+        #[arg(long, default_value = "origin")]
+        remote_name: String,
+        /// Read-through cascade priority (lower = tried first; default 10 for LAN)
+        #[arg(long, default_value_t = 10)]
+        priority: u32,
+    },
     /// Watch live O(dirty) file overlaps across all local lines (`ADR-0005`)
     Watch {
         #[arg(long)]
@@ -312,6 +337,18 @@ enum LineCmd {
         from: Option<String>,
         #[arg(long)]
         attach: Option<PathBuf>,
+        /// Omit private/encrypted layers from this line (agent isolation)
+        #[arg(long)]
+        no_private: bool,
+        /// Mount this line read-only (VFS returns EROFS on any write)
+        #[arg(long)]
+        read_only: bool,
+        /// Comma-separated glob allowlist for writes inside this line (VFS WritePolicy)
+        #[arg(long = "allow-write", value_delimiter = ',')]
+        allow_write: Vec<String>,
+        /// Comma-separated glob denylist for writes inside this line (VFS WritePolicy)
+        #[arg(long = "deny-write", value_delimiter = ',')]
+        deny_write: Vec<String>,
     },
     List,
     Delete {
@@ -423,7 +460,17 @@ enum ChangeCmd {
 enum QueueCmd {
     Add { change_id: String },
     List,
-    Run,
+    Run {
+        /// Test cumulative merge waves in parallel and land longest green prefix
+        #[arg(long)]
+        speculative: bool,
+        /// Max concurrent speculative waves (default 4)
+        #[arg(long, default_value_t = 4)]
+        max_parallel: usize,
+        /// Optional LAN peers to distribute speculative check runs across
+        #[arg(long = "peers", value_delimiter = ',')]
+        peers: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -543,7 +590,24 @@ fn run_cli(cli: Cli) -> Result<i32> {
             OpCmd::Log { limit } => cmd_vcs::cmd_op_log(&ctx, limit)?,
         },
         Cmd::Line { sub } => match sub {
-            LineCmd::New { name, from, attach } => cmd_vcs::cmd_line_new(&ctx, name, from, attach)?,
+            LineCmd::New {
+                name,
+                from,
+                attach,
+                no_private,
+                read_only,
+                allow_write,
+                deny_write,
+            } => cmd_vcs::cmd_line_new(
+                &ctx,
+                name,
+                from,
+                attach,
+                no_private,
+                read_only,
+                allow_write,
+                deny_write,
+            )?,
             LineCmd::List => cmd_vcs::cmd_line_list(&ctx)?,
             LineCmd::Delete { name, force } => cmd_vcs::cmd_line_delete(&ctx, name, force)?,
             LineCmd::Fork { dst, from_line } => cmd_vcs::cmd_line_fork(&ctx, dst, from_line)?,
@@ -578,8 +642,29 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 return cmd_collab::cmd_cache_retest(&ctx, test_name, inputs, command);
             }
         },
-        Cmd::Run { rev, check, on_peer, save_caches, keep, command } => {
-            return cmd_collab::cmd_run(&ctx, rev, check, on_peer, save_caches, keep, command);
+        Cmd::Run {
+            rev,
+            check,
+            on_peer,
+            save_caches,
+            keep,
+            sandbox,
+            no_private,
+            no_net,
+            command,
+        } => {
+            return cmd_collab::cmd_run(
+                &ctx,
+                rev,
+                check,
+                on_peer,
+                save_caches,
+                keep,
+                sandbox,
+                no_private,
+                no_net,
+                command,
+            );
         }
         Cmd::Bisect { good, bad, on_peer, command } => {
             cmd_collab::cmd_bisect(&ctx, good, bad, on_peer, command)?
@@ -595,7 +680,11 @@ fn run_cli(cli: Cli) -> Result<i32> {
         Cmd::Queue { sub } => match sub {
             QueueCmd::Add { change_id } => cmd_collab::cmd_queue_add(&ctx, change_id)?,
             QueueCmd::List => cmd_collab::cmd_queue_list(&ctx)?,
-            QueueCmd::Run => cmd_collab::cmd_queue_run(&ctx)?,
+            QueueCmd::Run {
+                speculative,
+                max_parallel,
+                peers,
+            } => cmd_collab::cmd_queue_run(&ctx, speculative, max_parallel, peers)?,
         },
         Cmd::Review { change_id, verdict, body } => {
             cmd_collab::cmd_review(&ctx, change_id, verdict, body)?
@@ -629,6 +718,13 @@ fn run_cli(cli: Cli) -> Result<i32> {
         Cmd::Push { remote, layers, caches } => cmd_net::cmd_push(&ctx, remote, layers, caches)?,
         Cmd::Fetch { remote, caches } => cmd_net::cmd_fetch(&ctx, remote, caches)?,
         Cmd::Pull { remote, caches } => cmd_net::cmd_pull(&ctx, remote, caches)?,
+        Cmd::Clone {
+            source,
+            project,
+            lazy,
+            remote_name,
+            priority,
+        } => cmd_net::cmd_clone(&ctx, source, project, lazy, remote_name, priority)?,
         Cmd::Watch { once, interval_ms } => cmd_vcs::cmd_watch(&ctx, once, interval_ms)?,
         Cmd::Fsmonitor { version, token } => cmd_vcs::cmd_fsmonitor(&ctx, version, token)?,
         Cmd::Host { sub } => match sub {

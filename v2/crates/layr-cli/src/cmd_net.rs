@@ -7,8 +7,8 @@ use anyhow::{anyhow, bail, Result};
 use layr_cache::CacheManager;
 use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo};
 use layr_net::{
-    grant_caps, list_peers, open_home_peers_db, pair_with_peer, sync_pull, sync_push,
-    sync_push_layers, PeerPairState, PeerServer,
+    grant_caps, lazy_clone_project, list_peers, open_home_peers_db, pair_with_peer, sync_pull,
+    sync_push, sync_push_layers, PeerPairState, PeerServer,
 };
 use layr_run::build_remote_run_handler;
 use std::fs;
@@ -312,6 +312,81 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
             report.transferred_git,
             report.synced_commits,
             report.synced_refs
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_clone(
+    ctx: &CliCtx,
+    source: String,
+    project: String,
+    lazy: bool,
+    remote_name: String,
+    priority: u32,
+) -> Result<()> {
+    let is_url = source.contains("://") || source.ends_with(".git");
+    let (rname, url_opt) = if is_url {
+        (remote_name, Some(source.as_str()))
+    } else {
+        (source.clone(), None)
+    };
+
+    if lazy {
+        let rep = lazy_clone_project(&ctx.home, &project, &rname, url_opt, priority)?;
+        if ctx.json {
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        } else {
+            println!(
+                "Lazy-cloned '{}' from '{}' ({}): {} commits, {} refs, {} layers, 0 blobs downloaded (read-through ready!)",
+                rep.project,
+                rep.remote,
+                rep.transport,
+                rep.commits_synced,
+                rep.refs_synced,
+                rep.layers_synced
+            );
+        }
+        return Ok(());
+    }
+
+    if let Some(url) = url_opt {
+        cmd_remote_add(
+            ctx,
+            rname.clone(),
+            url.to_string(),
+            priority,
+            vec![],
+            "ondemand".into(),
+        )?;
+    }
+    let repo = Repo::open(&ctx.home, &project).or_else(|_| Repo::init(&ctx.home, &project))?;
+    let rep = sync_pull(&repo, &rname, None)?;
+    if let Some(main_ref) = repo.get_ref("main", "refs/heads/main")? {
+        if let Some(mut line) = repo.get_line("main")? {
+            line.layer_heads.insert("main".into(), main_ref.target_oid.clone());
+            repo.db.write(|tx| {
+                tx.execute(
+                    "UPDATE lines SET layer_heads_json = ?1 WHERE name = 'main'",
+                    rusqlite::params![serde_json::to_string(&line.layer_heads)?],
+                )?;
+                Ok(())
+            })?;
+            repo.materialize_line_layers(&line)?;
+            let _ = repo.refresh_line_git("main");
+        }
+    }
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    } else {
+        println!(
+            "Cloned '{}' from '{}': {} blobs, {} git objects, {} commits, {} refs",
+            project,
+            rname,
+            rep.transferred_blobs,
+            rep.transferred_git,
+            rep.synced_commits,
+            rep.synced_refs
         );
     }
     Ok(())

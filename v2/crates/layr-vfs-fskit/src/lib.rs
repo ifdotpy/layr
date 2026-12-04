@@ -10,6 +10,8 @@
 //!   `layr_vfs_project_open` which returns `NULL` on failure and `layr_vfs_project_close`).
 //! - Catch Rust panics with `std::panic::catch_unwind` so unwinding NEVER crosses FFI.
 
+mod control;
+
 use layr_objects::{GitOid, LayerKey, ObjectId, ObjectPool};
 use layr_vfs_core::{
     DirEntry, FileAttr, FileType, LayerSpec, LineConfig, LineVfs, ProjectVfs, SetAttr, StatFs,
@@ -287,13 +289,40 @@ impl EofTailCache {
     }
 }
 
+pub(crate) struct ProjectState {
+    pub(crate) project: ProjectVfs,
+    pub(crate) pool: ObjectPool,
+    pub(crate) project_dir: PathBuf,
+    pub(crate) default_baseline_mtime: i64,
+    pub(crate) eof_tails: Mutex<EofTailCache>,
+}
+
+impl ProjectState {
+    pub(crate) fn effective_baseline(&self, baseline_mtime: i64) -> i64 {
+        if baseline_mtime == 0 {
+            self.default_baseline_mtime
+        } else {
+            baseline_mtime
+        }
+    }
+
+    pub(crate) fn clear_eof_tails(&self) {
+        if let Ok(mut g) = self.eof_tails.lock() {
+            g.clear();
+        }
+    }
+}
+
 /// Opaque project handle exposed across the C ABI.
 pub struct LayrProjectVfsHandle {
-    project: ProjectVfs,
-    pool: ObjectPool,
-    _project_dir: PathBuf,
-    default_baseline_mtime: i64,
-    eof_tails: Mutex<EofTailCache>,
+    state: Arc<ProjectState>,
+    control: Mutex<Option<control::ControlServer>>,
+}
+
+impl Drop for LayrProjectVfsHandle {
+    fn drop(&mut self) {
+        self.stop_control();
+    }
 }
 
 impl LayrProjectVfsHandle {
@@ -307,26 +336,37 @@ impl LayrProjectVfsHandle {
             .to_string();
         let tree_cache = Arc::new(TreeCache::new());
         let project = ProjectVfs::new(project_name, tree_cache);
-        Ok(Self {
+        let state = Arc::new(ProjectState {
             project,
             pool,
-            _project_dir: project_dir.to_path_buf(),
+            project_dir: project_dir.to_path_buf(),
             default_baseline_mtime: baseline_mtime,
             eof_tails: Mutex::new(EofTailCache::new()),
+        });
+        Ok(Self {
+            state,
+            control: Mutex::new(None),
         })
     }
 
-    fn effective_baseline(&self, baseline_mtime: i64) -> i64 {
-        if baseline_mtime == 0 {
-            self.default_baseline_mtime
-        } else {
-            baseline_mtime
+    fn start_control(&self, sock_path: Option<&Path>) -> Result<(), c_int> {
+        let target = sock_path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.state.project_dir.join("layrfs2.sock"));
+        let mut guard = self.control.lock().map_err(|_| -libc::EIO)?;
+        if let Some(prev) = guard.take() {
+            prev.stop();
         }
+        let server = control::ControlServer::start(self.state.clone(), target)?;
+        *guard = Some(server);
+        Ok(())
     }
 
-    fn clear_eof_tails(&self) {
-        if let Ok(mut g) = self.eof_tails.lock() {
-            g.clear();
+    fn stop_control(&self) {
+        if let Ok(mut guard) = self.control.lock() {
+            if let Some(prev) = guard.take() {
+                prev.stop();
+            }
         }
     }
 }
@@ -369,9 +409,9 @@ where
     }
 }
 
-/// Borrow the handle reference safely; returns `-EINVAL` if NULL.
-unsafe fn borrow_handle<'a>(handle: *mut LayrProjectVfsHandle) -> Result<&'a LayrProjectVfsHandle, c_int> {
-    handle.as_ref().ok_or(-libc::EINVAL)
+/// Borrow the handle's shared `ProjectState` safely; returns `-EINVAL` if NULL.
+unsafe fn borrow_handle<'a>(handle: *mut LayrProjectVfsHandle) -> Result<&'a ProjectState, c_int> {
+    handle.as_ref().map(|h| &*h.state).ok_or(-libc::EINVAL)
 }
 
 /// Parse a NUL-terminated C string as UTF-8; returns `-EINVAL` if NULL or invalid UTF-8.
@@ -395,12 +435,19 @@ unsafe fn bytes_to_str<'a>(ptr: *const c_char, len: usize) -> Result<&'a str, c_
 }
 
 /// Parse `layers_json` into a `Vec<LayerSpec>`.
-fn parse_layers_json(json_str: &str, default_mtime: i64) -> Result<Vec<LayerSpec>, c_int> {
+pub(crate) fn parse_layers_json(json_str: &str, default_mtime: i64) -> Result<Vec<LayerSpec>, c_int> {
     let trimmed = json_str.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
     let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|_| -libc::EINVAL)?;
+    parse_layers_value(&val, default_mtime)
+}
+
+pub(crate) fn parse_layers_value(
+    val: &serde_json::Value,
+    default_mtime: i64,
+) -> Result<Vec<LayerSpec>, c_int> {
     let arr = val.as_array().ok_or(-libc::EINVAL)?;
     let mut specs = Vec::with_capacity(arr.len());
     for item in arr {
@@ -503,6 +550,38 @@ pub unsafe extern "C" fn layr_vfs_project_close(handle: *mut LayrProjectVfsHandl
         let boxed = Box::from_raw(handle);
         drop(boxed);
     }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn layr_vfs_project_start_control(
+    handle: *mut LayrProjectVfsHandle,
+    sock_path: *const c_char,
+) -> c_int {
+    ffi_guard(|| {
+        let h = handle.as_ref().ok_or(-libc::EINVAL)?;
+        let path_opt = if sock_path.is_null() {
+            None
+        } else {
+            let s = cstr_to_str(sock_path)?;
+            if s.is_empty() {
+                None
+            } else {
+                Some(Path::new(s))
+            }
+        };
+        h.start_control(path_opt)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn layr_vfs_project_stop_control(
+    handle: *mut LayrProjectVfsHandle,
+) -> c_int {
+    ffi_guard(|| {
+        let h = handle.as_ref().ok_or(-libc::EINVAL)?;
+        h.stop_control();
+        Ok(())
+    })
 }
 
 #[no_mangle]
@@ -1991,6 +2070,403 @@ mod tests {
             assert_eq!(layr_vfs_rollback(handle, cstr("missing").as_ptr(), 1), -libc::ENOENT);
 
             layr_vfs_project_close(handle);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn unix_http_request(
+        sock_path: &Path,
+        method: &str,
+        target: &str,
+        body: Option<&serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let mut stream = UnixStream::connect(sock_path).expect("connect to control socket");
+        let payload = body
+            .map(|v| serde_json::to_vec(v).unwrap())
+            .unwrap_or_default();
+        let req = format!(
+            "{method} {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        if !payload.is_empty() {
+            stream.write_all(&payload).unwrap();
+        }
+        stream.flush().unwrap();
+
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let sep = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP response header separator");
+        let header_str = std::str::from_utf8(&raw[..sep]).unwrap();
+        let status_line = header_str.lines().next().unwrap();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let json_body: serde_json::Value =
+            serde_json::from_slice(&raw[sep + 4..]).expect("JSON response body");
+        (status, json_body)
+    }
+
+    #[test]
+    fn unix_socket_control_server_end_to_end_http_and_live_vfs() {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        // Use /tmp directly so Unix socket path stays well below macOS 104-byte SUN_LEN limit.
+        let root = PathBuf::from(format!("/tmp/layr2-ctrl-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let objects_dir = root.join("objects");
+        let project_dir = root.join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        // Populate two Git trees (v1 and v2) in ObjectPool for add-line and switch-base tests.
+        let pool = ObjectPool::open(&objects_dir).unwrap();
+        let blob_v1 = pool
+            .put_git_object(GitObjKind::Blob, b"hello v1\n")
+            .unwrap();
+        let tree_v1 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry {
+                    mode: 0o100644,
+                    name: "app.txt".into(),
+                    oid: blob_v1,
+                }]),
+            )
+            .unwrap();
+        let blob_v2 = pool
+            .put_git_object(GitObjKind::Blob, b"hello v2 switched\n")
+            .unwrap();
+        let tree_v2 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry {
+                    mode: 0o100644,
+                    name: "app.txt".into(),
+                    oid: blob_v2,
+                }]),
+            )
+            .unwrap();
+
+        let baseline = 1_700_000_000i64;
+        let layers_v1 = serde_json::json!([{
+            "kind": "git",
+            "name": "main",
+            "root_tree": tree_v1.to_hex(),
+            "default_mtime": baseline
+        }])
+        .to_string();
+        let layers_v2 = serde_json::json!([{
+            "kind": "git",
+            "name": "main",
+            "root_tree": tree_v2.to_hex(),
+            "default_mtime": baseline + 10
+        }])
+        .to_string();
+
+        let sock_path = project_dir.join("layrfs2.sock");
+        let line_main_dir = root.join("line-main");
+        let line_fork_dir = root.join("line-fork");
+        let run_dir = root.join("run-ci");
+
+        unsafe {
+            let handle = layr_vfs_project_open(
+                cpath(&objects_dir).as_ptr(),
+                cpath(&project_dir).as_ptr(),
+                baseline,
+            );
+            assert!(!handle.is_null());
+
+            // Start control server at default <project_dir>/layrfs2.sock (NULL sock_path).
+            assert_eq!(layr_vfs_project_start_control(handle, std::ptr::null()), 0);
+            assert!(sock_path.exists());
+
+            // 1. GET /_host/health (initially empty).
+            let (st, health) = unix_http_request(&sock_path, "GET", "/_host/health", None);
+            assert_eq!(st, 200);
+            assert_eq!(health["vfs_backend"], "macos-fskit");
+            assert_eq!(health["pid"].as_u64(), Some(std::process::id() as u64));
+            assert_eq!(health["mounted_lines"], serde_json::json!([]));
+            assert_eq!(health["mounted_runs"], serde_json::json!([]));
+
+            // 2. POST /_host/add-line with managed_links & optional write_policy field.
+            let (st, added) = unix_http_request(
+                &sock_path,
+                "POST",
+                "/_host/add-line",
+                Some(&serde_json::json!({
+                    "line_name": "main",
+                    "state_dir": line_main_dir.to_str().unwrap(),
+                    "layers_json": layers_v1,
+                    "baseline_mtime": baseline,
+                    "managed_links": { "target": "/tmp/layr-managed-target" },
+                    "write_policy": { "mode": "allow" }
+                })),
+            );
+            assert_eq!(st, 200, "add-line failed: {added}");
+            assert_eq!(added["ok"], true);
+
+            // POST /_host/add-run and verify health reports both line and run.
+            let (st, added_run) = unix_http_request(
+                &sock_path,
+                "POST",
+                "/_host/add-run",
+                Some(&serde_json::json!({
+                    "run_name": "ci-1",
+                    "state_dir": run_dir.to_str().unwrap(),
+                    "layers_json": layers_v1,
+                    "baseline_mtime": baseline,
+                    "managed_links": {}
+                })),
+            );
+            assert_eq!(st, 200, "add-run failed: {added_run}");
+            let (st, health) = unix_http_request(&sock_path, "GET", "/_host/health", None);
+            assert_eq!(st, 200);
+            assert_eq!(health["mounted_lines"], serde_json::json!(["main"]));
+            assert_eq!(health["mounted_runs"], serde_json::json!(["ci-1"]));
+
+            // Verify live VFS sees /lines/main/app.txt and managed link `target`.
+            let mut main_root = LayrVfsAttr::default();
+            assert_eq!(
+                layr_vfs_lookup(
+                    handle,
+                    LAYR_VFS_LINES_DIR_INO,
+                    b"main".as_ptr() as *const c_char,
+                    4,
+                    &mut main_root
+                ),
+                0
+            );
+            let mut app_attr = LayrVfsAttr::default();
+            assert_eq!(
+                layr_vfs_lookup(
+                    handle,
+                    main_root.ino,
+                    b"app.txt".as_ptr() as *const c_char,
+                    7,
+                    &mut app_attr
+                ),
+                0
+            );
+            let mut buf = [0u8; 64];
+            let mut nread = 0usize;
+            assert_eq!(
+                layr_vfs_read(handle, app_attr.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread),
+                0
+            );
+            assert_eq!(&buf[..nread], b"hello v1\n");
+
+            let mut mlink = LayrVfsAttr::default();
+            assert_eq!(
+                layr_vfs_lookup(
+                    handle,
+                    main_root.ino,
+                    b"target".as_ptr() as *const c_char,
+                    6,
+                    &mut mlink
+                ),
+                0
+            );
+            assert_eq!(mlink.file_type, LAYR_VFS_TYPE_SYMLINK);
+
+            // Mutate app.txt via C ABI, then checkpoint over Unix socket!
+            let mut nwritten = 0usize;
+            assert_eq!(
+                layr_vfs_write(handle, app_attr.ino, 0, b"saved-v1\n".as_ptr(), 9, &mut nwritten),
+                0
+            );
+            let (st, ckpt) = unix_http_request(
+                &sock_path,
+                "POST",
+                "/_host/checkpoint",
+                Some(&serde_json::json!({
+                    "line_name": "main",
+                    "label": "pre-edit"
+                })),
+            );
+            assert_eq!(st, 200, "checkpoint failed: {ckpt}");
+            let cp_epoch = ckpt["epoch"].as_u64().expect("epoch u64");
+
+            // Overwrite app.txt destructively, then rollback via HTTP (with omitted epoch -> latest frozen).
+            assert_eq!(
+                layr_vfs_write(handle, app_attr.ino, 0, b"CORRUPT!!\n".as_ptr(), 10, &mut nwritten),
+                0
+            );
+            let (st, rb) = unix_http_request(
+                &sock_path,
+                "POST",
+                "/_host/rollback",
+                Some(&serde_json::json!({ "line_name": "main" })),
+            );
+            assert_eq!(st, 200, "rollback failed: {rb}");
+            assert_eq!(rb["epoch"].as_u64(), Some(cp_epoch));
+
+            assert_eq!(
+                layr_vfs_lookup(
+                    handle,
+                    main_root.ino,
+                    b"app.txt".as_ptr() as *const c_char,
+                    7,
+                    &mut app_attr
+                ),
+                0
+            );
+            assert_eq!(
+                layr_vfs_read(handle, app_attr.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread),
+                0
+            );
+            assert_eq!(&buf[..nread], b"saved-v1\n");
+
+            // 3. POST /_host/fork-line -> edit app.txt in fork -> verify GET /_host/overlaps!
+            let (st, forked) = unix_http_request(
+                &sock_path,
+                "POST",
+                "/_host/fork-line",
+                Some(&serde_json::json!({
+                    "src_line": "main",
+                    "dst_line": "feat",
+                    "dst_state_dir": line_fork_dir.to_str().unwrap()
+                })),
+            );
+            assert_eq!(st, 200, "fork-line failed: {forked}");
+
+            let mut feat_root = LayrVfsAttr::default();
+            assert_eq!(
+                layr_vfs_lookup(
+                    handle,
+                    LAYR_VFS_LINES_DIR_INO,
+                    b"feat".as_ptr() as *const c_char,
+                    4,
+                    &mut feat_root
+                ),
+                0
+            );
+            let mut feat_app = LayrVfsAttr::default();
+            assert_eq!(
+                layr_vfs_lookup(
+                    handle,
+                    feat_root.ino,
+                    b"app.txt".as_ptr() as *const c_char,
+                    7,
+                    &mut feat_app
+                ),
+                0
+            );
+            assert_eq!(
+                layr_vfs_write(handle, feat_app.ino, 0, b"feat-mod\n".as_ptr(), 9, &mut nwritten),
+                0
+            );
+
+            let (st, overlaps) =
+                unix_http_request(&sock_path, "GET", "/_host/overlaps?line=main", None);
+            assert_eq!(st, 200, "overlaps failed: {overlaps}");
+            assert_eq!(overlaps["overlaps"]["app.txt"], serde_json::json!(["feat"]));
+
+            // 4. GET /_host/fsmonitor (initial + incremental after creating a new file).
+            let (st, fsm1) = unix_http_request(
+                &sock_path,
+                "GET",
+                "/_host/fsmonitor?line=main&token=0",
+                None,
+            );
+            assert_eq!(st, 200, "fsmonitor failed: {fsm1}");
+            let tok1 = fsm1["token"].as_str().unwrap().to_string();
+            assert!(fsm1["paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "app.txt"));
+
+            let mut new_file = LayrVfsAttr::default();
+            assert_eq!(
+                layr_vfs_create(
+                    handle,
+                    main_root.ino,
+                    b"added.rs".as_ptr() as *const c_char,
+                    8,
+                    0o644,
+                    &mut new_file
+                ),
+                0
+            );
+            let (st, fsm2) = unix_http_request(
+                &sock_path,
+                "GET",
+                &format!("/_host/fsmonitor?line=main&token={tok1}"),
+                None,
+            );
+            assert_eq!(st, 200, "fsmonitor incremental failed: {fsm2}");
+            assert_eq!(fsm2["paths"], serde_json::json!(["added.rs"]));
+
+            // 5. POST /_host/switch-base -> verify live VFS serves v2 content!
+            let (st, sw) = unix_http_request(
+                &sock_path,
+                "POST",
+                "/_host/switch-base",
+                Some(&serde_json::json!({
+                    "line_name": "main",
+                    "layers_json": layers_v2,
+                    "baseline_mtime": baseline + 10,
+                    "reset_upper": true
+                })),
+            );
+            assert_eq!(st, 200, "switch-base failed: {sw}");
+            assert_eq!(
+                layr_vfs_lookup(
+                    handle,
+                    main_root.ino,
+                    b"app.txt".as_ptr() as *const c_char,
+                    7,
+                    &mut app_attr
+                ),
+                0
+            );
+            assert_eq!(
+                layr_vfs_read(handle, app_attr.ino, 0, buf.as_mut_ptr(), buf.len(), &mut nread),
+                0
+            );
+            assert_eq!(&buf[..nread], b"hello v2 switched\n");
+
+            // 6. POST /_host/remove-run & POST /_host/remove-line.
+            let (st, rm_run) = unix_http_request(
+                &sock_path,
+                "POST",
+                "/_host/remove-run",
+                Some(&serde_json::json!({ "run_name": "ci-1" })),
+            );
+            assert_eq!(st, 200, "remove-run failed: {rm_run}");
+            let (st, rm_feat) = unix_http_request(
+                &sock_path,
+                "POST",
+                "/_host/remove-line",
+                Some(&serde_json::json!({ "line_name": "feat" })),
+            );
+            assert_eq!(st, 200, "remove-line failed: {rm_feat}");
+            let (st, health2) = unix_http_request(&sock_path, "GET", "/_host/health", None);
+            assert_eq!(st, 200);
+            assert_eq!(health2["mounted_lines"], serde_json::json!(["main"]));
+            assert_eq!(health2["mounted_runs"], serde_json::json!([]));
+
+            // 7. Stop control server and close project -> socket file cleanly removed!
+            assert_eq!(layr_vfs_project_stop_control(handle), 0);
+            assert!(!sock_path.exists(), "socket file must be removed on stop");
+
+            // Also verify Drop / layr_vfs_project_close cleans up if still running.
+            assert_eq!(
+                layr_vfs_project_start_control(handle, cpath(&sock_path).as_ptr()),
+                0
+            );
+            assert!(sock_path.exists());
+            layr_vfs_project_close(handle);
+            assert!(!sock_path.exists(), "socket file must be removed on close");
         }
 
         let _ = std::fs::remove_dir_all(&root);

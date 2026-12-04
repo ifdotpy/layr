@@ -455,8 +455,17 @@ pub fn cmd_line_new(
     name: String,
     from: Option<String>,
     attach_path: Option<PathBuf>,
+    no_private: bool,
+    read_only: bool,
+    allow_write: Vec<String>,
+    deny_write: Vec<String>,
 ) -> Result<()> {
     let repo = ctx.open_repo()?;
+    let write_policy = layr_vfs_core::WritePolicy {
+        read_only,
+        allow_write,
+        deny_write,
+    };
 
     // Fast zero-copy LayrFS path when `layr2 host` is live with Linux FUSE3!
     let live_fuse = attach_path.is_none()
@@ -477,12 +486,14 @@ pub fn cmd_line_new(
         if let Some(ref oid) = main_head {
             layer_heads.insert("main".to_string(), oid.clone());
         }
-        for l in repo.list_layers()? {
-            if l.name == "main" {
-                continue;
-            }
-            if let Some(r) = repo.get_ref(&l.name, &format!("refs/layers/{}/heads/main", l.name))? {
-                layer_heads.insert(l.name, r.target_oid);
+        if !no_private {
+            for l in repo.list_layers()? {
+                if l.name == "main" {
+                    continue;
+                }
+                if let Some(r) = repo.get_ref(&l.name, &format!("refs/layers/{}/heads/main", l.name))? {
+                    layer_heads.insert(l.name, r.target_oid);
+                }
             }
         }
 
@@ -601,6 +612,7 @@ pub fn cmd_line_new(
             managed_links,
             layer_heads,
             use_uring: true,
+            write_policy: write_policy.clone(),
         };
         host_try_mount_line(&ctx.home, &mreq)?;
 
@@ -612,7 +624,18 @@ pub fn cmd_line_new(
         return Ok(());
     }
 
-    let line = repo.line_new(&name, from.as_deref(), attach_path.as_deref())?;
+    let mut line = repo.line_new(&name, from.as_deref(), attach_path.as_deref())?;
+    if no_private {
+        line.layer_heads.retain(|k, _| k == "main");
+        repo.db.write(|tx| {
+            tx.execute(
+                "UPDATE lines SET layer_heads_json = ?1 WHERE name = ?2",
+                rusqlite::params![serde_json::to_string(&line.layer_heads)?, name],
+            )?;
+            Ok(())
+        })?;
+        repo.materialize_line_layers(&line)?;
+    }
     // Materialize warm caches declared in layr.toml automatically!
     let rcfg = RepoConfig::load(Path::new(&line.path)).unwrap_or_default();
     if let Some(head_oid) = line.layer_heads.get("main") {
@@ -634,6 +657,7 @@ pub fn cmd_line_new(
                 managed_links: BTreeMap::new(),
                 layer_heads: line.layer_heads.clone(),
                 use_uring: false,
+                write_policy,
             },
         );
     }

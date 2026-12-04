@@ -1,6 +1,9 @@
 //! Unified ephemeral `Workspace::run`, `bisect`, `--on <peer>` LAN offload,
 //! and automated `drain_merge_queue` with Atomic Merge-with-Warm-Cache (ADR-0006, ADR-0007).
 
+pub mod sandbox;
+pub use sandbox::{build_sandboxed_command, SandboxPolicy};
+
 use anyhow::{anyhow, bail, Context, Result};
 use layr_cache::{CacheEntryRecord, CacheManager, PlatformKey};
 use layr_collab::{
@@ -17,7 +20,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -31,6 +33,7 @@ pub struct RunSpec {
     pub save_caches: bool,
     pub keep_workspace: bool,
     pub env: BTreeMap<String, String>,
+    pub sandbox: SandboxPolicy,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -94,17 +97,20 @@ pub fn run_workspace(repo: &Repo, mut spec: RunSpec) -> Result<RunResult> {
 }
 
 fn run_local(repo: &Repo, commit_oid: &str, spec: &RunSpec) -> Result<RunResult> {
-    let run_id = format!("run-{}", &uuid::Uuid::now_v7().simple().to_string()[..12]);
+    let run_id = format!("run-{}", uuid::Uuid::now_v7().simple());
     let run_root = repo.project_dir.join("runs").join(&run_id);
     fs::create_dir_all(&run_root)?;
 
     // Build an ephemeral LineRecord pointing at `commit_oid` + latest authorized private layers
+    // (unless `sandbox.no_private` explicitly hides private layers from this run!).
     let mut layer_heads = BTreeMap::new();
     layer_heads.insert("main".to_string(), commit_oid.to_string());
-    if let Ok(keys) = repo.layer_keys() {
-        for lname in keys.keys() {
-            if let Ok(Some(r)) = repo.get_ref(lname, &format!("refs/layers/{lname}/heads/main")) {
-                layer_heads.insert(lname.clone(), r.target_oid);
+    if !spec.sandbox.no_private {
+        if let Ok(keys) = repo.layer_keys() {
+            for lname in keys.keys() {
+                if let Ok(Some(r)) = repo.get_ref(lname, &format!("refs/layers/{lname}/heads/main")) {
+                    layer_heads.insert(lname.clone(), r.target_oid);
+                }
             }
         }
     }
@@ -167,10 +173,30 @@ fn run_local(repo: &Repo, commit_oid: &str, spec: &RunSpec) -> Result<RunResult>
     }
 
     let started = Instant::now();
-    let mut cmd = Command::new(&spec.command[0]);
-    if spec.command.len() > 1 {
-        cmd.args(&spec.command[1..]);
+    let mut effective_sandbox = spec.sandbox.clone();
+    if effective_sandbox.enabled {
+        // Allow writes into materialized native cache directories linked into the workspace
+        for (_, _, native_dir) in &materialized_caches {
+            effective_sandbox.extra_rw_paths.push(native_dir.clone());
+        }
+        // Deny reads of sibling working lines inside this project
+        let lines_dir = repo.project_dir.join("lines");
+        if lines_dir.exists() {
+            effective_sandbox.deny_read_paths.push(lines_dir);
+        }
     }
+    let rest_args: Vec<String> = if spec.command.len() > 1 {
+        spec.command[1..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut cmd = build_sandboxed_command(
+        &spec.command[0],
+        &rest_args,
+        &run_root,
+        &repo.home,
+        &effective_sandbox,
+    )?;
     cmd.current_dir(&run_root);
     cmd.env("LAYR_COMMIT", commit_oid);
     cmd.env("LAYR_RUN_ID", &run_id);
@@ -363,6 +389,7 @@ pub fn build_remote_run_handler(home: PathBuf) -> RemoteRunHandler {
             save_caches: req.save_caches,
             keep_workspace: false,
             env: req.env.clone(),
+            sandbox: SandboxPolicy::default(),
         };
         let res = run_local(&repo, &req.commit_oid, &spec)?;
         let check_attachment = if let Some(ref att_id) = res.check_attachment_id {
@@ -483,7 +510,7 @@ pub fn drain_merge_queue(repo: &Repo) -> Result<Vec<QueueDrainOutcome>> {
     let mut outcomes = Vec::new();
 
     for ch in queued {
-        let tmp_line_name = format!("_queue-{}", &uuid::Uuid::now_v7().simple().to_string()[..10]);
+        let tmp_line_name = format!("_queue-{}", uuid::Uuid::now_v7().simple());
         let target_head = repo.get_ref("main", &ch.target_ref)?.map(|r| r.target_oid);
 
         // Create ephemeral line at change head, rebase onto target head if needed
@@ -579,6 +606,226 @@ pub fn drain_merge_queue(repo: &Repo) -> Result<Vec<QueueDrainOutcome>> {
         });
     }
     Ok(outcomes)
+}
+
+/// Configuration for speculative parallel merge queue draining.
+#[derive(Clone, Debug)]
+pub struct SpeculativeQueueOptions {
+    /// Maximum number of cumulative changes (`C1`, `C1+C2`, `C1+C2+C3`, ...) tested in parallel.
+    pub max_parallel: usize,
+    /// Optional LAN peers to distribute speculative check runs across (round-robin).
+    pub peers: Vec<String>,
+}
+
+impl Default for SpeculativeQueueOptions {
+    fn default() -> Self {
+        Self {
+            max_parallel: 4,
+            peers: Vec::new(),
+        }
+    }
+}
+
+/// Speculative parallel merge queue:
+/// Builds cumulative merge candidates `[C0, C0+C1, C0+C1+C2, ...]` and executes their required
+/// `protect` checks **in parallel** (locally or across LAN peers). Lands the longest contiguous
+/// green prefix atomically WITH warm caches, rejects any failing change, and automatically re-tests
+/// remaining changes cleanly against the newly advanced target ref!
+pub fn drain_merge_queue_speculative(
+    repo: &Repo,
+    opts: SpeculativeQueueOptions,
+) -> Result<Vec<QueueDrainOutcome>> {
+    let max_par = opts.max_parallel.max(1);
+    let mut all_outcomes = Vec::new();
+    let mut pending = list_changes(repo, Some(ChangeStatus::Queued))?;
+
+    while !pending.is_empty() {
+        // Group consecutive changes targeting the same ref into one speculative wave.
+        let target_ref = pending[0].target_ref.clone();
+        let mut wave = Vec::new();
+        let mut rest = Vec::new();
+        for ch in pending.into_iter() {
+            if wave.len() < max_par && ch.target_ref == target_ref && rest.is_empty() {
+                wave.push(ch);
+            } else {
+                rest.push(ch);
+            }
+        }
+
+        // 1. Build cumulative rebased candidate commits `S0, S1, S2...`
+        let mut cur_base = repo.get_ref("main", &target_ref)?.map(|r| r.target_oid);
+        let mut candidates: Vec<(layr_collab::ChangeRecord, String)> = Vec::new();
+        let mut skipped_for_later = Vec::new();
+        let mut hit_conflict = false;
+
+        for ch in wave {
+            if hit_conflict {
+                skipped_for_later.push(ch);
+                continue;
+            }
+            let tmp_name = format!("_spec-{}", uuid::Uuid::now_v7().simple());
+            let _ = repo.line_new(&tmp_name, Some(&ch.head_oid), None)?;
+            let cand_oid = if let Some(ref base) = cur_base {
+                let rb = repo.rebase(&tmp_name, base)?;
+                let _ = repo.line_delete(&tmp_name, true);
+                if rb.has_conflicts {
+                    set_change_status(repo, &ch.id, ChangeStatus::Open, None)?;
+                    all_outcomes.push(QueueDrainOutcome {
+                        change_id: ch.id,
+                        merged: false,
+                        result_oid: None,
+                        warm_caches_attached: 0,
+                        reason: format!("speculative rebase conflict in {:?}", rb.conflicted_paths),
+                    });
+                    hit_conflict = true;
+                    continue;
+                }
+                rb.commit_oid
+            } else {
+                let _ = repo.line_delete(&tmp_name, true);
+                ch.head_oid.clone()
+            };
+            cur_base = Some(cand_oid.clone());
+            candidates.push((ch, cand_oid));
+        }
+
+        // 2. Run required checks for ALL speculative candidates in parallel!
+        let required_checks = repo
+            .get_protection(&target_ref)?
+            .map(|p| p.checks)
+            .unwrap_or_default();
+
+        let home = repo.home.clone();
+        let project = repo.project.clone();
+        let peers = opts.peers.clone();
+
+        let mut results: Vec<(usize, Result<(bool, Vec<WarmCacheAttach>, String)>)> =
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for (idx, (ch, cand_oid)) in candidates.iter().enumerate() {
+                    let home = home.clone();
+                    let project = project.clone();
+                    let checks = required_checks.clone();
+                    let peer = if peers.is_empty() {
+                        None
+                    } else {
+                        Some(peers[idx % peers.len()].clone())
+                    };
+                    let ch_id = ch.id.clone();
+                    let cand = cand_oid.clone();
+                    let tref = target_ref.clone();
+
+                    handles.push((
+                        idx,
+                        s.spawn(move || -> Result<(bool, Vec<WarmCacheAttach>, String)> {
+                            let r = Repo::open(&home, &project)?;
+                            let mut caches = Vec::new();
+                            for chk in &checks {
+                                let res = run_workspace(
+                                    &r,
+                                    RunSpec {
+                                        rev: cand.clone(),
+                                        check_name: Some(chk.clone()),
+                                        on_peer: peer.clone(),
+                                        save_caches: true,
+                                        ..Default::default()
+                                    },
+                                )?;
+                                for c in res.saved_caches {
+                                    caches.push(WarmCacheAttach {
+                                        cache_name: c.cache_name,
+                                        os: c.os,
+                                        arch: c.arch,
+                                        toolchain: c.toolchain,
+                                        tree_id: c.tree_id,
+                                        baseline_mtime: c.baseline_mtime,
+                                        bytes: c.bytes,
+                                    });
+                                }
+                                if res.exit_code != 0 {
+                                    return Ok((
+                                        false,
+                                        Vec::new(),
+                                        format!("speculative check '{chk}' failed (exit {})", res.exit_code),
+                                    ));
+                                }
+                            }
+                            let missing = check_merge_gate(&r, &tref, &cand, Some(&ch_id))?;
+                            if !missing.is_empty() {
+                                return Ok((
+                                    false,
+                                    Vec::new(),
+                                    format!("gate unsatisfied: {}", missing.join(", ")),
+                                ));
+                            }
+                            Ok((true, caches, "speculative wave green".to_string()))
+                        }),
+                    ));
+                }
+
+                handles
+                    .into_iter()
+                    .map(|(idx, h)| (idx, h.join().unwrap_or_else(|_| Err(anyhow!("worker panicked")))))
+                    .collect()
+            });
+        results.sort_by_key(|(idx, _)| *idx);
+
+        // 3. Land the longest contiguous green prefix; reject the first failing change and re-queue the tail!
+        let mut failed_idx: Option<usize> = None;
+        for (idx, res) in results {
+            let (ref ch, ref cand_oid) = candidates[idx];
+            if failed_idx.is_some() {
+                // Re-test this change cleanly on the updated `main` in the next wave!
+                skipped_for_later.push(ch.clone());
+                continue;
+            }
+            match res {
+                Ok((true, caches, _)) => {
+                    let merged_commit = repo
+                        .get_commit(cand_oid)?
+                        .ok_or_else(|| anyhow!("missing candidate commit {cand_oid}"))?;
+                    let count = caches.len();
+                    atomic_merge_with_warm_cache(repo, ch, &merged_commit, &caches)?;
+                    all_outcomes.push(QueueDrainOutcome {
+                        change_id: ch.id.clone(),
+                        merged: true,
+                        result_oid: Some(cand_oid.clone()),
+                        warm_caches_attached: count,
+                        reason: "speculatively verified & merged atomically with warm caches"
+                            .to_string(),
+                    });
+                }
+                Ok((false, _, reason)) => {
+                    set_change_status(repo, &ch.id, ChangeStatus::Open, None)?;
+                    all_outcomes.push(QueueDrainOutcome {
+                        change_id: ch.id.clone(),
+                        merged: false,
+                        result_oid: Some(cand_oid.clone()),
+                        warm_caches_attached: 0,
+                        reason,
+                    });
+                    failed_idx = Some(idx);
+                }
+                Err(e) => {
+                    set_change_status(repo, &ch.id, ChangeStatus::Open, None)?;
+                    all_outcomes.push(QueueDrainOutcome {
+                        change_id: ch.id.clone(),
+                        merged: false,
+                        result_oid: Some(cand_oid.clone()),
+                        warm_caches_attached: 0,
+                        reason: format!("speculative runner error: {e}"),
+                    });
+                    failed_idx = Some(idx);
+                }
+            }
+        }
+
+        // Next wave processes any changes that were behind a failed speculative change + remaining queue
+        skipped_for_later.extend(rest);
+        pending = skipped_for_later;
+    }
+
+    Ok(all_outcomes)
 }
 
 #[cfg(test)]
@@ -696,5 +943,153 @@ mod tests {
         server.shutdown();
         let _ = fs::remove_dir_all(&home_a);
         let _ = fs::remove_dir_all(&home_b);
+    }
+
+    #[test]
+    fn sandbox_blocks_outside_writes_and_secrets_and_hides_private_layer() {
+        let home = tmp_home("sandbox");
+        let outside = tmp_home("outside-host");
+        let secret_file = outside.join("host-secret.txt");
+        let forbidden_write = outside.join("escaped.txt");
+        fs::write(&secret_file, "TOP_SECRET_HOST_CREDENTIAL\n").unwrap();
+
+        let repo = Repo::init(&home, "demo").unwrap();
+        repo.create_private_layer("private", vec![".env*".into()]).unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        fs::write(main_dir.join("code.txt"), "public-code\n").unwrap();
+        fs::write(main_dir.join(".env.prod"), "PROD_TOKEN=hidden_from_agent\n").unwrap();
+        let pub_c = repo
+            .commit("main", CommitOptions { message: "pub".into(), layer: Some("main".into()), ..Default::default() })
+            .unwrap();
+        let _priv_c = repo
+            .commit("main", CommitOptions { message: "priv".into(), layer: Some("private".into()), ..Default::default() })
+            .unwrap();
+
+        let sb = SandboxPolicy {
+            enabled: true,
+            no_private: true,
+            no_network: true,
+            deny_read_paths: vec![outside.clone()],
+            ..Default::default()
+        };
+
+        // 1. Inside workspace: writing succeeds AND private layer `.env.prod` is invisible!
+        let ok_res = run_workspace(
+            &repo,
+            RunSpec {
+                rev: pub_c[0].oid.clone(),
+                command: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "echo inside-ok > local_out.txt && test ! -e .env.prod && cat local_out.txt".into(),
+                ],
+                sandbox: sb.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ok_res.exit_code, 0, "stderr: {}", ok_res.stderr);
+        assert_eq!(ok_res.stdout.trim(), "inside-ok");
+
+        // 2. Writing outside workspace MUST BE BLOCKED by macOS Seatbelt / Linux Landlock!
+        let escape_write = run_workspace(
+            &repo,
+            RunSpec {
+                rev: pub_c[0].oid.clone(),
+                command: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    format!("echo pwn > '{}'", forbidden_write.display()),
+                ],
+                sandbox: sb.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(escape_write.exit_code, 0, "sandbox must block outside writes!");
+        assert!(!forbidden_write.exists(), "escaped file must NOT exist on host!");
+
+        // 3. Reading host secret outside workspace MUST BE BLOCKED!
+        let escape_read = run_workspace(
+            &repo,
+            RunSpec {
+                rev: pub_c[0].oid.clone(),
+                command: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    format!("cat '{}'", secret_file.display()),
+                ],
+                sandbox: sb,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(escape_read.exit_code, 0, "sandbox must block reading host secret!");
+        assert!(!escape_read.stdout.contains("TOP_SECRET_HOST_CREDENTIAL"));
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn speculative_merge_queue_runs_parallel_and_recovers_around_bad_change() {
+        let home = tmp_home("spec-queue");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+
+        let mut rcfg = RepoConfig::default();
+        rcfg.checks.insert(
+            "smoke".into(),
+            CheckDecl {
+                command: "sleep 0.15 && test ! -f bad.txt".into(),
+                save_caches: false,
+                peer: None,
+            },
+        );
+        rcfg.save(&main_dir).unwrap();
+        fs::write(main_dir.join("base.txt"), "base\n").unwrap();
+        let base = repo
+            .commit("main", CommitOptions { message: "base".into(), ..Default::default() })
+            .unwrap();
+        repo.protect_ref("refs/heads/main", vec!["smoke".into()], false).unwrap();
+
+        // Queue 3 changes: C1 (good), C2 (bad -> adds bad.txt), C3 (good)
+        let l1 = repo.line_new("c1", Some(&base[0].oid), None).unwrap();
+        fs::write(Path::new(&l1.path).join("f1.txt"), "one\n").unwrap();
+        let c1 = repo.commit("c1", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap();
+        let ch1 = open_change(&repo, &c1[0].oid, "refs/heads/main", "C1 good", "").unwrap();
+        queue_change(&repo, &ch1.id).unwrap();
+
+        let l2 = repo.line_new("c2", Some(&base[0].oid), None).unwrap();
+        fs::write(Path::new(&l2.path).join("bad.txt"), "breaks ci\n").unwrap();
+        let c2 = repo.commit("c2", CommitOptions { message: "c2".into(), ..Default::default() }).unwrap();
+        let ch2 = open_change(&repo, &c2[0].oid, "refs/heads/main", "C2 bad", "").unwrap();
+        queue_change(&repo, &ch2.id).unwrap();
+
+        let l3 = repo.line_new("c3", Some(&base[0].oid), None).unwrap();
+        fs::write(Path::new(&l3.path).join("f3.txt"), "three\n").unwrap();
+        let c3 = repo.commit("c3", CommitOptions { message: "c3".into(), ..Default::default() }).unwrap();
+        let ch3 = open_change(&repo, &c3[0].oid, "refs/heads/main", "C3 good", "").unwrap();
+        queue_change(&repo, &ch3.id).unwrap();
+
+        let outcomes = drain_merge_queue_speculative(
+            &repo,
+            SpeculativeQueueOptions { max_parallel: 3, peers: vec![] },
+        )
+        .unwrap();
+        assert_eq!(outcomes.len(), 3, "outcomes: {outcomes:?}");
+        assert!(outcomes.iter().any(|o| o.change_id == ch1.id && o.merged), "outcomes={outcomes:?}");
+        assert!(outcomes.iter().any(|o| o.change_id == ch2.id && !o.merged), "outcomes={outcomes:?}");
+        assert!(outcomes.iter().any(|o| o.change_id == ch3.id && o.merged), "outcomes={outcomes:?}");
+
+        // Verify final main has BOTH f1.txt and f3.txt and NO bad.txt!
+        let final_head = repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid;
+        let final_commit = repo.get_commit(&final_head).unwrap().unwrap();
+        let files = repo.read_commit_files(&final_commit).unwrap();
+        assert!(files.contains_key("f1.txt"));
+        assert!(files.contains_key("f3.txt"));
+        assert!(!files.contains_key("bad.txt"));
+
+        let _ = fs::remove_dir_all(&home);
     }
 }

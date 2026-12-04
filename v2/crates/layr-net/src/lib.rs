@@ -27,7 +27,10 @@ pub use protocol::{
     ProjectMetaSnapshot, ProjectPushRequest, ProjectPushResponse, RemoteRunHandler,
     RemoteRunRequest, RemoteRunResponse, WireCommitRecord, MAX_NETWORK_FRAME_RAW_LEN,
 };
-pub use remote::{sync_pull, sync_push, sync_push_layers, RemoteTransport, S3Store, SyncReport};
+pub use remote::{
+    lazy_clone_project, sync_pull, sync_push, sync_push_layers, LazyCloneReport, RemoteTransport,
+    S3Store, SyncReport,
+};
 
 #[cfg(test)]
 mod tests {
@@ -943,5 +946,53 @@ mod tests {
         let _ = fs::remove_dir_all(&home_b);
         let _ = fs::remove_dir_all(&cache_src);
         let _ = fs::remove_dir_all(&cache_out);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lazy_clone_downloads_zero_blobs_and_streams_on_demand() {
+        let home_a = init_named_home("lazy-a", "studio-1");
+        let home_b = init_named_home("lazy-b", "laptop-1");
+
+        let repo_a = Repo::init(&home_a, "bigapp").unwrap();
+        let main_a = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
+        for i in 0..20 {
+            fs::write(main_a.join(format!("file_{i:02}.txt")), format!("content-{i}\n")).unwrap();
+        }
+        let c1 = repo_a
+            .commit("main", CommitOptions { message: "20 files".into(), layer: Some("main".into()), ..Default::default() })
+            .unwrap();
+        let tree_oid = layr_objects::GitOid::from_hex(&c1[0].tree_id).unwrap();
+
+        let pair_state = Arc::new(PeerPairState::generate(DEFAULT_PAIR_TTL_SECS, vec![], Some("bigapp".into())));
+        let code = pair_state.code();
+        let server_a = PeerServer::bind(&home_a, "127.0.0.1:0", Some(pair_state), None)
+            .await
+            .unwrap();
+        let pair = pair_with_peer_async(&home_b, None, &server_a.local_addr().to_string(), &code, vec![])
+            .await
+            .unwrap();
+
+        // Lazy clone downloads metadata ONLY (0 blobs/git objects transferred!)
+        let rep = lazy_clone_project(&home_b, "bigapp", &pair.remote_name, None, 10).unwrap();
+        assert_eq!(rep.blobs_downloaded, 0);
+        assert_eq!(rep.commits_synced, 1);
+        assert_eq!(rep.main_oid.as_deref(), Some(c1[0].oid.as_str()));
+
+        // Verify local ObjectPool on laptop-1 has ZERO git tree/blob objects yet!
+        let cascade = Arc::new(ReadThroughCascade::from_home(&home_b).unwrap());
+        let pool_b = ObjectPool::open(home_b.join("objects"))
+            .unwrap()
+            .with_fetcher(cascade.clone());
+        assert!(!pool_b.has_git(&tree_oid), "lazy clone must NOT eagerly download tree objects!");
+
+        // Now read the tree transparently via ReadThroughCascade -> streams on demand over LAN!
+        let (kind, raw_tree) = pool_b.get_git_object(&tree_oid).unwrap();
+        assert_eq!(kind, GitObjKind::Tree);
+        assert!(!raw_tree.is_empty());
+        assert!(cascade.stats().git_hits >= 1);
+
+        server_a.shutdown();
+        let _ = fs::remove_dir_all(&home_a);
+        let _ = fs::remove_dir_all(&home_b);
     }
 }

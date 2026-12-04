@@ -170,6 +170,26 @@ mod tests {
             "unexpected error: {err}"
         );
 
+        let err = hub.checkpoint_line("stub-line", "cp0").unwrap_err();
+        assert!(
+            err.to_string().contains("Unsupported on this OS"),
+            "unexpected error: {err}"
+        );
+
+        let err = hub.rollback_line("stub-line", 0).unwrap_err();
+        assert!(
+            err.to_string().contains("Unsupported on this OS"),
+            "unexpected error: {err}"
+        );
+
+        let err = hub
+            .switch_base_line("stub-line", Vec::new(), None, true)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Unsupported on this OS"),
+            "unexpected error: {err}"
+        );
+
         hub.unmount_all().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

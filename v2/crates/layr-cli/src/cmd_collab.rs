@@ -10,7 +10,10 @@ use layr_collab::{
     ChangeStatus,
 };
 use layr_core::{now_unix, short_oid, RepoConfig};
-use layr_run::{bisect, drain_merge_queue, run_workspace, RunSpec};
+use layr_run::{
+    bisect, build_sandboxed_command, drain_merge_queue, drain_merge_queue_speculative,
+    run_workspace, RunSpec, SandboxPolicy, SpeculativeQueueOptions,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,6 +26,9 @@ pub fn cmd_run(
     on_peer: Option<String>,
     save_caches: bool,
     keep: bool,
+    sandbox: bool,
+    no_private: bool,
+    no_net: bool,
     mut command: Vec<String>,
 ) -> Result<i32> {
     let repo = ctx.open_repo()?;
@@ -59,7 +65,7 @@ pub fn cmd_run(
             bail!("no command provided (pass -- <cmd...> or --check <name>)");
         }
 
-        let run_id = format!("run-{}", &uuid::Uuid::now_v7().simple().to_string()[..12]);
+        let run_id = format!("run-{}", uuid::Uuid::now_v7().simple());
         let run_mount = repo.project_dir.join("runs").join(&run_id);
         let run_state = repo.project_dir.join("vfs-state").join(&run_id);
         fs::create_dir_all(&run_mount)?;
@@ -67,10 +73,12 @@ pub fn cmd_run(
 
         let mut layer_heads = BTreeMap::new();
         layer_heads.insert("main".to_string(), commit_oid.clone());
-        if let Ok(keys) = repo.layer_keys() {
-            for lname in keys.keys() {
-                if let Ok(Some(r)) = repo.get_ref(lname, &format!("refs/layers/{lname}/heads/main")) {
-                    layer_heads.insert(lname.clone(), r.target_oid);
+        if !no_private {
+            if let Ok(keys) = repo.layer_keys() {
+                for lname in keys.keys() {
+                    if let Ok(Some(r)) = repo.get_ref(lname, &format!("refs/layers/{lname}/heads/main")) {
+                        layer_heads.insert(lname.clone(), r.target_oid);
+                    }
                 }
             }
         }
@@ -132,12 +140,32 @@ pub fn cmd_run(
                 managed_links,
                 layer_heads,
                 use_uring: true,
+                write_policy: layr_vfs_core::WritePolicy::default(),
             },
         )?;
 
         let started = std::time::Instant::now();
-        let output = Command::new(&command[0])
-            .args(&command[1..])
+        let sb_policy = SandboxPolicy {
+            enabled: sandbox,
+            no_private,
+            no_network: no_net,
+            extra_rw_paths: cache_dirs.iter().map(|(_, _, p)| p.clone()).collect(),
+            extra_ro_paths: Vec::new(),
+            deny_read_paths: vec![repo.project_dir.join("lines")],
+        };
+        let rest_args: Vec<String> = if command.len() > 1 {
+            command[1..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let mut cmd = build_sandboxed_command(
+            &command[0],
+            &rest_args,
+            &run_mount,
+            &repo.home,
+            &sb_policy,
+        )?;
+        let output = cmd
             .current_dir(&run_mount)
             .env("LAYR_COMMIT", &commit_oid)
             .env("LAYR_RUN_ID", &run_id)
@@ -241,6 +269,12 @@ pub fn cmd_run(
             save_caches,
             keep_workspace: keep,
             env: Default::default(),
+            sandbox: SandboxPolicy {
+                enabled: sandbox,
+                no_private,
+                no_network: no_net,
+                ..Default::default()
+            },
         },
     )?;
     if ctx.json {
@@ -382,9 +416,24 @@ pub fn cmd_queue_list(ctx: &CliCtx) -> Result<()> {
     cmd_change_list(ctx, Some("queued".into()))
 }
 
-pub fn cmd_queue_run(ctx: &CliCtx) -> Result<()> {
+pub fn cmd_queue_run(
+    ctx: &CliCtx,
+    speculative: bool,
+    max_parallel: usize,
+    peers: Vec<String>,
+) -> Result<()> {
     let repo = ctx.open_repo()?;
-    let outcomes = drain_merge_queue(&repo)?;
+    let outcomes = if speculative {
+        drain_merge_queue_speculative(
+            &repo,
+            SpeculativeQueueOptions {
+                max_parallel,
+                peers,
+            },
+        )?
+    } else {
+        drain_merge_queue(&repo)?
+    };
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&outcomes)?);
         return Ok(());

@@ -11,7 +11,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use layr_core::{now_unix, Repo};
 use layr_objects::{GitOid, ObjectId, ObjectPool};
-use layr_vfs_core::{LayerSpec, LineConfig, LineVfs, OverlapRegistry, TreeCache};
+use layr_vfs_core::{LayerSpec, LineConfig, LineVfs, OverlapRegistry, TreeCache, WritePolicy};
 use layr_vfs_fuse::{fuse_uring_available, FuseHub, FuseMountConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -43,6 +43,8 @@ pub struct MountLineRequest {
     pub layer_heads: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub use_uring: bool,
+    #[serde(default)]
+    pub write_policy: WritePolicy,
 }
 
 fn default_true() -> bool {
@@ -322,8 +324,8 @@ async fn handle_control_req(
                     }
                 }
             };
-            match vfs.rollback(target) {
-                Ok(()) => json_resp(StatusCode::OK, &CheckpointResponse { epoch: target }),
+            match state.hub.rollback_line(&key, target) {
+                Ok(_invalidated) => json_resp(StatusCode::OK, &CheckpointResponse { epoch: target }),
                 Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
             }
         }
@@ -352,8 +354,12 @@ async fn handle_control_req(
                 Ok(s) => s,
                 Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
             };
-            match vfs.switch_base(specs, Some(r.baseline_mtime), true) {
-                Ok(()) => json_resp(StatusCode::OK, &serde_json::json!({ "ok": true })),
+            let _ = vfs;
+            match state
+                .hub
+                .switch_base_line(&key, specs, Some(r.baseline_mtime), true)
+            {
+                Ok(_invalidated) => json_resp(StatusCode::OK, &serde_json::json!({ "ok": true })),
                 Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
             }
         }
@@ -421,7 +427,8 @@ fn mount_line_blocking(state: &VfsHostState, req: MountLineRequest) -> Result<()
         layers,
         req.baseline_mtime,
     )
-    .with_overlap_registry(state.hub.overlap_registry().clone());
+    .with_overlap_registry(state.hub.overlap_registry().clone())
+    .with_write_policy(req.write_policy);
     let vfs = Arc::new(LineVfs::open(cfg)?);
     for (rel, target) in &req.managed_links {
         vfs.set_managed_link(rel, target)?;
@@ -490,12 +497,80 @@ pub fn host_health(home: &Path) -> Option<HostHealthResponse> {
     resp.json().ok()
 }
 
+#[cfg(unix)]
+fn fskit_sock_path(home: &Path, project: &str) -> PathBuf {
+    home.join("projects").join(project).join("layrfs2.sock")
+}
+
+/// Send an HTTP/1.1 JSON request over a local Unix domain socket (used to control live
+/// macOS FSKit `LayrFS2Volume` instances via `<project>/layrfs2.sock` without remounting!).
+#[cfg(unix)]
+fn unix_http_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
+    sock: &Path,
+    method: &str,
+    path_and_query: &str,
+    body: Option<&Req>,
+) -> Option<Resp> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    if !sock.exists() {
+        return None;
+    }
+    let mut stream = UnixStream::connect(sock).ok()?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+    let payload = match body {
+        Some(b) => serde_json::to_vec(b).ok()?,
+        None => Vec::new(),
+    };
+    let req_head = format!(
+        "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(req_head.as_bytes()).ok()?;
+    if !payload.is_empty() {
+        stream.write_all(&payload).ok()?;
+    }
+    stream.flush().ok()?;
+    let mut resp_bytes = Vec::new();
+    stream.read_to_end(&mut resp_bytes).ok()?;
+    let resp_str = String::from_utf8_lossy(&resp_bytes);
+    let (head, body_str) = resp_str.split_once("\r\n\r\n")?;
+    let status_line = head.lines().next()?;
+    let status_code: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+    if !(200..300).contains(&status_code) {
+        return None;
+    }
+    serde_json::from_str(body_str.trim()).ok()
+}
+
 pub fn host_try_mount_line(home: &Path, req: &MountLineRequest) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        let sock = fskit_sock_path(home, &req.project);
+        if sock.exists() {
+            let layers_json = build_fskit_layers_json(home, &req.project, &req.layer_heads)?;
+            let body = serde_json::json!({
+                "line_name": req.line_name,
+                "state_dir": req.state_dir,
+                "layers_json": layers_json,
+                "baseline_mtime": req.baseline_mtime,
+                "managed_links": req.managed_links,
+            });
+            if unix_http_json::<_, serde_json::Value>(&sock, "POST", "/_host/add-line", Some(&body))
+                .is_some()
+            {
+                let _ = write_macos_fskit_manifest(home, req);
+                return Ok(true);
+            }
+        }
+    }
+
     let Some(st) = load_host_state(home) else {
         return Ok(false);
     };
     if !st.vfs_backend.starts_with("linux-fuse3") {
-        // On macOS, update `<project>/layrfs2-project.json` manifest for FSKit ProjectVfs!
+        // On macOS without live socket yet, update `<project>/layrfs2-project.json` manifest for FSKit ProjectVfs!
         let _ = write_macos_fskit_manifest(home, req);
         return Ok(false);
     }
@@ -510,6 +585,24 @@ pub fn host_try_mount_line(home: &Path, req: &MountLineRequest) -> Result<bool> 
 }
 
 pub fn host_try_unmount_line(home: &Path, project: &str, line_name: &str) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        let sock = fskit_sock_path(home, project);
+        if sock.exists() {
+            let body = serde_json::json!({ "line_name": line_name });
+            if unix_http_json::<_, serde_json::Value>(
+                &sock,
+                "POST",
+                "/_host/remove-line",
+                Some(&body),
+            )
+            .is_some()
+            {
+                return Ok(true);
+            }
+        }
+    }
+
     let Some(st) = load_host_state(home) else {
         return Ok(false);
     };
@@ -534,6 +627,19 @@ pub fn host_try_checkpoint(
     line_name: &str,
     label: &str,
 ) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let sock = fskit_sock_path(home, project);
+        if sock.exists() {
+            let body = serde_json::json!({ "line_name": line_name, "label": label });
+            if let Some(out) =
+                unix_http_json::<_, CheckpointResponse>(&sock, "POST", "/_host/checkpoint", Some(&body))
+            {
+                return Some(out.epoch);
+            }
+        }
+    }
+
     let st = load_host_state(home)?;
     let cli = blocking_client().ok()?;
     let url = format!("http://{}/_host/checkpoint", st.control_addr);
@@ -559,6 +665,19 @@ pub fn host_try_rollback(
     line_name: &str,
     epoch: Option<u64>,
 ) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let sock = fskit_sock_path(home, project);
+        if sock.exists() {
+            let body = serde_json::json!({ "line_name": line_name, "epoch": epoch });
+            if let Some(out) =
+                unix_http_json::<_, CheckpointResponse>(&sock, "POST", "/_host/rollback", Some(&body))
+            {
+                return Some(out.epoch);
+            }
+        }
+    }
+
     let st = load_host_state(home)?;
     let cli = blocking_client().ok()?;
     let url = format!("http://{}/_host/rollback", st.control_addr);
@@ -579,6 +698,23 @@ pub fn host_try_rollback(
 }
 
 pub fn host_try_fork(home: &Path, req: &ForkLineRequest) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        let sock = fskit_sock_path(home, &req.project);
+        if sock.exists() {
+            let body = serde_json::json!({
+                "src_line": req.src_line,
+                "dst_line": req.dst_line,
+                "dst_state_dir": req.dst_state_dir,
+            });
+            if unix_http_json::<_, serde_json::Value>(&sock, "POST", "/_host/fork-line", Some(&body))
+                .is_some()
+            {
+                return Ok(true);
+            }
+        }
+    }
+
     let Some(st) = load_host_state(home) else {
         return Ok(false);
     };
@@ -598,6 +734,31 @@ pub fn host_try_switch_base(
     baseline_mtime: i64,
     layer_heads: BTreeMap<String, String>,
 ) -> bool {
+    #[cfg(unix)]
+    {
+        let sock = fskit_sock_path(home, project);
+        if sock.exists() {
+            if let Ok(layers_json) = build_fskit_layers_json(home, project, &layer_heads) {
+                let body = serde_json::json!({
+                    "line_name": line_name,
+                    "layers_json": layers_json,
+                    "baseline_mtime": baseline_mtime,
+                    "reset_upper": true,
+                });
+                if unix_http_json::<_, serde_json::Value>(
+                    &sock,
+                    "POST",
+                    "/_host/switch-base",
+                    Some(&body),
+                )
+                .is_some()
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
     let Some(st) = load_host_state(home) else {
         return false;
     };
@@ -622,6 +783,21 @@ pub fn host_try_overlaps(
     project: &str,
     line_name: &str,
 ) -> Option<BTreeMap<String, Vec<String>>> {
+    #[cfg(unix)]
+    {
+        let sock = fskit_sock_path(home, project);
+        if sock.exists() {
+            if let Some(out) = unix_http_json::<(), OverlapsResponse>(
+                &sock,
+                "GET",
+                &format!("/_host/overlaps?line={line_name}"),
+                None,
+            ) {
+                return Some(out.overlaps);
+            }
+        }
+    }
+
     let st = load_host_state(home)?;
     let cli = blocking_client().ok()?;
     let url = format!(
@@ -642,6 +818,21 @@ pub fn host_try_fsmonitor(
     line_name: &str,
     token: &str,
 ) -> Option<FsMonitorResponse> {
+    #[cfg(unix)]
+    {
+        let sock = fskit_sock_path(home, project);
+        if sock.exists() {
+            if let Some(out) = unix_http_json::<(), FsMonitorResponse>(
+                &sock,
+                "GET",
+                &format!("/_host/fsmonitor?line={line_name}&token={token}"),
+                None,
+            ) {
+                return Some(out);
+            }
+        }
+    }
+
     let st = load_host_state(home)?;
     let cli = blocking_client().ok()?;
     let url = format!(

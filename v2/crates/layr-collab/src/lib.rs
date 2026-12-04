@@ -267,7 +267,7 @@ pub fn open_change(
         .get_commit(head_oid)?
         .ok_or_else(|| anyhow!("commit '{head_oid}' not found"))?;
     let now = now_unix();
-    let id = format!("ch-{}", &uuid::Uuid::now_v7().simple().to_string()[..12]);
+    let id = format!("ch-{}", uuid::Uuid::now_v7().simple());
     let rec = ChangeRecord {
         id: id.clone(),
         change_id: commit.change_id,

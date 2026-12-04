@@ -7,6 +7,7 @@
 //!
 //! Never holds write locks across disk I/O, decompression, or AEAD decryption.
 
+use crate::chunk_cache::{ChunkCache, ChunkCacheKey, DEFAULT_CHUNK_CACHE_BYTES};
 use crate::types::{VfsError, VfsResult};
 use layr_objects::{
     decode_git_tree, EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool,
@@ -65,11 +66,13 @@ pub struct TreeCacheStats {
     pub tree_misses: u64,
 }
 
-/// Process-wide `Arc`-shared immutable tree cache.
+/// Process-wide `Arc`-shared immutable tree cache (with shared bounded LRU [`ChunkCache`]).
 pub struct TreeCache {
     trees: RwLock<HashMap<TreeKey, Arc<Tree>>>,
     /// Cached canonical Git blob byte lengths (since Git tree entries do not store file sizes).
     git_blob_sizes: RwLock<HashMap<GitOid, u64>>,
+    /// Process-wide bounded LRU cache of decompressed/decrypted lower-layer blobs.
+    chunk_cache: Arc<ChunkCache>,
     /// Optional read-through fetcher for proactive directory-level prefetching.
     prefetcher: RwLock<Option<Arc<dyn ReadThroughFetcher>>>,
     tree_hits: AtomicU64,
@@ -95,10 +98,25 @@ impl TreeCache {
         Self {
             trees: RwLock::new(HashMap::new()),
             git_blob_sizes: RwLock::new(HashMap::new()),
+            chunk_cache: Arc::new(ChunkCache::new(DEFAULT_CHUNK_CACHE_BYTES)),
             prefetcher: RwLock::new(None),
             tree_hits: AtomicU64::new(0),
             tree_misses: AtomicU64::new(0),
         }
+    }
+
+    pub fn with_chunk_cache(mut self, chunk_cache: Arc<ChunkCache>) -> Self {
+        self.chunk_cache = chunk_cache;
+        self
+    }
+
+    pub fn with_chunk_cache_bytes(mut self, max_bytes: usize) -> Self {
+        self.chunk_cache = Arc::new(ChunkCache::new(max_bytes));
+        self
+    }
+
+    pub fn chunk_cache(&self) -> &Arc<ChunkCache> {
+        &self.chunk_cache
     }
 
     pub fn with_prefetcher(self, fetcher: Arc<dyn ReadThroughFetcher>) -> Self {
@@ -189,24 +207,56 @@ impl TreeCache {
         Ok(sz)
     }
 
+    /// Read a canonical Git blob via [`ChunkCache`] (zero-copy `Arc<Vec<u8>>` on hit).
+    pub fn read_git_blob_cached(&self, pool: &ObjectPool, oid: &GitOid) -> VfsResult<Arc<Vec<u8>>> {
+        let arc = self.chunk_cache.get_or_load(ChunkCacheKey::Git(*oid), || {
+            let (kind, body) = pool.get_git_object(oid)?;
+            if kind != GitObjKind::Blob {
+                return Err(VfsError::Io(format!(
+                    "expected git blob for {oid}, found {}",
+                    kind.as_str()
+                )));
+            }
+            let sz = body.len() as u64;
+            let mut sizes = self.git_blob_sizes.write().unwrap();
+            sizes.entry(*oid).or_insert(sz);
+            Ok(body)
+        })?;
+        Ok(arc)
+    }
+
     /// Read a canonical Git blob (transparently fetching on miss via `ObjectPool`) and record size.
     pub fn read_git_blob(&self, pool: &ObjectPool, oid: &GitOid) -> VfsResult<Vec<u8>> {
-        let (kind, body) = pool.get_git_object(oid)?;
-        if kind != GitObjKind::Blob {
-            return Err(VfsError::Io(format!(
-                "expected git blob for {oid}, found {}",
-                kind.as_str()
-            )));
-        }
-        let sz = body.len() as u64;
-        let mut sizes = self.git_blob_sizes.write().unwrap();
-        sizes.entry(*oid).or_insert(sz);
-        Ok(body)
+        Ok(self.read_git_blob_cached(pool, oid)?.as_ref().clone())
+    }
+
+    /// Read a plain Layr blob via [`ChunkCache`] (zero-copy `Arc<Vec<u8>>` on hit).
+    pub fn read_plain_blob_cached(
+        &self,
+        pool: &ObjectPool,
+        id: &ObjectId,
+    ) -> VfsResult<Arc<Vec<u8>>> {
+        self.chunk_cache
+            .get_or_load(ChunkCacheKey::Blob(*id), || Ok(pool.get_blob(id)?))
     }
 
     /// Read a plain Layr blob from `ObjectPool` (with transparent read-through on miss).
     pub fn read_plain_blob(&self, pool: &ObjectPool, id: &ObjectId) -> VfsResult<Vec<u8>> {
-        Ok(pool.get_blob(id)?)
+        Ok(self.read_plain_blob_cached(pool, id)?.as_ref().clone())
+    }
+
+    /// Read and AEAD-decrypt a private layer blob via [`ChunkCache`] (keyed by full `LayerKey` hash).
+    pub fn read_private_blob_cached(
+        &self,
+        pool: &ObjectPool,
+        key: &LayerKey,
+        layer_name: &str,
+        id: &ObjectId,
+    ) -> VfsResult<Arc<Vec<u8>>> {
+        let cache_key = ChunkCacheKey::encrypted(*id, layer_name, key);
+        self.chunk_cache.get_or_load(cache_key, || {
+            Ok(pool.get_private_object(key, layer_name, "blob", id)?)
+        })
     }
 
     /// Read and AEAD-decrypt a private layer blob from `ObjectPool`.
@@ -217,7 +267,10 @@ impl TreeCache {
         layer_name: &str,
         id: &ObjectId,
     ) -> VfsResult<Vec<u8>> {
-        Ok(pool.get_private_object(key, layer_name, "blob", id)?)
+        Ok(self
+            .read_private_blob_cached(pool, key, layer_name, id)?
+            .as_ref()
+            .clone())
     }
 
     /// Directory-level read-through prefetch: hints missing immediate blobs/git objects

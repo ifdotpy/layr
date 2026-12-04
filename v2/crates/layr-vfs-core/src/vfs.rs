@@ -24,15 +24,15 @@ use crate::overlap::{FsMonitorLog, OverlapRegistry};
 use crate::readdir::{DirEntry, ReaddirCache, ReaddirPage, DEFAULT_READDIR_CACHE_CAPACITY};
 use crate::tree_cache::{LowerTreeRef, TreeCache};
 use crate::types::{
-    current_uid_gid, FileAttr, FileType, LayerSource, LayerSpec, SetAttr, StatFs, VfsError,
-    VfsResult, ROOT_INO,
+    current_uid_gid, CompiledWritePolicy, FileAttr, FileType, InvalidationTarget, LayerSource,
+    LayerSpec, SetAttr, StatFs, VfsError, VfsResult, WritePolicy, ROOT_INO,
 };
 use layr_objects::{EntryKind, ObjectPool, TreeEntry};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Configuration for opening or creating a [`LineVfs`].
@@ -50,6 +50,7 @@ pub struct LineConfig {
     pub fd_cache_capacity: usize,
     pub readdir_cache_capacity: usize,
     pub overlap_registry: Option<Arc<OverlapRegistry>>,
+    pub write_policy: WritePolicy,
 }
 
 impl LineConfig {
@@ -71,11 +72,17 @@ impl LineConfig {
             fd_cache_capacity: DEFAULT_FD_CACHE_CAPACITY,
             readdir_cache_capacity: DEFAULT_READDIR_CACHE_CAPACITY,
             overlap_registry: None,
+            write_policy: WritePolicy::default(),
         }
     }
 
     pub fn with_overlap_registry(mut self, registry: Arc<OverlapRegistry>) -> Self {
         self.overlap_registry = Some(registry);
+        self
+    }
+
+    pub fn with_write_policy(mut self, policy: WritePolicy) -> Self {
+        self.write_policy = policy;
         self
     }
 }
@@ -103,6 +110,8 @@ pub struct LineVfs {
     managed_links: RwLock<BTreeMap<String, String>>,
     overlap_registry: RwLock<Option<Arc<OverlapRegistry>>>,
     fsmonitor: FsMonitorLog,
+    has_write_policy: AtomicBool,
+    write_policy: RwLock<CompiledWritePolicy>,
 }
 
 impl std::fmt::Debug for LineVfs {
@@ -128,6 +137,8 @@ impl LineVfs {
         let root_lower_dirs = layers_to_root_bindings(&cfg.layers);
         let mtime_policy = MtimePolicy::new(cfg.baseline_mtime);
         let slab = InodeSlab::new_with_root(root_lower_dirs, cfg.baseline_mtime);
+        let has_write_policy = !cfg.write_policy.is_unrestricted();
+        let compiled_policy = cfg.write_policy.compile();
 
         let vfs = Self {
             line_name: RwLock::new(cfg.line_name),
@@ -148,6 +159,8 @@ impl LineVfs {
             managed_links: RwLock::new(BTreeMap::new()),
             overlap_registry: RwLock::new(cfg.overlap_registry),
             fsmonitor: FsMonitorLog::new(),
+            has_write_policy: AtomicBool::new(has_write_policy),
+            write_policy: RwLock::new(compiled_policy),
         };
 
         if !replayed_ops.is_empty() {
@@ -187,6 +200,19 @@ impl LineVfs {
 
     pub fn set_baseline_mtime(&self, baseline: i64) {
         self.mtime_policy.set_baseline_mtime(baseline);
+    }
+
+    /// Return the active VFS-level [`WritePolicy`] for this line.
+    pub fn write_policy(&self) -> WritePolicy {
+        self.write_policy.read().unwrap().policy().clone()
+    }
+
+    /// Dynamically update the VFS-level [`WritePolicy`] for this line.
+    pub fn set_write_policy(&self, policy: WritePolicy) {
+        let active = !policy.is_unrestricted();
+        let compiled = policy.compile();
+        *self.write_policy.write().unwrap() = compiled;
+        self.has_write_policy.store(active, Ordering::Release);
     }
 
     /// Attach or swap the shared [`OverlapRegistry`] (used by [`ProjectVfs`]).
@@ -251,6 +277,7 @@ impl LineVfs {
         let _eg = self.epoch_lock.read().unwrap();
         let node = self.slab.get(ino).ok_or(VfsError::NotFound)?;
         let path_opt = self.slab.path_of(ino);
+        self.check_inode_write_allowed(path_opt.as_deref())?;
 
         // Mode change (logical only — never mutates host lower/upper file permissions!)
         if let Some(new_mode) = attr.mode {
@@ -429,9 +456,9 @@ impl LineVfs {
             return pread_exact_or_eof(&file, offset, size as usize);
         }
 
-        // Lower read-only blob path (transparent read-through via ObjectPool).
+        // Lower read-only blob path (hits process-wide LRU ChunkCache on repeated reads).
         let lower_ref = node.state.lock().unwrap().lower_ref.clone();
-        let bytes = self.read_lower_blob_bytes(lower_ref.as_ref())?;
+        let bytes = self.read_lower_blob(lower_ref.as_ref())?;
         let start = match usize::try_from(offset) {
             Ok(s) if s < bytes.len() => s,
             _ => return Ok(Vec::new()),
@@ -453,6 +480,8 @@ impl LineVfs {
                 VfsError::InvalidInput("cannot write to non-regular file".into())
             });
         }
+        let rel_path_opt = self.slab.path_of(ino);
+        self.check_inode_write_allowed(rel_path_opt.as_deref())?;
 
         let (upper_rel, upper_epoch, upper_abs) = self.ensure_writable_upper(&node)?;
         let file = self.fd_cache.get_or_open_write(ino, &upper_abs)?;
@@ -490,6 +519,7 @@ impl LineVfs {
         if parent_node.kind != FileType::Directory {
             return Err(VfsError::NotDir);
         }
+        self.check_child_write_allowed(parent, name, false)?;
 
         // Ensure no existing live entry with this name (upper or lower).
         if self.entry_exists_in_dir(parent, name)? {
@@ -565,6 +595,7 @@ impl LineVfs {
         if parent_node.kind != FileType::Directory {
             return Err(VfsError::NotDir);
         }
+        self.check_child_write_allowed(parent, name, true)?;
 
         if self.entry_exists_in_dir(parent, name)? {
             return Err(VfsError::AlreadyExists);
@@ -642,6 +673,7 @@ impl LineVfs {
         if parent_node.kind != FileType::Directory {
             return Err(VfsError::NotDir);
         }
+        self.check_child_write_allowed(parent, name, false)?;
 
         // Materialize if lower-only so we verify kind (IsDir check) and capture path cleanly.
         let child = self.resolve_child(parent, name, false)?;
@@ -670,6 +702,7 @@ impl LineVfs {
         {
             let mut cst = child.state.lock().unwrap();
             cst.attached = false;
+            cst.detached_parent_ino = parent;
         }
         child.parent_ino.store(0, Ordering::Release);
         child.nlink.store(0, Ordering::Release);
@@ -698,6 +731,7 @@ impl LineVfs {
         if parent_node.kind != FileType::Directory {
             return Err(VfsError::NotDir);
         }
+        self.check_child_write_allowed(parent, name, false)?;
 
         let child = self.resolve_child(parent, name, false)?;
         if child.kind != FileType::Directory {
@@ -727,6 +761,7 @@ impl LineVfs {
         {
             let mut cst = child.state.lock().unwrap();
             cst.attached = false;
+            cst.detached_parent_ino = parent;
         }
         child.parent_ino.store(0, Ordering::Release);
 
@@ -751,15 +786,18 @@ impl LineVfs {
     ) -> VfsResult<()> {
         validate_name(old_name)?;
         validate_name(new_name)?;
-        if old_parent == new_parent && old_name == new_name {
-            return Ok(());
-        }
 
         let _eg = self.epoch_lock.read().unwrap();
         let old_pnode = self.slab.get(old_parent).ok_or(VfsError::NotFound)?;
         let new_pnode = self.slab.get(new_parent).ok_or(VfsError::NotFound)?;
         if old_pnode.kind != FileType::Directory || new_pnode.kind != FileType::Directory {
             return Err(VfsError::NotDir);
+        }
+        self.check_child_write_allowed(old_parent, old_name, false)?;
+        self.check_child_write_allowed(new_parent, new_name, false)?;
+
+        if old_parent == new_parent && old_name == new_name {
+            return Ok(());
         }
 
         let src = self.resolve_child(old_parent, old_name, false)?;
@@ -874,6 +912,7 @@ impl LineVfs {
             {
                 let mut dst_st = dst.state.lock().unwrap();
                 dst_st.attached = false;
+                dst_st.detached_parent_ino = new_parent;
             }
             dst.parent_ino.store(0, Ordering::Release);
             if dst.kind != FileType::Directory {
@@ -900,6 +939,7 @@ impl LineVfs {
         if parent_node.kind != FileType::Directory {
             return Err(VfsError::NotDir);
         }
+        self.check_child_write_allowed(parent, name, false)?;
 
         if self.entry_exists_in_dir(parent, name)? {
             return Err(VfsError::AlreadyExists);
@@ -1094,14 +1134,31 @@ impl LineVfs {
     /// 1-ms rollback: restores the exact line state captured at `epoch` (recovering even
     /// after `rm -rf` of lower or upper files!).
     pub fn rollback(&self, epoch: u64) -> VfsResult<()> {
+        let _ = self.rollback_with_invalidations(epoch)?;
+        Ok(())
+    }
+
+    /// 1-ms rollback returning all affected `(parent_ino, name, ino)` targets and bumping
+    /// inode generations so kernel VFS adapters (e.g. Linux FUSE `Notifier`) can immediately
+    /// purge cached dentries and pagecache.
+    pub fn rollback_with_invalidations(&self, epoch: u64) -> VfsResult<Vec<InvalidationTarget>> {
         let _eg = self.epoch_lock.write().unwrap();
         let (snap, new_active) = self.epochs.write().unwrap().rollback(epoch)?;
+
+        let mut extra_paths: HashSet<String> = self.dirty_paths.read().unwrap().clone();
+        extra_paths.extend(snap.dirty_paths.iter().cloned());
+        extra_paths.extend(snap.root_whiteouts.iter().cloned());
+        for entry in &snap.entries {
+            extra_paths.insert(entry.rel_path.clone());
+        }
+        let targets = self.collect_invalidation_targets(&extra_paths);
+
         self.restore_overlay_snapshot(&snap)?;
         self.append_journal(&JournalOp::EpochRollback {
             target_epoch: epoch,
             new_active_epoch: new_active,
         })?;
-        Ok(())
+        Ok(targets)
     }
 
     pub fn epochs(&self) -> Vec<EpochInfo> {
@@ -1139,6 +1196,8 @@ impl LineVfs {
         let baseline = self.mtime_policy.baseline_mtime();
         let root_lower_dirs = layers_to_root_bindings(&layers);
         let (journal, _) = MetadataJournal::open_and_replay(&dst_journal)?;
+        let write_policy = self.write_policy.read().unwrap().clone();
+        let has_write_policy = self.has_write_policy.load(Ordering::Acquire);
 
         let forked = LineVfs {
             line_name: RwLock::new(new_line_name.into()),
@@ -1159,6 +1218,8 @@ impl LineVfs {
             managed_links: RwLock::new(managed),
             overlap_registry: RwLock::new(None),
             fsmonitor: FsMonitorLog::new(),
+            has_write_policy: AtomicBool::new(has_write_policy),
+            write_policy: RwLock::new(write_policy),
         };
 
         forked.restore_overlay_snapshot(&snap)?;
@@ -1173,6 +1234,19 @@ impl LineVfs {
         new_baseline_mtime: Option<i64>,
         reset_upper: bool,
     ) -> VfsResult<()> {
+        let _ =
+            self.switch_base_with_invalidations(new_layers, new_baseline_mtime, reset_upper)?;
+        Ok(())
+    }
+
+    /// Switch the underlying lower `LayerSpec` stack, bumping inode generations and
+    /// returning all affected `(parent_ino, name, ino)` targets for kernel cache invalidation.
+    pub fn switch_base_with_invalidations(
+        &self,
+        new_layers: Vec<LayerSpec>,
+        new_baseline_mtime: Option<i64>,
+        reset_upper: bool,
+    ) -> VfsResult<Vec<InvalidationTarget>> {
         let _eg = self.epoch_lock.write().unwrap();
         let old_dirty: HashSet<String> = self.dirty_paths.read().unwrap().clone();
 
@@ -1182,6 +1256,16 @@ impl LineVfs {
             let (ts, _) = wall_clock_now();
             Some(self.capture_overlay_snapshot("switch_base", ts))
         };
+
+        let mut extra_paths = old_dirty.clone();
+        if let Some(ref snap) = preserved_snap {
+            extra_paths.extend(snap.dirty_paths.iter().cloned());
+            extra_paths.extend(snap.root_whiteouts.iter().cloned());
+            for entry in &snap.entries {
+                extra_paths.insert(entry.rel_path.clone());
+            }
+        }
+        let targets = self.collect_invalidation_targets(&extra_paths);
 
         if let Some(bm) = new_baseline_mtime {
             self.mtime_policy.set_baseline_mtime(bm);
@@ -1194,15 +1278,21 @@ impl LineVfs {
 
         // Detach all non-root inodes (respecting open nlookup > 0 handles).
         for node in self.slab.all_non_root_inodes() {
+            let prev_parent = node.parent_ino.load(Ordering::Acquire);
             {
                 let mut st = node.state.lock().unwrap();
                 st.attached = false;
+                if prev_parent != 0 {
+                    st.detached_parent_ino = prev_parent;
+                }
             }
             node.parent_ino.store(0, Ordering::Release);
             if node.lookup_count() == 0 {
                 self.slab.free(node.ino);
             }
         }
+        // Bump generation epoch across all slots and live inodes (including ROOT_INO).
+        self.slab.bump_all_generations();
 
         // Reset root inode to the new lower layer stack.
         {
@@ -1223,7 +1313,7 @@ impl LineVfs {
         }
 
         self.compact_journal_locked()?;
-        Ok(())
+        Ok(targets)
     }
 
     /// Compact the metadata journal atomically via temp+rename (always retaining `ManagedLink`s!).
@@ -1712,20 +1802,165 @@ impl LineVfs {
         Ok(true)
     }
 
-    fn read_lower_blob_bytes(&self, lower_ref: Option<&LowerRef>) -> VfsResult<Vec<u8>> {
+    fn read_lower_blob(&self, lower_ref: Option<&LowerRef>) -> VfsResult<Arc<Vec<u8>>> {
         match lower_ref {
-            Some(LowerRef::GitBlob(oid)) => self.tree_cache.read_git_blob(&self.pool, oid),
-            Some(LowerRef::PlainBlob(id)) => self.tree_cache.read_plain_blob(&self.pool, id),
+            Some(LowerRef::GitBlob(oid)) => self.tree_cache.read_git_blob_cached(&self.pool, oid),
+            Some(LowerRef::PlainBlob(id)) => self.tree_cache.read_plain_blob_cached(&self.pool, id),
             Some(LowerRef::EncryptedBlob {
                 id,
                 layer_name,
                 key,
             }) => self
                 .tree_cache
-                .read_private_blob(&self.pool, key, layer_name, id),
-            None => Ok(Vec::new()),
+                .read_private_blob_cached(&self.pool, key, layer_name, id),
+            None => Ok(Arc::new(Vec::new())),
             _ => Err(VfsError::Io("invalid lower ref for regular file".into())),
         }
+    }
+
+    fn check_inode_write_allowed(&self, rel_path: Option<&str>) -> VfsResult<()> {
+        if !self.has_write_policy.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let policy = self.write_policy.read().unwrap();
+        if policy.is_read_only() {
+            return Err(VfsError::ReadOnly);
+        }
+        if let Some(rel) = rel_path {
+            if !policy.is_write_allowed(rel) {
+                return Err(VfsError::ReadOnly);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_child_write_allowed(&self, parent: u64, name: &str, is_mkdir: bool) -> VfsResult<()> {
+        if !self.has_write_policy.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let policy = self.write_policy.read().unwrap();
+        if policy.is_read_only() {
+            return Err(VfsError::ReadOnly);
+        }
+        let Some(parent_rel) = self.slab.path_of(parent) else {
+            return Err(VfsError::ReadOnly);
+        };
+        let child_rel = if parent_rel.is_empty() {
+            name.to_string()
+        } else {
+            format!("{parent_rel}/{name}")
+        };
+        let allowed = if is_mkdir {
+            policy.is_mkdir_allowed(&child_rel)
+        } else {
+            policy.is_write_allowed(&child_rel)
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(VfsError::ReadOnly)
+        }
+    }
+
+    /// Collect all affected `(parent_ino, name, ino)` targets BEFORE tearing down the slab
+    /// during `rollback_with_invalidations` or `switch_base_with_invalidations`.
+    fn collect_invalidation_targets(
+        &self,
+        extra_paths: &HashSet<String>,
+    ) -> Vec<InvalidationTarget> {
+        let mut by_key: HashMap<(u64, String), Option<u64>> = HashMap::new();
+
+        let mut record = |parent_ino: u64, name: String, ino: Option<u64>| {
+            if parent_ino == 0 || name.is_empty() {
+                return;
+            }
+            by_key
+                .entry((parent_ino, name))
+                .and_modify(|existing| {
+                    if existing.is_none() {
+                        *existing = ino;
+                    }
+                })
+                .or_insert(ino);
+        };
+
+        // 1. Root directory whiteouts (unlinked lower files/dirs in root).
+        {
+            let root = self.slab.root();
+            let rst = root.state.lock().unwrap();
+            if let Some(ref dir) = rst.dir {
+                for wo in &dir.whiteouts {
+                    record(ROOT_INO, wo.clone(), None);
+                }
+            }
+        }
+
+        // 2. All live non-root inodes (attached or detached-with-nlookup) plus their whiteouts.
+        for node in self.slab.all_non_root_inodes() {
+            let cur_parent = node.parent_ino.load(Ordering::Acquire);
+            let (attached, detached_parent, name, whiteouts) = {
+                let st = node.state.lock().unwrap();
+                let wos = st
+                    .dir
+                    .as_ref()
+                    .map(|d| d.whiteouts.iter().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                (st.attached, st.detached_parent_ino, st.name.clone(), wos)
+            };
+            let parent_ino = if attached && cur_parent != 0 {
+                cur_parent
+            } else {
+                detached_parent
+            };
+            if parent_ino != 0 && !name.is_empty() {
+                record(parent_ino, name, Some(node.ino));
+            }
+            if attached {
+                for wo in whiteouts {
+                    record(node.ino, wo, None);
+                }
+            }
+        }
+
+        // 3. All dirty / rolled-back / restored paths (covers upper-only unlinked files
+        //    that neither sit in `children` nor in `whiteouts`).
+        for rel_path in extra_paths {
+            let parts: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+            if parts.is_empty() {
+                continue;
+            }
+            let mut cur = ROOT_INO;
+            for (idx, &comp) in parts.iter().enumerate() {
+                let child_opt = self.slab.get(cur).and_then(|parent_node| {
+                    let st = parent_node.state.lock().unwrap();
+                    st.dir.as_ref().and_then(|d| d.children.get(comp).copied())
+                });
+                record(cur, comp.to_string(), child_opt);
+                if idx + 1 < parts.len() {
+                    if let Some(next_ino) = child_opt {
+                        cur = next_ino;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Sort deterministically: deeper child parents (`parent_ino` descending) before root.
+        let mut out: Vec<InvalidationTarget> = by_key
+            .into_iter()
+            .map(|((parent_ino, name), ino)| InvalidationTarget {
+                parent_ino,
+                name,
+                ino,
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.parent_ino
+                .cmp(&a.parent_ino)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        out
     }
 
     /// Ensure `node` has a writable upper file inside `active_epoch`.
@@ -1761,7 +1996,7 @@ impl LineVfs {
             self.epochs.read().unwrap().cow_clone_to_active(old)?
         } else {
             // Read lower blob OUTSIDE per-inode lock!
-            let bytes = self.read_lower_blob_bytes(lower_ref.as_ref())?;
+            let bytes = self.read_lower_blob(lower_ref.as_ref())?;
             let (ep, rel, abs) = self.epochs.read().unwrap().alloc_upper_rel_path()?;
             {
                 let mut f = File::create(&abs)?;
@@ -2132,15 +2367,20 @@ impl LineVfs {
         self.fd_cache.clear();
         self.readdir_cache.clear();
 
-        // Detach and free all non-root inodes cleanly.
+        // Detach and free all non-root inodes cleanly, then bump slab generation epoch.
         for node in self.slab.all_non_root_inodes() {
+            let prev_parent = node.parent_ino.load(Ordering::Acquire);
             {
                 let mut st = node.state.lock().unwrap();
                 st.attached = false;
+                if prev_parent != 0 {
+                    st.detached_parent_ino = prev_parent;
+                }
             }
             node.parent_ino.store(0, Ordering::Release);
             self.slab.free(node.ino);
         }
+        self.slab.bump_all_generations();
 
         // Restore root directory state.
         {

@@ -150,7 +150,7 @@ fn cli_full_workflow_layers_checkpoints_overlap_retest_queue_and_import_v1() {
     assert!(cc_out.status.success());
     assert!(String::from_utf8_lossy(&cc_out.stdout).contains("LAYR_CC_OK"));
 
-    // 8. Run + Merge Queue + Op Log + Undo
+    // 8. Run (normal + OS --sandbox --no-private --no-net) + Speculative Merge Queue + Op Log
     assert_ok(
         &run_layr(&home, Some(&a1_dir), &["commit", "--layer", "main", "-m", "agent fix"]),
         "commit agent-1",
@@ -161,6 +161,26 @@ fn cli_full_workflow_layers_checkpoints_overlap_retest_queue_and_import_v1() {
     );
     assert!(run_out.contains("edit-from-agent-1"));
 
+    let sb_out = assert_ok(
+        &run_layr(
+            &home,
+            Some(&a1_dir),
+            &[
+                "run",
+                "@",
+                "--sandbox",
+                "--no-private",
+                "--no-net",
+                "--",
+                "sh",
+                "-c",
+                "test ! -e .env.local && echo SANDBOX_OK > inside.txt && cat inside.txt",
+            ],
+        ),
+        "run @ --sandbox --no-private --no-net",
+    );
+    assert!(sb_out.contains("SANDBOX_OK"));
+
     assert_ok(
         &run_layr(
             &home,
@@ -169,7 +189,10 @@ fn cli_full_workflow_layers_checkpoints_overlap_retest_queue_and_import_v1() {
         ),
         "merge --queue",
     );
-    let q_out = assert_ok(&run_layr(&home, Some(&a1_dir), &["queue", "run"]), "queue run");
+    let q_out = assert_ok(
+        &run_layr(&home, Some(&a1_dir), &["queue", "run", "--speculative"]),
+        "queue run --speculative",
+    );
     assert!(q_out.contains("MERGED"));
 
     let op_out = assert_ok(&run_layr(&home, Some(&a1_dir), &["op", "log"]), "op log");
@@ -233,13 +256,22 @@ fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
 
     let home = tmp_dir("live-fuse-cli");
 
-    // 1. Start real `layr2 host start` in background (holds FuseHub + PeerServer, ZERO SQLite write locks!)
-    let mut host_child = Command::new(layr2_bin())
-        .arg("--home")
-        .arg(&home)
-        .args(["host", "start", "--listen", "127.0.0.1:0"])
-        .spawn()
-        .expect("spawn layr2 host start");
+    // 1. Start real `layr2 host start` in background with Drop guard so it never leaks on panic!
+    struct HostGuard(std::process::Child);
+    impl Drop for HostGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut host_guard = HostGuard(
+        Command::new(layr2_bin())
+            .arg("--home")
+            .arg(&home)
+            .args(["host", "start", "--listen", "127.0.0.1:0"])
+            .spawn()
+            .expect("spawn layr2 host start"),
+    );
 
     // Wait up to 5s for host.json & health
     let mut ready = false;
@@ -349,11 +381,44 @@ fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
     assert!(run_stdout.contains("TOKEN=decrypted-through-fuse3"));
     assert!(run_stderr.contains("[layr run/fuse3]"), "expected live fuse3 run: {run_stderr}");
 
+    // 7b. Live VFS Agent Guardrails: `--no-private --allow-write src/**`!
+    let new_guard = assert_ok(
+        &run_layr(
+            &home,
+            Some(&main_dir),
+            &[
+                "line",
+                "new",
+                "agent-guarded",
+                "--no-private",
+                "--allow-write",
+                "src/**",
+            ],
+        ),
+        "line new agent-guarded",
+    );
+    assert!(new_guard.contains("live FUSE3"));
+    let dir_g = home.join("projects/vfstest/lines/agent-guarded");
+    // Private layer `.env.secret` MUST be invisible!
+    assert!(!dir_g.join(".env.secret").exists(), "--no-private must hide private layer");
+    // Writing outside `src/**` MUST fail with EROFS!
+    let err_outside = fs::write(dir_g.join("forbidden.txt"), "nope\n").unwrap_err();
+    assert_eq!(
+        err_outside.raw_os_error(),
+        Some(libc::EROFS),
+        "write outside --allow-write must return EROFS, got {err_outside:?}"
+    );
+    // Writing inside `src/**` MUST succeed!
+    fs::create_dir_all(dir_g.join("src")).unwrap();
+    fs::write(dir_g.join("src/allowed.rs"), "pub fn ok() {}\n").unwrap();
+    assert_eq!(fs::read_to_string(dir_g.join("src/allowed.rs")).unwrap(), "pub fn ok() {}\n");
+
     // 8. Clean unmount via `line delete` + `host stop` (zero EBUSY!)
+    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "delete", "agent-guarded", "--force"]), "del guarded");
     assert_ok(&run_layr(&home, Some(&main_dir), &["line", "delete", "live-a-fork", "--force"]), "del fork");
     assert_ok(&run_layr(&home, Some(&main_dir), &["line", "delete", "live-b", "--force"]), "del live-b");
     assert_ok(&run_layr(&home, Some(&main_dir), &["line", "delete", "live-a", "--force"]), "del live-a");
     assert_ok(&run_layr(&home, None, &["host", "stop"]), "host stop");
-    let _ = host_child.wait();
+    let _ = host_guard.0.wait();
     let _ = fs::remove_dir_all(&home);
 }

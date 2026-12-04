@@ -99,6 +99,20 @@ LayrProjectVfsHandle *layr_vfs_project_open(
 void layr_vfs_project_close(LayrProjectVfsHandle *handle);
 
 /*
+ * Local Unix-socket HTTP/1.1 control server (`<project_dir>/layrfs2.sock`).
+ *
+ * If `sock_path` is NULL or empty, binds `<project_dir>/layrfs2.sock`.
+ * `layr_vfs_project_stop_control` stops the server and unlinks the socket file;
+ * `layr_vfs_project_close` also stops and cleans up any active control server.
+ */
+int layr_vfs_project_start_control(
+    LayrProjectVfsHandle *handle,
+    const char *sock_path);
+
+int layr_vfs_project_stop_control(
+    LayrProjectVfsHandle *handle);
+
+/*
  * Line and run attachment (sub-ms, single FSKit volume exposing /lines/<name> and /runs/<id>).
  *
  * `layers_json` may be NULL, empty, or a JSON array of layer descriptors ordered lowest

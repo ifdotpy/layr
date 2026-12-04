@@ -11,7 +11,12 @@ import Foundation
 import FSKit
 
 private struct LayrFS2ProjectConfig: Decodable {
-    struct Entry: Decodable { let name, dir: String; let layersJSON: String?; let baselineMtime: Int64? }
+    struct Entry: Decodable {
+        let name, dir: String
+        let layersJSON: String?
+        let baselineMtime: Int64?
+        let managedLinks: [String: String]?
+    }
     let objectsRoot: String; let baselineMtime: Int64?; let lines, runs: [Entry]?
 }
 
@@ -100,11 +105,18 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
         for line in cfg?.lines ?? [] {
             let rc = layr_vfs_add_line(h, line.name, line.dir, line.layersJSON ?? "[]", line.baselineMtime ?? baseline)
             if rc < 0 { layr_vfs_project_close(h); throw fs_errorForPOSIXError(-rc) }
+            for (rel, target) in line.managedLinks ?? [:] {
+                let lrc = layr_vfs_set_managed_link(h, line.name, rel, target)
+                if lrc < 0 { layr_vfs_project_close(h); throw fs_errorForPOSIXError(-lrc) }
+            }
         }
         for run in cfg?.runs ?? [] {
             let rc = layr_vfs_add_run(h, run.name, run.dir, run.layersJSON ?? "[]", run.baselineMtime ?? baseline)
             if rc < 0 { layr_vfs_project_close(h); throw fs_errorForPOSIXError(-rc) }
         }
+        let sockPath = resource.url.appendingPathComponent("layrfs2.sock").path
+        let ctrlRC = layr_vfs_project_start_control(h, sockPath)
+        if ctrlRC < 0 { layr_vfs_project_close(h); throw fs_errorForPOSIXError(-ctrlRC) }
 
         self.handle = h
         self.rootItem = LayrFS2Item(ino: LAYR_VFS_PROJECT_ROOT_INO, parentIno: LAYR_VFS_PROJECT_ROOT_INO, fileType: .directory, lookupRefs: 0)
@@ -117,7 +129,10 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
 
     func closeHandle() {
         handleLock.lock(); let h = handle; handle = nil; handleLock.unlock()
-        if let h { layr_vfs_project_close(h) }
+        if let h {
+            _ = layr_vfs_project_stop_control(h)
+            layr_vfs_project_close(h)
+        }
         tableLock.lock(); items.removeAll(); tableLock.unlock()
     }
 

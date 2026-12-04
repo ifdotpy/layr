@@ -30,14 +30,14 @@ use anyhow::{anyhow, Context, Result};
 use fuser::{
     AccessFlags, BackgroundSession, BsdFileFlags, Config as FuserConfig, Errno,
     FileAttr as FuseFileAttr, FileHandle, FileType as FuseFileType, Filesystem, FopenFlags,
-    Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption, OpenFlags, RenameFlags,
-    ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry,
-    ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, Session, SessionACL, TimeOrNow,
-    WriteFlags,
+    Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption, Notifier, OpenFlags,
+    RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty,
+    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, Session, SessionACL,
+    TimeOrNow, WriteFlags,
 };
 use layr_vfs_core::{
-    wall_clock_now, DirEntry, FileAttr, FileType, LineVfs, OverlapRegistry, SetAttr, TreeCache,
-    VfsError, ROOT_INO,
+    wall_clock_now, DirEntry, FileAttr, FileType, InvalidationTarget, LayerSpec, LineVfs,
+    OverlapRegistry, SetAttr, TreeCache, VfsError, ROOT_INO,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -1216,6 +1216,7 @@ impl Filesystem for LayrFuseFs {
 struct MountedLine {
     vfs: Arc<LineVfs>,
     mount_point: PathBuf,
+    notifier: Notifier,
     session: Option<BackgroundSession>,
 }
 
@@ -1328,7 +1329,7 @@ impl FuseHub {
 
         // Serialize global `fuser::set_uring` + session handshake + readiness probe so
         // concurrent `mount_line` calls never race on `fuser`'s static `PAYLOAD`.
-        let bg = {
+        let (notifier, bg) = {
             let _ml = self.mount_lock.lock().unwrap();
             let want_uring = cfg.use_uring && fuse_uring_available();
             fuser::set_uring(if want_uring { URING_PAYLOAD_SIZE } else { 0 });
@@ -1341,6 +1342,7 @@ impl FuseHub {
                         cfg.mount_point.display()
                     )
                 })?;
+            let notifier = session.notifier();
             let mut bg = session.spawn().with_context(|| {
                 format!(
                     "failed to spawn FUSE session thread for line '{name}' at {}",
@@ -1360,7 +1362,7 @@ impl FuseHub {
                     )
                 });
             }
-            bg
+            (notifier, bg)
         };
 
         let mut g = self.mounted.write().unwrap();
@@ -1376,6 +1378,7 @@ impl FuseHub {
             MountedLine {
                 vfs,
                 mount_point: cfg.mount_point,
+                notifier,
                 session: Some(bg),
             },
         );
@@ -1451,6 +1454,80 @@ impl FuseHub {
             .ok_or_else(|| anyhow!("line '{name}' is not mounted"))?;
         Ok(vfs.fsmonitor_query_v2(token))
     }
+
+    /// Create a 1-ms stacked checkpoint on mounted line `name`, returning its frozen epoch ID.
+    pub fn checkpoint_line(&self, name: &str, label: &str) -> Result<u64> {
+        let vfs = self
+            .get_line(name)
+            .ok_or_else(|| anyhow!("line '{name}' is not mounted"))?;
+        vfs.checkpoint(label).map_err(anyhow::Error::from)
+    }
+
+    /// Roll back mounted line `name` to checkpoint `epoch` and immediately purge Linux kernel
+    /// `dcache` and `pagecache` via `FUSE_NOTIFY_INVAL_ENTRY` / `FUSE_NOTIFY_INVAL_INODE`.
+    ///
+    /// Returns the number of invalidated targets.
+    pub fn rollback_line(&self, name: &str, epoch: u64) -> Result<usize> {
+        let (vfs, notifier) = self.get_line_with_notifier(name)?;
+        let targets = vfs.rollback_with_invalidations(epoch)?;
+        invalidate_kernel_caches(&notifier, &targets)?;
+        Ok(targets.len())
+    }
+
+    /// Switch the underlying read-only lower `LayerSpec` stack of mounted line `name` and
+    /// immediately purge Linux kernel `dcache` and `pagecache` via `fuser::Notifier`.
+    ///
+    /// Returns the number of invalidated targets.
+    pub fn switch_base_line(
+        &self,
+        name: &str,
+        layers: Vec<LayerSpec>,
+        baseline_mtime: Option<i64>,
+        reset_upper: bool,
+    ) -> Result<usize> {
+        let (vfs, notifier) = self.get_line_with_notifier(name)?;
+        let targets = vfs.switch_base_with_invalidations(layers, baseline_mtime, reset_upper)?;
+        invalidate_kernel_caches(&notifier, &targets)?;
+        Ok(targets.len())
+    }
+
+    fn get_line_with_notifier(&self, name: &str) -> Result<(Arc<LineVfs>, Notifier)> {
+        let g = self.mounted.read().unwrap();
+        let mounted = g
+            .get(name)
+            .ok_or_else(|| anyhow!("line '{name}' is not mounted"))?;
+        Ok((mounted.vfs.clone(), mounted.notifier.clone()))
+    }
+}
+
+fn ignore_inval_err(res: io::Result<()>) -> io::Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                || matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOENT) | Some(libc::ENOTCONN) | Some(libc::ENODEV)
+                ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn invalidate_kernel_caches(notifier: &Notifier, targets: &[InvalidationTarget]) -> Result<()> {
+    for t in targets {
+        if t.parent_ino != 0 && !t.name.is_empty() {
+            ignore_inval_err(notifier.inval_entry(INodeNo(t.parent_ino), OsStr::new(&t.name)))?;
+        }
+        if let Some(ino) = t.ino {
+            ignore_inval_err(notifier.inval_inode(INodeNo(ino), 0, 0))?;
+        }
+    }
+    // Also purge root directory attributes / cached readdir pages.
+    ignore_inval_err(notifier.inval_inode(INodeNo(ROOT_INO), 0, 0))?;
+    Ok(())
 }
 
 impl Drop for FuseHub {
@@ -1541,7 +1618,7 @@ mod tests {
         encode_git_tree, EntryKind, GitObjKind, GitOid, GitTreeEntry, LayerKey, ObjectId,
         ObjectPool, Tree, TreeEntry,
     };
-    use layr_vfs_core::{LayerSpec, LineConfig};
+    use layr_vfs_core::{LayerSpec, LineConfig, WritePolicy};
     use std::collections::{BTreeMap, HashSet};
     use std::fs::OpenOptions;
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -2016,6 +2093,194 @@ mod tests {
 
         // Clean unmount without EBUSY!
         hub.unmount_line("rmrf-line").unwrap();
+        assert!(hub.list_mounted().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_fuse_rollback_and_switch_base_invalidate_kernel_cache_immediately() {
+        if !fuse_mount_available() {
+            eprintln!("skipping live FUSE test: /dev/fuse or fusermount3 unavailable");
+            return;
+        }
+
+        let dir = tmp_dir("live-inval");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let main_v1 = build_sample_git_main(&pool);
+        let v2_readme = pool
+            .put_git_object(GitObjKind::Blob, b"switched base v2 readme\n")
+            .unwrap();
+        let main_v2 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry {
+                    mode: 0o100644,
+                    name: "README.md".into(),
+                    oid: v2_readme,
+                }]),
+            )
+            .unwrap();
+
+        let hub = FuseHub::with_defaults();
+        let vfs = Arc::new(
+            LineVfs::open(LineConfig::new(
+                "inval-line",
+                dir.join("state"),
+                pool,
+                hub.tree_cache().clone(),
+                vec![LayerSpec::git("main", main_v1, 1_700_000_000)],
+                1_700_000_000,
+            ))
+            .unwrap(),
+        );
+
+        let mnt = dir.join("mnt");
+        // Keep full 3600s kernel attr/entry TTL to prove explicit Notifier invalidation works!
+        let cfg = FuseMountConfig::new(&mnt);
+        assert_eq!(cfg.attr_ttl_secs, 3600);
+        hub.mount_line("inval-line", vfs, cfg).unwrap();
+
+        let readme = mnt.join("README.md");
+        // 1. Read lower file -> populates kernel dcache & page cache.
+        assert_eq!(
+            fs::read_to_string(&readme).unwrap(),
+            "hello from canonical main\n"
+        );
+        // 2. Edit file and read back -> kernel page cache holds checkpointed contents.
+        fs::write(&readme, b"checkpointed contents v1\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(&readme).unwrap(),
+            "checkpointed contents v1\n"
+        );
+
+        // 3. Checkpoint!
+        let cp0 = hub.checkpoint_line("inval-line", "before-overwrite").unwrap();
+
+        // 4. Overwrite, read (polluting kernel page cache), then unlink + create junk.
+        fs::write(&readme, b"CORRUPTED AFTER CHECKPOINT\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(&readme).unwrap(),
+            "CORRUPTED AFTER CHECKPOINT\n"
+        );
+        fs::remove_file(&readme).unwrap();
+        assert!(!readme.exists());
+        let junk = mnt.join("junk.tmp");
+        fs::write(&junk, b"post-checkpoint junk\n").unwrap();
+        assert_eq!(fs::read_to_string(&junk).unwrap(), "post-checkpoint junk\n");
+
+        // 5. Rollback with explicit kernel invalidation!
+        let invalidated = hub.rollback_line("inval-line", cp0).unwrap();
+        assert!(invalidated >= 1);
+
+        // 6. Immediately read through POSIX fs::read_to_string: ZERO stale kernel cache!
+        assert_eq!(
+            fs::read_to_string(&readme).unwrap(),
+            "checkpointed contents v1\n"
+        );
+        assert!(!junk.exists());
+
+        // 7. Also verify switch_base_line immediately invalidates kernel cache!
+        let sb_invalidated = hub
+            .switch_base_line(
+                "inval-line",
+                vec![LayerSpec::git("main", main_v2, 1_700_000_200)],
+                Some(1_700_000_200),
+                true,
+            )
+            .unwrap();
+        assert!(sb_invalidated >= 1);
+        assert_eq!(
+            fs::read_to_string(&readme).unwrap(),
+            "switched base v2 readme\n"
+        );
+
+        hub.unmount_line("inval-line").unwrap();
+        assert!(hub.list_mounted().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_fuse_write_policy_enforces_erofs_outside_allow_write() {
+        if !fuse_mount_available() {
+            eprintln!("skipping live FUSE test: /dev/fuse or fusermount3 unavailable");
+            return;
+        }
+
+        let dir = tmp_dir("live-policy");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let main_root = build_sample_git_main(&pool);
+
+        let policy = WritePolicy {
+            read_only: false,
+            allow_write: vec!["crates/foo/**".into()],
+            deny_write: vec!["crates/foo/secret.key".into()],
+        };
+
+        let hub = FuseHub::with_defaults();
+        let vfs = Arc::new(
+            LineVfs::open(
+                LineConfig::new(
+                    "policy-line",
+                    dir.join("state"),
+                    pool,
+                    hub.tree_cache().clone(),
+                    vec![LayerSpec::git("main", main_root, 1_700_000_000)],
+                    1_700_000_000,
+                )
+                .with_write_policy(policy),
+            )
+            .unwrap(),
+        );
+
+        let mnt = dir.join("mnt");
+        hub.mount_line("policy-line", vfs, FuseMountConfig::new(&mnt))
+            .unwrap();
+
+        // Reads outside allow_write still succeed cleanly.
+        assert_eq!(
+            fs::read_to_string(mnt.join("README.md")).unwrap(),
+            "hello from canonical main\n"
+        );
+
+        // Creating or modifying files outside allow_write MUST return EROFS!
+        let err = fs::write(mnt.join("blocked.txt"), b"nope").unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EROFS));
+
+        let err = fs::write(mnt.join("README.md"), b"overwrite blocked").unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EROFS));
+
+        let err = fs::remove_file(mnt.join("README.md")).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EROFS));
+
+        // Creating intermediate parent dirs for `crates/foo/**` succeeds, while writing files
+        // into `crates/` directly is blocked with EROFS!
+        fs::create_dir_all(mnt.join("crates/foo")).unwrap();
+        let err = fs::write(mnt.join("crates/outside.rs"), b"nope").unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EROFS));
+
+        // Writing inside `crates/foo/**` succeeds!
+        let allowed_file = mnt.join("crates/foo/lib.rs");
+        fs::write(&allowed_file, b"pub fn allowed() {}\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(&allowed_file).unwrap(),
+            "pub fn allowed() {}\n"
+        );
+
+        // Denied file inside `crates/foo/**` fails with EROFS.
+        let err = fs::write(mnt.join("crates/foo/secret.key"), b"nope").unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EROFS));
+
+        // Rename out of allowed scope fails with EROFS; rename within scope succeeds.
+        let err = fs::rename(&allowed_file, mnt.join("escaped.rs")).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EROFS));
+        let renamed = mnt.join("crates/foo/mod.rs");
+        fs::rename(&allowed_file, &renamed).unwrap();
+        assert_eq!(
+            fs::read_to_string(&renamed).unwrap(),
+            "pub fn allowed() {}\n"
+        );
+
+        hub.unmount_line("policy-line").unwrap();
         assert!(hub.list_mounted().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }

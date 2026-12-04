@@ -68,6 +68,9 @@ pub struct DirState {
 pub struct InodeState {
     pub name: String,
     pub attached: bool,
+    /// Last parent inode recorded before detach (used to emit kernel invalidations for
+    /// unlinked inodes that still have `nlookup > 0`).
+    pub detached_parent_ino: u64,
     pub lower_ref: Option<LowerRef>,
     /// Relative path inside `<state_dir>/epochs/`, e.g. `e_0/files/u_1`.
     pub upper_rel_path: Option<String>,
@@ -85,7 +88,7 @@ pub struct InodeState {
 #[derive(Debug)]
 pub struct Inode {
     pub ino: u64,
-    pub generation: u64,
+    pub generation: AtomicU64,
     pub kind: FileType,
     /// Kernel lookup reference count (incremented by `lookup`/`create`/`mkdir`/`symlink`,
     /// decremented by `forget`).
@@ -128,7 +131,7 @@ impl Inode {
         };
         FileAttr {
             ino: self.ino,
-            generation: self.generation,
+            generation: self.generation.load(Ordering::Acquire),
             kind: self.kind,
             mode: self.mode.load(Ordering::Acquire) & 0o7777,
             size,
@@ -204,6 +207,8 @@ struct SlabInner {
     slots: Vec<Slot>,
     free_list: Vec<usize>,
     live_count: usize,
+    /// Minimum generation assigned to newly allocated slots (bumped on rollback / switch_base).
+    min_generation: u64,
 }
 
 /// Generational inode slab with O(1) lookup and free-list reuse.
@@ -223,7 +228,7 @@ impl InodeSlab {
     pub fn new_with_root(root_lower_dirs: Vec<LowerDirBinding>, root_mtime: i64) -> Self {
         let root = Arc::new(Inode {
             ino: ROOT_INO,
-            generation: 1,
+            generation: AtomicU64::new(1),
             kind: FileType::Directory,
             nlookup: AtomicU64::new(1),
             size: AtomicU64::new(0),
@@ -237,6 +242,7 @@ impl InodeSlab {
             state: Mutex::new(InodeState {
                 name: String::new(),
                 attached: true,
+                detached_parent_ino: 0,
                 lower_ref: Some(LowerRef::Dirs(root_lower_dirs)),
                 upper_rel_path: None,
                 upper_epoch: None,
@@ -260,6 +266,7 @@ impl InodeSlab {
                 ],
                 free_list: Vec::new(),
                 live_count: 1,
+                min_generation: 1,
             }),
         }
     }
@@ -295,17 +302,19 @@ impl InodeSlab {
     /// Allocate a fresh inode slot (reusing freed slots with incremented generation).
     pub fn alloc(&self, init: InodeInit) -> Arc<Inode> {
         let mut g = self.inner.write().unwrap();
+        let min_gen = g.min_generation;
         let (idx, generation) = if let Some(free_idx) = g.free_list.pop() {
             let slot = &mut g.slots[free_idx];
-            slot.generation = slot.generation.saturating_add(1).max(1);
+            slot.generation = slot.generation.saturating_add(1).max(min_gen).max(1);
             (free_idx, slot.generation)
         } else {
             let idx = g.slots.len();
+            let gen = min_gen.max(1);
             g.slots.push(Slot {
-                generation: 1,
+                generation: gen,
                 node: None,
             });
-            (idx, 1)
+            (idx, gen)
         };
 
         let dir = if init.kind == FileType::Directory {
@@ -321,7 +330,7 @@ impl InodeSlab {
 
         let node = Arc::new(Inode {
             ino: idx as u64,
-            generation,
+            generation: AtomicU64::new(generation),
             kind: init.kind,
             nlookup: AtomicU64::new(init.initial_nlookup),
             size: AtomicU64::new(init.size),
@@ -335,6 +344,7 @@ impl InodeSlab {
             state: Mutex::new(InodeState {
                 name: init.name,
                 attached: true,
+                detached_parent_ino: 0,
                 lower_ref: init.lower_ref,
                 upper_rel_path: init.upper_rel_path,
                 upper_epoch: init.upper_epoch,
@@ -359,9 +369,26 @@ impl InodeSlab {
         let slot = g.slots.get_mut(idx)?;
         let removed = slot.node.take()?;
         slot.generation = slot.generation.saturating_add(1).max(1);
+        removed.generation.store(slot.generation, Ordering::Release);
         g.free_list.push(idx);
         g.live_count = g.live_count.saturating_sub(1);
         Some(removed)
+    }
+
+    /// Bump the generation epoch across all slots and live inodes (including `ROOT_INO`),
+    /// guaranteeing that every inode allocated or queried after `rollback` or `switch_base`
+    /// carries a strictly greater `generation` than before.
+    pub fn bump_all_generations(&self) {
+        let mut g = self.inner.write().unwrap();
+        g.min_generation = g.min_generation.saturating_add(1).max(1);
+        let floor = g.min_generation;
+        for slot in g.slots.iter_mut().skip(1) {
+            let next = slot.generation.saturating_add(1).max(floor);
+            slot.generation = next;
+            if let Some(ref node) = slot.node {
+                node.generation.store(next, Ordering::Release);
+            }
+        }
     }
 
     /// Full ancestor-walk attachment check (fixes the `parent != 0` orphan bug!).
@@ -466,9 +493,13 @@ impl InodeSlab {
             let Some(node) = self.get(ino) else {
                 continue;
             };
+            let prev_parent = node.parent_ino.load(Ordering::Acquire);
             let children: Vec<u64> = {
                 let mut st = node.state.lock().unwrap();
                 st.attached = false;
+                if prev_parent != 0 {
+                    st.detached_parent_ino = prev_parent;
+                }
                 if let Some(dir) = st.dir.as_mut() {
                     std::mem::take(&mut dir.children).into_values().collect()
                 } else {

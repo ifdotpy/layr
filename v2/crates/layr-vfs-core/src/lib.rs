@@ -1,6 +1,7 @@
 //! `layr-vfs-core`: platform-independent LayrFS core shared by macOS FSKit,
 //! Linux FUSE, and Windows ProjFS adapters (ADR-0005).
 
+pub mod chunk_cache;
 pub mod epoch;
 pub mod fd_cache;
 pub mod inode;
@@ -13,6 +14,7 @@ pub mod tree_cache;
 pub mod types;
 pub mod vfs;
 
+pub use chunk_cache::{ChunkCache, ChunkCacheKey, ChunkCacheStats, DEFAULT_CHUNK_CACHE_BYTES};
 pub use epoch::{EpochInfo, EpochManager, OverlaySnapshot};
 pub use fd_cache::{FdCache, FdCacheStats, FdMode, DEFAULT_FD_CACHE_CAPACITY};
 pub use inode::{DirState, Inode, InodeInit, InodeSlab, LowerDirBinding, LowerRef};
@@ -26,7 +28,8 @@ pub use project_vfs::{
 pub use readdir::{DirEntry, ReaddirCache, ReaddirPage, DEFAULT_READDIR_CACHE_CAPACITY};
 pub use tree_cache::{LowerTreeRef, TreeCache, TreeCacheStats, TreeKey};
 pub use types::{
-    FileAttr, FileType, LayerSource, LayerSpec, SetAttr, StatFs, VfsError, VfsResult, ROOT_INO,
+    FileAttr, FileType, InvalidationTarget, LayerSource, LayerSpec, SetAttr, StatFs, VfsError,
+    VfsResult, WritePolicy, ROOT_INO,
 };
 pub use vfs::{LineConfig, LineVfs};
 
@@ -1016,6 +1019,334 @@ mod tests {
             vfs.read(readme.ino, 0, 64).unwrap(),
             b"hello from canonical main\n"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunk_cache_hits_on_4mb_chunked_blob_and_evicts_under_256kb_budget() {
+        let dir = tmp_dir("chunk-cache");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+
+        // 4 MiB payload -> ObjectPool splits it into 4x 1 MiB content-addressed chunks + manifest.
+        let mut payload = vec![0u8; 4 * 1024 * 1024];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 31) ^ (i >> 8)) as u8;
+        }
+        let big_id = pool.put_blob(&payload).unwrap();
+
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "big.bin".into(),
+            TreeEntry {
+                name: "big.bin".into(),
+                kind: EntryKind::File,
+                mode: 0o644,
+                size: payload.len() as u64,
+                mtime: 1_700_000_000,
+                git_oid: None,
+                object_id: Some(big_id),
+                symlink_target: None,
+            },
+        );
+        let root_id = pool.put_blob(&Tree { entries }.encode().unwrap()).unwrap();
+
+        // Default TreeCache includes a 64 MiB ChunkCache shared across all lines.
+        let tree_cache = Arc::new(TreeCache::new());
+        let vfs = LineVfs::open(LineConfig::new(
+            "chunk-line",
+            dir.join("state"),
+            pool.clone(),
+            tree_cache.clone(),
+            vec![LayerSpec::layr("base", root_id)],
+            1_700_000_000,
+        ))
+        .unwrap();
+
+        let big = vfs.lookup(ROOT_INO, "big.bin").unwrap();
+        assert_eq!(big.size, payload.len() as u64);
+
+        // First read populates ChunkCache (misses == 1, hits == 0).
+        let first = vfs.read(big.ino, 0, 64 * 1024).unwrap();
+        assert_eq!(first, &payload[..64 * 1024]);
+        let st1 = tree_cache.chunk_cache().stats();
+        assert_eq!(st1.misses, 1);
+        assert_eq!(st1.hits, 0);
+        assert_eq!(st1.bytes_used, payload.len());
+
+        // Repeated reads at different offsets MUST hit RAM directly without re-decoding!
+        let second = vfs.read(big.ino, 2 * 1024 * 1024, 64 * 1024).unwrap();
+        assert_eq!(second, &payload[2 * 1024 * 1024..2 * 1024 * 1024 + 64 * 1024]);
+        let third = vfs.read(big.ino, 3 * 1024 * 1024, 64 * 1024).unwrap();
+        assert_eq!(third, &payload[3 * 1024 * 1024..3 * 1024 * 1024 + 64 * 1024]);
+        let st2 = tree_cache.chunk_cache().stats();
+        assert_eq!(st2.misses, 1);
+        assert!(st2.hits >= 2, "expected chunk cache hits >= 2, got {}", st2.hits);
+
+        // Small 256 KiB budget evicts cleanly across multiple 96 KiB lower blobs.
+        let mut small_entries = BTreeMap::new();
+        for idx in 0u8..4 {
+            let data = vec![idx.wrapping_add(1); 96 * 1024];
+            let id = pool.put_blob(&data).unwrap();
+            let name = format!("f{idx}.bin");
+            small_entries.insert(
+                name.clone(),
+                TreeEntry {
+                    name,
+                    kind: EntryKind::File,
+                    mode: 0o644,
+                    size: data.len() as u64,
+                    mtime: 1_700_000_000,
+                    git_oid: None,
+                    object_id: Some(id),
+                    symlink_target: None,
+                },
+            );
+        }
+        let small_root = pool
+            .put_blob(
+                &Tree {
+                    entries: small_entries,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+        let small_tc = Arc::new(TreeCache::new().with_chunk_cache_bytes(256 * 1024));
+        let small_vfs = LineVfs::open(LineConfig::new(
+            "small-cache",
+            dir.join("state-small"),
+            pool,
+            small_tc.clone(),
+            vec![LayerSpec::layr("base", small_root)],
+            1_700_000_000,
+        ))
+        .unwrap();
+
+        for idx in 0u8..4 {
+            let f = small_vfs.lookup(ROOT_INO, &format!("f{idx}.bin")).unwrap();
+            let got = small_vfs.read(f.ino, 0, 1024).unwrap();
+            assert_eq!(got, vec![idx.wrapping_add(1); 1024]);
+        }
+        let small_stats = small_tc.chunk_cache().stats();
+        assert!(small_stats.bytes_used <= 256 * 1024);
+        assert!(
+            small_stats.evictions >= 2,
+            "expected >= 2 LRU evictions, got {}",
+            small_stats.evictions
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_and_switch_base_return_invalidation_targets_and_bump_generations() {
+        let dir = tmp_dir("inval");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let main_v1 = build_sample_git_main(&pool);
+        let v2_readme = pool.put_git_object(GitObjKind::Blob, b"v2 readme\n").unwrap();
+        let main_v2 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry {
+                    mode: 0o100644,
+                    name: "README.md".into(),
+                    oid: v2_readme,
+                }]),
+            )
+            .unwrap();
+
+        let vfs = LineVfs::open(LineConfig::new(
+            "inval-line",
+            dir.join("state"),
+            pool,
+            Arc::new(TreeCache::new()),
+            vec![LayerSpec::git("main", main_v1, 1_700_000_000)],
+            1_700_000_000,
+        ))
+        .unwrap();
+
+        let readme = vfs.lookup(ROOT_INO, "README.md").unwrap();
+        let gen_before_rb = readme.generation;
+        vfs.write(readme.ino, 0, b"checkpointed").unwrap();
+        let cp0 = vfs.checkpoint("cp0").unwrap();
+
+        // Overwrite + unlink README.md and create junk.tmp after checkpoint.
+        vfs.write(readme.ino, 0, b"corrupted").unwrap();
+        vfs.unlink(ROOT_INO, "README.md").unwrap();
+        let junk = vfs.create(ROOT_INO, "junk.tmp", 0o644).unwrap();
+
+        let rb_targets = vfs.rollback_with_invalidations(cp0).unwrap();
+        assert!(
+            rb_targets
+                .iter()
+                .any(|t| t.parent_ino == ROOT_INO && t.name == "README.md"),
+            "rollback must include README.md in invalidation targets: {rb_targets:?}"
+        );
+        assert!(
+            rb_targets
+                .iter()
+                .any(|t| t.parent_ino == ROOT_INO && t.name == "junk.tmp" && t.ino == Some(junk.ino)),
+            "rollback must include created junk.tmp in invalidation targets: {rb_targets:?}"
+        );
+
+        let readme_after_rb = vfs.lookup(ROOT_INO, "README.md").unwrap();
+        assert!(
+            readme_after_rb.generation > gen_before_rb,
+            "generation must be bumped on rollback ({} > {})",
+            readme_after_rb.generation,
+            gen_before_rb
+        );
+
+        // Now test switch_base_with_invalidations bumps generation and reports targets.
+        let gen_before_sb = readme_after_rb.generation;
+        let sb_targets = vfs
+            .switch_base_with_invalidations(
+                vec![LayerSpec::git("main", main_v2, 1_700_000_200)],
+                Some(1_700_000_200),
+                true,
+            )
+            .unwrap();
+        assert!(
+            sb_targets.iter().any(|t| {
+                t.parent_ino == ROOT_INO
+                    && t.name == "README.md"
+                    && t.ino == Some(readme_after_rb.ino)
+            }),
+            "switch_base must include README.md in invalidation targets: {sb_targets:?}"
+        );
+        let readme_after_sb = vfs.lookup(ROOT_INO, "README.md").unwrap();
+        assert!(
+            readme_after_sb.generation > gen_before_sb,
+            "generation must be bumped on switch_base ({} > {})",
+            readme_after_sb.generation,
+            gen_before_sb
+        );
+        assert_eq!(vfs.read(readme_after_sb.ino, 0, 64).unwrap(), b"v2 readme\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_policy_enforces_read_only_allow_deny_and_intermediate_mkdir() {
+        // Direct unit checks on WritePolicy semantics + JSON roundtrip.
+        let policy = WritePolicy {
+            read_only: false,
+            allow_write: vec!["crates/foo/**".into()],
+            deny_write: vec!["crates/foo/secret.key".into(), "*.lock".into()],
+        };
+        let encoded = serde_json::to_string(&policy).unwrap();
+        let decoded: WritePolicy = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, policy);
+
+        assert!(policy.is_write_allowed("crates/foo/src/lib.rs"));
+        assert!(!policy.is_write_allowed("crates/foo/secret.key"));
+        assert!(!policy.is_write_allowed("crates/bar/src/lib.rs"));
+        assert!(!policy.is_write_allowed("README.md"));
+        assert!(policy.is_mkdir_allowed("crates"));
+        assert!(policy.is_mkdir_allowed("crates/foo"));
+        assert!(!policy.is_mkdir_allowed("other"));
+
+        let ro_policy = WritePolicy {
+            read_only: true,
+            allow_write: vec!["**".into()],
+            deny_write: Vec::new(),
+        };
+        assert!(!ro_policy.is_write_allowed("crates/foo/src/lib.rs"));
+        assert!(!ro_policy.is_mkdir_allowed("crates"));
+
+        // Enforce across all 8 mutating VFS operations on LineVfs!
+        let dir = tmp_dir("write-policy");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let main_root = build_sample_git_main(&pool);
+
+        let vfs = LineVfs::open(
+            LineConfig::new(
+                "policy-line",
+                dir.join("state"),
+                pool,
+                Arc::new(TreeCache::new()),
+                vec![LayerSpec::git("main", main_root, 1_700_000_000)],
+                1_700_000_000,
+            )
+            .with_write_policy(policy.clone()),
+        )
+        .unwrap();
+        assert_eq!(vfs.write_policy(), policy);
+
+        // Writes/creates/symlinks/unlinks/setattrs outside allow_write fail with EROFS.
+        assert_eq!(vfs.create(ROOT_INO, "blocked.txt", 0o644), Err(VfsError::ReadOnly));
+        assert_eq!(
+            vfs.symlink(ROOT_INO, "bad_link", "README.md"),
+            Err(VfsError::ReadOnly)
+        );
+        assert_eq!(vfs.unlink(ROOT_INO, "README.md"), Err(VfsError::ReadOnly));
+        assert_eq!(vfs.mkdir(ROOT_INO, "other_dir", 0o755), Err(VfsError::ReadOnly));
+        let readme = vfs.lookup(ROOT_INO, "README.md").unwrap();
+        assert_eq!(vfs.write(readme.ino, 0, b"nope"), Err(VfsError::ReadOnly));
+        assert_eq!(
+            vfs.setattr(
+                readme.ino,
+                SetAttr {
+                    mode: Some(0o600),
+                    ..Default::default()
+                }
+            ),
+            Err(VfsError::ReadOnly)
+        );
+
+        // Intermediate parent directories leading to `crates/foo/**` succeed on `mkdir`,
+        // while creating files directly inside `crates/` is still blocked!
+        let crates = vfs.mkdir(ROOT_INO, "crates", 0o755).unwrap();
+        assert_eq!(vfs.create(crates.ino, "evil.rs", 0o644), Err(VfsError::ReadOnly));
+        let foo = vfs.mkdir(crates.ino, "foo", 0o755).unwrap();
+
+        // Inside `crates/foo/**`: create, write, setattr, symlink, rename, unlink, rmdir all work!
+        let ok_file = vfs.create(foo.ino, "ok.rs", 0o644).unwrap();
+        vfs.write(ok_file.ino, 0, b"fn ok() {}").unwrap();
+        vfs.setattr(
+            ok_file.ino,
+            SetAttr {
+                mode: Some(0o600),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let link = vfs.symlink(foo.ino, "ok_link", "ok.rs").unwrap();
+        assert_eq!(vfs.readlink(link.ino).unwrap(), "ok.rs");
+        vfs.unlink(foo.ino, "ok_link").unwrap();
+
+        // `deny_write` overrides `allow_write` inside `crates/foo/**`.
+        assert_eq!(
+            vfs.create(foo.ino, "secret.key", 0o644),
+            Err(VfsError::ReadOnly)
+        );
+
+        // `rename` checks BOTH source and destination!
+        assert_eq!(
+            vfs.rename(foo.ino, "ok.rs", ROOT_INO, "escaped.rs"),
+            Err(VfsError::ReadOnly)
+        );
+        assert_eq!(
+            vfs.rename(ROOT_INO, "README.md", foo.ino, "stolen.md"),
+            Err(VfsError::ReadOnly)
+        );
+        vfs.rename(foo.ino, "ok.rs", foo.ino, "renamed.rs").unwrap();
+        let sub = vfs.mkdir(foo.ino, "sub", 0o755).unwrap();
+        assert_eq!(sub.kind, FileType::Directory);
+        vfs.rmdir(foo.ino, "sub").unwrap();
+
+        // `rmdir` on intermediate dir `crates` is blocked (not inside `crates/foo/**`).
+        assert_eq!(vfs.rmdir(ROOT_INO, "crates"), Err(VfsError::ReadOnly));
+
+        // Dynamic `set_write_policy` to read_only immediately blocks even `crates/foo/**`!
+        vfs.set_write_policy(WritePolicy {
+            read_only: true,
+            ..Default::default()
+        });
+        let renamed = vfs.lookup(foo.ino, "renamed.rs").unwrap();
+        assert_eq!(vfs.write(renamed.ino, 0, b"blocked"), Err(VfsError::ReadOnly));
+        assert_eq!(vfs.unlink(foo.ino, "renamed.rs"), Err(VfsError::ReadOnly));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
