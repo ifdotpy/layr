@@ -25,7 +25,7 @@ Build caches are modeled as a dedicated first-class concept **`Cache`**, sharing
 The primary caching layer (delivering the vast majority of build-speed gains) stores **whole build directories (`target/`, `out/`, `node_modules/`) as content-addressed trees in `~/.layr/objects/`**:
 
 - Chunk-level deduplication ensures that incremental changes between branches store and transfer only the changed megabytes, even for 20 GB build trees.
-- Opening a `Line` or `Run` materializes the warm tree via fast OS reflink (`clonefile` / `FICLONE` / ReFS) in `< 1 s` at ~0 extra disk bytes until modified.
+- Opening a `Line` or `Run` materializes each warm tree directly onto the **native host filesystem** via fast OS reflink (`clonefile` / `FICLONE` / ReFS) and links it into the `LayrFS` line via a managed symlink (`ADR-0005`), taking `< 1 s` at ~0 extra disk bytes until modified while giving compilers, linkers, and `node` 100% native filesystem I/O, `mmap`, and `clonefile` speed with zero FSKit/FUSE write roundtrips.
 - Combined with `LayrFS`'s deterministic `mtime` (`ADR-0005`), build systems that use relative paths (such as Chromium GN/Ninja and `node_modules`) run incrementally with zero path rewriting.
 - For build systems that embed absolute checkout paths (such as Cargo `dep-info` and fingerprints), lightweight **relocation adapters** rewrite paths in milliseconds upon workspace open; if an adapter probe cannot relocate safely, Layr degrades cleanly to a cold build with a single diagnostic rather than corrupting the build.
 
