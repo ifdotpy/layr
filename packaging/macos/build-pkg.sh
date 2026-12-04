@@ -3,6 +3,8 @@
 #   /usr/local/bin/layr          the command (Developer ID signature, hardened runtime)
 #   /usr/local/bin/layr-cc       symlink to layr (stateless compiler cache multicall)
 #   /Applications/Layr.app       the LayrFS file system extension of fast lines
+# and brings an older layr in ~/.local/bin (install.sh) to this version (user-layr.sh). It restarts
+# the daemon job of the person at the screen on the new layr.
 # and then opens the app as the person who installs it: the system registers the extension, and
 # the app opens the settings pane where that person turns LayrFS on (only a person can).
 # macOS 27 or later, Apple silicon.
@@ -93,10 +95,18 @@ $lsregister -f /Applications/Layr.app
 user=$(stat -f %Su /dev/console)
 [ -n "$user" ] && [ "$user" != root ] || exit 0
 uid=$(id -u "$user")
+# layr of install.sh in ~/.local/bin comes first for the app, the daemon job and the shell: bring an
+# older one to this version (user-layr.sh), then restart the daemon on the new layr.
+home=$(/usr/bin/dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | awk '{ print $2 }')
+[ -z "$home" ] || /bin/sh "$(dirname "$0")/user-layr.sh" "$user" "$home" /usr/local/bin/layr || true
+if launchctl print "gui/$uid/ws.layr.daemon" >/dev/null 2>&1; then
+    launchctl kickstart -k "gui/$uid/ws.layr.daemon" || true
+fi
 launchctl asuser "$uid" sudo -u "$user" /usr/bin/open -g /Applications/Layr.app || true
 exit 0
 EOF
 chmod 755 $OUT/scripts/postinstall
+install -m 755 $D/user-layr.sh $OUT/scripts/user-layr.sh
 
 # No quarantine or other attributes in the payload (the system keeps com.apple.provenance; the
 # installer sets it back as an attribute).

@@ -98,7 +98,8 @@ curl -fsSL https://cloud.layr.ws/p/layr/install.sh | sh
 | Linux | ext4 or XFS, through OverlayFS | Build with `--features overlayfs`; needs root mount permission ([details](docs/overlayfs-backend.md)) |
 
 On macOS 27 and later (Apple silicon), the installer `layr-<version>.pkg` also brings LayrFS,
-the file system of fast lines ([fast lines](docs/fast-lines.md)).
+the file system of fast lines ([fast lines](docs/fast-lines.md)). It puts layr in `/usr/local/bin`, brings an
+older layr in `~/.local/bin` (from `install.sh`) to the same version, and restarts the daemon job.
 
 All three keep the same store and record formats, so machines on different platforms sync with
 each other.

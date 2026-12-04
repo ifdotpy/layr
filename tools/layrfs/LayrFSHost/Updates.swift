@@ -1,4 +1,5 @@
-// Software updates: the newest layr release on GitHub, and its macOS pkg. The pkg holds layr and this app; the
+// Software updates: the newest layr release on GitHub, and its macOS pkg. The pkg holds layr and this app, and
+// brings an older layr in ~/.local/bin (the copy that this app and the daemon take first) to its version. The
 // app checks the pkg against its .sha256 file (no file, no install) and opens it in Installer, which asks for
 // the admin password.
 
