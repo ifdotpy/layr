@@ -1395,8 +1395,16 @@ impl<'a> Repo<'a> {
 
     /// The caches of a folder `w` that only lives for one command (a check copy): as `take_caches`,
     /// without overlay lines, so the copy writes no record. Returns the folders that got a cache.
-    pub fn copy_caches(&self, ctx: &Ctx, line: &Line, start: &str, w: &Path, at: &Path) -> Result<Vec<String>> {
-        Ok(self.place_caches(ctx, line, start, None, w, at, false)?.into_iter().map(|(_, folder, ..)| folder).collect())
+    pub fn copy_caches(
+        &self,
+        ctx: &Ctx,
+        line: &Line,
+        start: &str,
+        w: &Path,
+        at: &Path,
+        probe: bool,
+    ) -> Result<Vec<String>> {
+        Ok(self.place_caches(ctx, line, start, None, w, at, probe)?.into_iter().map(|(_, folder, ..)| folder).collect())
     }
 
     /// The writable cache snapshots of `take_caches` in `w`: overlay name, folder, cache state and the time (ms) its copy

@@ -106,6 +106,13 @@ done
 # Cargo 1.100 keeps unit output in build/<package>/<hash>; older Cargo in deps.
 ok "the portable dependency output is copied" test -d "$PP/portable/target/debug/deps" -o -d "$PP/portable/target/debug/build"
 
+# `layr try` runs on the host toolchain and must probe host cargo so warm target/ caches relocate instead
+# of failing with `Relocate cargo <ver> -> unknown: not known` and starting cold.
+head_state=$(cd "$PP/main" && l log -n 1 | awk '/^state / {print $2; exit}')
+try_out=$(cd "$PP/main" && l try "$head_state" -- env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 cargo build -p dep --bin where --offline 2>&1)
+has "layr try relocates warm cargo target" "units rewritten " "$try_out"
+no "layr try does not start cargo target cold" grep -q "relocation failed" <<<"$try_out"
+
 # A profile in a layout that layr does not know (here: its fingerprints in a folder of another name) next to the
 # real one: its units cannot be checked, so the whole folder starts cold at the new path, with the reason.
 mkdir -p "$PP/main/target/legacy/deps" "$PP/main/target/legacy/.fingerprints/where-0123456789abcdef"
