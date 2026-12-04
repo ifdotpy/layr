@@ -1,0 +1,700 @@
+//! Unified ephemeral `Workspace::run`, `bisect`, `--on <peer>` LAN offload,
+//! and automated `drain_merge_queue` with Atomic Merge-with-Warm-Cache (ADR-0006, ADR-0007).
+
+use anyhow::{anyhow, bail, Context, Result};
+use layr_cache::{CacheEntryRecord, CacheManager, PlatformKey};
+use layr_collab::{
+    atomic_merge_with_warm_cache, attach_with_blobs, check_merge_gate, list_changes,
+    set_change_status, AttachmentKind, ChangeStatus, QueueDrainOutcome, WarmCacheAttach,
+};
+use layr_core::{now_unix, Repo, RepoConfig};
+use layr_net::{
+    sync_push, PeerClient, RemoteRunHandler, RemoteRunRequest, RemoteRunResponse, RemoteTransport,
+};
+use layr_objects::ObjectId;
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Clone, Debug, Default)]
+pub struct RunSpec {
+    pub rev: String,
+    pub line_context: Option<String>,
+    pub command: Vec<String>,
+    pub check_name: Option<String>,
+    pub on_peer: Option<String>,
+    pub save_caches: bool,
+    pub keep_workspace: bool,
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunResult {
+    pub commit_oid: String,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u64,
+    pub runner_peer: String,
+    pub workspace_path: Option<String>,
+    pub check_attachment_id: Option<String>,
+    pub saved_caches: Vec<CacheEntryRecord>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BisectResult {
+    pub first_bad_oid: String,
+    pub steps: usize,
+    pub tested: Vec<(String, i32)>,
+}
+
+/// Single unified ephemeral execution entrypoint (`ADR-0007`).
+/// Handles local ad-hoc runs, named `--check` runs, and `--on <peer>` LAN offload.
+pub fn run_workspace(repo: &Repo, mut spec: RunSpec) -> Result<RunResult> {
+    let commit_oid = repo
+        .resolve_single_rev(spec.line_context.as_deref(), "main", &spec.rev)?
+        .ok_or_else(|| anyhow!("cannot resolve revision '{}'", spec.rev))?;
+
+    // If `--check <name>` is passed without explicit command, load command & save_caches from `layr.toml`
+    if let Some(ref check_name) = spec.check_name {
+        if spec.command.is_empty() {
+            let main_line = repo.get_line(spec.line_context.as_deref().unwrap_or("main"))?;
+            let rcfg = main_line
+                .as_ref()
+                .and_then(|l| RepoConfig::load(Path::new(&l.path)).ok())
+                .unwrap_or_default();
+            let decl = rcfg
+                .checks
+                .get(check_name)
+                .ok_or_else(|| anyhow!("check '{check_name}' not defined in layr.toml"))?;
+            spec.command = vec!["sh".into(), "-c".into(), decl.command.clone()];
+            if decl.save_caches {
+                spec.save_caches = true;
+            }
+            if spec.on_peer.is_none() && decl.peer.is_some() {
+                spec.on_peer = decl.peer.clone();
+            }
+        }
+    }
+
+    if spec.command.is_empty() {
+        bail!("no command provided (pass -- <cmd...> or --check <name>)");
+    }
+
+    if let Some(ref remote_name) = spec.on_peer {
+        return run_on_remote_peer(repo, &commit_oid, remote_name, &spec);
+    }
+
+    run_local(repo, &commit_oid, &spec)
+}
+
+fn run_local(repo: &Repo, commit_oid: &str, spec: &RunSpec) -> Result<RunResult> {
+    let run_id = format!("run-{}", &uuid::Uuid::now_v7().simple().to_string()[..12]);
+    let run_root = repo.project_dir.join("runs").join(&run_id);
+    fs::create_dir_all(&run_root)?;
+
+    // Build an ephemeral LineRecord pointing at `commit_oid` + latest authorized private layers
+    let mut layer_heads = BTreeMap::new();
+    layer_heads.insert("main".to_string(), commit_oid.to_string());
+    if let Ok(keys) = repo.layer_keys() {
+        for lname in keys.keys() {
+            if let Ok(Some(r)) = repo.get_ref(lname, &format!("refs/layers/{lname}/heads/main")) {
+                layer_heads.insert(lname.clone(), r.target_oid);
+            }
+        }
+    }
+
+    let ephemeral_line = layr_core::LineRecord {
+        name: run_id.clone(),
+        path: run_root.to_string_lossy().to_string(),
+        mount_kind: "ephemeral".to_string(),
+        layer_heads,
+        active_epoch: 0,
+        attached_ref: None,
+        change_id: layr_core::new_change_id(),
+        dirty_paths: Vec::new(),
+        created_at: now_unix(),
+    };
+    repo.materialize_line_layers(&ephemeral_line)?;
+
+    // Materialize warm caches (native reflink + managed symlink + relocation adapter!)
+    let rcfg = RepoConfig::load(&run_root).unwrap_or_default();
+    let mut materialized_caches: Vec<(String, layr_core::CacheDecl, PathBuf)> = Vec::new();
+    for (cname, decl) in &rcfg.caches {
+        // Temporarily register line in DB? No — use cache native root directly to keep runs zero-pollution!
+        let native_dir = repo.project_dir.join("caches").join(&run_id).join(cname);
+        fs::create_dir_all(&native_dir)?;
+        let platform = PlatformKey::for_adapter(&decl.adapter);
+        if let Some(warm) = CacheManager::find_warm_cache(repo, commit_oid, cname, &platform)? {
+            let unpacked = repo.project_dir.join("caches/_unpacked").join(warm.tree_id.to_hex());
+            if !unpacked.is_dir() {
+                let tmp = repo.project_dir.join("caches/_unpacked").join(format!(".tmp-{}", uuid::Uuid::now_v7().simple()));
+                repo.pool.checkout_cache_tree(&warm.tree_id, &tmp)?;
+                let _ = fs::rename(&tmp, &unpacked);
+            }
+            if unpacked.is_dir() {
+                let _ = layr_objects::reflink_dir(&unpacked, &native_dir);
+                let adapter = layr_cache::adapter_for_name(&decl.adapter);
+                let origin = layr_cache::CacheOriginMeta::load(&native_dir).ok().flatten();
+                let ctx = layr_cache::RelocateContext {
+                    old_root: origin.as_ref().and_then(|o| o.origin_root.as_deref()).map(PathBuf::from),
+                    new_root: run_root.clone(),
+                    cache_dir: native_dir.clone(),
+                    cache_rel_path: decl.path.clone(),
+                    baseline_mtime: origin.as_ref().map(|o| o.baseline_mtime).unwrap_or(warm.created_at),
+                };
+                if adapter.relocate(&ctx).is_err() {
+                    let _ = fs::remove_dir_all(&native_dir);
+                    fs::create_dir_all(&native_dir)?;
+                }
+            }
+        }
+        let link_path = run_root.join(&decl.path);
+        if let Some(p) = link_path.parent() {
+            fs::create_dir_all(p)?;
+        }
+        if link_path.symlink_metadata().is_ok() {
+            let _ = fs::remove_dir_all(&link_path).or_else(|_| fs::remove_file(&link_path));
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&native_dir, &link_path)?;
+        materialized_caches.push((cname.clone(), decl.clone(), native_dir));
+    }
+
+    let started = Instant::now();
+    let mut cmd = Command::new(&spec.command[0]);
+    if spec.command.len() > 1 {
+        cmd.args(&spec.command[1..]);
+    }
+    cmd.current_dir(&run_root);
+    cmd.env("LAYR_COMMIT", commit_oid);
+    cmd.env("LAYR_RUN_ID", &run_id);
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().with_context(|| format!("execute {:?}", spec.command))?;
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let exit_code = output.status.code().unwrap_or(1);
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+    // Save warm caches on exit 0 when requested!
+    let mut saved_caches = Vec::new();
+    if exit_code == 0 && spec.save_caches {
+        for (cname, decl, native_dir) in &materialized_caches {
+            if native_dir.is_dir() {
+                let platform = PlatformKey::for_adapter(&decl.adapter);
+                if let Ok(entry) = CacheManager::save_cache(repo, commit_oid, cname, native_dir, &decl.adapter, &platform) {
+                    saved_caches.push(entry);
+                }
+            }
+        }
+    }
+
+    // Record signed `Attachment(kind="check")` if this was a named check
+    let mut check_attachment_id = None;
+    if let Some(ref check_name) = spec.check_name {
+        let log_blob = repo.pool.put_blob(format!("{stdout}\n{stderr}").as_bytes())?;
+        let att = attach_with_blobs(
+            repo,
+            "commit",
+            commit_oid,
+            AttachmentKind::Check,
+            serde_json::json!({
+                "check": check_name,
+                "exit_code": exit_code,
+                "duration_ms": duration_ms,
+                "command": spec.command,
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+            }),
+            vec![log_blob],
+        )?;
+        check_attachment_id = Some(att.id);
+    }
+
+    let workspace_path = if spec.keep_workspace {
+        Some(run_root.to_string_lossy().to_string())
+    } else {
+        let _ = fs::remove_dir_all(&run_root);
+        let _ = fs::remove_dir_all(repo.project_dir.join("caches").join(&run_id));
+        None
+    };
+
+    Ok(RunResult {
+        commit_oid: commit_oid.to_string(),
+        exit_code,
+        stdout,
+        stderr,
+        duration_ms,
+        runner_peer: repo.global_cfg.peer.id.clone(),
+        workspace_path,
+        check_attachment_id,
+        saved_caches,
+    })
+}
+
+fn run_on_remote_peer(
+    repo: &Repo,
+    commit_oid: &str,
+    remote_name: &str,
+    spec: &RunSpec,
+) -> Result<RunResult> {
+    let remote_cfg = repo
+        .global_cfg
+        .remotes
+        .get(remote_name)
+        .ok_or_else(|| anyhow!("remote peer '{remote_name}' not configured in ~/.layr/config.toml"))?;
+    let base_url = match RemoteTransport::parse(&remote_cfg.url)? {
+        RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => base_url,
+        other => bail!("remote '{remote_name}' ({other:?}) does not support `layr run --on`"),
+    };
+
+    // Push missing delta objects & commit metadata to the target peer first!
+    let _ = sync_push(repo, remote_name, Some(false))?;
+
+    let client = PeerClient::new(base_url, repo.global_cfg.peer.clone())?;
+    let req = RemoteRunRequest {
+        project: repo.project.clone(),
+        commit_oid: commit_oid.to_string(),
+        layers: BTreeMap::new(),
+        command: spec.command.clone(),
+        check_name: spec.check_name.clone(),
+        env: spec.env.clone(),
+        save_caches: spec.save_caches,
+        requester_peer_id: Some(repo.global_cfg.peer.id.clone()),
+    };
+    let resp = client.remote_run_blocking(&repo.project, &req)?;
+
+    // Import signed check attachment returned by the runner peer!
+    let mut check_attachment_id = None;
+    if let Some(att) = resp.check_attachment {
+        check_attachment_id = Some(att.id.clone());
+        repo.db.write(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO attachments(id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    att.id,
+                    att.target_kind,
+                    att.target_id,
+                    att.kind,
+                    att.author_peer,
+                    att.signature,
+                    att.payload_json,
+                    serde_json::to_string(&att.blobs)?,
+                    att.created_at
+                ],
+            )?;
+            Ok(())
+        })?;
+    }
+
+    // Import warm cache index records produced on the runner peer!
+    let mut saved_caches = Vec::new();
+    for ce in resp.updated_caches {
+        if let Ok(tid) = ObjectId::from_hex(&ce.tree_id) {
+            repo.db.write(|tx| {
+                tx.execute(
+                    "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(commit_oid, cache_name, os, arch, toolchain)
+                     DO UPDATE SET tree_id=excluded.tree_id, baseline_mtime=excluded.baseline_mtime, bytes=excluded.bytes, last_used_at=excluded.last_used_at",
+                    params![
+                        ce.commit_oid,
+                        ce.cache_name,
+                        ce.os,
+                        ce.arch,
+                        ce.toolchain,
+                        ce.tree_id,
+                        ce.baseline_mtime,
+                        ce.bytes as i64,
+                        ce.created_at,
+                        ce.last_used_at
+                    ],
+                )?;
+                Ok(())
+            })?;
+            saved_caches.push(CacheEntryRecord {
+                commit_oid: ce.commit_oid,
+                cache_name: ce.cache_name,
+                os: ce.os,
+                arch: ce.arch,
+                toolchain: ce.toolchain,
+                tree_id: tid,
+                baseline_mtime: ce.baseline_mtime,
+                bytes: ce.bytes,
+                created_at: ce.created_at,
+                last_used_at: ce.last_used_at,
+            });
+        }
+    }
+
+    Ok(RunResult {
+        commit_oid: commit_oid.to_string(),
+        exit_code: resp.exit_code,
+        stdout: resp.stdout,
+        stderr: resp.stderr,
+        duration_ms: resp.duration_ms,
+        runner_peer: resp.runner_peer_id,
+        workspace_path: None,
+        check_attachment_id,
+        saved_caches,
+    })
+}
+
+/// Build the `RemoteRunHandler` callback injected into `layr-net`'s `PeerServer`
+/// so any `layr peer serve` node handles `layr run --on <peer>` requests!
+pub fn build_remote_run_handler(home: PathBuf) -> RemoteRunHandler {
+    Arc::new(move |req: RemoteRunRequest| -> Result<RemoteRunResponse> {
+        let repo = Repo::open(&home, &req.project)
+            .or_else(|_| Repo::init(&home, &req.project))?;
+        let spec = RunSpec {
+            rev: req.commit_oid.clone(),
+            line_context: None,
+            command: req.command.clone(),
+            check_name: req.check_name.clone(),
+            on_peer: None,
+            save_caches: req.save_caches,
+            keep_workspace: false,
+            env: req.env.clone(),
+        };
+        let res = run_local(&repo, &req.commit_oid, &spec)?;
+        let check_attachment = if let Some(ref att_id) = res.check_attachment_id {
+            repo.db.read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at
+                     FROM attachments WHERE id = ?1",
+                )?;
+                let mut rows = stmt.query(params![att_id])?;
+                if let Some(r) = rows.next()? {
+                    let bs: String = r.get(7)?;
+                    Ok(Some(layr_net::AttachmentRecord {
+                        id: r.get(0)?,
+                        target_kind: r.get(1)?,
+                        target_id: r.get(2)?,
+                        kind: r.get(3)?,
+                        author_peer: r.get(4)?,
+                        signature: r.get(5)?,
+                        payload_json: r.get(6)?,
+                        blobs: serde_json::from_str(&bs).unwrap_or_default(),
+                        created_at: r.get(8)?,
+                    }))
+                } else {
+                    Ok(None)
+                }
+            })?
+        } else {
+            None
+        };
+        let updated_caches = res
+            .saved_caches
+            .into_iter()
+            .map(|c| layr_net::CacheEntryRecord {
+                commit_oid: c.commit_oid,
+                cache_name: c.cache_name,
+                os: c.os,
+                arch: c.arch,
+                toolchain: c.toolchain,
+                tree_id: c.tree_id.to_hex(),
+                baseline_mtime: c.baseline_mtime,
+                bytes: c.bytes,
+                created_at: c.created_at,
+                last_used_at: c.last_used_at,
+            })
+            .collect();
+        Ok(RemoteRunResponse {
+            exit_code: res.exit_code,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            duration_ms: res.duration_ms,
+            runner_peer_id: res.runner_peer,
+            check_attachment,
+            updated_caches,
+        })
+    })
+}
+
+/// Thin binary-search `bisect` driver built directly on top of `Workspace::run` (ADR-0007).
+pub fn bisect(
+    repo: &Repo,
+    good_rev: &str,
+    bad_rev: &str,
+    command: Vec<String>,
+    on_peer: Option<String>,
+) -> Result<BisectResult> {
+    let good_oid = repo
+        .resolve_single_rev(None, "main", good_rev)?
+        .ok_or_else(|| anyhow!("cannot resolve good rev '{good_rev}'"))?;
+    let bad_oid = repo
+        .resolve_single_rev(None, "main", bad_rev)?
+        .ok_or_else(|| anyhow!("cannot resolve bad rev '{bad_rev}'"))?;
+
+    // Collect first-parent chain from good..bad (oldest -> newest)
+    let mut chain = Vec::new();
+    let mut cur = Some(bad_oid.clone());
+    while let Some(oid) = cur {
+        chain.push(oid.clone());
+        if oid == good_oid {
+            break;
+        }
+        cur = repo.get_commit(&oid)?.and_then(|c| c.parents.into_iter().next());
+    }
+    chain.reverse();
+    if chain.first().map(|s| s.as_str()) != Some(good_oid.as_str()) {
+        bail!("good rev '{good_rev}' is not a first-parent ancestor of bad rev '{bad_rev}'");
+    }
+
+    let mut lo = 0usize;
+    let mut hi = chain.len() - 1;
+    let mut tested = Vec::new();
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        let oid = chain[mid].clone();
+        let res = run_workspace(
+            repo,
+            RunSpec {
+                rev: oid.clone(),
+                command: command.clone(),
+                on_peer: on_peer.clone(),
+                ..Default::default()
+            },
+        )?;
+        tested.push((oid, res.exit_code));
+        if res.exit_code == 0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(BisectResult { first_bad_oid: chain[hi].clone(), steps: tested.len(), tested })
+}
+
+/// Drain the automated merge queue: for each `Queued` `Change`, rebase onto target ref,
+/// run all required `protect` checks via `Workspace::run`, verify gate, and advance
+/// `target_ref` atomically WITH newly built warm caches (ADR-0006, ADR-0007).
+pub fn drain_merge_queue(repo: &Repo) -> Result<Vec<QueueDrainOutcome>> {
+    let queued = list_changes(repo, Some(ChangeStatus::Queued))?;
+    let mut outcomes = Vec::new();
+
+    for ch in queued {
+        let tmp_line_name = format!("_queue-{}", &uuid::Uuid::now_v7().simple().to_string()[..10]);
+        let target_head = repo.get_ref("main", &ch.target_ref)?.map(|r| r.target_oid);
+
+        // Create ephemeral line at change head, rebase onto target head if needed
+        let _line = repo.line_new(&tmp_line_name, Some(&ch.head_oid), None)?;
+        let candidate_oid = if let Some(ref th) = target_head {
+            let rb = repo.rebase(&tmp_line_name, th)?;
+            if rb.has_conflicts {
+                let _ = repo.line_delete(&tmp_line_name, true);
+                set_change_status(repo, &ch.id, ChangeStatus::Open, None)?;
+                outcomes.push(QueueDrainOutcome {
+                    change_id: ch.id,
+                    merged: false,
+                    result_oid: None,
+                    warm_caches_attached: 0,
+                    reason: format!("rebase conflict in {:?}", rb.conflicted_paths),
+                });
+                continue;
+            }
+            rb.commit_oid
+        } else {
+            ch.head_oid.clone()
+        };
+
+        // Run all required checks from `protections` via `Workspace::run` (capturing warm caches!)
+        let mut collected_caches: Vec<WarmCacheAttach> = Vec::new();
+        let mut failed_check: Option<String> = None;
+        if let Some(prot) = repo.get_protection(&ch.target_ref)? {
+            for req_check in &prot.checks {
+                let res = run_workspace(
+                    repo,
+                    RunSpec {
+                        rev: candidate_oid.clone(),
+                        line_context: Some(tmp_line_name.clone()),
+                        check_name: Some(req_check.clone()),
+                        save_caches: true,
+                        ..Default::default()
+                    },
+                )?;
+                if res.exit_code != 0 {
+                    failed_check = Some(format!("check '{req_check}' exited {}", res.exit_code));
+                    break;
+                }
+                for sc in res.saved_caches {
+                    collected_caches.push(WarmCacheAttach {
+                        cache_name: sc.cache_name,
+                        os: sc.os,
+                        arch: sc.arch,
+                        toolchain: sc.toolchain,
+                        tree_id: sc.tree_id,
+                        baseline_mtime: sc.baseline_mtime,
+                        bytes: sc.bytes,
+                    });
+                }
+            }
+        }
+        let _ = repo.line_delete(&tmp_line_name, true);
+
+        if let Some(reason) = failed_check {
+            set_change_status(repo, &ch.id, ChangeStatus::Open, None)?;
+            outcomes.push(QueueDrainOutcome {
+                change_id: ch.id,
+                merged: false,
+                result_oid: Some(candidate_oid),
+                warm_caches_attached: 0,
+                reason,
+            });
+            continue;
+        }
+
+        let missing = check_merge_gate(repo, &ch.target_ref, &candidate_oid, Some(&ch.id))?;
+        if !missing.is_empty() {
+            outcomes.push(QueueDrainOutcome {
+                change_id: ch.id,
+                merged: false,
+                result_oid: Some(candidate_oid),
+                warm_caches_attached: 0,
+                reason: format!("gate unsatisfied: {}", missing.join(", ")),
+            });
+            continue;
+        }
+
+        let merged_commit = repo
+            .get_commit(&candidate_oid)?
+            .ok_or_else(|| anyhow!("missing candidate commit {candidate_oid}"))?;
+        let count = collected_caches.len();
+        atomic_merge_with_warm_cache(repo, &ch, &merged_commit, &collected_caches)?;
+        outcomes.push(QueueDrainOutcome {
+            change_id: ch.id,
+            merged: true,
+            result_oid: Some(candidate_oid),
+            warm_caches_attached: count,
+            reason: "merged atomically with warm caches".to_string(),
+        });
+    }
+    Ok(outcomes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use layr_collab::{open_change, queue_change};
+    use layr_core::{CacheDecl, CheckDecl, CommitOptions};
+    use layr_net::{pair_with_peer, PeerPairState, PeerServer};
+
+    fn tmp_home(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("layr2-run-{}-{}", name, uuid::Uuid::now_v7().simple()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn bisect_and_merge_queue_atomic_warm_cache_end_to_end() {
+        let home = tmp_home("bisect-queue");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+
+        // Configure layr.toml with a cache and a check that writes a build artifact into target/
+        let mut rcfg = RepoConfig::default();
+        rcfg.caches.insert(
+            "target".into(),
+            CacheDecl { path: "target".into(), adapter: "none".into(), history: 3, limit_gb: 10 },
+        );
+        rcfg.checks.insert(
+            "fast".into(),
+            CheckDecl {
+                command: "mkdir -p target && grep -q 'OK' val.txt && echo built > target/artifact.o".into(),
+                save_caches: true,
+                peer: None,
+            },
+        );
+        rcfg.save(&main_dir).unwrap();
+
+        // Build 5 commits where commit #4 introduces a bug (for bisect!)
+        let mut oids = Vec::new();
+        for i in 1..=5 {
+            let body = if i < 4 { format!("OK {i}\n") } else { format!("BAD {i}\n") };
+            fs::write(main_dir.join("val.txt"), body).unwrap();
+            let c = repo.commit("main", CommitOptions { message: format!("c{i}"), ..Default::default() }).unwrap();
+            oids.push(c[0].oid.clone());
+        }
+
+        let b = bisect(&repo, &oids[0], &oids[4], vec!["sh".into(), "-c".into(), "grep -q '^OK' val.txt".into()], None).unwrap();
+        assert_eq!(b.first_bad_oid, oids[3], "bisect must pinpoint exact 4th commit");
+
+        // Now test merge queue with Atomic Merge-with-Warm-Cache!
+        repo.protect_ref("refs/heads/main", vec!["fast".into()], false).unwrap();
+        let fix = repo.line_new("fix-it", Some(&oids[4]), None).unwrap();
+        fs::write(Path::new(&fix.path).join("val.txt"), "OK fixed\n").unwrap();
+        let fix_c = repo.commit("fix-it", CommitOptions { message: "fix val".into(), ..Default::default() }).unwrap();
+        let ch = open_change(&repo, &fix_c[0].oid, "refs/heads/main", "Fix val.txt", "").unwrap();
+        queue_change(&repo, &ch.id).unwrap();
+
+        let drained = drain_merge_queue(&repo).unwrap();
+        assert_eq!(drained.len(), 1);
+        assert!(drained[0].merged, "reason: {}", drained[0].reason);
+        assert_eq!(drained[0].warm_caches_attached, 1);
+
+        // Verify main moved AND warm cache is attached to the new main head!
+        let new_main = repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid;
+        let plat = PlatformKey::for_adapter("none");
+        let warm = CacheManager::find_warm_cache(&repo, &new_main, "target", &plat).unwrap();
+        assert!(warm.is_some(), "main must carry the warm cache atomically on merge");
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn live_remote_run_on_peer_over_http2() {
+        let home_a = tmp_home("peer-a");
+        let home_b = tmp_home("peer-b");
+        let repo_a = Repo::init(&home_a, "demo").unwrap();
+        let _repo_b = Repo::init(&home_b, "demo").unwrap();
+        let main_dir = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
+        fs::write(main_dir.join("msg.txt"), "hello-from-studio-1\n").unwrap();
+        let c1 = repo_a.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pair_state = std::sync::Arc::new(PeerPairState::generate(600, vec![], None));
+        let code = pair_state.code().to_string();
+        let handler = build_remote_run_handler(home_b.clone());
+
+        let server = rt.block_on(async {
+            PeerServer::bind(home_b.clone(), "127.0.0.1:0", Some(pair_state), Some(handler))
+                .await
+                .unwrap()
+        });
+        let addr = server.local_addr();
+
+        // Pair peer A with peer B (1-command LAN pairing!)
+        let pair = pair_with_peer(&home_a, Some("demo"), &format!("http://{addr}"), &code, vec![]).unwrap();
+        let repo_a = Repo::open(&home_a, "demo").unwrap();
+
+        // Execute `layr run @ --on <peer> -- cat msg.txt`!
+        let res = run_workspace(
+            &repo_a,
+            RunSpec {
+                rev: c1[0].oid.clone(),
+                command: vec!["cat".into(), "msg.txt".into()],
+                check_name: Some("remote-smoke".into()),
+                on_peer: Some(pair.remote_name.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.stdout.trim(), "hello-from-studio-1");
+        assert!(res.check_attachment_id.is_some());
+
+        server.shutdown();
+        let _ = fs::remove_dir_all(&home_a);
+        let _ = fs::remove_dir_all(&home_b);
+    }
+}

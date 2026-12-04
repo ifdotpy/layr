@@ -1,0 +1,75 @@
+[workspace]
+exclude = ["vendor"]
+members = [
+  "crates/layr-objects",
+  "crates/layr-core",
+  "crates/layr-vfs-core",
+  "crates/layr-vfs-fuse",
+  "crates/layr-vfs-fskit",
+  "crates/layr-cache",
+  "crates/layr-net",
+  "crates/layr-collab",
+  "crates/layr-run",
+  "crates/layr-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "2.0.0-dev"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+layr-objects = { path = "crates/layr-objects" }
+layr-core = { path = "crates/layr-core" }
+layr-vfs-core = { path = "crates/layr-vfs-core" }
+layr-vfs-fuse = { path = "crates/layr-vfs-fuse" }
+layr-cache = { path = "crates/layr-cache" }
+layr-net = { path = "crates/layr-net" }
+layr-collab = { path = "crates/layr-collab" }
+layr-run = { path = "crates/layr-run" }
+
+anyhow = "1"
+base64 = "0.22"
+blake3 = "1"
+bytes = "1"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+globset = "0.4"
+hex = "0.4"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+ignore = "0.4"
+libc = "0.2"
+rand = "0.8"
+rayon = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "http2", "stream"] }
+rusqlite = { version = "0.41", default-features = false, features = ["bundled", "cache", "fallible_uint"] }
+rustix = { version = "1.1.6", features = ["fs", "net", "process", "thread", "event", "stdio", "pipe", "mount"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+similar = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "sync", "io-util", "process", "signal"] }
+toml = "0.8"
+uuid = { version = "1", features = ["v7"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zstd-safe = "7"
+
+[profile.dev]
+debug = 0
+incremental = true
+
+[profile.dev.package."*"]
+debug = 0
+opt-level = 1
+
+[profile.release]
+debug = 1

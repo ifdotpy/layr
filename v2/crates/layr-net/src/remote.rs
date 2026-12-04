@@ -1,0 +1,1245 @@
+//! Unified `Remote` transport and symmetric policy sync (`peer://`, `layr://`, `s3://`, `git://`)
+//! (ADR-0008).
+//!
+//! Every remote uses the exact same `sync_push` / `sync_pull` surface while honoring local
+//! machine-relative policies (`priority`, `caches = Auto | OnDemand | Never`, `layers`).
+//! `git://` remotes strictly admit `Layer("main")` ONLY and refuse/filter private layers.
+
+use crate::protocol::{
+    apply_project_meta_checked, block_on_net, build_http_client, read_project_meta_snapshot,
+    validate_raw_blob_frame, PeerClient, ProjectMetaSnapshot, ProjectPushRequest,
+};
+use anyhow::{anyhow, bail, Context, Result};
+use layr_core::{
+    git::git_push_public, CacheSyncPolicy, GlobalConfig, LayerVisibility, RemotePolicyConfig, Repo,
+};
+use layr_objects::{
+    decode_git_tree, EntryKind, GitObjKind, GitOid, ObjectId, ObjectPool, Tree,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Parsed transport for any Layr `Remote` URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteTransport {
+    /// Direct LAN/WAN Layr Peer (`peer://host:port` or `http://host:port`).
+    Peer { base_url: String },
+    /// Hosted `layr-cloud` using the exact same Layr v2 HTTP protocol (`layr://host[:port]`).
+    LayrCloud { base_url: String },
+    /// Zero-knowledge S3 / Garage / MinIO / local S3-mirror (`s3://bucket[/prefix]`, `s3+file:///dir`).
+    S3 {
+        bucket: String,
+        prefix: String,
+        endpoint: Option<String>,
+        local_dir: Option<PathBuf>,
+    },
+    /// Canonical Git remote (`git://`, `ssh://`, `git@`, `https://github.com/...`, `*.git`, local bare path).
+    /// Strictly admits `Layer("main")` ONLY and `caches = Never`.
+    Git { url: String },
+}
+
+impl RemoteTransport {
+    pub fn parse(raw_url: &str) -> Result<Self> {
+        let url = raw_url.trim();
+        if url.is_empty() {
+            bail!("remote URL must not be empty");
+        }
+
+        // 1. peer://
+        if let Some(rest) = url.strip_prefix("peer://") {
+            let clean = rest.trim_end_matches('/');
+            let base_url = if clean.starts_with("http://") || clean.starts_with("https://") {
+                clean.to_string()
+            } else {
+                format!("http://{clean}")
+            };
+            return Ok(Self::Peer { base_url });
+        }
+
+        // 2. layr:// or layr+http://
+        if let Some(rest) = url.strip_prefix("layr+http://") {
+            return Ok(Self::LayrCloud {
+                base_url: format!("http://{}", rest.trim_end_matches('/')),
+            });
+        }
+        if let Some(rest) = url.strip_prefix("layr://") {
+            let clean = rest.trim_end_matches('/');
+            let base_url = if clean.starts_with("http://") || clean.starts_with("https://") {
+                clean.to_string()
+            } else if clean.starts_with("127.0.0.1") || clean.starts_with("localhost") {
+                format!("http://{clean}")
+            } else {
+                format!("https://{clean}")
+            };
+            return Ok(Self::LayrCloud { base_url });
+        }
+
+        // 3. s3+file:///abs/path or s3://bucket[/prefix][?endpoint=...]
+        if let Some(rest) = url.strip_prefix("s3+file://") {
+            let p = PathBuf::from(rest);
+            return Ok(Self::S3 {
+                bucket: p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "local".to_string()),
+                prefix: String::new(),
+                endpoint: None,
+                local_dir: Some(p),
+            });
+        }
+        if let Some(rest) = url.strip_prefix("s3://") {
+            let (path_part, query_part) = match rest.split_once('?') {
+                Some((p, q)) => (p, Some(q)),
+                None => (rest, None),
+            };
+            let trimmed = path_part.trim_start_matches('/').trim_end_matches('/');
+            let (bucket, prefix) = match trimmed.split_once('/') {
+                Some((b, p)) => (b.to_string(), p.trim_matches('/').to_string()),
+                None => (trimmed.to_string(), String::new()),
+            };
+            if bucket.is_empty() {
+                bail!("invalid s3:// URL '{url}': missing bucket name");
+            }
+            let mut endpoint = std::env::var("LAYR_S3_ENDPOINT").ok().filter(|s| !s.is_empty());
+            let mut local_dir = std::env::var("LAYR_S3_LOCAL_DIR")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            if let Some(q) = query_part {
+                for pair in q.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        if k == "endpoint" && !v.is_empty() {
+                            endpoint = Some(v.to_string());
+                        } else if k == "local_dir" && !v.is_empty() {
+                            local_dir = Some(PathBuf::from(v));
+                        }
+                    }
+                }
+            }
+            return Ok(Self::S3 {
+                bucket,
+                prefix,
+                endpoint,
+                local_dir,
+            });
+        }
+
+        // 4. Explicit Git schemes and SCP-like SSH syntax
+        if url.starts_with("git://")
+            || url.starts_with("ssh://")
+            || url.starts_with("git@")
+            || url.starts_with("file://")
+        {
+            return Ok(Self::Git {
+                url: url.to_string(),
+            });
+        }
+
+        // 5. HTTP / HTTPS: distinguish known Git hosts & *.git from Layr Peer endpoints
+        if url.starts_with("http://") || url.starts_with("https://") {
+            if is_git_http_url(url) {
+                return Ok(Self::Git {
+                    url: url.to_string(),
+                });
+            }
+            return Ok(Self::Peer {
+                base_url: url.trim_end_matches('/').to_string(),
+            });
+        }
+
+        // 6. Local bare Git path (e.g., `/tmp/bare.git`, `./repo.git`, existing dir)
+        if url.starts_with('/')
+            || url.starts_with("./")
+            || url.starts_with("../")
+            || url.ends_with(".git")
+            || Path::new(url).exists()
+        {
+            return Ok(Self::Git {
+                url: url.to_string(),
+            });
+        }
+
+        bail!("unrecognized remote URL scheme: '{url}'");
+    }
+
+    pub fn is_git(&self) -> bool {
+        matches!(self, Self::Git { .. })
+    }
+}
+
+fn is_git_http_url(url: &str) -> bool {
+    let without_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let host = without_scheme
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .last()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let path_only = without_scheme
+        .split('?')
+        .next()
+        .unwrap_or(without_scheme);
+    if path_only.ends_with(".git") {
+        return true;
+    }
+    matches!(
+        host.as_str(),
+        "github.com" | "www.github.com" | "gitlab.com" | "bitbucket.org" | "codeberg.org"
+    )
+}
+
+/// Summary returned by `sync_push` / `sync_pull`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SyncReport {
+    pub remote: String,
+    pub transport: String,
+    pub transferred_blobs: usize,
+    pub transferred_git: usize,
+    pub skipped_existing_objects: usize,
+    pub synced_commits: usize,
+    pub synced_refs: usize,
+    pub synced_caches: usize,
+    pub filtered_layers: Vec<String>,
+}
+
+// =============================================================================
+// Zero-Knowledge S3 Adapter (Local mirror / HTTP S3 endpoint / AWS CLI)
+// =============================================================================
+
+/// Adapter for `s3://bucket/prefix` (local filesystem mirror, HTTP Garage/MinIO, or AWS CLI).
+/// Stores raw content-addressed frames (`objects/blobs/<xx>/<id>`, `objects/git/<xx>/<oid>`)
+/// and per-project metadata (`projects/<project>/meta.json`) without ever needing decryption keys.
+#[derive(Clone, Debug)]
+pub struct S3Store {
+    pub bucket: String,
+    pub prefix: String,
+    pub endpoint: Option<String>,
+    pub local_dir: Option<PathBuf>,
+    pub auth_token: Option<String>,
+}
+
+impl S3Store {
+    pub fn from_transport(
+        transport: &RemoteTransport,
+        auth_token: Option<String>,
+    ) -> Result<Self> {
+        match transport {
+            RemoteTransport::S3 {
+                bucket,
+                prefix,
+                endpoint,
+                local_dir,
+            } => Ok(Self {
+                bucket: bucket.clone(),
+                prefix: prefix.clone(),
+                endpoint: endpoint.clone(),
+                local_dir: local_dir.clone(),
+                auth_token,
+            }),
+            _ => bail!("expected S3 transport"),
+        }
+    }
+
+    fn key(&self, rel: &str) -> String {
+        let rel = rel.trim_start_matches('/');
+        if self.prefix.is_empty() {
+            rel.to_string()
+        } else {
+            format!("{}/{}", self.prefix.trim_matches('/'), rel)
+        }
+    }
+
+    fn local_path(&self, rel: &str) -> Option<PathBuf> {
+        let dir = self.local_dir.as_ref()?;
+        let base = if dir.file_name().map(|n| n.to_string_lossy() == self.bucket).unwrap_or(false) {
+            dir.clone()
+        } else {
+            dir.join(&self.bucket)
+        };
+        Some(base.join(self.key(rel)))
+    }
+
+    fn http_url(&self, rel: &str) -> Option<String> {
+        let ep = self.endpoint.as_ref()?;
+        Some(format!(
+            "{}/{}/{}",
+            ep.trim_end_matches('/'),
+            self.bucket,
+            self.key(rel)
+        ))
+    }
+
+    fn s3_uri(&self, rel: &str) -> String {
+        format!("s3://{}/{}", self.bucket, self.key(rel))
+    }
+
+    pub fn has_key(&self, rel: &str) -> Result<bool> {
+        if let Some(p) = self.local_path(rel) {
+            return Ok(p.is_file());
+        }
+        if let Some(url) = self.http_url(rel) {
+            let token = self.auth_token.clone();
+            return block_on_net(async move {
+                let client = build_http_client()?;
+                let mut req = client.head(&url);
+                if let Some(t) = token {
+                    req = req.bearer_auth(t);
+                }
+                let resp = req.send().await?;
+                Ok(resp.status().is_success())
+            });
+        }
+        let status = Command::new("aws")
+            .args([
+                "s3api",
+                "head-object",
+                "--bucket",
+                &self.bucket,
+                "--key",
+                &self.key(rel),
+            ])
+            .output()
+            .context("invoke aws s3api head-object")?;
+        Ok(status.status.success())
+    }
+
+    pub fn get_bytes(&self, rel: &str) -> Result<Option<Vec<u8>>> {
+        if let Some(p) = self.local_path(rel) {
+            if !p.is_file() {
+                return Ok(None);
+            }
+            return Ok(Some(fs::read(&p)?));
+        }
+        if let Some(url) = self.http_url(rel) {
+            let token = self.auth_token.clone();
+            return block_on_net(async move {
+                let client = build_http_client()?;
+                let mut req = client.get(&url);
+                if let Some(t) = token {
+                    req = req.bearer_auth(t);
+                }
+                let resp = req.send().await?;
+                if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    return Ok(None);
+                }
+                if !resp.status().is_success() {
+                    bail!("S3 GET {url} failed ({})", resp.status());
+                }
+                Ok(Some(resp.bytes().await?.to_vec()))
+            });
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "layr2-s3-get-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let out = Command::new("aws")
+            .args(["s3", "cp", "--only-show-errors", &self.s3_uri(rel)])
+            .arg(&tmp)
+            .output()
+            .context("invoke aws s3 cp (get)")?;
+        if !out.status.success() {
+            let _ = fs::remove_file(&tmp);
+            return Ok(None);
+        }
+        let bytes = fs::read(&tmp)?;
+        let _ = fs::remove_file(&tmp);
+        Ok(Some(bytes))
+    }
+
+    pub fn put_bytes(&self, rel: &str, bytes: &[u8]) -> Result<()> {
+        if let Some(p) = self.local_path(rel) {
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let tmp = p.with_extension(format!("tmp.{}.{}", std::process::id(), rand::random::<u32>()));
+            fs::write(&tmp, bytes)?;
+            fs::rename(&tmp, &p)?;
+            return Ok(());
+        }
+        if let Some(url) = self.http_url(rel) {
+            let token = self.auth_token.clone();
+            let body = bytes.to_vec();
+            return block_on_net(async move {
+                let client = build_http_client()?;
+                let mut req = client
+                    .put(&url)
+                    .header("content-type", "application/octet-stream")
+                    .body(body);
+                if let Some(t) = token {
+                    req = req.bearer_auth(t);
+                }
+                let resp = req.send().await?;
+                if !resp.status().is_success() {
+                    bail!("S3 PUT {url} failed ({})", resp.status());
+                }
+                Ok(())
+            });
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "layr2-s3-put-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        fs::write(&tmp, bytes)?;
+        let out = Command::new("aws")
+            .args(["s3", "cp", "--only-show-errors"])
+            .arg(&tmp)
+            .arg(self.s3_uri(rel))
+            .output()
+            .context("invoke aws s3 cp (put)")?;
+        let _ = fs::remove_file(&tmp);
+        if !out.status.success() {
+            bail!(
+                "aws s3 cp failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
+    pub fn has_blob(&self, id: &ObjectId) -> Result<bool> {
+        self.has_key(&format!("objects/blobs/{}/{}", id.bucket(), id.to_hex()))
+    }
+
+    pub fn get_blob(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> {
+        self.get_bytes(&format!("objects/blobs/{}/{}", id.bucket(), id.to_hex()))
+    }
+
+    pub fn put_blob(&self, id: &ObjectId, frame: &[u8]) -> Result<()> {
+        self.put_bytes(
+            &format!("objects/blobs/{}/{}", id.bucket(), id.to_hex()),
+            frame,
+        )
+    }
+
+    pub fn has_git(&self, oid: &GitOid) -> Result<bool> {
+        self.has_key(&format!("objects/git/{}/{}", oid.bucket(), oid.to_hex()))
+    }
+
+    pub fn get_git(&self, oid: &GitOid) -> Result<Option<Vec<u8>>> {
+        self.get_bytes(&format!("objects/git/{}/{}", oid.bucket(), oid.to_hex()))
+    }
+
+    pub fn put_git(&self, oid: &GitOid, raw: &[u8]) -> Result<()> {
+        self.put_bytes(
+            &format!("objects/git/{}/{}", oid.bucket(), oid.to_hex()),
+            raw,
+        )
+    }
+
+    pub fn get_project_meta(&self, project: &str) -> Result<Option<ProjectMetaSnapshot>> {
+        let Some(bytes) = self.get_bytes(&format!("projects/{project}/meta.json"))? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    pub fn put_project_meta(&self, project: &str, snap: &ProjectMetaSnapshot) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(snap)?;
+        self.put_bytes(&format!("projects/{project}/meta.json"), &bytes)
+    }
+}
+
+// =============================================================================
+// Unified `sync_push` / `sync_pull`
+// =============================================================================
+
+fn resolve_remote_policy(repo: &Repo, remote_name: &str) -> Result<(GlobalConfig, RemotePolicyConfig)> {
+    // Reload global config from disk so newly paired/configured remotes are immediately visible.
+    let cfg = GlobalConfig::load_or_init(&repo.home).unwrap_or_else(|_| repo.global_cfg.clone());
+    if let Some(p) = cfg.remotes.get(remote_name) {
+        return Ok((cfg.clone(), p.clone()));
+    }
+    if let Some(p) = repo.global_cfg.remotes.get(remote_name) {
+        return Ok((repo.global_cfg.clone(), p.clone()));
+    }
+    bail!("remote '{remote_name}' is not configured in ~/.layr/config.toml");
+}
+
+fn effective_include_caches(
+    transport: &RemoteTransport,
+    policy: &RemotePolicyConfig,
+    override_opt: Option<bool>,
+) -> bool {
+    if transport.is_git() {
+        // ADR-0008: git:// remotes are strictly caches = Never.
+        return false;
+    }
+    match override_opt {
+        Some(v) => v,
+        None => policy.caches == CacheSyncPolicy::Auto,
+    }
+}
+
+/// Push local commits, refs, objects, and (per policy) warm caches to a configured remote.
+///
+/// Honors `policy.layers` and `policy.caches` (`Auto | OnDemand | Never`).
+/// For `git://` remotes, strictly pushes `Layer("main")` ONLY and filters out all private layers.
+pub fn sync_push(
+    repo: &Repo,
+    remote_name: &str,
+    include_caches_override: Option<bool>,
+) -> Result<SyncReport> {
+    sync_push_layers(repo, remote_name, None, include_caches_override)
+}
+
+/// Push specific layers (or policy-default layers when `explicit_layers` is `None`) to a remote.
+///
+/// If `explicit_layers` requests a non-`"main"` layer on a `git://` remote, this returns an
+/// explicit zero-leak error.
+pub fn sync_push_layers(
+    repo: &Repo,
+    remote_name: &str,
+    explicit_layers: Option<&[String]>,
+    include_caches_override: Option<bool>,
+) -> Result<SyncReport> {
+    let (cfg, policy) = resolve_remote_policy(repo, remote_name)?;
+    let transport = RemoteTransport::parse(&policy.url)?;
+    let include_caches = effective_include_caches(&transport, &policy, include_caches_override);
+
+    match &transport {
+        RemoteTransport::Git { url } => {
+            if let Some(req_layers) = explicit_layers {
+                for l in req_layers {
+                    if l != "main" {
+                        bail!(
+                            "zero-leak violation: git remote '{remote_name}' strictly admits Layer(\"main\") only (refused layer '{l}')"
+                        );
+                    }
+                }
+            }
+            // Record any non-main layers present locally or in policy as strictly filtered out.
+            let mut filtered: BTreeSet<String> = BTreeSet::new();
+            for l in &policy.layers {
+                if l != "main" {
+                    filtered.insert(l.clone());
+                }
+            }
+            for l in repo.list_layers()? {
+                if l.name != "main" || l.visibility == LayerVisibility::Private {
+                    filtered.insert(l.name);
+                }
+            }
+
+            let main_refs = repo.list_refs(Some("main"), None)?;
+            let mut pushed_refs = 0usize;
+            for r in &main_refs {
+                // Only push standard Git branch & tag refs to Git remotes.
+                if !r.name.starts_with("refs/heads/") && !r.name.starts_with("refs/tags/") {
+                    continue;
+                }
+                let oid = GitOid::from_hex(&r.target_oid)?;
+                git_push_public(&repo.pool, url, &oid, &r.name)?;
+                pushed_refs += 1;
+            }
+            let main_commits = repo
+                .db
+                .read(|conn| {
+                    let c: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM commits WHERE layer = 'main'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    Ok(c.max(0) as usize)
+                })
+                .unwrap_or(0);
+
+            Ok(SyncReport {
+                remote: remote_name.to_string(),
+                transport: "git".to_string(),
+                transferred_blobs: 0,
+                transferred_git: 0,
+                skipped_existing_objects: 0,
+                synced_commits: main_commits,
+                synced_refs: pushed_refs,
+                synced_caches: 0,
+                filtered_layers: filtered.into_iter().collect(),
+            })
+        }
+        RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
+            let allowed_layers = compute_allowed_layers(&policy, explicit_layers);
+            let snapshot = read_project_meta_snapshot(repo, Some(&allowed_layers), include_caches)?;
+            let (blobs, git_oids, private_blobs) = collect_push_objects(repo, &snapshot, include_caches)?;
+
+            let client = PeerClient::new(base_url.clone(), cfg.peer)?;
+            let blob_vec: Vec<ObjectId> = blobs.iter().copied().collect();
+            let git_vec: Vec<GitOid> = git_oids.iter().copied().collect();
+
+            // Delta transfer: ask server which objects it already holds!
+            let has = client.has_objects_blocking(&blob_vec, &git_vec)?;
+            let skipped = has.have_blobs.len() + has.have_git.len();
+
+            let mut pushed_blobs = 0usize;
+            for id_hex in &has.missing_blobs {
+                let id = ObjectId::from_hex(id_hex)?;
+                if repo.pool.has_blob(&id) {
+                    let frame = repo.pool.get_blob_raw_frame(&id)?;
+                    client.put_blob_blocking(&id, &frame, private_blobs.contains(&id))?;
+                    pushed_blobs += 1;
+                }
+            }
+
+            let mut pushed_git = 0usize;
+            for oid_hex in &has.missing_git {
+                let oid = GitOid::from_hex(oid_hex)?;
+                if repo.pool.has_git(&oid) {
+                    let raw = repo.pool.get_git_raw(&oid)?;
+                    client.put_git_blocking(&oid, &raw)?;
+                    pushed_git += 1;
+                }
+            }
+
+            let push_req = ProjectPushRequest {
+                layers: snapshot.layers,
+                refs: snapshot.refs,
+                commits: snapshot.commits,
+                cache_entries: snapshot.cache_entries,
+                changes: snapshot.changes,
+                attachments: snapshot.attachments,
+            };
+            let push_resp = client.push_project_meta_blocking(&repo.project, &push_req)?;
+
+            let all_local_layers: Vec<String> =
+                repo.list_layers()?.into_iter().map(|l| l.name).collect();
+            let filtered_layers: Vec<String> = all_local_layers
+                .into_iter()
+                .filter(|l| !allowed_layers.contains("*") && !allowed_layers.contains(l))
+                .collect();
+
+            Ok(SyncReport {
+                remote: remote_name.to_string(),
+                transport: if matches!(transport, RemoteTransport::LayrCloud { .. }) {
+                    "layr".to_string()
+                } else {
+                    "peer".to_string()
+                },
+                transferred_blobs: pushed_blobs,
+                transferred_git: pushed_git,
+                skipped_existing_objects: skipped,
+                synced_commits: push_resp.accepted_commits,
+                synced_refs: push_resp.accepted_refs,
+                synced_caches: push_resp.accepted_caches,
+                filtered_layers,
+            })
+        }
+        RemoteTransport::S3 { .. } => {
+            let s3 = S3Store::from_transport(&transport, policy.auth_token.clone())?;
+            let allowed_layers = compute_allowed_layers(&policy, explicit_layers);
+            let snapshot = read_project_meta_snapshot(repo, Some(&allowed_layers), include_caches)?;
+            let (blobs, git_oids, _private_blobs) = collect_push_objects(repo, &snapshot, include_caches)?;
+
+            let mut pushed_blobs = 0usize;
+            let mut pushed_git = 0usize;
+            let mut skipped = 0usize;
+
+            for id in &blobs {
+                if s3.has_blob(id)? {
+                    skipped += 1;
+                } else if repo.pool.has_blob(id) {
+                    let frame = repo.pool.get_blob_raw_frame(id)?;
+                    s3.put_blob(id, &frame)?;
+                    pushed_blobs += 1;
+                }
+            }
+            for oid in &git_oids {
+                if s3.has_git(oid)? {
+                    skipped += 1;
+                } else if repo.pool.has_git(oid) {
+                    let raw = repo.pool.get_git_raw(oid)?;
+                    s3.put_git(oid, &raw)?;
+                    pushed_git += 1;
+                }
+            }
+
+            // Merge with any existing S3 metadata snapshot so we don't drop other peers' data.
+            let merged = match s3.get_project_meta(&repo.project)? {
+                Some(existing) => merge_meta_snapshots(existing, &snapshot),
+                None => snapshot.clone(),
+            };
+            s3.put_project_meta(&repo.project, &merged)?;
+
+            let all_local_layers: Vec<String> =
+                repo.list_layers()?.into_iter().map(|l| l.name).collect();
+            let filtered_layers: Vec<String> = all_local_layers
+                .into_iter()
+                .filter(|l| !allowed_layers.contains("*") && !allowed_layers.contains(l))
+                .collect();
+
+            Ok(SyncReport {
+                remote: remote_name.to_string(),
+                transport: "s3".to_string(),
+                transferred_blobs: pushed_blobs,
+                transferred_git: pushed_git,
+                skipped_existing_objects: skipped,
+                synced_commits: snapshot.commits.len(),
+                synced_refs: snapshot.refs.len(),
+                synced_caches: snapshot.cache_entries.len(),
+                filtered_layers,
+            })
+        }
+    }
+}
+
+/// Pull commits, refs, objects, and (per policy) warm caches from a configured remote.
+///
+/// Honors `policy.layers` and `policy.caches`:
+/// - `Auto`: pulls cache metadata AND eagerly downloads cache tree objects.
+/// - `OnDemand`: pulls cache metadata (so `ReadThroughCascade` can fetch on demand) without
+///   eagerly downloading cache blobs unless `include_caches_override == Some(true)`.
+/// - `Never`: skips caches completely (always enforced for `git://`).
+pub fn sync_pull(
+    repo: &Repo,
+    remote_name: &str,
+    include_caches_override: Option<bool>,
+) -> Result<SyncReport> {
+    let (cfg, policy) = resolve_remote_policy(repo, remote_name)?;
+    let transport = RemoteTransport::parse(&policy.url)?;
+
+    let fetch_cache_meta = if transport.is_git() {
+        false
+    } else {
+        match include_caches_override {
+            Some(v) => v,
+            None => policy.caches != CacheSyncPolicy::Never,
+        }
+    };
+    let eager_cache_blobs = effective_include_caches(&transport, &policy, include_caches_override);
+
+    match &transport {
+        RemoteTransport::Git { url } => {
+            let tip = repo.fetch_from_git_remote(url, "main")?;
+            let filtered: Vec<String> = policy
+                .layers
+                .iter()
+                .filter(|l| l.as_str() != "main")
+                .cloned()
+                .collect();
+            Ok(SyncReport {
+                remote: remote_name.to_string(),
+                transport: "git".to_string(),
+                transferred_blobs: 0,
+                transferred_git: 1,
+                skipped_existing_objects: 0,
+                synced_commits: 1,
+                synced_refs: 1,
+                synced_caches: 0,
+                filtered_layers: filtered,
+            })
+            .map(|mut r| {
+                let _ = tip;
+                r.synced_refs = 1;
+                r
+            })
+        }
+        RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
+            let allowed_layers = compute_allowed_layers(&policy, None);
+            let layers_vec: Vec<String> = allowed_layers.iter().cloned().collect();
+            let client = PeerClient::new(base_url.clone(), cfg.peer)?;
+            let snap = client.get_project_meta_blocking(
+                &repo.project,
+                Some(&layers_vec),
+                fetch_cache_meta,
+            )?;
+
+            let filtered_snap = filter_snapshot_by_layers(&snap, &allowed_layers, fetch_cache_meta);
+
+            // First upsert layers so any newly wrapped private layer keys unlock BEFORE pulling blobs!
+            let layer_only = ProjectPushRequest {
+                layers: filtered_snap.layers.clone(),
+                ..Default::default()
+            };
+            apply_project_meta_checked(repo, &layer_only, None)
+                .map_err(|e| anyhow!("apply layers on pull: {}", e.message))?;
+
+            let (pulled_blobs, pulled_git, skipped) = pull_missing_objects(
+                repo,
+                &filtered_snap,
+                eager_cache_blobs,
+                |id| client.get_blob_blocking(id),
+                |oid| client.get_git_blocking(oid),
+            )?;
+
+            let full_req = ProjectPushRequest {
+                layers: filtered_snap.layers,
+                refs: filtered_snap.refs,
+                commits: filtered_snap.commits,
+                cache_entries: filtered_snap.cache_entries,
+                changes: filtered_snap.changes,
+                attachments: filtered_snap.attachments,
+            };
+            let applied = apply_project_meta_checked(repo, &full_req, None)
+                .map_err(|e| anyhow!("apply metadata on pull: {}", e.message))?;
+
+            Ok(SyncReport {
+                remote: remote_name.to_string(),
+                transport: if matches!(transport, RemoteTransport::LayrCloud { .. }) {
+                    "layr".to_string()
+                } else {
+                    "peer".to_string()
+                },
+                transferred_blobs: pulled_blobs,
+                transferred_git: pulled_git,
+                skipped_existing_objects: skipped,
+                synced_commits: applied.accepted_commits,
+                synced_refs: applied.accepted_refs,
+                synced_caches: applied.accepted_caches,
+                filtered_layers: Vec::new(),
+            })
+        }
+        RemoteTransport::S3 { .. } => {
+            let s3 = S3Store::from_transport(&transport, policy.auth_token.clone())?;
+            let Some(snap) = s3.get_project_meta(&repo.project)? else {
+                bail!(
+                    "project '{}' not found in S3 remote '{remote_name}'",
+                    repo.project
+                );
+            };
+            let allowed_layers = compute_allowed_layers(&policy, None);
+            let filtered_snap = filter_snapshot_by_layers(&snap, &allowed_layers, fetch_cache_meta);
+
+            let layer_only = ProjectPushRequest {
+                layers: filtered_snap.layers.clone(),
+                ..Default::default()
+            };
+            apply_project_meta_checked(repo, &layer_only, None)
+                .map_err(|e| anyhow!("apply layers on S3 pull: {}", e.message))?;
+
+            let (pulled_blobs, pulled_git, skipped) = pull_missing_objects(
+                repo,
+                &filtered_snap,
+                eager_cache_blobs,
+                |id| s3.get_blob(id),
+                |oid| s3.get_git(oid),
+            )?;
+
+            let full_req = ProjectPushRequest {
+                layers: filtered_snap.layers,
+                refs: filtered_snap.refs,
+                commits: filtered_snap.commits,
+                cache_entries: filtered_snap.cache_entries,
+                changes: filtered_snap.changes,
+                attachments: filtered_snap.attachments,
+            };
+            let applied = apply_project_meta_checked(repo, &full_req, None)
+                .map_err(|e| anyhow!("apply metadata on S3 pull: {}", e.message))?;
+
+            Ok(SyncReport {
+                remote: remote_name.to_string(),
+                transport: "s3".to_string(),
+                transferred_blobs: pulled_blobs,
+                transferred_git: pulled_git,
+                skipped_existing_objects: skipped,
+                synced_commits: applied.accepted_commits,
+                synced_refs: applied.accepted_refs,
+                synced_caches: applied.accepted_caches,
+                filtered_layers: Vec::new(),
+            })
+        }
+    }
+}
+
+// =============================================================================
+// Object Closure Collection & Pull Helpers
+// =============================================================================
+
+fn compute_allowed_layers(
+    policy: &RemotePolicyConfig,
+    explicit: Option<&[String]>,
+) -> BTreeSet<String> {
+    let mut allowed: BTreeSet<String> = if policy.layers.is_empty() {
+        ["main".to_string()].into_iter().collect()
+    } else {
+        policy.layers.iter().cloned().collect()
+    };
+    if let Some(req) = explicit {
+        let req_set: BTreeSet<String> = req.iter().cloned().collect();
+        if allowed.contains("*") {
+            allowed = req_set;
+        } else {
+            allowed = allowed.intersection(&req_set).cloned().collect();
+        }
+    }
+    allowed
+}
+
+fn filter_snapshot_by_layers(
+    snap: &ProjectMetaSnapshot,
+    allowed: &BTreeSet<String>,
+    include_caches: bool,
+) -> ProjectMetaSnapshot {
+    let allow_all = allowed.contains("*");
+    let ok = |l: &str| allow_all || allowed.contains(l);
+    ProjectMetaSnapshot {
+        project: snap.project.clone(),
+        layers: snap
+            .layers
+            .iter()
+            .filter(|l| ok(&l.name))
+            .cloned()
+            .collect(),
+        refs: snap.refs.iter().filter(|r| ok(&r.layer)).cloned().collect(),
+        commits: snap
+            .commits
+            .iter()
+            .filter(|c| ok(&c.layer))
+            .cloned()
+            .collect(),
+        cache_entries: if include_caches {
+            snap.cache_entries.clone()
+        } else {
+            Vec::new()
+        },
+        changes: snap.changes.clone(),
+        attachments: snap.attachments.clone(),
+    }
+}
+
+fn collect_push_objects(
+    repo: &Repo,
+    snapshot: &ProjectMetaSnapshot,
+    include_caches: bool,
+) -> Result<(BTreeSet<ObjectId>, BTreeSet<GitOid>, HashSet<ObjectId>)> {
+    let mut blobs = BTreeSet::new();
+    let mut git_oids = BTreeSet::new();
+    let mut private_blobs = HashSet::new();
+    let keys = repo.layer_keys().unwrap_or_default();
+
+    for c in &snapshot.commits {
+        if c.layer == "main" {
+            if let Ok(go) = GitOid::from_hex(&c.oid) {
+                git_oids.insert(go);
+            }
+            if let Ok(gt) = GitOid::from_hex(&c.tree_id) {
+                collect_git_tree_closure(&repo.pool, &gt, &mut git_oids);
+            }
+        } else {
+            if let Ok(co) = ObjectId::from_hex(&c.oid) {
+                expand_blob_into(&repo.pool, &co, &mut blobs, Some(&mut private_blobs));
+            }
+            if let Ok(to) = ObjectId::from_hex(&c.tree_id) {
+                expand_blob_into(&repo.pool, &to, &mut blobs, Some(&mut private_blobs));
+                if let Some(key) = keys.get(&c.layer) {
+                    if let Ok(raw) = repo.pool.get_private_object(key, &c.layer, "tree", &to) {
+                        if let Ok(tree) = Tree::decode(&raw) {
+                            for e in tree.entries.values() {
+                                if let Some(bid) = e.object_id {
+                                    expand_blob_into(
+                                        &repo.pool,
+                                        &bid,
+                                        &mut blobs,
+                                        Some(&mut private_blobs),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for att in &snapshot.attachments {
+        for b in &att.blobs {
+            if let Ok(id) = ObjectId::from_hex(b) {
+                expand_blob_into(&repo.pool, &id, &mut blobs, None);
+            }
+        }
+    }
+
+    if include_caches {
+        for ce in &snapshot.cache_entries {
+            if let Ok(tid) = ObjectId::from_hex(&ce.tree_id) {
+                collect_cache_tree_closure(&repo.pool, &tid, &mut blobs);
+            }
+        }
+    }
+
+    Ok((blobs, git_oids, private_blobs))
+}
+
+fn expand_blob_into(
+    pool: &ObjectPool,
+    id: &ObjectId,
+    out: &mut BTreeSet<ObjectId>,
+    mut priv_set: Option<&mut HashSet<ObjectId>>,
+) {
+    let mut closure = HashSet::new();
+    let _ = pool.collect_blob_closure(id, &mut closure);
+    for c in closure {
+        out.insert(c);
+        if let Some(ps) = priv_set.as_deref_mut() {
+            ps.insert(c);
+        }
+    }
+}
+
+fn collect_git_tree_closure(pool: &ObjectPool, oid: &GitOid, out: &mut BTreeSet<GitOid>) {
+    if !out.insert(*oid) {
+        return;
+    }
+    if let Ok((GitObjKind::Tree, raw)) = pool.get_git_object(oid) {
+        if let Ok(entries) = decode_git_tree(&raw) {
+            for e in entries {
+                if e.is_dir() {
+                    collect_git_tree_closure(pool, &e.oid, out);
+                } else {
+                    out.insert(e.oid);
+                }
+            }
+        }
+    }
+}
+
+fn collect_cache_tree_closure(pool: &ObjectPool, id: &ObjectId, out: &mut BTreeSet<ObjectId>) {
+    if out.contains(id) {
+        return;
+    }
+    expand_blob_into(pool, id, out, None);
+    if let Ok(raw) = pool.get_blob(id) {
+        if let Ok(tree) = Tree::decode(&raw) {
+            for e in tree.entries.values() {
+                if let Some(sub) = e.object_id {
+                    if e.kind == EntryKind::Dir {
+                        collect_cache_tree_closure(pool, &sub, out);
+                    } else {
+                        expand_blob_into(pool, &sub, out, None);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Pull all missing reachable Git & BLAKE3 objects for a `ProjectMetaSnapshot`.
+fn pull_missing_objects<FB, FG>(
+    repo: &Repo,
+    snap: &ProjectMetaSnapshot,
+    eager_cache_blobs: bool,
+    fetch_blob: FB,
+    fetch_git: FG,
+) -> Result<(usize, usize, usize)>
+where
+    FB: Fn(&ObjectId) -> Result<Option<Vec<u8>>>,
+    FG: Fn(&GitOid) -> Result<Option<Vec<u8>>>,
+{
+    let mut pulled_blobs = 0usize;
+    let mut pulled_git = 0usize;
+    let mut skipped = 0usize;
+
+    // 1. BFS over canonical Git objects (`main` commits -> trees -> subtrees & blobs).
+    let mut git_queue = VecDeque::new();
+    let mut git_seen = HashSet::new();
+    for c in &snap.commits {
+        if c.layer == "main" {
+            if let Ok(co) = GitOid::from_hex(&c.oid) {
+                if git_seen.insert(co) {
+                    git_queue.push_back(co);
+                }
+            }
+            if let Ok(to) = GitOid::from_hex(&c.tree_id) {
+                if git_seen.insert(to) {
+                    git_queue.push_back(to);
+                }
+            }
+        }
+    }
+    while let Some(oid) = git_queue.pop_front() {
+        if repo.pool.has_git(&oid) {
+            skipped += 1;
+        } else if let Some(raw) = fetch_git(&oid)? {
+            repo.pool.put_git_raw(&oid, &raw)?;
+            pulled_git += 1;
+        } else {
+            continue;
+        }
+        if let Ok((GitObjKind::Tree, raw)) = repo.pool.get_git_object(&oid) {
+            if let Ok(entries) = decode_git_tree(&raw) {
+                for e in entries {
+                    if git_seen.insert(e.oid) {
+                        git_queue.push_back(e.oid);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Pull private layer commits, trees, and (if key unlocked) private file blobs.
+    let keys = repo.layer_keys().unwrap_or_default();
+    let mut blob_seen = HashSet::new();
+    let mut ensure_blob = |id: ObjectId, is_private: bool| -> Result<()> {
+        let mut q = VecDeque::new();
+        if blob_seen.insert(id) {
+            q.push_back(id);
+        }
+        while let Some(cur) = q.pop_front() {
+            if repo.pool.has_blob(&cur) {
+                skipped += 1;
+            } else if let Some(frame) = fetch_blob(&cur)? {
+                validate_raw_blob_frame(&frame)?;
+                repo.pool.put_blob_raw_frame(&cur, &frame, is_private)?;
+                pulled_blobs += 1;
+            } else {
+                continue;
+            }
+            // If cur is a CHK1 manifest, queue all chunk IDs too!
+            let mut closure = HashSet::new();
+            let _ = repo.pool.collect_blob_closure(&cur, &mut closure);
+            for chunk in closure {
+                if blob_seen.insert(chunk) {
+                    q.push_back(chunk);
+                }
+            }
+        }
+        Ok(())
+    };
+
+    for c in &snap.commits {
+        if c.layer == "main" {
+            continue;
+        }
+        if let Ok(co) = ObjectId::from_hex(&c.oid) {
+            ensure_blob(co, true)?;
+        }
+        if let Ok(to) = ObjectId::from_hex(&c.tree_id) {
+            ensure_blob(to, true)?;
+            if let Some(key) = keys.get(&c.layer) {
+                if let Ok(raw) = repo.pool.get_private_object(key, &c.layer, "tree", &to) {
+                    if let Ok(tree) = Tree::decode(&raw) {
+                        for e in tree.entries.values() {
+                            if let Some(bid) = e.object_id {
+                                ensure_blob(bid, true)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Attachment blobs
+    for att in &snap.attachments {
+        for b in &att.blobs {
+            if let Ok(id) = ObjectId::from_hex(b) {
+                ensure_blob(id, false)?;
+            }
+        }
+    }
+
+    // 4. Warm cache trees (eager when policy = Auto or overridden)
+    if eager_cache_blobs {
+        let mut cache_trees = VecDeque::new();
+        let mut seen_trees = HashSet::new();
+        for ce in &snap.cache_entries {
+            if let Ok(tid) = ObjectId::from_hex(&ce.tree_id) {
+                if seen_trees.insert(tid) {
+                    cache_trees.push_back(tid);
+                }
+            }
+        }
+        while let Some(tid) = cache_trees.pop_front() {
+            ensure_blob(tid, false)?;
+            if let Ok(raw) = repo.pool.get_blob(&tid) {
+                if let Ok(tree) = Tree::decode(&raw) {
+                    for e in tree.entries.values() {
+                        if let Some(sub) = e.object_id {
+                            if e.kind == EntryKind::Dir {
+                                if seen_trees.insert(sub) {
+                                    cache_trees.push_back(sub);
+                                }
+                            } else {
+                                ensure_blob(sub, false)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((pulled_blobs, pulled_git, skipped))
+}
+
+fn merge_meta_snapshots(
+    mut base: ProjectMetaSnapshot,
+    incoming: &ProjectMetaSnapshot,
+) -> ProjectMetaSnapshot {
+    // Layers
+    for inc in &incoming.layers {
+        if let Some(ex) = base.layers.iter_mut().find(|l| l.name == inc.name) {
+            for wk in &inc.wrapped_keys {
+                ex.wrapped_keys.retain(|x| x.peer_id != wk.peer_id);
+                ex.wrapped_keys.push(wk.clone());
+            }
+            if !inc.paths.is_empty() {
+                ex.paths = inc.paths.clone();
+            }
+            if ex.key_id.is_none() {
+                ex.key_id = inc.key_id.clone();
+            }
+        } else {
+            base.layers.push(inc.clone());
+        }
+    }
+    // Commits
+    let mut commit_oids: HashSet<String> = base.commits.iter().map(|c| c.oid.clone()).collect();
+    for c in &incoming.commits {
+        if commit_oids.insert(c.oid.clone()) {
+            base.commits.push(c.clone());
+        }
+    }
+    // Refs
+    for r in &incoming.refs {
+        if let Some(ex) = base
+            .refs
+            .iter_mut()
+            .find(|x| x.layer == r.layer && x.name == r.name)
+        {
+            if !ex.immutable || ex.target_oid == r.target_oid {
+                *ex = r.clone();
+            }
+        } else {
+            base.refs.push(r.clone());
+        }
+    }
+    // Cache entries
+    for ce in &incoming.cache_entries {
+        if let Some(ex) = base.cache_entries.iter_mut().find(|x| {
+            x.commit_oid == ce.commit_oid
+                && x.cache_name == ce.cache_name
+                && x.os == ce.os
+                && x.arch == ce.arch
+                && x.toolchain == ce.toolchain
+        }) {
+            *ex = ce.clone();
+        } else {
+            base.cache_entries.push(ce.clone());
+        }
+    }
+    // Changes
+    for ch in &incoming.changes {
+        if let Some(ex) = base.changes.iter_mut().find(|x| x.id == ch.id) {
+            if ch.updated_at >= ex.updated_at {
+                *ex = ch.clone();
+            }
+        } else {
+            base.changes.push(ch.clone());
+        }
+    }
+    // Attachments
+    let mut att_ids: HashSet<String> = base.attachments.iter().map(|a| a.id.clone()).collect();
+    for a in &incoming.attachments {
+        if att_ids.insert(a.id.clone()) {
+            base.attachments.push(a.clone());
+        }
+    }
+    base
+}

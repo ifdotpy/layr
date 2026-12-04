@@ -1,0 +1,907 @@
+//! Build-system relocation and hygiene adapters (`CargoAdapter`, `NodeAdapter`, `NinjaAdapter`)
+//! per ADR-0006.
+//!
+//! Relocation runs on the native host filesystem directory `<project>/caches/<line>/<name>`
+//! after reflink materialization. If any adapter detects corrupted metadata or unsafe foreign
+//! state, it returns `Err`, allowing `CacheManager` to degrade cleanly to a cold empty directory
+//! with a single diagnostic rather than corrupting a build.
+
+use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Sidecar metadata stored inside content-addressed cache trees so relocation adapters
+/// know where the cache originated without mutating the SQLite schema.
+pub const CACHE_META_FILE: &str = ".layr-cache-meta.json";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CacheOriginMeta {
+    pub origin_root: Option<String>,
+    pub adapter: String,
+    pub baseline_mtime: i64,
+    #[serde(default)]
+    pub lockfile_hash: Option<String>,
+}
+
+impl CacheOriginMeta {
+    pub fn load(cache_dir: &Path) -> Result<Option<Self>> {
+        let p = cache_dir.join(CACHE_META_FILE);
+        if !p.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
+        let meta: Self =
+            serde_json::from_str(&raw).with_context(|| format!("parse {}", p.display()))?;
+        Ok(Some(meta))
+    }
+
+    pub fn save(&self, cache_dir: &Path) -> Result<()> {
+        let p = cache_dir.join(CACHE_META_FILE);
+        let bytes = serde_json::to_vec_pretty(self)?;
+        fs::write(&p, bytes).with_context(|| format!("write {}", p.display()))?;
+        Ok(())
+    }
+}
+
+/// Context passed to a `CacheAdapter` when materializing a warm cache into a line.
+#[derive(Clone, Debug)]
+pub struct RelocateContext {
+    /// Absolute path of the checkout where the cache was originally produced (if known).
+    pub old_root: Option<PathBuf>,
+    /// Absolute path of the destination line root.
+    pub new_root: PathBuf,
+    /// Absolute path of the native materialized cache directory (`<project>/caches/<line>/<name>`).
+    pub cache_dir: PathBuf,
+    /// Relative path inside the line (e.g. `"target"`, `"out"`, `"node_modules"`).
+    pub cache_rel_path: String,
+    /// Baseline mtime (unix seconds) recorded when the cache was saved.
+    pub baseline_mtime: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelocateReport {
+    pub rewritten_files: usize,
+    pub checked_files: usize,
+    pub baseline_mtime: Option<i64>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SweepReport {
+    pub removed_files: usize,
+    pub freed_bytes: u64,
+}
+
+/// Build-system-specific relocation and maintenance contract (ADR-0006).
+pub trait CacheAdapter: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    /// Validate and (where needed) relocate build metadata in `ctx.cache_dir`.
+    /// Returning `Err` signals `CacheManager` to fall back cleanly to a cold cache directory.
+    fn relocate(&self, ctx: &RelocateContext) -> Result<RelocateReport>;
+
+    /// Remove stale/orphaned artifacts inside `cache_dir` while preserving live units.
+    fn sweep(&self, _cache_dir: &Path) -> Result<SweepReport> {
+        Ok(SweepReport::default())
+    }
+}
+
+/// Resolve an adapter implementation by its `layr.toml` adapter name.
+pub fn adapter_for_name(name: &str) -> Box<dyn CacheAdapter> {
+    match name.to_ascii_lowercase().as_str() {
+        "cargo" | "rust" => Box::new(CargoAdapter),
+        "npm" | "pnpm" | "yarn" | "bun" | "node" => Box::new(NodeAdapter),
+        "ninja" | "gn" => Box::new(NinjaAdapter),
+        _ => Box::new(NoopAdapter),
+    }
+}
+
+// =============================================================================
+// CargoAdapter
+// =============================================================================
+
+/// Relocates Cargo `.d` dep-info files and `.fingerprint/*/*.json` files when a warm
+/// `target/` directory is materialized into a new line path, and sweeps stale units.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CargoAdapter;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CargoFileKind {
+    DepInfo,
+    FingerprintJson,
+}
+
+impl CacheAdapter for CargoAdapter {
+    fn name(&self) -> &'static str {
+        "cargo"
+    }
+
+    fn relocate(&self, ctx: &RelocateContext) -> Result<RelocateReport> {
+        if !ctx.cache_dir.is_dir() {
+            bail!("cargo cache dir does not exist: {}", ctx.cache_dir.display());
+        }
+
+        let origin_meta = CacheOriginMeta::load(&ctx.cache_dir)?;
+        let old_root = ctx
+            .old_root
+            .clone()
+            .or_else(|| origin_meta.as_ref().and_then(|m| m.origin_root.as_deref().map(PathBuf::from)));
+
+        let old_prefix = old_root.as_ref().map(|p| normalize_prefix(p));
+        let new_prefix = normalize_prefix(&ctx.new_root);
+        let need_rewrite = match &old_prefix {
+            Some(old) => !old.is_empty() && old != &new_prefix,
+            None => false,
+        };
+
+        let mut work: Vec<(PathBuf, CargoFileKind)> = Vec::new();
+        collect_cargo_metadata_files(&ctx.cache_dir, false, &mut work)?;
+
+        let rewritten = AtomicUsize::new(0);
+        let checked = AtomicUsize::new(0);
+        let baseline = ctx.baseline_mtime;
+
+        work.par_iter().try_for_each(|(path, kind)| -> Result<()> {
+            checked.fetch_add(1, Ordering::Relaxed);
+            match kind {
+                CargoFileKind::DepInfo => {
+                    let changed = relocate_dep_info_file(
+                        path,
+                        if need_rewrite { old_prefix.as_deref() } else { None },
+                        &new_prefix,
+                        baseline,
+                    )?;
+                    if changed {
+                        rewritten.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                CargoFileKind::FingerprintJson => {
+                    let changed = relocate_fingerprint_json(
+                        path,
+                        if need_rewrite { old_prefix.as_deref() } else { None },
+                        &new_prefix,
+                        baseline,
+                    )?;
+                    if changed {
+                        rewritten.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+
+        let mut notes = Vec::new();
+        if let Some(old) = old_prefix {
+            if need_rewrite {
+                notes.push(format!("relocated cargo metadata {old} -> {new_prefix}"));
+            }
+        }
+        Ok(RelocateReport {
+            rewritten_files: rewritten.load(Ordering::Relaxed),
+            checked_files: checked.load(Ordering::Relaxed),
+            baseline_mtime: Some(ctx.baseline_mtime),
+            notes,
+        })
+    }
+
+    fn sweep(&self, cache_dir: &Path) -> Result<SweepReport> {
+        if !cache_dir.is_dir() {
+            return Ok(SweepReport::default());
+        }
+        let mut report = SweepReport::default();
+        let mut profile_dirs = Vec::new();
+        find_cargo_profile_dirs(cache_dir, 0, &mut profile_dirs)?;
+
+        for profile_dir in profile_dirs {
+            sweep_cargo_profile_dir(&profile_dir, &mut report)?;
+        }
+        Ok(report)
+    }
+}
+
+fn collect_cargo_metadata_files(
+    dir: &Path,
+    in_fingerprint: bool,
+    out: &mut Vec<(PathBuf, CargoFileKind)>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if fname == CACHE_META_FILE {
+            continue;
+        }
+        if ft.is_dir() {
+            let child_in_fp = in_fingerprint || fname == ".fingerprint";
+            collect_cargo_metadata_files(&path, child_in_fp, out)?;
+        } else if ft.is_file() {
+            if path.extension().and_then(|e| e.to_str()) == Some("d") {
+                out.push((path, CargoFileKind::DepInfo));
+            } else if in_fingerprint
+                && path.extension().and_then(|e| e.to_str()) == Some("json")
+            {
+                out.push((path, CargoFileKind::FingerprintJson));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn relocate_dep_info_file(
+    path: &Path,
+    old_prefix: Option<&str>,
+    new_prefix: &str,
+    baseline_mtime: i64,
+) -> Result<bool> {
+    let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    let orig_mtime = meta.modified().ok();
+    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    if bytes.contains(&0) {
+        bail!("corrupted Cargo dep-info (NUL byte) in {}", path.display());
+    }
+    let text = std::str::from_utf8(&bytes)
+        .with_context(|| format!("corrupted Cargo dep-info (invalid UTF-8) in {}", path.display()))?;
+
+    // Validate basic dep-info structure: non-empty `.d` files must contain a `target: deps` header.
+    let first_non_empty = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'));
+    if let Some(line) = first_non_empty {
+        if !line.contains(':') {
+            bail!("corrupted Cargo dep-info (missing ':' separator) in {}", path.display());
+        }
+    }
+
+    let Some(old) = old_prefix else {
+        return Ok(false);
+    };
+
+    let old_escaped = old.replace(' ', "\\ ");
+    let new_escaped = new_prefix.replace(' ', "\\ ");
+
+    let mut updated = if old_escaped != old {
+        text.replace(&old_escaped, &new_escaped)
+    } else {
+        text.to_string()
+    };
+    updated = updated.replace(old, new_prefix);
+
+    if updated == text {
+        return Ok(false);
+    }
+
+    fs::write(path, updated.as_bytes()).with_context(|| format!("write {}", path.display()))?;
+    set_clean_mtime(path, orig_mtime, baseline_mtime)?;
+    Ok(true)
+}
+
+fn relocate_fingerprint_json(
+    path: &Path,
+    old_prefix: Option<&str>,
+    new_prefix: &str,
+    baseline_mtime: i64,
+) -> Result<bool> {
+    let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    let orig_mtime = meta.modified().ok();
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("read Cargo fingerprint {}", path.display()))?;
+    let mut val: Value = serde_json::from_str(&raw)
+        .with_context(|| format!("corrupted Cargo fingerprint JSON in {}", path.display()))?;
+
+    let Some(old) = old_prefix else {
+        return Ok(false);
+    };
+
+    let changed = rewrite_json_strings(&mut val, old, new_prefix);
+    if !changed {
+        return Ok(false);
+    }
+
+    let out = serde_json::to_vec(&val)?;
+    fs::write(path, out).with_context(|| format!("write {}", path.display()))?;
+    set_clean_mtime(path, orig_mtime, baseline_mtime)?;
+    Ok(true)
+}
+
+fn rewrite_json_strings(val: &mut Value, old_prefix: &str, new_prefix: &str) -> bool {
+    match val {
+        Value::String(s) => {
+            if s.contains(old_prefix) {
+                *s = s.replace(old_prefix, new_prefix);
+                true
+            } else {
+                false
+            }
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                if rewrite_json_strings(item, old_prefix, new_prefix) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            for v in map.values_mut() {
+                if rewrite_json_strings(v, old_prefix, new_prefix) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn find_cargo_profile_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
+    if depth > 2 {
+        return Ok(());
+    }
+    if dir.join(".fingerprint").is_dir() {
+        out.push(dir.to_path_buf());
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with('.') {
+                find_cargo_profile_dirs(&entry.path(), depth + 1, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+struct FingerprintUnit {
+    dir_path: PathBuf,
+    dir_name: String,
+    crate_name: String,
+    hash: String,
+    marker_key: String,
+    mtime: SystemTime,
+}
+
+fn sweep_cargo_profile_dir(profile_dir: &Path, report: &mut SweepReport) -> Result<()> {
+    let fp_root = profile_dir.join(".fingerprint");
+    if !fp_root.is_dir() {
+        return Ok(());
+    }
+
+    let mut by_unit: BTreeMap<(String, String), Vec<FingerprintUnit>> = BTreeMap::new();
+    let mut live_hashes: HashSet<String> = HashSet::new();
+    let mut evicted_hashes: HashSet<String> = HashSet::new();
+    let mut newest_live_mtime = UNIX_EPOCH;
+
+    for entry in fs::read_dir(&fp_root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let dir_path = entry.path();
+        let dir_name = entry.file_name().to_string_lossy().to_string();
+        let Some((crate_name_s, hash_s)) = split_cargo_unit_hash(&dir_name) else {
+            continue;
+        };
+        let crate_name = crate_name_s.to_string();
+        let hash = hash_s.to_string();
+
+        let mut json_markers = Vec::new();
+        let mut max_file_mtime: Option<SystemTime> = None;
+        let mut entry_count = 0usize;
+        for sub in fs::read_dir(&dir_path)? {
+            let sub = sub?;
+            entry_count += 1;
+            let sname = sub.file_name().to_string_lossy().to_string();
+            if sname.ends_with(".json") {
+                json_markers.push(sname);
+            }
+            if let Ok(m) = sub.metadata().and_then(|m| m.modified()) {
+                max_file_mtime = Some(max_file_mtime.map_or(m, |cur| cur.max(m)));
+            }
+        }
+        let max_mtime = max_file_mtime.unwrap_or_else(|| {
+            fs::metadata(&dir_path)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH)
+        });
+
+        if entry_count == 0 {
+            let (files, bytes) = dir_disk_usage(&dir_path);
+            if fs::remove_dir_all(&dir_path).is_ok() {
+                report.removed_files += files.max(1);
+                report.freed_bytes += bytes;
+                evicted_hashes.insert(hash);
+            }
+            continue;
+        }
+
+        json_markers.sort();
+        let marker_key = json_markers.join(",");
+        by_unit
+            .entry((crate_name.clone(), marker_key.clone()))
+            .or_default()
+            .push(FingerprintUnit {
+                dir_path,
+                dir_name,
+                crate_name,
+                hash,
+                marker_key,
+                mtime: max_mtime,
+            });
+    }
+
+    for (_group, mut units) in by_unit {
+        units.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| b.dir_name.cmp(&a.dir_name)));
+        if let Some(newest) = units.first() {
+            live_hashes.insert(newest.hash.clone());
+            if newest.mtime > newest_live_mtime {
+                newest_live_mtime = newest.mtime;
+            }
+        }
+        for stale in units.into_iter().skip(1) {
+            let (files, bytes) = dir_disk_usage(&stale.dir_path);
+            let _ = (&stale.crate_name, &stale.marker_key);
+            if fs::remove_dir_all(&stale.dir_path).is_ok() {
+                report.removed_files += files.max(1);
+                report.freed_bytes += bytes;
+                evicted_hashes.insert(stale.hash);
+            }
+        }
+    }
+
+    // Sweep stale/orphaned artifacts in `<profile>/deps/`
+    let deps_dir = profile_dir.join("deps");
+    if deps_dir.is_dir() && !live_hashes.is_empty() {
+        for entry in fs::read_dir(&deps_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let Some(hash) = extract_cargo_artifact_hash(&fname) else {
+                continue;
+            };
+            if live_hashes.contains(hash) {
+                continue;
+            }
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            let is_evicted = evicted_hashes.contains(hash);
+            let is_older_than_live = mtime < newest_live_mtime;
+            if is_evicted || is_older_than_live {
+                let len = meta.len();
+                if fs::remove_file(&path).is_ok() {
+                    report.removed_files += 1;
+                    report.freed_bytes += len;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn split_cargo_unit_hash(name: &str) -> Option<(&str, &str)> {
+    let idx = name.rfind('-')?;
+    let (prefix, rest) = name.split_at(idx);
+    let hash = &rest[1..];
+    if !prefix.is_empty() && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some((prefix, hash))
+    } else {
+        None
+    }
+}
+
+fn extract_cargo_artifact_hash(file_name: &str) -> Option<&str> {
+    // Handles `libfoo-0123456789abcdef.rlib`, `foo-0123456789abcdef.d`, `foo-0123456789abcdef.rcgu.o`
+    let base = file_name.split('.').next()?;
+    let (_prefix, hash) = split_cargo_unit_hash(base)?;
+    Some(hash)
+}
+
+// =============================================================================
+// NodeAdapter
+// =============================================================================
+
+/// Verifies `node_modules` symlinks and lockfile freshness (ADR-0006).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NodeAdapter;
+
+const NODE_LOCKFILES: &[&str] = &[
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+];
+
+impl NodeAdapter {
+    /// Compute a deterministic BLAKE3 fingerprint of any recognized JS/TS lockfile in `repo_root`.
+    pub fn compute_lockfile_hash(repo_root: &Path) -> Result<Option<String>> {
+        let mut hasher = blake3::Hasher::new();
+        let mut found = false;
+        for name in NODE_LOCKFILES {
+            let p = repo_root.join(name);
+            if p.is_file() {
+                found = true;
+                let bytes = fs::read(&p).with_context(|| format!("read {}", p.display()))?;
+                hasher.update(name.as_bytes());
+                hasher.update(&[0u8]);
+                hasher.update(&(bytes.len() as u64).to_le_bytes());
+                hasher.update(&bytes);
+            }
+        }
+        if found {
+            Ok(Some(hex::encode(hasher.finalize().as_bytes())))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl CacheAdapter for NodeAdapter {
+    fn name(&self) -> &'static str {
+        "npm"
+    }
+
+    fn relocate(&self, ctx: &RelocateContext) -> Result<RelocateReport> {
+        if !ctx.cache_dir.is_dir() {
+            bail!("node cache dir does not exist: {}", ctx.cache_dir.display());
+        }
+
+        let origin_meta = CacheOriginMeta::load(&ctx.cache_dir)?;
+        let old_root = ctx
+            .old_root
+            .clone()
+            .or_else(|| origin_meta.as_ref().and_then(|m| m.origin_root.as_deref().map(PathBuf::from)));
+
+        // 1. Verify lockfile freshness if a lockfile hash was recorded
+        let recorded_lock_hash = origin_meta
+            .as_ref()
+            .and_then(|m| m.lockfile_hash.clone())
+            .or_else(|| {
+                let sidecar = ctx.cache_dir.join(".layr-lockfile.blake3");
+                fs::read_to_string(sidecar).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+            });
+        let current_lock_hash = Self::compute_lockfile_hash(&ctx.new_root)?;
+        if let Some(expected) = recorded_lock_hash {
+            match current_lock_hash.as_deref() {
+                Some(actual) if actual == expected => {}
+                Some(actual) => {
+                    bail!(
+                        "node_modules lockfile stale (cached={}, workspace={})",
+                        &expected[..expected.len().min(12)],
+                        &actual[..actual.len().min(12)]
+                    );
+                }
+                None => {
+                    bail!("node_modules cache expects lockfile, but none found in {}", ctx.new_root.display());
+                }
+            }
+        }
+
+        // 2. Collect and validate all symlinks inside node_modules
+        let mut symlinks = Vec::new();
+        collect_symlinks(&ctx.cache_dir, &mut symlinks)?;
+
+        let old_prefix = old_root.as_ref().map(|p| normalize_prefix(p));
+        let new_prefix = normalize_prefix(&ctx.new_root);
+        let rewritten = AtomicUsize::new(0);
+        let checked = AtomicUsize::new(0);
+
+        symlinks.par_iter().try_for_each(|link_path| -> Result<()> {
+            checked.fetch_add(1, Ordering::Relaxed);
+            let target = fs::read_link(link_path)
+                .with_context(|| format!("read_link {}", link_path.display()))?;
+
+            let mut effective_target = target.clone();
+            if target.is_absolute() {
+                if let Some(old) = &old_prefix {
+                    let t_str = target.to_string_lossy();
+                    if t_str.starts_with(old.as_str()) && old != &new_prefix {
+                        let replaced = t_str.replacen(old.as_str(), &new_prefix, 1);
+                        let new_target = PathBuf::from(&replaced);
+                        #[cfg(unix)]
+                        {
+                            let _ = fs::remove_file(link_path);
+                            std::os::unix::fs::symlink(&new_target, link_path)?;
+                        }
+                        effective_target = new_target;
+                        rewritten.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+
+            let resolved = if effective_target.is_absolute() {
+                effective_target.clone()
+            } else {
+                link_path.parent().unwrap_or(&ctx.cache_dir).join(&effective_target)
+            };
+            if !resolved.exists() {
+                bail!(
+                    "broken symlink in node_modules: {} -> {} (resolved {})",
+                    link_path.display(),
+                    effective_target.display(),
+                    resolved.display()
+                );
+            }
+            Ok(())
+        })?;
+
+        Ok(RelocateReport {
+            rewritten_files: rewritten.load(Ordering::Relaxed),
+            checked_files: checked.load(Ordering::Relaxed),
+            baseline_mtime: Some(ctx.baseline_mtime),
+            notes: vec!["node_modules symlinks and lockfile verified".to_string()],
+        })
+    }
+}
+
+fn collect_symlinks(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            out.push(path);
+        } else if ft.is_dir() {
+            collect_symlinks(&path, out)?;
+        }
+    }
+    Ok(())
+}
+
+// =============================================================================
+// NinjaAdapter
+// =============================================================================
+
+/// Verifies `build.ninja` and `.ninja_deps` contain zero foreign absolute paths and
+/// reports `baseline_mtime` for `LayrFS` deterministic `mtime` (ADR-0005, ADR-0006).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NinjaAdapter;
+
+const NINJA_DEPS_MAGIC: &[u8; 12] = b"# ninjadeps\n";
+
+impl CacheAdapter for NinjaAdapter {
+    fn name(&self) -> &'static str {
+        "ninja"
+    }
+
+    fn relocate(&self, ctx: &RelocateContext) -> Result<RelocateReport> {
+        if !ctx.cache_dir.is_dir() {
+            bail!("ninja cache dir does not exist: {}", ctx.cache_dir.display());
+        }
+
+        let origin_meta = CacheOriginMeta::load(&ctx.cache_dir)?;
+        let old_root = ctx
+            .old_root
+            .clone()
+            .or_else(|| origin_meta.as_ref().and_then(|m| m.origin_root.as_deref().map(PathBuf::from)));
+        let old_prefix = old_root.as_ref().map(|p| normalize_prefix(p));
+        let new_prefix = normalize_prefix(&ctx.new_root);
+
+        let mut checked = 0usize;
+
+        // 1. Verify `build.ninja` (and top-level `*.ninja`) have 0 foreign absolute paths
+        for entry in fs::read_dir(&ctx.cache_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_file()
+                && path.extension().and_then(|e| e.to_str()) == Some("ninja")
+            {
+                checked += 1;
+                verify_ninja_file(&path, old_prefix.as_deref(), &new_prefix)?;
+            }
+        }
+
+        // 2. Verify `.ninja_deps` binary log if present
+        let deps_path = ctx.cache_dir.join(".ninja_deps");
+        if deps_path.is_file() {
+            checked += 1;
+            verify_ninja_deps(&deps_path, old_prefix.as_deref(), &new_prefix)?;
+        }
+
+        Ok(RelocateReport {
+            rewritten_files: 0,
+            checked_files: checked,
+            baseline_mtime: Some(ctx.baseline_mtime),
+            notes: vec![format!(
+                "ninja build graph verified relative (0 foreign abs paths; baseline_mtime={})",
+                ctx.baseline_mtime
+            )],
+        })
+    }
+}
+
+fn verify_ninja_file(path: &Path, old_prefix: Option<&str>, new_prefix: &str) -> Result<()> {
+    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    if bytes.contains(&0) {
+        bail!("corrupted ninja file (NUL byte) in {}", path.display());
+    }
+    let text = std::str::from_utf8(&bytes)
+        .with_context(|| format!("corrupted ninja file (invalid UTF-8) in {}", path.display()))?;
+
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(old) = old_prefix {
+            if !old.is_empty() && old != new_prefix && trimmed.contains(old) {
+                bail!(
+                    "foreign absolute path '{}' found in {}:{}",
+                    old,
+                    path.display(),
+                    idx + 1
+                );
+            }
+        }
+        // Check path tokens in `build`, `include`, `subninja`, and `default` directives
+        if trimmed.starts_with("build ")
+            || trimmed.starts_with("include ")
+            || trimmed.starts_with("subninja ")
+            || trimmed.starts_with("default ")
+        {
+            for token in trimmed.split_whitespace().skip(1) {
+                let clean = token.trim_end_matches(':');
+                if is_foreign_abs_path(clean, old_prefix, new_prefix) {
+                    bail!(
+                        "foreign absolute path '{}' in {}:{}",
+                        clean,
+                        path.display(),
+                        idx + 1
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_ninja_deps(path: &Path, old_prefix: Option<&str>, new_prefix: &str) -> Result<()> {
+    let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    if raw.len() < 16 || &raw[..12] != NINJA_DEPS_MAGIC {
+        bail!("corrupted .ninja_deps header in {}", path.display());
+    }
+    let version = u32::from_le_bytes(raw[12..16].try_into()?);
+    if version != 3 && version != 4 {
+        bail!("unsupported .ninja_deps version {version} in {}", path.display());
+    }
+
+    let mut pos = 16usize;
+    while pos + 4 <= raw.len() {
+        let header = u32::from_le_bytes(raw[pos..pos + 4].try_into()?);
+        pos += 4;
+        let is_deps = (header & 0x8000_0000) != 0;
+        let size = (header & 0x7fff_ffff) as usize;
+        if size == 0 || pos + size > raw.len() {
+            bail!("truncated .ninja_deps record at offset {pos} in {}", path.display());
+        }
+        let payload = &raw[pos..pos + size];
+        pos += size;
+
+        if !is_deps {
+            if payload.len() < 4 {
+                bail!("malformed .ninja_deps path record in {}", path.display());
+            }
+            // Path string is padded with trailing NUL bytes, followed by 4-byte checksum
+            let mut str_end = payload.len() - 4;
+            while str_end > 0 && payload[str_end - 1] == 0 {
+                str_end -= 1;
+            }
+            let dep_path = std::str::from_utf8(&payload[..str_end])
+                .with_context(|| format!("invalid UTF-8 path in {}", path.display()))?;
+            if is_foreign_abs_path(dep_path, old_prefix, new_prefix) {
+                bail!("foreign absolute path '{}' in {}", dep_path, path.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_foreign_abs_path(p: &str, old_prefix: Option<&str>, new_prefix: &str) -> bool {
+    if !p.starts_with('/') {
+        return false;
+    }
+    if let Some(old) = old_prefix {
+        if !old.is_empty() && old != new_prefix && p.starts_with(old) {
+            return true;
+        }
+    }
+    if !new_prefix.is_empty() && p.starts_with(new_prefix) {
+        return false;
+    }
+    // Allow standard read-only system toolchain/SDK paths
+    const ALLOWED_SYSTEM_PREFIXES: &[&str] = &[
+        "/usr/",
+        "/lib/",
+        "/lib64/",
+        "/Library/",
+        "/System/",
+        "/Applications/",
+        "/opt/",
+        "/nix/",
+    ];
+    !ALLOWED_SYSTEM_PREFIXES.iter().any(|sys| p.starts_with(sys))
+}
+
+// =============================================================================
+// NoopAdapter
+// =============================================================================
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopAdapter;
+
+impl CacheAdapter for NoopAdapter {
+    fn name(&self) -> &'static str {
+        "none"
+    }
+
+    fn relocate(&self, ctx: &RelocateContext) -> Result<RelocateReport> {
+        Ok(RelocateReport {
+            rewritten_files: 0,
+            checked_files: 0,
+            baseline_mtime: Some(ctx.baseline_mtime),
+            notes: Vec::new(),
+        })
+    }
+}
+
+// =============================================================================
+// Helpers
+// =============================================================================
+
+fn normalize_prefix(path: &Path) -> String {
+    let s = path.to_string_lossy().to_string();
+    s.trim_end_matches('/').to_string()
+}
+
+fn set_clean_mtime(path: &Path, orig_mtime: Option<SystemTime>, baseline_mtime: i64) -> Result<()> {
+    let target_time = if baseline_mtime > 0 {
+        UNIX_EPOCH + Duration::from_secs(baseline_mtime as u64)
+    } else if let Some(t) = orig_mtime {
+        t
+    } else {
+        return Ok(());
+    };
+    let f = fs::OpenOptions::new().write(true).open(path)?;
+    let _ = f.set_modified(target_time);
+    Ok(())
+}
+
+pub(crate) fn dir_disk_usage(path: &Path) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if let Ok(ft) = e.file_type() {
+                if ft.is_dir() {
+                    let (sf, sb) = dir_disk_usage(&p);
+                    files += sf;
+                    bytes += sb;
+                } else {
+                    files += 1;
+                    if let Ok(m) = fs::symlink_metadata(&p) {
+                        bytes += m.len();
+                    }
+                }
+            }
+        }
+    }
+    (files, bytes)
+}

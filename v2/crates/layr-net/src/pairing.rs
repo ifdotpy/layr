@@ -1,0 +1,569 @@
+//! One-command LAN peer pairing (ADR-0008).
+//!
+//! Host A runs `PeerServer` with a short single-use pairing code and optional `--layer <name>`
+//! grants. Host B calls `pair_with_peer` which exchanges Ed25519 + X25519 keys over
+//! `POST /v2/pair`, receives X25519-wrapped private layer keys, configures `~/.layr/config.toml`
+//! with `priority = 10`, `caches = Auto`, and stores unlocked layer metadata in `meta.sqlite`.
+
+use crate::peer::{decode_box_public, derive_peer_id, register_peer_in_home};
+use crate::protocol::{block_on_net, build_http_client};
+use anyhow::{bail, Context, Result};
+use layr_core::{
+    now_unix, CacheSyncPolicy, GlobalConfig, LayerVisibility, PeerRecord, RemotePolicyConfig, Repo,
+};
+use layr_objects::{unwrap_layer_key, WrappedLayerKey};
+use rand::RngCore;
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::Mutex;
+
+const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// Default pairing code lifetime (10 minutes).
+pub const DEFAULT_PAIR_TTL_SECS: u64 = 600;
+
+/// Generate a human-friendly 8-character single-use Crockford Base32 code (`XXXX-XXXX`).
+pub fn generate_pair_code() -> String {
+    let mut rnd = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut rnd);
+    let mut chars = Vec::with_capacity(9);
+    for (i, b) in rnd.iter().enumerate() {
+        if i == 4 {
+            chars.push(b'-');
+        }
+        chars.push(CROCKFORD[(*b as usize) % CROCKFORD.len()]);
+    }
+    String::from_utf8(chars).expect("ASCII Crockford code")
+}
+
+fn normalize_code(code: &str) -> String {
+    code.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[derive(Debug)]
+struct PairStateInner {
+    normalized_code: String,
+    display_code: String,
+    expires_at: i64,
+    consumed: bool,
+    granted_layers: Vec<String>,
+    granted_caps: Vec<String>,
+    project: Option<String>,
+}
+
+/// Server-side atomic single-use pairing state held by `PeerServer`.
+#[derive(Debug)]
+pub struct PeerPairState {
+    inner: Mutex<PairStateInner>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConsumedPairGrant {
+    pub granted_layers: Vec<String>,
+    pub granted_caps: Vec<String>,
+    pub project: Option<String>,
+}
+
+impl PeerPairState {
+    /// Create a fresh single-use pairing state with an automatically generated 8-char code.
+    pub fn generate(
+        ttl_secs: u64,
+        granted_layers: Vec<String>,
+        project: Option<String>,
+    ) -> Self {
+        let code = generate_pair_code();
+        Self::with_code(code, ttl_secs, granted_layers, project)
+    }
+
+    /// Create a single-use pairing state with a caller-specified code.
+    pub fn with_code(
+        code: impl Into<String>,
+        ttl_secs: u64,
+        granted_layers: Vec<String>,
+        project: Option<String>,
+    ) -> Self {
+        let display_code = code.into();
+        let normalized_code = normalize_code(&display_code);
+        let mut caps: BTreeSet<String> = ["read", "write", "run"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let clean_layers: Vec<String> = granted_layers
+            .into_iter()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty() && l != "main")
+            .collect();
+        for l in &clean_layers {
+            caps.insert(format!("layer:{l}"));
+        }
+        let expires_at = now_unix().saturating_add(ttl_secs as i64);
+        Self {
+            inner: Mutex::new(PairStateInner {
+                normalized_code,
+                display_code,
+                expires_at,
+                consumed: false,
+                granted_layers: clean_layers,
+                granted_caps: caps.into_iter().collect(),
+                project,
+            }),
+        }
+    }
+
+    /// Human-readable pairing code to display on host A.
+    pub fn code(&self) -> String {
+        self.inner.lock().expect("pair state poisoned").display_code.clone()
+    }
+
+    /// Returns `true` if this single-use code has already been consumed.
+    pub fn is_consumed(&self) -> bool {
+        self.inner.lock().expect("pair state poisoned").consumed
+    }
+
+    /// Atomically verify and consume the single-use pairing code.
+    /// Fails if already consumed, expired, or mismatched.
+    pub fn try_consume(&self, submitted_code: &str) -> Result<ConsumedPairGrant> {
+        let mut guard = self.inner.lock().expect("pair state poisoned");
+        if guard.consumed {
+            bail!("pairing code has already been used");
+        }
+        if now_unix() > guard.expires_at {
+            bail!("pairing code has expired");
+        }
+        let submitted = normalize_code(submitted_code);
+        if submitted.is_empty()
+            || !constant_time_eq(submitted.as_bytes(), guard.normalized_code.as_bytes())
+        {
+            bail!("invalid pairing code");
+        }
+        guard.consumed = true;
+        Ok(ConsumedPairGrant {
+            granted_layers: guard.granted_layers.clone(),
+            granted_caps: guard.granted_caps.clone(),
+            project: guard.project.clone(),
+        })
+    }
+}
+
+/// JSON request payload for `POST /v2/pair`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PairRequest {
+    pub code: String,
+    pub peer_id: String,
+    pub name: String,
+    pub pub_sign: String,
+    pub pub_box: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub requested_layers: Vec<String>,
+}
+
+/// A private layer key wrapped for the joining peer during pairing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PairGrantedLayer {
+    pub project: String,
+    pub layer_name: String,
+    pub key_id: Option<String>,
+    pub paths: Vec<String>,
+    pub wrapped_key: WrappedLayerKey,
+}
+
+/// JSON response payload for `POST /v2/pair`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PairResponse {
+    pub peer_id: String,
+    pub name: String,
+    pub pub_sign: String,
+    pub pub_box: String,
+    pub granted_caps: Vec<String>,
+    #[serde(default)]
+    pub granted_layers: Vec<PairGrantedLayer>,
+}
+
+/// Result returned by `pair_with_peer` on the joining workstation.
+#[derive(Clone, Debug)]
+pub struct PairOutcome {
+    pub remote_name: String,
+    pub remote_policy: RemotePolicyConfig,
+    pub server_peer: PeerRecord,
+    pub unlocked_layers: Vec<String>,
+}
+
+/// Server-side handler for `POST /v2/pair`.
+pub fn handle_pair_request(
+    home: &Path,
+    pair_state: &PeerPairState,
+    req: PairRequest,
+) -> Result<PairResponse> {
+    // 1. Validate joining peer's cryptographic identity BEFORE consuming the code.
+    let expected_id = derive_peer_id(&req.pub_sign)?;
+    if req.peer_id != expected_id {
+        bail!(
+            "joining peer_id '{}' does not match Ed25519 public key (expected '{expected_id}')",
+            req.peer_id
+        );
+    }
+    let peer_box_pub = decode_box_public(&req.pub_box)?;
+
+    // 2. Atomically verify and consume the single-use code.
+    let grant = pair_state.try_consume(&req.code)?;
+
+    // 3. Determine effective private layers authorized for this pairing.
+    let requested_private: BTreeSet<String> = req
+        .requested_layers
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "main")
+        .collect();
+    let effective_layers: Vec<String> = if requested_private.is_empty() {
+        grant.granted_layers.clone()
+    } else {
+        grant
+            .granted_layers
+            .iter()
+            .filter(|l| requested_private.contains(*l))
+            .cloned()
+            .collect()
+    };
+
+    let mut caps: BTreeSet<String> = ["read", "write", "run"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for c in &grant.granted_caps {
+        if !c.starts_with("layer:") {
+            caps.insert(c.clone());
+        }
+    }
+    for l in &effective_layers {
+        caps.insert(format!("layer:{l}"));
+    }
+    let granted_caps: Vec<String> = caps.into_iter().collect();
+
+    let joining_peer = PeerRecord {
+        peer_id: req.peer_id.clone(),
+        name: if req.name.trim().is_empty() {
+            req.peer_id.clone()
+        } else {
+            req.name.trim().to_string()
+        },
+        pub_sign: req.pub_sign.clone(),
+        pub_box: req.pub_box.clone(),
+        caps: granted_caps.clone(),
+        added_at: now_unix(),
+    };
+
+    // 4. Determine target projects on the server.
+    let target_projects: Vec<String> = if let Some(p) = grant.project.as_deref() {
+        vec![p.to_string()]
+    } else if let Some(p) = req.project.as_deref() {
+        if home.join("projects").join(p).join("meta.sqlite").is_file() {
+            vec![p.to_string()]
+        } else {
+            Repo::list_projects(home).unwrap_or_default()
+        }
+    } else {
+        Repo::list_projects(home).unwrap_or_default()
+    };
+
+    // 5. Register the joining peer in home registry + target project(s).
+    register_peer_in_home(home, None, &joining_peer)?;
+    for proj in &target_projects {
+        let _ = register_peer_in_home(home, Some(proj), &joining_peer);
+    }
+
+    // 6. Wrap any granted private layer keys for the joining peer via X25519 `wrap_layer_key`.
+    let mut granted_layers_out = Vec::new();
+    for proj in &target_projects {
+        let Ok(repo) = Repo::open(home, proj) else {
+            continue;
+        };
+        for layer_name in &effective_layers {
+            let layers = repo.list_layers()?;
+            let Some(layer_rec) = layers.iter().find(|l| l.name == *layer_name) else {
+                continue;
+            };
+            if layer_rec.visibility != LayerVisibility::Private {
+                continue;
+            }
+            // Wrap and persist on server if server holds the layer key.
+            if repo.grant_layer_to_peer(layer_name, &req.peer_id, &peer_box_pub).is_ok() {
+                let updated_layers = repo.list_layers()?;
+                if let Some(updated) = updated_layers.into_iter().find(|l| l.name == *layer_name) {
+                    if let Some(wk) = updated
+                        .wrapped_keys
+                        .into_iter()
+                        .find(|w| w.peer_id == req.peer_id)
+                    {
+                        granted_layers_out.push(PairGrantedLayer {
+                            project: proj.clone(),
+                            layer_name: layer_name.clone(),
+                            key_id: updated.key_id,
+                            paths: updated.paths,
+                            wrapped_key: wk,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let server_cfg = GlobalConfig::load_or_init(home)?;
+    Ok(PairResponse {
+        peer_id: server_cfg.peer.id,
+        name: server_cfg.peer.name,
+        pub_sign: server_cfg.peer.sign_public_b64,
+        pub_box: server_cfg.peer.box_public_b64,
+        granted_caps,
+        granted_layers: granted_layers_out,
+    })
+}
+
+/// Normalize a peer address (`127.0.0.1:9000`, `peer://...`, `http://...`, `layr://...`)
+/// into `(http_base_url, config_remote_url)`.
+pub(crate) fn normalize_pair_addr(addr: &str) -> (String, String) {
+    let trimmed = addr.trim().trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("peer://") {
+        let http_url = if rest.starts_with("http://") || rest.starts_with("https://") {
+            rest.to_string()
+        } else {
+            format!("http://{rest}")
+        };
+        (http_url, format!("peer://{}", rest.trim_start_matches("http://")))
+    } else if let Some(rest) = trimmed.strip_prefix("layr://") {
+        let http_url = if rest.starts_with("127.0.0.1") || rest.starts_with("localhost") {
+            format!("http://{rest}")
+        } else {
+            format!("https://{rest}")
+        };
+        (http_url, format!("layr://{rest}"))
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (trimmed.to_string(), format!("peer://{rest}"))
+    } else if trimmed.starts_with("https://") {
+        (trimmed.to_string(), trimmed.to_string())
+    } else {
+        (format!("http://{trimmed}"), format!("peer://{trimmed}"))
+    }
+}
+
+/// Client helper for 1-command LAN pairing (`layr peer join <addr> <code> [--layer private]`).
+///
+/// Executes `POST /v2/pair`, saves the peer remote into `~/.layr/config.toml` with
+/// `priority = 10`, `caches = Auto`, `layers = ["main", ...]`, and unwraps/stores any granted
+/// private layer keys into the local project's `meta.sqlite`.
+pub fn pair_with_peer(
+    home: impl AsRef<Path>,
+    project_opt: Option<&str>,
+    addr: &str,
+    code: &str,
+    requested_layers: Vec<String>,
+) -> Result<PairOutcome> {
+    let home = home.as_ref().to_path_buf();
+    let project_owned = project_opt.map(str::to_string);
+    let addr_owned = addr.to_string();
+    let code_owned = code.to_string();
+    block_on_net(async move {
+        pair_with_peer_async(
+            &home,
+            project_owned.as_deref(),
+            &addr_owned,
+            &code_owned,
+            requested_layers,
+        )
+        .await
+    })
+}
+
+/// Async version of `pair_with_peer` for async callers and tests.
+pub async fn pair_with_peer_async(
+    home: &Path,
+    project_opt: Option<&str>,
+    addr: &str,
+    code: &str,
+    requested_layers: Vec<String>,
+) -> Result<PairOutcome> {
+    let mut cfg = GlobalConfig::load_or_init(home)?;
+    let (http_base, remote_url) = normalize_pair_addr(addr);
+    let url = format!("{http_base}/v2/pair");
+
+    let req_body = PairRequest {
+        code: code.to_string(),
+        peer_id: cfg.peer.id.clone(),
+        name: cfg.peer.name.clone(),
+        pub_sign: cfg.peer.sign_public_b64.clone(),
+        pub_box: cfg.peer.box_public_b64.clone(),
+        project: project_opt.map(str::to_string),
+        requested_layers,
+    };
+
+    let client = build_http_client()?;
+    let resp = client
+        .post(&url)
+        .json(&req_body)
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        bail!("pairing with {addr} failed ({status}): {}", text.trim());
+    }
+    let pair_resp: PairResponse = resp.json().await.context("decode PairResponse")?;
+
+    // Cryptographically verify the server's peer_id matches its Ed25519 public key.
+    let expected_server_id = derive_peer_id(&pair_resp.pub_sign)?;
+    if pair_resp.peer_id != expected_server_id {
+        bail!(
+            "server peer_id '{}' does not match its Ed25519 public key",
+            pair_resp.peer_id
+        );
+    }
+    let _ = decode_box_public(&pair_resp.pub_box)?;
+
+    // Verify & unwrap all granted private layer keys and store them into local meta.sqlite.
+    let my_box_sec = cfg.peer.box_secret_bytes()?;
+    let mut layers_allowed: BTreeSet<String> = ["main".to_string()].into_iter().collect();
+    let mut unlocked_layers = Vec::new();
+
+    for gl in &pair_resp.granted_layers {
+        // Cryptographically verify we can actually unwrap the key!
+        let _unwrapped = unwrap_layer_key(&gl.wrapped_key, &gl.layer_name, &my_box_sec)
+            .with_context(|| format!("unwrap granted private layer '{}'", gl.layer_name))?;
+
+        let target_proj = project_opt.unwrap_or(&gl.project);
+        if !target_proj.is_empty() {
+            let repo = if home
+                .join("projects")
+                .join(target_proj)
+                .join("meta.sqlite")
+                .is_file()
+            {
+                Repo::open(home, target_proj)?
+            } else {
+                Repo::init(home, target_proj)?
+            };
+            upsert_wrapped_layer(&repo, gl)?;
+        }
+        layers_allowed.insert(gl.layer_name.clone());
+        if !unlocked_layers.contains(&gl.layer_name) {
+            unlocked_layers.push(gl.layer_name.clone());
+        }
+    }
+
+    // Also include any layer:<name> capabilities returned by server (e.g. zero-knowledge sync)
+    for cap in &pair_resp.granted_caps {
+        if let Some(lname) = cap.strip_prefix("layer:") {
+            if !lname.is_empty() && lname != "*" {
+                layers_allowed.insert(lname.to_string());
+            }
+        }
+    }
+
+    // Save the remote into `~/.layr/config.toml` with symmetric LAN defaults.
+    let remote_name = sanitize_remote_name(&pair_resp.name, &pair_resp.peer_id);
+    let remote_policy = RemotePolicyConfig {
+        url: remote_url,
+        priority: 10,
+        caches: CacheSyncPolicy::Auto,
+        layers: layers_allowed.into_iter().collect(),
+        peer_id: Some(pair_resp.peer_id.clone()),
+        auth_token: None,
+    };
+    cfg.remotes.insert(remote_name.clone(), remote_policy.clone());
+    cfg.save(home)?;
+
+    // Register server peer locally for mutual trust.
+    let server_peer = PeerRecord {
+        peer_id: pair_resp.peer_id.clone(),
+        name: pair_resp.name.clone(),
+        pub_sign: pair_resp.pub_sign.clone(),
+        pub_box: pair_resp.pub_box.clone(),
+        caps: pair_resp.granted_caps.clone(),
+        added_at: now_unix(),
+    };
+    register_peer_in_home(home, project_opt, &server_peer)?;
+
+    Ok(PairOutcome {
+        remote_name,
+        remote_policy,
+        server_peer,
+        unlocked_layers,
+    })
+}
+
+fn upsert_wrapped_layer(repo: &Repo, gl: &PairGrantedLayer) -> Result<()> {
+    let existing = repo
+        .list_layers()?
+        .into_iter()
+        .find(|l| l.name == gl.layer_name);
+    let mut wrapped_keys = existing.as_ref().map(|l| l.wrapped_keys.clone()).unwrap_or_default();
+    wrapped_keys.retain(|w| w.peer_id != gl.wrapped_key.peer_id);
+    wrapped_keys.push(gl.wrapped_key.clone());
+
+    let paths = if !gl.paths.is_empty() {
+        gl.paths.clone()
+    } else {
+        existing.as_ref().map(|l| l.paths.clone()).unwrap_or_default()
+    };
+    let key_id = gl
+        .key_id
+        .clone()
+        .or_else(|| existing.and_then(|l| l.key_id));
+    let now = now_unix();
+
+    repo.db.write(|tx| {
+        tx.execute(
+            "INSERT INTO layers(name, visibility, key_id, wrapped_keys_json, paths_json, created_at)
+             VALUES(?1, 'private', ?2, ?3, ?4, ?5)
+             ON CONFLICT(name) DO UPDATE SET
+               key_id = COALESCE(excluded.key_id, layers.key_id),
+               wrapped_keys_json = excluded.wrapped_keys_json,
+               paths_json = CASE WHEN excluded.paths_json != '[]' THEN excluded.paths_json ELSE layers.paths_json END",
+            params![
+                gl.layer_name,
+                key_id,
+                serde_json::to_string(&wrapped_keys)?,
+                serde_json::to_string(&paths)?,
+                now,
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+fn sanitize_remote_name(name: &str, fallback_id: &str) -> String {
+    let clean: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        format!("peer-{}", &fallback_id[..fallback_id.len().min(8)])
+    } else {
+        clean
+    }
+}

@@ -1,0 +1,481 @@
+use crate::context::CliCtx;
+use anyhow::{anyhow, bail, Result};
+use layr_cache::{ActionCache, CacheManager, PlatformKey, TestCache};
+use layr_collab::{
+    add_comment, add_review, attach_release_files, attach_screenshot, get_change, list_attachments,
+    list_changes, open_change, queue_change, set_change_status, ChangeStatus,
+};
+use layr_core::{short_oid, RepoConfig};
+use layr_run::{bisect, drain_merge_queue, run_workspace, RunSpec};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub fn cmd_run(
+    ctx: &CliCtx,
+    rev: String,
+    check: Option<String>,
+    on_peer: Option<String>,
+    save_caches: bool,
+    keep: bool,
+    command: Vec<String>,
+) -> Result<i32> {
+    let repo = ctx.open_repo()?;
+    let line = ctx.active_line();
+    let res = run_workspace(
+        &repo,
+        RunSpec {
+            rev,
+            line_context: Some(line),
+            command,
+            check_name: check,
+            on_peer,
+            save_caches,
+            keep_workspace: keep,
+            env: Default::default(),
+        },
+    )?;
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        if !res.stdout.is_empty() {
+            print!("{}", res.stdout);
+        }
+        if !res.stderr.is_empty() {
+            eprint!("{}", res.stderr);
+        }
+        eprintln!(
+            "[layr run] commit={} peer={} exit={} duration={}ms caches_saved={}",
+            short_oid(&res.commit_oid),
+            res.runner_peer,
+            res.exit_code,
+            res.duration_ms,
+            res.saved_caches.len()
+        );
+        if let Some(ref att) = res.check_attachment_id {
+            eprintln!("[layr run] signed check attachment: {att}");
+        }
+        if let Some(ref ws) = res.workspace_path {
+            eprintln!("[layr run] workspace kept at: {ws}");
+        }
+    }
+    Ok(res.exit_code)
+}
+
+pub fn cmd_bisect(
+    ctx: &CliCtx,
+    good: String,
+    bad: String,
+    on_peer: Option<String>,
+    command: Vec<String>,
+) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    if command.is_empty() {
+        bail!("bisect requires a test command after `--`");
+    }
+    let res = bisect(&repo, &good, &bad, command, on_peer)?;
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        println!(
+            "First bad commit: {} (found in {} steps)",
+            res.first_bad_oid, res.steps
+        );
+        for (oid, code) in &res.tested {
+            println!("  {} -> exit {code}", short_oid(oid));
+        }
+    }
+    Ok(())
+}
+
+pub fn cmd_change_open(
+    ctx: &CliCtx,
+    rev: String,
+    target_ref: String,
+    title: String,
+    body: String,
+) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let line = ctx.active_line();
+    let oid = repo
+        .resolve_single_rev(Some(&line), "main", &rev)?
+        .ok_or_else(|| anyhow!("cannot resolve '{rev}'"))?;
+    let ch = open_change(&repo, &oid, &target_ref, &title, &body)?;
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&ch)?);
+    } else {
+        println!("Opened change {} ({}) -> {}: {}", ch.id, short_oid(&ch.head_oid), ch.target_ref, ch.title);
+    }
+    Ok(())
+}
+
+pub fn cmd_change_list(ctx: &CliCtx, status: Option<String>) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let st = status.as_deref().map(ChangeStatus::from_str);
+    let list = list_changes(&repo, st)?;
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&list)?);
+        return Ok(());
+    }
+    for c in list {
+        println!(
+            "{}  [{:<6}]  {} -> {}  {}",
+            c.id,
+            c.status.as_str(),
+            short_oid(&c.head_oid),
+            c.target_ref,
+            c.title
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_change_show(ctx: &CliCtx, id: String) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let ch = get_change(&repo, &id)?.ok_or_else(|| anyhow!("change '{id}' not found"))?;
+    let atts = list_attachments(&repo, Some("change"), Some(&ch.id), None)?;
+    if ctx.json {
+        println!("{}", serde_json::json!({ "change": ch, "attachments": atts }));
+        return Ok(());
+    }
+    println!("Change:  {}", ch.id);
+    println!("Status:  {}", ch.status.as_str());
+    println!("Head:    {}", ch.head_oid);
+    println!("Target:  {}", ch.target_ref);
+    println!("Author:  {}", ch.author_peer);
+    println!("Title:   {}", ch.title);
+    if !ch.description.is_empty() {
+        println!("\n{}", ch.description);
+    }
+    if !atts.is_empty() {
+        println!("\nAttachments ({}):", atts.len());
+        for a in atts {
+            println!("  [{}] {} by {} -> {}", a.kind.as_str(), a.id, a.author_peer, a.payload);
+        }
+    }
+    Ok(())
+}
+
+pub fn cmd_change_close(ctx: &CliCtx, id: String) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    set_change_status(&repo, &id, ChangeStatus::Closed, None)?;
+    println!("Closed change {id}");
+    Ok(())
+}
+
+pub fn cmd_queue_add(ctx: &CliCtx, change_id: String) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let ch = queue_change(&repo, &change_id)?;
+    println!("Queued change {} -> {}", ch.id, ch.target_ref);
+    Ok(())
+}
+
+pub fn cmd_queue_list(ctx: &CliCtx) -> Result<()> {
+    cmd_change_list(ctx, Some("queued".into()))
+}
+
+pub fn cmd_queue_run(ctx: &CliCtx) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let outcomes = drain_merge_queue(&repo)?;
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&outcomes)?);
+        return Ok(());
+    }
+    if outcomes.is_empty() {
+        println!("Merge queue empty.");
+        return Ok(());
+    }
+    for o in outcomes {
+        let status = if o.merged { "MERGED" } else { "BLOCKED" };
+        println!(
+            "{}  [{status}]  oid={}  warm_caches={}  {}",
+            o.change_id,
+            o.result_oid.as_deref().map(short_oid).unwrap_or_else(|| "-".into()),
+            o.warm_caches_attached,
+            o.reason
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_review(ctx: &CliCtx, change_id: String, verdict: String, body: String) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let att = add_review(&repo, &change_id, &verdict, &body)?;
+    println!("Recorded signed review {} (verdict={verdict}) on {change_id}", att.id);
+    Ok(())
+}
+
+pub fn cmd_comment(ctx: &CliCtx, _target_kind: String, target_id: String, body: String) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let att = add_comment(&repo, &target_id, &body, None, None)?;
+    println!("Recorded signed comment {} on {target_id}", att.id);
+    Ok(())
+}
+
+pub fn cmd_release(ctx: &CliCtx, tag: String, rev: Option<String>, files: Vec<PathBuf>) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let line = ctx.active_line();
+    let tag_ref = if tag.starts_with("refs/tags/") {
+        tag
+    } else {
+        format!("refs/tags/{tag}")
+    };
+    if let Some(r) = rev {
+        let oid = repo
+            .resolve_single_rev(Some(&line), "main", &r)?
+            .ok_or_else(|| anyhow!("cannot resolve '{r}'"))?;
+        repo.set_ref("main", &tag_ref, &oid, true)?;
+    }
+    let refs_paths: Vec<&Path> = files.iter().map(|p| p.as_path()).collect();
+    let att = attach_release_files(&repo, &tag_ref, &refs_paths)?;
+    println!("Published signed release attachment {} for {tag_ref} ({} blobs)", att.id, att.blobs.len());
+    Ok(())
+}
+
+pub fn cmd_screenshot(
+    ctx: &CliCtx,
+    target_kind: String,
+    target_id: String,
+    file: PathBuf,
+    caption: String,
+) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let att = attach_screenshot(&repo, &target_kind, &target_id, &file, &caption)?;
+    println!("Attached signed screenshot {} to {target_kind}:{target_id}", att.id);
+    Ok(())
+}
+
+pub fn cmd_protect(
+    ctx: &CliCtx,
+    ref_name: Option<String>,
+    checks: Vec<String>,
+    require_review: bool,
+) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    if let Some(rn) = ref_name {
+        let full = if rn.starts_with("refs/") { rn } else { format!("refs/heads/{rn}") };
+        repo.protect_ref(&full, checks.clone(), require_review)?;
+        println!(
+            "Protected {full} (checks={:?}, require_review={require_review})",
+            checks
+        );
+    } else {
+        let rows: Vec<(String, String, bool)> = repo.db.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT ref_name, required_checks_json, require_approval FROM protections ORDER BY ref_name",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                let ra: i64 = r.get(2)?;
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, ra != 0))
+            })?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            Ok(out)
+        })?;
+        for (r, c, rev) in rows {
+            println!("{r:<28} checks={c}  require_review={rev}");
+        }
+    }
+    Ok(())
+}
+
+pub fn cmd_cache_save(ctx: &CliCtx, name: Option<String>) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let line_name = ctx.active_line();
+    let line = repo
+        .get_line(&line_name)?
+        .ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+    let head = line
+        .layer_heads
+        .get("main")
+        .ok_or_else(|| anyhow!("line '{line_name}' has no main commit yet"))?;
+    let root = PathBuf::from(&line.path);
+    let rcfg = RepoConfig::load(&root).unwrap_or_default();
+    let mut saved = 0usize;
+    for (cname, decl) in &rcfg.caches {
+        if let Some(ref filter) = name {
+            if filter != cname {
+                continue;
+            }
+        }
+        let dir = root.join(&decl.path);
+        if dir.exists() {
+            let plat = PlatformKey::for_adapter(&decl.adapter);
+            let entry = CacheManager::save_cache(&repo, head, cname, &dir, &decl.adapter, &plat)?;
+            println!(
+                "Saved cache '{cname}' for {} ({} bytes, tree {})",
+                short_oid(head),
+                entry.bytes,
+                short_oid(&entry.tree_id.to_hex())
+            );
+            saved += 1;
+        }
+    }
+    if saved == 0 {
+        println!("No matching cache directories found in layr.toml / line '{line_name}'.");
+    }
+    Ok(())
+}
+
+pub fn cmd_cache_warm(ctx: &CliCtx, name: Option<String>) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let line_name = ctx.active_line();
+    let line = repo
+        .get_line(&line_name)?
+        .ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+    let head = line
+        .layer_heads
+        .get("main")
+        .ok_or_else(|| anyhow!("line '{line_name}' has no main commit yet"))?;
+    let rcfg = RepoConfig::load(Path::new(&line.path)).unwrap_or_default();
+    for (cname, decl) in &rcfg.caches {
+        if let Some(ref filter) = name {
+            if filter != cname {
+                continue;
+            }
+        }
+        let rep = CacheManager::materialize_into_line(&repo, &line_name, decl, head)?;
+        println!(
+            "Cache '{cname}': warm_hit={} exact={} cold_fallback={} native={}",
+            rep.warm_hit,
+            rep.exact_hit,
+            rep.cold_fallback,
+            rep.native_dir.display()
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_cache_stats(ctx: &CliCtx) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let st = CacheManager::stats(&repo)?;
+    let cc = ActionCache::stats(&repo.db)?;
+    if ctx.json {
+        println!("{}", serde_json::json!({ "caches": st, "action_cache": cc }));
+        return Ok(());
+    }
+    println!(
+        "Build caches: {} entries, {:.2} MiB total ({} unpacked trees)",
+        st.cache_entry_count,
+        st.total_bytes as f64 / (1024.0 * 1024.0),
+        st.unpacked_dir_count
+    );
+    println!(
+        "Action cache (layr-cc): {} entries, hits={}, misses={}",
+        cc.stored_entries, cc.hits, cc.misses
+    );
+    Ok(())
+}
+
+pub fn cmd_cache_sweep(ctx: &CliCtx, name: Option<String>) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let line_name = ctx.active_line();
+    let line = repo
+        .get_line(&line_name)?
+        .ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+    let rcfg = RepoConfig::load(Path::new(&line.path)).unwrap_or_default();
+    for (cname, decl) in &rcfg.caches {
+        if let Some(ref filter) = name {
+            if filter != cname {
+                continue;
+            }
+        }
+        let rep = CacheManager::sweep_line_cache(&repo, &line_name, cname, &decl.adapter)?;
+        println!(
+            "Swept '{cname}': removed {} files, freed {:.2} MiB",
+            rep.removed_files,
+            rep.freed_bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_cache_clean(ctx: &CliCtx) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let line_name = ctx.active_line();
+    let rep = CacheManager::clean_line_caches(&repo, &line_name)?;
+    println!(
+        "Cleaned line '{line_name}' caches: removed {} dirs, freed {:.2} MiB",
+        rep.removed_dirs,
+        rep.freed_bytes as f64 / (1024.0 * 1024.0)
+    );
+    Ok(())
+}
+
+pub fn cmd_cache_gc(ctx: &CliCtx, max_gb: u64) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let rep = CacheManager::evict_lru(&repo, 3usize, max_gb * 1024 * 1024 * 1024)?;
+    println!(
+        "Cache GC: evicted {} entries, removed {} unpacked trees, freed {:.2} MiB",
+        rep.evicted_cache_entries,
+        rep.cleaned_unpacked_dirs,
+        rep.freed_bytes as f64 / (1024.0 * 1024.0)
+    );
+    Ok(())
+}
+
+pub fn cmd_cache_cc(ctx: &CliCtx, args: Vec<String>) -> Result<i32> {
+    let repo = ctx.open_repo()?;
+    Ok(ActionCache::exec_compiler(&repo.pool, &repo.db, &args))
+}
+
+pub fn cmd_cache_retest(
+    ctx: &CliCtx,
+    test_name: String,
+    inputs: Vec<PathBuf>,
+    command: Vec<String>,
+) -> Result<i32> {
+    let repo = ctx.open_repo()?;
+    let line_name = ctx.active_line();
+    let line = repo
+        .get_line(&line_name)?
+        .ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+    let root = PathBuf::from(&line.path);
+    let input_paths = if inputs.is_empty() {
+        vec![PathBuf::from(".")]
+    } else {
+        inputs
+    };
+    let hash = TestCache::hash_inputs(&root, &input_paths)?;
+    let lookup = TestCache::check_by_hash(&repo.pool, &repo.db, &test_name, &hash)?;
+    if lookup.is_cached_pass() {
+        println!("[retest] CACHED_PASS {test_name} (hash {})", short_oid(&hash));
+        return Ok(0);
+    }
+    if command.is_empty() {
+        bail!("retest miss for '{test_name}' and no command provided after `--`");
+    }
+    let started = std::time::Instant::now();
+    let out = Command::new(&command[0])
+        .args(&command[1..])
+        .current_dir(&root)
+        .output()?;
+    let code = out.status.code().unwrap_or(1);
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    if !stdout.is_empty() {
+        print!("{stdout}");
+    }
+    if !stderr.is_empty() {
+        eprint!("{stderr}");
+    }
+    let status = if code == 0 {
+        layr_cache::TestStatus::Pass
+    } else {
+        layr_cache::TestStatus::Fail
+    };
+    TestCache::record_with_hash(
+        &repo.pool,
+        &repo.db,
+        &test_name,
+        &hash,
+        status,
+        code,
+        duration_ms,
+        stdout,
+        stderr,
+    )?;
+    Ok(code)
+}
