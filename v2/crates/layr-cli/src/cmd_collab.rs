@@ -512,6 +512,16 @@ pub fn cmd_protect(
     if let Some(rn) = ref_name {
         let full = if rn.starts_with("refs/") { rn } else { format!("refs/heads/{rn}") };
         repo.protect_ref(&full, checks.clone(), require_review)?;
+        let short_branch = full.strip_prefix("refs/heads/").unwrap_or(&full).to_string();
+        let mut rcfg = repo.load_repo_config().unwrap_or_default();
+        rcfg.protect.insert(
+            short_branch,
+            layr_core::ProtectDecl {
+                checks: checks.clone(),
+                require_approval: require_review,
+            },
+        );
+        let _ = repo.save_repo_config(&rcfg);
         println!(
             "Protected {full} (checks={:?}, require_review={require_review})",
             checks

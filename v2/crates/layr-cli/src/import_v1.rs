@@ -271,10 +271,11 @@ fn migrate_one_target(
     }
     let commits_indexed = repo.index_git_commits(&commit_set)?;
 
-    // 4. Reflink historical Git packfiles (`objects/pack/*`) into `<v2-project>/git-packs/pack/`
-    //    so native `.git/` in every v2 line immediately sees all historical packs with zero disk copy!
+    // 4. Reflink historical Git packfiles (`objects/pack/*`) and pack any reachable unpacked loose
+    //    objects into `<v2-project>/git-packs/pack/` so native `.git/` in every v2 line is 100%
+    //    self-contained with full historical commit/tree access and zero disk duplication!
     let packfiles_reflinked = if !opts.skip_packs {
-        reflink_git_packfiles(&target.git_dir, &repo.git_packs_dir())?
+        reflink_git_packfiles(&target.git_dir, &repo.git_packs_dir(), &tip_hexes)?
     } else {
         0
     };
@@ -726,24 +727,68 @@ fn resolve_git_rev(git_dir: &Path, rev: &str) -> Option<GitOid> {
     GitOid::from_hex(hex).ok()
 }
 
-fn reflink_git_packfiles(v1_git_dir: &Path, v2_packs_root: &Path) -> Result<usize> {
-    let src_pack = v1_git_dir.join("objects/pack");
-    if !src_pack.is_dir() {
-        return Ok(0);
-    }
+fn reflink_git_packfiles(
+    v1_git_dir: &Path,
+    v2_packs_root: &Path,
+    tip_hexes: &[String],
+) -> Result<usize> {
     let dst_pack = v2_packs_root.join("pack");
-    fs::create_dir_all(&dst_pack)?;
     let mut count = 0usize;
-    for entry in fs::read_dir(&src_pack)? {
-        let entry = entry?;
-        let sp = entry.path();
-        if !sp.is_file() {
-            continue;
+    let src_pack = v1_git_dir.join("objects/pack");
+    if src_pack.is_dir() {
+        fs::create_dir_all(&dst_pack)?;
+        for entry in fs::read_dir(&src_pack)? {
+            let entry = entry?;
+            let sp = entry.path();
+            if !sp.is_file() {
+                continue;
+            }
+            let dp = dst_pack.join(entry.file_name());
+            if !dp.exists() {
+                reflink_file(&sp, &dp)?;
+                count += 1;
+            }
         }
-        let dp = dst_pack.join(entry.file_name());
-        if !dp.exists() {
-            reflink_file(&sp, &dp)?;
-            count += 1;
+    }
+    // Also pack any reachable unpacked loose objects from v1 (strictly read-only on v1!)
+    // into `<v2-project>/git-packs/pack/pack-v1-loose-*` so intermediate history is 100% self-contained.
+    if !tip_hexes.is_empty() {
+        let mut rev_cmd = Command::new("git");
+        rev_cmd
+            .arg("--git-dir")
+            .arg(v1_git_dir)
+            .args(["rev-list", "--objects", "--unpacked"]);
+        for tip in tip_hexes {
+            rev_cmd.arg(tip);
+        }
+        if let Ok(rev_out) = rev_cmd.output() {
+            if rev_out.status.success() && !rev_out.stdout.is_empty() {
+                fs::create_dir_all(&dst_pack)?;
+                let mut pack_cmd = Command::new("git");
+                pack_cmd
+                    .arg("--git-dir")
+                    .arg(v1_git_dir)
+                    .args([
+                        "pack-objects",
+                        "--quiet",
+                        "--delta-base-offset",
+                        &dst_pack.join("pack-v1-loose").to_string_lossy(),
+                    ])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                if let Ok(mut child) = pack_cmd.spawn() {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        use std::io::Write;
+                        let _ = stdin.write_all(&rev_out.stdout);
+                    }
+                    if let Ok(st) = child.wait() {
+                        if st.success() {
+                            count += 1;
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(count)
