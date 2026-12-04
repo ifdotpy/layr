@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.66.2](https://github.com/ifdotpy/layr/compare/v0.66.1...v0.66.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* **try:** probe host toolchain when preparing warm caches for layr try and probes
+
+
 ## [0.66.1](https://github.com/ifdotpy/layr/compare/v0.66.0...v0.66.1) (2026-12-04)
 
 
