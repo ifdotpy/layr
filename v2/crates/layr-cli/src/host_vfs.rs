@@ -502,8 +502,9 @@ fn fskit_sock_path(home: &Path, project: &str) -> PathBuf {
     home.join("projects").join(project).join("layrfs2.sock")
 }
 
-/// Send an HTTP/1.1 JSON request over a local Unix domain socket (used to control live
-/// macOS FSKit `LayrFS2Volume` instances via `<project>/layrfs2.sock` without remounting!).
+/// Send an HTTP/1.1 JSON request over a local Unix domain socket (`layrfs2.sock`) or
+/// App-Sandbox loopback descriptor (`layrfs2.ctl`, mode `0600` bearer token) to control
+/// live macOS FSKit `LayrFS2Volume` instances without remounting!
 #[cfg(unix)]
 fn unix_http_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     sock: &Path,
@@ -512,28 +513,50 @@ fn unix_http_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     body: Option<&Req>,
 ) -> Option<Resp> {
     use std::io::{Read, Write};
+    use std::net::TcpStream;
     use std::os::unix::net::UnixStream;
-    if !sock.exists() {
-        return None;
-    }
-    let mut stream = UnixStream::connect(sock).ok()?;
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
     let payload = match body {
         Some(b) => serde_json::to_vec(b).ok()?,
         None => Vec::new(),
     };
-    let req_head = format!(
-        "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        payload.len()
-    );
-    stream.write_all(req_head.as_bytes()).ok()?;
-    if !payload.is_empty() {
-        stream.write_all(&payload).ok()?;
-    }
-    stream.flush().ok()?;
-    let mut resp_bytes = Vec::new();
-    stream.read_to_end(&mut resp_bytes).ok()?;
+    let resp_bytes = if sock.exists() {
+        let mut stream = UnixStream::connect(sock).ok()?;
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+        let req_head = format!(
+            "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(req_head.as_bytes()).ok()?;
+        if !payload.is_empty() {
+            stream.write_all(&payload).ok()?;
+        }
+        stream.flush().ok()?;
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).ok()?;
+        out
+    } else {
+        let ctl_path = sock.with_extension("ctl");
+        let raw = fs::read(&ctl_path).ok()?;
+        let info: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+        let addr = info.get("addr")?.as_str()?;
+        let token = info.get("token")?.as_str()?;
+        let mut stream = TcpStream::connect(addr).ok()?;
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+        let req_head = format!(
+            "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(req_head.as_bytes()).ok()?;
+        if !payload.is_empty() {
+            stream.write_all(&payload).ok()?;
+        }
+        stream.flush().ok()?;
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).ok()?;
+        out
+    };
     let resp_str = String::from_utf8_lossy(&resp_bytes);
     let (head, body_str) = resp_str.split_once("\r\n\r\n")?;
     let status_line = head.lines().next()?;

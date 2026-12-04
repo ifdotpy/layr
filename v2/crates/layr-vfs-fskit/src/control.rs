@@ -10,10 +10,11 @@ use layr_vfs_core::{LayerSpec, LineConfig, LineVfs, VfsError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,8 +27,36 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+enum ControlListener {
+    Unix(UnixListener),
+    Tcp { listener: TcpListener, token: String },
+}
+
+impl ControlListener {
+    fn raw_fd(&self) -> RawFd {
+        match self {
+            Self::Unix(l) => l.as_raw_fd(),
+            Self::Tcp { listener, .. } => listener.as_raw_fd(),
+        }
+    }
+}
+
+fn generate_hex_token() -> String {
+    let mut buf = [0u8; 32];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut buf);
+    }
+    let mut out = String::with_capacity(64);
+    for b in buf {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 pub(crate) struct ControlServer {
     sock_path: PathBuf,
+    ctl_path: Option<PathBuf>,
     shutdown: Arc<AtomicBool>,
     wake_write_fd: RawFd,
     in_flight: Arc<(Mutex<usize>, Condvar)>,
@@ -51,15 +80,46 @@ impl ControlServer {
             Err(e) => return Err(-e.raw_os_error().unwrap_or(libc::EIO)),
         }
 
-        let listener = UnixListener::bind(&sock_path)
-            .map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))?;
-        let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| {
-                let _ = fs::remove_file(&sock_path);
-                -e.raw_os_error().unwrap_or(libc::EIO)
-            })?;
+        let (listener, ctl_path) = match UnixListener::bind(&sock_path) {
+            Ok(ul) => {
+                let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+                if let Err(e) = ul.set_nonblocking(true) {
+                    let _ = fs::remove_file(&sock_path);
+                    return Err(-e.raw_os_error().unwrap_or(libc::EIO));
+                }
+                (ControlListener::Unix(ul), None)
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) => {
+                // Inside macOS App Sandbox (FSKit .appex), binding AF_UNIX outside the sandbox
+                // container returns EPERM; fall back to loopback TCP with a 0600 bearer-token
+                // descriptor file (`<project>/layrfs2.ctl`).
+                let tl = TcpListener::bind("127.0.0.1:0")
+                    .map_err(|te| -te.raw_os_error().unwrap_or(libc::EIO))?;
+                let addr = tl
+                    .local_addr()
+                    .map_err(|te| -te.raw_os_error().unwrap_or(libc::EIO))?;
+                tl.set_nonblocking(true)
+                    .map_err(|te| -te.raw_os_error().unwrap_or(libc::EIO))?;
+                let token = generate_hex_token();
+                let ctl = sock_path.with_extension("ctl");
+                let body = serde_json::json!({
+                    "addr": addr.to_string(),
+                    "token": token,
+                });
+                let bytes = serde_json::to_vec(&body).unwrap_or_default();
+                fs::write(&ctl, &bytes)
+                    .map_err(|we| -we.raw_os_error().unwrap_or(libc::EIO))?;
+                let _ = fs::set_permissions(&ctl, fs::Permissions::from_mode(0o600));
+                (
+                    ControlListener::Tcp {
+                        listener: tl,
+                        token,
+                    },
+                    Some(ctl),
+                )
+            }
+            Err(e) => return Err(-e.raw_os_error().unwrap_or(libc::EIO)),
+        };
 
         let mut pipe_fds = [0 as libc::c_int; 2];
         if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
@@ -68,6 +128,9 @@ impl ControlServer {
                 .unwrap_or(libc::EIO);
             drop(listener);
             let _ = fs::remove_file(&sock_path);
+            if let Some(ref c) = ctl_path {
+                let _ = fs::remove_file(c);
+            }
             return Err(-err);
         }
         for &fd in &pipe_fds {
@@ -106,11 +169,15 @@ impl ControlServer {
                     libc::close(wake_write_fd);
                 }
                 let _ = fs::remove_file(&sock_path);
+                if let Some(ref c) = ctl_path {
+                    let _ = fs::remove_file(c);
+                }
                 -e.raw_os_error().unwrap_or(libc::EIO)
             })?;
 
         Ok(Self {
             sock_path,
+            ctl_path,
             shutdown,
             wake_write_fd,
             in_flight,
@@ -153,6 +220,9 @@ impl ControlServer {
                 let _ = fs::remove_file(&self.sock_path);
             }
         }
+        if let Some(ref ctl) = self.ctl_path {
+            let _ = fs::remove_file(ctl);
+        }
     }
 }
 
@@ -177,13 +247,13 @@ impl Drop for InFlightGuard {
 }
 
 fn accept_loop(
-    listener: UnixListener,
+    listener: ControlListener,
     wake_read_fd: RawFd,
     state: Arc<ProjectState>,
     shutdown: Arc<AtomicBool>,
     in_flight: Arc<(Mutex<usize>, Condvar)>,
 ) {
-    let listener_fd = listener.as_raw_fd();
+    let listener_fd = listener.raw_fd();
     while !shutdown.load(Ordering::Acquire) {
         let mut fds = [
             libc::pollfd {
@@ -216,48 +286,70 @@ fn accept_loop(
             if shutdown.load(Ordering::Acquire) {
                 return;
             }
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-                    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-
-                    let can_spawn = {
-                        let (lock, _) = &*in_flight;
-                        if let Ok(mut g) = lock.lock() {
-                            if *g < MAX_CONCURRENT_CONNS {
-                                *g += 1;
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    };
-
-                    if can_spawn {
-                        let st = state.clone();
-                        let guard = InFlightGuard(in_flight.clone());
-                        let _ = thread::Builder::new()
-                            .name("layrfs2-ctrl-req".into())
-                            .spawn(move || {
-                                let _guard = guard;
-                                let _ = catch_unwind(AssertUnwindSafe(|| {
-                                    handle_connection(stream, &st);
-                                }));
-                            });
-                    } else {
-                        let resp = HttpResponse::error(503, "control server busy");
-                        let mut s = stream;
-                        let _ = write_http_response(&mut s, &resp);
+            match &listener {
+                ControlListener::Unix(ul) => match ul.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+                        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                        spawn_conn(stream, None, &state, &in_flight);
                     }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                },
+                ControlListener::Tcp {
+                    listener: tl,
+                    token,
+                } => match tl.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+                        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                        spawn_conn(stream, Some(token.clone()), &state, &in_flight);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                },
             }
         }
+    }
+}
+
+fn spawn_conn<S: Read + Write + Send + 'static>(
+    mut stream: S,
+    required_token: Option<String>,
+    state: &Arc<ProjectState>,
+    in_flight: &Arc<(Mutex<usize>, Condvar)>,
+) {
+    let can_spawn = {
+        let (lock, _) = &**in_flight;
+        if let Ok(mut g) = lock.lock() {
+            if *g < MAX_CONCURRENT_CONNS {
+                *g += 1;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if can_spawn {
+        let st = state.clone();
+        let guard = InFlightGuard(in_flight.clone());
+        let _ = thread::Builder::new()
+            .name("layrfs2-ctrl-req".into())
+            .spawn(move || {
+                let _guard = guard;
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    handle_connection(stream, required_token.as_deref(), &st);
+                }));
+            });
+    } else {
+        let resp = HttpResponse::error(503, "control server busy");
+        let _ = write_http_response(&mut stream, &resp);
     }
 }
 
@@ -269,6 +361,7 @@ struct HttpRequest {
     method: String,
     path: String,
     query: String,
+    auth_token: Option<String>,
     body: Vec<u8>,
 }
 
@@ -314,10 +407,24 @@ fn status_reason(code: u16) -> &'static str {
     }
 }
 
-fn handle_connection(stream: UnixStream, state: &ProjectState) {
+fn handle_connection<S: Read + Write>(
+    stream: S,
+    required_token: Option<&str>,
+    state: &ProjectState,
+) {
     let mut reader = BufReader::new(stream);
     let resp = match parse_http_request(&mut reader) {
-        Ok(Some(req)) => dispatch_request(state, &req),
+        Ok(Some(req)) => {
+            if let Some(expected) = required_token {
+                if req.auth_token.as_deref() != Some(expected) {
+                    HttpResponse::error(403, "invalid or missing control bearer token")
+                } else {
+                    dispatch_request(state, &req)
+                }
+            } else {
+                dispatch_request(state, &req)
+            }
+        }
         Ok(None) => return, // Peer closed before sending a request
         Err(resp) => resp,
     };
@@ -371,6 +478,7 @@ fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>,
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut auth_token: Option<String> = None;
 
     loop {
         let Some(hdr_line) = read_line_capped(reader, &mut budget)? else {
@@ -395,6 +503,12 @@ fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>,
                 && val.to_ascii_lowercase().contains("chunked")
             {
                 chunked = true;
+            } else if lname == "authorization" {
+                if let Some(tok) = val.strip_prefix("Bearer ").or_else(|| val.strip_prefix("bearer ")) {
+                    auth_token = Some(tok.trim().to_string());
+                }
+            } else if lname == "x-layr-token" {
+                auth_token = Some(val.to_string());
             }
         }
     }
@@ -415,6 +529,7 @@ fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>,
         method,
         path,
         query,
+        auth_token,
         body,
     }))
 }

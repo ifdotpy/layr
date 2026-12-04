@@ -9,6 +9,9 @@ import CryptoKit
 import Darwin
 import Foundation
 import FSKit
+import OSLog
+
+private let layrfs2Log = Logger(subsystem: "dev.layr.fshost.fs", category: "layrfs2")
 
 private struct LayrFS2ProjectConfig: Decodable {
     struct Entry: Decodable {
@@ -100,23 +103,36 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
         let objectsRoot = cfg?.objectsRoot ?? resource.url.appendingPathComponent("objects").path
         let baseline = cfg?.baselineMtime ?? Int64(Date().timeIntervalSince1970)
         guard let h = layr_vfs_project_open(objectsRoot, resource.url.path, baseline) else {
+            layrfs2Log.error("layr_vfs_project_open failed objectsRoot=\(objectsRoot, privacy: .public) project=\(resource.url.path, privacy: .public)")
             throw fs_errorForPOSIXError(EIO)
         }
         for line in cfg?.lines ?? [] {
             let rc = layr_vfs_add_line(h, line.name, line.dir, line.layersJSON ?? "[]", line.baselineMtime ?? baseline)
-            if rc < 0 { layr_vfs_project_close(h); throw fs_errorForPOSIXError(-rc) }
+            if rc < 0 {
+                layrfs2Log.error("layr_vfs_add_line failed line=\(line.name, privacy: .public) rc=\(rc)")
+                layr_vfs_project_close(h); throw fs_errorForPOSIXError(-rc)
+            }
             for (rel, target) in line.managedLinks ?? [:] {
                 let lrc = layr_vfs_set_managed_link(h, line.name, rel, target)
-                if lrc < 0 { layr_vfs_project_close(h); throw fs_errorForPOSIXError(-lrc) }
+                if lrc < 0 {
+                    layrfs2Log.error("layr_vfs_set_managed_link failed line=\(line.name, privacy: .public) rel=\(rel, privacy: .public) rc=\(lrc)")
+                    layr_vfs_project_close(h); throw fs_errorForPOSIXError(-lrc)
+                }
             }
         }
         for run in cfg?.runs ?? [] {
             let rc = layr_vfs_add_run(h, run.name, run.dir, run.layersJSON ?? "[]", run.baselineMtime ?? baseline)
-            if rc < 0 { layr_vfs_project_close(h); throw fs_errorForPOSIXError(-rc) }
+            if rc < 0 {
+                layrfs2Log.error("layr_vfs_add_run failed run=\(run.name, privacy: .public) rc=\(rc)")
+                layr_vfs_project_close(h); throw fs_errorForPOSIXError(-rc)
+            }
         }
         let sockPath = resource.url.appendingPathComponent("layrfs2.sock").path
         let ctrlRC = layr_vfs_project_start_control(h, sockPath)
-        if ctrlRC < 0 { layr_vfs_project_close(h); throw fs_errorForPOSIXError(-ctrlRC) }
+        if ctrlRC < 0 {
+            layrfs2Log.error("layr_vfs_project_start_control failed sock=\(sockPath, privacy: .public) rc=\(ctrlRC)")
+            layr_vfs_project_close(h); throw fs_errorForPOSIXError(-ctrlRC)
+        }
 
         self.handle = h
         self.rootItem = LayrFS2Item(ino: LAYR_VFS_PROJECT_ROOT_INO, parentIno: LAYR_VFS_PROJECT_ROOT_INO, fileType: .directory, lookupRefs: 0)
