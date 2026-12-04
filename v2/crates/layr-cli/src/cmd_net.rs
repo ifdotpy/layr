@@ -61,7 +61,7 @@ pub fn cmd_peer_serve(
                 .map(|l| format!(" --layer {l}"))
                 .collect();
             println!(
-                "  join cmd:  layr2 peer join http://{addr} {}{}",
+                "  join cmd:  layr peer join http://{addr} {}{}",
                 ps.code(),
                 layer_flags
             );
@@ -126,7 +126,7 @@ pub fn cmd_peer_list(ctx: &CliCtx) -> Result<()> {
         return Ok(());
     }
     if peers.is_empty() {
-        println!("(no paired peers yet — use `layr2 peer serve --pair` + `layr2 peer join`)");
+        println!("(no paired peers yet — use `layr peer serve --pair` + `layr peer join`)");
         return Ok(());
     }
     for p in peers {
@@ -228,7 +228,7 @@ fn pick_remote(ctx: &CliCtx, remote_opt: Option<String>) -> Result<String> {
     items
         .first()
         .map(|(k, _)| (*k).clone())
-        .ok_or_else(|| anyhow!("no remotes configured; pass a remote name or run `layr2 remote add`"))
+        .ok_or_else(|| anyhow!("no remotes configured; pass a remote name or run `layr remote add`"))
 }
 
 pub fn cmd_push(

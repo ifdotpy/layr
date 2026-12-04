@@ -5,12 +5,13 @@
 //! `config` (`core.splitIndex`, `core.checkStat=minimal`), and `objects/info/alternates`
 //! pointing at `~/.layr/objects/git` — zero pack duplication and zero private-layer leakage!
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use layr_objects::{GitObjKind, GitOid, ObjectPool};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Ensure a line's native `.git/` control directory exists (either directly or linked via
 /// `.layr-git/`), pointing `objects/info/alternates` to `pool.git_objects_dir()`.
@@ -22,13 +23,47 @@ pub fn sync_line_dot_git(
     head_oid: Option<&GitOid>,
     all_main_refs: &BTreeMap<String, GitOid>,
 ) -> Result<()> {
+    sync_line_dot_git_with_alternates(
+        line_dir,
+        dot_git_dir,
+        pool,
+        branch_name,
+        head_oid,
+        all_main_refs,
+        &[],
+    )
+}
+
+/// Ensure a line's native `.git/` control directory exists (either directly or linked via
+/// `.layr-git/`), pointing `objects/info/alternates` to `pool.git_objects_dir()` plus each
+/// existing directory in `extra_alternates`.
+pub fn sync_line_dot_git_with_alternates(
+    line_dir: &Path,
+    dot_git_dir: &Path,
+    pool: &ObjectPool,
+    branch_name: &str,
+    head_oid: Option<&GitOid>,
+    all_main_refs: &BTreeMap<String, GitOid>,
+    extra_alternates: &[PathBuf],
+) -> Result<()> {
     fs::create_dir_all(dot_git_dir.join("objects/info"))?;
     fs::create_dir_all(dot_git_dir.join("refs/heads"))?;
     fs::create_dir_all(dot_git_dir.join("refs/tags"))?;
 
-    // Point alternates directly at the canonical public-only Git object store.
+    // Point alternates directly at the canonical public-only Git object store plus any
+    // existing extra alternate object/pack directories.
     let alt_path = dot_git_dir.join("objects/info/alternates");
-    let alt_content = format!("{}\n", pool.git_objects_dir().display());
+    let primary = pool.git_objects_dir();
+    let mut alt_lines = vec![primary.display().to_string()];
+    for extra in extra_alternates {
+        if extra.is_dir() && *extra != primary {
+            let s = extra.display().to_string();
+            if !alt_lines.contains(&s) {
+                alt_lines.push(s);
+            }
+        }
+    }
+    let alt_content = format!("{}\n", alt_lines.join("\n"));
     fs::write(&alt_path, alt_content)?;
 
     // Fast git config per ADR-0005 / benchmarks (`core.splitIndex`, `core.checkStat=minimal`).
@@ -172,38 +207,285 @@ pub fn import_git_dir_objects(
         bail!("git rev-list failed: {}", String::from_utf8_lossy(&rev_list.stderr));
     }
 
-    let mut imported = Vec::new();
-    let mut seen = HashSet::new();
+    let mut oids = Vec::new();
     for line in String::from_utf8_lossy(&rev_list.stdout).lines() {
         let Some(hex_oid) = line.split_whitespace().next() else { continue };
-        let oid = GitOid::from_hex(hex_oid)?;
-        if !seen.insert(oid) || pool.has_git(&oid) {
+        oids.push(GitOid::from_hex(hex_oid)?);
+    }
+    import_git_objects_batch(git_dir, pool, &oids)
+}
+
+/// Import a batch of canonical Git objects from `git_dir` into `pool` using a single
+/// `git cat-file --batch` pipe. Deduplicates OIDs, skips objects already present in `pool`,
+/// and ignores `<oid> missing` responses gracefully.
+pub fn import_git_objects_batch(
+    git_dir: &Path,
+    pool: &ObjectPool,
+    oids: &[GitOid],
+) -> Result<Vec<GitOid>> {
+    let mut seen = HashSet::with_capacity(oids.len());
+    let mut missing = Vec::new();
+    for &oid in oids {
+        if seen.insert(oid) && !pool.has_git(&oid) {
+            missing.push(oid);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut child = Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawn git cat-file --batch")?;
+
+    let mut stdin = child.stdin.take().context("take git cat-file stdin")?;
+    let stdout = child.stdout.take().context("take git cat-file stdout")?;
+    let mut stderr = child.stderr.take().context("take git cat-file stderr")?;
+
+    let writer_handle = std::thread::spawn(move || -> std::io::Result<()> {
+        let mut w = BufWriter::new(&mut stdin);
+        for oid in missing {
+            writeln!(w, "{oid}")?;
+        }
+        w.flush()?;
+        Ok(())
+    });
+
+    let stderr_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut err_buf = Vec::new();
+        let _ = stderr.read_to_end(&mut err_buf);
+        err_buf
+    });
+
+    let mut reader = BufReader::new(stdout);
+    let mut header = String::new();
+    let mut buf = Vec::new();
+    let mut imported = Vec::new();
+    let mut parse_err: Option<anyhow::Error> = None;
+
+    loop {
+        header.clear();
+        let n = match reader.read_line(&mut header) {
+            Ok(n) => n,
+            Err(e) => {
+                parse_err = Some(anyhow::Error::from(e).context("read git cat-file --batch header"));
+                break;
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        let line = header.trim_end_matches(&['\r', '\n'][..]);
+        if line.is_empty() {
             continue;
         }
-        let kind_out = Command::new("git")
-            .arg("--git-dir")
-            .arg(git_dir)
-            .args(["cat-file", "-t", hex_oid])
-            .output()?;
-        if !kind_out.status.success() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() == 2 && parts[1] == "missing" {
             continue;
         }
-        let kind = GitObjKind::from_str(std::str::from_utf8(&kind_out.stdout)?.trim())?;
-        let body_out = Command::new("git")
-            .arg("--git-dir")
-            .arg(git_dir)
-            .args(["cat-file", kind.as_str(), hex_oid])
-            .output()?;
-        if !body_out.status.success() {
-            bail!("git cat-file failed for {hex_oid}");
+        if parts.len() < 3 {
+            parse_err = Some(anyhow!("unexpected git cat-file --batch header: '{line}'"));
+            break;
         }
-        let stored = pool.put_git_object(kind, &body_out.stdout)?;
+        let oid = match GitOid::from_hex(parts[0]) {
+            Ok(o) => o,
+            Err(e) => {
+                parse_err = Some(e);
+                break;
+            }
+        };
+        let kind_str = parts[1];
+        let size: usize = match parts[2].parse() {
+            Ok(s) => s,
+            Err(e) => {
+                parse_err = Some(
+                    anyhow::Error::from(e)
+                        .context(format!("parse size in git cat-file --batch header: '{line}'")),
+                );
+                break;
+            }
+        };
+        buf.resize(size, 0);
+        if let Err(e) = reader.read_exact(&mut buf) {
+            parse_err =
+                Some(anyhow::Error::from(e).context(format!("read {size} bytes for git object {oid}")));
+            break;
+        }
+        let mut nl = [0u8; 1];
+        if let Err(e) = reader.read_exact(&mut nl) {
+            parse_err = Some(
+                anyhow::Error::from(e).context(format!("read trailing newline after git object {oid}")),
+            );
+            break;
+        }
+        let Ok(kind) = GitObjKind::from_str(kind_str) else {
+            continue;
+        };
+        let stored = match pool.put_git_object(kind, &buf) {
+            Ok(s) => s,
+            Err(e) => {
+                parse_err = Some(e);
+                break;
+            }
+        };
         if stored != oid {
-            bail!("canonical Git SHA mismatch on import: git={oid}, layr={stored}");
+            parse_err = Some(anyhow!(
+                "canonical Git SHA mismatch on import: git={oid}, layr={stored}"
+            ));
+            break;
         }
         imported.push(oid);
     }
+
+    drop(reader);
+    let status = child.wait().context("wait git cat-file --batch")?;
+    let writer_res = writer_handle.join();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+    if let Some(err) = parse_err {
+        return Err(err);
+    }
+    if !status.success() {
+        bail!(
+            "git cat-file --batch failed: {}",
+            String::from_utf8_lossy(&stderr_bytes).trim()
+        );
+    }
+    match writer_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return Err(anyhow::Error::from(e).context("write to git cat-file --batch stdin"));
+        }
+        Err(_) => bail!("git cat-file --batch stdin writer thread panicked"),
+    }
+
     Ok(imported)
+}
+
+/// Collect the commit OID plus all tree and blob OIDs of a single commit snapshot
+/// (skipping `160000` `commit` submodule entries).
+pub fn collect_snapshot_objects(git_dir: &Path, commit_hex: &str) -> Result<Vec<GitOid>> {
+    let commit_out = Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["rev-parse", "--verify", &format!("{commit_hex}^{{commit}}")])
+        .output()
+        .context("git rev-parse commit")?;
+    if !commit_out.status.success() {
+        bail!(
+            "git rev-parse {commit_hex}^{{commit}} failed: {}",
+            String::from_utf8_lossy(&commit_out.stderr).trim()
+        );
+    }
+    let commit_oid = GitOid::from_hex(std::str::from_utf8(&commit_out.stdout)?)?;
+
+    let tree_out = Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["rev-parse", "--verify", &format!("{commit_oid}^{{tree}}")])
+        .output()
+        .context("git rev-parse tree")?;
+    if !tree_out.status.success() {
+        bail!(
+            "git rev-parse {commit_oid}^{{tree}} failed: {}",
+            String::from_utf8_lossy(&tree_out.stderr).trim()
+        );
+    }
+    let root_tree_oid = GitOid::from_hex(std::str::from_utf8(&tree_out.stdout)?)?;
+
+    let ls_tree = Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["ls-tree", "-r", "-t", "-z", &root_tree_oid.to_hex()])
+        .output()
+        .context("git ls-tree -r -t -z")?;
+    if !ls_tree.status.success() {
+        bail!(
+            "git ls-tree failed: {}",
+            String::from_utf8_lossy(&ls_tree.stderr).trim()
+        );
+    }
+
+    let mut seen = HashSet::new();
+    let mut oids = Vec::new();
+    if seen.insert(commit_oid) {
+        oids.push(commit_oid);
+    }
+    if seen.insert(root_tree_oid) {
+        oids.push(root_tree_oid);
+    }
+
+    for entry in ls_tree.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let meta = match entry.iter().position(|&b| b == b'\t') {
+            Some(pos) => &entry[..pos],
+            None => entry,
+        };
+        let meta_str = std::str::from_utf8(meta).context("utf8 in git ls-tree metadata")?;
+        let mut parts = meta_str.split_whitespace();
+        let Some(mode) = parts.next() else { continue };
+        let Some(obj_type) = parts.next() else { continue };
+        let Some(oid_hex) = parts.next() else { continue };
+        if mode == "160000" || obj_type == "commit" {
+            continue;
+        }
+        let oid = GitOid::from_hex(oid_hex)?;
+        if seen.insert(oid) {
+            oids.push(oid);
+        }
+    }
+
+    Ok(oids)
+}
+
+/// Collect up to `max_commits` commit OIDs reachable from `tips` (commits only).
+pub fn collect_commit_history(
+    git_dir: &Path,
+    tips: &[String],
+    max_commits: usize,
+) -> Result<Vec<GitOid>> {
+    if tips.is_empty() || max_commits == 0 {
+        return Ok(Vec::new());
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("--git-dir")
+        .arg(git_dir)
+        .arg("rev-list")
+        .arg(format!("--max-count={max_commits}"));
+    for tip in tips {
+        cmd.arg(tip);
+    }
+    cmd.arg("--");
+
+    let out = cmd.output().context("git rev-list --max-count")?;
+    if !out.status.success() {
+        bail!(
+            "git rev-list failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+
+    let mut seen = HashSet::new();
+    let mut oids = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let hex = line.trim();
+        if hex.is_empty() {
+            continue;
+        }
+        let oid = GitOid::from_hex(hex)?;
+        if seen.insert(oid) {
+            oids.push(oid);
+        }
+    }
+    Ok(oids)
 }
 
 fn make_temp_git_bridge(pool: &ObjectPool) -> Result<PathBuf> {

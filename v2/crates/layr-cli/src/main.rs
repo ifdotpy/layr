@@ -14,9 +14,9 @@ use std::process::ExitCode;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "layr2",
+    name = "layr",
     version,
-    about = "Layr v2 — Daemonless Git-compatible stacked-layer VCS with first-class build caches and peer mesh"
+    about = "Layr — Daemonless Git-compatible stacked-layer VCS with first-class build caches and peer mesh"
 )]
 struct Cli {
     /// Override Layr v2 home directory (default: $LAYR_HOME or ~/.layr)
@@ -301,11 +301,49 @@ enum Cmd {
         #[arg(long)]
         max_cache_gb: Option<u64>,
     },
-    /// One-shot non-destructive import from a Layr v1 store or Git repository
-    ImportV1 {
-        path: PathBuf,
+    /// Resolve a revset (`@`, `main`, commit prefix, etc.) to its canonical commit OID
+    RevParse {
+        #[arg(default_value = "@")]
+        rev: String,
+        #[arg(long, default_value = "main")]
+        layer: String,
         #[arg(long)]
+        short: bool,
+    },
+    /// Inspect or update project `layr.toml` checks, protection, and settings
+    Config {
+        #[command(subcommand)]
+        sub: ConfigCmd,
+    },
+    /// Non-destructive migration from a Layr v1 store (`LAYR_ROOT`) or Git repo into Layr v2
+    #[command(alias = "import-v1")]
+    MigrateV1 {
+        /// Path to v1 store root (`LAYR_ROOT`), v1 project dir, or Git repository
+        path: PathBuf,
+        /// Filter or override project name
+        #[arg(long = "project-name")]
         project_name: Option<String>,
+        /// Comma-separated subset of v1 lines to migrate (default: `main` + recently active lines)
+        #[arg(long, value_delimiter = ',')]
+        lines: Vec<String>,
+        /// Migrate all non-deleted lines recorded in v1 `layr.sqlite`
+        #[arg(long)]
+        all_lines: bool,
+        /// Maximum number of historical commits to import into `meta.sqlite`
+        #[arg(long, default_value_t = 50_000)]
+        history_depth: usize,
+        /// Skip migrating warm cache directories (`target`, `artifacts`, `node_modules`)
+        #[arg(long)]
+        skip_caches: bool,
+        /// Skip reflinking historical Git packfiles into `<project>/git-packs`
+        #[arg(long)]
+        skip_packs: bool,
+        /// Skip materializing working-tree files on disk (useful when mounting via LayrFS/FUSE3)
+        #[arg(long)]
+        no_materialize: bool,
+        /// Verify tree file-count and Git OID parity between v1 `main` and v2 `main`
+        #[arg(long)]
+        verify: bool,
     },
 }
 
@@ -528,6 +566,16 @@ enum HostCmd {
     Stop,
 }
 
+#[derive(Subcommand, Debug)]
+enum ConfigCmd {
+    /// Get a check command or setting by key (e.g. `check.fast`)
+    Get { key: String },
+    /// Set a check command or setting by key (e.g. `check.fast "tools/check-fast"`)
+    Set { key: String, value: String },
+    /// List project configuration (`layr.toml`)
+    List,
+}
+
 fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
     let mut args = env::args();
     let argv0 = args.next()?;
@@ -736,7 +784,36 @@ fn run_cli(cli: Cli) -> Result<i32> {
         Cmd::Gc { stats, grace_secs, max_cache_gb } => {
             cmd_net::cmd_gc(&ctx, stats, grace_secs, max_cache_gb)?
         }
-        Cmd::ImportV1 { path, project_name } => import_v1::cmd_import_v1(&ctx, path, project_name)?,
+        Cmd::RevParse { rev, layer, short } => cmd_vcs::cmd_rev_parse(&ctx, rev, layer, short)?,
+        Cmd::Config { sub } => match sub {
+            ConfigCmd::Get { key } => cmd_vcs::cmd_config_get(&ctx, key)?,
+            ConfigCmd::Set { key, value } => cmd_vcs::cmd_config_set(&ctx, key, value)?,
+            ConfigCmd::List => cmd_vcs::cmd_config_list(&ctx)?,
+        },
+        Cmd::MigrateV1 {
+            path,
+            project_name,
+            lines,
+            all_lines,
+            history_depth,
+            skip_caches,
+            skip_packs,
+            no_materialize,
+            verify,
+        } => import_v1::cmd_migrate_v1(
+            &ctx,
+            import_v1::MigrateV1Options {
+                path,
+                project_name,
+                lines,
+                all_lines,
+                history_depth,
+                skip_caches,
+                skip_packs,
+                no_materialize,
+                verify,
+            },
+        )?,
     }
     Ok(0)
 }

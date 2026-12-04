@@ -2,8 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-fn layr2_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_layr2"))
+fn layr_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_layr"))
 }
 
 fn tmp_dir(name: &str) -> PathBuf {
@@ -19,13 +19,13 @@ fn tmp_dir(name: &str) -> PathBuf {
 }
 
 fn run_layr(home: &Path, cwd: Option<&Path>, args: &[&str]) -> Output {
-    let mut cmd = Command::new(layr2_bin());
+    let mut cmd = Command::new(layr_bin());
     cmd.arg("--home").arg(home);
     cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    cmd.output().expect("spawn layr2")
+    cmd.output().expect("spawn layr")
 }
 
 fn assert_ok(out: &Output, label: &str) -> String {
@@ -140,7 +140,7 @@ fn cli_full_workflow_layers_checkpoints_overlap_retest_queue_and_import_v1() {
     let cc_dir = tmp_dir("cc-symlink");
     let cc_link = cc_dir.join("layr-cc");
     #[cfg(unix)]
-    std::os::unix::fs::symlink(layr2_bin(), &cc_link).unwrap();
+    std::os::unix::fs::symlink(layr_bin(), &cc_link).unwrap();
     let cc_out = Command::new(&cc_link)
         .current_dir(&a1_dir)
         .env("LAYR_HOME", &home)
@@ -198,11 +198,15 @@ fn cli_full_workflow_layers_checkpoints_overlap_retest_queue_and_import_v1() {
     let op_out = assert_ok(&run_layr(&home, Some(&a1_dir), &["op", "log"]), "op log");
     assert!(!op_out.trim().is_empty());
 
-    // 9. One-shot non-destructive `import-v1` from a mock v1 store layout
+    // 9. One-shot non-destructive `migrate-v1 --verify` from a realistic Layr v1 store layout
+    //    (`projects/legacy-app/git`, `meta/db/layr.sqlite`, `refs/layr/states/<display>`, dirty files, config!)
     let v1_store = tmp_dir("v1-store");
     let v1_work = tmp_dir("v1-work");
-    let v1_bare = v1_store.join("projects/legacy-app/repo.git");
+    let v1_proj = v1_store.join("projects/legacy-app");
+    let v1_bare = v1_proj.join("git");
     fs::create_dir_all(&v1_bare).unwrap();
+    fs::create_dir_all(v1_proj.join("meta/db")).unwrap();
+    fs::create_dir_all(v1_proj.join("lines/main")).unwrap();
     assert!(Command::new("git").args(["init", "--bare", v1_bare.to_str().unwrap()]).status().unwrap().success());
     assert!(Command::new("git").args(["init", "-b", "main", v1_work.to_str().unwrap()]).status().unwrap().success());
     assert!(Command::new("git").current_dir(&v1_work).args(["config", "user.email", "t@layr.dev"]).status().unwrap().success());
@@ -213,18 +217,78 @@ fn cli_full_workflow_layers_checkpoints_overlap_retest_queue_and_import_v1() {
     let expected_sha = String::from_utf8(
         Command::new("git").current_dir(&v1_work).args(["rev-parse", "HEAD"]).output().unwrap().stdout
     ).unwrap().trim().to_string();
-    assert!(Command::new("git").current_dir(&v1_work).args(["push", v1_bare.to_str().unwrap(), "main:refs/heads/main"]).status().unwrap().success());
+    let fake_display = "deadbeef00112233445566778899aabb";
+    assert!(Command::new("git")
+        .current_dir(&v1_work)
+        .args(["push", v1_bare.to_str().unwrap(), &format!("main:refs/layr/states/{fake_display}")])
+        .status()
+        .unwrap()
+        .success());
+    // Populate realistic v1 `layr.sqlite` metadata + uncommitted dirty file in `lines/main`
+    {
+        let conn = rusqlite::Connection::open(v1_proj.join("meta/db/layr.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE states (id TEXT PRIMARY KEY, display TEXT UNIQUE, kind TEXT, line TEXT, time INTEGER, rec TEXT, present INTEGER DEFAULT 1, deleted INTEGER DEFAULT 0, dropped INTEGER DEFAULT 0, machine TEXT);
+             CREATE TABLE lines (id TEXT PRIMARY KEY, name TEXT, owner INTEGER, machine TEXT, head TEXT, deleted INTEGER DEFAULT 0, time INTEGER, ord TEXT);
+             CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT, ord TEXT);
+             CREATE TABLE tags (name TEXT PRIMARY KEY, state TEXT, message TEXT, time INTEGER, deleted INTEGER DEFAULT 0, ord TEXT);
+             CREATE TABLE git_map (state TEXT, gcommit TEXT, PRIMARY KEY(state, gcommit));
+             INSERT INTO states(id, display, kind, line, time) VALUES('st-1', 'deadbeef00112233445566778899aabb', 'commit', 'ln-1', 1796416759695);
+             INSERT INTO lines(id, name, head, deleted, time) VALUES('ln-1', 'main', 'st-1', 0, 1796416759695);
+             INSERT INTO lines(id, name, head, deleted, time) VALUES('ln-2', 'feature-migrated', 'st-1', 0, 1796416759695);
+             INSERT INTO config(key, value) VALUES('check.fast', '\"tools/check-fast\"');
+             INSERT INTO config(key, value) VALUES('checks.lines', '{\"main\":[\"fast\"]}');
+             INSERT INTO config(key, value) VALUES('cloud.remote.garage.url', '\"s3://attar-artifacts/layr-stores/legacy-app\"');",
+        )
+        .unwrap();
+    }
+    fs::write(v1_proj.join("lines/main/README.md"), "# legacy v1\n").unwrap();
+    fs::write(v1_proj.join("lines/main/UNCOMMITTED.txt"), "keep-me\n").unwrap();
 
     let imp_out = assert_ok(
-        &run_layr(&home, None, &["import-v1", v1_store.to_str().unwrap()]),
-        "import-v1",
+        &run_layr(
+            &home,
+            None,
+            &["migrate-v1", v1_store.to_str().unwrap(), "--verify", "--skip-caches"],
+        ),
+        "migrate-v1 --verify",
     );
     assert!(imp_out.contains("legacy-app"));
-    let imported_readme = fs::read_to_string(home.join("projects/legacy-app/lines/main/README.md")).unwrap();
+    assert!(imp_out.contains("verified:  PASS (1 files match v1 main 100%"));
+    assert!(imp_out.contains("s3://attar-artifacts/layr-stores/legacy-app-v2"));
+    let imported_main = home.join("projects/legacy-app/lines/main");
+    let imported_readme = fs::read_to_string(imported_main.join("README.md")).unwrap();
     assert_eq!(imported_readme, "# legacy v1\n");
+    assert_eq!(
+        fs::read_to_string(imported_main.join("UNCOMMITTED.txt")).unwrap(),
+        "keep-me\n",
+        "migrate-v1 must preserve uncommitted dirty files!"
+    );
+    let rev_out = assert_ok(
+        &run_layr(&home, Some(&imported_main), &["rev-parse", "@"]),
+        "rev-parse @",
+    );
+    assert_eq!(rev_out.trim(), expected_sha, "migrate-v1 MUST preserve exact Git SHA-1 parity!");
+    let cfg_fast = assert_ok(
+        &run_layr(&home, Some(&imported_main), &["config", "get", "check.fast"]),
+        "config get check.fast",
+    );
+    assert_eq!(cfg_fast.trim(), "tools/check-fast");
+    assert_ok(
+        &run_layr(&home, Some(&imported_main), &["config", "set", "check.unit", "cargo test"]),
+        "config set check.unit",
+    );
+    assert_eq!(
+        assert_ok(
+            &run_layr(&home, Some(&imported_main), &["config", "get", "check.unit"]),
+            "config get check.unit",
+        )
+        .trim(),
+        "cargo test"
+    );
     let v2_sha = String::from_utf8(
         Command::new("git")
-            .current_dir(home.join("projects/legacy-app/lines/main"))
+            .current_dir(&imported_main)
             .args(["rev-parse", "HEAD"])
             .output()
             .unwrap()
@@ -233,7 +297,7 @@ fn cli_full_workflow_layers_checkpoints_overlap_retest_queue_and_import_v1() {
     .unwrap()
     .trim()
     .to_string();
-    assert_eq!(v2_sha, expected_sha, "import-v1 MUST preserve exact Git SHA-1 parity!");
+    assert_eq!(v2_sha, expected_sha, "migrate-v1 MUST preserve exact native .git SHA-1 parity!");
 
     // 10. GC stats & GC run
     let gc_stats = assert_ok(&run_layr(&home, Some(&main_dir), &["gc", "--stats"]), "gc --stats");
@@ -265,7 +329,7 @@ fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
         }
     }
     let mut host_guard = HostGuard(
-        Command::new(layr2_bin())
+        Command::new(layr_bin())
             .arg("--home")
             .arg(&home)
             .args(["host", "start", "--listen", "127.0.0.1:0"])

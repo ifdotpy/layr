@@ -11,7 +11,9 @@
 use crate::config::{GlobalConfig, LayerDecl, RepoConfig};
 use crate::conflict::{contains_conflict_markers, merge_3way, unified_diff};
 use crate::db::ProjectDb;
-use crate::git::{git_fetch_public, git_push_public, import_git_dir_objects, sync_line_dot_git};
+use crate::git::{
+    git_fetch_public, git_push_public, import_git_dir_objects, sync_line_dot_git_with_alternates,
+};
 use crate::layer::{unlock_peer_layers, LayerRouter};
 use crate::model::*;
 use crate::revset::{eval_revset, RevsetContext};
@@ -150,6 +152,41 @@ impl Repo {
         }
         out.sort();
         Ok(out)
+    }
+
+    /// Directory under the project root holding shared historical Git packfiles (`<project_dir>/git-packs`).
+    pub fn git_packs_dir(&self) -> PathBuf {
+        self.project_dir.join("git-packs")
+    }
+
+    /// Load repository-level configuration (`<project_dir>/layr.toml`), falling back to the
+    /// `main` line's `layr.toml` if no project-level file exists.
+    pub fn load_repo_config(&self) -> Result<RepoConfig> {
+        if self.project_dir.join("layr.toml").is_file() {
+            return RepoConfig::load(&self.project_dir);
+        }
+        if let Some(main_line) = self.get_line("main")? {
+            let line_path = Path::new(&main_line.path);
+            if line_path.join("layr.toml").is_file() {
+                return RepoConfig::load(line_path);
+            }
+        }
+        Ok(RepoConfig::default())
+    }
+
+    /// Atomically persist repository-level configuration to `<project_dir>/layr.toml`.
+    pub fn save_repo_config(&self, cfg: &RepoConfig) -> Result<()> {
+        fs::create_dir_all(&self.project_dir)?;
+        let path = self.project_dir.join("layr.toml");
+        let text = toml::to_string_pretty(cfg)?;
+        let tmp = self.project_dir.join(format!(
+            ".layr.toml.{}.{}.tmp",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -1026,7 +1063,17 @@ impl Repo {
         }
         let head = line.layer_heads.get("main").and_then(|s| GitOid::from_hex(s).ok());
         let dot_git = line_dir.join(".git");
-        sync_line_dot_git(line_dir, &dot_git, &self.pool, &line.name, head.as_ref(), &map)
+        let packs_dir = self.git_packs_dir();
+        let extra_alts = if packs_dir.is_dir() { vec![packs_dir] } else { Vec::new() };
+        sync_line_dot_git_with_alternates(
+            line_dir,
+            &dot_git,
+            &self.pool,
+            &line.name,
+            head.as_ref(),
+            &map,
+            &extra_alts,
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -1038,8 +1085,17 @@ impl Repo {
         let root = Path::new(&line.path);
         let layers = self.list_layers()?;
         let router = LayerRouter::from_layers(&layers)?;
-        let repo_cfg = RepoConfig::load(root).unwrap_or_default();
-        let cache_paths: HashSet<String> = repo_cfg.caches.values().map(|c| c.path.clone()).collect();
+        let mut cache_paths: HashSet<String> = self
+            .load_repo_config()
+            .unwrap_or_default()
+            .caches
+            .values()
+            .map(|c| c.path.clone())
+            .collect();
+        let line_cfg = RepoConfig::load(root).unwrap_or_default();
+        for c in line_cfg.caches.values() {
+            cache_paths.insert(c.path.clone());
+        }
 
         let mut by_layer: BTreeMap<String, BTreeMap<String, FlatFile>> = BTreeMap::new();
         for l in &layers {
@@ -2068,37 +2124,65 @@ impl Repo {
         Ok(tip)
     }
 
+    /// Index a batch of canonical Git commit objects from `self.pool` into SQLite in a single
+    /// write transaction. Returns the number of newly indexed commits.
+    pub fn index_git_commits(&self, oids: &[GitOid]) -> Result<usize> {
+        let mut seen = HashSet::with_capacity(oids.len());
+        let mut rows = Vec::new();
+        for &oid in oids {
+            if !seen.insert(oid) {
+                continue;
+            }
+            if let Ok((GitObjKind::Commit, raw)) = self.pool.get_git_object(&oid) {
+                if let Ok(gc) = decode_git_commit(&raw) {
+                    let parent_strs: Vec<String> = gc.parents.iter().map(|p| p.to_hex()).collect();
+                    let parents_json = serde_json::to_string(&parent_strs)?;
+                    let cid = gc.change_id.unwrap_or_else(|| format!("git-{}", oid.short()));
+                    let author = format!("{} <{}>", gc.author_name, gc.author_email);
+                    rows.push((
+                        oid.to_hex(),
+                        cid,
+                        parents_json,
+                        gc.tree.to_hex(),
+                        author,
+                        gc.message.into_bytes(),
+                        gc.timestamp,
+                        raw,
+                    ));
+                }
+            }
+        }
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        self.db.write(|tx| {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO commits(oid, layer, change_id, parents_json, tree_id, on_base, author, message_blob, has_conflicts, timestamp, raw_git)
+                 VALUES(?1, 'main', ?2, ?3, ?4, NULL, ?5, ?6, 0, ?7, ?8)",
+            )?;
+            let mut indexed = 0usize;
+            for (oid_hex, cid, parents_json, tree_hex, author, msg_bytes, timestamp, raw) in &rows {
+                indexed += stmt.execute(params![
+                    oid_hex,
+                    cid,
+                    parents_json,
+                    tree_hex,
+                    author,
+                    msg_bytes,
+                    timestamp,
+                    raw
+                ])?;
+            }
+            Ok(indexed)
+        })
+    }
+
     fn index_imported_git_commits(&self, oids: &[GitOid], tip: &GitOid) -> Result<()> {
         let mut all = oids.to_vec();
         if !all.contains(tip) {
             all.push(*tip);
         }
-        for oid in all {
-            if let Ok((GitObjKind::Commit, raw)) = self.pool.get_git_object(&oid) {
-                if let Ok(gc) = decode_git_commit(&raw) {
-                    let parent_strs: Vec<String> = gc.parents.iter().map(|p| p.to_hex()).collect();
-                    let cid = gc.change_id.unwrap_or_else(|| format!("git-{}", oid.short()));
-                    let author = format!("{} <{}>", gc.author_name, gc.author_email);
-                    self.db.write(|tx| {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO commits(oid, layer, change_id, parents_json, tree_id, on_base, author, message_blob, has_conflicts, timestamp, raw_git)
-                             VALUES(?1, 'main', ?2, ?3, ?4, NULL, ?5, ?6, 0, ?7, ?8)",
-                            params![
-                                oid.to_hex(),
-                                cid,
-                                serde_json::to_string(&parent_strs)?,
-                                gc.tree.to_hex(),
-                                author,
-                                gc.message.as_bytes(),
-                                gc.timestamp,
-                                raw
-                            ],
-                        )?;
-                        Ok(())
-                    })?;
-                }
-            }
-        }
+        self.index_git_commits(&all)?;
         Ok(())
     }
 

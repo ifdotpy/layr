@@ -13,7 +13,11 @@ pub use config::{
 };
 pub use conflict::{contains_conflict_markers, merge_3way, unified_diff, MergeOutcome};
 pub use db::ProjectDb;
-pub use git::{git_fetch_public, git_push_public, import_git_dir_objects, sync_line_dot_git};
+pub use git::{
+    collect_commit_history, collect_snapshot_objects, git_fetch_public, git_push_public,
+    import_git_dir_objects, import_git_objects_batch, sync_line_dot_git,
+    sync_line_dot_git_with_alternates,
+};
 pub use layer::{unlock_peer_layers, LayerRouter};
 pub use model::*;
 pub use repo::{short_oid, FlatFile, Repo};
@@ -145,5 +149,157 @@ mod tests {
         assert_ne!(after_undo_head, m.commit_oid);
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn batched_git_import_snapshot_history_alternates_and_repo_config() {
+        use layr_objects::{GitObjKind, GitOid};
+
+        let home = tmp_home("batch-git-home");
+        let src = tmp_home("batch-git-src");
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // Build a real 3-commit Git repo where commit 1 has a blob deleted in commit 2,
+        // and commit 3 has a nested dir + a 160000 submodule entry.
+        run_git(&src, &["init", "-b", "main"]);
+        fs::write(src.join("old_only.txt"), "only in commit 1\n").unwrap();
+        run_git(&src, &["add", "old_only.txt"]);
+        run_git(&src, &["commit", "-m", "commit 1"]);
+        let c1 = GitOid::from_hex(&run_git(&src, &["rev-parse", "HEAD"])).unwrap();
+        let old_blob = GitOid::from_hex(&run_git(&src, &["rev-parse", "HEAD:old_only.txt"])).unwrap();
+
+        fs::remove_file(src.join("old_only.txt")).unwrap();
+        fs::create_dir_all(src.join("nested/sub")).unwrap();
+        fs::write(src.join("nested/sub/hello.txt"), "hello v2\n").unwrap();
+        run_git(&src, &["add", "-A"]);
+        run_git(&src, &["commit", "-m", "commit 2"]);
+        let c2 = GitOid::from_hex(&run_git(&src, &["rev-parse", "HEAD"])).unwrap();
+
+        // Add a 160000 gitlink entry (submodule) pointing to a fake commit SHA that doesn't exist locally.
+        let fake_submod = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let fake_submod_oid = GitOid::from_hex(fake_submod).unwrap();
+        run_git(
+            &src,
+            &["update-index", "--add", "--cacheinfo", &format!("160000,{fake_submod},ext/submod")],
+        );
+        fs::write(src.join("root.txt"), "root file\n").unwrap();
+        run_git(&src, &["add", "root.txt"]);
+        run_git(&src, &["commit", "-m", "commit 3"]);
+        let c3 = GitOid::from_hex(&run_git(&src, &["rev-parse", "HEAD"])).unwrap();
+        let root_blob = GitOid::from_hex(&run_git(&src, &["rev-parse", "HEAD:root.txt"])).unwrap();
+        let nested_blob =
+            GitOid::from_hex(&run_git(&src, &["rev-parse", "HEAD:nested/sub/hello.txt"])).unwrap();
+
+        // Repack the source repo so all objects live in a packfile.
+        run_git(&src, &["repack", "-ad"]);
+        let src_git_dir = src.join(".git");
+
+        let repo = Repo::init(&home, "demo").unwrap();
+
+        // 1. collect_snapshot_objects captures c3 + trees + current blobs, skipping old_only.txt and 160000 submod!
+        let snap = collect_snapshot_objects(&src_git_dir, &c3.to_hex()).unwrap();
+        assert!(snap.contains(&c3));
+        assert!(snap.contains(&root_blob));
+        assert!(snap.contains(&nested_blob));
+        assert!(!snap.contains(&old_blob), "snapshot must not include blobs from older commits");
+        assert!(!snap.contains(&fake_submod_oid), "snapshot must skip 160000 submodule entries");
+
+        // 2. import_git_objects_batch imports snapshot + gracefully ignores missing OIDs and duplicates!
+        let mut batch_req = snap.clone();
+        batch_req.push(c3); // duplicate
+        batch_req.push(fake_submod_oid); // missing in git_dir
+        let imported = import_git_objects_batch(&src_git_dir, &repo.pool, &batch_req).unwrap();
+        assert_eq!(imported.len(), snap.len());
+        for oid in &snap {
+            assert!(repo.pool.has_git(oid));
+        }
+        assert!(!repo.pool.has_git(&fake_submod_oid));
+        // Second call skips all already-imported objects.
+        let imported_again = import_git_objects_batch(&src_git_dir, &repo.pool, &snap).unwrap();
+        assert!(imported_again.is_empty());
+
+        // 3. collect_commit_history respects max_commits and returns commits only.
+        let hist_2 = collect_commit_history(&src_git_dir, &[c3.to_hex()], 2).unwrap();
+        assert_eq!(hist_2, vec![c3, c2]);
+        let hist_all = collect_commit_history(&src_git_dir, &[c3.to_hex()], 10).unwrap();
+        assert_eq!(hist_all, vec![c3, c2, c1]);
+
+        let hist_imported = import_git_objects_batch(&src_git_dir, &repo.pool, &hist_all).unwrap();
+        assert_eq!(hist_imported, vec![c2, c1]); // c3 was already imported
+        for oid in &hist_all {
+            let (kind, _) = repo.pool.get_git_object(oid).unwrap();
+            assert_eq!(kind, GitObjKind::Commit);
+        }
+
+        // Batched SQLite commit indexing in a single transaction.
+        let indexed = repo.index_git_commits(&hist_all).unwrap();
+        assert_eq!(indexed, 3);
+        let indexed_again = repo.index_git_commits(&hist_all).unwrap();
+        assert_eq!(indexed_again, 0);
+        assert_eq!(repo.get_commit(&c1.to_hex()).unwrap().unwrap().message.trim(), "commit 1");
+        assert_eq!(repo.get_commit(&c3.to_hex()).unwrap().unwrap().message.trim(), "commit 3");
+
+        // 4. git_packs_dir alternates: copy pack/ into repo.git_packs_dir() and verify `refresh_line_git`
+        // exposes historical blobs (like old_blob) to `git` without duplicating them into `pool`!
+        assert!(!repo.pool.has_git(&old_blob));
+        let packs_dest = repo.git_packs_dir().join("pack");
+        fs::create_dir_all(&packs_dest).unwrap();
+        for entry in fs::read_dir(src_git_dir.join("objects/pack")).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), packs_dest.join(entry.file_name())).unwrap();
+        }
+        repo.refresh_line_git("main").unwrap();
+
+        let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        let alts = fs::read_to_string(main_dir.join(".git/objects/info/alternates")).unwrap();
+        let alt_lines: Vec<&str> = alts.lines().collect();
+        assert_eq!(alt_lines.len(), 2);
+        assert_eq!(alt_lines[0], repo.pool.git_objects_dir().to_string_lossy());
+        assert_eq!(alt_lines[1], repo.git_packs_dir().to_string_lossy());
+
+        // Real `git cat-file -p` inside the line reads `old_blob` straight from `git-packs/`!
+        let old_content = run_git(&main_dir, &["cat-file", "-p", &old_blob.to_hex()]);
+        assert_eq!(old_content, "only in commit 1");
+
+        // 5. save_repo_config and load_repo_config agree atomically.
+        let mut rcfg = RepoConfig::default();
+        rcfg.checks.insert(
+            "fast".to_string(),
+            CheckDecl { command: "cargo test".to_string(), save_caches: true, peer: None },
+        );
+        rcfg.caches.insert(
+            "cargo-target".to_string(),
+            CacheDecl {
+                path: "target".to_string(),
+                adapter: "cargo".to_string(),
+                history: 3,
+                limit_gb: 20,
+            },
+        );
+        repo.save_repo_config(&rcfg).unwrap();
+        assert!(repo.project_dir.join("layr.toml").is_file());
+        let loaded = repo.load_repo_config().unwrap();
+        assert_eq!(loaded.checks, rcfg.checks);
+        assert_eq!(loaded.caches, rcfg.caches);
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&src);
     }
 }

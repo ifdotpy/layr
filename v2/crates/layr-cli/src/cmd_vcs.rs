@@ -1143,3 +1143,114 @@ pub fn cmd_fsmonitor(ctx: &CliCtx, _version: u32, token: String) -> Result<()> {
     out.flush()?;
     Ok(())
 }
+
+/// Resolve a revset (`@`, `main`, commit prefix, etc.) to its canonical commit OID.
+pub fn cmd_rev_parse(ctx: &CliCtx, rev: String, layer: String, short: bool) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let line = ctx.active_line();
+    let normalized = if rev == "HEAD" || rev == "head" { "@" } else { rev.as_str() };
+    let oid = repo
+        .resolve_single_rev(Some(&line), &layer, normalized)?
+        .ok_or_else(|| anyhow!("cannot resolve revision '{rev}' on layer '{layer}'"))?;
+    let shown = if short { short_oid(&oid) } else { oid };
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "rev": rev,
+                "layer": layer,
+                "oid": shown,
+            }))?
+        );
+    } else {
+        println!("{shown}");
+    }
+    Ok(())
+}
+
+pub fn cmd_config_list(ctx: &CliCtx) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let cfg = repo.load_repo_config()?;
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&cfg)?);
+        return Ok(());
+    }
+    for (name, c) in &cfg.checks {
+        println!("check.{name}={}", c.command);
+    }
+    for (branch, p) in &cfg.protect {
+        println!(
+            "protect.{branch}=checks:{:?},require_approval:{}",
+            p.checks, p.require_approval
+        );
+    }
+    for (name, cache) in &cfg.caches {
+        println!(
+            "cache.{name}=path:{},adapter:{},history:{},limit_gb:{}",
+            cache.path, cache.adapter, cache.history, cache.limit_gb
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_config_get(ctx: &CliCtx, key: String) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let cfg = repo.load_repo_config()?;
+    let value = if let Some(name) = key.strip_prefix("check.") {
+        cfg.checks
+            .get(name)
+            .map(|c| c.command.clone())
+            .ok_or_else(|| anyhow!("config key '{key}' not found"))?
+    } else if let Some(branch) = key.strip_prefix("protect.") {
+        let p = cfg
+            .protect
+            .get(branch)
+            .ok_or_else(|| anyhow!("config key '{key}' not found"))?;
+        serde_json::to_string(p)?
+    } else if let Some(name) = key.strip_prefix("cache.") {
+        let c = cfg
+            .caches
+            .get(name)
+            .ok_or_else(|| anyhow!("config key '{key}' not found"))?;
+        serde_json::to_string(c)?
+    } else {
+        bail!("unsupported config key '{key}' (use check.<name>, protect.<ref>, or cache.<name>)");
+    };
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "key": key, "value": value }))?
+        );
+    } else {
+        println!("{value}");
+    }
+    Ok(())
+}
+
+pub fn cmd_config_set(ctx: &CliCtx, key: String, value: String) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let mut cfg = repo.load_repo_config()?;
+    if let Some(name) = key.strip_prefix("check.") {
+        let entry = cfg
+            .checks
+            .entry(name.to_string())
+            .or_insert_with(|| layr_core::CheckDecl {
+                command: String::new(),
+                save_caches: false,
+                peer: None,
+            });
+        entry.command = value.clone();
+    } else {
+        bail!("unsupported config set key '{key}' (currently supports check.<name>)");
+    }
+    repo.save_repo_config(&cfg)?;
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "ok": true, "key": key, "value": value }))?
+        );
+    } else {
+        println!("Set {key} = {value}");
+    }
+    Ok(())
+}
