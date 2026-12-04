@@ -17,6 +17,21 @@ cd $D
 NOTARY_PROFILE=${NOTARY_PROFILE:-}
 VERSION=${VERSION:-$(awk '/MARKETING_VERSION/ { gsub(/"/, "", $2); print $2; exit }' project.yml)}
 OUT=$D/build-release
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+unregister_build_apps() {
+    # Unregister temporary build/archive/export copies so LaunchServices never shadows the
+    # installed Layr.app with a higher-version build artifact and breaks LayrFS mounts.
+    local app
+    for app in \
+        "$OUT/xcode/Build/Intermediates.noindex/ArchiveIntermediates/LayrFSHost/InstallationBuildProductsLocation/Applications/Layr.app" \
+        "$OUT/xcode/Build/Products/Release/Layr.app" \
+        "$OUT/LayrFSHost.xcarchive/Products/Applications/Layr.app" \
+        "$OUT/export/Layr.app"; do
+        [ -d "$app/Contents/Extensions/LayrFS.appex" ] && "$LSREGISTER" -u "$app/Contents/Extensions/LayrFS.appex" >/dev/null 2>&1 || true
+        [ -d "$app" ] && "$LSREGISTER" -u "$app" >/dev/null 2>&1 || true
+    done
+}
+trap unregister_build_apps EXIT
 rm -rf $OUT
 mkdir -p $OUT
 
@@ -30,6 +45,7 @@ DESTINATION=export
 command -v xcodegen >/dev/null && xcodegen generate >/dev/null
 echo "archive"
 xcodebuild -project LayrFSHost.xcodeproj -scheme LayrFSHost -configuration Release \
+    -derivedDataPath $OUT/xcode \
     -archivePath $OUT/LayrFSHost.xcarchive DEVELOPMENT_TEAM=$TEAM_ID MARKETING_VERSION=$VERSION \
     CURRENT_PROJECT_VERSION=$VERSION \
     -allowProvisioningUpdates archive > $OUT/archive.log 2>&1 ||
