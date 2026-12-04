@@ -1,6 +1,7 @@
 #!/bin/zsh
 # The macOS installer of layr: layr-<version>.pkg in packaging/macos/build/. It installs
 #   /usr/local/bin/layr          the command (Developer ID signature, hardened runtime)
+#   /usr/local/bin/layr-cc       symlink to layr (stateless compiler cache multicall)
 #   /Applications/Layr.app       the LayrFS file system extension of fast lines
 # and then opens the app as the person who installs it: the system registers the extension, and
 # the app opens the settings pane where that person turns LayrFS on (only a person can).
@@ -58,6 +59,7 @@ strip -S $OUT/root/usr/local/bin/layr
 if [ -z "$UNSIGNED" ]; then
     codesign --force --options runtime --timestamp --sign "$APP_ID" $OUT/root/usr/local/bin/layr
 fi
+ln -s layr $OUT/root/usr/local/bin/layr-cc
 
 echo "Layr.app"
 if [ -z "$UNSIGNED" ]; then
