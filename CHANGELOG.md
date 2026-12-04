@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.66.0](https://github.com/ifdotpy/layr/compare/v0.65.0...v0.66.0) (2026-12-04)
+
+
+### Features
+
+* **packaging:** ship layr-cc symlink alongside layr in macOS pkg
+
+
+### Bug Fixes
+
+* **macos:** bring the layr of install.sh to the version of the pkg
+
+
+### Performance Improvements
+
+* **status:** skip overlap radar for clean lines on main and compare only changed paths
+
+
+## [0.65.0](https://github.com/ifdotpy/layr/compare/v0.64.0...v0.65.0) (2026-12-04)
+
+
+### Features
+
+* **build-cache:** add stateless layr-cc compiler cache with process-group detach and L2/passthrough diagnostics
+
 ## [0.64.0](https://github.com/ifdotpy/layr/compare/v0.63.2...v0.64.0) (2026-12-03)
 
 
