@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.66.1](https://github.com/ifdotpy/layr/compare/v0.66.0...v0.66.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **packaging:** unregister temporary Layr.app build copies from LaunchServices
+
+
 ## [0.66.0](https://github.com/ifdotpy/layr/compare/v0.65.0...v0.66.0) (2026-12-04)
 
 
