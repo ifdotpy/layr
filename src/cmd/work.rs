@@ -170,6 +170,17 @@ impl<'a> StatusJson<'a> {
     }
 }
 
+/// A line with no work of its own: its folder has no change, and its head is a state of `main`.
+/// Its overlaps would be the changes of `main` against the other lines, not its own: `status`
+/// does not look for them.
+fn no_own_work(repo: &crate::repo::Repo, line: &crate::model::Line, st: &crate::repo::Status) -> Result<bool> {
+    if !(st.staged.is_empty() && st.unstaged.is_empty() && st.untracked.is_empty() && st.conflicts.is_empty()) {
+        return Ok(false);
+    }
+    let Some(main) = repo.p.db.line_by_name("main")? else { return Ok(false) };
+    Ok(line.head == main.head || repo.is_ancestor(&line.head, &main.head)?)
+}
+
 pub fn status(ctx: &Ctx, args: &[String]) -> Result<i32> {
     let spec = Spec::new()
         .flag("-s|--short")
@@ -212,13 +223,29 @@ pub fn status(ctx: &Ctx, args: &[String]) -> Result<i32> {
     // As in git, `-z` alone selects the machine-readable short format.
     let porcelain = a.has("--porcelain");
     let short = a.has("-s") || porcelain || (a.has("-z") && !a.has("--long"));
-    let overlaps =
-        if options.overlaps == StatusOverlaps::Include && view.is_none() && filtered.is_none() && (a.has("--json") || !short) {
-            let _t = crate::trace::span("status overlaps");
-            h.repo.overlaps(ctx, &line)?.into_iter().filter(|o| matches(&specs, &o.path)).collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
+    let overlaps = if options.overlaps == StatusOverlaps::Include
+        && view.is_none()
+        && filtered.is_none()
+        && (a.has("--json") || !short)
+        && h.repo.p.config_bool("status.overlaps", true)
+    {
+        let _t = crate::trace::span("status overlaps");
+        let skip_shared = no_own_work(&h.repo, &line, &st)?;
+        // The paths that differ from the head are in the status: the radar compares only them.
+        let mut local = crate::changes::Selection::default();
+        for c in st.staged.iter().chain(&st.unstaged) {
+            local.entries.insert(c.path().clone());
+            local.entries.extend(c.old_path().cloned());
+        }
+        local.entries.extend(st.untracked.iter().chain(&st.untracked_dirs).cloned());
+        h.repo
+            .overlaps_with(ctx, &line, Some(local), skip_shared)?
+            .into_iter()
+            .filter(|o| matches(&specs, &o.path))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     if a.has("--json") {
         let output = StatusJson::new(&line, &st, &specs, &overlaps, &options);
         outln!(ctx, "{}", serde_json::to_string(&output)?);

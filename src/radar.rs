@@ -44,6 +44,9 @@ const LIVE_DIR: &str = "overlap-live";
 const LIVE_FORMAT: u32 = 5;
 /// Threads that compare saved states at once.
 
+/// The days without a state after which another line is no part of the overlaps of `status`.
+pub const OVERLAP_DAYS: u64 = 30;
+
 #[derive(Debug, Serialize)]
 pub struct Overlap {
     pub path: String,
@@ -249,11 +252,32 @@ pub(crate) fn compare(base: &(impl Src + ?Sized), child: &(impl Src + ?Sized), r
 
 /// `compare`, and whether any candidate, ignored or not, changed a rule file (`rule_change`).
 fn compare_live(base: &(impl Src + ?Sized), child: &(impl Src + ?Sized), rules: &Rules) -> Result<LiveChanges> {
-    let mut out = LiveChanges { found: Vec::new(), rules_changed: false };
     #[cfg(not(test))]
     let candidates = changes::candidates(base, child)?;
     #[cfg(test)]
     let candidates = test_probe::candidates(base, child)?;
+    live_changes(base, child, rules, candidates)
+}
+
+/// `compare_live` of only the paths in `local`: the paths that `status` found changed from the head
+/// (staged, unstaged and untracked). Elsewhere the folder equals the head, so the compare reads no
+/// other file: a status after an edit costs the changed paths, not a compare of the whole folder.
+fn compare_selected(
+    base: &(impl Src + ?Sized),
+    child: &(impl Src + ?Sized),
+    rules: &Rules,
+    local: &changes::Selection,
+) -> Result<LiveChanges> {
+    live_changes(base, child, rules, changes::selected_candidates(base, child, local)?)
+}
+
+fn live_changes(
+    base: &(impl Src + ?Sized),
+    child: &(impl Src + ?Sized),
+    rules: &Rules,
+    candidates: Vec<changes::EntryChange>,
+) -> Result<LiveChanges> {
+    let mut out = LiveChanges { found: Vec::new(), rules_changed: false };
     let kept =
         |path: &str, side: Option<&fsutil::Meta>| side.is_some_and(|m| !skip_path(path) && !rules.ignored(path, m.is_dir()));
     for change in candidates {
@@ -487,6 +511,9 @@ struct Work {
     layer_jobs: BTreeMap<(String, String), usize>,
     /// Our overlay head -> live folder, once per overlay. `Some(None)`: the head cannot be read.
     layer_live: BTreeMap<String, Option<LiveChanges>>,
+    /// The paths that `status` found changed from our head (`overlaps_with`): our head -> live
+    /// folder compares only them.
+    local: Option<changes::Selection>,
 }
 
 /// Our merge base relative to the head used for the live compare. Identity is a state-ID
@@ -543,17 +570,22 @@ impl OurBase {
     }
 }
 
-/// What one other line contributes, with its state compare in `Work::jobs`.
-struct OtherPlan {
-    name: String,
-    owner: u32,
+/// What one other line's shared tree contributes, with its state compare in `Work::jobs`.
+struct SharedPlan {
     /// The merge base with this line (its tree is the base of `job`). `our_base` plans our compare against it.
     base: String,
     our_base: OurBase,
     their_private: BTreeSet<String>,
-    hidden: BTreeSet<String>,
     state_time: i64,
     job: usize,
+}
+
+/// What one other line contributes, with its state compares in `Work::jobs`.
+struct OtherPlan {
+    name: String,
+    owner: u32,
+    shared: Option<SharedPlan>,
+    hidden: BTreeSet<String>,
     layers: Vec<LayerPlan>,
 }
 
@@ -663,9 +695,13 @@ impl<'a> Repo<'a> {
     fn our_head_live(&self, line: &Line, ours: &Ours, work: &mut Work) -> Result<()> {
         if work.head_live.is_none() {
             let file = self.p.meta_dir().join(LIVE_DIR).join(format!("{}.json", line.id));
-            work.head_live = Some(match self.tree(&line.head, work) {
-                Ok(head) => Some(saved_live(&file, &line.head, &head, ours)?),
-                Err(_) => None,
+            work.head_live = Some(match (self.tree(&line.head, work), &work.local) {
+                (Ok(head), Some(local)) => {
+                    let _t = crate::trace::span("overlap live compare of the status paths");
+                    Some(compare_selected(&head, &ours.root, &ours.rules, local)?)
+                }
+                (Ok(head), None) => Some(saved_live(&file, &line.head, &head, ours)?),
+                (Err(_), _) => None,
             });
         }
         Ok(())
@@ -690,36 +726,85 @@ impl<'a> Repo<'a> {
         })
     }
 
+    #[allow(dead_code)]
     pub fn overlaps(&self, ctx: &Ctx, line: &Line) -> Result<Vec<Overlap>> {
+        self.overlaps_with(ctx, line, None, false)
+    }
+
+    /// `overlaps`, with the paths that `status` found changed from the head of `line` (`local`):
+    /// our side of the compares reads only them. When `skip_shared` is set (clean folder on a state
+    /// of `main`), shared-tree overlaps are skipped while diverged non-quiet overlays are still checked.
+    pub fn overlaps_with(
+        &self,
+        ctx: &Ctx,
+        line: &Line,
+        local: Option<changes::Selection>,
+        skip_shared: bool,
+    ) -> Result<Vec<Overlap>> {
         self.can_read(ctx)?;
+        // The hidden overlays are read once for all lines: reading them reads every overlay setting.
+        // The other overlays of the layers join them when first seen (`open_layers`).
+        let mut open = self.hidden_overlays()?;
+        let our_layers = self.layers_in(line, &open)?;
+        let active_our_layers: Vec<Layer> = if skip_shared {
+            let mut active = Vec::new();
+            for layer in &our_layers {
+                if self.caller_reads(ctx, &layer.overlay, &open)
+                    && self.overlay_info(&layer.overlay)?.is_some()
+                    && !self.overlay_props(&layer.overlay)?.quiet
+                {
+                    active.push(layer.clone());
+                }
+            }
+            if active.is_empty() {
+                return Ok(Vec::new());
+            }
+            active
+        } else {
+            Vec::new()
+        };
         // The lines are read first, and their heads pinned for the command: the compares read those
         // heads and their merge bases (ancestors of the heads). A free step of another command
         // cannot remove them while the compares run.
         // The compared lines: other lines of this machine with a working folder, read before the pins.
-        let lines: Vec<Line> = self
-            .lines()?
-            .into_iter()
-            .filter(|o| o.id != line.id && o.machine == self.p.store.machine.id && self.working(o).exists())
-            .collect();
+        // A line with no state since `status.overlap_days` days (default 30; 0: no limit) is left
+        // out: an old line that waits has an old merge base, whose compare is the costliest.
+        let days = self.p.config_u64("status.overlap_days", OVERLAP_DAYS);
+        let since = if days == 0 { i64::MIN } else { crate::ids::now_ms() - (days as i64).saturating_mul(86_400_000) };
+        let mut lines: Vec<Line> = Vec::new();
+        for o in self.lines()? {
+            if o.id == line.id || o.machine != self.p.store.machine.id || !self.working(&o).exists() {
+                continue;
+            }
+            if since != i64::MIN {
+                let Ok(head) = self.state(&o.head) else { continue };
+                let last = self.last_auto_since(&o, head.time)?.map_or(head.time, |a| a.time.max(head.time));
+                if last < since {
+                    continue;
+                }
+            }
+            lines.push(o);
+        }
         let mut heads: Vec<&str> = lines.iter().map(|l| l.head.as_str()).collect();
         heads.push(line.head.as_str());
         self.hold(self.pin(&heads)?);
         // Taking the working folder tree is costly; do it only when another line needs it.
         let mut ours: Option<Ours> = None;
-        // The hidden overlays are read once for all lines: reading them reads every overlay setting.
-        // The other overlays of the layers join them when first seen (`open_layers`).
-        let mut open = self.hidden_overlays()?;
-        let our_layers = self.layers_in(line, &open)?;
-        self.open_layers(&mut open, &our_layers);
-        let our_private = self.private_paths_in(line, &our_layers, &open)?;
-        let mut work = Work::default();
-        let our_hidden = self.radar_hidden(ctx, line, &our_layers, &our_private, &open);
+        let (mut our_private, mut our_hidden) = if skip_shared {
+            (None, None)
+        } else {
+            self.open_layers(&mut open, &our_layers);
+            let private = self.private_paths_in(line, &our_layers, &open)?;
+            let hidden = self.radar_hidden(ctx, line, &our_layers, &private, &open);
+            (Some(private), Some(hidden))
+        };
+        let mut work = Work { local, ..Work::default() };
         let mut plans: Vec<OtherPlan> = Vec::new();
         // The merge bases of all lines come from one read of the history.
-        let history = if lines.is_empty() { None } else { Some(self.history()?) };
+        let history = if skip_shared || lines.is_empty() { None } else { Some(self.history()?) };
         // Step 1, on this thread: the live parts and the state lookups (`Repo` is not `Sync`).
         let step1 = crate::trace::span("overlap step 1");
-        let source = self.source_id(&line.head)?;
+        let source = if skip_shared { None } else { Some(self.source_id(&line.head)?) };
         // The time of each kind of lookup, summed over the lines.
         let (mut t_bases, mut t_trees, mut t_states) = (
             crate::trace::sum("overlap merge bases"),
@@ -728,11 +813,53 @@ impl<'a> Repo<'a> {
         );
         let (mut t_layers, mut t_plans) = (crate::trace::sum("overlap their layers"), crate::trace::sum("overlap overlay plans"));
         for other in lines {
+            if skip_shared {
+                let their_layers = t_layers.time(|| self.layers_in(&other, &open))?;
+                let diverged: Vec<Layer> = active_our_layers
+                    .iter()
+                    .filter(|our_l| {
+                        their_layers.iter().any(|th_l| th_l.overlay == our_l.overlay && th_l.state != our_l.state)
+                    })
+                    .cloned()
+                    .collect();
+                if diverged.is_empty() {
+                    continue;
+                }
+                if our_hidden.is_none() {
+                    self.open_layers(&mut open, &our_layers);
+                    let private = self.private_paths_in(line, &our_layers, &open)?;
+                    let hidden = self.radar_hidden(ctx, line, &our_layers, &private, &open);
+                    our_private = Some(private);
+                    our_hidden = Some(hidden);
+                }
+                let hidden = t_layers.time(|| -> Result<_> {
+                    self.open_layers(&mut open, &their_layers);
+                    let their_private = self.private_paths_in(&other, &their_layers, &open)?;
+                    Ok(self.radar_hidden(ctx, &other, &their_layers, &their_private, &open))
+                })?;
+                if ours.is_none() {
+                    let _t = crate::trace::span("overlap capture");
+                    ours = Some(self.radar_tree(line)?);
+                }
+                let our = ours.as_ref().expect("scanned above");
+                let layers = t_plans.time(|| self.overlay_plans(ctx, &open, &diverged, &their_layers, our, &mut work))?;
+                if !layers.is_empty() {
+                    plans.push(OtherPlan {
+                        name: other.name.clone(),
+                        owner: other.owner,
+                        shared: None,
+                        hidden,
+                        layers,
+                    });
+                }
+                continue;
+            }
             let found = t_bases.time(|| -> Result<_> {
+                let source = source.as_ref().expect("source_id loaded when !skip_shared");
                 let other_source = self.source_id(&other.head)?;
-                match history.as_ref().and_then(|h| h.merge_base(&source, &other_source)) {
+                match history.as_ref().and_then(|h| h.merge_base(source, &other_source)) {
                     Some(found) => Ok(found),
-                    None => self.merge_base(&source, &other_source),
+                    None => self.merge_base(source, &other_source),
                 }
             })?;
             let Some(base) = found else { continue };
@@ -767,12 +894,8 @@ impl<'a> Repo<'a> {
             plans.push(OtherPlan {
                 name: other.name.clone(),
                 owner: other.owner,
-                base,
-                our_base,
-                their_private,
+                shared: Some(SharedPlan { base, our_base, their_private, state_time: state.time, job }),
                 hidden,
-                state_time: state.time,
-                job,
                 layers,
             });
         }
@@ -787,31 +910,35 @@ impl<'a> Repo<'a> {
         let _step3 = crate::trace::span("overlap step 3");
         let mut overlaps = Vec::new();
         if let Some(our) = ours.as_ref() {
+            let our_private = our_private.as_ref().expect("computed before capture");
+            let our_hidden = our_hidden.as_ref().expect("computed before capture");
             let (ours_root, ignored) = (&our.root, &our.rules);
             let mut ours_keys: BTreeMap<String, OurChanges> = BTreeMap::new();
             let mut layer_keys: BTreeMap<(String, String), OurChanges> = BTreeMap::new();
             for p in &plans {
-                let ours = match ours_keys.entry(p.base.clone()) {
-                    Entry::Occupied(known) => known.into_mut(),
-                    Entry::Vacant(new) => {
-                        let _t = crate::trace::span("overlap ours changes");
-                        let head_live = work.head_live.as_ref().and_then(Option::as_ref);
-                        new.insert(p.our_base.changes(
-                            &work.jobs[p.job].base,
-                            ours_root,
-                            ignored,
-                            &our_private,
-                            &found,
-                            head_live,
-                        )?)
+                if let Some(shared) = &p.shared {
+                    let ours = match ours_keys.entry(shared.base.clone()) {
+                        Entry::Occupied(known) => known.into_mut(),
+                        Entry::Vacant(new) => {
+                            let _t = crate::trace::span("overlap ours changes");
+                            let head_live = work.head_live.as_ref().and_then(Option::as_ref);
+                            new.insert(shared.our_base.changes(
+                                &work.jobs[shared.job].base,
+                                ours_root,
+                                ignored,
+                                our_private,
+                                &found,
+                                head_live,
+                            )?)
+                        }
+                    };
+                    let mut theirs = visible(&found[shared.job], &shared.their_private, ignored);
+                    theirs.retain(|path, _| !our_hidden.contains(path) && !p.hidden.contains(path));
+                    ours.retain_changed(&mut theirs, ours_root, our_private, ignored)?;
+                    for (path, time) in theirs {
+                        let changed_at = if time == 0 { shared.state_time } else { time };
+                        overlaps.push(Overlap { path, line: p.name.clone(), owner: p.owner, changed_at });
                     }
-                };
-                let mut theirs = visible(&found[p.job], &p.their_private, ignored);
-                theirs.retain(|path, _| !our_hidden.contains(path) && !p.hidden.contains(path));
-                ours.retain_changed(&mut theirs, ours_root, &our_private, ignored)?;
-                for (path, time) in theirs {
-                    let changed_at = if time == 0 { p.state_time } else { time };
-                    overlaps.push(Overlap { path, line: p.name.clone(), owner: p.owner, changed_at });
                 }
                 for layer in &p.layers {
                     let ours_layer = match layer_keys.entry((layer.overlay.clone(), layer.base.clone())) {
@@ -822,14 +949,14 @@ impl<'a> Repo<'a> {
                                 &work.jobs[layer.job].base,
                                 ours_root,
                                 &our.layer_rules,
-                                &our_hidden,
+                                our_hidden,
                                 &found,
                                 layer_live,
                             )?)
                         }
                     };
                     let mut theirs = visible(&found[layer.job], &p.hidden, &our.layer_rules);
-                    ours_layer.retain_changed(&mut theirs, ours_root, &our_hidden, &our.layer_rules)?;
+                    ours_layer.retain_changed(&mut theirs, ours_root, our_hidden, &our.layer_rules)?;
                     for (path, time) in theirs {
                         let changed_at = if time == 0 { layer.state_time } else { time };
                         overlaps.push(Overlap { path, line: p.name.clone(), owner: p.owner, changed_at });

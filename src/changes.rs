@@ -161,7 +161,7 @@ fn reads_both(c: &EntryChange) -> bool {
 /// The candidates of a `Selection`: one walk covers every selected subtree, an entry that is a
 /// folder on one side only included; the other entries are read alone. Each entry is visited
 /// once: O(s log s) for the s entries covered, whatever the size of the trees.
-fn selected_candidates(
+pub(crate) fn selected_candidates(
     parent: &(impl Src + ?Sized),
     child: &(impl Src + ?Sized),
     selection: &Selection,

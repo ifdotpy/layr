@@ -103,6 +103,20 @@ The snapshot path keeps the existing `.git` subvolume. An ordinary `.git` direct
 
 Use `layr status --no-overlaps` to skip radar entirely when only this line's status is needed.
 The long output omits the overlap section; JSON omits the `overlaps` field without comparing other lines.
+
+Our side of the radar is the paths that `status` found changed from the head (staged, unstaged and
+untracked). The radar compares only them with the head: the rest of the folder equals the head, so a
+status after an edit reads no other file. The compares of the other lines are saved per state pair and
+cost only once.
+
+The radar compares fewer lines in these cases:
+
+- A line with no work of its own (a clean folder, and a head that is a state of `main`) shows no overlaps.
+  Its overlaps would be the changes of `main` against the other lines.
+- A line with no state (named or automatic) in the last `status.overlap_days` days is left out.
+  The default is 30. `0` compares every line. An old line has an old merge base, and its compare costs the most.
+- `layr config status.overlaps false` turns the radar off for the project, as `--no-overlaps` does for one call.
+
 `layr status --no-ignored` omits the `ignored` JSON field and suppresses ignored paths in text
 output, including when `--ignored` is also given. Ignore rules still classify paths during the
 shared status scan, so ignored files do not become untracked. This switch skips output collection

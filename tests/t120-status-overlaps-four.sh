@@ -69,4 +69,56 @@ if [ -n "${LAYR_OLD:-}" ]; then
     eq "the overlaps after a save equal the old binary (full JSON)" "$(ov_json "$LAYR_OLD")" "$(ov_json "$LAYR")"
 fi
 
+# A line with no work of its own (a clean folder at a state of main) has no overlaps: what it would
+# show are the changes of main against the other lines. main changed a.txt, as k1 and k2 did.
+cd $P/main || exit 1
+echo main >> a.txt && l save -a -m main >/dev/null
+l line new -q idle >/dev/null
+cd $P/idle || exit 1
+eq "a line with no work of its own has no overlaps" "" "$(pairs)"
+echo idle >> c.txt
+eq "its first change brings the overlaps back" "a.txt k1
+a.txt k2
+a.txt mine" "$(pairs)"
+
+# status.overlaps=false: status looks for no overlaps.
+cd $P/mine || exit 1
+l config status.overlaps false >/dev/null
+eq "status.overlaps=false turns the overlaps off" "" "$(pairs)"
+l config status.overlaps true >/dev/null
+eq "status.overlaps=true turns them on again" "a.txt idle
+a.txt k1
+a.txt k2
+a.txt main
+b.txt k3" "$(pairs)"
+
+# After an edit, the radar compares only the paths that status found changed, not the whole folder
+# (2m43s on 20 lines of a large project before). A live edit of b.txt still overlaps k3.
+echo again >> b.txt
+trace=$(LAYR_TRACE=1 l status 2>&1 >/dev/null)
+has "the radar compares the paths of the status" "overlap live compare of the status paths" "$trace"
+eq "and no compare of the whole folder" 0 "$(sed 's/.* ms  //' <<<"$trace" | grep -cx 'overlap live compare')"
+has "the live edit overlaps k3" "b.txt k3" "$(pairs)"
+
+# A clean line on main with diverged non-quiet overlay changes still reports its overlay overlaps,
+# while unchanged overlay files report none (regression for t20-merge-cloud).
+mkdir -p "$T/ov-src"
+echo shared > "$T/ov-src/shared.txt"
+l init ov-clean --from "$T/ov-src" -q >/dev/null
+O=$LAYR_ROOT/projects/ov-clean/lines
+cd "$O/main" || exit 1
+echo initial > private-path
+l overlay create private -q
+l overlay move private private-path >/dev/null
+l save -qm private
+l line new -q other main
+eq "clean main with unchanged overlay has no overlaps" "" "$(pairs)"
+echo ours-private > private-path
+l save -qam ours-private
+cd "$O/other" || exit 1
+echo theirs-private > private-path
+l save -qam theirs-private
+cd "$O/main" || exit 1
+eq "clean main with diverged overlay still reports overlay overlap" "private-path other" "$(pairs)"
+
 finish
