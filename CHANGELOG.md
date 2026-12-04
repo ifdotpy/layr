@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.67.0](https://github.com/ifdotpy/layr/compare/v0.66.2...v0.67.0) (2026-12-04)
+
+
+### Features
+
+* **v2:** pack unpacked v1 objects in migrate-v1, persist protect in layr.toml, add v2-test CI job
+* **v2:** rename binary to layr, add native migrate-v1 --verify with batched git import, rev-parse, config, auto-build liblayr_vfs_fskit in release.sh
+* **v2:** dual v1/v2 Layr.app, FSKit IPC, ChunkCache, kernel invalidation, VFS+Seatbelt/Landlock sandbox, lazy clone, speculative queue
+* **v2:** wire layr2 CLI/host to live FUSE3/FSKit VFS, package Layr2.app/.appex, add 5k benchmarks, optimize ObjectPool APFS writes
+* **v2:** implement complete Layr v2 workspace (ADR-0001..0008) for macOS arm64 and Linux x86_64
+
+
+### Bug Fixes
+
+* **fskit:** App Sandbox loopback control fallback (layrfs2.ctl), network.server entitlement, and auto-build in reinstall-inplace.sh
+
+
 ## [0.66.2](https://github.com/ifdotpy/layr/compare/v0.66.1...v0.66.2) (2026-12-04)
 
 
