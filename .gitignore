@@ -5,3 +5,6 @@
 
 # lychee's local link-check cache
 .lycheecache
+
+# Layr v2 workspace build artifacts
+/v2/target

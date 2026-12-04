@@ -1,0 +1,603 @@
+use crate::crypto::LayerKey;
+use crate::git_codec::{decode_loose_git, encode_loose_git, GitObjKind};
+use crate::id::{GitOid, ObjectId};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+/// Files larger than this threshold are split into fixed 1 MiB content-addressed chunks
+/// so incremental changes in huge build artifacts deduplicate at chunk granularity.
+const CHUNK_THRESHOLD: usize = 1024 * 1024;
+const CHUNK_SIZE: usize = 1024 * 1024;
+const ZSTD_LEVEL: i32 = 3;
+
+/// Optional read-through callback for transparently fetching missing objects from
+/// LAN peers or S3/cloud remotes (ADR-0005, ADR-0008).
+pub trait ReadThroughFetcher: Send + Sync {
+    fn fetch_blob(&self, id: &ObjectId) -> Result<Option<Vec<u8>>>;
+    fn fetch_git(&self, oid: &GitOid) -> Result<Option<Vec<u8>>>;
+    fn prefetch_blobs(&self, _ids: &[ObjectId]) {}
+    fn prefetch_git(&self, _oids: &[GitOid]) {}
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Executable,
+    Symlink,
+    Dir,
+    /// First-class conflict entry recorded directly in a tree (ADR-0004).
+    Conflict,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub name: String,
+    pub kind: EntryKind,
+    pub mode: u32,
+    pub size: u64,
+    pub mtime: i64,
+    /// Present for `Layer("main")` public files/symlinks/dirs (canonical Git SHA-1).
+    pub git_oid: Option<GitOid>,
+    /// Present for encrypted layer objects, cache trees, or chunked blobs (BLAKE3).
+    pub object_id: Option<ObjectId>,
+    /// Present for symlinks when stored inline.
+    pub symlink_target: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Tree {
+    pub entries: BTreeMap<String, TreeEntry>,
+}
+
+impl Tree {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(self)?)
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        Ok(serde_json::from_slice(raw)?)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ChunkManifest {
+    total_len: u64,
+    chunks: Vec<ObjectId>,
+}
+
+/// Shared lock-free content-addressed object pool (`~/.layr/objects/`).
+///
+/// Layout:
+/// - `blobs/<xx>/<blake3>`: zstd-compressed blobs, trees, chunk manifests, encrypted private objects, caches
+/// - `git/<xx>/<sha1>`: canonical zlib-compressed Git loose objects for `Layer("main")` ONLY
+///   (physically separated so `.git/objects/info/alternates` can point straight here with zero leak!)
+#[derive(Clone)]
+pub struct ObjectPool {
+    root: PathBuf,
+    fetcher: Option<Arc<dyn ReadThroughFetcher>>,
+}
+
+impl std::fmt::Debug for ObjectPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObjectPool").field("root", &self.root).finish()
+    }
+}
+
+impl ObjectPool {
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        fs::create_dir_all(root.join("blobs"))?;
+        fs::create_dir_all(root.join("git"))?;
+        fs::create_dir_all(root.join("tmp"))?;
+        Ok(Self { root, fetcher: None })
+    }
+
+    pub fn with_fetcher(mut self, fetcher: Arc<dyn ReadThroughFetcher>) -> Self {
+        self.fetcher = Some(fetcher);
+        self
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Directory usable directly in `.git/objects/info/alternates` for zero-copy Git reads.
+    pub fn git_objects_dir(&self) -> PathBuf {
+        self.root.join("git")
+    }
+
+    pub fn blob_path(&self, id: &ObjectId) -> PathBuf {
+        self.root.join("blobs").join(id.bucket()).join(id.to_hex())
+    }
+
+    pub fn git_path(&self, oid: &GitOid) -> PathBuf {
+        let hex = oid.to_hex();
+        self.root.join("git").join(&hex[..2]).join(&hex[2..])
+    }
+
+    pub fn has_blob(&self, id: &ObjectId) -> bool {
+        self.blob_path(id).is_file()
+    }
+
+    pub fn has_git(&self, oid: &GitOid) -> bool {
+        self.git_path(oid).is_file()
+    }
+
+    /// Lock-free atomic write (temp file + rename, optional mode 0600 for private blobs).
+    fn atomic_write(&self, dst: &Path, bytes: &[u8], private: bool) -> Result<()> {
+        if dst.is_file() {
+            return Ok(());
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_name = format!(
+            "tmp-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos(),
+            rand::random::<u32>()
+        );
+        let tmp = self.root.join("tmp").join(tmp_name);
+        {
+            let mut f = fs::File::create(&tmp)?;
+            #[cfg(unix)]
+            if private {
+                let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+            }
+            f.write_all(bytes)?;
+            // Content-addressed immutable loose objects rely on atomic write+rename + hash verification
+            // on read, while SQLite WAL provides commit-boundary durability (matching Git's default
+            // `core.fsyncObjectFiles = false` and avoiding ~4ms/object APFS/NVMe barrier stalls).
+        }
+        // On concurrent identical content-addressed writes, rename is atomic on POSIX.
+        match fs::rename(&tmp, dst) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                if dst.is_file() {
+                    Ok(())
+                } else {
+                    Err(e.into())
+                }
+            }
+        }
+    }
+
+    /// Store raw bytes in `~/.layr/objects/blobs/` (zstd-compressed; chunked if > 1 MiB).
+    pub fn put_blob(&self, data: &[u8]) -> Result<ObjectId> {
+        self.put_blob_inner(data, false)
+    }
+
+    /// Store already-encrypted envelope bytes with mode 0600 (zero-knowledge storage).
+    pub fn put_encrypted_blob(&self, ciphertext: &[u8]) -> Result<ObjectId> {
+        self.put_blob_inner(ciphertext, true)
+    }
+
+    fn put_blob_inner(&self, data: &[u8], private: bool) -> Result<ObjectId> {
+        if !private && data.len() > CHUNK_THRESHOLD {
+            let mut chunks = Vec::new();
+            for chunk in data.chunks(CHUNK_SIZE) {
+                let cid = self.put_raw_frame(b"RAW1", chunk, false)?;
+                chunks.push(cid);
+            }
+            let manifest = ChunkManifest { total_len: data.len() as u64, chunks };
+            let mbytes = serde_json::to_vec(&manifest)?;
+            return self.put_raw_frame(b"CHK1", &mbytes, false);
+        }
+        self.put_raw_frame(b"RAW1", data, private)
+    }
+
+    fn put_raw_frame(&self, magic: &[u8; 4], payload: &[u8], private: bool) -> Result<ObjectId> {
+        let id = ObjectId::hash_tagged(magic, payload);
+        let path = self.blob_path(&id);
+        if path.is_file() {
+            return Ok(id);
+        }
+        let compressed = zstd_compress(payload)?;
+        let mut frame = Vec::with_capacity(4 + 8 + compressed.len());
+        frame.extend_from_slice(magic);
+        frame.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        frame.extend_from_slice(&compressed);
+        self.atomic_write(&path, &frame, private)?;
+        Ok(id)
+    }
+
+    /// Read raw encoded frame bytes (for zero-knowledge peer/S3 replication).
+    pub fn get_blob_raw_frame(&self, id: &ObjectId) -> Result<Vec<u8>> {
+        let path = self.blob_path(id);
+        if !path.is_file() {
+            if let Some(f) = &self.fetcher {
+                if let Some(bytes) = f.fetch_blob(id)? {
+                    self.atomic_write(&path, &bytes, false)?;
+                    return Ok(bytes);
+                }
+            }
+            bail!("missing object {id}");
+        }
+        Ok(fs::read(&path)?)
+    }
+
+    /// Store an already-encoded frame received from a remote peer/S3 (verifying hash!).
+    pub fn put_blob_raw_frame(&self, expected_id: &ObjectId, frame: &[u8], private: bool) -> Result<()> {
+        if frame.len() < 12 {
+            bail!("truncated object frame for {expected_id}");
+        }
+        let magic = &frame[..4];
+        let raw_len = u64::from_le_bytes(frame[4..12].try_into()?) as usize;
+        let payload = zstd_decompress(&frame[12..], raw_len)?;
+        let actual = ObjectId::hash_tagged(magic, &payload);
+        if actual != *expected_id {
+            bail!("object hash mismatch: expected {expected_id}, got {actual}");
+        }
+        self.atomic_write(&self.blob_path(expected_id), frame, private)
+    }
+
+    /// Read and reassemble a blob (transparently invoking `ReadThroughFetcher` on local miss).
+    pub fn get_blob(&self, id: &ObjectId) -> Result<Vec<u8>> {
+        let frame = self.get_blob_raw_frame(id)?;
+        if frame.len() < 12 {
+            bail!("corrupt object frame {id}");
+        }
+        let magic = &frame[..4];
+        let raw_len = u64::from_le_bytes(frame[4..12].try_into()?) as usize;
+        let payload = zstd_decompress(&frame[12..], raw_len)?;
+        let actual = ObjectId::hash_tagged(magic, &payload);
+        if actual != *id {
+            bail!("object integrity check failed for {id}");
+        }
+        match magic {
+            b"RAW1" => Ok(payload),
+            b"CHK1" => {
+                let manifest: ChunkManifest = serde_json::from_slice(&payload)?;
+                if let Some(f) = &self.fetcher {
+                    let missing: Vec<ObjectId> =
+                        manifest.chunks.iter().copied().filter(|c| !self.has_blob(c)).collect();
+                    if !missing.is_empty() {
+                        f.prefetch_blobs(&missing);
+                    }
+                }
+                let mut out = Vec::with_capacity(manifest.total_len as usize);
+                for cid in &manifest.chunks {
+                    let part = self.get_blob(cid)?;
+                    out.extend_from_slice(&part);
+                }
+                Ok(out)
+            }
+            _ => bail!("unknown object magic in {id}"),
+        }
+    }
+
+    /// Encrypt and store a private layer object (mode 0600, AEAD bound to layer+kind).
+    pub fn put_private_object(
+        &self,
+        key: &LayerKey,
+        layer_name: &str,
+        kind: &str,
+        plaintext: &[u8],
+    ) -> Result<ObjectId> {
+        let ct = key.encrypt(layer_name, kind, plaintext)?;
+        self.put_encrypted_blob(&ct)
+    }
+
+    /// Fetch and decrypt a private layer object.
+    pub fn get_private_object(
+        &self,
+        key: &LayerKey,
+        layer_name: &str,
+        kind: &str,
+        id: &ObjectId,
+    ) -> Result<Vec<u8>> {
+        let ct = self.get_blob(id)?;
+        key.decrypt(layer_name, kind, &ct)
+    }
+
+    /// Store a canonical Git object (`Layer("main")` ONLY) in `objects/git/<xx>/<sha1>`.
+    pub fn put_git_object(&self, kind: GitObjKind, body: &[u8]) -> Result<GitOid> {
+        let (oid, compressed) = encode_loose_git(kind, body)?;
+        let path = self.git_path(&oid);
+        self.atomic_write(&path, &compressed, false)?;
+        Ok(oid)
+    }
+
+    /// Store raw compressed Git loose bytes received from a remote peer/Git bridge (verifying SHA-1).
+    pub fn put_git_raw(&self, expected_oid: &GitOid, compressed: &[u8]) -> Result<()> {
+        let (_kind, actual, _body) = decode_loose_git(compressed)?;
+        if actual != *expected_oid {
+            bail!("git object SHA-1 mismatch: expected {expected_oid}, got {actual}");
+        }
+        self.atomic_write(&self.git_path(expected_oid), compressed, false)
+    }
+
+    pub fn get_git_raw(&self, oid: &GitOid) -> Result<Vec<u8>> {
+        let path = self.git_path(oid);
+        if !path.is_file() {
+            if let Some(f) = &self.fetcher {
+                if let Some(bytes) = f.fetch_git(oid)? {
+                    self.put_git_raw(oid, &bytes)?;
+                    return Ok(bytes);
+                }
+            }
+            bail!("missing git object {oid}");
+        }
+        Ok(fs::read(&path)?)
+    }
+
+    pub fn get_git_object(&self, oid: &GitOid) -> Result<(GitObjKind, Vec<u8>)> {
+        let raw = self.get_git_raw(oid)?;
+        let (kind, actual, body) = decode_loose_git(&raw)?;
+        if actual != *oid {
+            bail!("git object integrity failure for {oid}");
+        }
+        Ok((kind, body))
+    }
+
+    /// Store a directory tree (e.g. a build `Cache` directory) content-addressed into `blobs/`.
+    pub fn ingest_dir_as_cache_tree(&self, dir: &Path) -> Result<(ObjectId, u64)> {
+        let mut tree = Tree::default();
+        let mut total_bytes = 0u64;
+        for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            #[cfg(unix)]
+            let mode = meta.permissions().mode() & 0o7777;
+            #[cfg(not(unix))]
+            let mode = 0o644;
+
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&path)?.to_string_lossy().to_string();
+                tree.entries.insert(
+                    name.clone(),
+                    TreeEntry {
+                        name,
+                        kind: EntryKind::Symlink,
+                        mode: 0o120000,
+                        size: target.len() as u64,
+                        mtime,
+                        git_oid: None,
+                        object_id: None,
+                        symlink_target: Some(target),
+                    },
+                );
+            } else if meta.is_dir() {
+                let (sub_id, sub_bytes) = self.ingest_dir_as_cache_tree(&path)?;
+                total_bytes += sub_bytes;
+                tree.entries.insert(
+                    name.clone(),
+                    TreeEntry {
+                        name,
+                        kind: EntryKind::Dir,
+                        mode: mode | 0o040000,
+                        size: 0,
+                        mtime,
+                        git_oid: None,
+                        object_id: Some(sub_id),
+                        symlink_target: None,
+                    },
+                );
+            } else if meta.is_file() {
+                let bytes = fs::read(&path)?;
+                let len = bytes.len() as u64;
+                total_bytes += len;
+                let oid = self.put_blob(&bytes)?;
+                let kind = if mode & 0o111 != 0 { EntryKind::Executable } else { EntryKind::File };
+                tree.entries.insert(
+                    name.clone(),
+                    TreeEntry {
+                        name,
+                        kind,
+                        mode,
+                        size: len,
+                        mtime,
+                        git_oid: None,
+                        object_id: Some(oid),
+                        symlink_target: None,
+                    },
+                );
+            }
+        }
+        let encoded = tree.encode()?;
+        let tree_id = self.put_blob(&encoded)?;
+        Ok((tree_id, total_bytes))
+    }
+
+    /// Materialize a stored cache tree onto a native host directory.
+    pub fn checkout_cache_tree(&self, tree_id: &ObjectId, dst: &Path) -> Result<()> {
+        fs::create_dir_all(dst)?;
+        let tree = Tree::decode(&self.get_blob(tree_id)?)?;
+        for entry in tree.entries.values() {
+            let p = dst.join(&entry.name);
+            match entry.kind {
+                EntryKind::Dir => {
+                    if let Some(sub) = entry.object_id {
+                        self.checkout_cache_tree(&sub, &p)?;
+                    }
+                }
+                EntryKind::Symlink => {
+                    if let Some(target) = &entry.symlink_target {
+                        if p.symlink_metadata().is_ok() {
+                            let _ = fs::remove_file(&p);
+                        }
+                        #[cfg(unix)]
+                        std::os::unix::fs::symlink(target, &p)?;
+                    }
+                }
+                EntryKind::File | EntryKind::Executable | EntryKind::Conflict => {
+                    if let Some(oid) = entry.object_id {
+                        let bytes = self.get_blob(&oid)?;
+                        fs::write(&p, &bytes)?;
+                        #[cfg(unix)]
+                        {
+                            let perm = if entry.mode != 0 { entry.mode & 0o777 } else { 0o644 };
+                            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(perm));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Collect all chunk IDs referenced by a blob (including itself) for GC / sync.
+    pub fn collect_blob_closure(&self, id: &ObjectId, out: &mut HashSet<ObjectId>) -> Result<()> {
+        if !out.insert(*id) {
+            return Ok(());
+        }
+        if !self.has_blob(id) {
+            return Ok(());
+        }
+        let frame = fs::read(self.blob_path(id))?;
+        if frame.len() >= 12 && &frame[..4] == b"CHK1" {
+            let raw_len = u64::from_le_bytes(frame[4..12].try_into()?) as usize;
+            let payload = zstd_decompress(&frame[12..], raw_len)?;
+            let manifest: ChunkManifest = serde_json::from_slice(&payload)?;
+            for c in manifest.chunks {
+                out.insert(c);
+            }
+        }
+        Ok(())
+    }
+
+    /// Lock-free mark-and-sweep GC removing unreferenced blobs/git objects older than `grace`.
+    pub fn sweep_unreferenced(
+        &self,
+        live_blobs: &HashSet<ObjectId>,
+        live_git: &HashSet<GitOid>,
+        grace: Duration,
+    ) -> Result<GcReport> {
+        let now = SystemTime::now();
+        let mut report = GcReport::default();
+
+        // Expand chunk manifests for all live blobs
+        let mut expanded = HashSet::with_capacity(live_blobs.len());
+        for id in live_blobs {
+            let _ = self.collect_blob_closure(id, &mut expanded);
+        }
+
+        // Sweep blobs/
+        if let Ok(buckets) = fs::read_dir(self.root.join("blobs")) {
+            for b in buckets.flatten() {
+                if let Ok(files) = fs::read_dir(b.path()) {
+                    for f in files.flatten() {
+                        let name = f.file_name().to_string_lossy().to_string();
+                        if let Ok(id) = ObjectId::from_hex(&name) {
+                            let meta = match f.metadata() {
+                                Ok(m) => m,
+                                Err(_) => continue,
+                            };
+                            report.scanned_objects += 1;
+                            if expanded.contains(&id) {
+                                report.kept_bytes += meta.len();
+                                continue;
+                            }
+                            let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).unwrap_or_default();
+                            if age >= grace && fs::remove_file(f.path()).is_ok() {
+                                report.deleted_objects += 1;
+                                report.freed_bytes += meta.len();
+                            } else {
+                                report.kept_bytes += meta.len();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sweep git/
+        if let Ok(buckets) = fs::read_dir(self.root.join("git")) {
+            for b in buckets.flatten() {
+                let prefix = b.file_name().to_string_lossy().to_string();
+                if prefix.len() != 2 {
+                    continue;
+                }
+                if let Ok(files) = fs::read_dir(b.path()) {
+                    for f in files.flatten() {
+                        let full = format!("{prefix}{}", f.file_name().to_string_lossy());
+                        if let Ok(oid) = GitOid::from_hex(&full) {
+                            let meta = match f.metadata() {
+                                Ok(m) => m,
+                                Err(_) => continue,
+                            };
+                            report.scanned_objects += 1;
+                            if live_git.contains(&oid) {
+                                report.kept_bytes += meta.len();
+                                continue;
+                            }
+                            let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).unwrap_or_default();
+                            if age >= grace && fs::remove_file(f.path()).is_ok() {
+                                report.deleted_objects += 1;
+                                report.freed_bytes += meta.len();
+                            } else {
+                                report.kept_bytes += meta.len();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    pub fn disk_stats(&self) -> Result<(u64, u64)> {
+        let mut count = 0u64;
+        let mut bytes = 0u64;
+        for sub in ["blobs", "git"] {
+            if let Ok(buckets) = fs::read_dir(self.root.join(sub)) {
+                for b in buckets.flatten() {
+                    if let Ok(files) = fs::read_dir(b.path()) {
+                        for f in files.flatten() {
+                            if let Ok(m) = f.metadata() {
+                                if m.is_file() {
+                                    count += 1;
+                                    bytes += m.len();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok((count, bytes))
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GcReport {
+    pub scanned_objects: u64,
+    pub deleted_objects: u64,
+    pub freed_bytes: u64,
+    pub kept_bytes: u64,
+}
+
+fn zstd_compress(input: &[u8]) -> Result<Vec<u8>> {
+    let bound = zstd_safe::compress_bound(input.len());
+    let mut dst = vec![0u8; bound];
+    let n = zstd_safe::compress(&mut dst[..], input, ZSTD_LEVEL)
+        .map_err(|code| anyhow!("zstd compress failed: {}", zstd_safe::get_error_name(code)))?;
+    dst.truncate(n);
+    Ok(dst)
+}
+
+fn zstd_decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
+    let mut dst = vec![0u8; expected_len];
+    let n = zstd_safe::decompress(&mut dst[..], input)
+        .map_err(|code| anyhow!("zstd decompress failed: {}", zstd_safe::get_error_name(code)))?;
+    dst.truncate(n);
+    Ok(dst)
+}

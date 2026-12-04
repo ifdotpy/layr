@@ -1,0 +1,17 @@
+[package]
+name = "layr-vfs-fskit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "layr_vfs_fskit"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+anyhow.workspace = true
+layr-objects.workspace = true
+layr-vfs-core.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true

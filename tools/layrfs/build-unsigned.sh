@@ -1,7 +1,10 @@
 #!/bin/zsh
 # Unsigned Release build; prints diagnostics only.
 D=${0:A:h}
-cd $D && xcodebuild -project LayrFSHost.xcodeproj -scheme LayrFSHost -configuration Release -derivedDataPath $D/build CODE_SIGNING_ALLOWED=NO build "$@" > $D/build-unsigned.log 2>&1
+V2_DIR="$D/../../v2"
+V2_TARGET_DIR="${CARGO_TARGET_DIR:-$V2_DIR/target}"
+(cd "$V2_DIR" && CARGO_TARGET_DIR="$V2_TARGET_DIR" cargo build --release -p layr-vfs-fskit) || exit $?
+cd $D && xcodebuild -project LayrFSHost.xcodeproj -scheme LayrFSHost -configuration Release -derivedDataPath $D/build CODE_SIGNING_ALLOWED=NO LAYR_VFS2_LIB_DIR="$V2_TARGET_DIR/release" build "$@" > $D/build-unsigned.log 2>&1
 rc=$?
 grep -E "^/.*(error|warning):" $D/build-unsigned.log | sed "s|$D/||" | sort -u
 echo "exit=$rc"; tail -2 $D/build-unsigned.log

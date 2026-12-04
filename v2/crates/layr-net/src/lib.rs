@@ -1,0 +1,998 @@
+//! `layr-net`: Cryptographic `Peer` identity, 1-command LAN pairing, HTTP/1.1+HTTP/2 peer
+//! protocol (including `--on <peer>` remote run), unified `Remote` mesh (`peer://`, `layr://`,
+//! `s3://`, `git://`), and priority-ordered `ReadThroughCascade` (ADR-0007, ADR-0008).
+
+pub mod cascade;
+pub mod pairing;
+pub mod peer;
+pub mod protocol;
+pub mod remote;
+
+pub use cascade::{CascadeStats, ReadThroughCascade};
+pub use pairing::{
+    generate_pair_code, handle_pair_request, pair_with_peer, pair_with_peer_async,
+    ConsumedPairGrant, PairGrantedLayer, PairOutcome, PairRequest, PairResponse, PeerPairState,
+    DEFAULT_PAIR_TTL_SECS,
+};
+pub use peer::{
+    canonical_request_payload, decode_box_public, derive_peer_id, find_peer_in_home, get_peer,
+    grant_caps, has_cap, has_layer_cap, list_peers, open_home_peers_db, register_peer,
+    register_peer_in_home, remove_peer, revoke_caps, sign_request, validate_peer_record,
+    verify_request_sig, RequestAuthHeaders, HEADER_PEER, HEADER_SIG, HEADER_TS,
+    MAX_CLOCK_SKEW_SECS,
+};
+pub use protocol::{
+    read_project_meta_snapshot, validate_raw_blob_frame, AttachmentRecord, CacheEntryRecord,
+    ChangeRecord, HealthResponse, ObjectsHasRequest, ObjectsHasResponse, PeerClient, PeerServer,
+    ProjectMetaSnapshot, ProjectPushRequest, ProjectPushResponse, RemoteRunHandler,
+    RemoteRunRequest, RemoteRunResponse, WireCommitRecord, MAX_NETWORK_FRAME_RAW_LEN,
+};
+pub use remote::{
+    lazy_clone_project, sync_pull, sync_push, sync_push_layers, LazyCloneReport, RemoteTransport,
+    S3Store, SyncReport,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use layr_core::{
+        now_unix, verify_peer_signature, CacheSyncPolicy, CommitOptions, GlobalConfig, PeerRecord,
+        RemotePolicyConfig, Repo,
+    };
+    use layr_objects::{GitObjKind, ObjectPool};
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::Arc;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "layr2-net-{}-{}-{}",
+            name,
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn init_named_home(name: &str, peer_name: &str) -> PathBuf {
+        let home = tmp_dir(name);
+        let mut cfg = GlobalConfig::load_or_init(&home).unwrap();
+        cfg.peer.name = peer_name.to_string();
+        cfg.peer.email = format!("{peer_name}@layr.local");
+        cfg.save(&home).unwrap();
+        home
+    }
+
+    #[test]
+    fn transport_url_parsing_covers_all_four_transports() {
+        assert_eq!(
+            RemoteTransport::parse("peer://10.0.0.2:7700").unwrap(),
+            RemoteTransport::Peer {
+                base_url: "http://10.0.0.2:7700".to_string()
+            }
+        );
+        assert_eq!(
+            RemoteTransport::parse("http://127.0.0.1:8080/").unwrap(),
+            RemoteTransport::Peer {
+                base_url: "http://127.0.0.1:8080".to_string()
+            }
+        );
+        assert_eq!(
+            RemoteTransport::parse("layr://cloud.layr.dev").unwrap(),
+            RemoteTransport::LayrCloud {
+                base_url: "https://cloud.layr.dev".to_string()
+            }
+        );
+        assert_eq!(
+            RemoteTransport::parse("layr://127.0.0.1:9000").unwrap(),
+            RemoteTransport::LayrCloud {
+                base_url: "http://127.0.0.1:9000".to_string()
+            }
+        );
+        assert_eq!(
+            RemoteTransport::parse("s3://garage-bucket/layr/prod").unwrap(),
+            RemoteTransport::S3 {
+                bucket: "garage-bucket".to_string(),
+                prefix: "layr/prod".to_string(),
+                endpoint: None,
+                local_dir: None,
+            }
+        );
+        assert_eq!(
+            RemoteTransport::parse("https://github.com/org/repo").unwrap(),
+            RemoteTransport::Git {
+                url: "https://github.com/org/repo".to_string()
+            }
+        );
+        assert_eq!(
+            RemoteTransport::parse("git://git.internal/app.git").unwrap(),
+            RemoteTransport::Git {
+                url: "git://git.internal/app.git".to_string()
+            }
+        );
+        assert_eq!(
+            RemoteTransport::parse("/tmp/bare-repo.git").unwrap(),
+            RemoteTransport::Git {
+                url: "/tmp/bare-repo.git".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn peer_registry_crud_and_ed25519_sig_verification() {
+        let home = init_named_home("peer-crud", "studio-1");
+        let repo = Repo::init(&home, "demo").unwrap();
+
+        let peer_b_home = init_named_home("peer-crud-b", "studio-2");
+        let cfg_b = GlobalConfig::load_or_init(&peer_b_home).unwrap();
+        let rec_b = PeerRecord {
+            peer_id: cfg_b.peer.id.clone(),
+            name: cfg_b.peer.name.clone(),
+            pub_sign: cfg_b.peer.sign_public_b64.clone(),
+            pub_box: cfg_b.peer.box_public_b64.clone(),
+            caps: vec!["read".into()],
+            added_at: now_unix(),
+        };
+        register_peer(&repo.db, &rec_b).unwrap();
+
+        let listed = list_peers(&repo.db).unwrap();
+        assert!(listed.iter().any(|p| p.peer_id == cfg_b.peer.id));
+
+        let fetched = get_peer(&repo.db, &cfg_b.peer.id).unwrap().unwrap();
+        assert_eq!(fetched.name, "studio-2");
+        assert!(has_cap(&fetched, "read"));
+        assert!(!has_cap(&fetched, "write"));
+
+        let upgraded = grant_caps(&repo.db, &cfg_b.peer.id, &["write".into(), "run".into()]).unwrap();
+        assert!(has_cap(&upgraded, "write"));
+        assert!(has_cap(&upgraded, "run"));
+
+        let headers = sign_request(&cfg_b.peer, "POST", "/v2/objects/has", b"{\"blobs\":[]}").unwrap();
+        verify_request_sig(
+            &upgraded,
+            "POST",
+            "/v2/objects/has",
+            &headers.ts,
+            b"{\"blobs\":[]}",
+            &headers.sig,
+        )
+        .unwrap();
+
+        // Tampered body must fail Ed25519 signature verification!
+        assert!(verify_request_sig(
+            &upgraded,
+            "POST",
+            "/v2/objects/has",
+            &headers.ts,
+            b"{\"blobs\":[\"tampered\"]}",
+            &headers.sig,
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&peer_b_home);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_pairing_transfers_private_key_and_consumes_one_time_code() {
+        let home_a = init_named_home("pair-a", "studio-1");
+        let home_b = init_named_home("pair-b", "studio-2");
+        let home_c = init_named_home("pair-c", "intruder");
+
+        let repo_a = Repo::init(&home_a, "demo").unwrap();
+        repo_a
+            .create_private_layer("private", vec![".env*".into(), "secrets/**".into()])
+            .unwrap();
+        let key_a = repo_a.layer_keys().unwrap().remove("private").unwrap();
+
+        let pair_state = Arc::new(PeerPairState::generate(
+            DEFAULT_PAIR_TTL_SECS,
+            vec!["private".into()],
+            Some("demo".into()),
+        ));
+        let code = pair_state.code();
+
+        let server = PeerServer::bind(&home_a, "127.0.0.1:0", Some(pair_state.clone()), None)
+            .await
+            .unwrap();
+        let addr = server.local_addr().to_string();
+
+        // Health endpoint works before pairing
+        let cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
+        let client_b = PeerClient::new(server.http_url(), cfg_b.peer.clone()).unwrap();
+        let health = client_b.health().await.unwrap();
+        assert_eq!(health.name, "studio-1");
+
+        // Unpaired peer MUST be rejected on authenticated endpoints
+        assert!(client_b.has_objects(&[], &[]).await.is_err());
+
+        // 1-command LAN pairing transfers wrapped private layer key
+        let outcome = pair_with_peer_async(
+            &home_b,
+            Some("demo"),
+            &addr,
+            &code,
+            vec!["private".into()],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.remote_name, "studio-1");
+        assert_eq!(outcome.remote_policy.priority, 10);
+        assert_eq!(outcome.remote_policy.caches, CacheSyncPolicy::Auto);
+        assert!(outcome.remote_policy.layers.contains(&"main".to_string()));
+        assert!(outcome.remote_policy.layers.contains(&"private".to_string()));
+        assert_eq!(outcome.unlocked_layers, vec!["private".to_string()]);
+        assert!(pair_state.is_consumed());
+
+        // Verify saved config.toml on Host B
+        let cfg_b_after = GlobalConfig::load_or_init(&home_b).unwrap();
+        let saved_remote = cfg_b_after.remotes.get("studio-1").unwrap();
+        assert_eq!(saved_remote.priority, 10);
+        assert_eq!(saved_remote.caches, CacheSyncPolicy::Auto);
+        assert!(saved_remote.url.starts_with("peer://"));
+
+        // Verify Host B can unwrap the EXACT same LayerKey for `private`!
+        let repo_b = Repo::open(&home_b, "demo").unwrap();
+        let key_b = repo_b.layer_keys().unwrap().remove("private").unwrap();
+        assert_eq!(key_a, key_b);
+
+        // One-time code MUST NOT be reusable!
+        let replay = pair_with_peer_async(
+            &home_c,
+            Some("demo"),
+            &addr,
+            &code,
+            vec!["private".into()],
+        )
+        .await;
+        assert!(replay.is_err(), "reused one-time pairing code must be rejected");
+
+        server.shutdown();
+        let _ = fs::remove_dir_all(&home_a);
+        let _ = fs::remove_dir_all(&home_b);
+        let _ = fs::remove_dir_all(&home_c);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_delta_sync_push_and_pull_main_and_encrypted_private() {
+        let home_a = init_named_home("sync-a", "studio-1");
+        let home_b = init_named_home("sync-b", "studio-2");
+
+        let repo_a = Repo::init(&home_a, "demo").unwrap();
+        repo_a
+            .create_private_layer("private", vec![".env*".into()])
+            .unwrap();
+
+        // Create both a canonical Git `main` commit and an encrypted `private` commit on Host A
+        let main_dir_a = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
+        fs::write(main_dir_a.join("hello.txt"), "hello from studio-1\n").unwrap();
+        fs::write(main_dir_a.join(".env.prod"), "DB_PASS=ultra_secret_42\n").unwrap();
+
+        let pub_c1 = repo_a
+            .commit(
+                "main",
+                CommitOptions {
+                    message: "init public".into(),
+                    layer: Some("main".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let priv_c1 = repo_a
+            .commit(
+                "main",
+                CommitOptions {
+                    message: "init secret".into(),
+                    layer: Some("private".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let pair_state = Arc::new(PeerPairState::generate(
+            DEFAULT_PAIR_TTL_SECS,
+            vec!["private".into()],
+            Some("demo".into()),
+        ));
+        let code = pair_state.code();
+        let server_a = PeerServer::bind(&home_a, "127.0.0.1:0", Some(pair_state), None)
+            .await
+            .unwrap();
+
+        // Pair Host B with Host A
+        pair_with_peer_async(
+            &home_b,
+            Some("demo"),
+            &server_a.local_addr().to_string(),
+            &code,
+            vec!["private".into()],
+        )
+        .await
+        .unwrap();
+
+        let repo_b = Repo::open(&home_b, "demo").unwrap();
+
+        // Pull both `main` and encrypted `private` from Host A to Host B
+        let pull_rep = sync_pull(&repo_b, "studio-1", None).unwrap();
+        assert!(pull_rep.transferred_git >= 3); // commit + tree + blob
+        assert!(pull_rep.transferred_blobs >= 3); // private commit + tree + blob
+        assert!(pull_rep.synced_commits >= 2);
+
+        // Verify canonical Git commit on Host B
+        let b_pub = repo_b.get_commit(&pub_c1[0].oid).unwrap().unwrap();
+        assert_eq!(b_pub.oid, pub_c1[0].oid);
+        let b_pub_files = repo_b.read_commit_files(&b_pub).unwrap();
+        assert_eq!(b_pub_files["hello.txt"].bytes, b"hello from studio-1\n");
+
+        // Verify decrypted private commit on Host B
+        let b_priv = repo_b.get_commit(&priv_c1[0].oid).unwrap().unwrap();
+        assert_eq!(b_priv.message, "init secret");
+        let b_priv_files = repo_b.read_commit_files(&b_priv).unwrap();
+        assert_eq!(b_priv_files[".env.prod"].bytes, b"DB_PASS=ultra_secret_42\n");
+
+        // Now create a second `main` commit and a second encrypted `private` commit on Host B
+        let mut new_pub_files = b_pub_files.clone();
+        new_pub_files.insert(
+            "from_b.txt".into(),
+            layr_core::FlatFile {
+                mode: 0o644,
+                bytes: b"hello from studio-2\n".to_vec(),
+                symlink: false,
+                mtime: now_unix(),
+            },
+        );
+        let pub_c2 = repo_b
+            .create_main_commit(
+                &new_pub_files,
+                vec![layr_objects::GitOid::from_hex(&pub_c1[0].oid).unwrap()],
+                "add from_b",
+                "studio-2",
+                "studio-2@layr.local",
+                None,
+                None,
+            )
+            .unwrap();
+        repo_b
+            .set_ref("main", "refs/heads/main", &pub_c2.oid, false)
+            .unwrap();
+
+        let mut new_priv_files = b_priv_files.clone();
+        new_priv_files.insert(
+            ".env.prod".into(),
+            layr_core::FlatFile {
+                mode: 0o600,
+                bytes: b"DB_PASS=rotated_on_studio_2\n".to_vec(),
+                symlink: false,
+                mtime: now_unix(),
+            },
+        );
+        let priv_c2 = repo_b
+            .create_private_commit(
+                "private",
+                &new_priv_files,
+                vec![layr_objects::ObjectId::from_hex(&priv_c1[0].oid).unwrap()],
+                Some(layr_objects::GitOid::from_hex(&pub_c2.oid).unwrap()),
+                "rotate secret on studio-2",
+                "studio-2",
+                None,
+            )
+            .unwrap();
+        repo_b
+            .set_ref("private", "refs/heads/private", &priv_c2.oid, false)
+            .unwrap();
+
+        // Push Host B -> Host A and verify DELTA transfer (already-present objects skipped via /v2/objects/has!)
+        let push_rep = sync_push(&repo_b, "studio-1", None).unwrap();
+        assert!(
+            push_rep.skipped_existing_objects >= 6,
+            "expected delta transfer to skip existing objects, got {:?}",
+            push_rep
+        );
+        assert!(push_rep.transferred_git >= 3); // new commit, tree, blob (not hello.txt!)
+        assert!(push_rep.transferred_blobs >= 3);
+
+        // Second identical push transfers ZERO objects!
+        let push_rep_2 = sync_push(&repo_b, "studio-1", None).unwrap();
+        assert_eq!(push_rep_2.transferred_git, 0);
+        assert_eq!(push_rep_2.transferred_blobs, 0);
+
+        // Verify Host A received and decrypted Host B's commits!
+        let a_pub2 = repo_a.get_commit(&pub_c2.oid).unwrap().unwrap();
+        assert_eq!(repo_a.read_commit_files(&a_pub2).unwrap()["from_b.txt"].bytes, b"hello from studio-2\n");
+        let a_priv2 = repo_a.get_commit(&priv_c2.oid).unwrap().unwrap();
+        assert_eq!(a_priv2.message, "rotate secret on studio-2");
+        assert_eq!(
+            repo_a.read_commit_files(&a_priv2).unwrap()[".env.prod"].bytes,
+            b"DB_PASS=rotated_on_studio_2\n"
+        );
+
+        server_a.shutdown();
+        let _ = fs::remove_dir_all(&home_a);
+        let _ = fs::remove_dir_all(&home_b);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_through_cascade_fetches_missing_chunks_and_git_from_live_peer() {
+        let home_a = init_named_home("cascade-a", "studio-1");
+        let home_b = init_named_home("cascade-b", "studio-2");
+
+        let pool_a = ObjectPool::open(home_a.join("objects")).unwrap();
+        // Store a > 2 MiB multi-chunk blob (`CHK1` manifest + 3 chunks) and a Git blob on Host A
+        let big_payload: Vec<u8> = (0..(2 * 1024 * 1024 + 1337))
+            .map(|i| ((i * 31 + 7) % 251) as u8)
+            .collect();
+        let big_id = pool_a.put_blob(&big_payload).unwrap();
+        let git_oid = pool_a.put_git_object(GitObjKind::Blob, b"cascade-git-blob\n").unwrap();
+
+        let pair_state = Arc::new(PeerPairState::generate(DEFAULT_PAIR_TTL_SECS, vec![], None));
+        let code = pair_state.code();
+        let server_a = PeerServer::bind(&home_a, "127.0.0.1:0", Some(pair_state), None)
+            .await
+            .unwrap();
+
+        pair_with_peer_async(&home_b, None, &server_a.local_addr().to_string(), &code, vec![])
+            .await
+            .unwrap();
+
+        // Add an unreachable higher-priority peer (priority 5) + a lower-priority S3 remote (priority 20)
+        // to verify ascending priority ordering and automatic fallthrough!
+        // Bind and immediately drop a local port so `offline-peer` fails fast with ECONNREFUSED
+        // on both macOS and WSL2/Linux (where port 1 may blackhole SYN packets).
+        let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
+        cfg_b.remotes.insert(
+            "offline-peer".to_string(),
+            RemotePolicyConfig {
+                url: format!("peer://127.0.0.1:{closed_port}"),
+                priority: 5,
+                caches: CacheSyncPolicy::Auto,
+                layers: vec!["main".into()],
+                peer_id: None,
+                auth_token: None,
+            },
+        );
+        cfg_b.remotes.insert(
+            "local-s3".to_string(),
+            RemotePolicyConfig {
+                url: format!("s3+file://{}", home_b.join("s3-bucket").display()),
+                priority: 20,
+                caches: CacheSyncPolicy::Auto,
+                layers: vec!["main".into()],
+                peer_id: None,
+                auth_token: None,
+            },
+        );
+        cfg_b.save(&home_b).unwrap();
+
+        let cascade = Arc::new(ReadThroughCascade::from_home(&home_b).unwrap());
+        assert_eq!(
+            cascade.ordered_remote_names(),
+            vec![
+                ("offline-peer".to_string(), 5),
+                ("studio-1".to_string(), 10),
+                ("local-s3".to_string(), 20),
+            ]
+        );
+
+        let pool_b = ObjectPool::open(home_b.join("objects"))
+            .unwrap()
+            .with_fetcher(cascade.clone());
+        assert!(!pool_b.has_blob(&big_id));
+        assert!(!pool_b.has_git(&git_oid));
+
+        // Transparent read-through on cache miss fetches manifest + all chunks!
+        let fetched_big = pool_b.get_blob(&big_id).unwrap();
+        assert_eq!(fetched_big, big_payload);
+        assert!(pool_b.has_blob(&big_id));
+
+        // Transparent read-through for Git loose object!
+        let (kind, git_bytes) = pool_b.get_git_object(&git_oid).unwrap();
+        assert_eq!(kind, GitObjKind::Blob);
+        assert_eq!(git_bytes, b"cascade-git-blob\n");
+
+        let stats = cascade.stats();
+        assert!(stats.blob_hits >= 1);
+        assert_eq!(stats.git_hits, 1);
+
+        server_a.shutdown();
+        let _ = fs::remove_dir_all(&home_a);
+        let _ = fs::remove_dir_all(&home_b);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_remote_run_endpoint_roundtrip_with_signed_check_attachment() {
+        let home_a = init_named_home("run-a", "linux-builder");
+        let home_b = init_named_home("run-b", "mac-studio");
+        let _repo_a = Repo::init(&home_a, "demo").unwrap();
+
+        let cfg_a = GlobalConfig::load_or_init(&home_a).unwrap();
+        let runner_peer = cfg_a.peer.clone();
+
+        let handler: RemoteRunHandler = Arc::new(move |req: RemoteRunRequest| {
+            let start = std::time::Instant::now();
+            let output = Command::new(&req.command[0])
+                .args(&req.command[1..])
+                .envs(&req.env)
+                .output()?;
+            let exit_code = output.status.code().unwrap_or(-1);
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+            let payload_json = serde_json::json!({
+                "check": req.check_name.as_deref().unwrap_or("ad-hoc"),
+                "exit_code": exit_code,
+                "commit_oid": req.commit_oid,
+            })
+            .to_string();
+            let sig = runner_peer.sign_bytes(payload_json.as_bytes())?;
+            let att_id = blake3::hash(payload_json.as_bytes()).to_hex().to_string();
+
+            Ok(RemoteRunResponse {
+                exit_code,
+                stdout,
+                stderr,
+                duration_ms: start.elapsed().as_millis() as u64,
+                runner_peer_id: runner_peer.id.clone(),
+                check_attachment: Some(AttachmentRecord {
+                    id: att_id,
+                    target_kind: "commit".to_string(),
+                    target_id: req.commit_oid,
+                    kind: "check".to_string(),
+                    author_peer: runner_peer.id.clone(),
+                    signature: sig,
+                    payload_json,
+                    blobs: vec![],
+                    created_at: now_unix(),
+                }),
+                updated_caches: vec![],
+            })
+        });
+
+        let pair_state = Arc::new(PeerPairState::generate(DEFAULT_PAIR_TTL_SECS, vec![], None));
+        let code = pair_state.code();
+        let server = PeerServer::bind(&home_a, "127.0.0.1:0", Some(pair_state), Some(handler))
+            .await
+            .unwrap();
+
+        pair_with_peer_async(
+            &home_b,
+            Some("demo"),
+            &server.local_addr().to_string(),
+            &code,
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        let cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
+        let client = PeerClient::new(server.http_url(), cfg_b.peer.clone()).unwrap();
+
+        // Passing command round-trip
+        let mut env = BTreeMap::new();
+        env.insert("LAYR_TEST_TOKEN".to_string(), "ok-42".to_string());
+        let resp = client
+            .remote_run(
+                "demo",
+                &RemoteRunRequest {
+                    project: "demo".to_string(),
+                    commit_oid: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                    layers: BTreeMap::new(),
+                    command: vec![
+                        "sh".into(),
+                        "-c".into(),
+                        "echo stdout:$LAYR_TEST_TOKEN && echo stderr:warn >&2".into(),
+                    ],
+                    check_name: Some("fast".into()),
+                    env,
+                    save_caches: true,
+                    requester_peer_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.exit_code, 0);
+        assert_eq!(resp.stdout.trim(), "stdout:ok-42");
+        assert_eq!(resp.stderr.trim(), "stderr:warn");
+        assert_eq!(resp.runner_peer_id, cfg_a.peer.id);
+
+        let att = resp.check_attachment.expect("expected signed check attachment");
+        assert!(verify_peer_signature(
+            &cfg_a.peer.sign_public_b64,
+            att.payload_json.as_bytes(),
+            &att.signature,
+        )
+        .unwrap());
+
+        // Non-zero exit code round-trip
+        let fail_resp = client
+            .remote_run(
+                "demo",
+                &RemoteRunRequest {
+                    project: "demo".to_string(),
+                    commit_oid: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                    layers: BTreeMap::new(),
+                    command: vec!["sh".into(), "-c".into(), "echo boom >&2; exit 7".into()],
+                    check_name: Some("lint".into()),
+                    env: BTreeMap::new(),
+                    save_caches: false,
+                    requester_peer_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(fail_resp.exit_code, 7);
+        assert_eq!(fail_resp.stderr.trim(), "boom");
+
+        server.shutdown();
+        let _ = fs::remove_dir_all(&home_a);
+        let _ = fs::remove_dir_all(&home_b);
+    }
+
+    #[test]
+    fn unified_remote_git_push_and_pull_enforces_zero_leak_for_private_layer() {
+        let home_a = init_named_home("git-zero-leak-a", "dev-a");
+        let home_b = init_named_home("git-zero-leak-b", "dev-b");
+        let bare = tmp_dir("bare-git-remote");
+        assert!(Command::new("git")
+            .args(["init", "--bare", bare.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success());
+
+        let repo_a = Repo::init(&home_a, "demo").unwrap();
+        repo_a
+            .create_private_layer("private", vec![".env*".into(), "secrets/**".into()])
+            .unwrap();
+
+        let main_dir = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
+        fs::write(main_dir.join("README.md"), "# Public Layr Repo\n").unwrap();
+        fs::write(main_dir.join(".env.local"), "AWS_SECRET=NEVER_LEAK_THIS\n").unwrap();
+
+        let pub_c = repo_a
+            .commit(
+                "main",
+                CommitOptions {
+                    message: "add README".into(),
+                    layer: Some("main".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let _priv_c = repo_a
+            .commit(
+                "main",
+                CommitOptions {
+                    message: "add local secret".into(),
+                    layer: Some("private".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Configure bare Git remote (even misconfigured with private + caches=Auto, Git transport MUST filter both!)
+        let mut cfg_a = GlobalConfig::load_or_init(&home_a).unwrap();
+        cfg_a.remotes.insert(
+            "origin".to_string(),
+            RemotePolicyConfig {
+                url: bare.to_string_lossy().to_string(),
+                priority: 100,
+                caches: CacheSyncPolicy::Auto,
+                layers: vec!["main".into(), "private".into()],
+                peer_id: None,
+                auth_token: None,
+            },
+        );
+        cfg_a.save(&home_a).unwrap();
+
+        // Explicitly asking to push `private` layer to a Git remote MUST BE REFUSED!
+        let refuse = sync_push_layers(&repo_a, "origin", Some(&["private".into()]), None);
+        assert!(refuse.is_err(), "explicit push of private layer to git remote must fail");
+
+        // Normal `sync_push` pushes `main` ONLY and filters `private`!
+        let rep = sync_push(&repo_a, "origin", None).unwrap();
+        assert_eq!(rep.transport, "git");
+        assert_eq!(rep.synced_refs, 1);
+        assert_eq!(rep.synced_caches, 0);
+        assert!(rep.filtered_layers.contains(&"private".to_string()));
+
+        // Verify canonical Git SHA-1 parity AND zero private file leakage in the bare repo!
+        let rev_parse = Command::new("git")
+            .arg("--git-dir")
+            .arg(&bare)
+            .args(["rev-parse", "refs/heads/main"])
+            .output()
+            .unwrap();
+        assert!(rev_parse.status.success());
+        assert_eq!(String::from_utf8_lossy(&rev_parse.stdout).trim(), pub_c[0].oid);
+
+        let ls_tree = Command::new("git")
+            .arg("--git-dir")
+            .arg(&bare)
+            .args(["ls-tree", "-r", "--name-only", "refs/heads/main"])
+            .output()
+            .unwrap();
+        let tree_str = String::from_utf8_lossy(&ls_tree.stdout);
+        assert!(tree_str.contains("README.md"));
+        assert!(!tree_str.contains(".env.local"), "private file leaked into bare git repo!");
+
+        // Pull from the bare Git repo into a fresh Layr repo B via unified `sync_pull`
+        let repo_b = Repo::init(&home_b, "demo").unwrap();
+        let mut cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
+        cfg_b.remotes.insert(
+            "origin".to_string(),
+            RemotePolicyConfig {
+                url: bare.to_string_lossy().to_string(),
+                priority: 100,
+                caches: CacheSyncPolicy::Never,
+                layers: vec!["main".into()],
+                peer_id: None,
+                auth_token: None,
+            },
+        );
+        cfg_b.save(&home_b).unwrap();
+
+        let pull_rep = sync_pull(&repo_b, "origin", None).unwrap();
+        assert_eq!(pull_rep.transport, "git");
+        let pulled = repo_b.get_commit(&pub_c[0].oid).unwrap().unwrap();
+        assert_eq!(repo_b.read_commit_files(&pulled).unwrap()["README.md"].bytes, b"# Public Layr Repo\n");
+
+        let _ = fs::remove_dir_all(&home_a);
+        let _ = fs::remove_dir_all(&home_b);
+        let _ = fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn zero_knowledge_s3_remote_syncs_encrypted_private_and_caches() {
+        let home_a = init_named_home("s3-a", "studio-1");
+        let home_b = init_named_home("s3-b", "studio-2");
+        let s3_dir = tmp_dir("s3-bucket");
+
+        let repo_a = Repo::init(&home_a, "demo").unwrap();
+        repo_a
+            .create_private_layer("private", vec![".env*".into()])
+            .unwrap();
+
+        // Authorize peer B to decrypt `private` layer
+        let cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
+        repo_a
+            .grant_layer_to_peer("private", &cfg_b.peer.id, &cfg_b.peer.box_public_bytes().unwrap())
+            .unwrap();
+
+        let main_dir = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
+        fs::write(main_dir.join("app.rs"), "fn main() {}\n").unwrap();
+        fs::write(main_dir.join(".env"), "TOKEN=s3_zero_knowledge_secret\n").unwrap();
+        let pub_c = repo_a
+            .commit("main", CommitOptions { message: "pub".into(), layer: Some("main".into()), ..Default::default() })
+            .unwrap();
+        let priv_c = repo_a
+            .commit("main", CommitOptions { message: "priv".into(), layer: Some("private".into()), ..Default::default() })
+            .unwrap();
+
+        let s3_url = format!("s3+file://{}", s3_dir.display());
+        let policy = RemotePolicyConfig {
+            url: s3_url,
+            priority: 20,
+            caches: CacheSyncPolicy::Auto,
+            layers: vec!["main".into(), "private".into()],
+            peer_id: None,
+            auth_token: None,
+        };
+
+        let mut cfg_a = GlobalConfig::load_or_init(&home_a).unwrap();
+        cfg_a.remotes.insert("garage".into(), policy.clone());
+        cfg_a.save(&home_a).unwrap();
+
+        let push_rep = sync_push(&repo_a, "garage", None).unwrap();
+        assert_eq!(push_rep.transport, "s3");
+        assert!(push_rep.transferred_blobs >= 3);
+        assert!(push_rep.transferred_git >= 3);
+
+        // Verify zero-knowledge on disk in S3 bucket: plaintext secret MUST NOT appear anywhere!
+        let mut stack = vec![s3_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            for e in fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    let data = fs::read(&p).unwrap();
+                    assert!(
+                        !data.windows(24).any(|w| w == b"s3_zero_knowledge_secret"),
+                        "plaintext secret leaked into S3 file {}",
+                        p.display()
+                    );
+                }
+            }
+        }
+
+        // Pull from S3 into Host B and verify decryption works seamlessly!
+        let repo_b = Repo::init(&home_b, "demo").unwrap();
+        let mut cfg_b2 = GlobalConfig::load_or_init(&home_b).unwrap();
+        cfg_b2.remotes.insert("garage".into(), policy);
+        cfg_b2.save(&home_b).unwrap();
+
+        let pull_rep = sync_pull(&repo_b, "garage", None).unwrap();
+        assert_eq!(pull_rep.transport, "s3");
+        let b_pub = repo_b.get_commit(&pub_c[0].oid).unwrap().unwrap();
+        assert_eq!(repo_b.read_commit_files(&b_pub).unwrap()["app.rs"].bytes, b"fn main() {}\n");
+        let b_priv = repo_b.get_commit(&priv_c[0].oid).unwrap().unwrap();
+        assert_eq!(
+            repo_b.read_commit_files(&b_priv).unwrap()[".env"].bytes,
+            b"TOKEN=s3_zero_knowledge_secret\n"
+        );
+
+        let _ = fs::remove_dir_all(&home_a);
+        let _ = fs::remove_dir_all(&home_b);
+        let _ = fs::remove_dir_all(&s3_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_enforces_layer_caps_hash_integrity_and_cache_sync_policies() {
+        let home_a = init_named_home("sec-a", "studio-1");
+        let home_b = init_named_home("sec-b", "studio-2");
+
+        let repo_a = Repo::init(&home_a, "demo").unwrap();
+        let main_dir_a = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
+        fs::write(main_dir_a.join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+        let c1 = repo_a
+            .commit("main", CommitOptions { message: "c1".into(), layer: Some("main".into()), ..Default::default() })
+            .unwrap();
+
+        // Create a real warm cache tree on Host A and record it in `cache_entries`.
+        let cache_src = tmp_dir("cache-src");
+        fs::write(cache_src.join("artifact.o"), b"compiled-object-bytes-12345").unwrap();
+        let (cache_tree_id, cache_bytes) = repo_a.pool.ingest_dir_as_cache_tree(&cache_src).unwrap();
+        let now = now_unix();
+        repo_a
+            .db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at)
+                     VALUES(?1, 'cargo', 'macos', 'arm64', 'rustc-1.85', ?2, ?3, ?4, ?5, ?5)",
+                    rusqlite::params![c1[0].oid, cache_tree_id.to_hex(), now, cache_bytes as i64, now],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Pair Host B WITHOUT `private` layer grant!
+        let pair_state = Arc::new(PeerPairState::generate(DEFAULT_PAIR_TTL_SECS, vec![], Some("demo".into())));
+        let code = pair_state.code();
+        let server_a = PeerServer::bind(&home_a, "127.0.0.1:0", Some(pair_state), None)
+            .await
+            .unwrap();
+
+        // Exercise synchronous `pair_with_peer` wrapper
+        let addr = server_a.local_addr().to_string();
+        let outcome = pair_with_peer(&home_b, Some("demo"), &addr, &code, vec![]).unwrap();
+        assert!(outcome.unlocked_layers.is_empty());
+
+        let repo_b = Repo::init(&home_b, "demo").unwrap();
+        let cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
+        let client_b = PeerClient::new(server_a.http_url(), cfg_b.peer.clone()).unwrap();
+
+        // 1. Corrupt hash on PUT /v2/objects/blob/{id} MUST be rejected!
+        let fake_id = layr_objects::ObjectId::hash_bytes(b"real");
+        assert!(
+            client_b.put_blob(&fake_id, b"corrupt-frame", false).await.is_err(),
+            "corrupt blob frame must be rejected"
+        );
+        // Corrupt hash on PUT /v2/objects/git/{oid} MUST be rejected!
+        let fake_git = layr_objects::git_hash(GitObjKind::Blob, b"real");
+        assert!(
+            client_b.put_git(&fake_git, b"not-valid-zlib-git").await.is_err(),
+            "corrupt git object must be rejected"
+        );
+
+        // 2. Peer B creates a local private layer and attempts to push it without `layer:private` cap -> MUST fail!
+        repo_b
+            .create_private_layer("private", vec![".env*".into()])
+            .unwrap();
+        let mut priv_files = BTreeMap::new();
+        priv_files.insert(
+            ".env".into(),
+            layr_core::FlatFile {
+                mode: 0o600,
+                bytes: b"SECRET=1".to_vec(),
+                symlink: false,
+                mtime: now,
+            },
+        );
+        let _priv_b = repo_b
+            .create_private_commit("private", &priv_files, vec![], None, "secret", "studio-2", None)
+            .unwrap();
+        let mut cfg_b_mod = GlobalConfig::load_or_init(&home_b).unwrap();
+        cfg_b_mod.remotes.get_mut("studio-1").unwrap().layers = vec!["main".into(), "private".into()];
+        cfg_b_mod.save(&home_b).unwrap();
+        assert!(
+            sync_push(&repo_b, "studio-1", None).is_err(),
+            "server must reject private layer push from peer lacking layer:private cap"
+        );
+
+        // 3. Cache policy test: `OnDemand` pulls cache metadata without eagerly downloading cache tree blobs!
+        cfg_b_mod.remotes.get_mut("studio-1").unwrap().layers = vec!["main".into()];
+        cfg_b_mod.remotes.get_mut("studio-1").unwrap().caches = CacheSyncPolicy::OnDemand;
+        cfg_b_mod.save(&home_b).unwrap();
+        let pull_od = sync_pull(&repo_b, "studio-1", None).unwrap();
+        assert_eq!(pull_od.synced_caches, 1);
+        assert!(
+            !repo_b.pool.has_blob(&cache_tree_id),
+            "OnDemand policy must not eagerly download cache blobs"
+        );
+
+        // Explicit `include_caches_override = Some(true)` pulls the warm cache tree eagerly!
+        let pull_eager = sync_pull(&repo_b, "studio-1", Some(true)).unwrap();
+        assert!(pull_eager.transferred_blobs >= 2); // tree + artifact.o
+        assert!(repo_b.pool.has_blob(&cache_tree_id));
+        let cache_out = tmp_dir("cache-out");
+        repo_b.pool.checkout_cache_tree(&cache_tree_id, &cache_out).unwrap();
+        assert_eq!(
+            fs::read(cache_out.join("artifact.o")).unwrap(),
+            b"compiled-object-bytes-12345"
+        );
+
+        server_a.shutdown();
+        let _ = fs::remove_dir_all(&home_a);
+        let _ = fs::remove_dir_all(&home_b);
+        let _ = fs::remove_dir_all(&cache_src);
+        let _ = fs::remove_dir_all(&cache_out);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lazy_clone_downloads_zero_blobs_and_streams_on_demand() {
+        let home_a = init_named_home("lazy-a", "studio-1");
+        let home_b = init_named_home("lazy-b", "laptop-1");
+
+        let repo_a = Repo::init(&home_a, "bigapp").unwrap();
+        let main_a = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
+        for i in 0..20 {
+            fs::write(main_a.join(format!("file_{i:02}.txt")), format!("content-{i}\n")).unwrap();
+        }
+        let c1 = repo_a
+            .commit("main", CommitOptions { message: "20 files".into(), layer: Some("main".into()), ..Default::default() })
+            .unwrap();
+        let tree_oid = layr_objects::GitOid::from_hex(&c1[0].tree_id).unwrap();
+
+        let pair_state = Arc::new(PeerPairState::generate(DEFAULT_PAIR_TTL_SECS, vec![], Some("bigapp".into())));
+        let code = pair_state.code();
+        let server_a = PeerServer::bind(&home_a, "127.0.0.1:0", Some(pair_state), None)
+            .await
+            .unwrap();
+        let pair = pair_with_peer_async(&home_b, None, &server_a.local_addr().to_string(), &code, vec![])
+            .await
+            .unwrap();
+
+        // Lazy clone downloads metadata ONLY (0 blobs/git objects transferred!)
+        let rep = lazy_clone_project(&home_b, "bigapp", &pair.remote_name, None, 10).unwrap();
+        assert_eq!(rep.blobs_downloaded, 0);
+        assert_eq!(rep.commits_synced, 1);
+        assert_eq!(rep.main_oid.as_deref(), Some(c1[0].oid.as_str()));
+
+        // Verify local ObjectPool on laptop-1 has ZERO git tree/blob objects yet!
+        let cascade = Arc::new(ReadThroughCascade::from_home(&home_b).unwrap());
+        let pool_b = ObjectPool::open(home_b.join("objects"))
+            .unwrap()
+            .with_fetcher(cascade.clone());
+        assert!(!pool_b.has_git(&tree_oid), "lazy clone must NOT eagerly download tree objects!");
+
+        // Now read the tree transparently via ReadThroughCascade -> streams on demand over LAN!
+        let (kind, raw_tree) = pool_b.get_git_object(&tree_oid).unwrap();
+        assert_eq!(kind, GitObjKind::Tree);
+        assert!(!raw_tree.is_empty());
+        assert!(cascade.stats().git_hits >= 1);
+
+        server_a.shutdown();
+        let _ = fs::remove_dir_all(&home_a);
+        let _ = fs::remove_dir_all(&home_b);
+    }
+}

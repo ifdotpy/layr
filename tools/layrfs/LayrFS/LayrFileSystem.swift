@@ -1,5 +1,6 @@
-// FSUnaryFileSystem: one FSPathURLResource becomes one volume: a passthrough volume, the overlay
-// volume of a virtual line when the folder has a layrfs-view.conf file, or the git pack volume when
+// FSUnaryFileSystem: one FSPathURLResource becomes one volume: a v2 ProjectVfs volume when
+// the folder has a layrfs2-project.json manifest, a passthrough volume, the overlay volume
+// of a virtual line when the folder has a layrfs-view.conf file, or the git pack volume when
 // it has a layrfs-gitpack.conf file.
 
 import CryptoKit
@@ -52,7 +53,10 @@ final class LayrFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
         let path = r.url.path
         do {
             let v: FSVolume
-            if GitPackConfig.exists(resource: path) {
+            let v2Manifest = r.url.appendingPathComponent("layrfs2-project.json")
+            if FileManager.default.fileExists(atPath: v2Manifest.path) {
+                v = try LayrFS2Volume(resource: r, readOnly: readOnly, volumeID: Self.uuid(for: path))
+            } else if GitPackConfig.exists(resource: path) {
                 // The git blobs of a project's object store (docs/git-on-objects.md).
                 v = try GitPackVolume(resource: r, config: try GitPackConfig.load(resource: path), volumeID: Self.uuid(for: path))
             } else if ViewConfig.exists(resource: path) {
@@ -79,7 +83,12 @@ final class LayrFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
     {
         Stats.shared.dump(reason: "unloadResource")
         if let r = resource as? FSPathURLResource {
-            volumesLock.lock(); volumes[r.url.path] = nil; volumesLock.unlock()
+            volumesLock.lock()
+            let removed = volumes.removeValue(forKey: r.url.path)
+            volumesLock.unlock()
+            if let v2 = removed as? LayrFS2Volume {
+                v2.closeHandle()
+            }
         }
         reply(nil)
     }

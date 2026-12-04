@@ -42,12 +42,17 @@ fi
 DESTINATION=export
 [ -n "$NOTARY_PROFILE" ] || DESTINATION=upload
 
+V2_DIR="$D/../../v2"
+V2_TARGET_DIR="${CARGO_TARGET_DIR:-$V2_DIR/target}"
+(cd "$V2_DIR" && CARGO_TARGET_DIR="$V2_TARGET_DIR" cargo build --release -p layr-vfs-fskit)
+
 command -v xcodegen >/dev/null && xcodegen generate >/dev/null
 echo "archive"
 xcodebuild -project LayrFSHost.xcodeproj -scheme LayrFSHost -configuration Release \
     -derivedDataPath $OUT/xcode \
     -archivePath $OUT/LayrFSHost.xcarchive DEVELOPMENT_TEAM=$TEAM_ID MARKETING_VERSION=$VERSION \
     CURRENT_PROJECT_VERSION=$VERSION \
+    LAYR_VFS2_LIB_DIR="$V2_TARGET_DIR/release" \
     -allowProvisioningUpdates archive > $OUT/archive.log 2>&1 ||
     { grep -E "error:" $OUT/archive.log | sort -u >&2; exit 1; }
 

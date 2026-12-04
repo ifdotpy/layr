@@ -160,3 +160,15 @@ jobs:
       - name: Detach the test volume
         if: always()
         run: hdiutil detach /Volumes/LayrCI || true
+  v2-test:
+    name: Layr v2 workspace tests
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test Layr v2 workspace
+        working-directory: v2
+        run: cargo test --locked --workspace

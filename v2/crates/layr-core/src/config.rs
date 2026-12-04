@@ -1,0 +1,298 @@
+use anyhow::{anyhow, bail, Context, Result};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
+
+/// Global machine configuration at `~/.layr/config.toml` (ADR-0002, ADR-0008).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GlobalConfig {
+    pub peer: LocalPeerConfig,
+    #[serde(default)]
+    pub remotes: BTreeMap<String, RemotePolicyConfig>,
+    #[serde(default)]
+    pub defaults: DefaultsConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LocalPeerConfig {
+    pub id: String,
+    pub name: String,
+    pub sign_secret_b64: String,
+    pub sign_public_b64: String,
+    pub box_secret_b64: String,
+    pub box_public_b64: String,
+    #[serde(default = "default_email")]
+    pub email: String,
+}
+
+fn default_email() -> String {
+    "peer@layr.local".to_string()
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DefaultsConfig {
+    #[serde(default = "default_cache_limit_gb")]
+    pub cache_limit_gb: u64,
+    #[serde(default = "default_cache_history")]
+    pub cache_history: usize,
+}
+
+fn default_cache_limit_gb() -> u64 {
+    100
+}
+fn default_cache_history() -> usize {
+    3
+}
+
+/// Symmetric local policy for any `Remote` (`peer://`, `s3://`, `git://`, `layr://`) (ADR-0008).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemotePolicyConfig {
+    pub url: String,
+    /// Lower priority = tried first in read-through cascade (e.g. LAN = 10, local S3 = 20, cloud = 100).
+    #[serde(default = "default_priority")]
+    pub priority: u32,
+    #[serde(default)]
+    pub caches: CacheSyncPolicy,
+    /// Which layers may sync with this remote. For `git://`, strictly `["main"]`.
+    #[serde(default = "default_layers")]
+    pub layers: Vec<String>,
+    #[serde(default)]
+    pub peer_id: Option<String>,
+    #[serde(default)]
+    pub auth_token: Option<String>,
+}
+
+fn default_priority() -> u32 {
+    50
+}
+fn default_layers() -> Vec<String> {
+    vec!["main".to_string()]
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CacheSyncPolicy {
+    Auto,
+    #[default]
+    OnDemand,
+    Never,
+}
+
+/// Per-repository declarative configuration checked into `layr.toml`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RepoConfig {
+    #[serde(default)]
+    pub layers: BTreeMap<String, LayerDecl>,
+    #[serde(default)]
+    pub caches: BTreeMap<String, CacheDecl>,
+    #[serde(default)]
+    pub checks: BTreeMap<String, CheckDecl>,
+    #[serde(default)]
+    pub protect: BTreeMap<String, ProtectDecl>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LayerDecl {
+    /// `"public"` (base `main` only) or `"private"` (encrypted, ADR-0003).
+    pub visibility: String,
+    /// Glob patterns owned by this layer (e.g. `[".env*", "secrets/**"]`).
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CacheDecl {
+    /// Relative directory path inside the line (e.g. `"target"`, `"out"`, `"node_modules"`).
+    pub path: String,
+    /// Adapter name: `"cargo"`, `"npm"`, `"pnpm"`, `"ninja"`, `"none"`.
+    #[serde(default = "default_adapter")]
+    pub adapter: String,
+    #[serde(default = "default_cache_history")]
+    pub history: usize,
+    #[serde(default = "default_cache_limit_gb")]
+    pub limit_gb: u64,
+}
+
+fn default_adapter() -> String {
+    "none".to_string()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckDecl {
+    pub command: String,
+    #[serde(default)]
+    pub save_caches: bool,
+    #[serde(default)]
+    pub peer: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProtectDecl {
+    #[serde(default)]
+    pub checks: Vec<String>,
+    #[serde(default)]
+    pub require_approval: bool,
+}
+
+impl LocalPeerConfig {
+    pub fn generate(name: &str) -> Self {
+        let mut sign_bytes = [0u8; 32];
+        let mut box_bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut sign_bytes);
+        rand::rngs::OsRng.fill_bytes(&mut box_bytes);
+        let sign_key = SigningKey::from_bytes(&sign_bytes);
+        let sign_pub = sign_key.verifying_key();
+        let box_sec = X25519Secret::from(box_bytes);
+        let box_pub = X25519Public::from(&box_sec);
+        let id = hex::encode(&blake3::hash(sign_pub.as_bytes()).as_bytes()[..12]);
+        Self {
+            id,
+            name: name.to_string(),
+            sign_secret_b64: B64.encode(sign_bytes),
+            sign_public_b64: B64.encode(sign_pub.as_bytes()),
+            box_secret_b64: B64.encode(box_bytes),
+            box_public_b64: B64.encode(box_pub.as_bytes()),
+            email: format!("{name}@layr.local"),
+        }
+    }
+
+    pub fn signing_key(&self) -> Result<SigningKey> {
+        let raw = B64.decode(&self.sign_secret_b64)?;
+        let arr: [u8; 32] = raw.try_into().map_err(|_| anyhow!("bad sign secret len"))?;
+        Ok(SigningKey::from_bytes(&arr))
+    }
+
+    pub fn verifying_key(&self) -> Result<VerifyingKey> {
+        let raw = B64.decode(&self.sign_public_b64)?;
+        let arr: [u8; 32] = raw.try_into().map_err(|_| anyhow!("bad sign public len"))?;
+        Ok(VerifyingKey::from_bytes(&arr)?)
+    }
+
+    pub fn box_secret_bytes(&self) -> Result<[u8; 32]> {
+        let raw = B64.decode(&self.box_secret_b64)?;
+        raw.try_into().map_err(|_| anyhow!("bad box secret len"))
+    }
+
+    pub fn box_public_bytes(&self) -> Result<[u8; 32]> {
+        let raw = B64.decode(&self.box_public_b64)?;
+        raw.try_into().map_err(|_| anyhow!("bad box public len"))
+    }
+
+    pub fn sign_bytes(&self, msg: &[u8]) -> Result<String> {
+        let sk = self.signing_key()?;
+        let sig: Signature = sk.sign(msg);
+        Ok(B64.encode(sig.to_bytes()))
+    }
+}
+
+pub fn verify_peer_signature(pub_sign_b64: &str, msg: &[u8], sig_b64: &str) -> Result<bool> {
+    let pk_raw = B64.decode(pub_sign_b64)?;
+    let pk_arr: [u8; 32] = pk_raw.try_into().map_err(|_| anyhow!("bad pubkey len"))?;
+    let vk = VerifyingKey::from_bytes(&pk_arr)?;
+    let sig_raw = B64.decode(sig_b64)?;
+    let sig_arr: [u8; 64] = sig_raw.try_into().map_err(|_| anyhow!("bad sig len"))?;
+    let sig = Signature::from_bytes(&sig_arr);
+    Ok(vk.verify(msg, &sig).is_ok())
+}
+
+/// Resolve Layr home directory (`$LAYR_HOME`, `$LAYR2_HOME`, or `~/.layr`).
+pub fn layr_home() -> PathBuf {
+    for var in ["LAYR_HOME", "LAYR2_HOME"] {
+        if let Ok(v) = std::env::var(var) {
+            if !v.trim().is_empty() {
+                return PathBuf::from(v);
+            }
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home).join(".layr")
+}
+
+impl GlobalConfig {
+    pub fn load_or_init(home: &Path) -> Result<Self> {
+        fs::create_dir_all(home)?;
+        let path = home.join("config.toml");
+        if path.is_file() {
+            let text = fs::read_to_string(&path)?;
+            return toml::from_str(&text).with_context(|| format!("parse {}", path.display()));
+        }
+        let host = hostname_fallback();
+        let cfg = Self {
+            peer: LocalPeerConfig::generate(&host),
+            remotes: BTreeMap::new(),
+            defaults: DefaultsConfig::default(),
+        };
+        cfg.save(home)?;
+        Ok(cfg)
+    }
+
+    pub fn save(&self, home: &Path) -> Result<()> {
+        fs::create_dir_all(home)?;
+        let path = home.join("config.toml");
+        let text = toml::to_string_pretty(self)?;
+        let tmp = home.join(format!(".config.toml.{}.tmp", std::process::id()));
+        fs::write(&tmp, text)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+}
+
+impl RepoConfig {
+    pub fn load(line_root: &Path) -> Result<Self> {
+        let path = line_root.join("layr.toml");
+        if !path.is_file() {
+            return Ok(Self::default());
+        }
+        let text = fs::read_to_string(&path)?;
+        let cfg: Self = toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        for (name, decl) in &cfg.layers {
+            if name == "main" && decl.visibility != "public" {
+                bail!("layer 'main' must have visibility = 'public'");
+            }
+            if decl.visibility != "public" && decl.visibility != "private" {
+                bail!("layer '{name}' has invalid visibility '{}' (expected public or private)", decl.visibility);
+            }
+        }
+        Ok(cfg)
+    }
+
+    pub fn save(&self, line_root: &Path) -> Result<()> {
+        let text = toml::to_string_pretty(self)?;
+        fs::write(line_root.join("layr.toml"), text)?;
+        Ok(())
+    }
+}
+
+fn hostname_fallback() -> String {
+    if let Ok(h) = std::env::var("HOSTNAME") {
+        if !h.trim().is_empty() {
+            return h;
+        }
+    }
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 128];
+        // SAFETY: gethostname writes NUL-terminated ASCII into buf.
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+        if rc == 0 {
+            if let Some(nul) = buf.iter().position(|&b| b == 0) {
+                if let Ok(s) = std::str::from_utf8(&buf[..nul]) {
+                    if !s.is_empty() {
+                        return s.split('.').next().unwrap_or(s).to_string();
+                    }
+                }
+            }
+        }
+    }
+    "workstation".to_string()
+}

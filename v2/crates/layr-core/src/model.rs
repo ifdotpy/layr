@@ -1,0 +1,159 @@
+use layr_objects::{GitOid, ObjectId, WrappedLayerKey};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LayerVisibility {
+    Public,
+    Private,
+}
+
+impl LayerVisibility {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Private => "private",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        if s == "private" { Self::Private } else { Self::Public }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LayerRecord {
+    pub name: String,
+    pub visibility: LayerVisibility,
+    pub key_id: Option<String>,
+    pub wrapped_keys: Vec<WrappedLayerKey>,
+    pub paths: Vec<String>,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommitRecord {
+    /// Canonical 40-char Git SHA-1 for `Layer("main")`, or 64-char BLAKE3 ObjectId for private layers.
+    pub oid: String,
+    pub layer: String,
+    pub change_id: String,
+    pub parents: Vec<String>,
+    pub tree_id: String,
+    /// Strictly downward-only reference for upper private layers (ADR-0003). Always `None` on `main`.
+    pub on_base: Option<GitOid>,
+    pub author: String,
+    pub message: String,
+    pub has_conflicts: bool,
+    pub timestamp: i64,
+}
+
+/// Encrypted payload stored inside `~/.layr/objects/blobs/` for a private layer commit.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PrivateCommitPayload {
+    pub change_id: String,
+    pub parents: Vec<ObjectId>,
+    pub tree_id: ObjectId,
+    pub on_base: Option<GitOid>,
+    pub author: String,
+    pub message: String,
+    pub has_conflicts: bool,
+    pub timestamp: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RefRecord {
+    pub layer: String,
+    pub name: String,
+    pub target_oid: String,
+    pub immutable: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LineRecord {
+    pub name: String,
+    pub path: String,
+    pub mount_kind: String,
+    /// Current head OID per active layer (`{"main": "<git_oid>", "private": "<obj_id>"}`).
+    pub layer_heads: BTreeMap<String, String>,
+    pub active_epoch: u64,
+    pub attached_ref: Option<String>,
+    pub change_id: String,
+    pub dirty_paths: Vec<String>,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProtectionRecord {
+    pub ref_name: String,
+    pub checks: Vec<String>,
+    pub require_approval: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OpLogEntry {
+    pub seq: i64,
+    pub op_id: String,
+    pub kind: String,
+    pub summary: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum FileChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    Conflicted,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileStatus {
+    pub path: String,
+    pub layer: String,
+    pub kind: FileChangeKind,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StatusReport {
+    pub line: String,
+    pub layer_heads: BTreeMap<String, String>,
+    pub changes_by_layer: BTreeMap<String, Vec<FileStatus>>,
+    /// Other local lines currently modifying the same file paths (`O(dirty)` overlap radar).
+    pub overlaps: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CommitOptions {
+    pub message: String,
+    pub layer: Option<String>,
+    pub paths: Vec<String>,
+    pub amend: bool,
+    pub allow_mixed: bool,
+    pub author: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MergeResult {
+    pub commit_oid: String,
+    pub has_conflicts: bool,
+    pub conflicted_paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PeerRecord {
+    pub peer_id: String,
+    pub name: String,
+    pub pub_sign: String,
+    pub pub_box: String,
+    pub caps: Vec<String>,
+    pub added_at: i64,
+}
+
+pub fn now_unix() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+pub fn new_change_id() -> String {
+    format!("chg-{}", uuid::Uuid::now_v7().simple())
+}

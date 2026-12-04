@@ -1,0 +1,716 @@
+//! Layr v2 First-Class Build Caches (`layr-cache`, ADR-0006).
+//!
+//! Unifies:
+//! - Content-addressed whole-directory warm caches (`target/`, `out/`, `node_modules/`)
+//!   with `inherit-warm` ancestor lookup, native reflink materialization, and managed symlinks
+//! - Build-system relocation & sweep adapters (`CargoAdapter`, `NodeAdapter`, `NinjaAdapter`)
+//! - Optional C/C++ compiler action cache (`ActionCache` / `layr-cc`)
+//! - Incremental test result memoization (`TestCache` / `retest`)
+
+pub mod action_cache;
+pub mod adapters;
+pub mod retest;
+pub mod store;
+
+pub use action_cache::{ActionCache, ActionCacheStats, ActionExecOutcome};
+pub use adapters::{
+    adapter_for_name, CacheAdapter, CacheOriginMeta, CargoAdapter, NinjaAdapter, NodeAdapter,
+    NoopAdapter, RelocateContext, RelocateReport, SweepReport, CACHE_META_FILE,
+};
+pub use retest::{RetestLookup, TestCache, TestResultRecord, TestStatus};
+pub use store::{
+    CacheEntryRecord, CacheManager, CacheStats, CleanReport, EvictReport, MaterializeReport,
+    PlatformKey,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use layr_core::{CacheDecl, CommitOptions, Repo};
+    use rusqlite::params;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "layr2-cache-{}-{}-{}",
+            name,
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn write_file_all(path: &Path, data: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, data).unwrap();
+    }
+
+    #[test]
+    fn save_cache_and_inherit_warm_from_ancestor_commit() {
+        let home = tmp_dir("inherit-warm");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+
+        // Commit 1 (ancestor with warm cache)
+        write_file_all(&main_dir.join("src/lib.rs"), b"pub fn v() -> u32 { 1 }\n");
+        let c1 = repo
+            .commit("main", CommitOptions { message: "c1".into(), ..Default::default() })
+            .unwrap();
+        let c1_oid = c1[0].oid.clone();
+
+        // Populate a build cache dir and save it at c1
+        let target_dir = main_dir.join("target");
+        write_file_all(&target_dir.join("debug/libdemo.rlib"), b"FAKE-RLIB-V1");
+        let platform = PlatformKey::current("rustc-1.84-test");
+        let saved = CacheManager::save_cache(&repo, &c1_oid, "target", &target_dir, "cargo", &platform)
+            .unwrap();
+        assert_eq!(saved.commit_oid, c1_oid);
+        assert_eq!(saved.cache_name, "target");
+        assert!(saved.bytes >= 12);
+
+        // Commit 2 and Commit 3 on top of c1 WITHOUT saving new caches
+        write_file_all(&main_dir.join("src/lib.rs"), b"pub fn v() -> u32 { 2 }\n");
+        let c2 = repo
+            .commit("main", CommitOptions { message: "c2".into(), ..Default::default() })
+            .unwrap();
+        write_file_all(&main_dir.join("src/lib.rs"), b"pub fn v() -> u32 { 3 }\n");
+        let c3 = repo
+            .commit("main", CommitOptions { message: "c3".into(), ..Default::default() })
+            .unwrap();
+        let c3_oid = c3[0].oid.clone();
+
+        // Exact lookup at c1 hits c1
+        let exact = CacheManager::find_warm_cache(&repo, &c1_oid, "target", &platform)
+            .unwrap()
+            .expect("exact warm cache");
+        assert_eq!(exact.commit_oid, c1_oid);
+        assert_eq!(exact.tree_id, saved.tree_id);
+
+        // Ancestor lookup at c3 inherits warm cache from c1 (skipping c2)
+        let inherited = CacheManager::find_warm_cache(&repo, &c3_oid, "target", &platform)
+            .unwrap()
+            .expect("inherited warm cache from c1");
+        assert_eq!(inherited.commit_oid, c1_oid);
+        assert_eq!(inherited.tree_id, saved.tree_id);
+
+        // Saving a closer cache at c2 makes c3 inherit c2 instead of c1
+        write_file_all(&target_dir.join("debug/libdemo.rlib"), b"FAKE-RLIB-V2");
+        let saved_c2 = CacheManager::save_cache(&repo, &c2[0].oid, "target", &target_dir, "cargo", &platform)
+            .unwrap();
+        let nearest = CacheManager::find_warm_cache(&repo, &c3_oid, "target", &platform)
+            .unwrap()
+            .expect("nearest warm cache");
+        assert_eq!(nearest.commit_oid, c2[0].oid);
+        assert_eq!(nearest.tree_id, saved_c2.tree_id);
+
+        // Different platform/toolchain must NOT match
+        let other_platform = PlatformKey::exact("linux", "x86_64", "rustc-9.99");
+        assert!(CacheManager::find_warm_cache(&repo, &c3_oid, "target", &other_platform)
+            .unwrap()
+            .is_none());
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn materialize_reflink_managed_symlink_and_cargo_relocation_and_cold_fallback() {
+        let home = tmp_dir("materialize-cargo");
+        let repo = Repo::init(&home, "rustapp").unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        let main_prefix = main_dir.to_string_lossy().to_string();
+
+        write_file_all(&main_dir.join("src/lib.rs"), b"pub fn hello() {}\n");
+        let c1 = repo
+            .commit("main", CommitOptions { message: "init".into(), ..Default::default() })
+            .unwrap();
+        let c1_oid = c1[0].oid.clone();
+
+        // Build a realistic Cargo target/ fixture with embedded absolute paths in `.d` and `.fingerprint/*.json`
+        let target_dir = main_dir.join("target");
+        let dep_content = format!(
+            "{main_prefix}/target/debug/deps/libapp-0123456789abcdef.rlib: {main_prefix}/src/lib.rs {main_prefix}/Cargo.toml\n"
+        );
+        let fp_json = serde_json::json!({
+            "rustc": 123456,
+            "features": "[]",
+            "local": [{
+                "CheckDepInfo": {
+                    "dep_info": format!("{main_prefix}/target/debug/deps/libapp-0123456789abcdef.d"),
+                    "source": format!("{main_prefix}/src/lib.rs")
+                }
+            }],
+            "rustflags": []
+        });
+        write_file_all(
+            &target_dir.join("debug/deps/libapp-0123456789abcdef.d"),
+            dep_content.as_bytes(),
+        );
+        write_file_all(
+            &target_dir.join("debug/deps/libapp-0123456789abcdef.rlib"),
+            b"RLIB-BYTES",
+        );
+        write_file_all(
+            &target_dir.join("debug/.fingerprint/app-0123456789abcdef/lib-app.json"),
+            serde_json::to_vec_pretty(&fp_json).unwrap().as_slice(),
+        );
+
+        let platform = PlatformKey::for_adapter("cargo");
+        let saved = CacheManager::save_cache(&repo, &c1_oid, "target", &target_dir, "cargo", &platform)
+            .unwrap();
+
+        // Create a second commit + new agent line
+        write_file_all(&main_dir.join("src/lib.rs"), b"pub fn hello() { let _ = 1; }\n");
+        let c2 = repo
+            .commit("main", CommitOptions { message: "edit".into(), ..Default::default() })
+            .unwrap();
+        let agent_line = repo.line_new("agent-1", Some(&c2[0].oid), None).unwrap();
+        let agent_root = PathBuf::from(&agent_line.path);
+        let agent_prefix = agent_root.to_string_lossy().to_string();
+
+        let decl = CacheDecl {
+            path: "target".to_string(),
+            adapter: "cargo".to_string(),
+            history: 3,
+            limit_gb: 10,
+        };
+
+        // Materialize into agent-1 (inherits warm cache from c1, reflinks from _unpacked, relocates paths)
+        let rep = CacheManager::materialize_into_line(&repo, "agent-1", &decl, &c2[0].oid).unwrap();
+        assert!(rep.warm_hit);
+        assert!(!rep.exact_hit);
+        assert!(!rep.cold_fallback);
+        assert_eq!(rep.inherited_from.as_deref(), Some(c1_oid.as_str()));
+        assert!(rep.diagnostic.is_none());
+        assert_eq!(rep.native_dir, repo.project_dir.join("caches/agent-1/target"));
+        assert_eq!(rep.symlink_path, agent_root.join("target"));
+
+        // Verify hot unpacked copy exists and managed symlink points to native host cache dir
+        assert!(repo
+            .project_dir
+            .join("caches/_unpacked")
+            .join(saved.tree_id.to_hex())
+            .is_dir());
+        assert!(fs::symlink_metadata(&rep.symlink_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&rep.symlink_path).unwrap(), rep.native_dir);
+
+        // Verify `.d` and `.fingerprint/*.json` were relocated to agent-1's path!
+        let reloc_dep =
+            fs::read_to_string(agent_root.join("target/debug/deps/libapp-0123456789abcdef.d"))
+                .unwrap();
+        assert!(reloc_dep.contains(&agent_prefix));
+        assert!(!reloc_dep.contains(&main_prefix));
+
+        let reloc_fp = fs::read_to_string(
+            agent_root.join("target/debug/.fingerprint/app-0123456789abcdef/lib-app.json"),
+        )
+        .unwrap();
+        assert!(reloc_fp.contains(&agent_prefix));
+        assert!(!reloc_fp.contains(&main_prefix));
+        let rel_report = rep.relocate_report.unwrap();
+        assert_eq!(rel_report.rewritten_files, 2);
+
+        // Verify CargoAdapter::sweep() removes stale duplicate fingerprint + orphaned deps artifact
+        let old_fp_dir = rep
+            .native_dir
+            .join("debug/.fingerprint/app-aaaaaaaaaaaaaaaa");
+        write_file_all(&old_fp_dir.join("lib-app.json"), b"{}");
+        let old_time = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .open(old_fp_dir.join("lib-app.json"))
+            .unwrap()
+            .set_modified(old_time);
+        let old_dep_file = rep.native_dir.join("debug/deps/libapp-aaaaaaaaaaaaaaaa.rlib");
+        write_file_all(&old_dep_file, b"STALE-RLIB-PAYLOAD");
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .open(&old_dep_file)
+            .unwrap()
+            .set_modified(old_time);
+
+        let sweep = CacheManager::sweep_line_cache(&repo, "agent-1", "target", "cargo").unwrap();
+        assert!(sweep.removed_files >= 2);
+        assert!(!old_fp_dir.exists());
+        assert!(!old_dep_file.exists());
+        assert!(rep
+            .native_dir
+            .join("debug/deps/libapp-0123456789abcdef.rlib")
+            .is_file());
+
+        // Now test graceful cold fallback when fingerprint JSON is corrupted!
+        let corrupt_target = main_dir.join("target_corrupt");
+        write_file_all(
+            &corrupt_target.join("debug/.fingerprint/app-deadbeefdeadbeef/lib-app.json"),
+            b"{ NOT VALID JSON !!!",
+        );
+        write_file_all(
+            &corrupt_target.join("debug/deps/libapp-deadbeefdeadbeef.rlib"),
+            b"SHOULD-BE-WIPED",
+        );
+        CacheManager::save_cache(&repo, &c2[0].oid, "target", &corrupt_target, "cargo", &platform)
+            .unwrap();
+
+        let agent2 = repo.line_new("agent-2", Some(&c2[0].oid), None).unwrap();
+        let rep2 = CacheManager::materialize_into_line(&repo, "agent-2", &decl, &c2[0].oid).unwrap();
+        assert!(!rep2.warm_hit);
+        assert!(rep2.cold_fallback);
+        assert!(rep2.diagnostic.as_deref().unwrap().contains("degraded cleanly"));
+        assert!(rep2.native_dir.is_dir());
+        assert_eq!(fs::read_dir(&rep2.native_dir).unwrap().count(), 0);
+        assert_eq!(
+            fs::read_link(PathBuf::from(&agent2.path).join("target")).unwrap(),
+            rep2.native_dir
+        );
+
+        // Test clean_line_caches removes native dir and managed symlink
+        let clean = CacheManager::clean_line_caches(&repo, "agent-1").unwrap();
+        assert_eq!(clean.removed_dirs, 1);
+        assert_eq!(clean.removed_symlinks, 1);
+        assert!(!rep.native_dir.exists());
+        assert!(fs::symlink_metadata(&rep.symlink_path).is_err());
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn node_and_ninja_adapters_verify_hygiene_and_detect_violations() {
+        let root = tmp_dir("node-ninja");
+        let old_ws = root.join("ws-old");
+        let new_ws = root.join("ws-new");
+        fs::create_dir_all(&old_ws).unwrap();
+        fs::create_dir_all(&new_ws).unwrap();
+
+        // --- NodeAdapter ---
+        write_file_all(&new_ws.join("package-lock.json"), b"{\"lockfileVersion\":3}");
+        let lock_hash = NodeAdapter::compute_lockfile_hash(&new_ws).unwrap().unwrap();
+        let nm_dir = root.join("node_modules");
+        write_file_all(&nm_dir.join("pkg/cli.js"), b"console.log('ok');\n");
+        fs::create_dir_all(nm_dir.join(".bin")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../pkg/cli.js", nm_dir.join(".bin/pkg")).unwrap();
+        CacheOriginMeta {
+            origin_root: Some(old_ws.to_string_lossy().to_string()),
+            adapter: "npm".to_string(),
+            baseline_mtime: 1_700_000_000,
+            lockfile_hash: Some(lock_hash),
+        }
+        .save(&nm_dir)
+        .unwrap();
+
+        let node_ctx = RelocateContext {
+            old_root: Some(old_ws.clone()),
+            new_root: new_ws.clone(),
+            cache_dir: nm_dir.clone(),
+            cache_rel_path: "node_modules".to_string(),
+            baseline_mtime: 1_700_000_000,
+        };
+        let node_rep = NodeAdapter.relocate(&node_ctx).unwrap();
+        assert_eq!(node_rep.checked_files, 1);
+
+        // Changing lockfile must trigger stale error
+        write_file_all(&new_ws.join("package-lock.json"), b"{\"lockfileVersion\":3,\"v\":2}");
+        assert!(NodeAdapter.relocate(&node_ctx).is_err());
+
+        // Restore lockfile, break symlink -> must error
+        write_file_all(&new_ws.join("package-lock.json"), b"{\"lockfileVersion\":3}");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../pkg/does-not-exist.js", nm_dir.join(".bin/broken")).unwrap();
+        assert!(NodeAdapter.relocate(&node_ctx).is_err());
+
+        // --- NinjaAdapter ---
+        let out_dir = root.join("out");
+        write_file_all(
+            &out_dir.join("build.ninja"),
+            b"rule cc\n  command = clang -c $in -o $out\nbuild obj/a.o: cc ../src/a.c\n",
+        );
+        // Construct a valid binary `.ninja_deps` v4 with a relative path record
+        let mut ninja_deps = Vec::new();
+        ninja_deps.extend_from_slice(b"# ninjadeps\n");
+        ninja_deps.extend_from_slice(&4u32.to_le_bytes());
+        let path_rec = b"../src/a.c\0\0"; // 12 bytes (multiple of 4)
+        let rec_size = (path_rec.len() + 4) as u32;
+        ninja_deps.extend_from_slice(&rec_size.to_le_bytes());
+        ninja_deps.extend_from_slice(path_rec);
+        ninja_deps.extend_from_slice(&(!0u32).to_le_bytes()); // checksum
+        write_file_all(&out_dir.join(".ninja_deps"), &ninja_deps);
+
+        let ninja_ctx = RelocateContext {
+            old_root: Some(old_ws.clone()),
+            new_root: new_ws.clone(),
+            cache_dir: out_dir.clone(),
+            cache_rel_path: "out".to_string(),
+            baseline_mtime: 1_700_001_234,
+        };
+        let ninja_rep = NinjaAdapter.relocate(&ninja_ctx).unwrap();
+        assert_eq!(ninja_rep.checked_files, 2);
+        assert_eq!(ninja_rep.baseline_mtime, Some(1_700_001_234));
+
+        // Inject a foreign absolute path into `.ninja_deps` -> must fail!
+        let foreign_path = format!("{}/src/a.c", old_ws.display());
+        let mut padded = foreign_path.into_bytes();
+        while padded.len() % 4 != 0 {
+            padded.push(0);
+        }
+        let rec_size2 = (padded.len() + 4) as u32;
+        ninja_deps.extend_from_slice(&rec_size2.to_le_bytes());
+        ninja_deps.extend_from_slice(&padded);
+        ninja_deps.extend_from_slice(&(!1u32).to_le_bytes());
+        write_file_all(&out_dir.join(".ninja_deps"), &ninja_deps);
+        assert!(NinjaAdapter.relocate(&ninja_ctx).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn evict_lru_enforces_history_and_byte_limit() {
+        let home = tmp_dir("evict-lru");
+        let repo = Repo::init(&home, "evict").unwrap();
+        let src = home.join("build_out");
+        let platform = PlatformKey::current("rustc-evict-test");
+
+        // Save 4 cache entries of 1000 bytes each with distinct commits and timestamps
+        let mut oids = Vec::new();
+        for i in 0..4u32 {
+            let payload = vec![b'A' + (i as u8); 1000];
+            write_file_all(&src.join("artifact.bin"), &payload);
+            let commit_oid = format!("{:040x}", i + 1);
+            let rec = CacheManager::save_cache(&repo, &commit_oid, "target", &src, "none", &platform)
+                .unwrap();
+            // Set strictly increasing timestamps so LRU order is deterministic
+            let ts = 1_700_000_000 + (i as i64) * 100;
+            repo.db
+                .write(|tx| {
+                    tx.execute(
+                        "UPDATE cache_entries SET created_at = ?1, last_used_at = ?1 WHERE commit_oid = ?2",
+                        params![ts, commit_oid],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            oids.push((commit_oid, rec.tree_id));
+        }
+
+        // Also add an old action_cache entry of 600 bytes
+        let act_oid = repo.pool.put_blob(&vec![b'X'; 600]).unwrap();
+        repo.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO action_cache(key, object_id, bytes, created_at, last_used_at)
+                     VALUES('cc:old', ?1, 600, 1699999000, 1699999000)",
+                    params![act_oid.to_hex()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Step 1: Enforce history = 2 (with generous byte limit) -> evicts oldest 2 of 4 cache entries
+        let r1 = CacheManager::evict_lru(&repo, 2, 100_000).unwrap();
+        assert_eq!(r1.evicted_cache_entries, 2);
+        assert_eq!(r1.evicted_action_entries, 0);
+        assert_eq!(r1.freed_bytes, 2000);
+        assert!(CacheManager::find_warm_cache(&repo, &oids[0].0, "target", &platform)
+            .unwrap()
+            .is_none());
+        assert!(CacheManager::find_warm_cache(&repo, &oids[1].0, "target", &platform)
+            .unwrap()
+            .is_none());
+        assert!(CacheManager::find_warm_cache(&repo, &oids[2].0, "target", &platform)
+            .unwrap()
+            .is_some());
+        assert!(CacheManager::find_warm_cache(&repo, &oids[3].0, "target", &platform)
+            .unwrap()
+            .is_some());
+
+        // Step 2: Enforce byte limit = 1200 -> evicts old action_cache (600B) and oldest surviving cache (1000B)
+        // Re-pin oids[2] older than oids[3] after the find_warm_cache touch above
+        repo.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE cache_entries SET last_used_at = 1700000200 WHERE commit_oid = ?1",
+                    params![oids[2].0],
+                )?;
+                tx.execute(
+                    "UPDATE cache_entries SET last_used_at = 1700000300 WHERE commit_oid = ?1",
+                    params![oids[3].0],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let r2 = CacheManager::evict_lru(&repo, 10, 1200).unwrap();
+        assert_eq!(r2.evicted_action_entries, 1);
+        assert_eq!(r2.evicted_cache_entries, 1);
+        assert!(r2.remaining_bytes <= 1200);
+
+        let st = CacheManager::stats(&repo).unwrap();
+        assert_eq!(st.cache_entry_count, 1);
+        assert_eq!(st.action_cache_count, 0);
+        assert_eq!(st.entries[0].commit_oid, oids[3].0);
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn action_cache_layr_cc_round_trip_hit_without_rerunning_compiler() {
+        let home = tmp_dir("action-cache");
+        let repo = Repo::init(&home, "ccproj").unwrap();
+        let work = home.join("work");
+        fs::create_dir_all(&work).unwrap();
+
+        // Build a portable wrapper script named `cc` that counts `-c` invocations and delegates to real `cc`
+        // (or falls back to deterministic object emission if no system `cc` exists).
+        let counter_file = work.join("compile_count.txt");
+        let wrapper_cc = work.join("cc");
+        let has_real_cc = std::process::Command::new("/usr/bin/cc")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+        let script = if has_real_cc {
+            format!(
+                r#"#!/bin/sh
+set -e
+is_compile=0
+for arg in "$@"; do
+  if [ "$arg" = "-c" ]; then
+    is_compile=1
+  fi
+done
+if [ "$is_compile" = "1" ]; then
+  echo 1 >> "{}"
+fi
+exec /usr/bin/cc "$@"
+"#,
+                counter_file.display()
+            )
+        } else {
+            format!(
+                r#"#!/bin/sh
+set -e
+if [ "$1" = "--version" ]; then
+  echo "portable-mock-cc 1.0"
+  exit 0
+fi
+if [ "$1" = "-E" ]; then
+  shift
+  for a in "$@"; do last="$a"; done
+  cat "$last"
+  exit 0
+fi
+out=""
+src=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; prev=""; continue; fi
+  if [ "$a" = "-o" ]; then prev="-o"; continue; fi
+  case "$a" in -*) ;; *) src="$a" ;; esac
+done
+echo 1 >> "{}"
+printf "MOCKOBJ:" > "$out"
+cat "$src" >> "$out"
+"#,
+                counter_file.display()
+            )
+        };
+
+        write_file_all(&wrapper_cc, script.as_bytes());
+        #[cfg(unix)]
+        fs::set_permissions(&wrapper_cc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let src_h = work.join("val.h");
+        let src_c = work.join("foo.c");
+        let out_o = work.join("foo.o");
+        let out_d = work.join("foo.d");
+        write_file_all(&src_h, b"#define MAGIC_VAL 42\n");
+        write_file_all(
+            &src_c,
+            b"#include \"val.h\"\nint answer(void) { return MAGIC_VAL; }\n",
+        );
+
+        let mut args = vec![
+            wrapper_cc.to_string_lossy().to_string(),
+            "-O2".to_string(),
+            "-c".to_string(),
+            src_c.to_string_lossy().to_string(),
+            "-o".to_string(),
+            out_o.to_string_lossy().to_string(),
+        ];
+        if has_real_cc {
+            args.push("-MMD".to_string());
+            args.push("-MF".to_string());
+            args.push(out_d.to_string_lossy().to_string());
+        }
+
+        // 1st invocation -> cache MISS, invokes real compiler once
+        let rc1 = ActionCache::exec_compiler(&repo.pool, &repo.db, &args);
+        assert_eq!(rc1, 0);
+        assert!(out_o.is_file());
+        let first_obj_bytes = fs::read(&out_o).unwrap();
+        assert!(!first_obj_bytes.is_empty());
+        if has_real_cc {
+            assert!(out_d.is_file());
+        }
+        let count1 = fs::read_to_string(&counter_file).unwrap().lines().count();
+        assert_eq!(count1, 1);
+
+        // Delete output files and invoke a 2nd time -> cache HIT, MUST NOT re-run compiler!
+        fs::remove_file(&out_o).unwrap();
+        let _ = fs::remove_file(&out_d);
+        let rc2 = ActionCache::exec_compiler(&repo.pool, &repo.db, &args);
+        assert_eq!(rc2, 0);
+        assert!(out_o.is_file());
+        assert_eq!(fs::read(&out_o).unwrap(), first_obj_bytes);
+        if has_real_cc {
+            assert!(out_d.is_file());
+        }
+        let count2 = fs::read_to_string(&counter_file).unwrap().lines().count();
+        assert_eq!(count2, 1, "cache hit must not re-run the compiler");
+
+        // Verify stats & zero_stats
+        let st = ActionCache::stats(&repo.db).unwrap();
+        assert_eq!(st.misses, 1);
+        assert_eq!(st.hits, 1);
+        assert_eq!(st.stored_entries, 1);
+
+        // Edit included header -> MUST invalidate cache (2nd compile)
+        if has_real_cc {
+            write_file_all(&src_h, b"#define MAGIC_VAL 99\n");
+            let rc3 = ActionCache::exec_compiler(&repo.pool, &repo.db, &args);
+            assert_eq!(rc3, 0);
+            let count3 = fs::read_to_string(&counter_file).unwrap().lines().count();
+            assert_eq!(count3, 2, "header change must invalidate action cache");
+        }
+
+        // Rust / non-C commands MUST pass through transparently without caching
+        let pt = ActionCache::exec_compiler_detailed(
+            &repo.pool,
+            &repo.db,
+            &["rustc".to_string(), "--version".to_string()],
+        )
+        .unwrap();
+        assert!(matches!(pt, ActionExecOutcome::Passthrough { exit_code: 0 }));
+
+        ActionCache::zero_stats(&repo.db).unwrap();
+        let st_zero = ActionCache::stats(&repo.db).unwrap();
+        assert_eq!(st_zero.hits, 0);
+        assert_eq!(st_zero.misses, 0);
+        assert_eq!(st_zero.passthroughs, 0);
+        assert!(st_zero.stored_entries >= 1);
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn retest_cache_hits_when_inputs_unchanged_and_misses_on_change() {
+        let home = tmp_dir("retest-cache");
+        let repo = Repo::init(&home, "retest").unwrap();
+        let ws = home.join("ws");
+        write_file_all(&ws.join("src/math.rs"), b"pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+        write_file_all(&ws.join("tests/math_test.rs"), b"#[test] fn t() { assert_eq!(1+1, 2); }\n");
+
+        let inputs = vec![
+            PathBuf::from("src/math.rs"),
+            PathBuf::from("tests/math_test.rs"),
+        ];
+
+        // Initially a miss
+        let miss1 = TestCache::check(&repo.pool, &repo.db, "unit::math", &ws, &inputs).unwrap();
+        assert!(!miss1.is_hit());
+
+        // Record passing test result
+        let rec = TestCache::record(
+            &repo.pool,
+            &repo.db,
+            "unit::math",
+            &ws,
+            &inputs,
+            TestStatus::Pass,
+            0,
+            42,
+            "ok".to_string(),
+            String::new(),
+        )
+        .unwrap();
+
+        // Check again with identical inputs -> instant CACHED_PASS
+        let hit = TestCache::check(&repo.pool, &repo.db, "unit::math", &ws, &inputs).unwrap();
+        assert!(hit.is_cached_pass());
+        match hit {
+            RetestLookup::CachedPass(got) => {
+                assert_eq!(got.test_name, "unit::math");
+                assert_eq!(got.input_hash, rec.input_hash);
+                assert_eq!(got.duration_ms, 42);
+            }
+            other => panic!("expected CachedPass, got {other:?}"),
+        }
+
+        // Different test name with same inputs -> miss
+        let other_test =
+            TestCache::check(&repo.pool, &repo.db, "unit::other", &ws, &inputs).unwrap();
+        assert!(!other_test.is_hit());
+
+        // Modify one input file -> must miss!
+        write_file_all(
+            &ws.join("src/math.rs"),
+            b"pub fn add(a: i32, b: i32) -> i32 { a + b + 1 }\n",
+        );
+        let after_edit =
+            TestCache::check(&repo.pool, &repo.db, "unit::math", &ws, &inputs).unwrap();
+        assert!(!after_edit.is_hit());
+
+        // Record a failing run on the edited input -> CachedFail
+        TestCache::record(
+            &repo.pool,
+            &repo.db,
+            "unit::math",
+            &ws,
+            &inputs,
+            TestStatus::Fail,
+            101,
+            15,
+            String::new(),
+            "assertion failed".to_string(),
+        )
+        .unwrap();
+        let hit_fail =
+            TestCache::check(&repo.pool, &repo.db, "unit::math", &ws, &inputs).unwrap();
+        assert!(matches!(hit_fail, RetestLookup::CachedFail(_)));
+
+        // Unified CacheManager::stats() reflects retest entries
+        let st = CacheManager::stats(&repo).unwrap();
+        assert_eq!(st.retest_cache_count, 2);
+
+        let cleared = TestCache::clear_all(&repo.db).unwrap();
+        assert_eq!(cleared, 2);
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn platform_key_probes_host_toolchains() {
+        let p_cargo = PlatformKey::current("cargo");
+        assert_eq!(p_cargo.os, std::env::consts::OS);
+        assert_eq!(p_cargo.arch, std::env::consts::ARCH);
+        assert!(
+            p_cargo.toolchain.contains("rustc"),
+            "expected rustc version probe, got {}",
+            p_cargo.toolchain
+        );
+
+        let p_explicit = PlatformKey::current("custom-tc-1");
+        assert_eq!(p_explicit.toolchain, "custom-tc-1");
+    }
+}
