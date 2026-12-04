@@ -24,6 +24,19 @@ set -euo pipefail
 D=${0:A:h}
 REPO=${D:h:h}
 OUT=$D/build
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+unregister_build_apps() {
+    # Unregister staging/build copies so LaunchServices keeps pointing at the installed Layr.app.
+    local app
+    for app in \
+        "$OUT/xcode/Build/Products/Release/Layr.app" \
+        "$OUT/root/Applications/Layr.app" \
+        "$REPO/tools/layrfs/build-release/export/Layr.app"; do
+        [ -d "$app/Contents/Extensions/LayrFS.appex" ] && "$LSREGISTER" -u "$app/Contents/Extensions/LayrFS.appex" >/dev/null 2>&1 || true
+        [ -d "$app" ] && "$LSREGISTER" -u "$app" >/dev/null 2>&1 || true
+    done
+}
+trap unregister_build_apps EXIT
 UNSIGNED=${UNSIGNED:-}
 LAYR_BIN=${LAYR_BIN:-}
 VERSION=$(awk -F'"' '/^version *=/ { print $2; exit }' $REPO/Cargo.toml)
