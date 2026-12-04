@@ -1,0 +1,62 @@
+name: LayrFS2Host
+
+options:
+  bundleIdPrefix: dev.layr
+  deploymentTarget:
+    macOS: "27.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: YES
+    # Signing: pass DEVELOPMENT_TEAM=... to xcodebuild for signed builds,
+    # or CODE_SIGNING_ALLOWED=NO for unsigned local verification builds.
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_IDENTITY: "Apple Development"
+    ENABLE_HARDENED_RUNTIME: YES
+    ENABLE_DEBUG_DYLIB: NO
+    SWIFT_VERSION: "5.0"
+    MACOSX_DEPLOYMENT_TARGET: "27.0"
+    MARKETING_VERSION: "2.0"
+    CURRENT_PROJECT_VERSION: "1"
+    LAYR_VFS_LIB_DIR: "$(PROJECT_DIR)/../../../target/release"
+
+targets:
+  LayrFS2Host:
+    type: application
+    platform: macOS
+    sources: [LayrFS2Host]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.layr.fshost2
+        PRODUCT_NAME: Layr2
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Layr2
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
+        ENABLE_APP_SANDBOX: NO
+    dependencies:
+      - target: LayrFS2
+        embed: true
+
+  LayrFS2:
+    type: extensionkit-extension
+    platform: macOS
+    sources:
+      - path: LayrFS2
+        excludes: ["Info.plist", "LayrFS2.entitlements"]
+      - path: ../swift/LayrFS2Shim.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.layr.fshost2.fs
+        PRODUCT_NAME: LayrFS2
+        INFOPLIST_FILE: LayrFS2/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: LayrFS2/LayrFS2.entitlements
+        ENABLE_APP_SANDBOX: YES
+        SWIFT_OBJC_BRIDGING_HEADER: ../include/layr_vfs_fskit.h
+        HEADER_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/../include"
+        LIBRARY_SEARCH_PATHS: "$(inherited) $(LAYR_VFS_LIB_DIR)"
+        OTHER_LDFLAGS: "$(inherited) -llayr_vfs_fskit -lz -lc++ -liconv"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks"
+        SKIP_INSTALL: YES

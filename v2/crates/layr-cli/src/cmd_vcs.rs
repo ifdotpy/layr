@@ -1,4 +1,9 @@
 use crate::context::CliCtx;
+use crate::host_vfs::{
+    host_health, host_try_checkpoint, host_try_fork, host_try_fsmonitor, host_try_mount_line,
+    host_try_overlaps, host_try_rollback, host_try_switch_base, host_try_unmount_line,
+    ForkLineRequest, MountLineRequest,
+};
 use anyhow::{anyhow, bail, Result};
 use layr_core::{
     now_unix, short_oid, unified_diff, CommitOptions, FileChangeKind, Repo, RepoConfig,
@@ -82,7 +87,18 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
 pub fn cmd_status(ctx: &CliCtx) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
-    let st = repo.status(&line)?;
+    let mut st = repo.status(&line)?;
+    // Merge live O(dirty) overlaps from running LayrFS host if available
+    if let Some(live_overlaps) = host_try_overlaps(&ctx.home, &repo.project, &line) {
+        for (p, siblings) in live_overlaps {
+            let entry = st.overlaps.entry(p).or_default();
+            for s in siblings {
+                if !entry.contains(&s) {
+                    entry.push(s);
+                }
+            }
+        }
+    }
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&st)?);
         return Ok(());
@@ -177,6 +193,18 @@ pub fn cmd_commit(
             ..Default::default()
         },
     )?;
+    // If line is live-mounted via `layr2 host`, switch its lower base atomically (preserving managed links!)
+    if let Ok(Some(updated_line)) = repo.get_line(&line) {
+        if updated_line.mount_kind == "fuse" {
+            let _ = host_try_switch_base(
+                &ctx.home,
+                &repo.project,
+                &line,
+                now_unix(),
+                updated_line.layer_heads,
+            );
+        }
+    }
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&commits)?);
         return Ok(());
@@ -429,6 +457,161 @@ pub fn cmd_line_new(
     attach_path: Option<PathBuf>,
 ) -> Result<()> {
     let repo = ctx.open_repo()?;
+
+    // Fast zero-copy LayrFS path when `layr2 host` is live with Linux FUSE3!
+    let live_fuse = attach_path.is_none()
+        && host_health(&ctx.home)
+            .map(|h| h.vfs_backend.starts_with("linux-fuse3"))
+            .unwrap_or(false);
+
+    if live_fuse {
+        if repo.get_line(&name)?.is_some() {
+            bail!("line '{name}' already exists");
+        }
+        let mut layer_heads = BTreeMap::new();
+        let main_head = if let Some(ref rev) = from {
+            repo.resolve_single_rev(None, "main", rev)?
+        } else {
+            repo.get_ref("main", "refs/heads/main")?.map(|r| r.target_oid)
+        };
+        if let Some(ref oid) = main_head {
+            layer_heads.insert("main".to_string(), oid.clone());
+        }
+        for l in repo.list_layers()? {
+            if l.name == "main" {
+                continue;
+            }
+            if let Some(r) = repo.get_ref(&l.name, &format!("refs/layers/{}/heads/main", l.name))? {
+                layer_heads.insert(l.name, r.target_oid);
+            }
+        }
+
+        let mount_point = repo.project_dir.join("lines").join(&name);
+        let state_dir = repo.project_dir.join("vfs-state").join(&name);
+        fs::create_dir_all(&mount_point)?;
+        fs::create_dir_all(&state_dir)?;
+
+        // Native `.git` directory outside FUSE + ManagedLink inside FUSE (0% VFS overhead for git!)
+        let native_git = repo.project_dir.join("git").join(format!("{name}.git"));
+        fs::create_dir_all(&native_git)?;
+        let mut managed_links = BTreeMap::new();
+        managed_links.insert(".git".to_string(), native_git.to_string_lossy().to_string());
+
+        // Prepare warm caches declared in `layr.toml` natively on host + ManagedLink inside FUSE!
+        let mut baseline_mtime = now_unix();
+        if let Some(ref main_oid) = main_head {
+            if let Ok(Some(commit)) = repo.get_commit(main_oid) {
+                baseline_mtime = commit.timestamp.min(baseline_mtime);
+                if let Ok(files) = repo.read_commit_files(&commit) {
+                    if let Some(toml_file) = files.get("layr.toml") {
+                        if let Ok(rcfg) = std::str::from_utf8(&toml_file.bytes)
+                            .ok()
+                            .and_then(|s| toml::from_str::<RepoConfig>(s).ok())
+                            .ok_or(())
+                        {
+                            for (cname, decl) in &rcfg.caches {
+                                let native_cache =
+                                    repo.project_dir.join("caches").join(&name).join(cname);
+                                fs::create_dir_all(&native_cache)?;
+                                let plat = layr_cache::PlatformKey::for_adapter(&decl.adapter);
+                                if let Ok(Some(warm)) =
+                                    layr_cache::CacheManager::find_warm_cache(&repo, main_oid, cname, &plat)
+                                {
+                                    let unpacked = repo
+                                        .project_dir
+                                        .join("caches/_unpacked")
+                                        .join(warm.tree_id.to_hex());
+                                    if !unpacked.is_dir() {
+                                        let tmp = repo.project_dir.join("caches/_unpacked").join(
+                                            format!(".tmp-{}", uuid::Uuid::now_v7().simple()),
+                                        );
+                                        let _ = repo.pool.checkout_cache_tree(&warm.tree_id, &tmp);
+                                        let _ = fs::rename(&tmp, &unpacked);
+                                    }
+                                    if unpacked.is_dir() {
+                                        let _ = layr_objects::reflink_dir(&unpacked, &native_cache);
+                                        let adapter = layr_cache::adapter_for_name(&decl.adapter);
+                                        let origin = layr_cache::CacheOriginMeta::load(&native_cache)
+                                            .ok()
+                                            .flatten();
+                                        let rctx = layr_cache::RelocateContext {
+                                            old_root: origin
+                                                .as_ref()
+                                                .and_then(|o| o.origin_root.as_deref())
+                                                .map(PathBuf::from),
+                                            new_root: mount_point.clone(),
+                                            cache_dir: native_cache.clone(),
+                                            cache_rel_path: decl.path.clone(),
+                                            baseline_mtime: origin
+                                                .as_ref()
+                                                .map(|o| o.baseline_mtime)
+                                                .unwrap_or(warm.created_at),
+                                        };
+                                        if adapter.relocate(&rctx).is_err() {
+                                            let _ = fs::remove_dir_all(&native_cache);
+                                            let _ = fs::create_dir_all(&native_cache);
+                                        }
+                                    }
+                                    baseline_mtime = baseline_mtime.max(warm.baseline_mtime);
+                                }
+                                managed_links.insert(
+                                    decl.path.clone(),
+                                    native_cache.to_string_lossy().to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let line = layr_core::LineRecord {
+            name: name.clone(),
+            path: mount_point.to_string_lossy().to_string(),
+            mount_kind: "fuse".to_string(),
+            layer_heads: layer_heads.clone(),
+            active_epoch: 0,
+            attached_ref: None,
+            change_id: layr_core::new_change_id(),
+            dirty_paths: Vec::new(),
+            created_at: now_unix(),
+        };
+        repo.db.write(|tx| {
+            tx.execute(
+                "INSERT INTO lines(name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, created_at)
+                 VALUES(?1, ?2, ?3, ?4, 0, NULL, ?5, '[]', ?6)",
+                rusqlite::params![
+                    line.name,
+                    line.path,
+                    line.mount_kind,
+                    serde_json::to_string(&line.layer_heads)?,
+                    line.change_id,
+                    line.created_at,
+                ],
+            )?;
+            Ok(())
+        })?;
+
+        let mreq = MountLineRequest {
+            project: repo.project.clone(),
+            line_name: name.clone(),
+            mount_point: line.path.clone(),
+            state_dir: state_dir.to_string_lossy().to_string(),
+            baseline_mtime,
+            managed_links,
+            layer_heads,
+            use_uring: true,
+        };
+        host_try_mount_line(&ctx.home, &mreq)?;
+
+        if ctx.json {
+            println!("{}", serde_json::to_string_pretty(&line)?);
+        } else {
+            println!("Created live FUSE3 line '{}' at {}", line.name, line.path);
+        }
+        return Ok(());
+    }
+
     let line = repo.line_new(&name, from.as_deref(), attach_path.as_deref())?;
     // Materialize warm caches declared in layr.toml automatically!
     let rcfg = RepoConfig::load(Path::new(&line.path)).unwrap_or_default();
@@ -436,6 +619,23 @@ pub fn cmd_line_new(
         for (_cname, decl) in &rcfg.caches {
             let _ = layr_cache::CacheManager::materialize_into_line(&repo, &name, decl, head_oid);
         }
+    }
+    // Keep macOS FSKit project manifest up to date when running on macOS
+    if cfg!(target_os = "macos") {
+        let state_dir = repo.project_dir.join("vfs-state").join(&name);
+        let _ = crate::host_vfs::write_macos_fskit_manifest(
+            &ctx.home,
+            &MountLineRequest {
+                project: repo.project.clone(),
+                line_name: name.clone(),
+                mount_point: line.path.clone(),
+                state_dir: state_dir.to_string_lossy().to_string(),
+                baseline_mtime: now_unix(),
+                managed_links: BTreeMap::new(),
+                layer_heads: line.layer_heads.clone(),
+                use_uring: false,
+            },
+        );
     }
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&line)?);
@@ -471,6 +671,7 @@ pub fn cmd_line_list(ctx: &CliCtx) -> Result<()> {
 
 pub fn cmd_line_delete(ctx: &CliCtx, name: String, force: bool) -> Result<()> {
     let repo = ctx.open_repo()?;
+    let _ = host_try_unmount_line(&ctx.home, &repo.project, &name);
     repo.line_delete(&name, force)?;
     println!("Deleted line '{name}'");
     Ok(())
@@ -479,6 +680,66 @@ pub fn cmd_line_delete(ctx: &CliCtx, name: String, force: bool) -> Result<()> {
 pub fn cmd_line_fork(ctx: &CliCtx, dst: String, from_line: Option<String>) -> Result<()> {
     let repo = ctx.open_repo()?;
     let src = from_line.unwrap_or_else(|| ctx.active_line());
+
+    if let Some(src_line) = repo.get_line(&src)? {
+        if src_line.mount_kind == "fuse"
+            && host_health(&ctx.home)
+                .map(|h| h.vfs_backend.starts_with("linux-fuse3"))
+                .unwrap_or(false)
+        {
+            let dst_mount = repo.project_dir.join("lines").join(&dst);
+            let dst_state = repo.project_dir.join("vfs-state").join(&dst);
+            let dst_git = repo.project_dir.join("git").join(format!("{dst}.git"));
+            fs::create_dir_all(&dst_mount)?;
+            fs::create_dir_all(&dst_state)?;
+            fs::create_dir_all(&dst_git)?;
+            let mut dst_links = BTreeMap::new();
+            dst_links.insert(".git".to_string(), dst_git.to_string_lossy().to_string());
+
+            let req = ForkLineRequest {
+                project: repo.project.clone(),
+                src_line: src.clone(),
+                dst_line: dst.clone(),
+                dst_mount_point: dst_mount.to_string_lossy().to_string(),
+                dst_state_dir: dst_state.to_string_lossy().to_string(),
+                dst_managed_links: dst_links,
+            };
+            if host_try_fork(&ctx.home, &req)? {
+                let forked = layr_core::LineRecord {
+                    name: dst.clone(),
+                    path: dst_mount.to_string_lossy().to_string(),
+                    mount_kind: "fuse".to_string(),
+                    layer_heads: src_line.layer_heads,
+                    active_epoch: 0,
+                    attached_ref: None,
+                    change_id: layr_core::new_change_id(),
+                    dirty_paths: Vec::new(),
+                    created_at: now_unix(),
+                };
+                repo.db.write(|tx| {
+                    tx.execute(
+                        "INSERT INTO lines(name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, created_at)
+                         VALUES(?1, ?2, 'fuse', ?3, 0, NULL, ?4, '[]', ?5)",
+                        rusqlite::params![
+                            forked.name,
+                            forked.path,
+                            serde_json::to_string(&forked.layer_heads)?,
+                            forked.change_id,
+                            forked.created_at,
+                        ],
+                    )?;
+                    Ok(())
+                })?;
+                if ctx.json {
+                    println!("{}", serde_json::to_string_pretty(&forked)?);
+                } else {
+                    println!("Forked live FUSE3 line '{src}' -> '{}' at {}", forked.name, forked.path);
+                }
+                return Ok(());
+            }
+        }
+    }
+
     let forked = repo.line_fork(&src, &dst)?;
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&forked)?);
@@ -518,6 +779,25 @@ pub fn cmd_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> Result<()> 
     let line = repo
         .get_line(&line_name)?
         .ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+    // 1-ms stacked VFS checkpoint when live-mounted via `layr2 host`!
+    if line.mount_kind == "fuse" {
+        let label = message.clone().unwrap_or_default();
+        if let Some(epoch) = host_try_checkpoint(&ctx.home, &repo.project, &line_name, &label) {
+            repo.db.write(|tx| {
+                tx.execute(
+                    "UPDATE lines SET active_epoch = ?1 WHERE name = ?2",
+                    rusqlite::params![epoch as i64, line_name],
+                )?;
+                Ok(())
+            })?;
+            if ctx.json {
+                println!("{}", serde_json::json!({ "epoch": epoch, "live_vfs": true }));
+            } else {
+                println!("Saved 1-ms VFS checkpoint epoch {epoch} for live line '{line_name}'");
+            }
+            return Ok(());
+        }
+    }
     let ckpt_root = repo.project_dir.join("checkpoints").join(&line_name);
     fs::create_dir_all(&ckpt_root)?;
     let existing = load_cli_checkpoints(&ckpt_root);
@@ -577,6 +857,24 @@ pub fn cmd_checkpoint_rollback(ctx: &CliCtx, epoch: Option<u32>) -> Result<()> {
     let line = repo
         .get_line(&line_name)?
         .ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+    if line.mount_kind == "fuse" {
+        if let Some(target) = host_try_rollback(
+            &ctx.home,
+            &repo.project,
+            &line_name,
+            epoch.map(u64::from),
+        ) {
+            repo.db.write(|tx| {
+                tx.execute(
+                    "UPDATE lines SET active_epoch = ?1 WHERE name = ?2",
+                    rusqlite::params![target as i64, line_name],
+                )?;
+                Ok(())
+            })?;
+            println!("Rolled back live VFS line '{line_name}' to checkpoint epoch {target}");
+            return Ok(());
+        }
+    }
     let ckpt_root = repo.project_dir.join("checkpoints").join(&line_name);
     let list = load_cli_checkpoints(&ckpt_root);
     let target = match epoch {
@@ -794,15 +1092,24 @@ pub fn cmd_watch(ctx: &CliCtx, once: bool, interval_ms: u64) -> Result<()> {
 
 /// Git `core.fsmonitor` v2 protocol hook (`ADR-0005`):
 /// prints `<new_token>\0<changed_path_1>\0<changed_path_2>\0` to stdout.
-pub fn cmd_fsmonitor(ctx: &CliCtx, _version: u32, _token: String) -> Result<()> {
+pub fn cmd_fsmonitor(ctx: &CliCtx, _version: u32, token: String) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
+    let mut out = io::stdout().lock();
+    // O(dirty) microsecond query straight from live LayrFS `FsMonitorLog` when mounted!
+    if let Some(live) = host_try_fsmonitor(&ctx.home, &repo.project, &line, &token) {
+        write!(out, "{}\0", live.token)?;
+        for p in live.paths {
+            write!(out, "{p}\0")?;
+        }
+        out.flush()?;
+        return Ok(());
+    }
     let st = repo.status(&line)?;
     let now_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let mut out = io::stdout().lock();
     write!(out, "{now_ns}\0")?;
     for items in st.changes_by_layer.values() {
         for e in items {

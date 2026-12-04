@@ -2,6 +2,7 @@ mod cmd_collab;
 mod cmd_net;
 mod cmd_vcs;
 mod context;
+mod host_vfs;
 mod import_v1;
 
 use anyhow::Result;

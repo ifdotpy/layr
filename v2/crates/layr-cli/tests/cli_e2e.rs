@@ -222,3 +222,138 @@ fn cli_full_workflow_layers_checkpoints_overlap_retest_queue_and_import_v1() {
     let _ = fs::remove_dir_all(&v1_store);
     let _ = fs::remove_dir_all(&v1_work);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
+    if !Path::new("/dev/fuse").exists() {
+        eprintln!("skipping live FUSE3 CLI test: /dev/fuse missing");
+        return;
+    }
+
+    let home = tmp_dir("live-fuse-cli");
+
+    // 1. Start real `layr2 host start` in background (holds FuseHub + PeerServer, ZERO SQLite write locks!)
+    let mut host_child = Command::new(layr2_bin())
+        .arg("--home")
+        .arg(&home)
+        .args(["host", "start", "--listen", "127.0.0.1:0"])
+        .spawn()
+        .expect("spawn layr2 host start");
+
+    // Wait up to 5s for host.json & health
+    let mut ready = false;
+    for _ in 0..50 {
+        let st = run_layr(&home, None, &["host", "status"]);
+        let out = String::from_utf8_lossy(&st.stdout);
+        if st.status.success() && out.contains("RUNNING") && out.contains("linux-fuse3") {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(ready, "layr2 host did not become ready with linux-fuse3");
+
+    // 2. Init project, create public + encrypted private layer commits + layr.toml cache
+    assert_ok(&run_layr(&home, None, &["init", "vfstest"]), "init vfstest");
+    let main_dir = home.join("projects/vfstest/lines/main");
+    assert_ok(
+        &run_layr(&home, Some(&main_dir), &["layer", "create", "private", "--paths", ".env*"]),
+        "layer create private",
+    );
+    fs::write(
+        main_dir.join("layr.toml"),
+        "[caches.target]\npath = \"target\"\nadapter = \"none\"\n",
+    )
+    .unwrap();
+    fs::write(main_dir.join("src.txt"), "hello-from-git-tree\n").unwrap();
+    fs::write(main_dir.join(".env.secret"), "TOKEN=decrypted-through-fuse3\n").unwrap();
+    assert_ok(
+        &run_layr(&home, Some(&main_dir), &["commit", "--layer", "main", "-m", "init public"]),
+        "commit main",
+    );
+    assert_ok(
+        &run_layr(&home, Some(&main_dir), &["commit", "--layer", "private", "-m", "init private"]),
+        "commit private",
+    );
+
+    // 3. `layr2 line new` creates LIVE FUSE3 mounts via `layr2 host`!
+    let new_a = assert_ok(
+        &run_layr(&home, Some(&main_dir), &["line", "new", "live-a"]),
+        "line new live-a",
+    );
+    assert!(new_a.contains("live FUSE3"), "expected live FUSE3 mount, got: {new_a}");
+    let new_b = assert_ok(
+        &run_layr(&home, Some(&main_dir), &["line", "new", "live-b"]),
+        "line new live-b",
+    );
+    assert!(new_b.contains("live FUSE3"));
+
+    let dir_a = home.join("projects/vfstest/lines/live-a");
+    let dir_b = home.join("projects/vfstest/lines/live-b");
+
+    // Verify reading BOTH Git lower + encrypted private layer live through kernel FUSE3!
+    assert_eq!(fs::read_to_string(dir_a.join("src.txt")).unwrap(), "hello-from-git-tree\n");
+    assert_eq!(
+        fs::read_to_string(dir_a.join(".env.secret")).unwrap(),
+        "TOKEN=decrypted-through-fuse3\n"
+    );
+    // Verify managed symlink for `target` points to native host cache dir (0% FUSE compile overhead!)
+    let target_link = fs::read_link(dir_a.join("target")).unwrap();
+    assert!(target_link.to_string_lossy().contains("caches/live-a/target"));
+
+    // 4. Live 1-ms VFS checkpoint save -> unlink -> rollback!
+    fs::write(dir_a.join("src.txt"), "edited-in-live-fuse3\n").unwrap();
+    let ck = assert_ok(
+        &run_layr(&home, Some(&dir_a), &["checkpoint", "save", "-m", "snap-1"]),
+        "checkpoint save",
+    );
+    assert!(ck.contains("1-ms VFS checkpoint"), "got: {ck}");
+    fs::remove_file(dir_a.join("src.txt")).unwrap();
+    assert!(!dir_a.join("src.txt").exists());
+    let rb = assert_ok(
+        &run_layr(&home, Some(&dir_a), &["checkpoint", "rollback"]),
+        "checkpoint rollback",
+    );
+    assert!(rb.contains("Rolled back live VFS"), "got: {rb}");
+    assert_eq!(fs::read_to_string(dir_a.join("src.txt")).unwrap(), "edited-in-live-fuse3\n");
+
+    // 5. Live Overlap Radar & Git fsmonitor v2 straight from FuseHub!
+    fs::write(dir_b.join("src.txt"), "conflict-edit-in-live-b\n").unwrap();
+    let st_a = assert_ok(&run_layr(&home, Some(&dir_a), &["status"]), "status live-a");
+    assert!(st_a.contains("live-b"), "overlap radar must detect live-b: {st_a}");
+    let fsm_a = assert_ok(
+        &run_layr(&home, Some(&dir_a), &["fsmonitor", "2", "0"]),
+        "fsmonitor live-a",
+    );
+    assert!(fsm_a.contains("src.txt"), "fsmonitor must report src.txt: {fsm_a:?}");
+
+    // 6. Instant CoW FUSE3 fork preserves dirty upper edits!
+    let fk = assert_ok(
+        &run_layr(&home, Some(&dir_a), &["line", "fork", "live-a-fork"]),
+        "line fork live-a-fork",
+    );
+    assert!(fk.contains("Forked live FUSE3"));
+    let dir_fk = home.join("projects/vfstest/lines/live-a-fork");
+    assert_eq!(fs::read_to_string(dir_fk.join("src.txt")).unwrap(), "edited-in-live-fuse3\n");
+
+    // 7. Live ephemeral FUSE3 `layr2 run @`!
+    let run_out = run_layr(
+        &home,
+        Some(&dir_a),
+        &["run", "@", "--", "sh", "-c", "cat src.txt && cat .env.secret"],
+    );
+    let run_stdout = assert_ok(&run_out, "run @ fuse3");
+    let run_stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(run_stdout.contains("hello-from-git-tree"));
+    assert!(run_stdout.contains("TOKEN=decrypted-through-fuse3"));
+    assert!(run_stderr.contains("[layr run/fuse3]"), "expected live fuse3 run: {run_stderr}");
+
+    // 8. Clean unmount via `line delete` + `host stop` (zero EBUSY!)
+    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "delete", "live-a-fork", "--force"]), "del fork");
+    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "delete", "live-b", "--force"]), "del live-b");
+    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "delete", "live-a", "--force"]), "del live-a");
+    assert_ok(&run_layr(&home, None, &["host", "stop"]), "host stop");
+    let _ = host_child.wait();
+    let _ = fs::remove_dir_all(&home);
+}

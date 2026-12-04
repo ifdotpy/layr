@@ -1,4 +1,8 @@
 use crate::context::CliCtx;
+use crate::host_vfs::{
+    bind_host_control_server, host_health, load_host_state, save_host_state, HostStateFile,
+    VfsHostState,
+};
 use anyhow::{anyhow, bail, Result};
 use layr_cache::CacheManager;
 use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo};
@@ -63,7 +67,17 @@ pub fn cmd_peer_serve(
             );
         }
         // Write host status file so `layr2 host status` / `stop` can inspect it
-        let _ = write_host_state(&ctx.home, addr.to_string());
+        let _ = save_host_state(
+            &ctx.home,
+            &HostStateFile {
+                pid: std::process::id(),
+                listen_addr: addr.to_string(),
+                control_addr: String::new(),
+                vfs_backend: "peer-only".to_string(),
+                uring_available: layr_vfs_fuse::fuse_uring_available(),
+                started_at: layr_core::now_unix(),
+            },
+        );
         tokio::signal::ctrl_c().await?;
         let _ = fs::remove_file(ctx.home.join("host.json"));
         server.shutdown();
@@ -303,52 +317,88 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
     Ok(())
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct HostState {
-    pid: u32,
-    listen_addr: String,
-    started_at: i64,
-}
-
-fn write_host_state(home: &std::path::Path, listen_addr: String) -> Result<()> {
-    let st = HostState {
-        pid: std::process::id(),
-        listen_addr,
-        started_at: layr_core::now_unix(),
-    };
-    fs::write(home.join("host.json"), serde_json::to_vec_pretty(&st)?)?;
-    Ok(())
-}
-
 pub fn cmd_host_start(ctx: &CliCtx, listen: String) -> Result<()> {
-    // Thin optional OS host (`ADR-0002`, `ADR-0005`): runs PeerServer (and FUSE/FSKit hub when active)
+    // Thin optional OS host (`ADR-0002`, `ADR-0005`): runs live LayrFS/FUSE hub + HTTP/2 PeerServer
     // WITHOUT ever holding SQLite write locks or owning CLI transactions!
-    cmd_peer_serve(ctx, listen, false, vec![], 600, None)
+    let cfg = GlobalConfig::load_or_init(&ctx.home)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async {
+        let vfs_state = Arc::new(VfsHostState::new(ctx.home.clone()));
+        let (control_addr, control_shutdown) = bind_host_control_server(vfs_state.clone()).await?;
+        let handler = build_remote_run_handler(ctx.home.clone());
+        let server = PeerServer::bind(&ctx.home, &listen, None, Some(handler)).await?;
+        let peer_addr = server.local_addr();
+
+        let state_file = HostStateFile {
+            pid: std::process::id(),
+            listen_addr: peer_addr.to_string(),
+            control_addr: control_addr.to_string(),
+            vfs_backend: vfs_state.vfs_backend.clone(),
+            uring_available: layr_vfs_fuse::fuse_uring_available(),
+            started_at: layr_core::now_unix(),
+        };
+        save_host_state(&ctx.home, &state_file)?;
+
+        println!("Layr v2 Host started (zero SQLite write locks)");
+        println!("  peer:    {} ({}) on http://{peer_addr}", cfg.peer.name, cfg.peer.id);
+        println!("  control: http://{control_addr}");
+        println!(
+            "  vfs:     {} (uring={})",
+            vfs_state.vfs_backend, state_file.uring_available
+        );
+
+        #[cfg(unix)]
+        {
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await?;
+        }
+
+        let _ = fs::remove_file(ctx.home.join("host.json"));
+        let _ = control_shutdown.send(());
+        let _ = vfs_state.hub.unmount_all();
+        server.shutdown();
+        Ok::<_, anyhow::Error>(())
+    })
 }
 
 pub fn cmd_host_status(ctx: &CliCtx) -> Result<()> {
-    let p = ctx.home.join("host.json");
-    if !p.is_file() {
+    let Some(st) = load_host_state(&ctx.home) else {
         println!("layr-host: not running (CLI operates daemonless directly on SQLite WAL)");
         return Ok(());
+    };
+    let live = host_health(&ctx.home);
+    if ctx.json {
+        println!("{}", serde_json::json!({ "state": st, "live": live }));
+        return Ok(());
     }
-    let raw = fs::read_to_string(&p)?;
-    let st: HostState = serde_json::from_str(&raw)?;
-    println!(
-        "layr-host: pid={} listen=http://{} started_at={}",
-        st.pid, st.listen_addr, st.started_at
-    );
+    if let Some(h) = live {
+        println!(
+            "layr-host: RUNNING pid={} peer=http://{} control=http://{} vfs={} uring={} mounted={:?}",
+            h.pid, st.listen_addr, st.control_addr, h.vfs_backend, h.uring_available, h.mounted_lines
+        );
+    } else {
+        println!(
+            "layr-host: pid={} peer=http://{} control=http://{} (control unreachable)",
+            st.pid, st.listen_addr, st.control_addr
+        );
+    }
     Ok(())
 }
 
 pub fn cmd_host_stop(ctx: &CliCtx) -> Result<()> {
     let p = ctx.home.join("host.json");
-    if !p.is_file() {
+    let Some(st) = load_host_state(&ctx.home) else {
         println!("layr-host: not running");
         return Ok(());
-    }
-    let raw = fs::read_to_string(&p)?;
-    let st: HostState = serde_json::from_str(&raw)?;
+    };
     #[cfg(unix)]
     {
         let _ = std::process::Command::new("kill")

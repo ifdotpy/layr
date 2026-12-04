@@ -154,7 +154,9 @@ impl ObjectPool {
                 let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
             }
             f.write_all(bytes)?;
-            f.sync_data()?;
+            // Content-addressed immutable loose objects rely on atomic write+rename + hash verification
+            // on read, while SQLite WAL provides commit-boundary durability (matching Git's default
+            // `core.fsyncObjectFiles = false` and avoiding ~4ms/object APFS/NVMe barrier stalls).
         }
         // On concurrent identical content-addressed writes, rename is atomic on POSIX.
         match fs::rename(&tmp, dst) {

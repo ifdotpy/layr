@@ -1,12 +1,18 @@
 use crate::context::CliCtx;
+use crate::host_vfs::{
+    host_health, host_try_mount_line, host_try_unmount_line, MountLineRequest,
+};
 use anyhow::{anyhow, bail, Result};
 use layr_cache::{ActionCache, CacheManager, PlatformKey, TestCache};
 use layr_collab::{
-    add_comment, add_review, attach_release_files, attach_screenshot, get_change, list_attachments,
-    list_changes, open_change, queue_change, set_change_status, ChangeStatus,
+    add_comment, add_review, attach, attach_release_files, attach_screenshot, get_change,
+    list_attachments, list_changes, open_change, queue_change, set_change_status, AttachmentKind,
+    ChangeStatus,
 };
-use layr_core::{short_oid, RepoConfig};
+use layr_core::{now_unix, short_oid, RepoConfig};
 use layr_run::{bisect, drain_merge_queue, run_workspace, RunSpec};
+use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -17,10 +23,213 @@ pub fn cmd_run(
     on_peer: Option<String>,
     save_caches: bool,
     keep: bool,
-    command: Vec<String>,
+    mut command: Vec<String>,
 ) -> Result<i32> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
+
+    // Instant zero-copy FUSE3 ephemeral `/runs/<run_id>` mount when running locally with live `layr2 host`!
+    let live_fuse = on_peer.is_none()
+        && host_health(&ctx.home)
+            .map(|h| h.vfs_backend.starts_with("linux-fuse3"))
+            .unwrap_or(false);
+
+    if live_fuse {
+        let commit_oid = repo
+            .resolve_single_rev(Some(&line), "main", &rev)?
+            .ok_or_else(|| anyhow!("cannot resolve revision '{rev}'"))?;
+        let mut save_caches_eff = save_caches;
+        if let Some(ref check_name) = check {
+            if command.is_empty() {
+                let rcfg = repo
+                    .get_line(&line)?
+                    .and_then(|l| RepoConfig::load(Path::new(&l.path)).ok())
+                    .unwrap_or_default();
+                let decl = rcfg
+                    .checks
+                    .get(check_name)
+                    .ok_or_else(|| anyhow!("check '{check_name}' not defined in layr.toml"))?;
+                command = vec!["sh".into(), "-c".into(), decl.command.clone()];
+                if decl.save_caches {
+                    save_caches_eff = true;
+                }
+            }
+        }
+        if command.is_empty() {
+            bail!("no command provided (pass -- <cmd...> or --check <name>)");
+        }
+
+        let run_id = format!("run-{}", &uuid::Uuid::now_v7().simple().to_string()[..12]);
+        let run_mount = repo.project_dir.join("runs").join(&run_id);
+        let run_state = repo.project_dir.join("vfs-state").join(&run_id);
+        fs::create_dir_all(&run_mount)?;
+        fs::create_dir_all(&run_state)?;
+
+        let mut layer_heads = BTreeMap::new();
+        layer_heads.insert("main".to_string(), commit_oid.clone());
+        if let Ok(keys) = repo.layer_keys() {
+            for lname in keys.keys() {
+                if let Ok(Some(r)) = repo.get_ref(lname, &format!("refs/layers/{lname}/heads/main")) {
+                    layer_heads.insert(lname.clone(), r.target_oid);
+                }
+            }
+        }
+
+        // Prepare native host warm caches as ManagedLinks inside the FUSE3 run mount!
+        let mut managed_links = BTreeMap::new();
+        let mut cache_dirs: Vec<(String, layr_core::CacheDecl, PathBuf)> = Vec::new();
+        let mut baseline_mtime = now_unix();
+        if let Ok(Some(commit)) = repo.get_commit(&commit_oid) {
+            baseline_mtime = commit.timestamp.min(baseline_mtime);
+            if let Ok(files) = repo.read_commit_files(&commit) {
+                if let Some(toml_file) = files.get("layr.toml") {
+                    if let Some(rcfg) = std::str::from_utf8(&toml_file.bytes)
+                        .ok()
+                        .and_then(|s| toml::from_str::<RepoConfig>(s).ok())
+                    {
+                        for (cname, decl) in &rcfg.caches {
+                            let native_dir = repo.project_dir.join("caches").join(&run_id).join(cname);
+                            fs::create_dir_all(&native_dir)?;
+                            let plat = PlatformKey::for_adapter(&decl.adapter);
+                            if let Ok(Some(warm)) =
+                                CacheManager::find_warm_cache(&repo, &commit_oid, cname, &plat)
+                            {
+                                let unpacked = repo
+                                    .project_dir
+                                    .join("caches/_unpacked")
+                                    .join(warm.tree_id.to_hex());
+                                if !unpacked.is_dir() {
+                                    let tmp = repo.project_dir.join("caches/_unpacked").join(
+                                        format!(".tmp-{}", uuid::Uuid::now_v7().simple()),
+                                    );
+                                    let _ = repo.pool.checkout_cache_tree(&warm.tree_id, &tmp);
+                                    let _ = fs::rename(&tmp, &unpacked);
+                                }
+                                if unpacked.is_dir() {
+                                    let _ = layr_objects::reflink_dir(&unpacked, &native_dir);
+                                }
+                                baseline_mtime = baseline_mtime.max(warm.baseline_mtime);
+                            }
+                            managed_links.insert(
+                                decl.path.clone(),
+                                native_dir.to_string_lossy().to_string(),
+                            );
+                            cache_dirs.push((cname.to_string(), decl.clone(), native_dir));
+                        }
+                    }
+                }
+            }
+        }
+
+        host_try_mount_line(
+            &ctx.home,
+            &MountLineRequest {
+                project: repo.project.clone(),
+                line_name: run_id.clone(),
+                mount_point: run_mount.to_string_lossy().to_string(),
+                state_dir: run_state.to_string_lossy().to_string(),
+                baseline_mtime,
+                managed_links,
+                layer_heads,
+                use_uring: true,
+            },
+        )?;
+
+        let started = std::time::Instant::now();
+        let output = Command::new(&command[0])
+            .args(&command[1..])
+            .current_dir(&run_mount)
+            .env("LAYR_COMMIT", &commit_oid)
+            .env("LAYR_RUN_ID", &run_id)
+            .output();
+        let duration_ms = started.elapsed().as_millis() as u64;
+
+        let output = match output {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = host_try_unmount_line(&ctx.home, &repo.project, &run_id);
+                let _ = fs::remove_dir_all(&run_mount);
+                let _ = fs::remove_dir_all(&run_state);
+                return Err(e.into());
+            }
+        };
+
+        let exit_code = output.status.code().unwrap_or(1);
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+        let mut saved_count = 0usize;
+        if exit_code == 0 && save_caches_eff {
+            for (cname, decl, native_dir) in &cache_dirs {
+                if native_dir.is_dir() {
+                    let plat = PlatformKey::for_adapter(&decl.adapter);
+                    if CacheManager::save_cache(&repo, &commit_oid, cname, native_dir, &decl.adapter, &plat)
+                        .is_ok()
+                    {
+                        saved_count += 1;
+                    }
+                }
+            }
+        }
+
+        let mut check_att = None;
+        if let Some(ref cname) = check {
+            let payload = serde_json::json!({
+                "check": cname,
+                "command": command,
+                "exit_code": exit_code,
+                "duration_ms": duration_ms,
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "vfs": "linux-fuse3",
+            });
+            if let Ok(att) = attach(&repo, "commit", &commit_oid, AttachmentKind::Check, payload, &[]) {
+                check_att = Some(att.id);
+            }
+        }
+
+        if !keep {
+            let _ = host_try_unmount_line(&ctx.home, &repo.project, &run_id);
+            let _ = fs::remove_dir_all(&run_mount);
+            let _ = fs::remove_dir_all(&run_state);
+            let _ = fs::remove_dir_all(repo.project_dir.join("caches").join(&run_id));
+        }
+
+        if ctx.json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "commit_oid": commit_oid,
+                    "exit_code": exit_code,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "duration_ms": duration_ms,
+                    "vfs": "linux-fuse3",
+                    "caches_saved": saved_count,
+                    "check_attachment_id": check_att,
+                })
+            );
+        } else {
+            if !stdout.is_empty() {
+                print!("{stdout}");
+            }
+            if !stderr.is_empty() {
+                eprint!("{stderr}");
+            }
+            eprintln!(
+                "[layr run/fuse3] commit={} exit={} duration={}ms caches_saved={}",
+                short_oid(&commit_oid),
+                exit_code,
+                duration_ms,
+                saved_count
+            );
+            if let Some(ref att) = check_att {
+                eprintln!("[layr run/fuse3] signed check attachment: {att}");
+            }
+        }
+        return Ok(exit_code);
+    }
+
     let res = run_workspace(
         &repo,
         RunSpec {
