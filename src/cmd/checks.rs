@@ -978,7 +978,7 @@ fn execute(
         )?;
     } else {
         // The check sees the copy at /work: its warm caches must not name the line they were built in.
-        prepare_copy(ctx, repo, state, ctx.caller.uid, dir, std::path::Path::new("/work"))?;
+        prepare_copy(ctx, repo, state, ctx.caller.uid, dir, std::path::Path::new("/work"), false)?;
         if !std::path::Path::new("/usr/bin/bwrap").is_file() {
             bail!("bubblewrap is required for automatic checks; install bubblewrap");
         }
@@ -1054,7 +1054,7 @@ fn prepare_privileged_copy(
     // preparation (including source-time restoration). Retained caller handles cannot change it.
     let staging = repo.temp_work(dir)?;
     // The root copy may live on a plain filesystem, where managed cache creation cannot run.
-    prepare_copy(ctx, repo, state, uid, &staging.path, std::path::Path::new("/work"))?;
+    prepare_copy(ctx, repo, state, uid, &staging.path, std::path::Path::new("/work"), false)?;
     // Freeze the prepared copy before copying it as root, without following source symlinks.
     let snapshot = repo.temp_snapshot(&staging.path, true)?;
     let status = Command::new("/bin/cp")
@@ -1235,7 +1235,9 @@ pub(crate) fn prepare_warm_copy(ctx: &Ctx, repo: &Repo, state: &str, layers: &[c
     {
         let line = build_context(repo, state, ctx.caller.uid);
         crate::cache_overlay::hint_view(&line.id, layers.iter().map(|l| l.overlay.clone()).collect());
-        let prepared = prepare_copy(ctx, repo, state, ctx.caller.uid, dir, dir);
+        // Host try/probe copies run with the host toolchain, so probe host tools to match saved
+        // toolchain keys and pass relocation version gates (e.g. Cargo >= 1.100.0).
+        let prepared = prepare_copy(ctx, repo, state, ctx.caller.uid, dir, dir, true);
         crate::cache_overlay::hint_view(&line.id, Vec::new());
         if let Err(e) = prepared {
             eprintln!("warning: the copy of {} starts without its caches: {e:#}", crate::ids::short(state));
@@ -1247,10 +1249,18 @@ pub(crate) fn prepare_warm_copy(ctx: &Ctx, repo: &Repo, state: &str, layers: &[c
 
 /// Prepare caches using the location where the check actually executes, not its staging folder.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn prepare_copy(ctx: &Ctx, repo: &Repo, state: &str, uid: u32, dir: &std::path::Path, at: &std::path::Path) -> Result<()> {
+fn prepare_copy(
+    ctx: &Ctx,
+    repo: &Repo,
+    state: &str,
+    uid: u32,
+    dir: &std::path::Path,
+    at: &std::path::Path,
+    probe: bool,
+) -> Result<()> {
     let line = build_context(repo, state, uid);
     let r = repo
-        .copy_caches(ctx, &line, state, dir, at)
+        .copy_caches(ctx, &line, state, dir, at, probe)
         .and_then(|_| repo.validate_cache_locations(&line, dir, at, crate::cache_overlay::CacheAccess::Prepared));
     if r.is_err() {
         // A cache that is not checked does not stay: a part copy, or one that failed its check, goes, and the
@@ -1352,7 +1362,7 @@ fn execute(
         bail!("cannot prepare private macOS check folder");
     }
     let dir = std::fs::canonicalize(&private.path)?;
-    prepare_copy(ctx, repo, state, ctx.caller.uid, &dir, &dir)?;
+    prepare_copy(ctx, repo, state, ctx.caller.uid, &dir, &dir, false)?;
     let home = dir.join(format!(".check-home-{}", crate::ids::new_id()));
     std::fs::DirBuilder::new().mode(0o700).create(&home)?;
     let scratch = home.join("tmp");
