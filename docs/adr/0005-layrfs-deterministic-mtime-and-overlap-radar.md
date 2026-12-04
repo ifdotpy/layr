@@ -8,9 +8,9 @@
 Running 10+ concurrent agents on a Chromium-scale monorepo (400k+ files) on a 2 TB workstation makes physical file checkouts unworkable:
 
 1. **Disk and checkout latency:** Materializing 10 copies of a multi-gigabyte repository wastes disk space and takes minutes per branch.
-2. **Status and search latency:** Scanning 400k files with `stat()` on every `status` or cross-branch overlap check takes tens of seconds.
+2. **Status and search latency:** Scanning 400k files with `stat()` or running `FSEvents`/`inotify` watchers across 10 workspaces consumes gigabytes of RAM and tens of seconds per query.
 3. **`mtime`-induced rebuilds:** Even when a build system uses purely relative paths (such as Chromium GN/Ninja with `-ffile-compilation-dir=.` and zero absolute checkout paths in `build.ninja`, `toolchain.ninja`, or `.ninja_deps`), checking out source files into a new directory assigns `mtime = now`, fooling `ninja`, `make`, `cargo`, and `tsc` into recompiling tens of thousands of unchanged files.
-4. **Tool compatibility:** IDEs (VS Code, Cursor, T3 Code), `rg`, `fd`, `git`, `cargo`, and `ninja` all expect standard POSIX/Win32 directories and a working `.git/` directory.
+4. **Native build and tool performance:** Compilers, linkers, and `git` require zero-overhead writes, `mmap`, hardlinks, and native filesystem speed inside build output and `.git` directories, while source trees benefit from zero-copy virtual mounts.
 
 ## Decision
 
@@ -18,43 +18,62 @@ Running 10+ concurrent agents on a Chromium-scale monorepo (400k+ files) on a 2 
 
 Every local `Line` is served by **LayrFS**, structured with a strict architectural boundary:
 
-- **`layr-vfs-core` (shared across all platforms):** Owns 100% of VFS semantics:
+- **`layr-vfs-core` (shared Rust core across all platforms):** Owns 100% of VFS semantics:
+  - Process-wide `Arc`-shared immutable `TreeCache` so 10+ concurrent lines share one in-memory tree representation rather than duplicating 400k nodes per line.
+  - Generational inode slab with true per-inode `nlookup: AtomicU64` refcounting, per-inode locks/atomics (zero global stats or overlay locks on hot read/write paths), bounded LRU file-descriptor cache, and `O(1)` append-only binary metadata journal.
   - Stacking the active `Layer` trees (`main`, `private`, …) in order, with transparent on-demand decryption of authorized private layers.
-  - Copy-on-write upper dirty directory per `Line` (`O(1)` tracking of modified, created, and deleted paths).
-  - Projecting warm mutable `Cache` directories (`target/`, `out/`, `node_modules/`) via OS reflink (`clonefile` / `FICLONE` / ReFS).
-  - Serving a **virtual `.git/` directory** (`HEAD`, `refs`, and packed objects synthesized directly from `~/.layr/objects/` at zero disk duplication across 10 lines), always projecting `Layer("main")` exclusively (`ADR-0003`).
-  - Computing deterministic `mtime` values and maintaining the live overlap index.
+  - Stable directory enumeration cursors that never skip entries during concurrent `unlink` / `rm -rf`, and `st_nlink = 1` on merged directories so `find`/`fts` leaf-optimization never skips lower subtrees.
+  - Computing deterministic `mtime` values, maintaining `O(dirty)` change sets, and performing transparent read-through blob fetches.
 - **Thin OS adapters (~10–12 VFS operations: `lookup`, `readdir`, `read`, `write_cow`, `create`, `rename`, `unlink`, `stat`, `readlink`):**
-  - **macOS:** Apple **FSKit** (`LayrFS.appex`). Packaging and build scripts must always isolate `DerivedData` and unregister build-folder bundles from LaunchServices so developer builds never shadow the installed system extension.
-  - **Linux (including WSL2):** **FUSE**.
-  - **Windows:** **ProjFS** (Projected File System).
+  - **macOS (FSKit):** Thin Swift FSKit shim (`LayrFS.appex`) calling the embedded Rust `layr-vfs-core` static library over a C ABI. Uses **one FSKit volume per project** exposing `lines/*` and `runs/*` as subdirectories of a single mount (`< 1 ms` line creation/fork/run, zero per-line OS mount/unmount stalls, shared `TreeCache`). Packaging scripts always isolate `DerivedData` and unregister build-folder bundles from LaunchServices.
+  - **Linux / WSL2 (FUSE):** One FUSE mount per line inside a shared unprivileged `layr-host` hub (`~8 ms` mount, isolated kernel cache and per-run mount namespaces), running **`--no-open` + FUSE-over-`io_uring`** (with bounded `PAYLOAD` validation, clean fallback to `/dev/fuse` when `fuse.enable_uring=0`, and per-session `eventfd` shutdown wakeups instead of process-wide signals).
+  - **Windows (ProjFS):** Thin ProjFS adapter over `layr-vfs-core`.
   - **Restricted container fallback:** Reflink checkout into an ordinary directory when no VFS driver is permitted.
 
-Because `LayrFS` holds tree metadata in memory, standard tools (`rg`, `fd`, `git`, `cargo`, `ninja`) operate directly at full speed without custom wrapper commands or auxiliary search daemons.
+### 2. Native Reflink + Symlink Projection for `Cache` and `.git/`
 
-### 2. Deterministic `mtime` Invariant
+Source trees (`main`, `private`) are served through `LayrFS`, while heavy write-intensive directories and Git control files stay on the **native host filesystem** for 0% I/O overhead:
+
+- **`Cache` folders (`target/`, `out/`, `node_modules/`):** Materialized on the native host filesystem via OS reflink (`clonefile` / `FICLONE` / ReFS) under the line's native cache root and exposed inside the `Line` via managed symlinks (`ADR-0006`). Compilers, linkers, and `node` achieve full native APFS/btrfs/NTFS throughput, `mmap`, and `clonefile` support with zero FSKit/FUSE write roundtrips.
+- **`.git/` compatibility:** Each `Line` exposes a native `.git/` folder (via managed symlink) containing `HEAD`, refs, split index (`core.splitIndex`, `core.checkStat=minimal`), and `objects/info/alternates` pointing at the project's shared canonical Git object/pack store (`Layer("main")` only, zero bytes duplicated across 10 lines, native `mmap` for `git` packs, zero private-layer leakage).
+
+### 3. Deterministic `mtime` Invariant
 
 To enable 10+ parallel incremental builds across separate `Line` folders without modifying build systems:
 
-- Every **unmodified** file served from a read-only `Layer` tree reports a **deterministic `mtime`** strictly `<=` the timestamp recorded when the attached warm `Cache` was produced (for example, the commit timestamp or stored build-baseline timestamp).
+- Every **unmodified** file served from a read-only `Layer` tree reports a **deterministic `mtime`** strictly `<=` the timestamp recorded when the attached warm `Cache` was produced.
 - Only files actually **created or modified** in the `Line`'s upper dirty layer receive the real current wall-clock `mtime`.
 - Consequently, when an agent opens a new `Line` with a reflinked `out/` or `target/` and edits a single source file, `ninja` / `make` / `cargo` immediately sees 39,999 unchanged files with `mtime <= build_log` (`no work to do` in milliseconds) and recompiles **only** the edited file and its dependents.
 
-### 3. `O(1)` Live Overlap Radar
+### 4. 1-Millisecond FS Checkpoints (Upper-Layer Epochs)
 
-Because `LayrFS` intercepts all writes into every mounted `Line`'s upper dirty layer, `layr-vfs-core` maintains an in-memory and WAL-backed dirty-path set for every active local `Line`:
+Each `Line`'s upper dirty layer supports stacked immutable **epochs** (`upper_0 → upper_1 → …`):
 
-- `layr status` checks overlaps in **`O(dirty_files_in_this_line)`** (`< 5 ms`), immediately warning when another active local agent is currently editing the same file(s) (`warning: src/foo.rs is also modified in line agent-3`).
-- Layr deliberately avoids mandatory path locks or explicit claim ceremonies; instant visibility into live overlaps provides coordination without adding process friction.
+- Freezing the current upper epoch read-only and opening a fresh empty upper epoch on top takes **`< 1 ms`** with zero file copies.
+- Powers both instant mid-task workspace checkpoints (`layr checkpoint` / `rollback`, recovering even from accidental `rm -rf`) and `< 1 ms` copy-on-write `layr line fork <src> <dst>` (`ADR-0004`).
+
+### 5. Transparent Read-Through Streaming (`LAN` / `S3`)
+
+When `LayrFS` serves a `read()` for an object not yet present in `~/.layr/objects/`, `layr-vfs-core` transparently fetches it through the configured `Remote` cascade (`ADR-0008`, preferring LAN peers at `1–5 ms` RTT) with directory-level prefetch and caches it locally:
+
+- Opening a `Line` on any historical commit or a fresh build from a neighboring workstation starts in `< 50 ms` without pre-fetching gigabytes of unused files.
+
+### 6. `O(dirty)` Live Overlap Radar and Built-in `git fsmonitor`
+
+Because `LayrFS` intercepts all mutations to every mounted `Line`'s upper layer, `layr-vfs-core` maintains an exact `dirty_inodes` set per active local `Line`:
+
+- **`layr status` overlap radar** runs in `O(dirty_files_in_this_line)` (`< 5 ms`), immediately warning when another active local agent is modifying the same file(s) — without branch scans or mandatory path-locking ceremonies.
+- **Built-in `git fsmonitor` v2 hook** answers Git directly from `dirty_inodes` in `< 1 ms` (outperforming native Git and eliminating `FSEvents`/`inotify` watcher limits on 400k-file trees), and provides exact dirty-file invalidation for `retest` and `layr watch`.
 
 ## Consequences
 
-- Creating a new `Line` on a Chromium-scale repository takes `< 1 s` and consumes ~0 bytes for source files and `.git/`.
-- 10 parallel agents can run incremental Chromium/Ninja and Rust/Cargo builds concurrently in separate lines on a single Mac Studio without path-binding every build to one shared folder.
-- Cross-platform maintenance stays bounded because OS-specific code is confined strictly to thin VFS adapters.
+- Creating, forking, or checkpointing a `Line` on a Chromium-scale repository completes in milliseconds and consumes ~0 bytes for source trees and `.git/` packs.
+- 10 parallel agents run incremental Chromium/Ninja and Rust/Cargo builds concurrently on one workstation at native compile speed.
+- Eliminating global locks, eager 400k-node index walks, and shadow tree clones cuts multi-line memory footprint by an order of magnitude.
 
 ## Rejected Alternatives
 
-- **Custom wrapper tools (`rg`/`find` shims) and a separate tree-index daemon:** Breaks IDE and compiler compatibility and duplicates OS filesystem semantics outside the VFS.
-- **Scanning all branches/lines on every `status` call to compute overlaps:** Degrades to tens of seconds under large line counts and stalls concurrent agents.
-- **Mandatory file locking / explicit path claims:** Adds coordination overhead and stale-lock recovery failure modes for autonomous agents.
+- **Serving `target/`/`out/` writes through FSKit/FUSE:** Incurs millisecond-scale per-file write roundtrips and disables `clonefile` inside build directories; native reflink + managed symlink preserves 100% native compiler/linker throughput.
+- **Linux `FUSE_PASSTHROUGH` for source trees:** Forces `FUSE_OPEN` + `FUSE_RELEASE` roundtrips on every small file (measured >5× slower on 100k-file `rg` walks than `--no-open --uring`), disables writeback caching, and requires `CAP_SYS_ADMIN`.
+- **Custom `rg`/`find` wrapper shims and separate tree-index daemons:** Breaks IDE compatibility and duplicates filesystem semantics outside the VFS.
+- **Global `SIGUSR2` interruption or shadow-tree cloning on every `status`/`save`:** Introduces cross-line `EINTR` failures and duplicates hundreds of thousands of inodes per line.
