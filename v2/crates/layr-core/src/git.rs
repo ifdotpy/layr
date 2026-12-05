@@ -87,11 +87,26 @@ pub fn sync_line_dot_git_with_alternates(
     if let Some(oid) = head_oid {
         let branch_ref = format!("refs/heads/{branch_name}");
         let rp = dot_git_dir.join(&branch_ref);
+        let oid_hex = oid.to_string();
+        let prev_oid = fs::read_to_string(&rp)
+            .ok()
+            .map(|s| s.trim().to_string());
+        let needs_index_sync =
+            prev_oid.as_deref() != Some(oid_hex.as_str()) || !dot_git_dir.join("index").is_file();
         if let Some(p) = rp.parent() {
             fs::create_dir_all(p)?;
         }
-        fs::write(&rp, format!("{oid}\n"))?;
+        fs::write(&rp, format!("{oid_hex}\n"))?;
         fs::write(dot_git_dir.join("HEAD"), format!("ref: {branch_ref}\n"))?;
+        if needs_index_sync {
+            // Populate `.git/index` from the commit tree (zero working-tree I/O) so
+            // `git ls-files` and `git status` reflect the line's tracked files cleanly.
+            let _ = Command::new("git")
+                .arg("--git-dir")
+                .arg(dot_git_dir)
+                .args(["read-tree", &oid_hex])
+                .output();
+        }
     } else {
         fs::write(dot_git_dir.join("HEAD"), format!("ref: refs/heads/{branch_name}\n"))?;
     }

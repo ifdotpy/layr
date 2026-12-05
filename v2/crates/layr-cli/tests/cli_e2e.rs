@@ -880,3 +880,44 @@ fn e2e_git_backed_access_layers_cli_roundtrip_and_partial_clone() {
     let _ = fs::remove_dir_all(&bare_main);
     let _ = fs::remove_dir_all(&bare_acme);
 }
+
+#[test]
+fn e2e_native_line_and_run_expose_dot_git_and_index() {
+    let home = tmp_dir("dotgit-run");
+    assert_ok(&run_layr(&home, None, &["init", "app"]), "init app");
+    let main_dir = home.join("projects/app/lines/main");
+    fs::write(main_dir.join("hello.txt"), "hello world\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&main_dir), &["commit", "-m", "init"]), "commit");
+    let head = assert_ok(&run_layr(&home, Some(&main_dir), &["rev-parse", "@"]), "rev-parse")
+        .trim()
+        .to_string();
+
+    // Native line MUST have a populated `.git/index` so `git ls-files` lists tracked files.
+    let ls_out = Command::new("git")
+        .current_dir(&main_dir)
+        .args(["ls-files"])
+        .output()
+        .unwrap();
+    assert!(ls_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&ls_out.stdout).contains("hello.txt"),
+        "expected hello.txt in native line git ls-files, got: {}",
+        String::from_utf8_lossy(&ls_out.stdout)
+    );
+
+    // Native `layr run @` MUST expose `.git` with matching HEAD and populated `.git/index`.
+    let run_out = assert_ok(
+        &run_layr(
+            &home,
+            Some(&main_dir),
+            &["run", "@", "--", "sh", "-c", "git rev-parse HEAD && git ls-files"],
+        ),
+        "layr run git parity",
+    );
+    assert!(
+        run_out.contains(&head) && run_out.contains("hello.txt"),
+        "expected HEAD {head} and hello.txt inside layr run, got: {run_out}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+}

@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.11](https://github.com/ifdotpy/layr/compare/v2.0.10...v2.0.11) (2026-12-05)
+
+### Bug Fixes
+
+* **git:** populate `.git/index` via `git read-tree` inside `sync_line_dot_git_with_alternates` so `git ls-files` and `git status` reflect tracked files cleanly in native lines
+* **run:** materialize `.git` (with populated `.git/index`) inside native `layr run` workspaces to match FUSE3 `layr run` parity across macOS and Linux
+
 ## [2.0.10](https://github.com/ifdotpy/layr/compare/v2.0.9...v2.0.10) (2026-12-05)
 
 ### Bug Fixes

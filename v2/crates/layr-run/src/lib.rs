@@ -129,6 +129,29 @@ fn run_local(repo: &Repo, commit_oid: &str, spec: &RunSpec) -> Result<RunResult>
     };
     repo.materialize_line_layers(&ephemeral_line)?;
 
+    // Expose a real `.git` control directory (with `.git/index` populated via `read-tree`)
+    // inside native ephemeral run workspaces, matching the FUSE3 `layr run` contract so tools
+    // invoking `git rev-parse`, `git show`, and `git ls-files` work identically on macOS and Linux.
+    if let Ok(head_git_oid) = layr_objects::GitOid::from_hex(commit_oid) {
+        let mut all_main_refs = BTreeMap::new();
+        if let Ok(refs) = repo.list_refs(Some("main"), None) {
+            for r in refs {
+                if let Ok(o) = layr_objects::GitOid::from_hex(&r.target_oid) {
+                    all_main_refs.insert(r.name, o);
+                }
+            }
+        }
+        let _ = layr_core::sync_line_dot_git_with_alternates(
+            &run_root,
+            &run_root.join(".git"),
+            &repo.pool,
+            "main",
+            Some(&head_git_oid),
+            &all_main_refs,
+            &[repo.git_packs_dir()],
+        );
+    }
+
     // Materialize warm caches (native reflink + managed symlink + relocation adapter!)
     let rcfg = repo
         .load_effective_config(Some(&run_root))
