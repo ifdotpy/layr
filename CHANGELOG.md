@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.20](https://github.com/ifdotpy/layr/compare/v2.0.19...v2.0.20) (2026-12-05)
+
+### Bug Fixes
+
+* **cas:** store `pending_from_heads_json` directly inside the `lines` SQLite table in the exact same `IMMEDIATE` CAS transaction as `layer_heads_json` and `refs.target_oid` (eliminating torn JSON marker files, status-vs-CAS races, and losing-writer unlinks), clear it via CAS on `layer_heads_json`, propagate non-`NotFound` tracked-file removal errors in `sync_line_workspace_from_trees`, and preserve local deletions of unchanged tracked files during workspace replay
+
 ## [2.0.19](https://github.com/ifdotpy/layr/compare/v2.0.18...v2.0.19) (2026-12-05)
 
 ### Performance Improvements

@@ -563,6 +563,7 @@ mod tests {
         //    Two threads synchronize on a Barrier and race `update_line_main_head_cas` from
         //    `base_c.oid` to distinct commits `c1.oid` and `c2.oid`. Exactly ONE wins inside the
         //    SQLite IMMEDIATE transaction, and the loser fails with expected & actual OIDs!
+        let base_heads = repo.get_line("main").unwrap().unwrap().layer_heads;
         let mut line_for_c1 = repo.get_line("main").unwrap().unwrap();
         line_for_c1.layer_heads.insert("main".into(), c1.oid.clone());
         let mut line_for_c2 = repo.get_line("main").unwrap().unwrap();
@@ -571,11 +572,23 @@ mod tests {
         let (cas1, cas2) = std::thread::scope(|s| {
             let h1 = s.spawn(|| {
                 cas_barrier.wait();
-                repo.update_line_main_head_cas(&line_for_c1, &base_c.oid, Some(&base_c.oid), &c1.oid)
+                repo.update_line_main_head_cas(
+                    &line_for_c1,
+                    &base_heads,
+                    &base_c.oid,
+                    Some(&base_c.oid),
+                    &c1.oid,
+                )
             });
             let h2 = s.spawn(|| {
                 cas_barrier.wait();
-                repo.update_line_main_head_cas(&line_for_c2, &base_c.oid, Some(&base_c.oid), &c2.oid)
+                repo.update_line_main_head_cas(
+                    &line_for_c2,
+                    &base_heads,
+                    &base_c.oid,
+                    Some(&base_c.oid),
+                    &c2.oid,
+                )
             });
             (h1.join().unwrap(), h2.join().unwrap())
         });
@@ -606,9 +619,18 @@ mod tests {
 
         // Restore main line + ref back to base_c.oid cleanly, then test same-OID retry after
         // failed `read-tree --reset` (checking exit status of every Git command!).
+        let winner_heads = repo.get_line("main").unwrap().unwrap().layer_heads;
         let mut restore_line = repo.get_line("main").unwrap().unwrap();
         restore_line.layer_heads.insert("main".into(), base_c.oid.clone());
-        repo.update_line_main_head_cas(&restore_line, winner_oid, Some(winner_oid), &base_c.oid)
+        repo.update_line_main_head_cas(
+            &restore_line,
+            &winner_heads,
+            winner_oid,
+            Some(winner_oid),
+            &base_c.oid,
+        )
+        .unwrap();
+        repo.clear_workspace_sync_pending("main", &restore_line.layer_heads)
             .unwrap();
         repo.refresh_line_git("main").unwrap();
         fs::write(main_dir.join(".git/index.lock"), "locked").unwrap();

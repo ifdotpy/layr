@@ -661,14 +661,13 @@ pub fn atomic_merge_with_warm_cache_cas(
         }
     }
 
-    // Record durable repair markers for all attached lines BEFORE the atomic SQLite IMMEDIATE CAS
-    // transaction so that if the CAS wins and a subsequent working-tree or `.git` write fails,
-    // the next access to that line repairs the workspace automatically.
-    for (new_line, old_heads) in &attached_updates {
-        repo.mark_workspace_sync_pending(&new_line.name, old_heads)?;
-    }
+    // Atomically commit `refs`, `cache_entries`, `changes`, `lines.layer_heads_json`, AND
+    // `lines.pending_from_heads_json` inside ONE SQLite IMMEDIATE CAS transaction. A losing CAS
+    // rolls back completely (never touching pending repair state); a winning CAS makes the repair
+    // state visible atomically in the same transaction as the new head, eliminating any torn
+    // marker file or status-vs-CAS race.
     let now = now_unix();
-    let db_res = repo.db.write(|tx| {
+    repo.db.write(|tx| {
         match expected_old {
             Some(Some(exp)) => {
                 let cur_oid: Option<String> = {
@@ -755,28 +754,23 @@ pub fn atomic_merge_with_warm_cache_cas(
             "UPDATE changes SET status = 'merged', head_oid = ?1, updated_at = ?2 WHERE id = ?3",
             params![merged_commit.oid, now, change.id],
         )?;
-        for (new_line, _) in &attached_updates {
+        for (new_line, old_heads) in &attached_updates {
             let heads_json = serde_json::to_string(&new_line.layer_heads)?;
+            let old_heads_json = serde_json::to_string(old_heads)?;
             tx.execute(
-                "UPDATE lines SET layer_heads_json = ?1 WHERE name = ?2",
-                params![heads_json, new_line.name],
+                "UPDATE lines SET layer_heads_json = ?1, pending_from_heads_json = ?2 WHERE name = ?3",
+                params![heads_json, old_heads_json, new_line.name],
             )?;
         }
         Ok(())
-    });
-    if let Err(err) = db_res {
-        for (new_line, _) in &attached_updates {
-            let _ = repo.clear_workspace_sync_pending(&new_line.name);
-        }
-        return Err(err);
-    }
+    })?;
 
     // Sync attached working trees and refresh native `.git` (fail-closed) after CAS commit,
-    // clearing each line's repair marker only after both succeed.
+    // clearing each line's pending flag via CAS only after both succeed.
     for (new_line, old_heads) in &attached_updates {
         repo.sync_line_workspace_from_trees(new_line, old_heads)?;
         repo.refresh_line_git(&new_line.name)?;
-        repo.clear_workspace_sync_pending(&new_line.name)?;
+        repo.clear_workspace_sync_pending(&new_line.name, &new_line.layer_heads)?;
         let _ = repo.status(&new_line.name);
     }
     Ok(())

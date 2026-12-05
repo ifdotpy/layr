@@ -1511,8 +1511,13 @@ impl Repo {
             if self.is_managed_cache_symlink(&dst) {
                 continue;
             }
-            // If file is missing on disk or matches `old_files` (clean), transition is safe.
-            if dst.symlink_metadata().is_err() || Self::disk_matches_flat_file(&dst, of) {
+            // If both trees deleted the path (missing on disk + absent in `new_files`) or disk
+            // cleanly matches `old_files`, transition is safe. If `new_files` modifies a file
+            // the user locally deleted on disk, refuse rather than silently recreating it.
+            let missing_on_disk = dst.symlink_metadata().is_err();
+            if (missing_on_disk && !new_files.contains_key(rel))
+                || Self::disk_matches_flat_file(&dst, of)
+            {
                 continue;
             }
             // Also safe if disk already matches the target `new_files` content.
@@ -1567,7 +1572,13 @@ impl Repo {
             }
             let p = root.join(rel);
             if p.symlink_metadata().is_ok() && !self.is_managed_cache_symlink(&p) {
-                let _ = fs::remove_file(&p);
+                if let Err(e) = fs::remove_file(&p) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(e).with_context(|| {
+                            format!("remove deleted tracked file {}", p.display())
+                        });
+                    }
+                }
                 // Prune empty parent directories up to (not including) `root`.
                 let mut cur = p.parent();
                 while let Some(dir) = cur {
@@ -1583,11 +1594,11 @@ impl Repo {
         }
 
         // 2. Write ONLY added or changed tracked files; leave unchanged tracked files untouched
-        //    so unrelated local edits in the working copy are NEVER overwritten!
+        //    so unrelated local edits or local deletions in the working copy are NEVER overwritten!
         for (rel, f) in &new_files {
             let dst = root.join(rel);
             if let Some(of) = old_files.get(rel) {
-                if Self::flat_file_same_content(of, f) && dst.symlink_metadata().is_ok() {
+                if Self::flat_file_same_content(of, f) {
                     continue;
                 }
             }
@@ -1634,62 +1645,50 @@ impl Repo {
         Ok(())
     }
 
-    fn workspace_pending_marker_path(&self, line_name: &str) -> PathBuf {
-        let safe: String = line_name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
-            .collect();
-        self.project_dir
-            .join("meta/workspace-pending")
-            .join(format!("{safe}.json"))
-    }
-
-    /// Record a durable workspace-sync-pending marker before an atomic DB CAS so that if a
-    /// subsequent working-tree or `.git` write fails, the next access to the line automatically
-    /// repairs the workspace to match the committed DB head.
-    pub fn mark_workspace_sync_pending(
+    /// Atomically clear `lines.pending_from_heads_json` ONLY if `layer_heads_json` still matches
+    /// the heads that were just reconciled on disk (so a concurrent CAS winner's pending repair
+    /// marker can never be cleared by an earlier writer).
+    pub fn clear_workspace_sync_pending(
         &self,
         line_name: &str,
-        from_heads: &BTreeMap<String, String>,
+        reconciled_heads: &BTreeMap<String, String>,
     ) -> Result<()> {
-        let marker = self.workspace_pending_marker_path(line_name);
-        if let Some(p) = marker.parent() {
-            fs::create_dir_all(p)?;
-        }
-        fs::write(&marker, serde_json::to_vec(from_heads)?)
-            .with_context(|| format!("write workspace pending marker {}", marker.display()))?;
-        Ok(())
+        let heads_json = serde_json::to_string(reconciled_heads)?;
+        self.db.write(|tx| {
+            tx.execute(
+                "UPDATE lines SET pending_from_heads_json = NULL
+                 WHERE name = ?1 AND layer_heads_json = ?2",
+                params![line_name, heads_json],
+            )?;
+            Ok(())
+        })
     }
 
-    pub fn clear_workspace_sync_pending(&self, line_name: &str) -> Result<()> {
-        let marker = self.workspace_pending_marker_path(line_name);
-        if let Err(e) = fs::remove_file(&marker) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(e).with_context(|| {
-                    format!("remove workspace pending marker {}", marker.display())
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// If a previous atomic DB CAS succeeded but failed while syncing the working tree or `.git`,
-    /// finish reconciling the workspace from the saved pre-CAS heads to the current DB head and
-    /// clear the pending marker.
+    /// If a previous atomic DB CAS committed a new head (`pending_from_heads_json IS NOT NULL`)
+    /// but failed while syncing the working tree or `.git`, finish reconciling the workspace from
+    /// the atomically recorded pre-CAS heads to the current DB head and clear the flag via CAS.
     pub fn repair_pending_workspace(&self, line_name: &str) -> Result<bool> {
-        let marker = self.workspace_pending_marker_path(line_name);
-        if !marker.is_file() {
+        let pending_json: Option<String> = self.db.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT pending_from_heads_json FROM lines WHERE name = ?1",
+            )?;
+            let mut rows = stmt.query(params![line_name])?;
+            if let Some(r) = rows.next()? {
+                Ok(r.get(0)?)
+            } else {
+                Ok(None)
+            }
+        })?;
+        let Some(raw) = pending_json else {
             return Ok(false);
-        }
-        let raw = fs::read(&marker)
-            .with_context(|| format!("read workspace pending marker {}", marker.display()))?;
-        let from_heads: BTreeMap<String, String> = serde_json::from_slice(&raw)
-            .with_context(|| format!("parse workspace pending marker {}", marker.display()))?;
+        };
+        let from_heads: BTreeMap<String, String> = serde_json::from_str(&raw)
+            .with_context(|| format!("parse pending_from_heads_json for line '{line_name}'"))?;
         if let Some(line) = self.get_line(line_name)? {
             self.sync_line_workspace_from_trees(&line, &from_heads)?;
             self.refresh_line_git(line_name)?;
+            self.clear_workspace_sync_pending(line_name, &line.layer_heads)?;
         }
-        self.clear_workspace_sync_pending(line_name)?;
         Ok(true)
     }
 
@@ -1960,8 +1959,8 @@ impl Repo {
         if opts.message.trim().is_empty() {
             bail!("commit message cannot be empty (pass -m <message>)");
         }
-        let mut line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         let st = self.status(line_name)?;
+        let mut line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
 
         let dirty_layers: Vec<String> = match &opts.layer {
             Some(l) => {
@@ -2462,23 +2461,21 @@ impl Repo {
         }
 
         line.layer_heads.insert("main".to_string(), prep.candidate_oid.clone());
-        // Verify working-tree safety BEFORE taking the DB transaction, write a durable repair
-        // marker, execute the atomic SQLite IMMEDIATE CAS BEFORE mutating disk, and clear the
-        // marker only after both workspace sync and `.git` refresh succeed.
+        // Verify working-tree safety BEFORE taking the DB transaction, then atomically commit
+        // the new head together with `pending_from_heads_json = prep.old_heads` inside ONE SQLite
+        // IMMEDIATE CAS transaction. Clear `pending_from_heads_json` via CAS only after both
+        // workspace sync and `.git` refresh succeed.
         self.check_tree_transition_safe(&line, &prep.old_heads, &line.layer_heads)?;
-        self.mark_workspace_sync_pending(&prep.line_name, &prep.old_heads)?;
-        if let Err(err) = self.update_line_main_head_cas(
+        self.update_line_main_head_cas(
             &line,
+            &prep.old_heads,
             expected_old,
             expected_ref_old,
             &prep.candidate_oid,
-        ) {
-            let _ = self.clear_workspace_sync_pending(&prep.line_name);
-            return Err(err);
-        }
+        )?;
         self.sync_line_workspace_from_trees(&line, &prep.old_heads)?;
         self.refresh_line_git(&prep.line_name)?;
-        self.clear_workspace_sync_pending(&prep.line_name)?;
+        self.clear_workspace_sync_pending(&prep.line_name, &line.layer_heads)?;
         let after = self.snapshot_state_json()?;
         self.record_op("merge", &prep.op_summary, &prep.before_snapshot, &after)?;
         Ok(MergeResult {
@@ -2737,12 +2734,14 @@ impl Repo {
     pub(crate) fn update_line_main_head_cas(
         &self,
         line: &LineRecord,
+        old_heads: &BTreeMap<String, String>,
         expected_line_oid: &str,
         expected_ref_oid: Option<&str>,
         new_oid: &str,
     ) -> Result<()> {
         let now = now_unix();
         let ref_name = line.attached_ref.clone().unwrap_or_else(|| format!("refs/heads/{}", line.name));
+        let old_heads_json = serde_json::to_string(old_heads)?;
         self.db.write(|tx| {
             let cur_heads_json: String = tx
                 .query_row(
@@ -2811,8 +2810,8 @@ impl Repo {
             }
 
             tx.execute(
-                "UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]' WHERE name = ?2",
-                params![serde_json::to_string(&line.layer_heads)?, line.name],
+                "UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]', pending_from_heads_json = ?2 WHERE name = ?3",
+                params![serde_json::to_string(&line.layer_heads)?, old_heads_json, line.name],
             )?;
             Ok(())
         })

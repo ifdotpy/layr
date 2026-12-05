@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS lines (
     attached_ref TEXT,
     change_id TEXT NOT NULL,
     dirty_paths_json TEXT NOT NULL DEFAULT '[]',
+    pending_from_heads_json TEXT,
     created_at INTEGER NOT NULL
 );
 
@@ -186,6 +187,14 @@ impl ProjectDb {
             .any(|col| col == "expected_target_oid");
         if !has_expected_target_oid {
             conn.execute("ALTER TABLE changes ADD COLUMN expected_target_oid TEXT", [])?;
+        }
+        let has_pending_from_heads: bool = conn
+            .prepare("PRAGMA table_info(lines)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|col| col == "pending_from_heads_json");
+        if !has_pending_from_heads {
+            conn.execute("ALTER TABLE lines ADD COLUMN pending_from_heads_json TEXT", [])?;
         }
         Ok(())
     }
