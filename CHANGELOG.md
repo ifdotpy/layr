@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.10](https://github.com/ifdotpy/layr/compare/v2.0.9...v2.0.10) (2026-12-05)
+
+### Bug Fixes
+
+* **cli:** fix `layr protect` (no arguments) SQL column name (`checks_json`, not `required_checks_json`) reported in `occam-tech/attar#164`
+
 ## [2.0.9](https://github.com/ifdotpy/layr/compare/v2.0.8...v2.0.9) (2026-12-05)
 
 ### Features

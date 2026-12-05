@@ -658,6 +658,11 @@ fn cli_regression_attar_164_cutover_defects() {
     assert_eq!(mig_check.trim(), "tools/check-fast", "v1 LAYR_ROOT/LAYR_SOCKET prefix must be stripped");
     let mig_prot = assert_ok(&run_layr(&home, Some(&v1app_main), &["config", "get", "protect.main"]), "mig prot");
     assert!(mig_prot.contains("fast"), "v1 protect@uuid must be migrated: {mig_prot}");
+    let list_prot = assert_ok(&run_layr(&home, Some(&v1app_main), &["protect"]), "list protections");
+    assert!(
+        list_prot.contains("refs/heads/main") && list_prot.contains("fast"),
+        "layr protect (no args) must list migrated protections from checks_json: {list_prot}"
+    );
     let mig_cache = assert_ok(&run_layr(&home, Some(&v1app_main), &["config", "get", "cache.target"]), "mig cache");
     assert!(mig_cache.contains("cargo"), "v1 regenerable target must be migrated: {mig_cache}");
     let mig_remotes = assert_ok(&run_layr(&home, Some(&v1app_main), &["remote", "list"]), "mig remotes");

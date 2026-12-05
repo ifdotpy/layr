@@ -628,7 +628,7 @@ pub fn cmd_protect(
     } else {
         let rows: Vec<(String, String, bool)> = repo.db.read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT ref_name, required_checks_json, require_approval FROM protections ORDER BY ref_name",
+                "SELECT ref_name, checks_json, require_approval FROM protections ORDER BY ref_name",
             )?;
             let mapped = stmt.query_map([], |r| {
                 let ra: i64 = r.get(2)?;
