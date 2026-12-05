@@ -83,8 +83,37 @@ pub fn cmd_run(
             }
         }
 
-        // Prepare native host warm caches as ManagedLinks inside the FUSE3 run mount!
+        // Prepare native host `.git` + warm caches as ManagedLinks inside the FUSE3 run mount!
         let mut managed_links = BTreeMap::new();
+        let run_git = repo.project_dir.join("git").join(format!("{run_id}.git"));
+        fs::create_dir_all(&run_git)?;
+        if let Ok(head_git_oid) = layr_objects::GitOid::from_hex(&commit_oid) {
+            let mut all_main_refs = BTreeMap::new();
+            if let Ok(refs) = repo.list_refs(Some("main"), None) {
+                for r in refs {
+                    if let Ok(o) = layr_objects::GitOid::from_hex(&r.target_oid) {
+                        all_main_refs.insert(r.name, o);
+                    }
+                }
+            }
+            let _ = layr_core::sync_line_dot_git_with_alternates(
+                &run_git,
+                &run_git,
+                &repo.pool,
+                "main",
+                Some(&head_git_oid),
+                &all_main_refs,
+                &[repo.git_packs_dir()],
+            );
+            // Populate `.git/index` from the commit tree (zero working-tree I/O) so tools calling
+            // `git ls-files` / `git rev-parse` work identically inside ephemeral FUSE3 runs.
+            let _ = std::process::Command::new("git")
+                .arg("--git-dir")
+                .arg(&run_git)
+                .args(["read-tree", &commit_oid])
+                .output();
+        }
+        managed_links.insert(".git".to_string(), run_git.to_string_lossy().to_string());
         let mut cache_dirs: Vec<(String, layr_core::CacheDecl, PathBuf)> = Vec::new();
         let mut baseline_mtime = now_unix();
         let mut fuse_bump_paths: Vec<String> = Vec::new();
@@ -208,12 +237,17 @@ pub fn cmd_run(
         }
 
         let started = std::time::Instant::now();
+        let mut extra_rw_paths: Vec<PathBuf> = cache_dirs.iter().map(|(_, _, p)| p.clone()).collect();
+        extra_rw_paths.push(run_git.clone());
         let sb_policy = SandboxPolicy {
             enabled: sandbox,
             no_private,
             no_network: no_net,
-            extra_rw_paths: cache_dirs.iter().map(|(_, _, p)| p.clone()).collect(),
-            extra_ro_paths: Vec::new(),
+            extra_rw_paths,
+            extra_ro_paths: vec![
+                repo.pool.git_objects_dir(),
+                repo.git_packs_dir(),
+            ],
             deny_read_paths: vec![repo.project_dir.join("lines")],
         };
         let rest_args: Vec<String> = if command.len() > 1 {
@@ -283,6 +317,7 @@ pub fn cmd_run(
             let _ = host_try_unmount_line(&ctx.home, &repo.project, &run_id);
             let _ = fs::remove_dir_all(&run_mount);
             let _ = fs::remove_dir_all(&run_state);
+            let _ = fs::remove_dir_all(&run_git);
             let _ = fs::remove_dir_all(repo.project_dir.join("caches").join(&run_id));
         }
 

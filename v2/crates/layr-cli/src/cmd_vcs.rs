@@ -505,6 +505,32 @@ pub fn cmd_line_new(
         // Native `.git` directory outside FUSE + ManagedLink inside FUSE (0% VFS overhead for git!)
         let native_git = repo.project_dir.join("git").join(format!("{name}.git"));
         fs::create_dir_all(&native_git)?;
+        if let Some(ref main_oid) = main_head {
+            if let Ok(head_git_oid) = layr_objects::GitOid::from_hex(main_oid) {
+                let mut all_main_refs = BTreeMap::new();
+                if let Ok(refs) = repo.list_refs(Some("main"), None) {
+                    for r in refs {
+                        if let Ok(o) = layr_objects::GitOid::from_hex(&r.target_oid) {
+                            all_main_refs.insert(r.name, o);
+                        }
+                    }
+                }
+                let _ = layr_core::sync_line_dot_git_with_alternates(
+                    &native_git,
+                    &native_git,
+                    &repo.pool,
+                    "main",
+                    Some(&head_git_oid),
+                    &all_main_refs,
+                    &[repo.git_packs_dir()],
+                );
+                let _ = std::process::Command::new("git")
+                    .arg("--git-dir")
+                    .arg(&native_git)
+                    .args(["read-tree", main_oid])
+                    .output();
+            }
+        }
         let mut managed_links = BTreeMap::new();
         managed_links.insert(".git".to_string(), native_git.to_string_lossy().to_string());
 

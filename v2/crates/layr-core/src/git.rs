@@ -99,7 +99,7 @@ pub fn sync_line_dot_git_with_alternates(
     // If dot_git_dir is outside line_dir (e.g. native cache root for LayrFS mount),
     // expose it inside line_dir via a managed symlink.
     let line_dot_git = line_dir.join(".git");
-    if dot_git_dir != line_dot_git {
+    if dot_git_dir != line_dot_git && line_dir != dot_git_dir {
         if line_dot_git.symlink_metadata().is_ok() {
             let meta = fs::symlink_metadata(&line_dot_git)?;
             if meta.file_type().is_symlink() {
