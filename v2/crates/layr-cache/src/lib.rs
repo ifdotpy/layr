@@ -852,4 +852,261 @@ cat "$src" >> "$out"
 
         let _ = fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn action_cache_issue_461_soundness_regressions() {
+        use std::process::Command;
+        let cc_path = Path::new("/usr/bin/cc");
+        if !cc_path.is_file() {
+            return;
+        }
+        let cc = cc_path.to_string_lossy().to_string();
+        let home = tmp_dir("action-cache-461");
+        let repo = Repo::init(&home, "cc461").unwrap();
+        let work = home.join("work");
+        fs::create_dir_all(work.join("first")).unwrap();
+        fs::create_dir_all(work.join("second")).unwrap();
+        fs::create_dir_all(work.join("left")).unwrap();
+        fs::create_dir_all(work.join("right")).unwrap();
+        fs::create_dir_all(work.join("one")).unwrap();
+        fs::create_dir_all(work.join("two")).unwrap();
+        fs::create_dir_all(work.join("a")).unwrap();
+        fs::create_dir_all(work.join("b")).unwrap();
+
+        let link_and_run = |obj: &Path, bin: &Path| -> i32 {
+            let status = Command::new(&cc)
+                .arg(obj)
+                .arg("-o")
+                .arg(bin)
+                .status()
+                .expect("link test obj");
+            assert!(status.success(), "link failed for {}", obj.display());
+            Command::new(bin)
+                .status()
+                .expect("run test bin")
+                .code()
+                .unwrap_or(-1)
+        };
+
+        // Case 3a: newly preferred header earlier in -I search order MUST invalidate cache
+        // AND update the emitted depfile.
+        let main_c = work.join("main.c");
+        write_file_all(
+            &main_c,
+            b"#include <number.h>\nint main(void) { return NUMBER; }\n",
+        );
+        let second_h = work.join("second/number.h");
+        write_file_all(&second_h, b"#define NUMBER 11\n");
+
+        let obj_o = work.join("obj.o");
+        let obj_d = work.join("obj.d");
+        let app_bin = work.join("app");
+        let build_args = vec![
+            cc.clone(),
+            format!("-I{}", work.join("first").display()),
+            format!("-I{}", work.join("second").display()),
+            "-MMD".to_string(),
+            "-MF".to_string(),
+            obj_d.to_string_lossy().to_string(),
+            "-c".to_string(),
+            main_c.to_string_lossy().to_string(),
+            "-o".to_string(),
+            obj_o.to_string_lossy().to_string(),
+        ];
+
+        let r1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &build_args).unwrap();
+        assert!(matches!(r1, ActionExecOutcome::Miss { exit_code: 0, .. }));
+        assert_eq!(link_and_run(&obj_o, &app_bin), 11);
+        assert!(fs::read_to_string(&obj_d).unwrap().contains("second/number.h"));
+
+        // Introduce first/number.h earlier in include search order -> MUST NOT reuse 11!
+        let first_h = work.join("first/number.h");
+        write_file_all(&first_h, b"#define NUMBER 22\n");
+        let r2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &build_args).unwrap();
+        assert!(matches!(r2, ActionExecOutcome::Miss { exit_code: 0, .. }));
+        assert_eq!(link_and_run(&obj_o, &app_bin), 22);
+        let d2 = fs::read_to_string(&obj_d).unwrap();
+        assert!(
+            d2.contains("first/number.h") && !d2.contains("second/number.h"),
+            "expected first/number.h in depfile, got:\n{d2}"
+        );
+
+        // Case 5 (C/C++): same-size header edit with restored mtime MUST still invalidate cache.
+        let orig_mtime = fs::metadata(&first_h).unwrap().modified().unwrap();
+        write_file_all(&first_h, b"#define NUMBER 33\n");
+        let times = fs::FileTimes::new().set_modified(orig_mtime);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&first_h)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+        let r3 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &build_args).unwrap();
+        assert!(matches!(r3, ActionExecOutcome::Miss { exit_code: 0, .. }));
+        assert_eq!(link_and_run(&obj_o, &app_bin), 33);
+
+        // Case 6 (C/C++): different output dirs hit cached .o while emitting exact fresh depfile
+        // with uncorrupted target name (`b/libsample.o`, NOT `a/libsample.o` or `b/libsbmple.o`).
+        let a_o = work.join("a/libsample.o");
+        let a_d = work.join("a/sample.d");
+        let b_o = work.join("b/libsample.o");
+        let b_d = work.join("b/sample.d");
+        let args_a = vec![
+            cc.clone(),
+            format!("-I{}", work.join("first").display()),
+            "-MMD".to_string(),
+            "-MF".to_string(),
+            a_d.to_string_lossy().to_string(),
+            "-c".to_string(),
+            main_c.to_string_lossy().to_string(),
+            "-o".to_string(),
+            a_o.to_string_lossy().to_string(),
+        ];
+        let args_b = vec![
+            cc.clone(),
+            format!("-I{}", work.join("first").display()),
+            "-MMD".to_string(),
+            "-MF".to_string(),
+            b_d.to_string_lossy().to_string(),
+            "-c".to_string(),
+            main_c.to_string_lossy().to_string(),
+            "-o".to_string(),
+            b_o.to_string_lossy().to_string(),
+        ];
+        let ra = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_a).unwrap();
+        assert!(matches!(ra, ActionExecOutcome::Miss { exit_code: 0, .. }));
+        let rb = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_b).unwrap();
+        assert!(
+            matches!(rb, ActionExecOutcome::Hit { .. }),
+            "expected .o hit across output dirs, got {rb:?}"
+        );
+        let bd = fs::read_to_string(&b_d).unwrap();
+        assert!(
+            bd.contains(&format!("{}:", b_o.display())),
+            "depfile target must match b/libsample.o, got:\n{bd}"
+        );
+        assert!(
+            !bd.contains(&a_o.display().to_string()),
+            "depfile leaked producer path a/libsample.o:\n{bd}"
+        );
+
+        // Case 3b: identical header bytes reached via -Ileft vs -Iright produce exact depfile path.
+        write_file_all(&work.join("left/number.h"), b"#define NUMBER 44\n");
+        write_file_all(&work.join("right/number.h"), b"#define NUMBER 44\n");
+        let left_d = work.join("left.d");
+        let right_d = work.join("right.d");
+        let left_o = work.join("left.o");
+        let right_o = work.join("right.o");
+        let rc_left = ActionCache::exec_compiler(
+            &repo.pool,
+            &repo.db,
+            &[
+                cc.clone(),
+                format!("-I{}", work.join("left").display()),
+                "-MMD".to_string(),
+                "-MF".to_string(),
+                left_d.to_string_lossy().to_string(),
+                "-c".to_string(),
+                main_c.to_string_lossy().to_string(),
+                "-o".to_string(),
+                left_o.to_string_lossy().to_string(),
+            ],
+        );
+        assert_eq!(rc_left, 0);
+        let rc_right = ActionCache::exec_compiler(
+            &repo.pool,
+            &repo.db,
+            &[
+                cc.clone(),
+                format!("-I{}", work.join("right").display()),
+                "-MMD".to_string(),
+                "-MF".to_string(),
+                right_d.to_string_lossy().to_string(),
+                "-c".to_string(),
+                main_c.to_string_lossy().to_string(),
+                "-o".to_string(),
+                right_o.to_string_lossy().to_string(),
+            ],
+        );
+        assert_eq!(rc_right, 0);
+        assert!(fs::read_to_string(&left_d).unwrap().contains("left/number.h"));
+        assert!(fs::read_to_string(&right_d).unwrap().contains("right/number.h"));
+
+        // Case 4 (C/C++): `__FILE__` without `#include` MUST NOT collide across source paths.
+        let one_c = work.join("one/sample.c");
+        let two_c = work.join("two/sample.c");
+        let file_src = b"const char *where_am_i(void) { return __FILE__; }\n";
+        write_file_all(&one_c, file_src);
+        write_file_all(&two_c, file_src);
+        let driver_c = work.join("driver.c");
+        write_file_all(
+            &driver_c,
+            b"#include <stdio.h>\nextern const char *where_am_i(void);\nint main(void) { puts(where_am_i()); return 0; }\n",
+        );
+        let sample_o = work.join("sample.o");
+        let r_one = ActionCache::exec_compiler_detailed(
+            &repo.pool,
+            &repo.db,
+            &[
+                cc.clone(),
+                "-c".to_string(),
+                one_c.to_string_lossy().to_string(),
+                "-o".to_string(),
+                sample_o.to_string_lossy().to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(r_one, ActionExecOutcome::Miss { exit_code: 0, .. }));
+        let r_two = ActionCache::exec_compiler_detailed(
+            &repo.pool,
+            &repo.db,
+            &[
+                cc.clone(),
+                "-c".to_string(),
+                two_c.to_string_lossy().to_string(),
+                "-o".to_string(),
+                sample_o.to_string_lossy().to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(
+            matches!(r_two, ActionExecOutcome::Miss { exit_code: 0, .. }),
+            "different source path with __FILE__ must miss cache, got {r_two:?}"
+        );
+        let show_bin = work.join("show_file");
+        let st_link = Command::new(&cc)
+            .arg(&driver_c)
+            .arg(&sample_o)
+            .arg("-o")
+            .arg(&show_bin)
+            .status()
+            .unwrap();
+        assert!(st_link.success());
+        let out_where = Command::new(&show_bin).output().unwrap();
+        let printed = String::from_utf8_lossy(&out_where.stdout);
+        assert!(
+            printed.trim().ends_with("two/sample.c"),
+            "expected two/sample.c from __FILE__, got: {printed:?}"
+        );
+
+        // Wall-clock macro (`__TIME__`) MUST pass through transparently without caching.
+        let time_c = work.join("time.c");
+        let time_o = work.join("time.o");
+        write_file_all(&time_c, b"const char *built(void) { return __TIME__; }\n");
+        let r_time = ActionCache::exec_compiler_detailed(
+            &repo.pool,
+            &repo.db,
+            &[
+                cc.clone(),
+                "-c".to_string(),
+                time_c.to_string_lossy().to_string(),
+                "-o".to_string(),
+                time_o.to_string_lossy().to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(r_time, ActionExecOutcome::Passthrough { exit_code: 0 }));
+
+        let _ = fs::remove_dir_all(&home);
+    }
 }

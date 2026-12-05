@@ -2,23 +2,35 @@
 //!
 //! Strictly scoped to cacheable single-file C/C++ compilations (`clang`, `clang++`, `cc`,
 //! `c++`, `gcc`, `g++` with `-c` and `-o <out>`). Everything else — including linking,
-//! multi-file invocations, and all Rust (`rustc`/`cargo`) commands — passes through
+//! multi-file invocations, assembly, and all Rust (`rustc`/`cargo`) commands — passes through
 //! transparently to the real tool.
+//!
+//! Soundness invariants (cf. `ifdotpy/layr#461`):
+//! - Always invokes the compiler preprocessor (`-E`, preserving line markers) so newly
+//!   preferred headers earlier in `-I` search order are always resolved by the compiler itself.
+//! - Emits the caller's own depfile (`-MD`/`-MMD`/`-MF`/`-MT`/`-MQ`/`-MP`) during `-E` and
+//!   caches only the compiled object `.o` (never rewrites or reuses stale depfiles).
+//! - Keys on the live `--version` output (no persistent or stale compiler-version memo),
+//!   invocation `cwd`, exact source spelling (for `__FILE__` and DWARF debug info),
+//!   codegen-affecting env vars, canonical compiler flags, and preprocessed source bytes.
+//! - Passes through transparently on any preprocessor failure, empty/failed `--version`,
+//!   or non-deterministic `__DATE__`/`__TIME__`/`__TIMESTAMP__` macro usage.
 
 use anyhow::{anyhow, bail, Context, Result};
 use layr_core::{now_unix, ProjectDb};
 use layr_objects::{ObjectId, ObjectPool};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
-const ARTIFACT_MAGIC: &[u8; 4] = b"LCC1";
+const ARTIFACT_MAGIC: &[u8; 4] = b"LCC2";
 const STATS_FILE_NAME: &str = "action_cache_stats.json";
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct PersistedCounters {
@@ -49,6 +61,26 @@ impl ActionExecOutcome {
             Self::Hit { .. } => 0,
             Self::Miss { exit_code, .. } => *exit_code,
             Self::Passthrough { exit_code } => *exit_code,
+        }
+    }
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self(path)
+    }
+
+    fn take(&mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
         }
     }
 }
@@ -90,7 +122,31 @@ impl ActionCache {
             return Ok(ActionExecOutcome::Passthrough { exit_code: code });
         };
 
-        let key = compute_action_key(compiler, &parsed)?;
+        // Never cache sources using wall-clock macros; pass through directly.
+        let raw_source = fs::read(&parsed.input_file)
+            .with_context(|| format!("read input source {}", parsed.input_file.display()))?;
+        if contains_time_macro(&raw_source) {
+            let code = run_passthrough(compiler, compiler_args)?;
+            let _ = bump_counter(db, CounterKind::Passthrough);
+            return Ok(ActionExecOutcome::Passthrough { exit_code: code });
+        }
+
+        // Probe effective compiler version with current env; pass through on failure/empty.
+        let Some(version) = compiler_version_fingerprint(compiler) else {
+            let code = run_passthrough(compiler, compiler_args)?;
+            let _ = bump_counter(db, CounterKind::Passthrough);
+            return Ok(ActionExecOutcome::Passthrough { exit_code: code });
+        };
+
+        // Run the preprocessor to resolve all includes/search-order and emit the caller's depfile.
+        let Some(pp) = run_preprocessor(compiler, &parsed) else {
+            let code = run_passthrough(compiler, compiler_args)?;
+            let _ = bump_counter(db, CounterKind::Passthrough);
+            return Ok(ActionExecOutcome::Passthrough { exit_code: code });
+        };
+        let mut dep_tmp_guard = TempFileGuard::new(pp.dep_tmp_file);
+
+        let key = compute_action_key(&version, &parsed, &pp.stdout)?;
 
         // 1. Lookup in `action_cache` (short WAL read)
         let cached_oid: Option<ObjectId> = db.read(|conn| {
@@ -106,32 +162,29 @@ impl ActionCache {
 
         if let Some(oid) = cached_oid {
             if let Ok(raw) = pool.get_blob(&oid) {
-                if let Ok((obj_bytes, dep_bytes)) = decode_artifact(&raw) {
-                    // Only serve hit if depfile requirement is satisfied
-                    let dep_ok = match (&parsed.dep_file, &dep_bytes) {
-                        (Some(_), Some(_)) => true,
-                        (None, _) => true,
-                        (Some(_), None) => false,
-                    };
-                    if dep_ok {
-                        write_output_file(&parsed.output_file, &obj_bytes)?;
-                        if let (Some(dep_path), Some(dep_data)) = (&parsed.dep_file, &dep_bytes) {
-                            write_output_file(dep_path, dep_data)?;
-                        }
-                        let now = now_unix();
-                        let _ = db.write(|tx| {
-                            tx.execute(
-                                "UPDATE action_cache SET last_used_at = ?1 WHERE key = ?2",
-                                params![now, &key],
-                            )?;
-                            Ok(())
-                        });
-                        let _ = bump_counter(db, CounterKind::Hit);
-                        return Ok(ActionExecOutcome::Hit { key, object_id: oid });
+                if let Ok(obj_bytes) = decode_artifact(&raw) {
+                    write_output_file_atomic(&parsed.output_file, &obj_bytes)?;
+                    if let (Some(dep_dest), Some(dep_tmp)) =
+                        (&parsed.dep_file, dep_tmp_guard.take())
+                    {
+                        commit_temp_file(&dep_tmp, dep_dest)?;
                     }
+                    let now = now_unix();
+                    let _ = db.write(|tx| {
+                        tx.execute(
+                            "UPDATE action_cache SET last_used_at = ?1 WHERE key = ?2",
+                            params![now, &key],
+                        )?;
+                        Ok(())
+                    });
+                    let _ = bump_counter(db, CounterKind::Hit);
+                    return Ok(ActionExecOutcome::Hit { key, object_id: oid });
                 }
             }
         }
+
+        // Drop temp depfile before invoking the real compiler so the compiler writes dep_file itself.
+        drop(dep_tmp_guard);
 
         // 2. Cache miss: invoke the real compiler outside any DB transaction!
         let exit_code = run_passthrough(compiler, compiler_args)?;
@@ -145,15 +198,10 @@ impl ActionCache {
             });
         }
 
-        // 3. Store `.o` (and `.d` if present) in ObjectPool, then record in `action_cache` in a short WAL tx
+        // 3. Store compiled `.o` only (never `.d`) in ObjectPool, then record in `action_cache`.
         let obj_bytes = fs::read(&parsed.output_file)
             .with_context(|| format!("read compiled object {}", parsed.output_file.display()))?;
-        let dep_bytes = match &parsed.dep_file {
-            Some(dp) if dp.is_file() => Some(fs::read(dp)?),
-            _ => None,
-        };
-
-        let payload = encode_artifact(&obj_bytes, dep_bytes.as_deref());
+        let payload = encode_artifact(&obj_bytes);
         let stored_len = payload.len() as u64;
         let oid = pool.put_blob(&payload)?;
 
@@ -210,11 +258,19 @@ impl ActionCache {
 #[derive(Debug)]
 struct ParsedCompile {
     input_file: PathBuf,
+    input_spelling: String,
     output_file: PathBuf,
+    output_spelling: String,
     dep_file: Option<PathBuf>,
+    dep_flags: Vec<String>,
+    dep_target_flags: Vec<String>,
     canonical_args: Vec<String>,
     preprocess_args: Vec<String>,
-    has_dash_include: bool,
+}
+
+struct PreprocessResult {
+    stdout: Vec<u8>,
+    dep_tmp_file: Option<PathBuf>,
 }
 
 fn is_supported_cc_binary(compiler: &str) -> bool {
@@ -237,7 +293,7 @@ fn is_c_cpp_source(path: &Path) -> bool {
     };
     matches!(
         ext,
-        "c" | "cc" | "cpp" | "cxx" | "C" | "m" | "mm" | "i" | "ii" | "s" | "S"
+        "c" | "cc" | "cpp" | "cxx" | "C" | "m" | "mm" | "i" | "ii"
     )
 }
 
@@ -276,12 +332,14 @@ fn parse_cacheable_compile(compiler: &str, args: &[String]) -> Option<ParsedComp
 
     let mut has_c = false;
     let mut output_file: Option<PathBuf> = None;
+    let mut output_spelling: Option<String> = None;
     let mut dep_file: Option<PathBuf> = None;
     let mut has_md = false;
-    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut dep_flags: Vec<String> = Vec::new();
+    let mut dep_target_flags: Vec<String> = Vec::new();
+    let mut inputs: Vec<(PathBuf, String)> = Vec::new();
     let mut canonical_args: Vec<String> = Vec::new();
     let mut preprocess_args: Vec<String> = Vec::new();
-    let mut has_dash_include = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -292,6 +350,8 @@ fn parse_cacheable_compile(compiler: &str, args: &[String]) -> Option<ParsedComp
             "-E" | "-S"
                 | "-M"
                 | "-MM"
+                | "-MV"
+                | "-MJ"
                 | "-save-temps"
                 | "--save-temps"
                 | "--version"
@@ -299,6 +359,7 @@ fn parse_cacheable_compile(compiler: &str, args: &[String]) -> Option<ParsedComp
                 | "-###"
                 | "-"
         ) || a.starts_with("@")
+            || a.starts_with("-Wp,-M")
             || a.starts_with("-fprofile-")
             || a.starts_with("-ftest-coverage")
             || a.starts_with("--coverage")
@@ -314,12 +375,14 @@ fn parse_cacheable_compile(compiler: &str, args: &[String]) -> Option<ParsedComp
         if a == "-o" {
             let next = args.get(i + 1)?;
             output_file = Some(PathBuf::from(next));
+            output_spelling = Some(next.clone());
             i += 2;
             continue;
         }
         if let Some(rest) = a.strip_prefix("-o") {
             if !rest.is_empty() {
                 output_file = Some(PathBuf::from(rest));
+                output_spelling = Some(rest.to_string());
                 i += 1;
                 continue;
             }
@@ -327,42 +390,53 @@ fn parse_cacheable_compile(compiler: &str, args: &[String]) -> Option<ParsedComp
         if a == "-MF" {
             let next = args.get(i + 1)?;
             dep_file = Some(PathBuf::from(next));
-            canonical_args.push("-MF".to_string());
             i += 2;
             continue;
         }
         if let Some(rest) = a.strip_prefix("-MF") {
             if !rest.is_empty() {
                 dep_file = Some(PathBuf::from(rest));
-                canonical_args.push("-MF".to_string());
                 i += 1;
                 continue;
             }
         }
         if a == "-MT" || a == "-MQ" {
             let next = args.get(i + 1)?;
-            canonical_args.push(a.clone());
-            canonical_args.push(next.clone());
+            dep_target_flags.push(a.clone());
+            dep_target_flags.push(next.clone());
             i += 2;
             continue;
         }
+        if let Some(rest) = a.strip_prefix("-MT") {
+            if !rest.is_empty() {
+                dep_target_flags.push("-MT".to_string());
+                dep_target_flags.push(rest.to_string());
+                i += 1;
+                continue;
+            }
+        }
+        if let Some(rest) = a.strip_prefix("-MQ") {
+            if !rest.is_empty() {
+                dep_target_flags.push("-MQ".to_string());
+                dep_target_flags.push(rest.to_string());
+                i += 1;
+                continue;
+            }
+        }
         if a == "-MD" || a == "-MMD" {
             has_md = true;
-            canonical_args.push(a.clone());
+            dep_flags.push(a.clone());
             i += 1;
             continue;
         }
-        if a == "-MP" {
-            canonical_args.push(a.clone());
+        if a == "-MP" || a == "-MG" {
+            dep_flags.push(a.clone());
             i += 1;
             continue;
         }
 
         if flag_takes_separate_arg(a) {
             let next = args.get(i + 1)?;
-            if a == "-include" || a == "-imacros" {
-                has_dash_include = true;
-            }
             canonical_args.push(a.clone());
             canonical_args.push(next.clone());
             preprocess_args.push(a.clone());
@@ -372,9 +446,6 @@ fn parse_cacheable_compile(compiler: &str, args: &[String]) -> Option<ParsedComp
         }
 
         if a.starts_with('-') {
-            if a.starts_with("-include") || a.starts_with("-imacros") {
-                has_dash_include = true;
-            }
             canonical_args.push(a.clone());
             preprocess_args.push(a.clone());
             i += 1;
@@ -382,18 +453,19 @@ fn parse_cacheable_compile(compiler: &str, args: &[String]) -> Option<ParsedComp
         }
 
         // Positional argument: candidate source file
-        inputs.push(PathBuf::from(a));
+        inputs.push((PathBuf::from(a), a.clone()));
         i += 1;
     }
 
     if !has_c || inputs.len() != 1 {
         return None;
     }
-    let input_file = inputs.pop()?;
+    let (input_file, input_spelling) = inputs.pop()?;
     if !is_c_cpp_source(&input_file) || !input_file.is_file() {
         return None;
     }
     let output_file = output_file?;
+    let output_spelling = output_spelling?;
     if dep_file.is_none() && has_md {
         let mut d = output_file.clone();
         d.set_extension("d");
@@ -402,105 +474,147 @@ fn parse_cacheable_compile(compiler: &str, args: &[String]) -> Option<ParsedComp
 
     Some(ParsedCompile {
         input_file,
+        input_spelling,
         output_file,
+        output_spelling,
         dep_file,
+        dep_flags,
+        dep_target_flags,
         canonical_args,
         preprocess_args,
-        has_dash_include,
     })
 }
 
-fn compute_action_key(compiler: &str, parsed: &ParsedCompile) -> Result<String> {
-    let version = compiler_version_fingerprint(compiler);
-    let raw_source = fs::read(&parsed.input_file)
-        .with_context(|| format!("read input source {}", parsed.input_file.display()))?;
+fn contains_time_macro(bytes: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    s.contains("__DATE__") || s.contains("__TIME__") || s.contains("__TIMESTAMP__")
+}
 
-    let needs_preprocess = parsed.has_dash_include
-        || source_contains_include(&raw_source);
+fn run_preprocessor(compiler: &str, parsed: &ParsedCompile) -> Option<PreprocessResult> {
+    let mut cmd = Command::new(compiler);
+    cmd.arg("-E");
+    cmd.args(&parsed.preprocess_args);
 
-    let effective_source: Vec<u8> = if needs_preprocess {
-        match run_preprocessor(compiler, &parsed.preprocess_args, &parsed.input_file) {
-            Some(pp) if !pp.is_empty() => pp,
-            _ => raw_source,
+    let dep_tmp_file = if let Some(dep_dest) = &parsed.dep_file {
+        let parent = dep_dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).ok()?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(
+            ".layr-cc-dep.{}.{}.tmp",
+            std::process::id(),
+            seq
+        ));
+        cmd.args(&parsed.dep_flags);
+        cmd.arg("-MF").arg(&tmp);
+        if parsed.dep_target_flags.is_empty() {
+            cmd.arg("-MQ").arg(&parsed.output_spelling);
+        } else {
+            cmd.args(&parsed.dep_target_flags);
         }
+        Some(tmp)
     } else {
-        raw_source
+        None
     };
 
+    cmd.arg(&parsed.input_file);
+
+    let out = match cmd.output() {
+        Ok(o) => o,
+        Err(_) => {
+            if let Some(tmp) = dep_tmp_file {
+                let _ = fs::remove_file(tmp);
+            }
+            return None;
+        }
+    };
+
+    if !out.status.success() {
+        if let Some(tmp) = dep_tmp_file {
+            let _ = fs::remove_file(tmp);
+        }
+        return None;
+    }
+
+    if let Some(ref tmp) = dep_tmp_file {
+        if !tmp.is_file() {
+            let _ = fs::remove_file(tmp);
+            return None;
+        }
+    }
+
+    Some(PreprocessResult {
+        stdout: out.stdout,
+        dep_tmp_file,
+    })
+}
+
+fn compute_action_key(
+    version: &str,
+    parsed: &ParsedCompile,
+    preprocessed_source: &[u8],
+) -> Result<String> {
+    let cwd = std::env::current_dir().context("resolve cwd for action cache key")?;
+
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"layr-cc-v1\0");
+    hasher.update(b"layr-cc-v2\0");
     hasher.update(version.as_bytes());
+    hasher.update(b"\0cwd=");
+    hasher.update(cwd.to_string_lossy().as_bytes());
+    hasher.update(b"\0src=");
+    hasher.update(parsed.input_spelling.as_bytes());
     hasher.update(b"\0");
+
+    // Hash codegen-affecting environment variables in deterministic order.
+    for var in [
+        "SDKROOT",
+        "DEVELOPER_DIR",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "IPHONEOS_DEPLOYMENT_TARGET",
+        "ZERO_AR_DATE",
+        "SOURCE_DATE_EPOCH",
+        "GCC_EXEC_PREFIX",
+        "COMPILER_PATH",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            hasher.update(b"env:");
+            hasher.update(var.as_bytes());
+            hasher.update(b"=");
+            hasher.update(val.as_bytes());
+            hasher.update(b"\0");
+        }
+    }
+
     for arg in &parsed.canonical_args {
         hasher.update(arg.as_bytes());
         hasher.update(b"\0");
     }
-    if parsed.dep_file.is_some() {
-        hasher.update(b"HAS_DEP=1\0");
-    }
-    hasher.update(&(effective_source.len() as u64).to_le_bytes());
-    hasher.update(&effective_source);
+    hasher.update(&(preprocessed_source.len() as u64).to_le_bytes());
+    hasher.update(preprocessed_source);
 
     Ok(format!("cc:{}", hex::encode(hasher.finalize().as_bytes())))
 }
 
-fn source_contains_include(bytes: &[u8]) -> bool {
-    let Ok(s) = std::str::from_utf8(bytes) else {
-        return true;
-    };
-    s.lines().any(|line| {
-        let t = line.trim_start();
-        if let Some(rest) = t.strip_prefix('#') {
-            let kw = rest.trim_start();
-            kw.starts_with("include") || kw.starts_with("import")
-        } else {
-            false
-        }
-    })
-}
-
-fn run_preprocessor(compiler: &str, preprocess_args: &[String], input_file: &Path) -> Option<Vec<u8>> {
-    let out = Command::new(compiler)
-        .arg("-E")
-        .args(preprocess_args)
-        .arg(input_file)
-        .output()
-        .ok()?;
-    if out.status.success() {
-        Some(out.stdout)
+fn compiler_version_fingerprint(compiler: &str) -> Option<String> {
+    let out = Command::new(compiler).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let combined = if !stdout.trim().is_empty() {
+        stdout.trim().to_string()
+    } else if !stderr.trim().is_empty() {
+        stderr.trim().to_string()
     } else {
-        None
-    }
-}
-
-fn compiler_version_fingerprint(compiler: &str) -> String {
-    let cache_key = compiler_identity_key(compiler);
-    static VERSION_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    let map = VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = map.lock() {
-        if let Some(v) = guard.get(&cache_key) {
-            return v.clone();
-        }
-    }
-
-    let version = match Command::new(compiler).arg("--version").output() {
-        Ok(out) if out.status.success() => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let combined = if !stdout.trim().is_empty() {
-                stdout.trim().to_string()
-            } else {
-                stderr.trim().to_string()
-            };
-            format!("{cache_key}\n{combined}")
-        }
-        _ => cache_key.clone(),
+        return None;
     };
-
-    if let Ok(mut guard) = map.lock() {
-        guard.insert(cache_key, version.clone());
-    }
-    version
+    let identity = compiler_identity_key(compiler);
+    Some(format!("{identity}\n{combined}"))
 }
 
 fn compiler_identity_key(compiler: &str) -> String {
@@ -531,13 +645,40 @@ fn run_passthrough(compiler: &str, args: &[String]) -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
-fn write_output_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
+fn write_output_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("out");
+    let tmp = parent.join(format!(
+        ".{file_name}.layr-cc.{}.{}.tmp",
+        std::process::id(),
+        seq
+    ));
+    fs::write(&tmp, bytes).with_context(|| format!("write temp {}", tmp.display()))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
+    }
+    Ok(())
+}
+
+fn commit_temp_file(tmp: &Path, dest: &Path) -> Result<()> {
+    if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    fs::write(path, bytes).with_context(|| format!("write {}", path.display()))?;
+    if let Err(e) = fs::rename(tmp, dest) {
+        let _ = fs::remove_file(tmp);
+        return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), dest.display()));
+    }
     Ok(())
 }
 
@@ -545,41 +686,26 @@ fn write_output_file(path: &Path, bytes: &[u8]) -> Result<()> {
 // Binary artifact codec & persisted hit/miss counters
 // =============================================================================
 
-fn encode_artifact(obj_bytes: &[u8], dep_bytes: Option<&[u8]>) -> Vec<u8> {
-    let dep_len = dep_bytes.map_or(0usize, |d| d.len());
-    let mut out = Vec::with_capacity(4 + 8 + 1 + 8 + obj_bytes.len() + dep_len);
+fn encode_artifact(obj_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 8 + obj_bytes.len());
     out.extend_from_slice(ARTIFACT_MAGIC);
     out.extend_from_slice(&(obj_bytes.len() as u64).to_le_bytes());
-    out.push(if dep_bytes.is_some() { 1 } else { 0 });
-    out.extend_from_slice(&(dep_len as u64).to_le_bytes());
     out.extend_from_slice(obj_bytes);
-    if let Some(d) = dep_bytes {
-        out.extend_from_slice(d);
-    }
     out
 }
 
-fn decode_artifact(raw: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-    if raw.len() < 21 || &raw[..4] != ARTIFACT_MAGIC {
+fn decode_artifact(raw: &[u8]) -> Result<Vec<u8>> {
+    if raw.len() < 12 || &raw[..4] != ARTIFACT_MAGIC {
         bail!("invalid action cache artifact frame");
     }
     let obj_len = u64::from_le_bytes(raw[4..12].try_into()?) as usize;
-    let has_dep = raw[12] != 0;
-    let dep_len = u64::from_le_bytes(raw[13..21].try_into()?) as usize;
-    let expected = 21usize
+    let expected = 12usize
         .checked_add(obj_len)
-        .and_then(|v| v.checked_add(dep_len))
-        .ok_or_else(|| anyhow!("overflow in action cache artifact lengths"))?;
+        .ok_or_else(|| anyhow!("overflow in action cache artifact length"))?;
     if raw.len() != expected {
         bail!("corrupted action cache artifact size");
     }
-    let obj = raw[21..21 + obj_len].to_vec();
-    let dep = if has_dep {
-        Some(raw[21 + obj_len..].to_vec())
-    } else {
-        None
-    };
-    Ok((obj, dep))
+    Ok(raw[12..].to_vec())
 }
 
 #[derive(Clone, Copy)]
@@ -610,7 +736,8 @@ fn write_counters(db: &ProjectDb, c: &PersistedCounters) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     let bytes = serde_json::to_vec(c)?;
     fs::write(&tmp, bytes)?;
     fs::rename(&tmp, &path)?;
@@ -633,7 +760,8 @@ fn bump_counter(db: &ProjectDb, kind: CounterKind) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     fs::write(&tmp, serde_json::to_vec(&c)?)?;
     fs::rename(&tmp, &path)?;
     Ok(())
