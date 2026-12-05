@@ -24,6 +24,7 @@ use layr_objects::{
     wrap_layer_key, EntryKind, GcReport, GitCommitData, GitObjKind, GitOid, GitTreeEntry,
     LayerKey, ObjectId, ObjectPool, Tree, TreeEntry,
 };
+use rayon::prelude::*;
 use rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -1613,10 +1614,20 @@ impl Repo {
         let root = Path::new(&line.path);
         fs::create_dir_all(root)?;
         let new_files = self.collect_heads_files(&line.layer_heads)?;
-        for (rel, f) in &new_files {
-            let dst = root.join(rel);
-            Self::write_flat_file(&dst, f)?;
+        let mut parents = BTreeSet::new();
+        for rel in new_files.keys() {
+            if let Some(parent) = root.join(rel).parent() {
+                parents.insert(parent.to_path_buf());
+            }
         }
+        for dir in parents {
+            fs::create_dir_all(&dir)?;
+        }
+        let entries: Vec<(&String, &FlatFile)> = new_files.iter().collect();
+        entries.par_iter().try_for_each(|(rel, f)| -> Result<()> {
+            let dst = root.join(rel);
+            Self::write_flat_file(&dst, f)
+        })?;
         Ok(())
     }
 

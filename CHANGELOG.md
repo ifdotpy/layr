@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.21](https://github.com/ifdotpy/layr/compare/v2.0.20...v2.0.21) (2026-12-05)
+
+### Performance Improvements
+
+* **cache,core:** add `LAYR_CACHE_DIRECT_UNPACK=1` to unpack warm caches straight into the line's native cache directory (skipping duplicate `_unpacked` writes and failed `FICLONE` copies on non-reflink filesystems such as ext4), and parallelize `import_git_objects_batch` and `materialize_line_layers` with `rayon`
+
 ## [2.0.20](https://github.com/ifdotpy/layr/compare/v2.0.19...v2.0.20) (2026-12-05)
 
 ### Bug Fixes

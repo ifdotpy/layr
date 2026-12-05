@@ -7,6 +7,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use layr_objects::{GitObjKind, GitOid, ObjectPool};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -563,9 +564,32 @@ pub fn import_git_objects_batch(
 
     let mut reader = BufReader::new(stdout);
     let mut header = String::new();
-    let mut buf = Vec::new();
     let mut imported = Vec::new();
+    let mut batch: Vec<(GitOid, GitObjKind, Vec<u8>)> = Vec::with_capacity(256);
+    let mut batch_bytes: usize = 0;
+    const MAX_BATCH_ITEMS: usize = 256;
+    const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
     let mut parse_err: Option<anyhow::Error> = None;
+
+    let flush_batch = |batch: &mut Vec<(GitOid, GitObjKind, Vec<u8>)>,
+                       batch_bytes: &mut usize,
+                       imported: &mut Vec<GitOid>|
+     -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        batch.par_iter().try_for_each(|(oid, kind, data)| -> Result<()> {
+            let stored = pool.put_git_object(*kind, data)?;
+            if stored != *oid {
+                bail!("canonical Git SHA mismatch on import: git={oid}, layr={stored}");
+            }
+            Ok(())
+        })?;
+        imported.extend(batch.iter().map(|(oid, _, _)| *oid));
+        batch.clear();
+        *batch_bytes = 0;
+        Ok(())
+    };
 
     loop {
         header.clear();
@@ -609,8 +633,8 @@ pub fn import_git_objects_batch(
                 break;
             }
         };
-        buf.resize(size, 0);
-        if let Err(e) = reader.read_exact(&mut buf) {
+        let mut obj_buf = vec![0u8; size];
+        if let Err(e) = reader.read_exact(&mut obj_buf) {
             parse_err =
                 Some(anyhow::Error::from(e).context(format!("read {size} bytes for git object {oid}")));
             break;
@@ -625,20 +649,20 @@ pub fn import_git_objects_batch(
         let Ok(kind) = GitObjKind::from_str(kind_str) else {
             continue;
         };
-        let stored = match pool.put_git_object(kind, &buf) {
-            Ok(s) => s,
-            Err(e) => {
+        batch_bytes = batch_bytes.saturating_add(size);
+        batch.push((oid, kind, obj_buf));
+        if batch.len() >= MAX_BATCH_ITEMS || batch_bytes >= MAX_BATCH_BYTES {
+            if let Err(e) = flush_batch(&mut batch, &mut batch_bytes, &mut imported) {
                 parse_err = Some(e);
                 break;
             }
-        };
-        if stored != oid {
-            parse_err = Some(anyhow!(
-                "canonical Git SHA mismatch on import: git={oid}, layr={stored}"
-            ));
-            break;
         }
-        imported.push(oid);
+    }
+
+    if parse_err.is_none() {
+        if let Err(e) = flush_batch(&mut batch, &mut batch_bytes, &mut imported) {
+            parse_err = Some(e);
+        }
     }
 
     drop(reader);

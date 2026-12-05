@@ -412,6 +412,30 @@ impl CacheManager {
         commit_oid: &str,
         platform: &PlatformKey,
     ) -> Result<MaterializeReport> {
+        Self::materialize_into_line_with_options(
+            repo,
+            line_name,
+            cache_name,
+            cache_decl,
+            commit_oid,
+            platform,
+            direct_unpack_enabled(),
+        )
+    }
+
+    /// Explicit variant of `materialize_into_line_with_platform` with direct-unpack control.
+    /// When `direct_unpack` is true and no `_unpacked/<tree_id>` copy already exists, unpacks
+    /// straight into the line's native cache directory instead of creating an intermediate
+    /// `_unpacked/<tree_id>` copy and copying it again on filesystems without reflink support.
+    pub fn materialize_into_line_with_options(
+        repo: &Repo,
+        line_name: &str,
+        cache_name: &str,
+        cache_decl: &CacheDecl,
+        commit_oid: &str,
+        platform: &PlatformKey,
+        direct_unpack: bool,
+    ) -> Result<MaterializeReport> {
         let line = repo
             .get_line(line_name)?
             .ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
@@ -437,17 +461,28 @@ impl CacheManager {
         let mut diagnostic = None;
 
         if let Some(entry) = warm {
-            // 1. Ensure hot unpacked copy `<project_dir>/caches/_unpacked/<tree_id>` exists
-            let unpacked_dir = ensure_unpacked_tree(repo, &entry.tree_id)?;
+            let existing_unpacked = repo
+                .project_dir
+                .join("caches")
+                .join("_unpacked")
+                .join(entry.tree_id.to_hex());
+            if direct_unpack && !existing_unpacked.is_dir() {
+                // Single-line CI fast path: unpack directly into `native_dir` (atomic rename
+                // from a sibling staging directory) to avoid writing tens of GB twice on ext4.
+                unpack_tree_directly(repo, &entry.tree_id, &native_dir)?;
+            } else {
+                // 1. Ensure hot unpacked copy `<project_dir>/caches/_unpacked/<tree_id>` exists
+                let unpacked_dir = ensure_unpacked_tree(repo, &entry.tree_id)?;
 
-            // 2. Reflink-clone hot unpacked copy into `<project_dir>/caches/<line_name>/<cache_name>`
-            reflink_dir(&unpacked_dir, &native_dir).with_context(|| {
-                format!(
-                    "reflink_dir {} -> {}",
-                    unpacked_dir.display(),
-                    native_dir.display()
-                )
-            })?;
+                // 2. Reflink-clone hot unpacked copy into `<project_dir>/caches/<line_name>/<cache_name>`
+                reflink_dir(&unpacked_dir, &native_dir).with_context(|| {
+                    format!(
+                        "reflink_dir {} -> {}",
+                        unpacked_dir.display(),
+                        native_dir.display()
+                    )
+                })?;
+            }
 
             // 3. Run build-system relocation adapter on the native host directory
             let adapter = adapter_for_name(&cache_decl.adapter);
@@ -937,6 +972,55 @@ fn sanitize_cache_dir_name(name: &str) -> String {
         return "cache".to_string();
     }
     trimmed.replace(['/', '\\'], "__")
+}
+
+fn direct_unpack_enabled() -> bool {
+    std::env::var("LAYR_CACHE_DIRECT_UNPACK")
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn unpack_tree_directly(repo: &Repo, tree_id: &ObjectId, native_dir: &Path) -> Result<()> {
+    let parent = native_dir
+        .parent()
+        .ok_or_else(|| anyhow!("native cache dir has no parent: {}", native_dir.display()))?;
+    fs::create_dir_all(parent)?;
+    let tmp_name = format!(
+        ".tmp-direct-{}-{}-{}",
+        tree_id.short(),
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let tmp_dir = parent.join(tmp_name);
+    if let Err(err) = repo.pool.checkout_cache_tree(tree_id, &tmp_dir) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(err).with_context(|| format!("direct checkout cache tree {tree_id}"));
+    }
+    if native_dir.symlink_metadata().is_ok() {
+        let rm_res = if native_dir.is_dir() && !native_dir.symlink_metadata()?.file_type().is_symlink() {
+            fs::remove_dir_all(native_dir)
+        } else {
+            fs::remove_file(native_dir)
+        };
+        if let Err(err) = rm_res {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(err).with_context(|| format!("remove existing {}", native_dir.display()));
+        }
+    }
+    if let Err(err) = fs::rename(&tmp_dir, native_dir) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(err).with_context(|| format!("publish direct cache dir {}", native_dir.display()));
+    }
+    Ok(())
 }
 
 fn ensure_unpacked_tree(repo: &Repo, tree_id: &ObjectId) -> Result<PathBuf> {

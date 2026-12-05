@@ -1110,4 +1110,75 @@ cat "$src" >> "$out"
 
         let _ = fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn direct_unpack_materializes_and_relocates_without_creating_unpacked_copy() {
+        let home = tmp_dir("direct-unpack");
+        let repo = Repo::init(&home, "rustapp").unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        let main_prefix = main_dir.to_string_lossy().to_string();
+
+        write_file_all(&main_dir.join("src/lib.rs"), b"pub fn direct() -> u32 { 42 }\n");
+        let c1 = repo
+            .commit("main", CommitOptions { message: "init".into(), ..Default::default() })
+            .unwrap()[0]
+            .oid
+            .clone();
+
+        let target_dir = main_dir.join("target");
+        write_file_all(
+            &target_dir.join("debug/deps/libdirect.d"),
+            format!("{main_prefix}/target/debug/deps/libdirect.rlib: {main_prefix}/src/lib.rs\n")
+                .as_bytes(),
+        );
+        write_file_all(&target_dir.join("debug/deps/libdirect.rlib"), b"DIRECT-RLIB");
+
+        let platform = PlatformKey::for_adapter("cargo");
+        let saved = CacheManager::save_cache(&repo, &c1, "target", &target_dir, "cargo", &platform)
+            .unwrap();
+
+        let ci_line = repo.line_new("ci-line", Some(&c1), None).unwrap();
+        let ci_prefix = PathBuf::from(&ci_line.path).to_string_lossy().to_string();
+        let decl = CacheDecl {
+            path: "target".to_string(),
+            adapter: "cargo".to_string(),
+            history: 3,
+            limit_gb: 10,
+        };
+
+        let rep = CacheManager::materialize_into_line_with_options(
+            &repo,
+            "ci-line",
+            "target",
+            &decl,
+            &c1,
+            &platform,
+            true,
+        )
+        .unwrap();
+        assert!(rep.warm_hit);
+        assert!(rep.exact_hit);
+        assert!(!rep.cold_fallback);
+        assert!(
+            !repo
+                .project_dir
+                .join("caches/_unpacked")
+                .join(saved.tree_id.to_hex())
+                .exists(),
+            "direct_unpack must not create caches/_unpacked/<tree_id>"
+        );
+        let dep = fs::read_to_string(
+            PathBuf::from(&ci_line.path).join("target/debug/deps/libdirect.d"),
+        )
+        .unwrap();
+        assert!(dep.contains(&ci_prefix));
+        assert!(!dep.contains(&main_prefix));
+        assert_eq!(
+            fs::read(PathBuf::from(&ci_line.path).join("target/debug/deps/libdirect.rlib"))
+                .unwrap(),
+            b"DIRECT-RLIB"
+        );
+
+        let _ = fs::remove_dir_all(&home);
+    }
 }
