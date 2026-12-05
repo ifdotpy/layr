@@ -1,5 +1,6 @@
 mod cmd_collab;
 mod cmd_net;
+mod cmd_release;
 mod cmd_vcs;
 mod context;
 mod host_vfs;
@@ -202,12 +203,46 @@ enum Cmd {
         #[arg(long)]
         body: String,
     },
-    /// Attach signed release artifacts to a tag
+    /// Attach signed release artifacts to a tag, or publish directly to Layr Cloud (`--public-url`)
     Release {
         tag: String,
         #[arg(long)]
         rev: Option<String>,
+        /// Publish plaintext public release files directly to Layr Cloud (e.g. https://cloud.layr.ws/p/layr)
+        #[arg(long)]
+        public_url: Option<String>,
+        /// Bearer write token file (defaults to $LAYR_GATEWAY_TOKEN_FILE / $LAYR_GATEWAY_TOKEN)
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Optional commit OID to record in public files.json
+        #[arg(long)]
+        state: Option<String>,
+        /// Merge uploaded files into an existing public release's files.json (additive two-phase publish)
+        #[arg(long)]
+        append: bool,
+        /// Skip local repository attachment (for direct public release publishing)
+        #[arg(long)]
+        no_local: bool,
         files: Vec<PathBuf>,
+    },
+    /// Self-update layr from Layr Cloud (or custom release URL) with SHA-256 verification
+    #[command(alias = "self-update", alias = "upgrade")]
+    Update {
+        /// Base project release URL (default: https://cloud.layr.ws/p/layr)
+        #[arg(long, default_value = "https://cloud.layr.ws/p/layr")]
+        source: String,
+        /// Specific release tag (e.g. v2.0.7); defaults to latest
+        #[arg(long)]
+        version: Option<String>,
+        /// Check whether an update is available without installing
+        #[arg(long)]
+        check: bool,
+        /// Reinstall even if already at the target version
+        #[arg(long)]
+        force: bool,
+        /// Target binary path to update (defaults to current executable)
+        #[arg(long)]
+        target: Option<PathBuf>,
     },
     /// Attach a signed screenshot blob to a commit or change
     Screenshot {
@@ -742,7 +777,32 @@ fn run_cli(cli: Cli) -> Result<i32> {
         Cmd::Comment { target_id, target_kind, body } => {
             cmd_collab::cmd_comment(&ctx, target_kind, target_id, body)?
         }
-        Cmd::Release { tag, rev, files } => cmd_collab::cmd_release(&ctx, tag, rev, files)?,
+        Cmd::Release {
+            tag,
+            rev,
+            public_url,
+            token_file,
+            state,
+            append,
+            no_local,
+            files,
+        } => {
+            if !no_local {
+                cmd_collab::cmd_release(&ctx, tag.clone(), rev, files.clone())?;
+            }
+            if let Some(url) = public_url {
+                cmd_release::cmd_release_publish(&ctx, tag, url, token_file, state, append, files)?;
+            } else if no_local {
+                anyhow::bail!("--no-local requires --public-url");
+            }
+        }
+        Cmd::Update {
+            source,
+            version,
+            check,
+            force,
+            target,
+        } => cmd_release::cmd_self_update(&ctx, source, version, check, force, target)?,
         Cmd::Screenshot { target_id, target_kind, file, caption } => {
             cmd_collab::cmd_screenshot(&ctx, target_kind, target_id, file, caption)?
         }

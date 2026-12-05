@@ -49,6 +49,41 @@ if [ ! -f "$LAYR_VFS2_LIB_DIR/liblayr_vfs_fskit.a" ]; then
     (cd "$V2_DIR" && CARGO_TARGET_DIR="$V2_TARGET_DIR" cargo build --release --locked -p layr-vfs-fskit)
 fi
 
+# Content-addressed cache of signed Layr.app: keyed by TEAM_ID, liblayr_vfs_fskit.a, and all
+# tools/layrfs sources. When neither LayrFS nor liblayr_vfs_fskit.a changed, skip the ~25 s
+# Xcode archive/export completely and reuse the verified Developer-ID-signed Layr.app in < 0.5 s.
+APP_CACHE_ROOT="${LAYR_APP_CACHE_DIR:-$HOME/Library/Caches/layr-release/layr-app-cache}"
+APP_CACHE_KEY=$(python3 - "$D" "$LAYR_VFS2_LIB_DIR/liblayr_vfs_fskit.a" "$TEAM_ID" <<'PY'
+import hashlib, os, sys
+root, lib, team = sys.argv[1:4]
+h = hashlib.sha256()
+h.update(f"team:{team}\n".encode())
+with open(lib, "rb") as f:
+    for chunk in iter(lambda: f.read(1 << 20), b""):
+        h.update(chunk)
+for dirpath, dirnames, filenames in os.walk(root):
+    dirnames[:] = sorted(d for d in dirnames if not d.startswith("build") and not d.endswith(".xcodeproj") and d != ".git")
+    for name in sorted(filenames):
+        if name == ".DS_Store":
+            continue
+        full = os.path.join(dirpath, name)
+        rel = os.path.relpath(full, root)
+        h.update(f"file:{rel}\n".encode())
+        with open(full, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+print(h.hexdigest()[:32])
+PY
+)
+CACHED_APP="$APP_CACHE_ROOT/$APP_CACHE_KEY/Layr.app"
+if [ -n "$SKIP_APP_NOTARIZE" ] && [ -d "$CACHED_APP" ] && codesign --verify --deep --strict "$CACHED_APP" >/dev/null 2>&1; then
+    mkdir -p "$OUT/export"
+    ditto "$CACHED_APP" "$OUT/export/Layr.app"
+    APP="$OUT/export/Layr.app"
+    echo "done: $APP (cached $APP_CACHE_KEY)"
+    exit 0
+fi
+
 command -v xcodegen >/dev/null && xcodegen generate >/dev/null
 echo "archive"
 xcodebuild -project LayrFSHost.xcodeproj -scheme LayrFSHost -configuration Release \
@@ -115,5 +150,14 @@ if [ -z "$SKIP_APP_NOTARIZE" ]; then
     shasum -a 256 $ZIP | tee $ZIP.sha256
     echo "done: $ZIP"
 else
+    # Populate the content-addressed signed Layr.app cache atomically (keep newest 3 entries).
+    mkdir -p "$APP_CACHE_ROOT"
+    cache_tmp="$APP_CACHE_ROOT/.tmp-$APP_CACHE_KEY-$$"
+    rm -rf "$cache_tmp"
+    mkdir -p "$cache_tmp"
+    ditto "$APP" "$cache_tmp/Layr.app"
+    rm -rf "$APP_CACHE_ROOT/$APP_CACHE_KEY"
+    mv "$cache_tmp" "$APP_CACHE_ROOT/$APP_CACHE_KEY"
+    ls -1dt "$APP_CACHE_ROOT"/*/ 2>/dev/null | tail -n +4 | while IFS= read -r old; do [ -n "$old" ] && rm -rf "$old"; done || true
     echo "done: $APP"
 fi
