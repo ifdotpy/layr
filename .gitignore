@@ -8,3 +8,6 @@
 
 # Layr v2 workspace build artifacts
 /v2/target
+
+tools/layrfs/build-release/
+tools/layrfs/LayrFSHost.xcodeproj/
