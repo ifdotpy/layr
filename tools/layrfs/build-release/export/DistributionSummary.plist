@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Layr</key>
+	<array>
+		<dict>
+			<key>architectures</key>
+			<array>
+				<string>arm64</string>
+			</array>
+			<key>buildNumber</key>
+			<string>2.0.6</string>
+			<key>certificate</key>
+			<dict>
+				<key>SHA1</key>
+				<string>8EC0F4790C9518DF155358FCFBB45E3BF02B0373</string>
+				<key>dateExpires</key>
+				<string>01/02/2027</string>
+				<key>type</key>
+				<string>Developer ID Application</string>
+			</dict>
+			<key>embeddedBinaries</key>
+			<array>
+				<dict>
+					<key>architectures</key>
+					<array>
+						<string>arm64</string>
+					</array>
+					<key>buildNumber</key>
+					<string>2.0.6</string>
+					<key>certificate</key>
+					<dict>
+						<key>SHA1</key>
+						<string>8EC0F4790C9518DF155358FCFBB45E3BF02B0373</string>
+						<key>dateExpires</key>
+						<string>01/02/2027</string>
+						<key>type</key>
+						<string>Developer ID Application</string>
+					</dict>
+					<key>entitlements</key>
+					<dict>
+						<key>com.apple.application-identifier</key>
+						<string>5Q4QCM2MA2.dev.layr.fshost.fs</string>
+						<key>com.apple.developer.fskit.fsmodule</key>
+						<true/>
+						<key>com.apple.developer.team-identifier</key>
+						<string>5Q4QCM2MA2</string>
+						<key>com.apple.security.app-sandbox</key>
+						<true/>
+						<key>com.apple.security.network.server</key>
+						<true/>
+						<key>com.apple.security.temporary-exception.files.absolute-path.read-write</key>
+						<array>
+							<string>/</string>
+						</array>
+					</dict>
+					<key>name</key>
+					<string>LayrFS.appex</string>
+					<key>profile</key>
+					<dict>
+						<key>UUID</key>
+						<string>174f4c84-2d01-4882-bc4c-4b9fb3d7a8ec</string>
+						<key>dateExpires</key>
+						<string>23/11/2044</string>
+						<key>name</key>
+						<string>Mac Team Direct Provisioning Profile: dev.layr.fshost.fs</string>
+					</dict>
+					<key>team</key>
+					<dict>
+						<key>id</key>
+						<string>5Q4QCM2MA2</string>
+						<key>name</key>
+						<string></string>
+					</dict>
+					<key>versionNumber</key>
+					<string>2.0.6</string>
+				</dict>
+			</array>
+			<key>name</key>
+			<string>Layr.app</string>
+			<key>team</key>
+			<dict>
+				<key>id</key>
+				<string>5Q4QCM2MA2</string>
+				<key>name</key>
+				<string></string>
+			</dict>
+			<key>versionNumber</key>
+			<string>2.0.6</string>
+		</dict>
+	</array>
+</dict>
+</plist>

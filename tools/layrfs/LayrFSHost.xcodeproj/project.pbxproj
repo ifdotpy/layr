@@ -1,0 +1,561 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		06B7CB0942830395C5275B12 /* Updates.swift in Sources */ = {isa = PBXBuildFile; fileRef = 569B3B6CC9791B5972A78F22 /* Updates.swift */; };
+		143182EBACB297E3C98874B8 /* Layr.swift in Sources */ = {isa = PBXBuildFile; fileRef = 404B2E5453171378AC4B5EA2 /* Layr.swift */; };
+		1B16D8C468852047C2422912 /* LayrFileSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82F13E0022DD97B77DE99050 /* LayrFileSystem.swift */; };
+		2178D636B649B138711E19C3 /* LayrFS.appex in Embed ExtensionKit Extensions */ = {isa = PBXBuildFile; fileRef = 5F6EBC1A38D9802F25805C4C /* LayrFS.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		24DF642E528E3CC54EFCDE7E /* MemIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8453FC4560A9ADC28CF40482 /* MemIndex.swift */; };
+		530232C9A2A4EF4052349C74 /* QueueView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C3DFBF1600A7DD9250537BA3 /* QueueView.swift */; };
+		5F7F02740E0D95E7231588E2 /* CachesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14568C6DA543704272F92D1A /* CachesView.swift */; };
+		5FC9EDD7B71C781CC8D3FB3E /* Jobs.swift in Sources */ = {isa = PBXBuildFile; fileRef = 594176D447538C32E3840235 /* Jobs.swift */; };
+		6E5C300931DBE24FECA5ABE4 /* LayrFS2Shim.swift in Sources */ = {isa = PBXBuildFile; fileRef = 253E1DE3C33EA96B64745EF6 /* LayrFS2Shim.swift */; };
+		7A6F7ED911CFDDF239CD210B /* OverviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0B66AEA8F78A3B00C52FBD7 /* OverviewView.swift */; };
+		80495FBD19EE164082EF8278 /* LayrItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA584642D244298D1E3EB80E /* LayrItem.swift */; };
+		853A5D4835EACCD5E57A0BC1 /* JobsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D8DD1AB48F273B042B404186 /* JobsView.swift */; };
+		8C96C6A7A748533FA8CB2DF9 /* OverlayVolume.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00EC66467CA4BBE6A9206BA3 /* OverlayVolume.swift */; };
+		8EA95C048A6003A89C3B2A62 /* Posix.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F568EC6A9215D0FAD69C0AE /* Posix.swift */; };
+		9A0DF9C2C74F6D518608931E /* LinesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB17ACDA886A91450CF6D8CF /* LinesView.swift */; };
+		A71B11BD443FD697B6AAFD45 /* Overlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02E3B6DB7056C5DFEEE438D3 /* Overlay.swift */; };
+		AFB8374A93BD801CACF00F7F /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9891C02EE482C081406D982F /* Models.swift */; };
+		B043A08C31E41428BD163DC9 /* GitPackVolume.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4CBE066E65252C662FF1B82 /* GitPackVolume.swift */; };
+		B0F93D5ED5EDE25CA8B7AB39 /* MachinesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AFD2F37B82E669E54313CAD0 /* MachinesView.swift */; };
+		B23C576415CB02E5B55ADF51 /* LayrFSExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AD6ECF99728BBDFFE6891AB /* LayrFSExtension.swift */; };
+		BFFEC68B04335CF791A8E384 /* LayrVolume.swift in Sources */ = {isa = PBXBuildFile; fileRef = D8E10C52A3EEB1FF4D18EADB /* LayrVolume.swift */; };
+		CDE4A4FA267C76FF2981793A /* Stats.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD957E8CF661DC9656F108D3 /* Stats.swift */; };
+		CE4CC12FB30EBF816AB2C1BE /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28A70B339605A789C3B3DCB3 /* AppModel.swift */; };
+		D15B9EBB6838B9B93FF1964D /* LayrFSHostApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC9955A153645A40BF686ED4 /* LayrFSHostApp.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		DEF732F8C7C0A42F71349CFE /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 16A1C136CEDF95C7D14F72C2 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = D2F0D99E09CDB77EA08EB556;
+			remoteInfo = LayrFS;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		982E50FF4DF8E3C0F0E85DD7 /* Embed ExtensionKit Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "$(EXTENSIONS_FOLDER_PATH)";
+			dstSubfolderSpec = 16;
+			files = (
+				2178D636B649B138711E19C3 /* LayrFS.appex in Embed ExtensionKit Extensions */,
+			);
+			name = "Embed ExtensionKit Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		00EC66467CA4BBE6A9206BA3 /* OverlayVolume.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverlayVolume.swift; sourceTree = "<group>"; };
+		02E3B6DB7056C5DFEEE438D3 /* Overlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Overlay.swift; sourceTree = "<group>"; };
+		0AD6ECF99728BBDFFE6891AB /* LayrFSExtension.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayrFSExtension.swift; sourceTree = "<group>"; };
+		14568C6DA543704272F92D1A /* CachesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CachesView.swift; sourceTree = "<group>"; };
+		253E1DE3C33EA96B64745EF6 /* LayrFS2Shim.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayrFS2Shim.swift; sourceTree = "<group>"; };
+		28A70B339605A789C3B3DCB3 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		404B2E5453171378AC4B5EA2 /* Layr.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Layr.swift; sourceTree = "<group>"; };
+		569B3B6CC9791B5972A78F22 /* Updates.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Updates.swift; sourceTree = "<group>"; };
+		594176D447538C32E3840235 /* Jobs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Jobs.swift; sourceTree = "<group>"; };
+		5F6EBC1A38D9802F25805C4C /* LayrFS.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.extensionkit-extension"; includeInIndex = 0; path = LayrFS.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		6F568EC6A9215D0FAD69C0AE /* Posix.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Posix.swift; sourceTree = "<group>"; };
+		7FB0D4EE7CDD0ABDF717A2BB /* LayrFSHost.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = LayrFSHost.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		82F13E0022DD97B77DE99050 /* LayrFileSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayrFileSystem.swift; sourceTree = "<group>"; };
+		8453FC4560A9ADC28CF40482 /* MemIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemIndex.swift; sourceTree = "<group>"; };
+		9891C02EE482C081406D982F /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		AB17ACDA886A91450CF6D8CF /* LinesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinesView.swift; sourceTree = "<group>"; };
+		AFD2F37B82E669E54313CAD0 /* MachinesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MachinesView.swift; sourceTree = "<group>"; };
+		C3DFBF1600A7DD9250537BA3 /* QueueView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueueView.swift; sourceTree = "<group>"; };
+		D8DD1AB48F273B042B404186 /* JobsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JobsView.swift; sourceTree = "<group>"; };
+		D8E10C52A3EEB1FF4D18EADB /* LayrVolume.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayrVolume.swift; sourceTree = "<group>"; };
+		DC9955A153645A40BF686ED4 /* LayrFSHostApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayrFSHostApp.swift; sourceTree = "<group>"; };
+		DD957E8CF661DC9656F108D3 /* Stats.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Stats.swift; sourceTree = "<group>"; };
+		EA584642D244298D1E3EB80E /* LayrItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayrItem.swift; sourceTree = "<group>"; };
+		F0B66AEA8F78A3B00C52FBD7 /* OverviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverviewView.swift; sourceTree = "<group>"; };
+		F4CBE066E65252C662FF1B82 /* GitPackVolume.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitPackVolume.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		14DA6999E7C828D14FE72D23 /* main */ = {
+			isa = PBXGroup;
+			children = (
+				53354D11841E4F87FD3A7F84 /* v2 */,
+			);
+			name = main;
+			path = ../..;
+			sourceTree = "<group>";
+		};
+		2086E2ADB53AFCCD5C64ED22 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				5F6EBC1A38D9802F25805C4C /* LayrFS.appex */,
+				7FB0D4EE7CDD0ABDF717A2BB /* LayrFSHost.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		2320D903B1093F9645CB8A2A /* LayrFSHost */ = {
+			isa = PBXGroup;
+			children = (
+				28A70B339605A789C3B3DCB3 /* AppModel.swift */,
+				14568C6DA543704272F92D1A /* CachesView.swift */,
+				594176D447538C32E3840235 /* Jobs.swift */,
+				D8DD1AB48F273B042B404186 /* JobsView.swift */,
+				404B2E5453171378AC4B5EA2 /* Layr.swift */,
+				DC9955A153645A40BF686ED4 /* LayrFSHostApp.swift */,
+				AB17ACDA886A91450CF6D8CF /* LinesView.swift */,
+				AFD2F37B82E669E54313CAD0 /* MachinesView.swift */,
+				9891C02EE482C081406D982F /* Models.swift */,
+				F0B66AEA8F78A3B00C52FBD7 /* OverviewView.swift */,
+				C3DFBF1600A7DD9250537BA3 /* QueueView.swift */,
+				569B3B6CC9791B5972A78F22 /* Updates.swift */,
+			);
+			path = LayrFSHost;
+			sourceTree = "<group>";
+		};
+		36AD110CE21E2CD591D419B1 /* swift */ = {
+			isa = PBXGroup;
+			children = (
+				253E1DE3C33EA96B64745EF6 /* LayrFS2Shim.swift */,
+			);
+			path = swift;
+			sourceTree = "<group>";
+		};
+		454D38F2FB992A926C9843FF /* crates */ = {
+			isa = PBXGroup;
+			children = (
+				49CD7946B05E226B80BA61AC /* layr-vfs-fskit */,
+			);
+			path = crates;
+			sourceTree = "<group>";
+		};
+		49CD7946B05E226B80BA61AC /* layr-vfs-fskit */ = {
+			isa = PBXGroup;
+			children = (
+				36AD110CE21E2CD591D419B1 /* swift */,
+			);
+			path = "layr-vfs-fskit";
+			sourceTree = "<group>";
+		};
+		53354D11841E4F87FD3A7F84 /* v2 */ = {
+			isa = PBXGroup;
+			children = (
+				454D38F2FB992A926C9843FF /* crates */,
+			);
+			path = v2;
+			sourceTree = "<group>";
+		};
+		E39A0FD42341A1F25AE38B18 = {
+			isa = PBXGroup;
+			children = (
+				E6EB6E5194646A1BE186FC96 /* LayrFS */,
+				2320D903B1093F9645CB8A2A /* LayrFSHost */,
+				14DA6999E7C828D14FE72D23 /* main */,
+				2086E2ADB53AFCCD5C64ED22 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		E6EB6E5194646A1BE186FC96 /* LayrFS */ = {
+			isa = PBXGroup;
+			children = (
+				F4CBE066E65252C662FF1B82 /* GitPackVolume.swift */,
+				82F13E0022DD97B77DE99050 /* LayrFileSystem.swift */,
+				0AD6ECF99728BBDFFE6891AB /* LayrFSExtension.swift */,
+				EA584642D244298D1E3EB80E /* LayrItem.swift */,
+				D8E10C52A3EEB1FF4D18EADB /* LayrVolume.swift */,
+				8453FC4560A9ADC28CF40482 /* MemIndex.swift */,
+				02E3B6DB7056C5DFEEE438D3 /* Overlay.swift */,
+				00EC66467CA4BBE6A9206BA3 /* OverlayVolume.swift */,
+				6F568EC6A9215D0FAD69C0AE /* Posix.swift */,
+				DD957E8CF661DC9656F108D3 /* Stats.swift */,
+			);
+			path = LayrFS;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		C60DC2CE4830737F203E5EB7 /* LayrFSHost */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 3DC1FE8A128FF78811694EDA /* Build configuration list for PBXNativeTarget "LayrFSHost" */;
+			buildPhases = (
+				6CFCBF62A4101E0677530A68 /* Sources */,
+				982E50FF4DF8E3C0F0E85DD7 /* Embed ExtensionKit Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				E12AF94131BC24FAC3E9B277 /* PBXTargetDependency */,
+			);
+			name = LayrFSHost;
+			packageProductDependencies = (
+			);
+			productName = LayrFSHost;
+			productReference = 7FB0D4EE7CDD0ABDF717A2BB /* LayrFSHost.app */;
+			productType = "com.apple.product-type.application";
+		};
+		D2F0D99E09CDB77EA08EB556 /* LayrFS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 6AED5A452834F98C88D24CD8 /* Build configuration list for PBXNativeTarget "LayrFS" */;
+			buildPhases = (
+				C3E25032F6F85BC01B63D8DF /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = LayrFS;
+			packageProductDependencies = (
+			);
+			productName = LayrFS;
+			productReference = 5F6EBC1A38D9802F25805C4C /* LayrFS.appex */;
+			productType = "com.apple.product-type.extensionkit-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		16A1C136CEDF95C7D14F72C2 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					C60DC2CE4830737F203E5EB7 = {
+						DevelopmentTeam = TEAM_ID;
+						ProvisioningStyle = Automatic;
+					};
+					D2F0D99E09CDB77EA08EB556 = {
+						DevelopmentTeam = TEAM_ID;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 394717D2C84F9EDC770F1248 /* Build configuration list for PBXProject "LayrFSHost" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = E39A0FD42341A1F25AE38B18;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 2086E2ADB53AFCCD5C64ED22 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				C60DC2CE4830737F203E5EB7 /* LayrFSHost */,
+				D2F0D99E09CDB77EA08EB556 /* LayrFS */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		6CFCBF62A4101E0677530A68 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CE4CC12FB30EBF816AB2C1BE /* AppModel.swift in Sources */,
+				5F7F02740E0D95E7231588E2 /* CachesView.swift in Sources */,
+				5FC9EDD7B71C781CC8D3FB3E /* Jobs.swift in Sources */,
+				853A5D4835EACCD5E57A0BC1 /* JobsView.swift in Sources */,
+				143182EBACB297E3C98874B8 /* Layr.swift in Sources */,
+				D15B9EBB6838B9B93FF1964D /* LayrFSHostApp.swift in Sources */,
+				9A0DF9C2C74F6D518608931E /* LinesView.swift in Sources */,
+				B0F93D5ED5EDE25CA8B7AB39 /* MachinesView.swift in Sources */,
+				AFB8374A93BD801CACF00F7F /* Models.swift in Sources */,
+				7A6F7ED911CFDDF239CD210B /* OverviewView.swift in Sources */,
+				530232C9A2A4EF4052349C74 /* QueueView.swift in Sources */,
+				06B7CB0942830395C5275B12 /* Updates.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C3E25032F6F85BC01B63D8DF /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B043A08C31E41428BD163DC9 /* GitPackVolume.swift in Sources */,
+				6E5C300931DBE24FECA5ABE4 /* LayrFS2Shim.swift in Sources */,
+				B23C576415CB02E5B55ADF51 /* LayrFSExtension.swift in Sources */,
+				1B16D8C468852047C2422912 /* LayrFileSystem.swift in Sources */,
+				80495FBD19EE164082EF8278 /* LayrItem.swift in Sources */,
+				BFFEC68B04335CF791A8E384 /* LayrVolume.swift in Sources */,
+				24DF642E528E3CC54EFCDE7E /* MemIndex.swift in Sources */,
+				A71B11BD443FD697B6AAFD45 /* Overlay.swift in Sources */,
+				8C96C6A7A748533FA8CB2DF9 /* OverlayVolume.swift in Sources */,
+				8EA95C048A6003A89C3B2A62 /* Posix.swift in Sources */,
+				CDE4A4FA267C76FF2981793A /* Stats.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		E12AF94131BC24FAC3E9B277 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = D2F0D99E09CDB77EA08EB556 /* LayrFS */;
+			targetProxy = DEF732F8C7C0A42F71349CFE /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		017A02E1E1FB2ED63678266C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = LayrFS/LayrFS.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_APP_SANDBOX = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = "$(inherited) $(PROJECT_DIR)/../../v2/crates/layr-vfs-fskit/include";
+				INFOPLIST_FILE = LayrFS/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks";
+				LIBRARY_SEARCH_PATHS = "$(inherited) $(LAYR_VFS2_LIB_DIR)";
+				OTHER_LDFLAGS = "$(inherited) -llayr_vfs_fskit -lz -lc++ -liconv";
+				PRODUCT_BUNDLE_IDENTIFIER = dev.layr.fshost.fs;
+				PRODUCT_NAME = LayrFS;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "../../v2/crates/layr-vfs-fskit/include/layr_vfs_fskit.h";
+			};
+			name = Release;
+		};
+		06A27CFEFAEE0487546EBA6A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_APP_SANDBOX = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = Layr;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.layr.fshost;
+				PRODUCT_NAME = Layr;
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+		06C24FB88163978BA894234F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_APP_SANDBOX = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = Layr;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.layr.fshost;
+				PRODUCT_NAME = Layr;
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		5FB8C3D664AD42AD5FF90AA7 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = LayrFS/LayrFS.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_APP_SANDBOX = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = "$(inherited) $(PROJECT_DIR)/../../v2/crates/layr-vfs-fskit/include";
+				INFOPLIST_FILE = LayrFS/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks";
+				LIBRARY_SEARCH_PATHS = "$(inherited) $(LAYR_VFS2_LIB_DIR)";
+				OTHER_LDFLAGS = "$(inherited) -llayr_vfs_fskit -lz -lc++ -liconv";
+				PRODUCT_BUNDLE_IDENTIFIER = dev.layr.fshost.fs;
+				PRODUCT_NAME = LayrFS;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "../../v2/crates/layr-vfs-fskit/include/layr_vfs_fskit.h";
+			};
+			name = Debug;
+		};
+		B6964CBC9428DED4197BD9CD /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = TEAM_ID;
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				LAYR_VFS2_LIB_DIR = "$(PROJECT_DIR)/../../v2/target/release";
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
+				MARKETING_VERSION = 0.2;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		ED14DB0376052EB8BADEFCF9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = TEAM_ID;
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				LAYR_VFS2_LIB_DIR = "$(PROJECT_DIR)/../../v2/target/release";
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
+				MARKETING_VERSION = 0.2;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		394717D2C84F9EDC770F1248 /* Build configuration list for PBXProject "LayrFSHost" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B6964CBC9428DED4197BD9CD /* Debug */,
+				ED14DB0376052EB8BADEFCF9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		3DC1FE8A128FF78811694EDA /* Build configuration list for PBXNativeTarget "LayrFSHost" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				06C24FB88163978BA894234F /* Debug */,
+				06A27CFEFAEE0487546EBA6A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		6AED5A452834F98C88D24CD8 /* Build configuration list for PBXNativeTarget "LayrFS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				5FB8C3D664AD42AD5FF90AA7 /* Debug */,
+				017A02E1E1FB2ED63678266C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 16A1C136CEDF95C7D14F72C2 /* Project object */;
+}

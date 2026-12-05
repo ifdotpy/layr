@@ -49,29 +49,42 @@ if [ ! -f "$LAYR_VFS2_LIB_DIR/liblayr_vfs_fskit.a" ]; then
     (cd "$V2_DIR" && CARGO_TARGET_DIR="$V2_TARGET_DIR" cargo build --release --locked -p layr-vfs-fskit)
 fi
 
-# Content-addressed cache of signed Layr.app: keyed by TEAM_ID, liblayr_vfs_fskit.a, and all
-# tools/layrfs sources. When neither LayrFS nor liblayr_vfs_fskit.a changed, skip the ~25 s
-# Xcode archive/export completely and reuse the verified Developer-ID-signed Layr.app in < 0.5 s.
+# Content-addressed cache of signed Layr.app: keyed by TEAM_ID, rust-toolchain.toml, and all
+# LayrFS / FSKit / VFS source trees (excluding release.sh & build artifacts). Reusing the
+# verified Developer-ID-signed Layr.app when FSKit sources are unchanged cuts ~25 s to < 0.5 s.
 APP_CACHE_ROOT="${LAYR_APP_CACHE_DIR:-$HOME/Library/Caches/layr-release/layr-app-cache}"
-APP_CACHE_KEY=$(python3 - "$D" "$LAYR_VFS2_LIB_DIR/liblayr_vfs_fskit.a" "$TEAM_ID" <<'PY'
-import hashlib, os, sys
-root, lib, team = sys.argv[1:4]
+APP_CACHE_KEY=$(python3 - "$D" "$V2_DIR" "$TEAM_ID" <<'PY'
+import hashlib, os, re, sys
+layrfs_dir, v2_dir, team = sys.argv[1:4]
 h = hashlib.sha256()
 h.update(f"team:{team}\n".encode())
-with open(lib, "rb") as f:
-    for chunk in iter(lambda: f.read(1 << 20), b""):
-        h.update(chunk)
-for dirpath, dirnames, filenames in os.walk(root):
-    dirnames[:] = sorted(d for d in dirnames if not d.startswith("build") and not d.endswith(".xcodeproj") and d != ".git")
-    for name in sorted(filenames):
-        if name == ".DS_Store":
-            continue
-        full = os.path.join(dirpath, name)
-        rel = os.path.relpath(full, root)
-        h.update(f"file:{rel}\n".encode())
-        with open(full, "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                h.update(chunk)
+
+def hash_tree(root, label, skip_files=()):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("build") and not d.endswith(".xcodeproj") and d not in (".git", "target"))
+        for name in sorted(filenames):
+            if name == ".DS_Store" or name in skip_files:
+                continue
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root)
+            h.update(f"{label}:{rel}\n".encode())
+            with open(full, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+
+hash_tree(layrfs_dir, "layrfs", skip_files=("release.sh",))
+for crate in ("layr-vfs-fskit", "layr-vfs-core", "layr-objects"):
+    hash_tree(os.path.join(v2_dir, "crates", crate), crate)
+toolchain = os.path.join(v2_dir, "..", "rust-toolchain.toml")
+if os.path.isfile(toolchain):
+    h.update(b"rust-toolchain.toml\n")
+    h.update(open(toolchain, "rb").read())
+v2_toml = os.path.join(v2_dir, "Cargo.toml")
+if os.path.isfile(v2_toml):
+    # Ignore workspace patch version bumps so CLI-only releases hit the signed Layr.app cache.
+    txt = re.sub(r'^version = "[^"]+"$', 'version = "<masked>"', open(v2_toml).read(), flags=re.M)
+    h.update(b"v2/Cargo.toml\n")
+    h.update(txt.encode())
 print(h.hexdigest()[:32])
 PY
 )

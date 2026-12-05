@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.7](https://github.com/ifdotpy/layr/compare/v2.0.6...v2.0.7) (2026-12-05)
+
+### Features
+
+* **cli:** add `layr update` / `layr self-update` with SHA-256 verification and atomic swap
+* **release:** add direct HTTP/2 `layr release --public-url [--append]` publishing without layr-v1 or duplicate `.age` uploads
+
+### Performance Improvements
+
+* **release:** set `debug = 0, strip = "symbols"` in release profile, run 3 parallel target dirs, add deterministic signed `Layr.app` content-hash cache, and decouple CLI tarball publish from Apple `.pkg` notarization
+
 ## [2.0.0](https://github.com/ifdotpy/layr/releases/tag/v2.0.0) (2026-12-04)
 
 ### Features

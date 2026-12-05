@@ -1,0 +1,4 @@
+2026-12-05 14:23:34.573 xcodebuild[46018:230341805] [MT] IDEDistribution: -[IDEDistributionLogging _createLoggingBundleAtPath:]: Created bundle at path "/var/folders/dy/ffh0cf6913dc2wcch0ph8jk80000gn/T/LayrFSHost_2026-12-05_14-23-34.569.xcdistributionlogs".
+Exported LayrFSHost to: /Users/igor/.layr/projects/layr/lines/main/tools/layrfs/build-release/export
+** EXPORT SUCCEEDED **
+
