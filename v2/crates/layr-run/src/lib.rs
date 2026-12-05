@@ -159,7 +159,12 @@ fn run_local(repo: &Repo, commit_oid: &str, spec: &RunSpec) -> Result<RunResult>
     let mut materialized_caches: Vec<(String, layr_core::CacheDecl, PathBuf)> = Vec::new();
     for (cname, decl) in &rcfg.caches {
         // Temporarily register line in DB? No — use cache native root directly to keep runs zero-pollution!
-        let native_dir = repo.project_dir.join("caches").join(&run_id).join(cname);
+        let native_dir = layr_cache::cache_native_dir(
+            &repo.project_dir,
+            &run_id,
+            cname,
+            &decl.path,
+        );
         fs::create_dir_all(&native_dir)?;
         let platform = PlatformKey::for_adapter(&decl.adapter);
         if let Some(warm) = CacheManager::find_warm_cache(repo, commit_oid, cname, &platform)? {

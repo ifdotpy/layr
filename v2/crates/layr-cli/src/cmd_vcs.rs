@@ -589,8 +589,12 @@ pub fn cmd_line_new(
                             .ok_or(())
                         {
                             for (cname, decl) in &rcfg.caches {
-                                let native_cache =
-                                    repo.project_dir.join("caches").join(&name).join(cname);
+                                let native_cache = layr_cache::cache_native_dir(
+                                    &repo.project_dir,
+                                    &name,
+                                    cname,
+                                    &decl.path,
+                                );
                                 fs::create_dir_all(&native_cache)?;
                                 let plat = layr_cache::PlatformKey::for_adapter(&decl.adapter);
                                 if let Ok(Some(warm)) =

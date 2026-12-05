@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.12](https://github.com/ifdotpy/layr/compare/v2.0.11...v2.0.12) (2026-12-05)
+
+### Bug Fixes
+
+* **cache:** preserve the leaf directory name of `decl.path` under `<project>/caches/<scope>/<cname>/<leaf>` (e.g. `.../npm_react_host/node_modules`) so Node.js CommonJS `realpath()` module resolution finds sibling packages through managed cache symlinks
+
 ## [2.0.11](https://github.com/ifdotpy/layr/compare/v2.0.10...v2.0.11) (2026-12-05)
 
 ### Bug Fixes

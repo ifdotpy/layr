@@ -178,6 +178,28 @@ pub struct CacheStats {
 /// High-level manager for Layr v2 build caches (ADR-0006).
 pub struct CacheManager;
 
+/// Compute the native directory for a cache declaration so its leaf directory name
+/// matches the basename of `decl_path` (e.g. `.../caches/<scope>/<cname>/node_modules`).
+/// Preserving the leaf name is critical for tools like Node.js CJS module resolution,
+/// which resolves symlinks via `realpath()` and walks up looking for `node_modules/`.
+pub fn cache_native_dir(
+    project_dir: &Path,
+    scope: &str,
+    cache_name: &str,
+    decl_path: &str,
+) -> PathBuf {
+    let safe_name = sanitize_cache_dir_name(cache_name);
+    let leaf = Path::new(decl_path.trim_end_matches('/'))
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..");
+    let base = project_dir.join("caches").join(scope).join(&safe_name);
+    match leaf {
+        Some(l) if l != safe_name => base.join(l),
+        _ => base,
+    }
+}
+
 impl CacheManager {
     /// Ingest `src_dir` as a content-addressed cache tree in `repo.pool` and record
     /// the entry in `meta.sqlite` `cache_entries` inside a short WAL transaction.
@@ -396,8 +418,7 @@ impl CacheManager {
         let line_root = PathBuf::from(&line.path);
         fs::create_dir_all(&line_root)?;
 
-        let safe_name = sanitize_cache_dir_name(cache_name);
-        let native_dir = repo.project_dir.join("caches").join(line_name).join(&safe_name);
+        let native_dir = cache_native_dir(&repo.project_dir, line_name, cache_name, &cache_decl.path);
         let symlink_path = line_root.join(&cache_decl.path);
 
         // Look up exact or ancestor warm cache (trying `cache_name`, then `cache_decl.path` if distinct)
@@ -521,8 +542,18 @@ impl CacheManager {
         cache_name: &str,
         adapter: &str,
     ) -> Result<SweepReport> {
-        let safe_name = sanitize_cache_dir_name(cache_name);
-        let native_dir = repo.project_dir.join("caches").join(line_name).join(safe_name);
+        Self::sweep_line_cache_path(repo, line_name, cache_name, cache_name, adapter)
+    }
+
+    /// Run a cache adapter's `sweep()` for a specific declared cache path.
+    pub fn sweep_line_cache_path(
+        repo: &Repo,
+        line_name: &str,
+        cache_name: &str,
+        decl_path: &str,
+        adapter: &str,
+    ) -> Result<SweepReport> {
+        let native_dir = cache_native_dir(&repo.project_dir, line_name, cache_name, decl_path);
         if !native_dir.is_dir() {
             return Ok(SweepReport::default());
         }

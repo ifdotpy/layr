@@ -919,5 +919,26 @@ fn e2e_native_line_and_run_expose_dot_git_and_index() {
         "expected HEAD {head} and hello.txt inside layr run, got: {run_out}"
     );
 
+    // Declared npm cache symlink MUST preserve the leaf basename (`node_modules`) so
+    // Node.js CJS `realpath()` + `require()` resolution finds sibling packages!
+    fs::write(
+        main_dir.join("layr.toml"),
+        "[caches.npm_react_host]\npath = \"app/node_modules\"\nadapter = \"npm\"\nhistory = 2\nlimit_gb = 1\n",
+    )
+    .unwrap();
+    assert_ok(&run_layr(&home, Some(&main_dir), &["commit", "-m", "add npm cache"]), "commit layr.toml");
+    let link_out = assert_ok(
+        &run_layr(
+            &home,
+            Some(&main_dir),
+            &["run", "@", "--", "sh", "-c", "readlink app/node_modules"],
+        ),
+        "layr run npm cache leaf name",
+    );
+    assert!(
+        link_out.trim().ends_with("/npm_react_host/node_modules"),
+        "expected managed npm cache symlink to end in /npm_react_host/node_modules, got: {link_out}"
+    );
+
     let _ = fs::remove_dir_all(&home);
 }

@@ -128,7 +128,12 @@ pub fn cmd_run(
                         .and_then(|s| toml::from_str::<RepoConfig>(s).ok())
                     {
                         for (cname, decl) in &rcfg.caches {
-                            let native_dir = repo.project_dir.join("caches").join(&run_id).join(cname);
+                            let native_dir = layr_cache::cache_native_dir(
+                                &repo.project_dir,
+                                &run_id,
+                                cname,
+                                &decl.path,
+                            );
                             fs::create_dir_all(&native_dir)?;
                             let plat = PlatformKey::for_adapter(&decl.adapter);
                             if let Ok(Some(warm)) =
@@ -748,7 +753,13 @@ pub fn cmd_cache_sweep(ctx: &CliCtx, name: Option<String>) -> Result<()> {
                 continue;
             }
         }
-        let rep = CacheManager::sweep_line_cache(&repo, &line_name, cname, &decl.adapter)?;
+        let rep = CacheManager::sweep_line_cache_path(
+            &repo,
+            &line_name,
+            cname,
+            &decl.path,
+            &decl.adapter,
+        )?;
         println!(
             "Swept '{cname}': removed {} files, freed {:.2} MiB",
             rep.removed_files,

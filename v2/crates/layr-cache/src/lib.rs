@@ -20,8 +20,9 @@ pub use adapters::{
 };
 pub use retest::{RetestLookup, TestCache, TestResultRecord, TestStatus};
 pub use store::{
-    diff_commit_changed_paths, sync_workspace_source_mtimes, CacheEntryRecord, CacheManager,
-    CacheStats, CleanReport, EvictReport, MaterializeReport, PlatformKey, SourceMtimeSyncReport,
+    cache_native_dir, diff_commit_changed_paths, sync_workspace_source_mtimes, CacheEntryRecord,
+    CacheManager, CacheStats, CleanReport, EvictReport, MaterializeReport, PlatformKey,
+    SourceMtimeSyncReport,
 };
 
 #[cfg(test)]
