@@ -14,13 +14,14 @@ pub mod store;
 
 pub use action_cache::{ActionCache, ActionCacheStats, ActionExecOutcome};
 pub use adapters::{
-    adapter_for_name, CacheAdapter, CacheOriginMeta, CargoAdapter, NinjaAdapter, NodeAdapter,
-    NoopAdapter, RelocateContext, RelocateReport, SweepReport, CACHE_META_FILE,
+    adapter_for_name, clamp_baseline_mtime, CacheAdapter, CacheOriginMeta, CargoAdapter,
+    NinjaAdapter, NodeAdapter, NoopAdapter, RelocateContext, RelocateReport, SweepReport,
+    CACHE_META_FILE,
 };
 pub use retest::{RetestLookup, TestCache, TestResultRecord, TestStatus};
 pub use store::{
-    CacheEntryRecord, CacheManager, CacheStats, CleanReport, EvictReport, MaterializeReport,
-    PlatformKey,
+    diff_commit_changed_paths, sync_workspace_source_mtimes, CacheEntryRecord, CacheManager,
+    CacheStats, CleanReport, EvictReport, MaterializeReport, PlatformKey, SourceMtimeSyncReport,
 };
 
 #[cfg(test)]
@@ -712,5 +713,143 @@ cat "$src" >> "$out"
 
         let p_explicit = PlatformKey::current("custom-tc-1");
         assert_eq!(p_explicit.toolchain, "custom-tc-1");
+    }
+
+    #[test]
+    fn warm_cargo_cache_never_false_fresh_on_broken_syntax_and_stays_fresh_on_unchanged() {
+        use std::process::Command;
+
+        let home = tmp_dir("cargo-soundness");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main_dir = PathBuf::from(&repo.get_line("main").unwrap().unwrap().path);
+
+        write_file_all(
+            &main_dir.join("Cargo.toml"),
+            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_file_all(
+            &main_dir.join("src/lib.rs"),
+            b"pub fn f() -> u32 { 42 }\n",
+        );
+        write_file_all(
+            &main_dir.join("layr.toml"),
+            b"[caches.target]\npath = \"target\"\nadapter = \"cargo\"\n",
+        );
+        let c1 = repo
+            .commit(
+                "main",
+                CommitOptions {
+                    message: "c1 valid".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()[0]
+            .oid
+            .clone();
+
+        // Build c1 with CARGO_INCREMENTAL=1 and save warm cache
+        let out1 = Command::new("cargo")
+            .args(["check"])
+            .env("CARGO_INCREMENTAL", "1")
+            .current_dir(&main_dir)
+            .output()
+            .expect("cargo check c1");
+        assert!(
+            out1.status.success(),
+            "c1 cargo check failed: {}",
+            String::from_utf8_lossy(&out1.stderr)
+        );
+        let plat = PlatformKey::for_adapter("cargo");
+        CacheManager::save_cache(&repo, &c1, "target", &main_dir.join("target"), "cargo", &plat)
+            .unwrap();
+
+        // Commit c2 with BROKEN_SYNTAX (no sleep needed — must be sound even within the same second!)
+        write_file_all(
+            &main_dir.join("src/lib.rs"),
+            b"pub fn f() -> u32 { BROKEN_SYNTAX }\n",
+        );
+        let c2 = repo
+            .commit(
+                "main",
+                CommitOptions {
+                    message: "c2 broken".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()[0]
+            .oid
+            .clone();
+
+        let decl = CacheDecl {
+            path: "target".to_string(),
+            adapter: "cargo".to_string(),
+            history: 4,
+            limit_gb: 5,
+        };
+
+        // 1. New line at c2 inherits warm cache from c1: `cargo check` MUST FAIL on BROKEN_SYNTAX!
+        let pr_line = repo.line_new("pr-broken", Some(&c2), None).unwrap();
+        let rep_c2 =
+            CacheManager::materialize_into_line_with_platform(&repo, "pr-broken", "target", &decl, &c2, &plat)
+                .unwrap();
+        assert!(rep_c2.warm_hit && !rep_c2.exact_hit && !rep_c2.cold_fallback);
+
+        let out_c2 = Command::new("cargo")
+            .args(["check", "-v"])
+            .env("CARGO_INCREMENTAL", "1")
+            .current_dir(&pr_line.path)
+            .output()
+            .expect("cargo check c2");
+        let stderr_c2 = String::from_utf8_lossy(&out_c2.stderr);
+        assert!(
+            !out_c2.status.success(),
+            "SOUNDNESS BUG: cargo check returned Fresh/success on BROKEN_SYNTAX!\n{stderr_c2}"
+        );
+        assert!(
+            stderr_c2.contains("BROKEN_SYNTAX"),
+            "expected BROKEN_SYNTAX compile error, got:\n{stderr_c2}"
+        );
+
+        // 2. New line at c1 (exact warm hit): `cargo check` MUST be Fresh without recompiling!
+        let exact_line = repo.line_new("pr-fresh", Some(&c1), None).unwrap();
+        let rep_c1 =
+            CacheManager::materialize_into_line_with_platform(&repo, "pr-fresh", "target", &decl, &c1, &plat)
+                .unwrap();
+        assert!(rep_c1.warm_hit && rep_c1.exact_hit && !rep_c1.cold_fallback);
+
+        let out_c1 = Command::new("cargo")
+            .args(["check", "-v"])
+            .env("CARGO_INCREMENTAL", "1")
+            .current_dir(&exact_line.path)
+            .output()
+            .expect("cargo check c1 exact");
+        let stderr_c1 = String::from_utf8_lossy(&out_c1.stderr);
+        assert!(out_c1.status.success(), "c1 exact check failed:\n{stderr_c1}");
+        assert!(
+            stderr_c1.contains("Fresh demo"),
+            "expected warm Fresh hit on unchanged c1, got:\n{stderr_c1}"
+        );
+
+        // 3. Uncommitted dirty edit on exact_line (same byte length!): `cargo check` MUST recompile and fail!
+        write_file_all(
+            &PathBuf::from(&exact_line.path).join("src/lib.rs"),
+            b"pub fn f() -> u32 { ?? }\n",
+        );
+        // Re-running materialize_into_line even AFTER an uncommitted same-length edit must still fail!
+        let _ =
+            CacheManager::materialize_into_line_with_platform(&repo, "pr-fresh", "target", &decl, &c1, &plat)
+                .unwrap();
+        let out_dirty = Command::new("cargo")
+            .args(["check"])
+            .env("CARGO_INCREMENTAL", "1")
+            .current_dir(&exact_line.path)
+            .output()
+            .expect("cargo check dirty");
+        assert!(
+            !out_dirty.status.success(),
+            "SOUNDNESS BUG: cargo check returned Fresh on uncommitted dirty edit!"
+        );
+
+        let _ = fs::remove_dir_all(&home);
     }
 }

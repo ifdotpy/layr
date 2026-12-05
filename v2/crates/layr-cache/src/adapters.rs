@@ -111,10 +111,31 @@ pub fn adapter_for_name(name: &str) -> Box<dyn CacheAdapter> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CargoAdapter;
 
+/// Clamp a cache's recorded baseline timestamp so it is never in the future relative
+/// to the local clock (at least 2 seconds in the past). This guarantees that newly
+/// checked-out or modified source files (`mtime >= effective_baseline + 2`) are always
+/// strictly newer than every `invoked.timestamp` / artifact in the cache even under
+/// same-second checkouts or cross-pod CI clock skew.
+pub fn clamp_baseline_mtime(recorded_baseline: i64) -> i64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let safe_cap = now.saturating_sub(2).max(1);
+    if recorded_baseline > 0 {
+        recorded_baseline.min(safe_cap)
+    } else {
+        safe_cap
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CargoFileKind {
     DepInfo,
     FingerprintJson,
+    RootOutput,
+    Timestamp,
+    Artifact,
 }
 
 impl CacheAdapter for CargoAdapter {
@@ -141,11 +162,11 @@ impl CacheAdapter for CargoAdapter {
         };
 
         let mut work: Vec<(PathBuf, CargoFileKind)> = Vec::new();
-        collect_cargo_metadata_files(&ctx.cache_dir, false, &mut work)?;
+        collect_cargo_metadata_files(&ctx.cache_dir, false, false, &mut work)?;
 
         let rewritten = AtomicUsize::new(0);
         let checked = AtomicUsize::new(0);
-        let baseline = ctx.baseline_mtime;
+        let baseline = clamp_baseline_mtime(ctx.baseline_mtime);
 
         work.par_iter().try_for_each(|(path, kind)| -> Result<()> {
             checked.fetch_add(1, Ordering::Relaxed);
@@ -160,6 +181,7 @@ impl CacheAdapter for CargoAdapter {
                     if changed {
                         rewritten.fetch_add(1, Ordering::Relaxed);
                     }
+                    clamp_file_mtime_to_baseline(path, baseline, true)?;
                 }
                 CargoFileKind::FingerprintJson => {
                     let changed = relocate_fingerprint_json(
@@ -171,6 +193,27 @@ impl CacheAdapter for CargoAdapter {
                     if changed {
                         rewritten.fetch_add(1, Ordering::Relaxed);
                     }
+                    clamp_file_mtime_to_baseline(path, baseline, true)?;
+                }
+                CargoFileKind::RootOutput => {
+                    let changed = relocate_plain_path_file(
+                        path,
+                        if need_rewrite { old_prefix.as_deref() } else { None },
+                        &new_prefix,
+                        baseline,
+                    )?;
+                    if changed {
+                        rewritten.fetch_add(1, Ordering::Relaxed);
+                    }
+                    clamp_file_mtime_to_baseline(path, baseline, true)?;
+                }
+                CargoFileKind::Timestamp => {
+                    // Always pin `invoked.timestamp` and fingerprint markers to `baseline`
+                    // so Cargo never treats a newer/changed source file as `Fresh`.
+                    clamp_file_mtime_to_baseline(path, baseline, true)?;
+                }
+                CargoFileKind::Artifact => {
+                    clamp_file_mtime_to_baseline(path, baseline, false)?;
                 }
             }
             Ok(())
@@ -182,10 +225,11 @@ impl CacheAdapter for CargoAdapter {
                 notes.push(format!("relocated cargo metadata {old} -> {new_prefix}"));
             }
         }
+        notes.push(format!("clamped cargo cache timestamps to <= {baseline}"));
         Ok(RelocateReport {
             rewritten_files: rewritten.load(Ordering::Relaxed),
             checked_files: checked.load(Ordering::Relaxed),
-            baseline_mtime: Some(ctx.baseline_mtime),
+            baseline_mtime: Some(baseline),
             notes,
         })
     }
@@ -208,6 +252,7 @@ impl CacheAdapter for CargoAdapter {
 fn collect_cargo_metadata_files(
     dir: &Path,
     in_fingerprint: bool,
+    in_run: bool,
     out: &mut Vec<(PathBuf, CargoFileKind)>,
 ) -> Result<()> {
     for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
@@ -222,8 +267,10 @@ fn collect_cargo_metadata_files(
             continue;
         }
         if ft.is_dir() {
-            let child_in_fp = in_fingerprint || fname == ".fingerprint";
-            collect_cargo_metadata_files(&path, child_in_fp, out)?;
+            // Support both classic Cargo `.fingerprint/` and Cargo 1.100 `build/<crate>/<hash>/fingerprint/`
+            let child_in_fp = in_fingerprint || fname == ".fingerprint" || fname == "fingerprint";
+            let child_in_run = in_run || fname == "run";
+            collect_cargo_metadata_files(&path, child_in_fp, child_in_run, out)?;
         } else if ft.is_file() {
             if path.extension().and_then(|e| e.to_str()) == Some("d") {
                 out.push((path, CargoFileKind::DepInfo));
@@ -231,8 +278,58 @@ fn collect_cargo_metadata_files(
                 && path.extension().and_then(|e| e.to_str()) == Some("json")
             {
                 out.push((path, CargoFileKind::FingerprintJson));
+            } else if in_run && fname == "root-output" {
+                out.push((path, CargoFileKind::RootOutput));
+            } else if in_fingerprint || fname == "invoked.timestamp" {
+                out.push((path, CargoFileKind::Timestamp));
+            } else {
+                out.push((path, CargoFileKind::Artifact));
             }
         }
+    }
+    Ok(())
+}
+
+fn relocate_plain_path_file(
+    path: &Path,
+    old_prefix: Option<&str>,
+    new_prefix: &str,
+    baseline_mtime: i64,
+) -> Result<bool> {
+    let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    let orig_mtime = meta.modified().ok();
+    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(false);
+    };
+    let Some(old) = old_prefix else {
+        return Ok(false);
+    };
+    if !text.contains(old) {
+        return Ok(false);
+    }
+    let updated = text.replace(old, new_prefix);
+    fs::write(path, updated.as_bytes()).with_context(|| format!("write {}", path.display()))?;
+    set_clean_mtime(path, orig_mtime, baseline_mtime)?;
+    Ok(true)
+}
+
+fn clamp_file_mtime_to_baseline(path: &Path, baseline_mtime: i64, force: bool) -> Result<()> {
+    if baseline_mtime <= 0 {
+        return Ok(());
+    }
+    let target = UNIX_EPOCH + Duration::from_secs(baseline_mtime as u64);
+    if !force {
+        if let Ok(meta) = fs::metadata(path) {
+            if let Ok(cur) = meta.modified() {
+                if cur <= target {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(target);
     }
     Ok(())
 }
@@ -715,13 +812,21 @@ impl CacheAdapter for NinjaAdapter {
             verify_ninja_deps(&deps_path, old_prefix.as_deref(), &new_prefix)?;
         }
 
+        let effective_baseline = clamp_baseline_mtime(ctx.baseline_mtime);
+        for marker in [".ninja_log", ".ninja_deps", "build.ninja"] {
+            let p = ctx.cache_dir.join(marker);
+            if p.is_file() {
+                let _ = clamp_file_mtime_to_baseline(&p, effective_baseline, false);
+            }
+        }
+
         Ok(RelocateReport {
             rewritten_files: 0,
             checked_files: checked,
-            baseline_mtime: Some(ctx.baseline_mtime),
+            baseline_mtime: Some(effective_baseline),
             notes: vec![format!(
                 "ninja build graph verified relative (0 foreign abs paths; baseline_mtime={})",
-                ctx.baseline_mtime
+                effective_baseline
             )],
         })
     }

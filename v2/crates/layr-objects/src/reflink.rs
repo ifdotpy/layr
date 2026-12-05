@@ -2,13 +2,15 @@
 //! graceful copy fallback). Host filesystems are NEVER a storage format (ADR-0002).
 
 use anyhow::{Context, Result};
+use rayon::prelude::*;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 /// Clone a single file using OS copy-on-write reflink when available, falling back to copy.
+/// Preserves permissions and modification time (`mtime`) across all platforms/filesystems.
 pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
@@ -46,6 +48,9 @@ pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {
             if rc == 0 {
                 if let Ok(meta) = s.metadata() {
                     let _ = fs::set_permissions(dst, meta.permissions());
+                    if let Ok(mtime) = meta.modified() {
+                        let _ = d.set_modified(mtime);
+                    }
                 }
                 return Ok(());
             }
@@ -54,7 +59,15 @@ pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {
         }
     }
 
+    let src_meta = fs::metadata(src).ok();
     fs::copy(src, dst).with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
+    if let Some(meta) = src_meta {
+        if let Ok(mtime) = meta.modified() {
+            if let Ok(f) = fs::OpenOptions::new().write(true).open(dst) {
+                let _ = f.set_modified(mtime);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -95,6 +108,25 @@ pub fn reflink_dir(src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut dirs_to_chmod: Vec<(PathBuf, fs::Permissions)> = Vec::new();
+    collect_dir_copy_plan(src, dst, &mut files, &mut dirs_to_chmod)?;
+    files
+        .par_iter()
+        .try_for_each(|(sp, dp)| reflink_file(sp, dp))?;
+    #[cfg(unix)]
+    for (dp, perms) in dirs_to_chmod {
+        let _ = fs::set_permissions(&dp, fs::Permissions::from_mode(perms.mode()));
+    }
+    Ok(())
+}
+
+fn collect_dir_copy_plan(
+    src: &Path,
+    dst: &Path,
+    files: &mut Vec<(PathBuf, PathBuf)>,
+    dirs_to_chmod: &mut Vec<(PathBuf, fs::Permissions)>,
+) -> Result<()> {
     fs::create_dir_all(dst)?;
     let src_meta = fs::symlink_metadata(src)?;
     for entry in fs::read_dir(src)? {
@@ -107,14 +139,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
             #[cfg(unix)]
             std::os::unix::fs::symlink(&target, &dp)?;
         } else if ft.is_dir() {
-            copy_dir_recursive(&sp, &dp)?;
+            collect_dir_copy_plan(&sp, &dp, files, dirs_to_chmod)?;
         } else if ft.is_file() {
-            reflink_file(&sp, &dp)?;
+            files.push((sp, dp));
         }
     }
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(src_meta.permissions().mode()));
-    }
+    dirs_to_chmod.push((dst.to_path_buf(), src_meta.permissions()));
     Ok(())
 }

@@ -2,6 +2,7 @@ use crate::crypto::LayerKey;
 use crate::git_codec::{decode_loose_git, encode_loose_git, GitObjKind};
 use crate::id::{GitOid, ObjectId};
 use anyhow::{anyhow, bail, Context, Result};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -341,116 +342,236 @@ impl ObjectPool {
     }
 
     /// Store a directory tree (e.g. a build `Cache` directory) content-addressed into `blobs/`.
+    ///
+    /// Uses a two-phase parallel pipeline (`rayon`): walks directory structure first,
+    /// then reads, FastCDC-chunks, BLAKE3-hashes, and zstd-compresses all regular files
+    /// across all CPU cores before encoding deterministic bottom-up `Tree` objects.
     pub fn ingest_dir_as_cache_tree(&self, dir: &Path) -> Result<(ObjectId, u64)> {
-        let mut tree = Tree::default();
-        let mut total_bytes = 0u64;
-        for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().to_string();
-            let path = entry.path();
-            let meta = fs::symlink_metadata(&path)?;
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            #[cfg(unix)]
-            let mode = meta.permissions().mode() & 0o7777;
-            #[cfg(not(unix))]
-            let mode = 0o644;
+        struct PendingFile {
+            path: PathBuf,
+            name: String,
+            mode: u32,
+            mtime: i64,
+        }
+        struct PendingDir {
+            name: String,
+            mode: u32,
+            mtime: i64,
+            symlinks: Vec<TreeEntry>,
+            files: Vec<usize>, // indices into flat `all_files`
+            subdirs: Vec<PendingDir>,
+        }
 
-            if meta.file_type().is_symlink() {
-                let target = fs::read_link(&path)?.to_string_lossy().to_string();
-                tree.entries.insert(
-                    name.clone(),
-                    TreeEntry {
-                        name,
+        fn scan_dir(dir: &Path, name: String, mode: u32, mtime: i64, all_files: &mut Vec<PendingFile>) -> Result<PendingDir> {
+            let mut node = PendingDir {
+                name,
+                mode,
+                mtime,
+                symlinks: Vec::new(),
+                files: Vec::new(),
+                subdirs: Vec::new(),
+            };
+            for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
+                let entry = entry?;
+                let ename = entry.file_name().to_string_lossy().to_string();
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path)?;
+                let emtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                #[cfg(unix)]
+                let emode = meta.permissions().mode() & 0o7777;
+                #[cfg(not(unix))]
+                let emode = 0o644;
+
+                if meta.file_type().is_symlink() {
+                    let target = fs::read_link(&path)?.to_string_lossy().to_string();
+                    node.symlinks.push(TreeEntry {
+                        name: ename,
                         kind: EntryKind::Symlink,
                         mode: 0o120000,
                         size: target.len() as u64,
-                        mtime,
+                        mtime: emtime,
                         git_oid: None,
                         object_id: None,
                         symlink_target: Some(target),
-                    },
-                );
-            } else if meta.is_dir() {
-                let (sub_id, sub_bytes) = self.ingest_dir_as_cache_tree(&path)?;
-                total_bytes += sub_bytes;
-                tree.entries.insert(
-                    name.clone(),
-                    TreeEntry {
-                        name,
-                        kind: EntryKind::Dir,
-                        mode: mode | 0o040000,
-                        size: 0,
-                        mtime,
-                        git_oid: None,
-                        object_id: Some(sub_id),
-                        symlink_target: None,
-                    },
-                );
-            } else if meta.is_file() {
-                let bytes = fs::read(&path)?;
+                    });
+                } else if meta.is_dir() {
+                    let child = scan_dir(&path, ename, emode | 0o040000, emtime, all_files)?;
+                    node.subdirs.push(child);
+                } else if meta.is_file() {
+                    let idx = all_files.len();
+                    all_files.push(PendingFile {
+                        path,
+                        name: ename,
+                        mode: emode,
+                        mtime: emtime,
+                    });
+                    node.files.push(idx);
+                }
+            }
+            Ok(node)
+        }
+
+        let mut all_files = Vec::new();
+        let root_node = scan_dir(dir, String::new(), 0o040755, 0, &mut all_files)?;
+
+        // Phase 2: parallel file read + FastCDC chunking + zstd compression + atomic blob store
+        let file_results: Vec<(ObjectId, u64)> = all_files
+            .par_iter()
+            .map(|pf| -> Result<(ObjectId, u64)> {
+                let bytes = fs::read(&pf.path)
+                    .with_context(|| format!("read {}", pf.path.display()))?;
                 let len = bytes.len() as u64;
-                total_bytes += len;
                 let oid = self.put_blob(&bytes)?;
-                let kind = if mode & 0o111 != 0 { EntryKind::Executable } else { EntryKind::File };
+                Ok((oid, len))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        // Phase 3: deterministic bottom-up Tree encoding
+        fn build_tree(
+            pool: &ObjectPool,
+            node: &PendingDir,
+            all_files: &[PendingFile],
+            file_results: &[(ObjectId, u64)],
+        ) -> Result<(ObjectId, u64)> {
+            let mut tree = Tree::default();
+            let mut total_bytes = 0u64;
+
+            for sym in &node.symlinks {
+                tree.entries.insert(sym.name.clone(), sym.clone());
+            }
+            for &idx in &node.files {
+                let pf = &all_files[idx];
+                let (oid, len) = file_results[idx];
+                total_bytes += len;
+                let kind = if pf.mode & 0o111 != 0 {
+                    EntryKind::Executable
+                } else {
+                    EntryKind::File
+                };
                 tree.entries.insert(
-                    name.clone(),
+                    pf.name.clone(),
                     TreeEntry {
-                        name,
+                        name: pf.name.clone(),
                         kind,
-                        mode,
+                        mode: pf.mode,
                         size: len,
-                        mtime,
+                        mtime: pf.mtime,
                         git_oid: None,
                         object_id: Some(oid),
                         symlink_target: None,
                     },
                 );
             }
+            let sub_results: Vec<(String, u32, i64, ObjectId, u64)> = node
+                .subdirs
+                .par_iter()
+                .map(|sub| -> Result<(String, u32, i64, ObjectId, u64)> {
+                    let (sub_id, sub_bytes) = build_tree(pool, sub, all_files, file_results)?;
+                    Ok((sub.name.clone(), sub.mode, sub.mtime, sub_id, sub_bytes))
+                })
+                .collect::<Result<Vec<_>>>()?;
+
+            for (sname, smode, smtime, sub_id, sub_bytes) in sub_results {
+                total_bytes += sub_bytes;
+                tree.entries.insert(
+                    sname.clone(),
+                    TreeEntry {
+                        name: sname,
+                        kind: EntryKind::Dir,
+                        mode: smode,
+                        size: 0,
+                        mtime: smtime,
+                        git_oid: None,
+                        object_id: Some(sub_id),
+                        symlink_target: None,
+                    },
+                );
+            }
+
+            let encoded = tree.encode()?;
+            let tree_id = pool.put_blob(&encoded)?;
+            Ok((tree_id, total_bytes))
         }
-        let encoded = tree.encode()?;
-        let tree_id = self.put_blob(&encoded)?;
-        Ok((tree_id, total_bytes))
+
+        build_tree(self, &root_node, &all_files, &file_results)
     }
 
-    /// Materialize a stored cache tree onto a native host directory.
+    /// Materialize a stored cache tree onto a native host directory in parallel (`rayon`),
+    /// restoring permissions AND recorded `mtime` on every file (required for Cargo/Ninja
+    /// incremental build soundness).
     pub fn checkout_cache_tree(&self, tree_id: &ObjectId, dst: &Path) -> Result<()> {
-        fs::create_dir_all(dst)?;
-        let tree = Tree::decode(&self.get_blob(tree_id)?)?;
-        for entry in tree.entries.values() {
-            let p = dst.join(&entry.name);
-            match entry.kind {
-                EntryKind::Dir => {
-                    if let Some(sub) = entry.object_id {
-                        self.checkout_cache_tree(&sub, &p)?;
-                    }
-                }
-                EntryKind::Symlink => {
-                    if let Some(target) = &entry.symlink_target {
-                        if p.symlink_metadata().is_ok() {
-                            let _ = fs::remove_file(&p);
+        struct CheckoutFile {
+            path: PathBuf,
+            oid: ObjectId,
+            mode: u32,
+            mtime: i64,
+        }
+
+        fn collect_checkout_plan(
+            pool: &ObjectPool,
+            tree_id: &ObjectId,
+            dst: &Path,
+            files: &mut Vec<CheckoutFile>,
+        ) -> Result<()> {
+            fs::create_dir_all(dst)?;
+            let tree = Tree::decode(&pool.get_blob(tree_id)?)?;
+            for entry in tree.entries.values() {
+                let p = dst.join(&entry.name);
+                match entry.kind {
+                    EntryKind::Dir => {
+                        if let Some(sub) = entry.object_id {
+                            collect_checkout_plan(pool, &sub, &p, files)?;
                         }
-                        #[cfg(unix)]
-                        std::os::unix::fs::symlink(target, &p)?;
                     }
-                }
-                EntryKind::File | EntryKind::Executable | EntryKind::Conflict => {
-                    if let Some(oid) = entry.object_id {
-                        let bytes = self.get_blob(&oid)?;
-                        fs::write(&p, &bytes)?;
-                        #[cfg(unix)]
-                        {
-                            let perm = if entry.mode != 0 { entry.mode & 0o777 } else { 0o644 };
-                            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(perm));
+                    EntryKind::Symlink => {
+                        if let Some(target) = &entry.symlink_target {
+                            if p.symlink_metadata().is_ok() {
+                                let _ = fs::remove_file(&p);
+                            }
+                            #[cfg(unix)]
+                            std::os::unix::fs::symlink(target, &p)?;
+                        }
+                    }
+                    EntryKind::File | EntryKind::Executable | EntryKind::Conflict => {
+                        if let Some(oid) = entry.object_id {
+                            files.push(CheckoutFile {
+                                path: p,
+                                oid,
+                                mode: entry.mode,
+                                mtime: entry.mtime,
+                            });
                         }
                     }
                 }
             }
+            Ok(())
         }
+
+        let mut files = Vec::new();
+        collect_checkout_plan(self, tree_id, dst, &mut files)?;
+
+        files.par_iter().try_for_each(|cf| -> Result<()> {
+            let bytes = self.get_blob(&cf.oid)?;
+            let mut f = fs::File::create(&cf.path)
+                .with_context(|| format!("create {}", cf.path.display()))?;
+            f.write_all(&bytes)
+                .with_context(|| format!("write {}", cf.path.display()))?;
+            #[cfg(unix)]
+            {
+                let perm = if cf.mode != 0 { cf.mode & 0o777 } else { 0o644 };
+                let _ = f.set_permissions(fs::Permissions::from_mode(perm));
+            }
+            if cf.mtime > 0 {
+                let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(cf.mtime as u64));
+            }
+            Ok(())
+        })?;
+
         Ok(())
     }
 

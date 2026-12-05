@@ -2,20 +2,25 @@
 //! materialization with managed symlinks, and unified LRU eviction (ADR-0006).
 
 use crate::adapters::{
-    adapter_for_name, dir_disk_usage, CacheOriginMeta, NodeAdapter, RelocateContext,
-    RelocateReport, SweepReport, CACHE_META_FILE,
+    adapter_for_name, clamp_baseline_mtime, dir_disk_usage, CacheOriginMeta, NodeAdapter,
+    RelocateContext, RelocateReport, SweepReport, CACHE_META_FILE,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use layr_core::{now_unix, CacheDecl, Repo, RepoConfig};
-use layr_objects::{reflink_dir, EntryKind, ObjectId, Tree, TreeEntry};
+use layr_objects::{
+    decode_git_tree, git_hash, reflink_dir, EntryKind, GitObjKind, GitOid, ObjectId, ObjectPool,
+    Tree, TreeEntry,
+};
+use rayon::prelude::*;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Platform + toolchain index key for cache entries (ADR-0006).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -439,7 +444,10 @@ impl CacheManager {
                     exact_hit = entry.commit_oid == commit_oid;
                     inherited_from = Some(entry.commit_oid.clone());
                     tree_id = Some(entry.tree_id);
-                    baseline_mtime = rep.baseline_mtime.or(Some(entry.baseline_mtime));
+                    let eff_baseline = rep
+                        .baseline_mtime
+                        .unwrap_or_else(|| clamp_baseline_mtime(entry.baseline_mtime));
+                    baseline_mtime = Some(eff_baseline);
                     relocate_report = Some(rep);
 
                     // Update sidecar origin metadata to point to this line root
@@ -449,8 +457,26 @@ impl CacheManager {
                         .unwrap_or_default();
                     meta.origin_root = Some(line_root.to_string_lossy().to_string());
                     meta.adapter = cache_decl.adapter.clone();
-                    meta.baseline_mtime = entry.baseline_mtime;
+                    meta.baseline_mtime = eff_baseline;
                     let _ = meta.save(&native_dir);
+
+                    // Soundness invariant for mtime-based build systems (Cargo, Ninja):
+                    // Ensure unchanged source files have `mtime < eff_baseline` while every
+                    // file changed between `entry.commit_oid` and `commit_oid` (or edited on
+                    // disk) has `mtime > eff_baseline` (strictly newer than `invoked.timestamp`).
+                    if matches!(
+                        cache_decl.adapter.to_ascii_lowercase().as_str(),
+                        "cargo" | "rust" | "ninja" | "gn"
+                    ) {
+                        let _ = sync_workspace_source_mtimes(
+                            repo,
+                            &line_root,
+                            &entry.commit_oid,
+                            commit_oid,
+                            eff_baseline,
+                            &line.dirty_paths,
+                        );
+                    }
                 }
                 Err(err) => {
                     // Clean cold fallback: never corrupt a build!
@@ -1073,4 +1099,242 @@ fn unlink_managed_symlinks_in(
         }
     }
     Ok(())
+}
+
+/// Result of synchronizing workspace source `mtime`s against a warm cache's baseline.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SourceMtimeSyncReport {
+    pub unchanged_clamped: usize,
+    pub changed_bumped: usize,
+    pub fail_closed: bool,
+}
+
+/// Partition `target_commit_oid`'s Git tree into files unchanged since `warm_commit_oid`
+/// (`(rel_path, git_blob_oid)`) and files added/modified since `warm_commit_oid`.
+///
+/// Traverses Git tree objects ONLY (zero blob reads from the object pool).
+/// Returns `Ok(None)` if either commit or its Git tree cannot be loaded (callers must fail closed).
+pub fn diff_commit_changed_paths(
+    repo: &Repo,
+    warm_commit_oid: &str,
+    target_commit_oid: &str,
+) -> Result<Option<(Vec<(String, GitOid)>, Vec<String>)>> {
+    let Some(warm_commit) = repo.get_commit(warm_commit_oid)? else {
+        return Ok(None);
+    };
+    let Some(target_commit) = repo.get_commit(target_commit_oid)? else {
+        return Ok(None);
+    };
+    let Ok(warm_tree) = GitOid::from_hex(&warm_commit.tree_id) else {
+        return Ok(None);
+    };
+    let Ok(target_tree) = GitOid::from_hex(&target_commit.tree_id) else {
+        return Ok(None);
+    };
+
+    fn collect_tree_oids(
+        pool: &ObjectPool,
+        tree_oid: &GitOid,
+        prefix: &str,
+        out: &mut HashMap<String, (u32, GitOid)>,
+    ) -> Result<()> {
+        let (kind, raw) = pool.get_git_object(tree_oid)?;
+        if kind != GitObjKind::Tree {
+            bail!("expected git tree at {tree_oid}");
+        }
+        for e in decode_git_tree(&raw)? {
+            let path = if prefix.is_empty() {
+                e.name.clone()
+            } else {
+                format!("{prefix}/{}", e.name)
+            };
+            if e.is_dir() {
+                collect_tree_oids(pool, &e.oid, &path, out)?;
+            } else if e.mode != 0o120000 {
+                out.insert(path, (e.mode & 0o777, e.oid));
+            }
+        }
+        Ok(())
+    }
+
+    let mut target_map = HashMap::new();
+    if collect_tree_oids(&repo.pool, &target_tree, "", &mut target_map).is_err() {
+        return Ok(None);
+    }
+
+    if warm_tree == target_tree {
+        let unchanged = target_map
+            .into_iter()
+            .map(|(p, (_mode, oid))| (p, oid))
+            .collect();
+        return Ok(Some((unchanged, Vec::new())));
+    }
+
+    let mut warm_map = HashMap::new();
+    if collect_tree_oids(&repo.pool, &warm_tree, "", &mut warm_map).is_err() {
+        return Ok(None);
+    }
+
+    let mut unchanged = Vec::with_capacity(target_map.len());
+    let mut changed = Vec::new();
+    for (path, (mode, oid)) in target_map {
+        match warm_map.get(&path) {
+            Some(&(wmode, woid)) if wmode == mode && woid == oid => {
+                unchanged.push((path, oid));
+            }
+            _ => {
+                changed.push(path);
+            }
+        }
+    }
+    Ok(Some((unchanged, changed)))
+}
+
+/// Synchronize workspace source file `mtime`s with a warm cache's clamped `baseline_mtime`
+/// so mtime-based build systems (Cargo, Ninja) are BOTH **100% sound** (never false-`Fresh`
+/// on modified code) AND **warm** (unchanged crates/files stay `Fresh`):
+///
+/// - Every file unchanged between `warm_commit_oid` and `target_commit_oid` whose on-disk
+///   bytes still match its committed Git blob OID is set to `baseline_mtime - 1` (`< baseline`).
+/// - Every file changed/added between `warm_commit_oid` and `target_commit_oid`, or modified
+///   on disk (even same-length uncommitted edits!), is set to `max(now, baseline_mtime + 2)`
+///   (`> baseline`, strictly newer than every `invoked.timestamp` / `.ninja_log`).
+/// - If commit trees cannot be read, fails closed by bumping all workspace files to
+///   `changed_mtime` so a stale cache can never mask a broken build.
+pub fn sync_workspace_source_mtimes(
+    repo: &Repo,
+    line_root: &Path,
+    warm_commit_oid: &str,
+    target_commit_oid: &str,
+    effective_baseline: i64,
+    dirty_paths: &[String],
+) -> Result<SourceMtimeSyncReport> {
+    if effective_baseline <= 0 || !line_root.is_dir() {
+        return Ok(SourceMtimeSyncReport::default());
+    }
+
+    let unchanged_ts = UNIX_EPOCH + Duration::from_secs(effective_baseline.saturating_sub(1) as u64);
+    let changed_secs = now_unix().max(effective_baseline.saturating_add(2));
+    let changed_ts = UNIX_EPOCH + Duration::from_secs(changed_secs as u64);
+
+    let dirty_set: HashSet<&str> = dirty_paths.iter().map(String::as_str).collect();
+
+    let Some((unchanged, changed)) =
+        diff_commit_changed_paths(repo, warm_commit_oid, target_commit_oid)?
+    else {
+        // Fail-closed: bump all regular files under `line_root` (skipping `.git` and symlinks)
+        let bumped = bump_all_workspace_files(line_root, changed_ts);
+        return Ok(SourceMtimeSyncReport {
+            unchanged_clamped: 0,
+            changed_bumped: bumped,
+            fail_closed: true,
+        });
+    };
+
+    let unchanged_clamped = AtomicUsize::new(0);
+    let changed_bumped = AtomicUsize::new(0);
+
+    // 1. Always bump files changed/added between warm_commit and target_commit
+    changed.par_iter().for_each(|rel| {
+        let p = line_root.join(rel);
+        if set_regular_file_mtime(&p, changed_ts) {
+            changed_bumped.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    // 2. For files unchanged in Git between warm_commit and target_commit, verify on-disk bytes
+    //    match the committed Git blob before clamping to `unchanged_ts`; any uncommitted edit
+    //    on disk (even same byte length!) is bumped to `changed_ts` instead.
+    unchanged.par_iter().for_each(|(rel, expected_oid)| {
+        let p = line_root.join(rel);
+        if dirty_set.contains(rel.as_str()) {
+            if set_regular_file_mtime(&p, changed_ts) {
+                changed_bumped.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            return;
+        };
+        if !meta.file_type().is_file() {
+            return;
+        }
+        let Ok(bytes) = fs::read(&p) else {
+            return;
+        };
+        let actual_oid = git_hash(GitObjKind::Blob, &bytes);
+        if actual_oid == *expected_oid {
+            if set_regular_file_mtime(&p, unchanged_ts) {
+                unchanged_clamped.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if set_regular_file_mtime(&p, changed_ts) {
+            changed_bumped.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    // 3. Also ensure any explicitly listed dirty/untracked paths are strictly newer than baseline
+    for rel in dirty_paths {
+        let p = line_root.join(rel);
+        if set_regular_file_mtime(&p, changed_ts) {
+            changed_bumped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    Ok(SourceMtimeSyncReport {
+        unchanged_clamped: unchanged_clamped.load(Ordering::Relaxed),
+        changed_bumped: changed_bumped.load(Ordering::Relaxed),
+        fail_closed: false,
+    })
+}
+
+fn set_regular_file_mtime(path: &Path, target: SystemTime) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    if let Ok(cur) = meta.modified() {
+        if cur == target {
+            return true;
+        }
+    }
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+        return f.set_modified(target).is_ok();
+    }
+    false
+}
+
+fn bump_all_workspace_files(dir: &Path, target: SystemTime) -> usize {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name == ".git" {
+                continue;
+            }
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            } else if ft.is_dir() {
+                walk(&p, out);
+            } else if ft.is_file() {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(dir, &mut files);
+    let count = AtomicUsize::new(0);
+    files.par_iter().for_each(|p| {
+        if set_regular_file_mtime(p, target) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    count.load(Ordering::Relaxed)
 }

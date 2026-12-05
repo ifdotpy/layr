@@ -87,8 +87,10 @@ pub fn cmd_run(
         let mut managed_links = BTreeMap::new();
         let mut cache_dirs: Vec<(String, layr_core::CacheDecl, PathBuf)> = Vec::new();
         let mut baseline_mtime = now_unix();
+        let mut fuse_bump_paths: Vec<String> = Vec::new();
+        let mut fuse_fail_closed = false;
         if let Ok(Some(commit)) = repo.get_commit(&commit_oid) {
-            baseline_mtime = commit.timestamp.min(baseline_mtime);
+            baseline_mtime = commit.timestamp.min(now_unix().saturating_sub(3));
             if let Ok(files) = repo.read_commit_files(&commit) {
                 if let Some(toml_file) = files.get("layr.toml") {
                     if let Some(rcfg) = std::str::from_utf8(&toml_file.bytes)
@@ -115,8 +117,55 @@ pub fn cmd_run(
                                 }
                                 if unpacked.is_dir() {
                                     let _ = layr_objects::reflink_dir(&unpacked, &native_dir);
+                                    let adapter = layr_cache::adapter_for_name(&decl.adapter);
+                                    let origin = layr_cache::CacheOriginMeta::load(&native_dir)
+                                        .ok()
+                                        .flatten();
+                                    let rctx = layr_cache::RelocateContext {
+                                        old_root: origin
+                                            .as_ref()
+                                            .and_then(|o| o.origin_root.as_deref())
+                                            .map(PathBuf::from),
+                                        new_root: run_mount.clone(),
+                                        cache_dir: native_dir.clone(),
+                                        cache_rel_path: decl.path.clone(),
+                                        baseline_mtime: origin
+                                            .as_ref()
+                                            .map(|o| o.baseline_mtime)
+                                            .unwrap_or(warm.baseline_mtime),
+                                    };
+                                    match adapter.relocate(&rctx) {
+                                        Ok(rep) => {
+                                            let eff = rep.baseline_mtime.unwrap_or_else(|| {
+                                                layr_cache::clamp_baseline_mtime(warm.baseline_mtime)
+                                            });
+                                            baseline_mtime = eff.saturating_sub(1);
+                                            if warm.commit_oid != commit_oid
+                                                && matches!(
+                                                    decl.adapter.to_ascii_lowercase().as_str(),
+                                                    "cargo" | "rust" | "ninja" | "gn"
+                                                )
+                                            {
+                                                match layr_cache::diff_commit_changed_paths(
+                                                    &repo,
+                                                    &warm.commit_oid,
+                                                    &commit_oid,
+                                                ) {
+                                                    Ok(Some((_unchanged, changed))) => {
+                                                        fuse_bump_paths.extend(changed);
+                                                    }
+                                                    _ => {
+                                                        fuse_fail_closed = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Err(_) => {
+                                            let _ = fs::remove_dir_all(&native_dir);
+                                            let _ = fs::create_dir_all(&native_dir);
+                                        }
+                                    }
                                 }
-                                baseline_mtime = baseline_mtime.max(warm.baseline_mtime);
                             }
                             managed_links.insert(
                                 decl.path.clone(),
@@ -127,6 +176,9 @@ pub fn cmd_run(
                     }
                 }
             }
+        }
+        if fuse_fail_closed {
+            baseline_mtime = now_unix();
         }
 
         host_try_mount_line(
@@ -143,6 +195,17 @@ pub fn cmd_run(
                 write_policy: layr_vfs_core::WritePolicy::default(),
             },
         )?;
+
+        if !fuse_fail_closed && !fuse_bump_paths.is_empty() {
+            let bump_ts = std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(now_unix().max(baseline_mtime + 3) as u64);
+            for rel in &fuse_bump_paths {
+                let p = run_mount.join(rel);
+                if let Ok(f) = fs::OpenOptions::new().write(true).open(&p) {
+                    let _ = f.set_modified(bump_ts);
+                }
+            }
+        }
 
         let started = std::time::Instant::now();
         let sb_policy = SandboxPolicy {

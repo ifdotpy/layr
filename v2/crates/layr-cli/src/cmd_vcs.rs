@@ -509,7 +509,9 @@ pub fn cmd_line_new(
         managed_links.insert(".git".to_string(), native_git.to_string_lossy().to_string());
 
         // Prepare warm caches declared in `layr.toml` natively on host + ManagedLink inside FUSE!
-        let mut baseline_mtime = now_unix();
+        let mut baseline_mtime = now_unix().saturating_sub(3);
+        let mut fuse_bump_paths: Vec<String> = Vec::new();
+        let mut fuse_fail_closed = false;
         if let Some(ref main_oid) = main_head {
             if let Ok(Some(commit)) = repo.get_commit(main_oid) {
                 baseline_mtime = commit.timestamp.min(baseline_mtime);
@@ -556,14 +558,41 @@ pub fn cmd_line_new(
                                             baseline_mtime: origin
                                                 .as_ref()
                                                 .map(|o| o.baseline_mtime)
-                                                .unwrap_or(warm.created_at),
+                                                .unwrap_or(warm.baseline_mtime),
                                         };
-                                        if adapter.relocate(&rctx).is_err() {
-                                            let _ = fs::remove_dir_all(&native_cache);
-                                            let _ = fs::create_dir_all(&native_cache);
+                                        match adapter.relocate(&rctx) {
+                                            Ok(rep) => {
+                                                let eff = rep.baseline_mtime.unwrap_or_else(|| {
+                                                    layr_cache::clamp_baseline_mtime(warm.baseline_mtime)
+                                                });
+                                                // Lower-layer unchanged files get `eff - 1` (< cache baseline)
+                                                baseline_mtime = eff.saturating_sub(1);
+                                                if warm.commit_oid != *main_oid
+                                                    && matches!(
+                                                        decl.adapter.to_ascii_lowercase().as_str(),
+                                                        "cargo" | "rust" | "ninja" | "gn"
+                                                    )
+                                                {
+                                                    match layr_cache::diff_commit_changed_paths(
+                                                        &repo,
+                                                        &warm.commit_oid,
+                                                        main_oid,
+                                                    ) {
+                                                        Ok(Some((_unchanged, changed))) => {
+                                                            fuse_bump_paths.extend(changed);
+                                                        }
+                                                        _ => {
+                                                            fuse_fail_closed = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Err(_) => {
+                                                let _ = fs::remove_dir_all(&native_cache);
+                                                let _ = fs::create_dir_all(&native_cache);
+                                            }
                                         }
                                     }
-                                    baseline_mtime = baseline_mtime.max(warm.baseline_mtime);
                                 }
                                 managed_links.insert(
                                     decl.path.clone(),
@@ -574,6 +603,10 @@ pub fn cmd_line_new(
                     }
                 }
             }
+        }
+        if fuse_fail_closed {
+            // Fail closed: lower-layer files appear newer than clamped cache baseline
+            baseline_mtime = now_unix();
         }
 
         let line = layr_core::LineRecord {
@@ -615,6 +648,19 @@ pub fn cmd_line_new(
             write_policy: write_policy.clone(),
         };
         host_try_mount_line(&ctx.home, &mreq)?;
+
+        // For ancestor-inherited warm caches in FUSE3, bump mtime ONLY on paths changed
+        // between the warm ancestor and this commit so Cargo/Ninja never false-Fresh.
+        if !fuse_fail_closed && !fuse_bump_paths.is_empty() {
+            let bump_ts = std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(now_unix().max(baseline_mtime + 3) as u64);
+            for rel in &fuse_bump_paths {
+                let p = mount_point.join(rel);
+                if let Ok(f) = fs::OpenOptions::new().write(true).open(&p) {
+                    let _ = f.set_modified(bump_ts);
+                }
+            }
+        }
 
         if ctx.json {
             println!("{}", serde_json::to_string_pretty(&line)?);

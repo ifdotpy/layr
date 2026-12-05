@@ -7,6 +7,7 @@ pub mod pairing;
 pub mod peer;
 pub mod protocol;
 pub mod remote;
+pub mod s3_sigv4;
 
 pub use cascade::{CascadeStats, ReadThroughCascade};
 pub use pairing::{

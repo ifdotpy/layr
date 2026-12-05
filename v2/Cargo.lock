@@ -1051,7 +1051,7 @@ dependencies = [
 
 [[package]]
 name = "layr-cache"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "layr-cli"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1098,7 +1098,7 @@ dependencies = [
 
 [[package]]
 name = "layr-collab"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1113,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "layr-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1137,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "layr-net"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1153,16 +1153,18 @@ dependencies = [
  "layr-core",
  "layr-objects",
  "rand 0.8.8",
+ "rayon",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 
 [[package]]
 name = "layr-objects"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1172,6 +1174,7 @@ dependencies = [
  "hex",
  "libc",
  "rand 0.8.8",
+ "rayon",
  "serde",
  "serde_json",
  "sha1",
@@ -1182,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "layr-run"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1201,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "layr-vfs-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1216,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "layr-vfs-fskit"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "layr-objects",
@@ -1228,7 +1231,7 @@ dependencies = [
 
 [[package]]
 name = "layr-vfs-fuse"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "fuser",

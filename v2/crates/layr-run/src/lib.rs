@@ -152,11 +152,31 @@ fn run_local(repo: &Repo, commit_oid: &str, spec: &RunSpec) -> Result<RunResult>
                     new_root: run_root.clone(),
                     cache_dir: native_dir.clone(),
                     cache_rel_path: decl.path.clone(),
-                    baseline_mtime: origin.as_ref().map(|o| o.baseline_mtime).unwrap_or(warm.created_at),
+                    baseline_mtime: origin.as_ref().map(|o| o.baseline_mtime).unwrap_or(warm.baseline_mtime),
                 };
-                if adapter.relocate(&ctx).is_err() {
-                    let _ = fs::remove_dir_all(&native_dir);
-                    fs::create_dir_all(&native_dir)?;
+                match adapter.relocate(&ctx) {
+                    Ok(rep) => {
+                        let eff_baseline = rep
+                            .baseline_mtime
+                            .unwrap_or_else(|| layr_cache::clamp_baseline_mtime(warm.baseline_mtime));
+                        if matches!(
+                            decl.adapter.to_ascii_lowercase().as_str(),
+                            "cargo" | "rust" | "ninja" | "gn"
+                        ) {
+                            let _ = layr_cache::sync_workspace_source_mtimes(
+                                repo,
+                                &run_root,
+                                &warm.commit_oid,
+                                commit_oid,
+                                eff_baseline,
+                                &[],
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        let _ = fs::remove_dir_all(&native_dir);
+                        fs::create_dir_all(&native_dir)?;
+                    }
                 }
             }
         }
