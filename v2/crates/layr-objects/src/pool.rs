@@ -229,6 +229,10 @@ impl ObjectPool {
 
     /// Store an already-encoded frame received from a remote peer/S3 (verifying hash!).
     pub fn put_blob_raw_frame(&self, expected_id: &ObjectId, frame: &[u8], private: bool) -> Result<()> {
+        let dst = self.blob_path(expected_id);
+        if dst.is_file() {
+            return Ok(());
+        }
         if frame.len() < 12 {
             bail!("truncated object frame for {expected_id}");
         }
@@ -239,7 +243,7 @@ impl ObjectPool {
         if actual != *expected_id {
             bail!("object hash mismatch: expected {expected_id}, got {actual}");
         }
-        self.atomic_write(&self.blob_path(expected_id), frame, private)
+        self.atomic_write(&dst, frame, private)
     }
 
     /// Read and reassemble a blob (transparently invoking `ReadThroughFetcher` on local miss).

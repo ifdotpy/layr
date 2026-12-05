@@ -30,6 +30,7 @@ use layr_core::{
     GlobalConfig, LayerRecord, LayerVisibility, LocalPeerConfig, PeerRecord, RefRecord, Repo,
 };
 use layr_objects::{GitOid, ObjectId, ObjectPool};
+use rayon::prelude::*;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,6 +43,7 @@ use tokio::sync::oneshot;
 /// Maximum allowed decompressed frame length for a single object frame received over the network.
 /// Prevents OOM DoS from untrusted or corrupt `raw_len` headers before calling `ObjectPool::put_blob_raw_frame`.
 pub const MAX_NETWORK_FRAME_RAW_LEN: u64 = 64 * 1024 * 1024;
+const MAX_BATCH_GET_BYTES: usize = 48 * 1024 * 1024;
 
 pub const BATCH_MAGIC: &[u8; 4] = b"LBP1";
 pub const BATCH_MEDIA_TYPE: &str = "application/vnd.layr.batch-v2";
@@ -160,7 +162,8 @@ where
 
 pub(crate) fn build_http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
-        .pool_max_idle_per_host(8)
+        .pool_max_idle_per_host(64)
+        .tcp_nodelay(true)
         .connect_timeout(std::time::Duration::from_secs(2))
         .timeout(std::time::Duration::from_secs(120))
         .build()
@@ -925,6 +928,7 @@ pub(crate) fn apply_project_meta_checked(
 
 struct ServerState {
     home: PathBuf,
+    pool: ObjectPool,
     pair_state: Option<Arc<PeerPairState>>,
     remote_run_handler: Option<RemoteRunHandler>,
 }
@@ -947,7 +951,7 @@ impl PeerServer {
     ) -> Result<Self> {
         let home = home.as_ref().to_path_buf();
         let _ = GlobalConfig::load_or_init(&home)?;
-        let _ = ObjectPool::open(home.join("objects"))?;
+        let pool = ObjectPool::open(home.join("objects"))?;
 
         let listener = TcpListener::bind(listen_addr)
             .await
@@ -956,6 +960,7 @@ impl PeerServer {
 
         let state = Arc::new(ServerState {
             home,
+            pool,
             pair_state: pair_state.clone(),
             remote_run_handler,
         });
@@ -971,6 +976,7 @@ impl PeerServer {
                         let Ok((stream, _peer_addr)) = accepted else {
                             continue;
                         };
+                        let _ = stream.set_nodelay(true);
                         let state = state.clone();
                         tokio::spawn(async move {
                             let io = TokioIo::new(stream);
@@ -1190,26 +1196,45 @@ async fn dispatch_request(
         )?;
         let req_obj: ObjectsHasRequest = serde_json::from_slice(&body_bytes)
             .map_err(|e| HttpError::bad_request(format!("invalid ObjectsHasRequest JSON: {e}")))?;
-        let pool = ObjectPool::open(state.home.join("objects")).map_err(HttpError::internal)?;
-        let mut resp = ObjectsHasResponse::default();
-        for id_str in req_obj.blobs {
-            if let Ok(id) = ObjectId::from_hex(&id_str) {
-                if pool.has_blob(&id) {
+        let pool = state.pool.clone();
+        let resp = tokio::task::spawn_blocking(move || {
+            let blob_res: Vec<(bool, String)> = req_obj
+                .blobs
+                .into_par_iter()
+                .filter_map(|id_str| {
+                    ObjectId::from_hex(&id_str)
+                        .ok()
+                        .map(|id| (pool.has_blob(&id), id_str))
+                })
+                .collect();
+            let git_res: Vec<(bool, String)> = req_obj
+                .git
+                .into_par_iter()
+                .filter_map(|oid_str| {
+                    GitOid::from_hex(&oid_str)
+                        .ok()
+                        .map(|oid| (pool.has_git(&oid), oid_str))
+                })
+                .collect();
+            let mut resp = ObjectsHasResponse::default();
+            for (have, id_str) in blob_res {
+                if have {
                     resp.have_blobs.push(id_str);
                 } else {
                     resp.missing_blobs.push(id_str);
                 }
             }
-        }
-        for oid_str in req_obj.git {
-            if let Ok(oid) = GitOid::from_hex(&oid_str) {
-                if pool.has_git(&oid) {
+            for (have, oid_str) in git_res {
+                if have {
                     resp.have_git.push(oid_str);
                 } else {
                     resp.missing_git.push(oid_str);
                 }
             }
-        }
+            resp
+        })
+        .await
+        .map_err(|e| HttpError::internal(anyhow!("objects/has task panicked: {e}")))?;
         return Ok(json_response(StatusCode::OK, &resp));
     }
 
@@ -1224,29 +1249,42 @@ async fn dispatch_request(
             &body_bytes,
             "write",
         )?;
-        let frames = decode_batch_frames(&body_bytes)
-            .map_err(|e| HttpError::bad_request(e.to_string()))?;
-        let pool = ObjectPool::open(state.home.join("objects")).map_err(HttpError::internal)?;
-        let mut stored_blobs = 0usize;
-        let mut stored_git = 0usize;
-        for (kind, id, data) in frames {
-            match kind {
-                BATCH_KIND_BLOB => {
-                    let oid = ObjectId::from_hex(&id)
-                        .map_err(|e| HttpError::bad_request(format!("invalid blob id: {e}")))?;
-                    pool.put_blob_raw_frame(&oid, &data, false)
-                        .map_err(HttpError::internal)?;
-                    stored_blobs += 1;
+        let pool = state.pool.clone();
+        let body_for_put = body_bytes.clone();
+        let (stored_blobs, stored_git) = tokio::task::spawn_blocking(move || {
+            let frames = decode_batch_frames(&body_for_put)
+                .map_err(|e| HttpError::bad_request(e.to_string()))?;
+            let mut parsed_blobs: Vec<(ObjectId, Vec<u8>)> = Vec::new();
+            let mut parsed_git: Vec<(GitOid, Vec<u8>)> = Vec::new();
+            for (kind, id, data) in frames {
+                match kind {
+                    BATCH_KIND_BLOB => {
+                        let oid = ObjectId::from_hex(&id)
+                            .map_err(|e| HttpError::bad_request(format!("invalid blob id: {e}")))?;
+                        parsed_blobs.push((oid, data));
+                    }
+                    BATCH_KIND_GIT => {
+                        let oid = GitOid::from_hex(&id)
+                            .map_err(|e| HttpError::bad_request(format!("invalid git oid: {e}")))?;
+                        parsed_git.push((oid, data));
+                    }
+                    _ => return Err(HttpError::bad_request("unknown LBP1 batch object kind")),
                 }
-                BATCH_KIND_GIT => {
-                    let oid = GitOid::from_hex(&id)
-                        .map_err(|e| HttpError::bad_request(format!("invalid git oid: {e}")))?;
-                    pool.put_git_raw(&oid, &data).map_err(HttpError::internal)?;
-                    stored_git += 1;
-                }
-                _ => return Err(HttpError::bad_request("unknown LBP1 batch object kind")),
             }
-        }
+            let nb = parsed_blobs.len();
+            let ng = parsed_git.len();
+            parsed_blobs
+                .par_iter()
+                .try_for_each(|(oid, data)| pool.put_blob_raw_frame(oid, data, false))
+                .map_err(HttpError::internal)?;
+            parsed_git
+                .par_iter()
+                .try_for_each(|(oid, data)| pool.put_git_raw(oid, data))
+                .map_err(HttpError::internal)?;
+            Ok::<_, HttpError>((nb, ng))
+        })
+        .await
+        .map_err(|e| HttpError::internal(anyhow!("objects/batch-put task panicked: {e}")))??;
         return Ok(json_response(
             StatusCode::OK,
             &serde_json::json!({
@@ -1270,32 +1308,48 @@ async fn dispatch_request(
         )?;
         let req_obj: ObjectsHasRequest = serde_json::from_slice(&body_bytes)
             .map_err(|e| HttpError::bad_request(format!("invalid batch-get JSON: {e}")))?;
-        let pool = ObjectPool::open(state.home.join("objects")).map_err(HttpError::internal)?;
-        let mut items: Vec<(u8, String, Vec<u8>)> = Vec::new();
-        let mut total_bytes = 0usize;
-        for id_str in req_obj.blobs {
-            if total_bytes >= 24 * 1024 * 1024 {
-                break;
-            }
-            if let Ok(id) = ObjectId::from_hex(&id_str) {
-                if let Ok(frame) = pool.get_blob_raw_frame(&id) {
-                    total_bytes += frame.len();
-                    items.push((BATCH_KIND_BLOB, id_str, frame));
+        let pool = state.pool.clone();
+        let encoded = tokio::task::spawn_blocking(move || {
+            let blob_frames: Vec<(String, Vec<u8>)> = req_obj
+                .blobs
+                .into_par_iter()
+                .filter_map(|id_str| {
+                    let id = ObjectId::from_hex(&id_str).ok()?;
+                    let frame = pool.get_blob_raw_frame(&id).ok()?;
+                    Some((id_str, frame))
+                })
+                .collect();
+            let git_frames: Vec<(String, Vec<u8>)> = req_obj
+                .git
+                .into_par_iter()
+                .filter_map(|oid_str| {
+                    let oid = GitOid::from_hex(&oid_str).ok()?;
+                    let raw = pool.get_git_raw(&oid).ok()?;
+                    Some((oid_str, raw))
+                })
+                .collect();
+            let mut items: Vec<(u8, String, Vec<u8>)> =
+                Vec::with_capacity(blob_frames.len() + git_frames.len());
+            let mut total_bytes = 0usize;
+            for (id_str, frame) in blob_frames {
+                if !items.is_empty() && total_bytes + frame.len() > MAX_BATCH_GET_BYTES {
+                    break;
                 }
+                total_bytes += frame.len();
+                items.push((BATCH_KIND_BLOB, id_str, frame));
             }
-        }
-        for oid_str in req_obj.git {
-            if total_bytes >= 24 * 1024 * 1024 {
-                break;
-            }
-            if let Ok(oid) = GitOid::from_hex(&oid_str) {
-                if let Ok(raw) = pool.get_git_raw(&oid) {
-                    total_bytes += raw.len();
-                    items.push((BATCH_KIND_GIT, oid_str, raw));
+            for (oid_str, raw) in git_frames {
+                if !items.is_empty() && total_bytes + raw.len() > MAX_BATCH_GET_BYTES {
+                    break;
                 }
+                total_bytes += raw.len();
+                items.push((BATCH_KIND_GIT, oid_str, raw));
             }
-        }
-        return Ok(binary_response(StatusCode::OK, encode_batch_frames(&items)));
+            encode_batch_frames(&items)
+        })
+        .await
+        .map_err(|e| HttpError::internal(anyhow!("objects/batch-get task panicked: {e}")))?;
+        return Ok(binary_response(StatusCode::OK, encoded));
     }
 
     // 4. GET/PUT /v2/objects/blob/{id}

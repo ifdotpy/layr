@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.19](https://github.com/ifdotpy/layr/compare/v2.0.18...v2.0.19) (2026-12-05)
+
+### Performance Improvements
+
+* **net:** pipeline LBP1 `batch-get` and `batch-put` across up to 16 concurrent HTTP streams (`LAYR_SYNC_CONCURRENCY`), offload zstd decompression, BLAKE3 hash verification, and object-pool I/O to `spawn_blocking` + `rayon::par_iter()` on both client and `PeerServer`, stream-read `batch-put` chunks on demand instead of buffering the full object pool in RAM, raise `batch-get` cap to `48 MiB`, and enable `pool_max_idle_per_host(64)` + `TCP_NODELAY`
+
 ## [2.0.18](https://github.com/ifdotpy/layr/compare/v2.0.17...v2.0.18) (2026-12-05)
 
 ### Bug Fixes

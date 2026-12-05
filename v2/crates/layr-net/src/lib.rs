@@ -1206,4 +1206,117 @@ mod tests {
         let _ = fs::remove_dir_all(&bare_main);
         let _ = fs::remove_dir_all(&bare_acme);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_lbp1_batch_push_and_pull_transfers_multi_chunk_cache_tree() {
+        let home_srv = init_named_home("batch-srv", "cache-srv");
+        let home_src = init_named_home("batch-src", "warm-runner");
+        let home_dst = init_named_home("batch-dst", "pr-runner");
+
+        let server = PeerServer::bind(&home_srv, "127.0.0.1:0", None, None).await.unwrap();
+
+        // Share cluster-internal peer identity (the exact pattern used by in-cluster CI caches).
+        fs::copy(home_srv.join("config.toml"), home_src.join("config.toml")).unwrap();
+        fs::copy(home_srv.join("config.toml"), home_dst.join("config.toml")).unwrap();
+
+        let repo_src = Repo::init(&home_src, "ci-cache").unwrap();
+        let line_src = PathBuf::from(repo_src.get_line("main").unwrap().unwrap().path);
+        fs::write(line_src.join("README.md"), "hello\n").unwrap();
+        let commit_oid = repo_src
+            .commit(
+                "main",
+                CommitOptions {
+                    message: "init".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()[0]
+            .oid
+            .clone();
+
+        // Build a synthetic cache tree with 700 distinct blobs (> 2 chunks of 256) so both
+        // concurrent `batch-put` and concurrent `batch-get` paths are exercised.
+        let target_dir = line_src.join("target-fixture");
+        fs::create_dir_all(&target_dir).unwrap();
+        for i in 0..700usize {
+            let content = format!("artifact-{i:04}-{}", "x".repeat(512));
+            fs::write(target_dir.join(format!("obj-{i:04}.rlib")), content).unwrap();
+        }
+        let (tree_id, total_bytes) = repo_src.pool.ingest_dir_as_cache_tree(&target_dir).unwrap();
+        repo_src
+            .db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at)
+                     VALUES(?1, 'target', 'linux', 'aarch64', 'rustc-1.90', ?2, 1000, ?3, 1000, 1000)",
+                    rusqlite::params![commit_oid, tree_id.to_hex(), total_bytes as i64],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mut cfg_src = repo_src.load_repo_config().unwrap();
+        cfg_src.remotes.insert(
+            "peer".to_string(),
+            RemotePolicyConfig {
+                url: server.peer_url(),
+                priority: 50,
+                caches: CacheSyncPolicy::Auto,
+                layers: vec!["main".into()],
+                peer_id: None,
+                auth_token: None,
+            },
+        );
+        repo_src.save_repo_config(&cfg_src).unwrap();
+
+        let push_rep = tokio::task::spawn_blocking(move || sync_push(&repo_src, "peer", None))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            push_rep.transferred_blobs >= 701,
+            "expected >=701 blobs pushed, got {}",
+            push_rep.transferred_blobs
+        );
+
+        let repo_dst = Repo::init(&home_dst, "ci-cache").unwrap();
+        let mut cfg_dst = repo_dst.load_repo_config().unwrap();
+        cfg_dst.remotes.insert(
+            "peer".to_string(),
+            RemotePolicyConfig {
+                url: server.peer_url(),
+                priority: 50,
+                caches: CacheSyncPolicy::Auto,
+                layers: vec!["main".into()],
+                peer_id: None,
+                auth_token: None,
+            },
+        );
+        repo_dst.save_repo_config(&cfg_dst).unwrap();
+
+        let pull_rep = tokio::task::spawn_blocking({
+            let r = Repo::open(&home_dst, "ci-cache").unwrap();
+            move || sync_pull(&r, "peer", None)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            pull_rep.transferred_blobs >= 701,
+            "expected >=701 blobs pulled, got {}",
+            pull_rep.transferred_blobs
+        );
+
+        let out_dir = home_dst.join("checked-out");
+        repo_dst.pool.checkout_cache_tree(&tree_id, &out_dir).unwrap();
+        assert_eq!(
+            fs::read_to_string(out_dir.join("obj-0699.rlib")).unwrap(),
+            format!("artifact-0699-{}", "x".repeat(512))
+        );
+
+        server.shutdown();
+        let _ = fs::remove_dir_all(&home_srv);
+        let _ = fs::remove_dir_all(&home_src);
+        let _ = fs::remove_dir_all(&home_dst);
+    }
 }
