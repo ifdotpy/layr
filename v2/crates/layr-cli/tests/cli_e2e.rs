@@ -918,6 +918,25 @@ fn e2e_native_line_and_run_expose_dot_git_and_index() {
         String::from_utf8_lossy(&st_out.stdout)
     );
 
+    // Subsequent edit + commit MUST also reset `.git/index` so `git status --porcelain` stays empty.
+    fs::write(main_dir.join("hello.txt"), "hello world v2\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&main_dir), &["commit", "-m", "edit hello"]), "commit 2");
+    let head = assert_ok(&run_layr(&home, Some(&main_dir), &["rev-parse", "@"]), "rev-parse 2")
+        .trim()
+        .to_string();
+    let st_out2 = Command::new("git")
+        .current_dir(&main_dir)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(st_out2.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&st_out2.stdout).trim(),
+        "",
+        "expected clean git status after second layr commit, got: {}",
+        String::from_utf8_lossy(&st_out2.stdout)
+    );
+
     // Native `layr run @` MUST expose `.git` with matching HEAD and populated `.git/index`.
     let run_out = assert_ok(
         &run_layr(

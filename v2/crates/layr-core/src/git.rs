@@ -73,6 +73,13 @@ pub fn sync_line_dot_git_with_alternates(
         fs::write(&cfg_path, cfg)?;
     }
 
+    // Read the previous HEAD commit BEFORE updating `refs/heads/*` so we detect
+    // any HEAD advance (commit / merge / pull / checkout) and reset `.git/index`.
+    let branch_ref = format!("refs/heads/{branch_name}");
+    let prev_oid = fs::read_to_string(dot_git_dir.join(&branch_ref))
+        .ok()
+        .map(|s| s.trim().to_string());
+
     // Write refs for `Layer("main")` ONLY.
     for (ref_name, oid) in all_main_refs {
         if let Some(rel) = ref_name.strip_prefix("refs/") {
@@ -85,12 +92,8 @@ pub fn sync_line_dot_git_with_alternates(
     }
 
     if let Some(oid) = head_oid {
-        let branch_ref = format!("refs/heads/{branch_name}");
         let rp = dot_git_dir.join(&branch_ref);
         let oid_hex = oid.to_string();
-        let prev_oid = fs::read_to_string(&rp)
-            .ok()
-            .map(|s| s.trim().to_string());
         let needs_index_sync =
             prev_oid.as_deref() != Some(oid_hex.as_str()) || !dot_git_dir.join("index").is_file();
         if let Some(p) = rp.parent() {

@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.14](https://github.com/ifdotpy/layr/compare/v2.0.13...v2.0.14) (2026-12-05)
+
+### Bug Fixes
+
+* **git:** read `prev_oid` before updating `refs/heads/*` in `sync_line_dot_git_with_alternates` so subsequent `layr commit`s actually trigger `git read-tree --reset` and keep `git status --porcelain` clean
+
 ## [2.0.13](https://github.com/ifdotpy/layr/compare/v2.0.12...v2.0.13) (2026-12-05)
 
 ### Bug Fixes
