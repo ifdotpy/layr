@@ -1260,9 +1260,90 @@ impl Repo {
         Ok(())
     }
 
+    fn flat_file_same_content(a: &FlatFile, b: &FlatFile) -> bool {
+        a.symlink == b.symlink && a.bytes == b.bytes && (a.mode & 0o111) == (b.mode & 0o111)
+    }
+
+    fn disk_matches_flat_file(dst: &Path, f: &FlatFile) -> bool {
+        let Ok(meta) = fs::symlink_metadata(dst) else {
+            return false;
+        };
+        if f.symlink {
+            meta.file_type().is_symlink()
+                && fs::read_link(dst)
+                    .map(|t| t.to_string_lossy().as_bytes() == f.bytes.as_slice())
+                    .unwrap_or(false)
+        } else if meta.is_file() {
+            #[cfg(unix)]
+            let cur_exec = (meta.permissions().mode() & 0o111) != 0;
+            #[cfg(unix)]
+            let want_exec = (f.mode & 0o111) != 0;
+            #[cfg(not(unix))]
+            let (cur_exec, want_exec) = (false, false);
+            cur_exec == want_exec && fs::read(dst).map(|b| b == f.bytes).unwrap_or(false)
+        } else {
+            false
+        }
+    }
+
+    /// Pre-flight check: fail if transitioning from `old_files` to `new_files` would overwrite or
+    /// delete a locally modified tracked file on disk.
+    fn check_dirty_tracked_collisions(
+        &self,
+        line: &LineRecord,
+        old_files: &BTreeMap<String, FlatFile>,
+        new_files: &BTreeMap<String, FlatFile>,
+    ) -> Result<()> {
+        let root = Path::new(&line.path);
+        for (rel, of) in old_files {
+            let changed_or_deleted = match new_files.get(rel) {
+                None => true,
+                Some(nf) => !Self::flat_file_same_content(of, nf),
+            };
+            if !changed_or_deleted {
+                continue;
+            }
+            let dst = root.join(rel);
+            if self.is_managed_cache_symlink(&dst) {
+                continue;
+            }
+            // If file is missing on disk or matches `old_files` (clean), transition is safe.
+            if dst.symlink_metadata().is_err() || Self::disk_matches_flat_file(&dst, of) {
+                continue;
+            }
+            // Also safe if disk already matches the target `new_files` content.
+            if let Some(nf) = new_files.get(rel) {
+                if Self::disk_matches_flat_file(&dst, nf) {
+                    continue;
+                }
+            }
+            bail!(
+                "local uncommitted changes to '{rel}' in line '{}' would be overwritten; commit or stash them first",
+                line.name
+            );
+        }
+        Ok(())
+    }
+
+    /// Pre-flight check verifying that transitioning `line` from `old_heads` to `new_heads` will
+    /// not overwrite any untracked file or locally modified tracked file.
+    pub fn check_tree_transition_safe(
+        &self,
+        line: &LineRecord,
+        old_heads: &BTreeMap<String, String>,
+        new_heads: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let old_files = self.collect_heads_files(old_heads)?;
+        let new_files = self.collect_heads_files(new_heads)?;
+        self.check_untracked_collisions(line, &old_files, &new_files)?;
+        self.check_dirty_tracked_collisions(line, &old_files, &new_files)?;
+        Ok(())
+    }
+
     /// Non-destructively transition a line's working tree from `old_heads` to `line.layer_heads`:
     /// deletes ONLY files tracked in `old_heads` that disappeared in `line.layer_heads`, updates
-    /// changed/added tracked files, and ALWAYS preserves untracked files and ignored build outputs.
+    /// ONLY tracked files that actually changed between `old_heads` and `line.layer_heads`, and
+    /// ALWAYS preserves unrelated dirty edits, untracked files, and ignored build outputs.
     pub fn sync_line_workspace_from_trees(
         &self,
         line: &LineRecord,
@@ -1273,6 +1354,7 @@ impl Repo {
         let old_files = self.collect_heads_files(old_heads)?;
         let new_files = self.collect_heads_files(&line.layer_heads)?;
         self.check_untracked_collisions(line, &old_files, &new_files)?;
+        self.check_dirty_tracked_collisions(line, &old_files, &new_files)?;
 
         // 1. Remove files that were tracked in `old_files` and removed in `new_files`.
         for rel in old_files.keys() {
@@ -1296,9 +1378,15 @@ impl Repo {
             }
         }
 
-        // 2. Write added/updated tracked files without touching unrelated files/build outputs.
+        // 2. Write ONLY added or changed tracked files; leave unchanged tracked files untouched
+        //    so unrelated local edits in the working copy are NEVER overwritten!
         for (rel, f) in &new_files {
             let dst = root.join(rel);
+            if let Some(of) = old_files.get(rel) {
+                if Self::flat_file_same_content(of, f) && dst.symlink_metadata().is_ok() {
+                    continue;
+                }
+            }
             Self::write_flat_file(&dst, f)?;
         }
         Ok(())

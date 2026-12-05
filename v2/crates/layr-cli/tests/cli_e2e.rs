@@ -114,6 +114,8 @@ fn cli_full_workflow_layers_checkpoints_overlap_retest_queue_and_import_v1() {
     let fsm = assert_ok(&run_layr(&home, Some(&a1_dir), &["fsmonitor", "2", "0"]), "fsmonitor");
     let parts: Vec<&str> = fsm.split('\0').collect();
     assert!(parts.len() >= 2 && parts.contains(&"app.txt"), "fsmonitor output: {parts:?}");
+    // Restore clean `main/app.txt` before landing `agent-1`'s change to `app.txt` via queue.
+    fs::write(main_dir.join("app.txt"), "hello v2\n").unwrap();
 
     // 6. Retest memoization (1st miss -> 2nd CACHED_PASS)
     let r1 = assert_ok(
@@ -660,6 +662,62 @@ fn cli_regression_attar_164_cutover_defects() {
     assert!(mig_cache.contains("cargo"), "v1 regenerable target must be migrated: {mig_cache}");
     let mig_remotes = assert_ok(&run_layr(&home, Some(&v1app_main), &["remote", "list"]), "mig remotes");
     assert!(mig_remotes.contains("upstream"), "v1 remote.upstream.url@uuid must be migrated: {mig_remotes}");
+
+    // 5. Queue run dirty-workspace safety (exact repro from attar#164 follow-up on v2.0.4):
+    //    (a) Unrelated unsaved edit in `main` MUST survive `layr queue run` untouched + stay in `status`.
+    //    (b) Colliding unsaved edit in `main` MUST fail loudly without advancing `main` or losing the edit!
+    assert_ok(&run_layr(&home, None, &["init", "qsafe"]), "init qsafe");
+    let qmain = home.join("projects/qsafe/lines/main");
+    fs::write(qmain.join("file"), "incoming\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&qmain), &["commit", "-m", "commit incoming"]), "commit incoming");
+
+    // Topic line modifying only `feature`
+    assert_ok(&run_layr(&home, Some(&qmain), &["line", "new", "topic-a"]), "line new topic-a");
+    let qtopic_a = home.join("projects/qsafe/lines/topic-a");
+    fs::write(qtopic_a.join("feature"), "feat-v1\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&qtopic_a), &["commit", "-m", "add feature"]), "commit feature");
+    assert_ok(&run_layr(&home, Some(&qtopic_a), &["merge", "main"]), "topic-a merge main");
+    assert_ok(&run_layr(&home, Some(&qtopic_a), &["merge", "@", "--queue"]), "queue topic-a");
+
+    // Operator writes unsaved edit to UNRELATED `main/file`
+    fs::write(qmain.join("file"), "unsaved operator edit\n").unwrap();
+    let qrun_ok = assert_ok(&run_layr(&home, Some(&qmain), &["queue", "run"]), "queue run unrelated dirty");
+    assert!(qrun_ok.contains("[MERGED]"), "expected [MERGED], got: {qrun_ok}");
+    assert_eq!(fs::read_to_string(qmain.join("feature")).unwrap(), "feat-v1\n");
+    assert_eq!(
+        fs::read_to_string(qmain.join("file")).unwrap(),
+        "unsaved operator edit\n",
+        "queue run MUST preserve unrelated unsaved edits in main!"
+    );
+    let qstatus = assert_ok(&run_layr(&home, Some(&qmain), &["status"]), "status after queue run");
+    assert!(qstatus.contains("file"), "unrelated dirty edit must remain visible in status: {qstatus}");
+
+    // Now test COLLIDING unsaved edit on `feature`: queue run MUST refuse cleanly and keep edit!
+    let sha_before_collide = assert_ok(&run_layr(&home, Some(&qmain), &["rev-parse", "@"]), "sha before collide")
+        .trim()
+        .to_string();
+    assert_ok(&run_layr(&home, Some(&qmain), &["line", "new", "topic-b"]), "line new topic-b");
+    let qtopic_b = home.join("projects/qsafe/lines/topic-b");
+    fs::write(qtopic_b.join("feature"), "feat-v2\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&qtopic_b), &["commit", "-m", "update feature"]), "commit feature v2");
+    assert_ok(&run_layr(&home, Some(&qtopic_b), &["merge", "@", "--queue"]), "queue topic-b");
+
+    fs::write(qmain.join("feature"), "unsaved colliding edit\n").unwrap();
+    let qrun_collide = run_layr(&home, Some(&qmain), &["queue", "run"]);
+    assert!(
+        !qrun_collide.status.success(),
+        "queue run MUST fail loudly when a colliding dirty edit in main would be overwritten!"
+    );
+    assert_eq!(
+        fs::read_to_string(qmain.join("feature")).unwrap(),
+        "unsaved colliding edit\n",
+        "colliding unsaved edit in main MUST NOT be overwritten!"
+    );
+    assert_eq!(
+        assert_ok(&run_layr(&home, Some(&qmain), &["rev-parse", "@"]), "sha after collide").trim(),
+        sha_before_collide,
+        "refs/heads/main MUST NOT advance when queue run refuses colliding dirty workspace!"
+    );
 
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&bare);

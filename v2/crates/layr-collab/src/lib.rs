@@ -547,6 +547,27 @@ pub fn atomic_merge_with_warm_cache(
     merged_commit: &CommitRecord,
     warm_caches: &[WarmCacheAttach],
 ) -> Result<()> {
+    // Pre-flight check ALL local lines attached to `change.target_ref` BEFORE advancing refs or
+    // marking the change merged: unrelated dirty files are preserved, while colliding dirty edits
+    // or untracked files refuse cleanly without mutating state.
+    let mut attached_updates = Vec::new();
+    for line in repo.list_lines()? {
+        if line.attached_ref.as_deref() == Some(change.target_ref.as_str()) {
+            let old_heads = line.layer_heads.clone();
+            let mut new_line = line.clone();
+            new_line
+                .layer_heads
+                .insert("main".to_string(), merged_commit.oid.clone());
+            repo.check_tree_transition_safe(&new_line, &old_heads, &new_line.layer_heads)?;
+            attached_updates.push((new_line, old_heads));
+        }
+    }
+
+    // Apply working-tree transitions first (errors propagate; never silently discarded).
+    for (new_line, old_heads) in &attached_updates {
+        repo.sync_line_workspace_from_trees(new_line, old_heads)?;
+    }
+
     let now = now_unix();
     repo.db.write(|tx| {
         tx.execute(
@@ -577,21 +598,20 @@ pub fn atomic_merge_with_warm_cache(
             "UPDATE changes SET status = 'merged', head_oid = ?1, updated_at = ?2 WHERE id = ?3",
             params![merged_commit.oid, now, change.id],
         )?;
+        for (new_line, _) in &attached_updates {
+            let heads_json = serde_json::to_string(&new_line.layer_heads)?;
+            tx.execute(
+                "UPDATE lines SET layer_heads_json = ?1 WHERE name = ?2",
+                params![heads_json, new_line.name],
+            )?;
+        }
         Ok(())
     })?;
-    // Update local `main` line if attached to `target_ref` (non-destructively!)
-    if let Some(mut main_line) = repo.get_line("main")? {
-        if main_line.attached_ref.as_deref() == Some(change.target_ref.as_str()) {
-            let old_heads = main_line.layer_heads.clone();
-            main_line.layer_heads.insert("main".to_string(), merged_commit.oid.clone());
-            let heads_json = serde_json::to_string(&main_line.layer_heads)?;
-            repo.db.write(|tx| {
-                tx.execute("UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]' WHERE name = 'main'", params![heads_json])?;
-                Ok(())
-            })?;
-            let _ = repo.sync_line_workspace_from_trees(&main_line, &old_heads);
-            let _ = repo.refresh_line_git("main");
-        }
+
+    // Refresh native `.git` and live dirty-path status (preserving any unrelated dirty edits!).
+    for (new_line, _) in &attached_updates {
+        let _ = repo.refresh_line_git(&new_line.name);
+        let _ = repo.status(&new_line.name);
     }
     Ok(())
 }
