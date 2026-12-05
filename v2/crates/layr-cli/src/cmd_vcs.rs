@@ -1152,28 +1152,67 @@ pub fn cmd_tag(ctx: &CliCtx, name: Option<String>, rev: Option<String>) -> Resul
 
 pub fn cmd_layer_list(ctx: &CliCtx) -> Result<()> {
     let repo = ctx.open_repo()?;
+    let _ = repo.sync_declared_layers_from_config(None);
     let layers = repo.list_layers()?;
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&layers)?);
         return Ok(());
     }
     for l in layers {
+        let extra = match (&l.visibility, &l.remote_url) {
+            (layr_core::LayerVisibility::Git, Some(url)) => format!("remote={url}"),
+            (layr_core::LayerVisibility::Git, None) => "remote=(local)".to_string(),
+            (layr_core::LayerVisibility::Private, _) => format!("peers={}", l.wrapped_keys.len()),
+            (layr_core::LayerVisibility::Public, _) => "base".to_string(),
+        };
         println!(
-            "{:<14} {:<10} paths={:?} peers={}",
+            "{:<14} {:<10} paths={:?} {}",
             l.name,
             l.visibility.as_str(),
             l.paths,
-            l.wrapped_keys.len()
+            extra
         );
     }
     Ok(())
 }
 
-pub fn cmd_layer_create(ctx: &CliCtx, name: String, paths: Vec<String>) -> Result<()> {
+pub fn cmd_layer_create(
+    ctx: &CliCtx,
+    name: String,
+    paths: Vec<String>,
+    remote: Option<String>,
+    visibility: Option<String>,
+) -> Result<()> {
     let repo = ctx.open_repo()?;
-    let l = repo.create_private_layer(&name, paths)?;
+    let vis = match visibility.as_deref() {
+        Some("git") => "git",
+        Some("private") => "private",
+        Some(other) => bail!("invalid layer visibility '{other}' (expected 'git' or 'private')"),
+        None => {
+            if remote.is_some() {
+                "git"
+            } else {
+                "private"
+            }
+        }
+    };
+    let l = if vis == "git" {
+        repo.create_git_layer(&name, paths, remote)?
+    } else {
+        if remote.is_some() {
+            bail!("--remote is only valid for visibility='git' layers (ADR-0009)");
+        }
+        repo.create_private_layer(&name, paths)?
+    };
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&l)?);
+    } else if l.visibility == layr_core::LayerVisibility::Git {
+        println!(
+            "Created git-backed access layer '{}' (paths={:?}, remote={})",
+            l.name,
+            l.paths,
+            l.remote_url.as_deref().unwrap_or("(none)")
+        );
     } else {
         println!("Created encrypted layer '{}' (paths={:?})", l.name, l.paths);
     }

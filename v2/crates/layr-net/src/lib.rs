@@ -29,7 +29,8 @@ pub use protocol::{
     RemoteRunRequest, RemoteRunResponse, WireCommitRecord, MAX_NETWORK_FRAME_RAW_LEN,
 };
 pub use remote::{
-    lazy_clone_project, sync_pull, sync_push, sync_push_layers, sync_push_tags, LazyCloneReport,
+    lazy_clone_project, resolve_remote_policy, sync_pull, sync_pull_git_layers, sync_push,
+    sync_push_git_layers, sync_push_layers, sync_push_tags, GitLayerSyncReport, LazyCloneReport,
     RemoteTransport, S3Store, SyncReport,
 };
 
@@ -43,7 +44,7 @@ mod tests {
     use layr_objects::{GitObjKind, ObjectPool};
     use std::collections::BTreeMap;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::Arc;
 
@@ -417,6 +418,7 @@ mod tests {
         let _ = fs::remove_dir_all(&home_b);
     }
 
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn read_through_cascade_fetches_missing_chunks_and_git_from_live_peer() {
         let home_a = init_named_home("cascade-a", "studio-1");
@@ -508,6 +510,7 @@ mod tests {
         let _ = fs::remove_dir_all(&home_a);
         let _ = fs::remove_dir_all(&home_b);
     }
+
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_remote_run_endpoint_roundtrip_with_signed_check_attachment() {
@@ -995,5 +998,212 @@ mod tests {
         server_a.shutdown();
         let _ = fs::remove_dir_all(&home_a);
         let _ = fs::remove_dir_all(&home_b);
+    }
+
+    #[test]
+    fn git_backed_stacked_access_layers_isolated_push_and_graceful_partial_pull() {
+        let home_a = init_named_home("git-layers-a", "owner");
+        let home_b = init_named_home("git-layers-b", "client-acme");
+        let bare_main = tmp_dir("bare-main");
+        let bare_internal = tmp_dir("bare-internal");
+        let bare_acme = tmp_dir("bare-acme");
+        for b in [&bare_main, &bare_internal, &bare_acme] {
+            assert!(Command::new("git")
+                .args(["init", "--bare", b.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        let repo_a = Repo::init(&home_a, "monorepo").unwrap();
+        let main_a = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
+
+        // Configure per-project `origin` in project-local layr.toml (ADR-0009)
+        let mut proj_cfg = repo_a.load_repo_config().unwrap();
+        proj_cfg.remotes.insert(
+            "origin".to_string(),
+            RemotePolicyConfig {
+                url: bare_main.to_string_lossy().to_string(),
+                priority: 50,
+                caches: CacheSyncPolicy::Never,
+                layers: vec!["main".into()],
+                peer_id: None,
+                auth_token: None,
+            },
+        );
+        repo_a.save_repo_config(&proj_cfg).unwrap();
+
+        // Create two Git-backed stacked access layers pointing at distinct bare Git remotes
+        repo_a
+            .create_git_layer(
+                "internal",
+                vec!["internal/**".into()],
+                Some(bare_internal.to_string_lossy().to_string()),
+            )
+            .unwrap();
+        repo_a
+            .create_git_layer(
+                "client-acme",
+                vec!["clients/acme/**".into()],
+                Some(bare_acme.to_string_lossy().to_string()),
+            )
+            .unwrap();
+
+        fs::write(main_a.join("README.md"), "# Public Core\n").unwrap();
+        fs::create_dir_all(main_a.join("internal")).unwrap();
+        fs::write(main_a.join("internal/roadmap.md"), "Secret 2027 roadmap\n").unwrap();
+        fs::create_dir_all(main_a.join("clients/acme")).unwrap();
+        fs::write(main_a.join("clients/acme/config.toml"), "tenant = 'acme'\n").unwrap();
+
+        // Commit-message leak guard MUST refuse mixing across ANY distinct access layers!
+        assert!(
+            repo_a
+                .commit("main", CommitOptions { message: "mixed leak".into(), ..Default::default() })
+                .is_err(),
+            "leak guard must refuse mixing main + internal + client-acme"
+        );
+
+        let main_c = repo_a
+            .commit(
+                "main",
+                CommitOptions {
+                    message: "init core".into(),
+                    layer: Some("main".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let internal_c = repo_a
+            .commit(
+                "main",
+                CommitOptions {
+                    message: "add internal roadmap".into(),
+                    layer: Some("internal".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let acme_c = repo_a
+            .commit(
+                "main",
+                CommitOptions {
+                    message: "add acme config".into(),
+                    layer: Some("client-acme".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Upper Git layers record downward-only Layr-Base pointer + canonical 40-char Git SHA-1!
+        assert_eq!(internal_c[0].oid.len(), 40);
+        assert_eq!(
+            internal_c[0].on_base.map(|g| g.to_hex()),
+            Some(main_c[0].oid.clone())
+        );
+        assert!(internal_c[0].message.contains(&format!("Layr-Base: {}", main_c[0].oid)));
+        assert_eq!(acme_c[0].oid.len(), 40);
+
+        // Push main to `bare_main` (resolved from project-local layr.toml, NOT global config!)
+        let main_push = sync_push(&repo_a, "origin", None).unwrap();
+        assert_eq!(main_push.transport, "git");
+        assert!(main_push.filtered_layers.contains(&"internal".to_string()));
+        assert!(main_push.filtered_layers.contains(&"client-acme".to_string()));
+
+        // Push upper Git layers to their respective dedicated bare Git repos
+        let gl_push = sync_push_git_layers(&repo_a, None, "main").unwrap();
+        assert_eq!(gl_push.synced.len(), 2);
+
+        // Verify strict physical isolation across all 3 bare Git repositories!
+        let ls_tree = |bare: &Path| -> String {
+            let out = Command::new("git")
+                .arg("--git-dir")
+                .arg(bare)
+                .args(["ls-tree", "-r", "--name-only", "refs/heads/main"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        let main_tree = ls_tree(&bare_main);
+        assert!(main_tree.contains("README.md"));
+        assert!(main_tree.contains("layr.toml"));
+        assert!(!main_tree.contains("roadmap.md"), "internal leaked to main bare repo!");
+        assert!(!main_tree.contains("config.toml"), "acme leaked to main bare repo!");
+
+        let internal_tree = ls_tree(&bare_internal);
+        assert!(internal_tree.contains("internal/roadmap.md"));
+        assert!(!internal_tree.contains("README.md"));
+        assert!(!internal_tree.contains("config.toml"));
+
+        let acme_tree = ls_tree(&bare_acme);
+        assert!(acme_tree.contains("clients/acme/config.toml"));
+        assert!(!acme_tree.contains("README.md"));
+        assert!(!acme_tree.contains("roadmap.md"));
+
+        // Verify `Layr-Base:` trailer is preserved in native `git log` of `bare_internal`!
+        let log_internal = Command::new("git")
+            .arg("--git-dir")
+            .arg(&bare_internal)
+            .args(["log", "-1", "--format=%B", "refs/heads/main"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&log_internal.stdout)
+            .contains(&format!("Layr-Base: {}", main_c[0].oid)));
+
+        // Now simulate a client machine (`home_b`) that has access to `bare_main` and `bare_acme`,
+        // while `bare_internal` is inaccessible (deleted / 403 / no SSH key).
+        fs::remove_dir_all(&bare_internal).unwrap();
+
+        let repo_b = Repo::init(&home_b, "monorepo").unwrap();
+        let mut cfg_b = repo_b.load_repo_config().unwrap();
+        cfg_b.remotes.insert(
+            "origin".to_string(),
+            RemotePolicyConfig {
+                url: bare_main.to_string_lossy().to_string(),
+                priority: 50,
+                caches: CacheSyncPolicy::Never,
+                layers: vec!["main".into()],
+                peer_id: None,
+                auth_token: None,
+            },
+        );
+        repo_b.save_repo_config(&cfg_b).unwrap();
+
+        sync_pull(&repo_b, "origin", None).unwrap();
+        if let Some(mut line_b) = repo_b.get_line("main").unwrap() {
+            let main_oid = repo_b.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid;
+            line_b.layer_heads.insert("main".into(), main_oid);
+            repo_b.db.write(|tx| {
+                tx.execute(
+                    "UPDATE lines SET layer_heads_json = ?1 WHERE name = 'main'",
+                    rusqlite::params![serde_json::to_string(&line_b.layer_heads)?],
+                )?;
+                Ok(())
+            }).unwrap();
+            repo_b.materialize_line_layers(&line_b).unwrap();
+        }
+
+        // Graceful partial pull MUST succeed, mount `client-acme`, and skip `internal` cleanly!
+        let gl_pull = sync_pull_git_layers(&repo_b, "main", None, "main", true).unwrap();
+        assert_eq!(gl_pull.synced.len(), 1);
+        assert_eq!(gl_pull.synced[0].0, "client-acme");
+        assert_eq!(gl_pull.skipped_unauthorized.len(), 1);
+        assert_eq!(gl_pull.skipped_unauthorized[0].0, "internal");
+
+        let main_b = PathBuf::from(repo_b.get_line("main").unwrap().unwrap().path);
+        assert_eq!(fs::read_to_string(main_b.join("README.md")).unwrap(), "# Public Core\n");
+        assert_eq!(
+            fs::read_to_string(main_b.join("clients/acme/config.toml")).unwrap(),
+            "tenant = 'acme'\n"
+        );
+        assert!(
+            !main_b.join("internal/roadmap.md").exists(),
+            "unauthorized layer file must not exist on partial client!"
+        );
+
+        let _ = fs::remove_dir_all(&home_a);
+        let _ = fs::remove_dir_all(&home_b);
+        let _ = fs::remove_dir_all(&bare_main);
+        let _ = fs::remove_dir_all(&bare_acme);
     }
 }

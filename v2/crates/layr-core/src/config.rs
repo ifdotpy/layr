@@ -88,6 +88,8 @@ pub enum CacheSyncPolicy {
 pub struct RepoConfig {
     #[serde(default)]
     pub layers: BTreeMap<String, LayerDecl>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub remotes: BTreeMap<String, RemotePolicyConfig>,
     #[serde(default)]
     pub caches: BTreeMap<String, CacheDecl>,
     #[serde(default)]
@@ -98,11 +100,16 @@ pub struct RepoConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LayerDecl {
-    /// `"public"` (base `main` only) or `"private"` (encrypted, ADR-0003).
+    /// `"public"` (base `main` only), `"git"` (Git-backed stacked access layer, ADR-0009),
+    /// or `"private"` (client-side AEAD encrypted, ADR-0003).
+    #[serde(default)]
     pub visibility: String,
-    /// Glob patterns owned by this layer (e.g. `[".env*", "secrets/**"]`).
+    /// Glob patterns owned by this layer (e.g. `["internal/**"]` or `[".env*", "secrets/**"]`).
     #[serde(default)]
     pub paths: Vec<String>,
+    /// Dedicated Git remote URL for `visibility = "git"` layers (ADR-0009).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -254,13 +261,25 @@ impl RepoConfig {
             return Ok(Self::default());
         }
         let text = fs::read_to_string(&path)?;
-        let cfg: Self = toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
-        for (name, decl) in &cfg.layers {
+        let mut cfg: Self = toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        for (name, decl) in &mut cfg.layers {
+            if decl.visibility.trim().is_empty() {
+                decl.visibility = if name == "main" {
+                    "public".to_string()
+                } else if decl.remote.is_some() {
+                    "git".to_string()
+                } else {
+                    "private".to_string()
+                };
+            }
             if name == "main" && decl.visibility != "public" {
                 bail!("layer 'main' must have visibility = 'public'");
             }
-            if decl.visibility != "public" && decl.visibility != "private" {
-                bail!("layer '{name}' has invalid visibility '{}' (expected public or private)", decl.visibility);
+            if !matches!(decl.visibility.as_str(), "public" | "git" | "private") {
+                bail!(
+                    "layer '{name}' has invalid visibility '{}' (expected public, git, or private)",
+                    decl.visibility
+                );
             }
         }
         Ok(cfg)

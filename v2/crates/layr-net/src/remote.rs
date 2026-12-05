@@ -224,6 +224,20 @@ pub struct SyncReport {
     pub synced_refs: usize,
     pub synced_caches: usize,
     pub filtered_layers: Vec<String>,
+    /// Git-backed upper layers (`visibility = "git"`, ADR-0009) synced with their dedicated remotes.
+    #[serde(default)]
+    pub synced_git_layers: Vec<String>,
+    /// Git-backed upper layers skipped gracefully due to missing credentials / access denial.
+    #[serde(default)]
+    pub skipped_unauthorized_layers: Vec<(String, String)>,
+}
+
+/// Result of syncing `visibility = "git"` stacked access layers with their dedicated Git remotes (ADR-0009).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GitLayerSyncReport {
+    pub synced: Vec<(String, String)>,
+    pub skipped_unauthorized: Vec<(String, String)>,
+    pub skipped_empty: Vec<String>,
 }
 
 // =============================================================================
@@ -535,16 +549,185 @@ impl S3Store {
 // Unified `sync_push` / `sync_pull`
 // =============================================================================
 
-fn resolve_remote_policy(repo: &Repo, remote_name: &str) -> Result<(GlobalConfig, RemotePolicyConfig)> {
+/// Resolve remote policy with per-project precedence (ADR-0009):
+/// 1. Project `layr.toml` (`[remotes.<name>]` in tracked `main/layr.toml` or `<project_dir>/layr.toml`)
+/// 2. Global `~/.layr/config.toml` (`[remotes.<name>]`).
+pub fn resolve_remote_policy(repo: &Repo, remote_name: &str) -> Result<(GlobalConfig, RemotePolicyConfig)> {
     // Reload global config from disk so newly paired/configured remotes are immediately visible.
     let cfg = GlobalConfig::load_or_init(&repo.home).unwrap_or_else(|_| repo.global_cfg.clone());
+    if let Ok(repo_cfg) = repo.load_repo_config() {
+        if let Some(mut p) = repo_cfg.remotes.get(remote_name).cloned() {
+            // Inherit auth credentials from matching global remote if omitted in project config.
+            if let Some(global_p) = cfg.remotes.get(remote_name) {
+                if p.auth_token.is_none() {
+                    p.auth_token = global_p.auth_token.clone();
+                }
+                if p.peer_id.is_none() {
+                    p.peer_id = global_p.peer_id.clone();
+                }
+            }
+            return Ok((cfg, p));
+        }
+    }
     if let Some(p) = cfg.remotes.get(remote_name) {
         return Ok((cfg.clone(), p.clone()));
     }
     if let Some(p) = repo.global_cfg.remotes.get(remote_name) {
         return Ok((repo.global_cfg.clone(), p.clone()));
     }
-    bail!("remote '{remote_name}' is not configured in ~/.layr/config.toml");
+    bail!("remote '{remote_name}' is not configured in layr.toml or ~/.layr/config.toml");
+}
+
+/// Classify whether a `git fetch` error indicates missing authorization, private repo denial,
+/// or an unreachable layer remote that should be gracefully skipped during partial sync (ADR-0009).
+fn is_inaccessible_git_layer_error(err_text: &str) -> bool {
+    let lower = err_text.to_ascii_lowercase();
+    [
+        "permission denied",
+        "authentication failed",
+        "could not read username",
+        "could not read password",
+        "terminal prompts disabled",
+        "repository not found",
+        "does not appear to be a git repository",
+        "unable to access",
+        "not found",
+        "forbidden",
+        "unauthorized",
+        "403",
+        "401",
+        "access denied",
+        "could not read from remote repository",
+        "host key verification failed",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_empty_git_remote_ref_error(err_text: &str) -> bool {
+    let lower = err_text.to_ascii_lowercase();
+    lower.contains("couldn't find remote ref") || lower.contains("could not find remote ref")
+}
+
+/// Push all (or selected) `visibility = "git"` stacked access layers that declare a `remote_url`
+/// to their respective dedicated Git remotes (ADR-0009).
+pub fn sync_push_git_layers(
+    repo: &Repo,
+    explicit_layers: Option<&[String]>,
+    branch: &str,
+) -> Result<GitLayerSyncReport> {
+    let git_layers = repo.sync_declared_layers_from_config(None)?;
+    let filter: Option<HashSet<&str>> =
+        explicit_layers.map(|ls| ls.iter().map(|s| s.as_str()).collect());
+    let mut report = GitLayerSyncReport::default();
+
+    for layer in git_layers {
+        if let Some(ref f) = filter {
+            if !f.contains(layer.name.as_str()) {
+                continue;
+            }
+        }
+        let Some(ref remote_url) = layer.remote_url else {
+            continue;
+        };
+        let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+        let has_local_ref = repo
+            .get_ref(&layer.name, &format!("refs/layers/{}/heads/{short_branch}", layer.name))?
+            .is_some()
+            || repo
+                .get_ref(&layer.name, &format!("refs/layers/{}/heads/main", layer.name))?
+                .is_some();
+        if !has_local_ref {
+            report.skipped_empty.push(layer.name);
+            continue;
+        }
+        let oid = repo.push_layer_to_git_remote(&layer.name, remote_url, short_branch)?;
+        report.synced.push((layer.name, oid.to_hex()));
+    }
+
+    Ok(report)
+}
+
+/// Pull all (or selected) `visibility = "git"` stacked access layers from their dedicated Git
+/// remotes (ADR-0009), update `line_name`'s `layer_heads`, and materialize authorized layers into
+/// the unified working tree.
+///
+/// When `graceful_partial == true`, any layer whose remote refuses access (401/403/permission
+/// denied/repo not found) is cleanly skipped and reported in `skipped_unauthorized` without
+/// failing the sync.
+pub fn sync_pull_git_layers(
+    repo: &Repo,
+    line_name: &str,
+    explicit_layers: Option<&[String]>,
+    branch: &str,
+    graceful_partial: bool,
+) -> Result<GitLayerSyncReport> {
+    let line_opt = repo.get_line(line_name)?;
+    let line_path_buf = line_opt.as_ref().map(|l| PathBuf::from(&l.path));
+    let git_layers = repo.sync_declared_layers_from_config(line_path_buf.as_deref())?;
+    let filter: Option<HashSet<&str>> =
+        explicit_layers.map(|ls| ls.iter().map(|s| s.as_str()).collect());
+    let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+
+    let mut report = GitLayerSyncReport::default();
+    let mut updated_heads: Vec<(String, String)> = Vec::new();
+
+    for layer in git_layers {
+        if let Some(ref f) = filter {
+            if !f.contains(layer.name.as_str()) {
+                continue;
+            }
+        }
+        let Some(ref remote_url) = layer.remote_url else {
+            continue;
+        };
+        match repo.fetch_layer_from_git_remote(&layer.name, remote_url, short_branch) {
+            Ok(tip) => {
+                let hex = tip.to_hex();
+                report.synced.push((layer.name.clone(), hex.clone()));
+                updated_heads.push((layer.name, hex));
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if is_empty_git_remote_ref_error(&msg) {
+                    report.skipped_empty.push(layer.name);
+                } else if graceful_partial && is_inaccessible_git_layer_error(&msg) {
+                    report.skipped_unauthorized.push((layer.name, msg));
+                } else if graceful_partial {
+                    report.skipped_unauthorized.push((layer.name, msg));
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    if !updated_heads.is_empty() {
+        if let Some(mut line) = repo.get_line(line_name)? {
+            let old_heads = line.layer_heads.clone();
+            let mut changed = false;
+            for (lname, oid) in updated_heads {
+                if line.layer_heads.get(&lname).map(|s| s.as_str()) != Some(oid.as_str()) {
+                    line.layer_heads.insert(lname, oid);
+                    changed = true;
+                }
+            }
+            if changed {
+                repo.db.write(|tx| {
+                    tx.execute(
+                        "UPDATE lines SET layer_heads_json = ?1 WHERE name = ?2",
+                        rusqlite::params![serde_json::to_string(&line.layer_heads)?, line.name],
+                    )?;
+                    Ok(())
+                })?;
+                if line.mount_kind != "lazy" {
+                    let _ = repo.sync_line_workspace_from_trees(&line, &old_heads);
+                }
+            }
+        }
+    }
+
+    Ok(report)
 }
 
 fn effective_include_caches(
@@ -601,6 +784,8 @@ pub fn sync_push_tags(repo: &Repo, remote_name: &str) -> Result<SyncReport> {
             synced_refs: pushed_refs,
             synced_caches: 0,
             filtered_layers: Vec::new(),
+            synced_git_layers: Vec::new(),
+            skipped_unauthorized_layers: Vec::new(),
         });
     }
     sync_push_layers(repo, remote_name, Some(&["main".to_string()]), Some(false))
@@ -679,6 +864,8 @@ pub fn sync_push_layers(
                 synced_refs: pushed_refs,
                 synced_caches: 0,
                 filtered_layers: filtered.into_iter().collect(),
+                synced_git_layers: Vec::new(),
+                skipped_unauthorized_layers: Vec::new(),
             })
         }
         RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
@@ -897,6 +1084,8 @@ pub fn sync_push_layers(
                 synced_refs: push_resp.accepted_refs,
                 synced_caches: push_resp.accepted_caches,
                 filtered_layers,
+                synced_git_layers: Vec::new(),
+                skipped_unauthorized_layers: Vec::new(),
             })
         }
         RemoteTransport::S3 { .. } => {
@@ -983,6 +1172,8 @@ pub fn sync_push_layers(
                 synced_refs: snapshot.refs.len(),
                 synced_caches: snapshot.cache_entries.len(),
                 filtered_layers,
+                synced_git_layers: Vec::new(),
+                skipped_unauthorized_layers: Vec::new(),
             })
         }
     }
@@ -1032,6 +1223,8 @@ pub fn sync_pull(
                 synced_refs: 1,
                 synced_caches: 0,
                 filtered_layers: filtered,
+                synced_git_layers: Vec::new(),
+                skipped_unauthorized_layers: Vec::new(),
             })
             .map(|mut r| {
                 let _ = tip;
@@ -1093,6 +1286,8 @@ pub fn sync_pull(
                 synced_refs: applied.accepted_refs,
                 synced_caches: applied.accepted_caches,
                 filtered_layers: Vec::new(),
+                synced_git_layers: Vec::new(),
+                skipped_unauthorized_layers: Vec::new(),
             })
         }
         RemoteTransport::S3 { .. } => {
@@ -1141,6 +1336,8 @@ pub fn sync_pull(
                 synced_refs: applied.accepted_refs,
                 synced_caches: applied.accepted_caches,
                 filtered_layers: Vec::new(),
+                synced_git_layers: Vec::new(),
+                skipped_unauthorized_layers: Vec::new(),
             })
         }
     }
@@ -1241,11 +1438,18 @@ pub fn lazy_clone_project(
     if let Some(ref oid) = main_oid {
         layer_heads.insert("main".to_string(), oid.clone());
     }
-    if let Ok(keys) = repo.layer_keys() {
-        for lname in keys.keys() {
-            if let Ok(Some(r)) = repo.get_ref(lname, &format!("refs/layers/{lname}/heads/main")) {
-                layer_heads.insert(lname.clone(), r.target_oid);
-            }
+    let unlocked = repo.layer_keys().unwrap_or_default();
+    for layer in repo.list_layers().unwrap_or_default() {
+        if layer.name == "main" {
+            continue;
+        }
+        if layer.visibility == LayerVisibility::Private && !unlocked.contains_key(&layer.name) {
+            continue;
+        }
+        if let Ok(Some(r)) =
+            repo.get_ref(&layer.name, &format!("refs/layers/{}/heads/main", layer.name))
+        {
+            layer_heads.insert(layer.name, r.target_oid);
         }
     }
     repo.db.write(|tx| {
@@ -1335,8 +1539,21 @@ fn collect_push_objects(
     let mut private_blobs = HashSet::new();
     let keys = repo.layer_keys().unwrap_or_default();
 
+    let mut git_layers: HashSet<String> = snapshot
+        .layers
+        .iter()
+        .filter(|l| l.visibility.is_git_backed())
+        .map(|l| l.name.clone())
+        .collect();
+    for l in repo.list_layers().unwrap_or_default() {
+        if l.visibility.is_git_backed() {
+            git_layers.insert(l.name);
+        }
+    }
+    git_layers.insert("main".to_string());
+
     for c in &snapshot.commits {
-        if c.layer == "main" {
+        if git_layers.contains(&c.layer) || c.oid.len() == 40 {
             if let Ok(go) = GitOid::from_hex(&c.oid) {
                 git_oids.insert(go);
             }
@@ -1686,11 +1903,19 @@ fn pull_missing_objects_parallel(
         let mut pulled_git = 0usize;
         let mut skipped = 0usize;
 
-        // 1. Wave-parallel BFS over canonical Git objects (`main` commits -> trees -> blobs).
+        let mut git_layers: HashSet<String> = snap
+            .layers
+            .iter()
+            .filter(|l| l.visibility.is_git_backed())
+            .map(|l| l.name.clone())
+            .collect();
+        git_layers.insert("main".to_string());
+
+        // 1. Wave-parallel BFS over canonical Git objects (`main` and `git`-backed layers -> trees -> blobs).
         let mut git_seen = HashSet::new();
         let mut git_wave = Vec::new();
         for c in &snap.commits {
-            if c.layer == "main" {
+            if git_layers.contains(&c.layer) || c.oid.len() == 40 {
                 if let Ok(co) = GitOid::from_hex(&c.oid) {
                     if git_seen.insert(co) {
                         git_wave.push(co);
@@ -1739,7 +1964,7 @@ fn pull_missing_objects_parallel(
         let mut priv_roots = Vec::new();
         let mut priv_trees: Vec<(String, ObjectId)> = Vec::new();
         for c in &snap.commits {
-            if c.layer == "main" {
+            if git_layers.contains(&c.layer) || c.oid.len() == 40 {
                 continue;
             }
             if let Ok(co) = ObjectId::from_hex(&c.oid) {
@@ -1883,6 +2108,9 @@ fn merge_meta_snapshots(
             }
             if ex.key_id.is_none() {
                 ex.key_id = inc.key_id.clone();
+            }
+            if inc.remote_url.is_some() {
+                ex.remote_url = inc.remote_url.clone();
             }
         } else {
             base.layers.push(inc.clone());

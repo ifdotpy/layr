@@ -486,6 +486,12 @@ enum LayerCmd {
         name: String,
         #[arg(long, value_delimiter = ',')]
         paths: Vec<String>,
+        /// Dedicated Git remote URL for a Git-backed stacked access layer (`visibility = "git"`, ADR-0009)
+        #[arg(long)]
+        remote: Option<String>,
+        /// Layer visibility: `git` (dedicated Git remote) or `private` (client-side AEAD encrypted)
+        #[arg(long)]
+        visibility: Option<String>,
     },
     Grant {
         layer: String,
@@ -594,9 +600,17 @@ enum RemoteCmd {
         layers: Vec<String>,
         #[arg(long, default_value = "auto")]
         caches: String,
+        /// Save remote in project-local `layr.toml` instead of global `~/.layr/config.toml` (ADR-0009)
+        #[arg(long)]
+        local: bool,
     },
     List,
-    Remove { name: String },
+    Remove {
+        name: String,
+        /// Remove from project-local `layr.toml` instead of global `~/.layr/config.toml`
+        #[arg(long)]
+        local: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -724,7 +738,12 @@ fn run_cli(cli: Cli) -> Result<i32> {
         Cmd::Tag { name, rev } => cmd_vcs::cmd_tag(&ctx, name, rev)?,
         Cmd::Layer { sub } => match sub {
             LayerCmd::List => cmd_vcs::cmd_layer_list(&ctx)?,
-            LayerCmd::Create { name, paths } => cmd_vcs::cmd_layer_create(&ctx, name, paths)?,
+            LayerCmd::Create {
+                name,
+                paths,
+                remote,
+                visibility,
+            } => cmd_vcs::cmd_layer_create(&ctx, name, paths, remote, visibility)?,
             LayerCmd::Grant { layer, peer_id } => cmd_vcs::cmd_layer_grant(&ctx, layer, peer_id)?,
         },
         Cmd::Cache { sub } => match sub {
@@ -831,11 +850,16 @@ fn run_cli(cli: Cli) -> Result<i32> {
             PeerCmd::Grant { peer_id, caps } => cmd_net::cmd_peer_grant(&ctx, peer_id, caps)?,
         },
         Cmd::Remote { sub } => match sub {
-            RemoteCmd::Add { name, url, priority, layers, caches } => {
-                cmd_net::cmd_remote_add(&ctx, name, url, priority, layers, caches)?
-            }
+            RemoteCmd::Add {
+                name,
+                url,
+                priority,
+                layers,
+                caches,
+                local,
+            } => cmd_net::cmd_remote_add(&ctx, name, url, priority, layers, caches, local)?,
             RemoteCmd::List => cmd_net::cmd_remote_list(&ctx)?,
-            RemoteCmd::Remove { name } => cmd_net::cmd_remote_remove(&ctx, name)?,
+            RemoteCmd::Remove { name, local } => cmd_net::cmd_remote_remove(&ctx, name, local)?,
         },
         Cmd::Push {
             remote,

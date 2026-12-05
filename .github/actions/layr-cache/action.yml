@@ -1,0 +1,94 @@
+name: 'Layr Build Cache & Compiler Wrapper'
+description: 'Install Layr v2, configure layr-cc action cache, and warm/save unlimited build caches via Layr Cloud (ADR-0009).'
+inputs:
+  project:
+    description: 'Layr project name on the cloud gateway (e.g. layr, attar)'
+    required: true
+  cloud-url:
+    description: 'Base Layr Cloud URL (default: https://cloud.layr.ws)'
+    required: false
+    default: 'https://cloud.layr.ws'
+  version:
+    description: 'Layr release tag to install (default: latest)'
+    required: false
+    default: 'latest'
+  token:
+    description: 'Optional Layr gateway bearer token (or configure Ed25519 peer auth)'
+    required: false
+    default: ''
+  mode:
+    description: 'Action mode: setup (install + warm), warm (pull + warm only), or save (save + push caches)'
+    required: false
+    default: 'setup'
+  enable-layr-cc:
+    description: 'Expose layr-cc symlink and export RUSTC_WRAPPER=layr-cc'
+    required: false
+    default: 'true'
+  cache-name:
+    description: 'Optional specific cache name from layr.toml to warm/save (default: all)'
+    required: false
+    default: ''
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install Layr v2 CLI
+      if: ${{ inputs.mode == 'setup' }}
+      shell: bash
+      env:
+        LAYR_VERSION: ${{ inputs.version }}
+        LAYR_CLOUD_URL: ${{ inputs.cloud-url }}
+      run: |
+        set -euo pipefail
+        mkdir -p "${HOME}/.local/bin"
+        if ! command -v layr >/dev/null 2>&1; then
+          if [ "${LAYR_VERSION}" = "latest" ]; then
+            curl -fsSL "${LAYR_CLOUD_URL}/p/layr/install.sh" | sh -s -- --prefix "${HOME}/.local"
+          else
+            curl -fsSL "${LAYR_CLOUD_URL}/p/layr/install.sh" | sh -s -- --prefix "${HOME}/.local" --version "${LAYR_VERSION}"
+          fi
+        fi
+        echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+        if [ "${{ inputs.enable-layr-cc }}" = "true" ]; then
+          LAYR_BIN="$(command -v layr || echo "${HOME}/.local/bin/layr")"
+          ln -sf "${LAYR_BIN}" "${HOME}/.local/bin/layr-cc"
+          echo "RUSTC_WRAPPER=layr-cc" >> "${GITHUB_ENV}"
+        fi
+        "${HOME}/.local/bin/layr" version || layr version
+
+    - name: Configure project remote and warm build caches
+      if: ${{ inputs.mode == 'setup' || inputs.mode == 'warm' }}
+      shell: bash
+      env:
+        LAYR_PROJECT: ${{ inputs.project }}
+        LAYR_CLOUD_URL: ${{ inputs.cloud-url }}
+        LAYR_GATEWAY_TOKEN: ${{ inputs.token }}
+        LAYR_CACHE_NAME: ${{ inputs.cache-name }}
+      run: |
+        set -euo pipefail
+        export PATH="${HOME}/.local/bin:${PATH}"
+        REMOTE_URL="${LAYR_CLOUD_URL%/}/v2/p/${LAYR_PROJECT}"
+        layr remote add --local cloud "${REMOTE_URL}" --caches auto --layer main || true
+        layr pull cloud --caches || true
+        if [ -n "${LAYR_CACHE_NAME}" ]; then
+          layr cache warm "${LAYR_CACHE_NAME}" || true
+        else
+          layr cache warm || true
+        fi
+
+    - name: Save and push warm build caches to Layr Cloud
+      if: ${{ inputs.mode == 'save' }}
+      shell: bash
+      env:
+        LAYR_PROJECT: ${{ inputs.project }}
+        LAYR_GATEWAY_TOKEN: ${{ inputs.token }}
+        LAYR_CACHE_NAME: ${{ inputs.cache-name }}
+      run: |
+        set -euo pipefail
+        export PATH="${HOME}/.local/bin:${PATH}"
+        if [ -n "${LAYR_CACHE_NAME}" ]; then
+          layr cache save "${LAYR_CACHE_NAME}"
+        else
+          layr cache save
+        fi
+        layr push cloud --caches

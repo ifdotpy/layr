@@ -217,6 +217,9 @@ impl Repo {
             for (k, v) in local.layers {
                 cfg.layers.insert(k, v);
             }
+            for (k, v) in local.remotes {
+                cfg.remotes.insert(k, v);
+            }
             for (k, v) in local.checks {
                 cfg.checks.insert(k, v);
             }
@@ -251,13 +254,13 @@ impl Repo {
     }
 
     // -------------------------------------------------------------------------
-    // Layers (ADR-0003)
+    // Layers (ADR-0003, ADR-0009)
     // -------------------------------------------------------------------------
 
     pub fn list_layers(&self) -> Result<Vec<LayerRecord>> {
         self.db.read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT name, visibility, key_id, wrapped_keys_json, paths_json, created_at
+                "SELECT name, visibility, key_id, wrapped_keys_json, paths_json, remote_url, created_at
                  FROM layers ORDER BY CASE WHEN name='main' THEN 0 ELSE 1 END, name",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -270,7 +273,8 @@ impl Repo {
                     key_id: r.get(2)?,
                     wrapped_keys: serde_json::from_str(&wrapped_s).unwrap_or_default(),
                     paths: serde_json::from_str(&paths_s).unwrap_or_default(),
-                    created_at: r.get(5)?,
+                    remote_url: r.get(5)?,
+                    created_at: r.get(6)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -279,6 +283,33 @@ impl Repo {
             }
             Ok(out)
         })
+    }
+
+    pub fn get_layer(&self, name: &str) -> Result<Option<LayerRecord>> {
+        Ok(self.list_layers()?.into_iter().find(|l| l.name == name))
+    }
+
+    /// True if `layer_name` stores canonical Git SHA-1 commits/trees/blobs (`main` or any
+    /// `visibility = "git"` stacked access layer per ADR-0009).
+    pub fn layer_uses_git_objects(&self, layer_name: &str) -> bool {
+        if layer_name == "main" {
+            return true;
+        }
+        self.db
+            .read(|conn| {
+                let vis: Option<String> = conn
+                    .query_row(
+                        "SELECT visibility FROM layers WHERE name = ?1",
+                        params![layer_name],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                Ok(vis
+                    .as_deref()
+                    .map(|s| LayerVisibility::from_str(s).is_git_backed())
+                    .unwrap_or(false))
+            })
+            .unwrap_or(false)
     }
 
     pub fn create_private_layer(&self, name: &str, patterns: Vec<String>) -> Result<LayerRecord> {
@@ -295,12 +326,13 @@ impl Repo {
             key_id: Some(key.key_id()),
             wrapped_keys: vec![wrapped],
             paths: patterns.clone(),
+            remote_url: None,
             created_at: now,
         };
         self.db.write(|tx| {
             tx.execute(
-                "INSERT INTO layers(name, visibility, key_id, wrapped_keys_json, paths_json, created_at)
-                 VALUES(?1, 'private', ?2, ?3, ?4, ?5)",
+                "INSERT INTO layers(name, visibility, key_id, wrapped_keys_json, paths_json, remote_url, created_at)
+                 VALUES(?1, 'private', ?2, ?3, ?4, NULL, ?5)",
                 params![
                     rec.name,
                     rec.key_id,
@@ -318,12 +350,123 @@ impl Repo {
                 let mut rcfg = RepoConfig::load(&line_path).unwrap_or_default();
                 rcfg.layers.insert(
                     name.to_string(),
-                    LayerDecl { visibility: "private".to_string(), paths: patterns },
+                    LayerDecl {
+                        visibility: "private".to_string(),
+                        paths: patterns,
+                        remote: None,
+                    },
                 );
                 let _ = rcfg.save(&line_path);
             }
         }
         Ok(rec)
+    }
+
+    /// Create a Git-backed stacked access layer (`visibility = "git"`, ADR-0009).
+    /// Owns an independent canonical Git commit DAG backed by its own dedicated Git repository
+    /// so access control, PRs, code review, and audit logs are delegated to Git/GitHub.
+    pub fn create_git_layer(
+        &self,
+        name: &str,
+        patterns: Vec<String>,
+        remote_url: Option<String>,
+    ) -> Result<LayerRecord> {
+        if name == "main" || name.is_empty() {
+            bail!("invalid git layer name '{name}'");
+        }
+        let now = now_unix();
+        let rec = LayerRecord {
+            name: name.to_string(),
+            visibility: LayerVisibility::Git,
+            key_id: None,
+            wrapped_keys: Vec::new(),
+            paths: patterns.clone(),
+            remote_url: remote_url.clone(),
+            created_at: now,
+        };
+        self.db.write(|tx| {
+            tx.execute(
+                "INSERT INTO layers(name, visibility, key_id, wrapped_keys_json, paths_json, remote_url, created_at)
+                 VALUES(?1, 'git', NULL, '[]', ?2, ?3, ?4)
+                 ON CONFLICT(name) DO UPDATE SET
+                   visibility = 'git',
+                   paths_json = excluded.paths_json,
+                   remote_url = COALESCE(excluded.remote_url, layers.remote_url)",
+                params![
+                    rec.name,
+                    serde_json::to_string(&rec.paths)?,
+                    rec.remote_url,
+                    now
+                ],
+            )?;
+            Ok(())
+        })?;
+        // Mirror layer declaration into `main` line's layr.toml if present.
+        if let Some(main_line) = self.get_line("main")? {
+            let line_path = PathBuf::from(&main_line.path);
+            if line_path.is_dir() {
+                let mut rcfg = RepoConfig::load(&line_path).unwrap_or_default();
+                rcfg.layers.insert(
+                    name.to_string(),
+                    LayerDecl {
+                        visibility: "git".to_string(),
+                        paths: patterns,
+                        remote: remote_url,
+                    },
+                );
+                let _ = rcfg.save(&line_path);
+            }
+        }
+        Ok(rec)
+    }
+
+    /// Synchronize declarative `[layers.<name>]` entries from `layr.toml` into `meta.sqlite`.
+    /// Registers any `visibility = "git"` stacked access layers so `clone`/`pull`/`status`/`commit`
+    /// automatically route and sync them. Returns all registered `Git`-backed layers.
+    pub fn sync_declared_layers_from_config(
+        &self,
+        line_path: Option<&Path>,
+    ) -> Result<Vec<LayerRecord>> {
+        let cfg = self.load_effective_config(line_path)?;
+        let now = now_unix();
+        self.db.write(|tx| {
+            for (name, decl) in &cfg.layers {
+                if name == "main" {
+                    continue;
+                }
+                let vis = LayerVisibility::from_str(&decl.visibility);
+                let paths_json = serde_json::to_string(&decl.paths)?;
+                match vis {
+                    LayerVisibility::Git => {
+                        tx.execute(
+                            "INSERT INTO layers(name, visibility, key_id, wrapped_keys_json, paths_json, remote_url, created_at)
+                             VALUES(?1, 'git', NULL, '[]', ?2, ?3, ?4)
+                             ON CONFLICT(name) DO UPDATE SET
+                               visibility = 'git',
+                               paths_json = CASE WHEN excluded.paths_json != '[]' THEN excluded.paths_json ELSE layers.paths_json END,
+                               remote_url = COALESCE(excluded.remote_url, layers.remote_url)",
+                            params![name, paths_json, decl.remote, now],
+                        )?;
+                    }
+                    LayerVisibility::Private => {
+                        // Update routing globs if the encrypted layer already exists locally.
+                        if !decl.paths.is_empty() {
+                            tx.execute(
+                                "UPDATE layers SET paths_json = ?1 WHERE name = ?2 AND visibility = 'private'",
+                                params![paths_json, name],
+                            )?;
+                        }
+                    }
+                    LayerVisibility::Public => {}
+                }
+            }
+            Ok(())
+        })?;
+        Ok(self
+            .list_layers()?
+            .into_iter()
+            .filter(|l| l.visibility == LayerVisibility::Git)
+            .collect())
     }
 
     pub fn grant_layer_to_peer(&self, layer_name: &str, peer_id: &str, peer_box_pub: &[u8; 32]) -> Result<()> {
@@ -504,7 +647,7 @@ impl Repo {
     }
 
     pub fn read_commit_files(&self, commit: &CommitRecord) -> Result<BTreeMap<String, FlatFile>> {
-        if commit.layer == "main" {
+        if self.layer_uses_git_objects(&commit.layer) || commit.tree_id.len() == 40 {
             let oid = GitOid::from_hex(&commit.tree_id)?;
             self.read_git_tree_flat(&oid)
         } else {
@@ -519,6 +662,13 @@ impl Repo {
 
     pub fn get_commit(&self, oid: &str) -> Result<Option<CommitRecord>> {
         let keys = self.layer_keys().unwrap_or_default();
+        let git_layers: HashSet<String> = self
+            .list_layers()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|l| l.visibility.is_git_backed())
+            .map(|l| l.name)
+            .collect();
         self.db.read(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT oid, layer, change_id, parents_json, tree_id, on_base, author, message_blob, has_conflicts, timestamp
@@ -528,7 +678,8 @@ impl Repo {
             if let Some(r) = rows.next()? {
                 let layer: String = r.get(1)?;
                 let msg_blob: Vec<u8> = r.get(7)?;
-                let message = if layer == "main" {
+                let is_git_layer = layer == "main" || git_layers.contains(&layer) || oid.len() == 40;
+                let message = if is_git_layer {
                     String::from_utf8_lossy(&msg_blob).to_string()
                 } else if let Some(key) = keys.get(&layer) {
                     key.decrypt(&layer, "msg", &msg_blob)
@@ -570,10 +721,46 @@ impl Repo {
         change_id: Option<String>,
         timestamp: Option<i64>,
     ) -> Result<CommitRecord> {
+        self.create_git_layer_commit(
+            "main",
+            files,
+            parents,
+            None,
+            message,
+            author_name,
+            author_email,
+            change_id,
+            timestamp,
+        )
+    }
+
+    /// Create a canonical Git commit on `main` or any `visibility = "git"` stacked access layer
+    /// (ADR-0009). For upper Git layers, appends a downward-only `Layr-Base: <main_oid>` trailer
+    /// when `on_base` is provided so the layer's standalone Git history tracks its base commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_git_layer_commit(
+        &self,
+        layer_name: &str,
+        files: &BTreeMap<String, FlatFile>,
+        parents: Vec<GitOid>,
+        on_base: Option<GitOid>,
+        message: &str,
+        author_name: &str,
+        author_email: &str,
+        change_id: Option<String>,
+        timestamp: Option<i64>,
+    ) -> Result<CommitRecord> {
         let tree_oid = self.write_git_tree_from_flat(files)?;
         let ts = timestamp.unwrap_or_else(now_unix);
         let cid = change_id.unwrap_or_else(new_change_id);
         let has_conflicts = files.values().any(|f| !f.symlink && contains_conflict_markers(&f.bytes));
+        let effective_on_base = if layer_name == "main" { None } else { on_base };
+        let git_message = match effective_on_base {
+            Some(base_oid) if !message.contains("Layr-Base:") => {
+                format!("{}\n\nLayr-Base: {}", message.trim_end(), base_oid.to_hex())
+            }
+            _ => message.to_string(),
+        };
         let git_commit = GitCommitData {
             tree: tree_oid,
             parents: parents.clone(),
@@ -581,7 +768,7 @@ impl Repo {
             author_email: author_email.to_string(),
             timestamp: ts,
             tz_offset: "+0000".to_string(),
-            message: message.to_string(),
+            message: git_message.clone(),
             change_id: Some(cid.clone()),
         };
         let raw_git = encode_git_commit(&git_commit);
@@ -589,25 +776,27 @@ impl Repo {
         let parent_strs: Vec<String> = parents.iter().map(|p| p.to_hex()).collect();
         let rec = CommitRecord {
             oid: oid.to_hex(),
-            layer: "main".to_string(),
+            layer: layer_name.to_string(),
             change_id: cid,
             parents: parent_strs.clone(),
             tree_id: tree_oid.to_hex(),
-            on_base: None,
+            on_base: effective_on_base,
             author: format!("{author_name} <{author_email}>"),
-            message: message.to_string(),
+            message: git_message,
             has_conflicts,
             timestamp: ts,
         };
         self.db.write(|tx| {
             tx.execute(
                 "INSERT OR IGNORE INTO commits(oid, layer, change_id, parents_json, tree_id, on_base, author, message_blob, has_conflicts, timestamp, raw_git)
-                 VALUES(?1, 'main', ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9)",
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     rec.oid,
+                    layer_name,
                     rec.change_id,
                     serde_json::to_string(&parent_strs)?,
                     rec.tree_id,
+                    effective_on_base.map(|g| g.to_hex()),
                     rec.author,
                     rec.message.as_bytes(),
                     if rec.has_conflicts { 1 } else { 0 },
@@ -999,11 +1188,19 @@ impl Repo {
         if let Some(oid) = main_oid {
             layer_heads.insert("main".to_string(), oid);
         }
-        // Attach latest authorized upper layers
+        // Attach latest authorized upper layers (unlocked `private` layers + synced `git` layers)
         let keys = self.layer_keys()?;
-        for layer_name in keys.keys() {
-            if let Some(r) = self.get_ref(layer_name, &format!("refs/layers/{layer_name}/heads/main"))? {
-                layer_heads.insert(layer_name.clone(), r.target_oid);
+        for layer in self.list_layers()? {
+            if layer.name == "main" {
+                continue;
+            }
+            if layer.visibility == LayerVisibility::Private && !keys.contains_key(&layer.name) {
+                continue;
+            }
+            if let Some(r) =
+                self.get_ref(&layer.name, &format!("refs/layers/{}/heads/main", layer.name))?
+            {
+                layer_heads.insert(layer.name, r.target_oid);
             }
         }
 
@@ -1708,12 +1905,10 @@ impl Repo {
             bail!("nothing to commit on line '{line_name}'");
         }
 
-        let has_public = dirty_layers.iter().any(|l| l == "main");
-        let has_private = dirty_layers.iter().any(|l| l != "main");
-        if has_public && has_private && !opts.allow_mixed {
+        if dirty_layers.len() > 1 && !opts.allow_mixed {
             bail!(
-                "refusing to mix public ('main') and private ({}) layer changes in one commit message (ADR-0003 commit-message leak guard). Commit separately with --layer main and --layer <private>, or pass --allow-mixed.",
-                dirty_layers.iter().filter(|l| *l != "main").cloned().collect::<Vec<_>>().join(", ")
+                "refusing to mix changes across distinct access layers ({}) in one commit message (ADR-0003 commit-message leak guard). Commit separately with --layer <name>, or pass --allow-mixed.",
+                dirty_layers.join(", ")
             );
         }
 
@@ -1772,6 +1967,36 @@ impl Repo {
                     (ps, Some(line.change_id.clone()))
                 };
                 self.create_main_commit(&target_files, parents, &opts.message, &author_name, &author_email, cid, None)?
+            } else if self.layer_uses_git_objects(layer_name) {
+                let (parents, cid) = if opts.amend {
+                    if let Some(head_oid) = line.layer_heads.get(layer_name) {
+                        let hc = self.get_commit(head_oid)?.ok_or_else(|| anyhow!("missing layer head commit"))?;
+                        let ps: Vec<GitOid> = hc.parents.iter().filter_map(|p| GitOid::from_hex(p).ok()).collect();
+                        (ps, Some(hc.change_id))
+                    } else {
+                        (Vec::new(), None)
+                    }
+                } else {
+                    let ps = line
+                        .layer_heads
+                        .get(layer_name)
+                        .and_then(|s| GitOid::from_hex(s).ok())
+                        .into_iter()
+                        .collect();
+                    (ps, None)
+                };
+                let on_base = line.layer_heads.get("main").and_then(|s| GitOid::from_hex(s).ok());
+                self.create_git_layer_commit(
+                    layer_name,
+                    &target_files,
+                    parents,
+                    on_base,
+                    &opts.message,
+                    &author_name,
+                    &author_email,
+                    cid,
+                    None,
+                )?
             } else {
                 let parents: Vec<ObjectId> = if opts.amend {
                     if let Some(head_oid) = line.layer_heads.get(layer_name) {
@@ -2712,9 +2937,83 @@ impl Repo {
         Ok(tip)
     }
 
-    /// Index a batch of canonical Git commit objects from `self.pool` into SQLite in a single
-    /// write transaction. Returns the number of newly indexed commits.
+    /// Push a canonical Git-backed layer (`main` or `visibility = "git"`) to its dedicated Git
+    /// remote (ADR-0009). Each Git-backed layer owns an isolated commit DAG containing ONLY files
+    /// routed to that layer, guaranteeing zero cross-layer leakage.
+    pub fn push_layer_to_git_remote(
+        &self,
+        layer_name: &str,
+        remote_url: &str,
+        branch: &str,
+    ) -> Result<GitOid> {
+        if layer_name == "main" {
+            return self.push_to_git_remote(remote_url, branch);
+        }
+        if !self.layer_uses_git_objects(layer_name) {
+            bail!("layer '{layer_name}' is not git-backed (visibility must be 'git' or 'public')");
+        }
+        let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+        let local_ref = format!("refs/layers/{layer_name}/heads/{short_branch}");
+        let r = self
+            .get_ref(layer_name, &local_ref)?
+            .or(self.get_ref(layer_name, &format!("refs/layers/{layer_name}/heads/main"))?)
+            .ok_or_else(|| anyhow!("no local ref found for git layer '{layer_name}'"))?;
+        let oid = GitOid::from_hex(&r.target_oid)?;
+        let remote_ref = if branch.starts_with("refs/") {
+            branch.to_string()
+        } else {
+            format!("refs/heads/{short_branch}")
+        };
+        git_push_public(&self.pool, remote_url, &oid, &remote_ref)?;
+        Ok(oid)
+    }
+
+    /// Fetch a canonical Git-backed upper layer (`visibility = "git"`) from its dedicated Git
+    /// remote, index its commits under `layer = layer_name` (parsing any `Layr-Base:` trailer),
+    /// and advance `refs/layers/<layer_name>/heads/<branch>` if absent or fast-forward.
+    pub fn fetch_layer_from_git_remote(
+        &self,
+        layer_name: &str,
+        remote_url: &str,
+        branch: &str,
+    ) -> Result<GitOid> {
+        if layer_name == "main" {
+            return self.fetch_from_git_remote(remote_url, branch);
+        }
+        let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+        let remote_ref = if branch.starts_with("refs/") {
+            branch.to_string()
+        } else {
+            format!("refs/heads/{short_branch}")
+        };
+        let (tip, imported) = git_fetch_public(&self.pool, remote_url, &remote_ref)?;
+        let mut all = imported;
+        if !all.contains(&tip) {
+            all.push(tip);
+        }
+        self.index_git_commits_for_layer(layer_name, &all)?;
+        let tip_hex = tip.to_hex();
+        let local_ref = format!("refs/layers/{layer_name}/heads/{short_branch}");
+        let should_update_local = match self.get_ref(layer_name, &local_ref)? {
+            None => true,
+            Some(existing) => {
+                existing.target_oid == tip_hex || self.is_ancestor(&existing.target_oid, &tip_hex)?
+            }
+        };
+        if should_update_local {
+            self.set_ref(layer_name, &local_ref, &tip_hex, false)?;
+        }
+        Ok(tip)
+    }
+
+    /// Index a batch of canonical Git commit objects from `self.pool` into SQLite under `main`.
     pub fn index_git_commits(&self, oids: &[GitOid]) -> Result<usize> {
+        self.index_git_commits_for_layer("main", oids)
+    }
+
+    /// Index a batch of canonical Git commit objects from `self.pool` into SQLite under
+    /// `layer_name` (`main` or any `visibility = "git"` stacked access layer).
+    pub fn index_git_commits_for_layer(&self, layer_name: &str, oids: &[GitOid]) -> Result<usize> {
         let mut seen = HashSet::with_capacity(oids.len());
         let mut rows = Vec::new();
         for &oid in oids {
@@ -2727,11 +3026,17 @@ impl Repo {
                     let parents_json = serde_json::to_string(&parent_strs)?;
                     let cid = gc.change_id.unwrap_or_else(|| format!("git-{}", oid.short()));
                     let author = format!("{} <{}>", gc.author_name, gc.author_email);
+                    let on_base = if layer_name == "main" {
+                        None
+                    } else {
+                        extract_layr_base_trailer(&gc.message)
+                    };
                     rows.push((
                         oid.to_hex(),
                         cid,
                         parents_json,
                         gc.tree.to_hex(),
+                        on_base,
                         author,
                         gc.message.into_bytes(),
                         gc.timestamp,
@@ -2746,15 +3051,17 @@ impl Repo {
         self.db.write(|tx| {
             let mut stmt = tx.prepare(
                 "INSERT OR IGNORE INTO commits(oid, layer, change_id, parents_json, tree_id, on_base, author, message_blob, has_conflicts, timestamp, raw_git)
-                 VALUES(?1, 'main', ?2, ?3, ?4, NULL, ?5, ?6, 0, ?7, ?8)",
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10)",
             )?;
             let mut indexed = 0usize;
-            for (oid_hex, cid, parents_json, tree_hex, author, msg_bytes, timestamp, raw) in &rows {
+            for (oid_hex, cid, parents_json, tree_hex, on_base, author, msg_bytes, timestamp, raw) in &rows {
                 indexed += stmt.execute(params![
                     oid_hex,
+                    layer_name,
                     cid,
                     parents_json,
                     tree_hex,
+                    on_base,
                     author,
                     msg_bytes,
                     timestamp,
@@ -2826,7 +3133,7 @@ impl Repo {
                     for p in &c.parents {
                         stack.push((layer.clone(), p.clone()));
                     }
-                    if layer == "main" {
+                    if self.layer_uses_git_objects(&layer) || c.oid.len() == 40 {
                         if let Ok(go) = GitOid::from_hex(&c.oid) {
                             live_git.insert(go);
                         }
@@ -2924,6 +3231,19 @@ fn collect_cache_tree_oids(pool: &ObjectPool, id: &ObjectId, out: &mut HashSet<O
             }
         }
     }
+}
+
+fn extract_layr_base_trailer(message: &str) -> Option<String> {
+    for line in message.lines().rev() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Layr-Base:") {
+            let candidate = rest.trim();
+            if GitOid::from_hex(candidate).is_ok() {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
 }
 
 pub fn short_oid(s: &str) -> String {

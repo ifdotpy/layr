@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS layers (
     key_id TEXT,
     wrapped_keys_json TEXT NOT NULL DEFAULT '[]',
     paths_json TEXT NOT NULL DEFAULT '[]',
+    remote_url TEXT,
     created_at INTEGER NOT NULL
 );
 
@@ -168,6 +169,15 @@ impl ProjectDb {
     fn init_schema(&self) -> Result<()> {
         let conn = self.connect()?;
         conn.execute_batch(SCHEMA)?;
+        // Non-destructive forward migration for existing meta.sqlite databases (ADR-0009).
+        let has_remote_url: bool = conn
+            .prepare("PRAGMA table_info(layers)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|col| col == "remote_url");
+        if !has_remote_url {
+            conn.execute("ALTER TABLE layers ADD COLUMN remote_url TEXT", [])?;
+        }
         Ok(())
     }
 

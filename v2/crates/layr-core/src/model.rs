@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum LayerVisibility {
     Public,
+    Git,
     Private,
 }
 
@@ -12,12 +13,23 @@ impl LayerVisibility {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Public => "public",
+            Self::Git => "git",
             Self::Private => "private",
         }
     }
 
     pub fn from_str(s: &str) -> Self {
-        if s == "private" { Self::Private } else { Self::Public }
+        match s {
+            "private" => Self::Private,
+            "git" => Self::Git,
+            _ => Self::Public,
+        }
+    }
+
+    /// True if this layer stores canonical Git SHA-1 commits/trees/blobs in `~/.layr/objects/git/`
+    /// (`Public` base `main` or `Git`-backed stacked access layers per ADR-0009).
+    pub fn is_git_backed(&self) -> bool {
+        matches!(self, Self::Public | Self::Git)
     }
 }
 
@@ -28,6 +40,9 @@ pub struct LayerRecord {
     pub key_id: Option<String>,
     pub wrapped_keys: Vec<WrappedLayerKey>,
     pub paths: Vec<String>,
+    /// Dedicated Git remote URL for `visibility = "git"` stacked access layers (ADR-0009).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
     pub created_at: i64,
 }
 

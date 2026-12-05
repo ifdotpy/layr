@@ -136,7 +136,7 @@ pub fn resolve_layer_specs(
         }
     }
 
-    // 2. Stacked private / custom layers on top
+    // 2. Stacked git / private / custom layers on top
     for layer in repo.list_layers()? {
         if layer.name == "main" {
             continue;
@@ -147,11 +147,16 @@ pub fn resolve_layer_specs(
         let Some(commit) = repo.get_commit(oid)? else {
             continue;
         };
-        let tree_id = ObjectId::from_hex(&commit.tree_id)?;
-        if let Some(key) = keys.get(&layer.name) {
-            specs.push(LayerSpec::encrypted(layer.name.clone(), tree_id, key.clone()));
+        if layer.visibility.is_git_backed() || commit.tree_id.len() == 40 {
+            let tree_oid = GitOid::from_hex(&commit.tree_id)?;
+            specs.push(LayerSpec::git(layer.name.clone(), tree_oid, commit.timestamp));
         } else {
-            specs.push(LayerSpec::layr(layer.name.clone(), tree_id));
+            let tree_id = ObjectId::from_hex(&commit.tree_id)?;
+            if let Some(key) = keys.get(&layer.name) {
+                specs.push(LayerSpec::encrypted(layer.name.clone(), tree_id, key.clone()));
+            } else {
+                specs.push(LayerSpec::layr(layer.name.clone(), tree_id));
+            }
         }
     }
 
@@ -937,7 +942,14 @@ fn build_fskit_layers_json(
         let Some(commit) = repo.get_commit(oid)? else {
             continue;
         };
-        if let Some(key) = keys.get(&layer.name) {
+        if layer.visibility.is_git_backed() || commit.tree_id.len() == 40 {
+            specs.push(serde_json::json!({
+                "kind": "git",
+                "name": layer.name,
+                "root_tree": commit.tree_id,
+                "default_mtime": commit.timestamp,
+            }));
+        } else if let Some(key) = keys.get(&layer.name) {
             specs.push(serde_json::json!({
                 "kind": "encrypted",
                 "name": layer.name,

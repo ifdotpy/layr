@@ -553,6 +553,16 @@ pub(crate) fn apply_project_meta_checked(
         }
     }
 
+    let mut layer_vis: BTreeMap<String, LayerVisibility> = repo
+        .list_layers()
+        .map_err(HttpError::internal)?
+        .into_iter()
+        .map(|l| (l.name, l.visibility))
+        .collect();
+    for layer in &req.layers {
+        layer_vis.insert(layer.name.clone(), layer.visibility.clone());
+    }
+
     let mut incoming_commits: BTreeMap<String, (&WireCommitRecord, Vec<u8>, Option<Vec<u8>>)> =
         BTreeMap::new();
     for c in &req.commits {
@@ -575,6 +585,13 @@ pub(crate) fn apply_project_meta_checked(
             None => None,
         };
 
+        let vis = layer_vis.get(&c.layer).cloned().unwrap_or_else(|| {
+            if c.layer == "main" {
+                LayerVisibility::Public
+            } else {
+                LayerVisibility::Private
+            }
+        });
         if c.layer == "main" {
             if c.on_base.is_some() {
                 return Err(HttpError::bad_request(
@@ -586,6 +603,21 @@ pub(crate) fn apply_project_meta_checked(
                     "public layer 'main' commit '{}' must use canonical 40-char Git SHA-1 OIDs",
                     c.oid
                 )));
+            }
+        } else if vis == LayerVisibility::Git {
+            if GitOid::from_hex(&c.oid).is_err() || GitOid::from_hex(&c.tree_id).is_err() {
+                return Err(HttpError::bad_request(format!(
+                    "git layer '{}' commit '{}' must use canonical 40-char Git SHA-1 OIDs",
+                    c.layer, c.oid
+                )));
+            }
+            if let Some(base) = &c.on_base {
+                if GitOid::from_hex(base).is_err() {
+                    return Err(HttpError::bad_request(format!(
+                        "invalid on_base GitOid '{base}' on git layer commit '{}'",
+                        c.oid
+                    )));
+                }
             }
         } else {
             if ObjectId::from_hex(&c.oid).is_err() || ObjectId::from_hex(&c.tree_id).is_err() {
@@ -675,19 +707,25 @@ pub(crate) fn apply_project_meta_checked(
                 .key_id
                 .clone()
                 .or_else(|| existing_layers.get(&layer.name).and_then(|e| e.key_id.clone()));
+            let remote_url = layer
+                .remote_url
+                .clone()
+                .or_else(|| existing_layers.get(&layer.name).and_then(|e| e.remote_url.clone()));
             tx.execute(
-                "INSERT INTO layers(name, visibility, key_id, wrapped_keys_json, paths_json, created_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO layers(name, visibility, key_id, wrapped_keys_json, paths_json, remote_url, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(name) DO UPDATE SET
                    key_id = COALESCE(excluded.key_id, layers.key_id),
                    wrapped_keys_json = excluded.wrapped_keys_json,
-                   paths_json = CASE WHEN excluded.paths_json != '[]' THEN excluded.paths_json ELSE layers.paths_json END",
+                   paths_json = CASE WHEN excluded.paths_json != '[]' THEN excluded.paths_json ELSE layers.paths_json END,
+                   remote_url = COALESCE(excluded.remote_url, layers.remote_url)",
                 params![
                     layer.name,
                     layer.visibility.as_str(),
                     key_id,
                     serde_json::to_string(&merged_keys)?,
                     serde_json::to_string(&paths)?,
+                    remote_url,
                     layer.created_at,
                 ],
             )?;
