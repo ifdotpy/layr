@@ -1,20 +1,13 @@
 name: release-please
 
-# Keeps a release pull request with the next version and its notes (CHANGELOG.md) from the
-# Conventional Commits on main. Merging that pull request tags the version and makes the
-# GitHub release. The assets job then builds the layr binary of each platform and attaches it
-# to that release. A release made with GITHUB_TOKEN starts no other workflow, so the build is a
-# job here. A run by hand (workflow_dispatch) attaches the binaries to an existing tag.
+# Maintains a single rolling Release Pull Request (`chore(main): release 2.X.Y`) from
+# Conventional Commits on `main`. Nothing is released until a maintainer merges that PR.
+# Merging the PR creates the Git tag `v2.X.Y` and GitHub Release; the Studio Layr v2
+# builder detects the tag, builds all 3 platforms + signed/notarized macOS `.pkg`, and
+# publishes them to both cloud.layr.ws and GitHub Releases in ~45-55 s.
 on:
   push:
     branches: [main]
-  pull_request:
-    paths: [.github/workflows/release-please.yml]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: Existing release tag (for example v0.28.0)
-        required: true
 
 permissions:
   contents: write
@@ -22,67 +15,10 @@ permissions:
 
 jobs:
   release-please:
-    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
-    outputs:
-      created: ${{ steps.release.outputs.release_created }}
-      tag: ${{ steps.release.outputs.tag_name }}
     steps:
       - uses: googleapis/release-please-action@v4
         id: release
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
-
-  assets:
-    needs: release-please
-    # A pull request that changes this file builds the binaries and attaches nothing.
-    if: >-
-      always() && (needs.release-please.outputs.created == 'true' || github.event_name == 'workflow_dispatch'
-      || github.event_name == 'pull_request')
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux-x86_64
-            runner: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-          - platform: linux-aarch64
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-          - platform: macos-aarch64
-            runner: macos-15
-            target: aarch64-apple-darwin
-    runs-on: ${{ matrix.runner }}
-    env:
-      TAG: ${{ needs.release-please.outputs.tag || inputs.tag || 'pr' }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'pull_request' && github.sha || needs.release-please.outputs.tag || inputs.tag }}
-      - name: Install musl
-        if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
-      - name: Build
-        run: |
-          rustup target add "${{ matrix.target }}"
-          export LAYR_BUILD_ID="$(git rev-parse --short=7 HEAD)" LAYR_BUILD_DATE="$(git show -s --format=%cs HEAD)"
-          # The local release profile keeps debug info for backtraces with lines. The asset drops it (205 MB to
-          # about 20 MB on Linux) and keeps the symbols, so a backtrace still names functions.
-          cargo build --release --locked --target "${{ matrix.target }}" --config 'profile.release.strip="debuginfo"'
-          bin="target/${{ matrix.target }}/release/layr"
-          "$bin" version
-          if [ "$RUNNER_OS" = Linux ]; then file "$bin" | tee /dev/stderr | grep -Eq "static(-pie|ally) linked"; fi
-          size=$(wc -c < "$bin")
-          echo "size $size"
-          [ "$size" -le 33554432 ] || { echo "::error::layr is $size bytes, over 32 MiB"; exit 1; }
-          name="layr-$TAG-${{ matrix.platform }}"
-          mkdir "$name" && cp "$bin" "$name/layr"
-          tar -czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
-          echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
-      - name: Attach to the release
-        if: github.event_name != 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber

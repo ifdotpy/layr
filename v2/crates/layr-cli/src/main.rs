@@ -279,6 +279,12 @@ enum Cmd {
         layers: Vec<String>,
         #[arg(long)]
         caches: bool,
+        /// Push only tags (`refs/tags/*`) without advancing branches on Git remotes
+        #[arg(long)]
+        tags: bool,
+        /// Push to every configured remote (`cloud`, `github`, etc.)
+        #[arg(long)]
+        all: bool,
     },
     /// Fetch objects and refs from a remote without mutating lines
     Fetch {
@@ -598,6 +604,12 @@ enum HostCmd {
     Start {
         #[arg(long, default_value = "0.0.0.0:7420")]
         listen: String,
+        /// Periodically check Layr Cloud for new layr releases and atomically self-update
+        #[arg(long)]
+        autoupdate: bool,
+        /// Auto-update check interval in seconds (default: 86400 = 24h)
+        #[arg(long, default_value_t = 86400)]
+        autoupdate_interval_secs: u64,
     },
     Status,
     Stop,
@@ -825,7 +837,13 @@ fn run_cli(cli: Cli) -> Result<i32> {
             RemoteCmd::List => cmd_net::cmd_remote_list(&ctx)?,
             RemoteCmd::Remove { name } => cmd_net::cmd_remote_remove(&ctx, name)?,
         },
-        Cmd::Push { remote, layers, caches } => cmd_net::cmd_push(&ctx, remote, layers, caches)?,
+        Cmd::Push {
+            remote,
+            layers,
+            caches,
+            tags,
+            all,
+        } => cmd_net::cmd_push(&ctx, remote, layers, caches, tags, all)?,
         Cmd::Fetch { remote, caches } => cmd_net::cmd_fetch(&ctx, remote, caches)?,
         Cmd::Pull { remote, caches } => cmd_net::cmd_pull(&ctx, remote, caches)?,
         Cmd::Clone {
@@ -848,7 +866,11 @@ fn run_cli(cli: Cli) -> Result<i32> {
         }
         Cmd::Fsmonitor { version, token } => cmd_vcs::cmd_fsmonitor(&ctx, version, token)?,
         Cmd::Host { sub } => match sub {
-            HostCmd::Start { listen } => cmd_net::cmd_host_start(&ctx, listen)?,
+            HostCmd::Start {
+                listen,
+                autoupdate,
+                autoupdate_interval_secs,
+            } => cmd_net::cmd_host_start(&ctx, listen, autoupdate, autoupdate_interval_secs)?,
             HostCmd::Status => cmd_net::cmd_host_status(&ctx)?,
             HostCmd::Stop => cmd_net::cmd_host_stop(&ctx)?,
         },

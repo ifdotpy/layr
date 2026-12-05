@@ -29,8 +29,8 @@ pub use protocol::{
     RemoteRunRequest, RemoteRunResponse, WireCommitRecord, MAX_NETWORK_FRAME_RAW_LEN,
 };
 pub use remote::{
-    lazy_clone_project, sync_pull, sync_push, sync_push_layers, LazyCloneReport, RemoteTransport,
-    S3Store, SyncReport,
+    lazy_clone_project, sync_pull, sync_push, sync_push_layers, sync_push_tags, LazyCloneReport,
+    RemoteTransport, S3Store, SyncReport,
 };
 
 #[cfg(test)]

@@ -7,7 +7,8 @@
 
 use crate::protocol::{
     apply_project_meta_checked, block_on_net, build_http_client, read_project_meta_snapshot,
-    validate_raw_blob_frame, PeerClient, ProjectMetaSnapshot, ProjectPushRequest,
+    validate_raw_blob_frame, PeerClient, ProjectMetaSnapshot, ProjectPushRequest, BATCH_KIND_BLOB,
+    BATCH_KIND_GIT,
 };
 use crate::s3_sigv4::SigV4S3Client;
 use anyhow::{anyhow, bail, Context, Result};
@@ -18,7 +19,7 @@ use layr_objects::{
     decode_git_tree, EntryKind, GitObjKind, GitOid, ObjectId, ObjectPool, Tree,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -573,6 +574,38 @@ pub fn sync_push(
     sync_push_layers(repo, remote_name, None, include_caches_override)
 }
 
+/// Push `refs/tags/*` to a configured remote (`git://` pushes tags only without moving branches;
+/// `layr://`/`peer://`/`s3://` syncs `main` metadata including tags).
+pub fn sync_push_tags(repo: &Repo, remote_name: &str) -> Result<SyncReport> {
+    let (_cfg, policy) = resolve_remote_policy(repo, remote_name)?;
+    let transport = RemoteTransport::parse(&policy.url)?;
+    if let RemoteTransport::Git { ref url } = transport {
+        let tag_refs: Vec<_> = repo
+            .list_refs(Some("main"), None)?
+            .into_iter()
+            .filter(|r| r.name.starts_with("refs/tags/"))
+            .collect();
+        let mut pushed_refs = 0usize;
+        for r in &tag_refs {
+            let oid = GitOid::from_hex(&r.target_oid)?;
+            git_push_public(&repo.pool, url, &oid, &r.name)?;
+            pushed_refs += 1;
+        }
+        return Ok(SyncReport {
+            remote: remote_name.to_string(),
+            transport: "git".to_string(),
+            transferred_blobs: 0,
+            transferred_git: 0,
+            skipped_existing_objects: 0,
+            synced_commits: 0,
+            synced_refs: pushed_refs,
+            synced_caches: 0,
+            filtered_layers: Vec::new(),
+        });
+    }
+    sync_push_layers(repo, remote_name, Some(&["main".to_string()]), Some(false))
+}
+
 /// Push specific layers (or policy-default layers when `explicit_layers` is `None`) to a remote.
 ///
 /// If `explicit_layers` requests a non-`"main"` layer on a `git://` remote, this returns an
@@ -688,11 +721,114 @@ pub fn sync_push_layers(
                     gi = g_end;
                 }
 
-                // 2. Concurrent HTTP/2 upload of missing blobs & git objects
+                // 2. Concurrent HTTP/2 upload of missing blobs & git objects.
+                // Prefer LBP1 batch-put (up to 256 objects / 16 MiB per HTTP/2 request) for public
+                // blobs and Git objects, automatically falling back to individual PUTs if the
+                // remote does not implement `/v2/objects/batch-put` (404/405).
+                let mut pushed_blobs = 0usize;
+                let mut pushed_git = 0usize;
+
+                let mut fallback_blobs: Vec<ObjectId> = Vec::new();
+                let mut fallback_git: Vec<GitOid> = Vec::new();
+                let mut batchable: Vec<(u8, String, Vec<u8>)> = Vec::new();
+
+                for id in &missing_blobs {
+                    if !pool.has_blob(id) {
+                        continue;
+                    }
+                    if private_blobs.contains(id) {
+                        fallback_blobs.push(*id);
+                    } else {
+                        let frame = pool.get_blob_raw_frame(id)?;
+                        if frame.len() <= 8 * 1024 * 1024 {
+                            batchable.push((BATCH_KIND_BLOB, id.to_hex(), frame));
+                        } else {
+                            fallback_blobs.push(*id);
+                        }
+                    }
+                }
+                for oid in &missing_git {
+                    if !pool.has_git(oid) {
+                        continue;
+                    }
+                    let raw = pool.get_git_raw(oid)?;
+                    if raw.len() <= 8 * 1024 * 1024 {
+                        batchable.push((BATCH_KIND_GIT, oid.to_hex(), raw));
+                    } else {
+                        fallback_git.push(*oid);
+                    }
+                }
+
+                if batchable.len() >= 4 {
+                    let mut chunks: Vec<Vec<(u8, String, Vec<u8>)>> = Vec::new();
+                    let mut cur: Vec<(u8, String, Vec<u8>)> = Vec::new();
+                    let mut cur_bytes = 0usize;
+                    for item in batchable {
+                        let est = 6 + item.1.len() + item.2.len();
+                        if !cur.is_empty() && (cur.len() >= 256 || cur_bytes + est > 16 * 1024 * 1024) {
+                            chunks.push(std::mem::take(&mut cur));
+                            cur_bytes = 0;
+                        }
+                        cur_bytes += est;
+                        cur.push(item);
+                    }
+                    if !cur.is_empty() {
+                        chunks.push(cur);
+                    }
+
+                    let mut iter = chunks.into_iter();
+                    if let Some(first_chunk) = iter.next() {
+                        let first_blobs = first_chunk.iter().filter(|x| x.0 == BATCH_KIND_BLOB).count();
+                        let first_git = first_chunk.iter().filter(|x| x.0 == BATCH_KIND_GIT).count();
+                        if push_client.batch_put(&first_chunk).await? {
+                            pushed_blobs += first_blobs;
+                            pushed_git += first_git;
+                            let batch_sem = Arc::new(Semaphore::new(4));
+                            let mut bset: JoinSet<Result<(usize, usize)>> = JoinSet::new();
+                            for chunk in iter {
+                                let permit = batch_sem.clone().acquire_owned().await?;
+                                let c = push_client.clone();
+                                bset.spawn(async move {
+                                    let _permit = permit;
+                                    let b = chunk.iter().filter(|x| x.0 == BATCH_KIND_BLOB).count();
+                                    let g = chunk.iter().filter(|x| x.0 == BATCH_KIND_GIT).count();
+                                    c.batch_put(&chunk).await?;
+                                    Ok((b, g))
+                                });
+                            }
+                            while let Some(res) = bset.join_next().await {
+                                let (b, g) = res??;
+                                pushed_blobs += b;
+                                pushed_git += g;
+                            }
+                        } else {
+                            for (kind, id_hex, _) in first_chunk.into_iter().chain(iter.flatten()) {
+                                if kind == BATCH_KIND_BLOB {
+                                    if let Ok(id) = ObjectId::from_hex(&id_hex) {
+                                        fallback_blobs.push(id);
+                                    }
+                                } else if let Ok(oid) = GitOid::from_hex(&id_hex) {
+                                    fallback_git.push(oid);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (kind, id_hex, _) in batchable {
+                        if kind == BATCH_KIND_BLOB {
+                            if let Ok(id) = ObjectId::from_hex(&id_hex) {
+                                fallback_blobs.push(id);
+                            }
+                        } else if let Ok(oid) = GitOid::from_hex(&id_hex) {
+                            fallback_git.push(oid);
+                        }
+                    }
+                }
+
                 let sem = Arc::new(Semaphore::new(concurrency));
                 let mut set: JoinSet<Result<(usize, usize)>> = JoinSet::new();
 
-                for id in missing_blobs {
+                for id in fallback_blobs {
                     if !pool.has_blob(&id) {
                         continue;
                     }
@@ -707,7 +843,7 @@ pub fn sync_push_layers(
                         Ok((1usize, 0usize))
                     });
                 }
-                for oid in missing_git {
+                for oid in fallback_git {
                     if !pool.has_git(&oid) {
                         continue;
                     }
@@ -722,8 +858,6 @@ pub fn sync_push_layers(
                     });
                 }
 
-                let mut pushed_blobs = 0usize;
-                let mut pushed_git = 0usize;
                 while let Some(res) = set.join_next().await {
                     let (b, g) = res??;
                     pushed_blobs += b;
@@ -1338,9 +1472,54 @@ async fn fetch_git_wave(
     if missing.is_empty() {
         return Ok(Vec::new());
     }
+    let mut fetched = Vec::new();
+    let mut remaining = missing;
+
+    if let PullBackend::Peer(client) = backend {
+        if remaining.len() >= 4 {
+            let mut still_missing = Vec::new();
+            let mut batch_supported = true;
+            for chunk in remaining.chunks(256) {
+                if !batch_supported {
+                    still_missing.extend_from_slice(chunk);
+                    continue;
+                }
+                let ids: Vec<String> = chunk.iter().map(|o| o.to_hex()).collect();
+                match client.batch_get(&[], &ids).await? {
+                    Some(frames) => {
+                        let mut got_set = HashSet::new();
+                        for (kind, id_hex, raw) in frames {
+                            if kind == BATCH_KIND_GIT {
+                                if let Ok(oid) = GitOid::from_hex(&id_hex) {
+                                    pool.put_git_raw(&oid, &raw)?;
+                                    got_set.insert(oid);
+                                    fetched.push(oid);
+                                }
+                            }
+                        }
+                        for oid in chunk {
+                            if !got_set.contains(oid) {
+                                still_missing.push(*oid);
+                            }
+                        }
+                    }
+                    None => {
+                        batch_supported = false;
+                        still_missing.extend_from_slice(chunk);
+                    }
+                }
+            }
+            remaining = still_missing;
+        }
+    }
+
+    if remaining.is_empty() {
+        return Ok(fetched);
+    }
+
     let sem = Arc::new(Semaphore::new(concurrency));
     let mut set: JoinSet<Result<Option<GitOid>>> = JoinSet::new();
-    for oid in missing {
+    for oid in remaining {
         let permit = sem.clone().acquire_owned().await?;
         let b = backend.clone();
         let p = pool.clone();
@@ -1353,7 +1532,6 @@ async fn fetch_git_wave(
             Ok(None)
         });
     }
-    let mut fetched = Vec::new();
     while let Some(res) = set.join_next().await {
         if let Some(oid) = res?? {
             fetched.push(oid);
@@ -1371,9 +1549,57 @@ async fn fetch_blob_wave(
     if missing.is_empty() {
         return Ok(Vec::new());
     }
+    let mut fetched = Vec::new();
+    let mut remaining = missing;
+
+    if let PullBackend::Peer(client) = backend {
+        if remaining.len() >= 4 {
+            let mut still_missing = Vec::new();
+            let mut batch_supported = true;
+            for chunk in remaining.chunks(256) {
+                if !batch_supported {
+                    still_missing.extend_from_slice(chunk);
+                    continue;
+                }
+                let priv_map: HashMap<ObjectId, bool> = chunk.iter().copied().collect();
+                let ids: Vec<String> = chunk.iter().map(|(id, _)| id.to_hex()).collect();
+                match client.batch_get(&ids, &[]).await? {
+                    Some(frames) => {
+                        let mut got_set = HashSet::new();
+                        for (kind, id_hex, frame) in frames {
+                            if kind == BATCH_KIND_BLOB {
+                                if let Ok(id) = ObjectId::from_hex(&id_hex) {
+                                    let is_private = priv_map.get(&id).copied().unwrap_or(false);
+                                    validate_raw_blob_frame(&frame)?;
+                                    pool.put_blob_raw_frame(&id, &frame, is_private)?;
+                                    got_set.insert(id);
+                                    fetched.push((id, is_private));
+                                }
+                            }
+                        }
+                        for &(id, is_private) in chunk {
+                            if !got_set.contains(&id) {
+                                still_missing.push((id, is_private));
+                            }
+                        }
+                    }
+                    None => {
+                        batch_supported = false;
+                        still_missing.extend_from_slice(chunk);
+                    }
+                }
+            }
+            remaining = still_missing;
+        }
+    }
+
+    if remaining.is_empty() {
+        return Ok(fetched);
+    }
+
     let sem = Arc::new(Semaphore::new(concurrency));
     let mut set: JoinSet<Result<Option<(ObjectId, bool)>>> = JoinSet::new();
-    for (id, is_private) in missing {
+    for (id, is_private) in remaining {
         let permit = sem.clone().acquire_owned().await?;
         let b = backend.clone();
         let p = pool.clone();
@@ -1387,7 +1613,6 @@ async fn fetch_blob_wave(
             Ok(None)
         });
     }
-    let mut fetched = Vec::new();
     while let Some(res) = set.join_next().await {
         if let Some(item) = res?? {
             fetched.push(item);

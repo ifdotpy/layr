@@ -43,7 +43,12 @@ LAYR_V2=${LAYR_V2:-}
 if [ -n "$LAYR_BIN" ] && [[ "$("$LAYR_BIN" version 2>/dev/null || true)" == "layr version 2."* ]]; then
     LAYR_V2=1
 fi
-if [ -n "$LAYR_V2" ] && [ -f "$REPO/v2/Cargo.toml" ]; then
+if [ -n "$LAYR_V2" ] && [ -f "$REPO/v2/crates/layr-cli/Cargo.toml" ]; then
+    VERSION=$(awk -F'"' '/^version *=/ { print $2; exit }' $REPO/v2/crates/layr-cli/Cargo.toml)
+    if [ -z "$VERSION" ] && [ -f "$REPO/v2/Cargo.toml" ]; then
+        VERSION=$(awk -F'"' '/^version *=/ { print $2; exit }' $REPO/v2/Cargo.toml)
+    fi
+elif [ -n "$LAYR_V2" ] && [ -f "$REPO/v2/Cargo.toml" ]; then
     VERSION=$(awk -F'"' '/^version *=/ { print $2; exit }' $REPO/v2/Cargo.toml)
 else
     VERSION=$(awk -F'"' '/^version *=/ { print $2; exit }' $REPO/Cargo.toml)

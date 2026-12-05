@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.0.8](https://github.com/ifdotpy/layr/compare/v2.0.7...v2.0.8) (2026-12-05)
+
+### Features
+
+* **net:** add LBP1 binary `batch-put` / `batch-get` sync protocol in `layr-net` (client + `PeerServer`) with automatic fallback
+* **cli:** add native Ed25519 peer request signing to `layr release --public-url`, `layr push --tags` / `--all`, and `layr host start --autoupdate`
+* **release:** switch to GitHub `release-please` PR workflow (tag-triggered Studio publisher, no unapproved auto-bumps)
+
+### Performance
+
+* **build:** decouple `layr-cli` crate version from internal workspace crates (`2.0.0`) so release bumps recompile only `layr-cli`
+
 ## [2.0.7](https://github.com/ifdotpy/layr/compare/v2.0.6...v2.0.7) (2026-12-05)
 
 ### Features

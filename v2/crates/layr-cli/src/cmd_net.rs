@@ -8,7 +8,7 @@ use layr_cache::CacheManager;
 use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo};
 use layr_net::{
     grant_caps, lazy_clone_project, list_peers, open_home_peers_db, pair_with_peer, sync_pull,
-    sync_push, sync_push_layers, PeerPairState, PeerServer,
+    sync_push, sync_push_layers, sync_push_tags, PeerPairState, PeerServer,
 };
 use layr_run::build_remote_run_handler;
 use std::fs;
@@ -236,25 +236,49 @@ pub fn cmd_push(
     remote: Option<String>,
     layers: Vec<String>,
     include_caches: bool,
+    tags_only: bool,
+    all_remotes: bool,
 ) -> Result<()> {
     let repo = ctx.open_repo()?;
-    let rname = pick_remote(ctx, remote)?;
-    let cache_opt = if include_caches { Some(true) } else { None };
-    let report = if layers.is_empty() {
-        sync_push(&repo, &rname, cache_opt)?
+    let target_remotes: Vec<String> = if all_remotes {
+        let cfg = GlobalConfig::load_or_init(&ctx.home)?;
+        let mut names: Vec<String> = cfg.remotes.keys().cloned().collect();
+        names.sort();
+        if names.is_empty() {
+            bail!("no remotes configured; run `layr remote add`");
+        }
+        names
     } else {
-        sync_push_layers(&repo, &rname, Some(&layers), cache_opt)?
+        vec![pick_remote(ctx, remote)?]
     };
+
+    let cache_opt = if include_caches { Some(true) } else { None };
+    let mut reports = Vec::with_capacity(target_remotes.len());
+    for rname in &target_remotes {
+        let report = if tags_only {
+            sync_push_tags(&repo, rname)?
+        } else if layers.is_empty() {
+            sync_push(&repo, rname, cache_opt)?
+        } else {
+            sync_push_layers(&repo, rname, Some(&layers), cache_opt)?
+        };
+        if !ctx.json {
+            println!(
+                "Pushed to '{rname}': {} blobs, {} git objects, {} commits, {} refs",
+                report.transferred_blobs,
+                report.transferred_git,
+                report.synced_commits,
+                report.synced_refs
+            );
+        }
+        reports.push(report);
+    }
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        println!(
-            "Pushed to '{rname}': {} blobs, {} git objects, {} commits, {} refs",
-            report.transferred_blobs,
-            report.transferred_git,
-            report.synced_commits,
-            report.synced_refs
-        );
+        if reports.len() == 1 {
+            println!("{}", serde_json::to_string_pretty(&reports[0])?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&reports)?);
+        }
     }
     Ok(())
 }
@@ -398,10 +422,19 @@ pub fn cmd_clone(
     Ok(())
 }
 
-pub fn cmd_host_start(ctx: &CliCtx, listen: String) -> Result<()> {
+pub fn cmd_host_start(
+    ctx: &CliCtx,
+    listen: String,
+    autoupdate: bool,
+    autoupdate_interval_secs: u64,
+) -> Result<()> {
     // Thin optional OS host (`ADR-0002`, `ADR-0005`): runs live LayrFS/FUSE hub + HTTP/2 PeerServer
     // WITHOUT ever holding SQLite write locks or owning CLI transactions!
     let cfg = GlobalConfig::load_or_init(&ctx.home)?;
+    let enable_autoupdate = autoupdate
+        || std::env::var("LAYR_AUTOUPDATE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         let vfs_state = Arc::new(VfsHostState::new(ctx.home.clone()));
@@ -420,6 +453,40 @@ pub fn cmd_host_start(ctx: &CliCtx, listen: String) -> Result<()> {
         };
         save_host_state(&ctx.home, &state_file)?;
 
+        let autoupdate_task = if enable_autoupdate {
+            let interval_s = autoupdate_interval_secs.max(60);
+            let home_c = ctx.home.clone();
+            Some(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(interval_s));
+                loop {
+                    ticker.tick().await;
+                    let h = home_c.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let bg_ctx = CliCtx {
+                            home: h,
+                            project: None,
+                            line: None,
+                            cwd: PathBuf::from("."),
+                            json: false,
+                        };
+                        if let Err(e) = crate::cmd_release::cmd_self_update(
+                            &bg_ctx,
+                            "https://cloud.layr.ws/p/layr".into(),
+                            None,
+                            false,
+                            false,
+                            None,
+                        ) {
+                            eprintln!("[layr host] autoupdate check skipped: {e}");
+                        }
+                    })
+                    .await;
+                }
+            }))
+        } else {
+            None
+        };
+
         println!("Layr v2 Host started (zero SQLite write locks)");
         println!("  peer:    {} ({}) on http://{peer_addr}", cfg.peer.name, cfg.peer.id);
         println!("  control: http://{control_addr}");
@@ -427,6 +494,9 @@ pub fn cmd_host_start(ctx: &CliCtx, listen: String) -> Result<()> {
             "  vfs:     {} (uring={})",
             vfs_state.vfs_backend, state_file.uring_available
         );
+        if enable_autoupdate {
+            println!("  update:  enabled (every {}s from https://cloud.layr.ws/p/layr)", autoupdate_interval_secs.max(60));
+        }
 
         #[cfg(unix)]
         {
@@ -442,6 +512,9 @@ pub fn cmd_host_start(ctx: &CliCtx, listen: String) -> Result<()> {
             tokio::signal::ctrl_c().await?;
         }
 
+        if let Some(t) = autoupdate_task {
+            t.abort();
+        }
         let _ = fs::remove_file(ctx.home.join("host.json"));
         let _ = control_shutdown.send(());
         let _ = vfs_state.hub.unmount_all();

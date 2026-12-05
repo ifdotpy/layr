@@ -43,6 +43,69 @@ use tokio::sync::oneshot;
 /// Prevents OOM DoS from untrusted or corrupt `raw_len` headers before calling `ObjectPool::put_blob_raw_frame`.
 pub const MAX_NETWORK_FRAME_RAW_LEN: u64 = 64 * 1024 * 1024;
 
+pub const BATCH_MAGIC: &[u8; 4] = b"LBP1";
+pub const BATCH_MEDIA_TYPE: &str = "application/vnd.layr.batch-v2";
+pub const BATCH_KIND_BLOB: u8 = 1;
+pub const BATCH_KIND_GIT: u8 = 2;
+
+pub fn encode_batch_frames(items: &[(u8, String, Vec<u8>)]) -> Vec<u8> {
+    let total_len: usize = 8 + items
+        .iter()
+        .map(|(_, id, d)| 2 + id.len() + 4 + d.len())
+        .sum::<usize>();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(BATCH_MAGIC);
+    out.extend_from_slice(&(items.len() as u32).to_be_bytes());
+    for (kind, id, data) in items {
+        out.push(*kind);
+        out.push(id.len() as u8);
+        out.extend_from_slice(id.as_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+pub fn decode_batch_frames(body: &[u8]) -> Result<Vec<(u8, String, Vec<u8>)>> {
+    if body.len() < 8 || &body[..4] != BATCH_MAGIC {
+        bail!("invalid LBP1 batch magic");
+    }
+    let count = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
+    if count > 4096 {
+        bail!("too many objects in LBP1 batch ({count})");
+    }
+    let mut pos = 8usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if pos + 2 > body.len() {
+            bail!("truncated LBP1 batch entry header");
+        }
+        let kind = body[pos];
+        let id_len = body[pos + 1] as usize;
+        pos += 2;
+        if pos + id_len + 4 > body.len() {
+            bail!("truncated LBP1 batch entry id");
+        }
+        let id = std::str::from_utf8(&body[pos..pos + id_len])
+            .context("non-utf8 LBP1 object id")?
+            .to_string();
+        pos += id_len;
+        let data_len =
+            u32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
+        pos += 4;
+        if pos + data_len > body.len() {
+            bail!("truncated LBP1 batch object payload");
+        }
+        let data = body[pos..pos + data_len].to_vec();
+        pos += data_len;
+        out.push((kind, id, data));
+    }
+    if pos != body.len() {
+        bail!("trailing bytes in LBP1 batch payload");
+    }
+    Ok(out)
+}
+
 /// Validate magic header and bounded decompressed length of an untrusted blob frame.
 pub fn validate_raw_blob_frame(frame: &[u8]) -> Result<()> {
     if frame.len() < 12 {
@@ -1112,6 +1175,91 @@ async fn dispatch_request(
         return Ok(json_response(StatusCode::OK, &resp));
     }
 
+    // 3b. POST /v2/objects/batch-put (LBP1 binary batch upload)
+    if method == Method::POST && path == "/v2/objects/batch-put" {
+        let _peer = authenticate_request(
+            &state.home,
+            None,
+            &method,
+            &path_and_query,
+            &headers,
+            &body_bytes,
+            "write",
+        )?;
+        let frames = decode_batch_frames(&body_bytes)
+            .map_err(|e| HttpError::bad_request(e.to_string()))?;
+        let pool = ObjectPool::open(state.home.join("objects")).map_err(HttpError::internal)?;
+        let mut stored_blobs = 0usize;
+        let mut stored_git = 0usize;
+        for (kind, id, data) in frames {
+            match kind {
+                BATCH_KIND_BLOB => {
+                    let oid = ObjectId::from_hex(&id)
+                        .map_err(|e| HttpError::bad_request(format!("invalid blob id: {e}")))?;
+                    pool.put_blob_raw_frame(&oid, &data, false)
+                        .map_err(HttpError::internal)?;
+                    stored_blobs += 1;
+                }
+                BATCH_KIND_GIT => {
+                    let oid = GitOid::from_hex(&id)
+                        .map_err(|e| HttpError::bad_request(format!("invalid git oid: {e}")))?;
+                    pool.put_git_raw(&oid, &data).map_err(HttpError::internal)?;
+                    stored_git += 1;
+                }
+                _ => return Err(HttpError::bad_request("unknown LBP1 batch object kind")),
+            }
+        }
+        return Ok(json_response(
+            StatusCode::OK,
+            &serde_json::json!({
+                "stored_blobs": stored_blobs,
+                "stored_git": stored_git,
+                "skipped": 0,
+            }),
+        ));
+    }
+
+    // 3c. POST /v2/objects/batch-get (JSON request -> LBP1 binary response)
+    if method == Method::POST && path == "/v2/objects/batch-get" {
+        let _peer = authenticate_request(
+            &state.home,
+            None,
+            &method,
+            &path_and_query,
+            &headers,
+            &body_bytes,
+            "read",
+        )?;
+        let req_obj: ObjectsHasRequest = serde_json::from_slice(&body_bytes)
+            .map_err(|e| HttpError::bad_request(format!("invalid batch-get JSON: {e}")))?;
+        let pool = ObjectPool::open(state.home.join("objects")).map_err(HttpError::internal)?;
+        let mut items: Vec<(u8, String, Vec<u8>)> = Vec::new();
+        let mut total_bytes = 0usize;
+        for id_str in req_obj.blobs {
+            if total_bytes >= 24 * 1024 * 1024 {
+                break;
+            }
+            if let Ok(id) = ObjectId::from_hex(&id_str) {
+                if let Ok(frame) = pool.get_blob_raw_frame(&id) {
+                    total_bytes += frame.len();
+                    items.push((BATCH_KIND_BLOB, id_str, frame));
+                }
+            }
+        }
+        for oid_str in req_obj.git {
+            if total_bytes >= 24 * 1024 * 1024 {
+                break;
+            }
+            if let Ok(oid) = GitOid::from_hex(&oid_str) {
+                if let Ok(raw) = pool.get_git_raw(&oid) {
+                    total_bytes += raw.len();
+                    items.push((BATCH_KIND_GIT, oid_str, raw));
+                }
+            }
+        }
+        return Ok(binary_response(StatusCode::OK, encode_batch_frames(&items)));
+    }
+
     // 4. GET/PUT /v2/objects/blob/{id}
     if let Some(id_hex) = path.strip_prefix("/v2/objects/blob/") {
         if id_hex.contains('/') || id_hex.is_empty() {
@@ -1561,6 +1709,70 @@ impl PeerClient {
             bail!("PUT {path} failed ({status}): {}", text.trim());
         }
         Ok(())
+    }
+
+    /// Batch-upload blobs & git objects in a single `LBP1` binary HTTP/2 request.
+    /// Returns `Ok(true)` on success, `Ok(false)` if the remote does not support `batch-put` (404/405).
+    pub async fn batch_put(&self, items: &[(u8, String, Vec<u8>)]) -> Result<bool> {
+        if items.is_empty() {
+            return Ok(true);
+        }
+        let payload = encode_batch_frames(items);
+        let resp = self
+            .send_signed(
+                reqwest::Method::POST,
+                "/v2/objects/batch-put",
+                payload,
+                Some(BATCH_MEDIA_TYPE),
+            )
+            .await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND
+            || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+        {
+            return Ok(false);
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            bail!("POST /v2/objects/batch-put failed ({status}): {}", text.trim());
+        }
+        Ok(true)
+    }
+
+    /// Batch-download blobs & git objects in a single `LBP1` binary HTTP/2 reply.
+    /// Returns `Ok(None)` if the remote does not support `batch-get` (404/405).
+    pub async fn batch_get(
+        &self,
+        blobs: &[String],
+        git: &[String],
+    ) -> Result<Option<Vec<(u8, String, Vec<u8>)>>> {
+        if blobs.is_empty() && git.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let body = serde_json::to_vec(&ObjectsHasRequest {
+            blobs: blobs.to_vec(),
+            git: git.to_vec(),
+        })?;
+        let resp = self
+            .send_signed(
+                reqwest::Method::POST,
+                "/v2/objects/batch-get",
+                body,
+                Some("application/json"),
+            )
+            .await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND
+            || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+        {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            bail!("POST /v2/objects/batch-get failed ({status}): {}", text.trim());
+        }
+        let bytes = resp.bytes().await?;
+        Ok(Some(decode_batch_frames(&bytes)?))
     }
 
     pub async fn get_project_meta(

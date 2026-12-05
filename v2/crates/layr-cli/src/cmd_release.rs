@@ -1,6 +1,8 @@
 use crate::context::CliCtx;
 use anyhow::{anyhow, bail, Context, Result};
 use flate2::read::GzDecoder;
+use layr_core::{GlobalConfig, LocalPeerConfig};
+use layr_net::peer::{sign_request, HEADER_PEER, HEADER_SIG, HEADER_TS};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -41,7 +43,7 @@ pub fn parse_project_release_base(url: &str) -> Result<(String, String)> {
     bail!("expected release base URL like https://cloud.layr.ws/p/<project>, got '{url}'")
 }
 
-fn read_bearer_token(token_file: Option<&Path>) -> Result<String> {
+fn read_optional_bearer_token(token_file: Option<&Path>) -> Result<Option<String>> {
     if let Some(p) = token_file {
         let tok = fs::read_to_string(p)
             .with_context(|| format!("reading token file {}", p.display()))?
@@ -50,26 +52,25 @@ fn read_bearer_token(token_file: Option<&Path>) -> Result<String> {
         if tok.is_empty() {
             bail!("token file {} is empty", p.display());
         }
-        return Ok(tok);
+        return Ok(Some(tok));
     }
     if let Ok(p) = std::env::var("LAYR_GATEWAY_TOKEN_FILE") {
         if !p.trim().is_empty() {
-            let tok = fs::read_to_string(p.trim())
-                .with_context(|| format!("reading LAYR_GATEWAY_TOKEN_FILE {}", p.trim()))?
-                .trim()
-                .to_string();
-            if !tok.is_empty() {
-                return Ok(tok);
+            if let Ok(raw) = fs::read_to_string(p.trim()) {
+                let tok = raw.trim().to_string();
+                if !tok.is_empty() {
+                    return Ok(Some(tok));
+                }
             }
         }
     }
     if let Ok(tok) = std::env::var("LAYR_GATEWAY_TOKEN") {
         let tok = tok.trim().to_string();
         if !tok.is_empty() {
-            return Ok(tok);
+            return Ok(Some(tok));
         }
     }
-    bail!("no write token found (pass --token-file or set LAYR_GATEWAY_TOKEN_FILE / LAYR_GATEWAY_TOKEN)")
+    Ok(None)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -213,7 +214,13 @@ pub fn cmd_release_publish(
         bail!("at least one release file is required");
     }
     let (origin, project) = parse_project_release_base(&public_url)?;
-    let token = read_bearer_token(token_file.as_deref())?;
+    let token = read_optional_bearer_token(token_file.as_deref())?;
+    let local_peer: Option<LocalPeerConfig> = GlobalConfig::load_or_init(&ctx.home)
+        .ok()
+        .map(|cfg| cfg.peer);
+    if token.is_none() && local_peer.is_none() {
+        bail!("neither Bearer write token nor local Ed25519 peer identity is available");
+    }
 
     let mut prepared: Vec<(String, Vec<u8>, PublicReleaseFile)> = Vec::with_capacity(files.len());
     for path in &files {
@@ -257,19 +264,32 @@ pub fn cmd_release_publish(
             origin: &str,
             project: &str,
             tag: &str,
-            token: &str,
+            token: Option<&str>,
+            peer: Option<&LocalPeerConfig>,
             name: &str,
             bytes: Vec<u8>,
             use_v2: bool,
         ) -> Result<bool> {
-            let v2_url = format!("{origin}/v2/p/{project}/release/{tag}/{name}");
+            let v2_path = format!("/v2/p/{project}/release/{tag}/{name}");
+            let v2_url = format!("{origin}{v2_path}");
             let v1_url = format!("{origin}/v1/p/{project}/objects/public/release/{tag}/{name}");
             if use_v2 {
-                let resp = client
+                let mut req = client
                     .put(&v2_url)
-                    .header("Authorization", format!("Bearer {token}"))
                     .header("Content-Type", "application/octet-stream")
-                    .header("Content-Length", bytes.len().to_string())
+                    .header("Content-Length", bytes.len().to_string());
+                if let Some(tok) = token {
+                    req = req.header("Authorization", format!("Bearer {tok}"));
+                }
+                if let Some(p) = peer {
+                    if let Ok(auth) = sign_request(p, "PUT", &v2_path, &bytes) {
+                        req = req
+                            .header(HEADER_PEER, auth.peer_id)
+                            .header(HEADER_TS, auth.ts)
+                            .header(HEADER_SIG, auth.sig);
+                    }
+                }
+                let resp = req
                     .body(bytes.clone())
                     .send()
                     .await
@@ -283,9 +303,12 @@ pub fn cmd_release_publish(
                     bail!("PUT {v2_url} failed (HTTP {code}): {body}");
                 }
             }
+            let Some(tok) = token else {
+                bail!("gateway does not expose /v2/p/{project}/release/* and no Bearer token was provided for v1 fallback");
+            };
             let resp = client
                 .put(&v1_url)
-                .header("Authorization", format!("Bearer {token}"))
+                .header("Authorization", format!("Bearer {tok}"))
                 .header("Content-Type", "application/octet-stream")
                 .header("Content-Length", bytes.len().to_string())
                 .header("If-None-Match", "*")
@@ -307,7 +330,8 @@ pub fn cmd_release_publish(
             &origin,
             &project,
             &tag,
-            &token,
+            token.as_deref(),
+            local_peer.as_ref(),
             &first.0,
             first.1,
             true,
@@ -323,9 +347,20 @@ pub fn cmd_release_publish(
             let project = project.clone();
             let tag = tag.clone();
             let token = token.clone();
+            let peer = local_peer.clone();
             handles.push(tokio::spawn(async move {
-                upload_one(&client, &origin, &project, &tag, &token, &name, bytes, use_v2_endpoint)
-                    .await
+                upload_one(
+                    &client,
+                    &origin,
+                    &project,
+                    &tag,
+                    token.as_deref(),
+                    peer.as_ref(),
+                    &name,
+                    bytes,
+                    use_v2_endpoint,
+                )
+                .await
             }));
         }
         for h in handles {
@@ -362,21 +397,36 @@ pub fn cmd_release_publish(
         };
         let list_bytes = serde_json::to_vec(&list)?;
 
-        let list_url = if use_v2_endpoint {
-            format!("{origin}/v2/p/{project}/release/{tag}/files.json")
+        let list_path = if use_v2_endpoint {
+            format!("/v2/p/{project}/release/{tag}/files.json")
         } else {
-            format!("{origin}/v1/p/{project}/objects/public/release/{tag}/files.json")
+            format!("/v1/p/{project}/objects/public/release/{tag}/files.json")
         };
+        let list_url = format!("{origin}{list_path}");
         let mut req = client
             .put(&list_url)
-            .header("Authorization", format!("Bearer {token}"))
             .header("Content-Type", "application/octet-stream")
-            .header("Content-Length", list_bytes.len().to_string())
-            .body(list_bytes);
-        if !use_v2_endpoint {
+            .header("Content-Length", list_bytes.len().to_string());
+        if let Some(tok) = token.as_deref() {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+        if use_v2_endpoint {
+            if let Some(p) = local_peer.as_ref() {
+                if let Ok(auth) = sign_request(p, "PUT", &list_path, &list_bytes) {
+                    req = req
+                        .header(HEADER_PEER, auth.peer_id)
+                        .header(HEADER_TS, auth.ts)
+                        .header(HEADER_SIG, auth.sig);
+                }
+            }
+        } else {
             req = req.header("If-None-Match", "*");
         }
-        let resp = req.send().await.with_context(|| format!("PUT {list_url}"))?;
+        let resp = req
+            .body(list_bytes)
+            .send()
+            .await
+            .with_context(|| format!("PUT {list_url}"))?;
         let code = resp.status().as_u16();
         if !matches!(code, 200 | 201 | 204 | 409 | 412) {
             let body = resp.text().await.unwrap_or_default();

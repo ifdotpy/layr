@@ -1,5 +1,0 @@
----
-triple:          'arm64-apple-darwin'
-binary-path:     '/Users/igor/Library/Caches/layr-release/xcode-derived/Build/Intermediates.noindex/ArchiveIntermediates/LayrFSHost/InstallationBuildProductsLocation/Applications/Layr.app/Contents/MacOS/Layr'
-relocations:     []
-...
