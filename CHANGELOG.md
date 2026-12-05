@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.0.9](https://github.com/ifdotpy/layr/compare/v2.0.8...v2.0.9) (2026-12-05)
+
+### Features
+
+* **layers:** implement ADR-0009 Git-backed stacked access layers (`visibility = "git"`, dedicated Git remote per layer, downward-only `Layr-Base:` commit trailer, generalized cross-layer commit-message leak guard)
+* **sync:** add graceful partial clone/pull skipping unauthorized or unreachable Git-backed access layers cleanly while mounting all authorized layers into one working tree
+* **config:** support per-project `[remotes.<name>]` in `layr.toml` (`layr remote add --local`) with project-over-global precedence
+* **ci:** add reusable `.github/actions/layr-cache` composite GitHub Action for `layr-cc` and unlimited `cloud.layr.ws` build caches
+
 ## [2.0.8](https://github.com/ifdotpy/layr/compare/v2.0.7...v2.0.8) (2026-12-05)
 
 ### Features
