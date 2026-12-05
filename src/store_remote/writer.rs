@@ -153,16 +153,18 @@ impl<'a> Attempts<'a> {
         let objects = (2 * (self.known + unseen.len())).max(self.listed_objects);
         let pages = objects.div_ceil(LISTING_PAGE);
         let mut root_listed = false;
-        if unseen.len() > pages && objects <= LISTING_OBJECTS {
-            let shards: BTreeSet<String> = unseen.iter().map(|id| shard(id).to_string()).collect();
-            // The pages of one listing of `states/` come one after another (23 took 5.3 s on a changed inventory); a
-            // shard's conditional listing changes only with its own states.
-            let sharded = shards.len() < pages;
-            self.sharded |= sharded;
-            root_listed = !sharded;
-            let shards = if sharded { shards.into_iter().collect() } else { vec![String::new()] };
-            // Only a listing of now counts for a fresh discovery: a shard that fails takes exact probes.
-            let listed = self.list_shards(&shards)?;
+        let shards: BTreeSet<String> = unseen.iter().map(|id| shard(id).to_string()).collect();
+        // Even when total estimated objects exceed `LISTING_OBJECTS` (ruling out a full unsharded
+        // `states/` listing), 5-hex shard listings (~3.1 days each) remain small and replace
+        // hundreds of individual per-state probes whenever `shards.len() < unseen.len()`.
+        if !unseen.is_empty() && shards.len() < unseen.len() && (objects > LISTING_OBJECTS || shards.len() < pages) {
+            self.sharded = true;
+            let shard_vec: Vec<String> = shards.into_iter().collect();
+            let listed = self.list_shards(&shard_vec)?;
+            unseen.retain(|id| !Self::covered(&listed, id));
+        } else if unseen.len() > pages && objects <= LISTING_OBJECTS {
+            root_listed = true;
+            let listed = self.list_shards(&[String::new()])?;
             unseen.retain(|id| !Self::covered(&listed, id));
         }
         // One list per state, many at a time: a project with hundreds of lines and refs pays the latency of
@@ -707,7 +709,7 @@ pub(crate) fn push_with_local(store: &Store, local: &mut super::Replica<'_>, opt
     let mut attempts = Attempts::new(&store.backend, index.len());
     // The attempts of completed tips that the remote lacks: no chain of the journal links their parts again.
     let mut lost = BTreeMap::new();
-    if !blind_layer {
+    if !blind_layer && !opts.skip_tip_probe {
         let _probe = crate::trace::span("store probe tips");
         // A completed upload can be missing from a partial replica. Recheck advertised tips
         // without scanning historical states, so a later push can complete that replica.

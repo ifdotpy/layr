@@ -475,7 +475,9 @@ impl Store {
         let mut record = crate::model::DraftRecord::new("release.files");
         record.data = serde_json::to_value(&files)?;
         repo.commit_record(&lock, ctx, record)?;
-        writer::push_locked(self, ctx, repo, &push_opts)?;
+        let mut push_opts_after = push_opts;
+        push_opts_after.skip_tip_probe = true;
+        writer::push_locked(self, ctx, repo, &push_opts_after)?;
         // The public copies are plain remote objects: their upload holds no project lock.
         drop(lock);
         check_ref(&self.release_model_known(repo)?, name, &files.state)?;

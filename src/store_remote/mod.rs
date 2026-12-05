@@ -60,6 +60,8 @@ pub struct Options {
     pub caches: bool,
     /// Leave ordinary cache cleanup to a later push or daemon sweep.
     pub no_cache_sweep: bool,
+    /// Skip re-probing all historical tips when a preceding push just verified them.
+    pub(crate) skip_tip_probe: bool,
     pub paper_key: Option<String>,
     /// `--caches-of <line>`: restore only the cache states that `line new X <line>` takes for these lines.
     pub caches_of: Vec<String>,

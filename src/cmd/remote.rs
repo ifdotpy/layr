@@ -1163,6 +1163,7 @@ fn exchange(ctx: &Ctx, args: &[String], op: &str) -> Result<i32> {
                 auto: a.has("--auto"),
                 caches: true,
                 no_cache_sweep: a.has("--no-cache-sweep"),
+                skip_tip_probe: false,
                 paper_key: a.get("--paper-key").map(str::to_owned),
                 public: false,
                 caches_of: pull_caches_of,
@@ -1519,6 +1520,7 @@ pub fn clone(ctx: &Ctx, args: &[String]) -> Result<i32> {
             auto: a.has("--auto"),
             caches: true,
             no_cache_sweep: false,
+            skip_tip_probe: false,
             paper_key: a.get("--paper-key").map(str::to_owned),
             // `--line`: the caches that a new line from those lines starts from, as the fetch takes them.
             caches_of: list_value(&a, "--line"),
