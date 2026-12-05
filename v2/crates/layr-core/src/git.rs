@@ -73,9 +73,15 @@ pub fn sync_line_dot_git_with_alternates(
         fs::write(&cfg_path, cfg)?;
     }
 
-    // Read the previous HEAD commit BEFORE updating `refs/heads/*` so we detect
-    // any HEAD advance (commit / merge / pull / checkout) and reset `.git/index`.
+    // Track the last OID for which BOTH `git read-tree --reset` AND `git update-index --refresh`
+    // completed cleanly. Checking this marker (in addition to `refs/heads/<branch>` and `.git/index`)
+    // guarantees that even if `.git/index` was missing and `read-tree` created it before `refresh`
+    // failed, a same-OID retry will still re-run full index synchronization.
     let branch_ref = format!("refs/heads/{branch_name}");
+    let synced_marker = dot_git_dir.join("layr-index-synced");
+    let prev_synced_oid = fs::read_to_string(&synced_marker)
+        .ok()
+        .map(|s| s.trim().to_string());
     let prev_oid = fs::read_to_string(dot_git_dir.join(&branch_ref))
         .ok()
         .map(|s| s.trim().to_string());
@@ -99,13 +105,15 @@ pub fn sync_line_dot_git_with_alternates(
     if let Some(oid) = head_oid {
         let rp = dot_git_dir.join(&branch_ref);
         let oid_hex = oid.to_string();
-        let needs_index_sync =
-            prev_oid.as_deref() != Some(oid_hex.as_str()) || !dot_git_dir.join("index").is_file();
+        let needs_index_sync = prev_oid.as_deref() != Some(oid_hex.as_str())
+            || prev_synced_oid.as_deref() != Some(oid_hex.as_str())
+            || !dot_git_dir.join("index").is_file();
         // Ensure symbolic `HEAD` exists so Git recognizes `dot_git_dir` as a valid repository
-        // before running `read-tree`, while deferring the `refs/heads/<branch>` OID write until
-        // after `.git/index` sync succeeds.
+        // before running `read-tree`, while deferring the `refs/heads/<branch>` OID write and
+        // `layr-index-synced` marker until after `.git/index` sync succeeds.
         fs::write(dot_git_dir.join("HEAD"), format!("ref: {branch_ref}\n"))?;
         if needs_index_sync {
+            let _ = fs::remove_file(&synced_marker);
             // Reset `.git/index` to the commit tree and refresh stat info BEFORE advancing
             // `refs/heads/<branch>` / `HEAD`. Fail closed if Git cannot update `.git/index`
             // so a stale/missing index is never masked and retries always re-sync.
@@ -170,6 +178,7 @@ pub fn sync_line_dot_git_with_alternates(
                     );
                 }
             }
+            fs::write(&synced_marker, format!("{oid_hex}\n"))?;
         }
         if let Some(p) = rp.parent() {
             fs::create_dir_all(p)?;
@@ -314,6 +323,11 @@ pub(crate) fn git_push_public_with_lease_impl(
         let remote_actual = git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref)?;
         match remote_actual {
             Some(actual) if actual == *expected_old => {}
+            Some(actual) if actual == *local_oid => {
+                bail!(
+                    "git push lease mismatch on {remote_ref}: expected {expected_old}, actual {actual} (candidate already present on remote); remote untouched"
+                );
+            }
             Some(actual) => {
                 bail!(
                     "git push lease mismatch on {remote_ref}: expected {expected_old}, actual {actual}; remote untouched"

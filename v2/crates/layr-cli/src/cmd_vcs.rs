@@ -554,23 +554,23 @@ pub fn cmd_line_new(
         let native_git = repo.project_dir.join("git").join(format!("{name}.git"));
         fs::create_dir_all(&native_git)?;
         if let Some(ref main_oid) = main_head {
-            if let Ok(head_git_oid) = layr_objects::GitOid::from_hex(main_oid) {
-                let mut all_main_refs = BTreeMap::new();
-                for r in repo.list_refs(Some("main"), None)? {
-                    let o = layr_objects::GitOid::from_hex(&r.target_oid)
-                        .map_err(|e| anyhow!("invalid main ref OID '{}' for '{}': {e}", r.target_oid, r.name))?;
-                    all_main_refs.insert(r.name, o);
-                }
-                layr_core::sync_line_dot_git_with_alternates(
-                    &native_git,
-                    &native_git,
-                    &repo.pool,
-                    "main",
-                    Some(&head_git_oid),
-                    &all_main_refs,
-                    &[repo.git_packs_dir()],
-                )?;
+            let head_git_oid = layr_objects::GitOid::from_hex(main_oid)
+                .map_err(|e| anyhow!("invalid main head OID '{main_oid}' for line '{name}': {e}"))?;
+            let mut all_main_refs = BTreeMap::new();
+            for r in repo.list_refs(Some("main"), None)? {
+                let o = layr_objects::GitOid::from_hex(&r.target_oid)
+                    .map_err(|e| anyhow!("invalid main ref OID '{}' for '{}': {e}", r.target_oid, r.name))?;
+                all_main_refs.insert(r.name, o);
             }
+            layr_core::sync_line_dot_git_with_alternates(
+                &native_git,
+                &native_git,
+                &repo.pool,
+                "main",
+                Some(&head_git_oid),
+                &all_main_refs,
+                &[repo.git_packs_dir()],
+            )?;
         }
         let mut managed_links = BTreeMap::new();
         managed_links.insert(".git".to_string(), native_git.to_string_lossy().to_string());

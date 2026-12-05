@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.17](https://github.com/ifdotpy/layr/compare/v2.0.16...v2.0.17) (2026-12-05)
+
+### Bug Fixes
+
+* **git:** write `.git/layr-index-synced` marker only after both `git read-tree --reset` and `git update-index --refresh` succeed so a same-OID retry after a missing-index/failed-refresh never skips index synchronization; distinguish already-present candidate in leased push diagnostics
+* **cli,core:** fail closed on `pull` ancestry/status errors, FUSE3 `line new` malformed main heads, and `undo` workspace restore errors; harden concurrent SQLite CAS and index-retry tests
+
 ## [2.0.16](https://github.com/ifdotpy/layr/compare/v2.0.15...v2.0.16) (2026-12-05)
 
 ### Bug Fixes

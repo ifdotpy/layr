@@ -559,33 +559,58 @@ mod tests {
             "loser must be rejected by server-side receive-pack lease (not precheck), got: {loser_err}"
         );
 
-        // 2. Finalization-level SQLite CAS race (`update_line_main_head_cas` directly):
-        //    Even if preflight passed, advancing `refs/heads/main` concurrently in SQLite causes
-        //    `update_line_main_head_cas` to reject with expected & actual OIDs without modifying DB.
-        let mut stale_line = repo.get_line("main").unwrap().unwrap();
-        stale_line.layer_heads.insert("main".into(), c1.oid.clone());
-        repo.set_ref("main", "refs/heads/main", &c2.oid, false).unwrap();
-        let cas_err = repo
-            .update_line_main_head_cas(&stale_line, &base_c.oid, Some(&base_c.oid), &c1.oid)
-            .expect_err("SQLite CAS must reject concurrent target ref move");
-        let cas_msg = cas_err.to_string();
+        // 2. Concurrent finalization-level SQLite CAS race (`update_line_main_head_cas` directly):
+        //    Two threads synchronize on a Barrier and race `update_line_main_head_cas` from
+        //    `base_c.oid` to distinct commits `c1.oid` and `c2.oid`. Exactly ONE wins inside the
+        //    SQLite IMMEDIATE transaction, and the loser fails with expected & actual OIDs!
+        let mut line_for_c1 = repo.get_line("main").unwrap().unwrap();
+        line_for_c1.layer_heads.insert("main".into(), c1.oid.clone());
+        let mut line_for_c2 = repo.get_line("main").unwrap().unwrap();
+        line_for_c2.layer_heads.insert("main".into(), c2.oid.clone());
+        let cas_barrier = std::sync::Barrier::new(2);
+        let (cas1, cas2) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                cas_barrier.wait();
+                repo.update_line_main_head_cas(&line_for_c1, &base_c.oid, Some(&base_c.oid), &c1.oid)
+            });
+            let h2 = s.spawn(|| {
+                cas_barrier.wait();
+                repo.update_line_main_head_cas(&line_for_c2, &base_c.oid, Some(&base_c.oid), &c2.oid)
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert_eq!(
+            (cas1.is_ok() as u8) + (cas2.is_ok() as u8),
+            1,
+            "exactly one concurrent SQLite CAS must win: cas1={cas1:?} cas2={cas2:?}"
+        );
+        let (winner_oid, cas_loser_err) = match (&cas1, &cas2) {
+            (Ok(()), Err(e)) => (c1.oid.as_str(), e.to_string()),
+            (Err(e), Ok(())) => (c2.oid.as_str(), e.to_string()),
+            _ => unreachable!(),
+        };
         assert!(
-            cas_msg.contains(&base_c.oid) && cas_msg.contains(&c2.oid),
-            "expected expected/actual OIDs in CAS error, got: {cas_msg}"
+            cas_loser_err.contains(&base_c.oid) && cas_loser_err.contains(winner_oid),
+            "expected expected/actual OIDs in concurrent CAS error, got: {cas_loser_err}"
         );
         assert_eq!(
             repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid,
-            c2.oid,
-            "refs/heads/main must stay at concurrent winner c2"
+            winner_oid,
+            "refs/heads/main must match the CAS winner"
         );
         assert_eq!(
             repo.get_line("main").unwrap().unwrap().layer_heads.get("main").map(String::as_str),
-            Some(base_c.oid.as_str()),
-            "main line head in DB must stay untouched on lost CAS"
+            Some(winner_oid),
+            "main line head in DB must match the CAS winner"
         );
 
-        // Restore refs/heads/main to base_c.oid, then test same-OID retry after failed `read-tree --reset`:
-        repo.set_ref("main", "refs/heads/main", &base_c.oid, false).unwrap();
+        // Restore main line + ref back to base_c.oid cleanly, then test same-OID retry after
+        // failed `read-tree --reset` (checking exit status of every Git command!).
+        let mut restore_line = repo.get_line("main").unwrap().unwrap();
+        restore_line.layer_heads.insert("main".into(), base_c.oid.clone());
+        repo.update_line_main_head_cas(&restore_line, winner_oid, Some(winner_oid), &base_c.oid)
+            .unwrap();
+        repo.refresh_line_git("main").unwrap();
         fs::write(main_dir.join(".git/index.lock"), "locked").unwrap();
         fs::write(main_dir.join("a.txt"), "v2-retry\n").unwrap();
         let commit_err = repo
@@ -593,8 +618,8 @@ mod tests {
             .expect_err("commit must fail closed while .git/index.lock blocks read-tree");
         assert!(commit_err.to_string().contains("read-tree"));
         // Remove the lock and retry `refresh_line_git("main")` on the SAME new OID:
-        // because `refs/heads/main` in `.git` was NOT written before `read-tree` succeeded,
-        // the retry MUST re-run `read-tree --reset` and leave `git status` + `write-tree` clean!
+        // because neither `refs/heads/main` nor `layr-index-synced` was written before
+        // `read-tree` + `update-index` succeeded, the retry MUST re-run index sync!
         fs::remove_file(main_dir.join(".git/index.lock")).unwrap();
         repo.refresh_line_git("main").unwrap();
         let head_after = Command::new("git")
@@ -602,14 +627,26 @@ mod tests {
             .args(["rev-parse", "HEAD^{tree}"])
             .output()
             .unwrap();
+        assert!(
+            head_after.status.success(),
+            "git rev-parse HEAD^{{tree}} failed: {}",
+            String::from_utf8_lossy(&head_after.stderr)
+        );
         let wt_after = Command::new("git")
             .current_dir(&main_dir)
             .args(["write-tree"])
             .output()
             .unwrap();
+        assert!(
+            wt_after.status.success(),
+            "git write-tree failed: {}",
+            String::from_utf8_lossy(&wt_after.stderr)
+        );
+        let head_tree = String::from_utf8_lossy(&head_after.stdout).trim().to_string();
+        let write_tree = String::from_utf8_lossy(&wt_after.stdout).trim().to_string();
+        assert_eq!(head_tree.len(), 40);
         assert_eq!(
-            String::from_utf8_lossy(&wt_after.stdout).trim(),
-            String::from_utf8_lossy(&head_after.stdout).trim(),
+            write_tree, head_tree,
             "same-OID retry after failed read-tree MUST repair .git/index to match HEAD^{{tree}}"
         );
         let st_after = Command::new("git")
@@ -617,6 +654,11 @@ mod tests {
             .args(["status", "--porcelain"])
             .output()
             .unwrap();
+        assert!(
+            st_after.status.success(),
+            "git status --porcelain failed: {}",
+            String::from_utf8_lossy(&st_after.stderr)
+        );
         assert_eq!(
             String::from_utf8_lossy(&st_after.stdout).trim(),
             "",

@@ -3045,9 +3045,9 @@ impl Repo {
 
         for l in &lines {
             if let Some(prev_heads) = current_heads_by_line.get(&l.name) {
-                let _ = self.sync_line_workspace_from_trees(l, prev_heads);
+                self.sync_line_workspace_from_trees(l, prev_heads)?;
             } else {
-                let _ = self.materialize_line_layers(l);
+                self.materialize_line_layers(l)?;
             }
             self.refresh_line_git(&l.name)?;
         }

@@ -413,21 +413,29 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
             let cur_head = line.layer_heads.get("main").cloned();
             let can_ff = match cur_head.as_deref() {
                 None => true,
-                Some(h) if h != main_ref.target_oid => repo.is_ancestor(h, &main_ref.target_oid).unwrap_or(false),
+                Some(h) if h != main_ref.target_oid => repo.is_ancestor(h, &main_ref.target_oid)?,
                 _ => false,
             };
-            if can_ff && repo.ensure_line_clean_for_tree_op(&line_name, "pulling").is_ok() {
-                let old_heads = line.layer_heads.clone();
-                line.layer_heads.insert("main".into(), main_ref.target_oid.clone());
-                repo.sync_line_workspace_from_trees(&line, &old_heads)?;
-                repo.db.write(|tx| {
-                    tx.execute(
-                        "UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]' WHERE name = ?2",
-                        rusqlite::params![serde_json::to_string(&line.layer_heads)?, line_name],
-                    )?;
-                    Ok(())
-                })?;
-                repo.refresh_line_git(&line_name)?;
+            if can_ff {
+                let st = repo.status(&line_name)?;
+                let is_clean = st.changes_by_layer.values().all(|v| v.is_empty());
+                if is_clean {
+                    let old_heads = line.layer_heads.clone();
+                    line.layer_heads.insert("main".into(), main_ref.target_oid.clone());
+                    repo.sync_line_workspace_from_trees(&line, &old_heads)?;
+                    repo.db.write(|tx| {
+                        tx.execute(
+                            "UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]' WHERE name = ?2",
+                            rusqlite::params![serde_json::to_string(&line.layer_heads)?, line_name],
+                        )?;
+                        Ok(())
+                    })?;
+                    repo.refresh_line_git(&line_name)?;
+                } else if !ctx.json {
+                    eprintln!(
+                        "Note: line '{line_name}' has uncommitted changes; fetched refs updated without advancing working copy."
+                    );
+                }
             }
         }
     }
