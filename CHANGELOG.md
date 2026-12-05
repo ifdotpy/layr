@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.0.15](https://github.com/ifdotpy/layr/compare/v2.0.14...v2.0.15) (2026-12-05)
+
+### Features
+
+* **cas:** add `--expect` / `--expect-head` expected target OID compare-and-swap across protected `layr merge`, merge queue (`layr merge --queue --expect`, `layr change open --expect`, `layr queue add --expect`), and `layr push --expect` (server-side `--force-with-lease` + `merge-base --is-ancestor` fast-forward guard + `ls-remote` pre-check and post-push readback); report full checked & installed candidate OID on success
+
+### Bug Fixes
+
+* **git:** fail closed when `git read-tree --reset`, `git update-index -q --refresh`, or ephemeral run `.git` setup fails instead of silently discarding Git subprocess errors
+
 ## [2.0.14](https://github.com/ifdotpy/layr/compare/v2.0.13...v2.0.14) (2026-12-05)
 
 ### Bug Fixes

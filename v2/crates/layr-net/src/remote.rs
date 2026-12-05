@@ -13,13 +13,14 @@ use crate::protocol::{
 use crate::s3_sigv4::SigV4S3Client;
 use anyhow::{anyhow, bail, Context, Result};
 use layr_core::{
-    git::git_push_public, CacheSyncPolicy, GlobalConfig, LayerVisibility, RemotePolicyConfig, Repo,
+    git::{git_push_public, git_push_public_with_lease},
+    CacheSyncPolicy, GlobalConfig, LayerVisibility, RemotePolicyConfig, Repo,
 };
 use layr_objects::{
     decode_git_tree, EntryKind, GitObjKind, GitOid, ObjectId, ObjectPool, Tree,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -230,6 +231,9 @@ pub struct SyncReport {
     /// Git-backed upper layers skipped gracefully due to missing credentials / access denial.
     #[serde(default)]
     pub skipped_unauthorized_layers: Vec<(String, String)>,
+    /// Ref -> installed OID pairs confirmed on the remote during push (e.g. `refs/heads/main`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pushed_ref_oids: BTreeMap<String, String>,
 }
 
 /// Result of syncing `visibility = "git"` stacked access layers with their dedicated Git remotes (ADR-0009).
@@ -786,6 +790,7 @@ pub fn sync_push_tags(repo: &Repo, remote_name: &str) -> Result<SyncReport> {
             filtered_layers: Vec::new(),
             synced_git_layers: Vec::new(),
             skipped_unauthorized_layers: Vec::new(),
+            pushed_ref_oids: BTreeMap::new(),
         });
     }
     sync_push_layers(repo, remote_name, Some(&["main".to_string()]), Some(false))
@@ -801,9 +806,36 @@ pub fn sync_push_layers(
     explicit_layers: Option<&[String]>,
     include_caches_override: Option<bool>,
 ) -> Result<SyncReport> {
+    sync_push_with_expect(repo, remote_name, explicit_layers, include_caches_override, None)
+}
+
+/// Like [`sync_push_layers`], optionally enforcing an expected remote `refs/heads/main` OID
+/// (`--expect` / server-side lease). On Git remotes this runs `--force-with-lease` with an
+/// ancestry guard and a post-push `ls-remote` readback; on Peer/LayrCloud/S3 remotes it verifies
+/// the remote's current `refs/heads/main` OID before publishing.
+pub fn sync_push_with_expect(
+    repo: &Repo,
+    remote_name: &str,
+    explicit_layers: Option<&[String]>,
+    include_caches_override: Option<bool>,
+    expected_target_oid: Option<&str>,
+) -> Result<SyncReport> {
     let (cfg, policy) = resolve_remote_policy(repo, remote_name)?;
     let transport = RemoteTransport::parse(&policy.url)?;
     let include_caches = effective_include_caches(&transport, &policy, include_caches_override);
+    let expected_resolved: Option<String> = match expected_target_oid {
+        Some(exp) => {
+            if let Ok(oid) = GitOid::from_hex(exp) {
+                Some(oid.to_hex())
+            } else {
+                Some(
+                    repo.resolve_single_rev(None, "main", exp)?
+                        .ok_or_else(|| anyhow!("cannot resolve expected target '{exp}'"))?,
+                )
+            }
+        }
+        None => None,
+    };
 
     match &transport {
         RemoteTransport::Git { url } => {
@@ -829,8 +861,14 @@ pub fn sync_push_layers(
                 }
             }
 
+            let expected_git_oid = match &expected_resolved {
+                Some(hex) => Some(GitOid::from_hex(hex)?),
+                None => None,
+            };
             let main_refs = repo.list_refs(Some("main"), None)?;
             let mut pushed_refs = 0usize;
+            let mut pushed_ref_oids = BTreeMap::new();
+            let mut pushed_main = false;
             for r in &main_refs {
                 // Default Git push: push `refs/heads/main` and tags only — never spray every
                 // local scratch line branch to a shared Git remote (use `layr push --ref <name>`
@@ -839,8 +877,17 @@ pub fn sync_push_layers(
                     continue;
                 }
                 let oid = GitOid::from_hex(&r.target_oid)?;
-                git_push_public(&repo.pool, url, &oid, &r.name)?;
+                if r.name == "refs/heads/main" {
+                    git_push_public_with_lease(&repo.pool, url, &oid, &r.name, expected_git_oid.as_ref())?;
+                    pushed_main = true;
+                } else {
+                    git_push_public(&repo.pool, url, &oid, &r.name)?;
+                }
+                pushed_ref_oids.insert(r.name.clone(), oid.to_hex());
                 pushed_refs += 1;
+            }
+            if expected_git_oid.is_some() && !pushed_main {
+                bail!("cannot push with --expect: local ref 'refs/heads/main' not found");
             }
             let main_commits = repo
                 .db
@@ -866,6 +913,7 @@ pub fn sync_push_layers(
                 filtered_layers: filtered.into_iter().collect(),
                 synced_git_layers: Vec::new(),
                 skipped_unauthorized_layers: Vec::new(),
+                pushed_ref_oids,
             })
         }
         RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
@@ -876,6 +924,20 @@ pub fn sync_push_layers(
             let client = Arc::new(
                 PeerClient::new(base_url.clone(), cfg.peer)?.with_bearer_token(policy.auth_token.clone()),
             );
+            if let Some(ref exp) = expected_resolved {
+                let remote_meta = client.get_project_meta_blocking(&repo.project, Some(&["main".to_string()]), false)?;
+                let remote_main = remote_meta
+                    .refs
+                    .iter()
+                    .find(|r| r.layer == "main" && r.name == "refs/heads/main")
+                    .map(|r| r.target_oid.as_str());
+                if remote_main != Some(exp.as_str()) {
+                    bail!(
+                        "push lease mismatch on '{remote_name}' refs/heads/main: expected {exp}, actual {}; remote untouched",
+                        remote_main.unwrap_or("<missing>")
+                    );
+                }
+            }
             let blob_vec: Vec<ObjectId> = blobs.iter().copied().collect();
             let git_vec: Vec<GitOid> = git_oids.iter().copied().collect();
             let concurrency = sync_concurrency();
@@ -1053,6 +1115,12 @@ pub fn sync_push_layers(
                 Ok::<_, anyhow::Error>((pushed_blobs, pushed_git, skipped))
             })?;
 
+            let mut pushed_ref_oids = BTreeMap::new();
+            for r in &snapshot.refs {
+                if r.layer == "main" && r.name == "refs/heads/main" {
+                    pushed_ref_oids.insert(r.name.clone(), r.target_oid.clone());
+                }
+            }
             let push_req = ProjectPushRequest {
                 layers: snapshot.layers,
                 refs: snapshot.refs,
@@ -1086,6 +1154,7 @@ pub fn sync_push_layers(
                 filtered_layers,
                 synced_git_layers: Vec::new(),
                 skipped_unauthorized_layers: Vec::new(),
+                pushed_ref_oids,
             })
         }
         RemoteTransport::S3 { .. } => {
@@ -1149,11 +1218,31 @@ pub fn sync_push_layers(
             })?;
 
             // Merge with any existing S3 metadata snapshot so we don't drop other peers' data.
-            let merged = match s3.get_project_meta(&repo.project)? {
+            let existing_meta = s3.get_project_meta(&repo.project)?;
+            if let Some(ref exp) = expected_resolved {
+                let remote_main = existing_meta
+                    .as_ref()
+                    .and_then(|m| m.refs.iter().find(|r| r.layer == "main" && r.name == "refs/heads/main"))
+                    .map(|r| r.target_oid.as_str());
+                if remote_main != Some(exp.as_str()) {
+                    bail!(
+                        "push lease mismatch on '{remote_name}' refs/heads/main: expected {exp}, actual {}; remote untouched",
+                        remote_main.unwrap_or("<missing>")
+                    );
+                }
+            }
+            let merged = match existing_meta {
                 Some(existing) => merge_meta_snapshots(existing, &snapshot),
                 None => snapshot.clone(),
             };
             s3.put_project_meta(&repo.project, &merged)?;
+
+            let mut pushed_ref_oids = BTreeMap::new();
+            for r in &snapshot.refs {
+                if r.layer == "main" && r.name == "refs/heads/main" {
+                    pushed_ref_oids.insert(r.name.clone(), r.target_oid.clone());
+                }
+            }
 
             let all_local_layers: Vec<String> =
                 repo.list_layers()?.into_iter().map(|l| l.name).collect();
@@ -1174,6 +1263,7 @@ pub fn sync_push_layers(
                 filtered_layers,
                 synced_git_layers: Vec::new(),
                 skipped_unauthorized_layers: Vec::new(),
+                pushed_ref_oids,
             })
         }
     }
@@ -1225,6 +1315,7 @@ pub fn sync_pull(
                 filtered_layers: filtered,
                 synced_git_layers: Vec::new(),
                 skipped_unauthorized_layers: Vec::new(),
+                pushed_ref_oids: BTreeMap::new(),
             })
             .map(|mut r| {
                 let _ = tip;
@@ -1288,6 +1379,7 @@ pub fn sync_pull(
                 filtered_layers: Vec::new(),
                 synced_git_layers: Vec::new(),
                 skipped_unauthorized_layers: Vec::new(),
+                pushed_ref_oids: BTreeMap::new(),
             })
         }
         RemoteTransport::S3 { .. } => {
@@ -1338,6 +1430,7 @@ pub fn sync_pull(
                 filtered_layers: Vec::new(),
                 synced_git_layers: Vec::new(),
                 skipped_unauthorized_layers: Vec::new(),
+                pushed_ref_oids: BTreeMap::new(),
             })
         }
     }

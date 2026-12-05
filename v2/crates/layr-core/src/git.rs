@@ -104,19 +104,53 @@ pub fn sync_line_dot_git_with_alternates(
         if needs_index_sync {
             // Reset `.git/index` to the commit tree and refresh stat info so `git ls-files`,
             // `git status`, and `git diff-index` stay clean after commit/merge/checkout.
-            let _ = Command::new("git")
+            // Fail closed if Git cannot update `.git/index` so a stale/missing index is never masked.
+            let rt_out = Command::new("git")
                 .arg("--git-dir")
                 .arg(dot_git_dir)
                 .args(["read-tree", "--reset", &oid_hex])
-                .output();
+                .output()
+                .with_context(|| {
+                    format!(
+                        "spawn git read-tree --reset {oid_hex} in {}",
+                        dot_git_dir.display()
+                    )
+                })?;
+            if !rt_out.status.success() {
+                bail!(
+                    "git read-tree --reset {oid_hex} failed in {} (exit {:?}): {}",
+                    dot_git_dir.display(),
+                    rt_out.status.code(),
+                    String::from_utf8_lossy(&rt_out.stderr).trim()
+                );
+            }
             if line_dir != dot_git_dir {
-                let _ = Command::new("git")
+                let ui_out = Command::new("git")
                     .arg("--git-dir")
                     .arg(dot_git_dir)
                     .arg("--work-tree")
                     .arg(line_dir)
                     .args(["update-index", "-q", "--refresh"])
-                    .output();
+                    .output()
+                    .with_context(|| {
+                        format!(
+                            "spawn git update-index -q --refresh in {}",
+                            line_dir.display()
+                        )
+                    })?;
+                // `git update-index -q --refresh` exits 0 when clean, and exits 1 with empty stderr
+                // when the working tree has legitimately modified tracked files. Any other exit
+                // code or non-empty stderr indicates a real Git error and must fail closed.
+                let code = ui_out.status.code();
+                let stderr = String::from_utf8_lossy(&ui_out.stderr);
+                if code != Some(0) && !(code == Some(1) && stderr.trim().is_empty()) {
+                    bail!(
+                        "git update-index -q --refresh failed in {} (exit {:?}): {}",
+                        line_dir.display(),
+                        code,
+                        stderr.trim()
+                    );
+                }
             }
         }
     } else {
@@ -145,6 +179,46 @@ pub fn sync_line_dot_git_with_alternates(
     Ok(())
 }
 
+/// Query the current OID of `remote_ref` on a Git remote via `git ls-remote`.
+pub fn git_ls_remote_oid(
+    pool: &ObjectPool,
+    remote_url: &str,
+    remote_ref: &str,
+) -> Result<Option<GitOid>> {
+    let tmp = make_temp_git_bridge(pool)?;
+    let _guard = TempDirGuard(tmp.clone());
+    git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref)
+}
+
+fn git_ls_remote_oid_in_bridge(
+    git_dir: &Path,
+    remote_url: &str,
+    remote_ref: &str,
+) -> Result<Option<GitOid>> {
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["ls-remote", "--refs", remote_url, remote_ref])
+        .output()
+        .context("spawn git ls-remote")?;
+    if !out.status.success() {
+        bail!(
+            "git ls-remote {remote_url} {remote_ref} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(oid_hex) = parts.next() else { continue };
+        let Some(rname) = parts.next() else { continue };
+        if rname == remote_ref {
+            return Ok(Some(GitOid::from_hex(oid_hex)?));
+        }
+    }
+    Ok(None)
+}
+
 /// Push `Layer("main")` canonical Git commits to any Git remote (local bare repo, SSH, HTTPS/GitHub)
 /// using a tiny temporary bare git staging dir whose `alternates` points ONLY at `pool.git_objects_dir()`.
 /// Private layers are physically absent from `pool.git_objects_dir()`, guaranteeing zero leakage.
@@ -153,6 +227,20 @@ pub fn git_push_public(
     remote_url: &str,
     local_oid: &GitOid,
     remote_ref: &str,
+) -> Result<()> {
+    git_push_public_with_lease(pool, remote_url, local_oid, remote_ref, None)
+}
+
+/// Push `Layer("main")` canonical Git commits to a Git remote, optionally enforcing an atomic
+/// server-side expected-target-OID lease (`--force-with-lease=<remote_ref>:<expected_old_oid>`),
+/// a strict fast-forward ancestry check (`git merge-base --is-ancestor`), and a post-push
+/// `git ls-remote --exit-code` readback confirming `remote_ref == local_oid`.
+pub fn git_push_public_with_lease(
+    pool: &ObjectPool,
+    remote_url: &str,
+    local_oid: &GitOid,
+    remote_ref: &str,
+    expected_old_oid: Option<&GitOid>,
 ) -> Result<()> {
     let tmp = make_temp_git_bridge(pool)?;
     let _guard = TempDirGuard(tmp.clone());
@@ -163,17 +251,81 @@ pub fn git_push_public(
     }
     fs::write(&ref_path, format!("{local_oid}\n"))?;
 
-    let status = Command::new("git")
-        .arg("--git-dir")
-        .arg(&tmp)
-        .args(["push", remote_url, &format!("{local_oid}:{remote_ref}")])
+    let mut cmd = Command::new("git");
+    cmd.arg("--git-dir").arg(&tmp).arg("push");
+
+    if let Some(expected_old) = expected_old_oid {
+        // 1. Refuse history rewrites: `expected_old` MUST be an ancestor of `local_oid` before
+        //    we ever invoke `--force-with-lease`.
+        let anc = Command::new("git")
+            .arg("--git-dir")
+            .arg(&tmp)
+            .args([
+                "merge-base",
+                "--is-ancestor",
+                &expected_old.to_hex(),
+                &local_oid.to_hex(),
+            ])
+            .output()
+            .context("spawn git merge-base --is-ancestor")?;
+        if !anc.status.success() {
+            bail!(
+                "refusing leased push of {local_oid} to {remote_ref}: expected base {expected_old} is not an ancestor of {local_oid}"
+            );
+        }
+
+        // 2. Pre-check remote tip to catch the Git quirk where remote already equals `local_oid`
+        //    (so `git push --force-with-lease` exits 0 "up-to-date" without verifying `expected_old`),
+        //    and to report a clear expected-vs-actual OID error before pushing.
+        let remote_actual = git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref)?;
+        match remote_actual {
+            Some(actual) if actual == *expected_old => {}
+            Some(actual) => {
+                bail!(
+                    "git push lease mismatch on {remote_ref}: expected {expected_old}, actual {actual}; remote untouched"
+                );
+            }
+            None => {
+                bail!(
+                    "git push lease mismatch on {remote_ref}: expected {expected_old}, actual <missing>; remote untouched"
+                );
+            }
+        }
+
+        // 3. Enforce the atomic server-side compare-and-swap inside `receive-pack`'s ref transaction.
+        cmd.arg(format!("--force-with-lease={remote_ref}:{expected_old}"));
+    }
+
+    let status = cmd
+        .args([remote_url, &format!("{local_oid}:{remote_ref}")])
         .output()
         .context("spawn git push")?;
     if !status.status.success() {
-        bail!(
-            "git push to {remote_url} failed: {}",
-            String::from_utf8_lossy(&status.stderr).trim()
-        );
+        let stderr = String::from_utf8_lossy(&status.stderr).trim().to_string();
+        if let Some(expected_old) = expected_old_oid {
+            let actual_desc = match git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref) {
+                Ok(Some(a)) => a.to_hex(),
+                Ok(None) => "<missing>".to_string(),
+                Err(_) => "<unknown>".to_string(),
+            };
+            bail!(
+                "git push lease rejected on {remote_ref}: expected {expected_old}, actual {actual_desc} ({stderr})"
+            );
+        }
+        bail!("git push to {remote_url} failed: {stderr}");
+    }
+
+    if expected_old_oid.is_some() {
+        // 4. Read back the remote ref and verify the installed OID equals `local_oid`.
+        let installed = git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref)?;
+        if installed.as_ref() != Some(local_oid) {
+            bail!(
+                "git push readback mismatch on {remote_ref}: expected installed {local_oid}, actual {}",
+                installed
+                    .map(|o| o.to_hex())
+                    .unwrap_or_else(|| "<missing>".to_string())
+            );
+        }
     }
     Ok(())
 }

@@ -95,6 +95,9 @@ enum Cmd {
         target: String,
         #[arg(long)]
         title: Option<String>,
+        /// Expected current target OID (atomic CAS; refuses merge if target head changed)
+        #[arg(long = "expect", alias = "expect-head")]
+        expect: Option<String>,
     },
     /// Rebase the current line onto another revision
     Rebase { onto: String },
@@ -285,6 +288,9 @@ enum Cmd {
         /// Push to every configured remote (`cloud`, `github`, etc.)
         #[arg(long)]
         all: bool,
+        /// Expected remote `refs/heads/main` OID (enforces server-side lease + readback on Git)
+        #[arg(long = "expect", alias = "expect-head")]
+        expect: Option<String>,
     },
     /// Fetch objects and refs from a remote without mutating lines
     Fetch {
@@ -534,6 +540,9 @@ enum ChangeCmd {
         title: String,
         #[arg(long, default_value = "")]
         body: String,
+        /// Expected target ref OID when landing through the merge queue
+        #[arg(long = "expect", alias = "expect-head")]
+        expect: Option<String>,
     },
     List {
         #[arg(long)]
@@ -545,7 +554,12 @@ enum ChangeCmd {
 
 #[derive(Subcommand, Debug)]
 enum QueueCmd {
-    Add { change_id: String },
+    Add {
+        change_id: String,
+        /// Expected target ref OID when draining the merge queue
+        #[arg(long = "expect", alias = "expect-head")]
+        expect: Option<String>,
+    },
     List,
     Run {
         /// Test cumulative merge waves in parallel and land longest green prefix
@@ -687,7 +701,9 @@ fn run_cli(cli: Cli) -> Result<i32> {
         Cmd::Log { revset, layer, limit } => cmd_vcs::cmd_log(&ctx, revset, layer, limit)?,
         Cmd::Show { rev, layer } => cmd_vcs::cmd_show(&ctx, rev, layer)?,
         Cmd::Blame { path } => cmd_vcs::cmd_blame(&ctx, path)?,
-        Cmd::Merge { rev, queue, target, title } => cmd_vcs::cmd_merge(&ctx, rev, queue, target, title)?,
+        Cmd::Merge { rev, queue, target, title, expect } => {
+            cmd_vcs::cmd_merge(&ctx, rev, queue, target, title, expect)?
+        }
         Cmd::Rebase { onto } => cmd_vcs::cmd_rebase(&ctx, onto)?,
         Cmd::Stash { sub } => match sub {
             StashCmd::Push { message } => cmd_vcs::cmd_stash_push(&ctx, message)?,
@@ -786,15 +802,15 @@ fn run_cli(cli: Cli) -> Result<i32> {
             cmd_collab::cmd_bisect(&ctx, good, bad, on_peer, command)?
         }
         Cmd::Change { sub } => match sub {
-            ChangeCmd::Open { rev, target, title, body } => {
-                cmd_collab::cmd_change_open(&ctx, rev, target, title, body)?
+            ChangeCmd::Open { rev, target, title, body, expect } => {
+                cmd_collab::cmd_change_open(&ctx, rev, target, title, body, expect)?
             }
             ChangeCmd::List { status } => cmd_collab::cmd_change_list(&ctx, status)?,
             ChangeCmd::Show { id } => cmd_collab::cmd_change_show(&ctx, id)?,
             ChangeCmd::Close { id } => cmd_collab::cmd_change_close(&ctx, id)?,
         },
         Cmd::Queue { sub } => match sub {
-            QueueCmd::Add { change_id } => cmd_collab::cmd_queue_add(&ctx, change_id)?,
+            QueueCmd::Add { change_id, expect } => cmd_collab::cmd_queue_add(&ctx, change_id, expect)?,
             QueueCmd::List => cmd_collab::cmd_queue_list(&ctx)?,
             QueueCmd::Run {
                 speculative,
@@ -867,7 +883,8 @@ fn run_cli(cli: Cli) -> Result<i32> {
             caches,
             tags,
             all,
-        } => cmd_net::cmd_push(&ctx, remote, layers, caches, tags, all)?,
+            expect,
+        } => cmd_net::cmd_push(&ctx, remote, layers, caches, tags, all, expect)?,
         Cmd::Fetch { remote, caches } => cmd_net::cmd_fetch(&ctx, remote, caches)?,
         Cmd::Pull { remote, caches } => cmd_net::cmd_pull(&ctx, remote, caches)?,
         Cmd::Clone {

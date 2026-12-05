@@ -6,8 +6,8 @@ use anyhow::{anyhow, bail, Result};
 use layr_cache::{ActionCache, CacheManager, PlatformKey, TestCache};
 use layr_collab::{
     add_comment, add_review, attach, attach_release_files, attach_screenshot, get_change,
-    list_attachments, list_changes, open_change, queue_change, set_change_status, AttachmentKind,
-    ChangeStatus,
+    list_attachments, list_changes, open_change_with_expect, queue_change_with_expect,
+    set_change_status, AttachmentKind, ChangeStatus,
 };
 use layr_core::{now_unix, short_oid, RepoConfig};
 use layr_run::{
@@ -88,32 +88,22 @@ pub fn cmd_run(
         let mut managed_links = BTreeMap::new();
         let run_git = repo.project_dir.join("git").join(format!("{run_id}.git"));
         fs::create_dir_all(&run_git)?;
-        if let Ok(head_git_oid) = layr_objects::GitOid::from_hex(&commit_oid) {
-            let mut all_main_refs = BTreeMap::new();
-            if let Ok(refs) = repo.list_refs(Some("main"), None) {
-                for r in refs {
-                    if let Ok(o) = layr_objects::GitOid::from_hex(&r.target_oid) {
-                        all_main_refs.insert(r.name, o);
-                    }
-                }
+        let head_git_oid = layr_objects::GitOid::from_hex(&commit_oid)?;
+        let mut all_main_refs = BTreeMap::new();
+        for r in repo.list_refs(Some("main"), None)? {
+            if let Ok(o) = layr_objects::GitOid::from_hex(&r.target_oid) {
+                all_main_refs.insert(r.name, o);
             }
-            let _ = layr_core::sync_line_dot_git_with_alternates(
-                &run_git,
-                &run_git,
-                &repo.pool,
-                "main",
-                Some(&head_git_oid),
-                &all_main_refs,
-                &[repo.git_packs_dir()],
-            );
-            // Populate `.git/index` from the commit tree (zero working-tree I/O) so tools calling
-            // `git ls-files` / `git rev-parse` work identically inside ephemeral FUSE3 runs.
-            let _ = std::process::Command::new("git")
-                .arg("--git-dir")
-                .arg(&run_git)
-                .args(["read-tree", &commit_oid])
-                .output();
         }
+        layr_core::sync_line_dot_git_with_alternates(
+            &run_git,
+            &run_git,
+            &repo.pool,
+            "main",
+            Some(&head_git_oid),
+            &all_main_refs,
+            &[repo.git_packs_dir()],
+        )?;
         managed_links.insert(".git".to_string(), run_git.to_string_lossy().to_string());
         let mut cache_dirs: Vec<(String, layr_core::CacheDecl, PathBuf)> = Vec::new();
         let mut baseline_mtime = now_unix();
@@ -440,13 +430,14 @@ pub fn cmd_change_open(
     target_ref: String,
     title: String,
     body: String,
+    expect: Option<String>,
 ) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
     let oid = repo
         .resolve_single_rev(Some(&line), "main", &rev)?
         .ok_or_else(|| anyhow!("cannot resolve '{rev}'"))?;
-    let ch = open_change(&repo, &oid, &target_ref, &title, &body)?;
+    let ch = open_change_with_expect(&repo, &oid, &target_ref, expect.as_deref(), &title, &body)?;
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&ch)?);
     } else {
@@ -509,9 +500,9 @@ pub fn cmd_change_close(ctx: &CliCtx, id: String) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_queue_add(ctx: &CliCtx, change_id: String) -> Result<()> {
+pub fn cmd_queue_add(ctx: &CliCtx, change_id: String, expect: Option<String>) -> Result<()> {
     let repo = ctx.open_repo()?;
-    let ch = queue_change(&repo, &change_id)?;
+    let ch = queue_change_with_expect(&repo, &change_id, expect.as_deref())?;
     println!("Queued change {} -> {}", ch.id, ch.target_ref);
     Ok(())
 }

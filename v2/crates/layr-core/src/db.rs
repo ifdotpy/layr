@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS changes (
     change_id TEXT NOT NULL,
     target_ref TEXT NOT NULL,
     head_oid TEXT NOT NULL,
+    expected_target_oid TEXT,
     title TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
@@ -177,6 +178,14 @@ impl ProjectDb {
             .any(|col| col == "remote_url");
         if !has_remote_url {
             conn.execute("ALTER TABLE layers ADD COLUMN remote_url TEXT", [])?;
+        }
+        let has_expected_target_oid: bool = conn
+            .prepare("PRAGMA table_info(changes)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|col| col == "expected_target_oid");
+        if !has_expected_target_oid {
+            conn.execute("ALTER TABLE changes ADD COLUMN expected_target_oid TEXT", [])?;
         }
         Ok(())
     }

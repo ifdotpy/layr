@@ -9,7 +9,7 @@ use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo};
 use layr_net::{
     grant_caps, lazy_clone_project, list_peers, open_home_peers_db, pair_with_peer, sync_pull,
     sync_pull_git_layers, sync_push, sync_push_git_layers, sync_push_layers, sync_push_tags,
-    PeerPairState, PeerServer,
+    sync_push_with_expect, PeerPairState, PeerServer,
 };
 use layr_run::build_remote_run_handler;
 use std::fs;
@@ -284,7 +284,11 @@ pub fn cmd_push(
     include_caches: bool,
     tags_only: bool,
     all_remotes: bool,
+    expect: Option<String>,
 ) -> Result<()> {
+    if tags_only && expect.is_some() {
+        bail!("--expect cannot be combined with --tags");
+    }
     let repo = ctx.open_repo()?;
     let git_layers = repo.sync_declared_layers_from_config(None)?;
     let git_layer_names: std::collections::HashSet<String> = git_layers
@@ -339,6 +343,9 @@ pub fn cmd_push(
     for rname in &target_remotes {
         let mut report = if tags_only {
             sync_push_tags(&repo, rname)?
+        } else if let Some(ref exp) = expect {
+            let layer_slice = if layers.is_empty() { None } else { Some(layers.as_slice()) };
+            sync_push_with_expect(&repo, rname, layer_slice, cache_opt, Some(exp.as_str()))?
         } else if layers.is_empty() {
             sync_push(&repo, rname, cache_opt)?
         } else {
@@ -356,6 +363,9 @@ pub fn cmd_push(
                 report.synced_commits,
                 report.synced_refs
             );
+            for (ref_name, oid) in &report.pushed_ref_oids {
+                println!("  {ref_name} -> {oid}");
+            }
             if !report.synced_git_layers.is_empty() {
                 println!("  git layers pushed: {}", report.synced_git_layers.join(", "));
             }
@@ -417,7 +427,7 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
                         )?;
                         Ok(())
                     })?;
-                    let _ = repo.refresh_line_git(&line_name);
+                    repo.refresh_line_git(&line_name)?;
                 }
             }
         }

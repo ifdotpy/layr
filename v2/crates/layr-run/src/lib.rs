@@ -7,7 +7,7 @@ pub use sandbox::{build_sandboxed_command, SandboxPolicy};
 use anyhow::{anyhow, bail, Context, Result};
 use layr_cache::{CacheEntryRecord, CacheManager, PlatformKey};
 use layr_collab::{
-    atomic_merge_with_warm_cache, attach_with_blobs, check_merge_gate, list_changes,
+    atomic_merge_with_warm_cache_cas, attach_with_blobs, check_merge_gate, list_changes,
     set_change_status, AttachmentKind, ChangeStatus, QueueDrainOutcome, WarmCacheAttach,
 };
 use layr_core::{now_unix, Repo, RepoConfig};
@@ -129,28 +129,28 @@ fn run_local(repo: &Repo, commit_oid: &str, spec: &RunSpec) -> Result<RunResult>
     };
     repo.materialize_line_layers(&ephemeral_line)?;
 
-    // Expose a real `.git` control directory (with `.git/index` populated via `read-tree`)
+    // Expose a real `.git` control directory (with `.git/index` populated via `read-tree --reset`)
     // inside native ephemeral run workspaces, matching the FUSE3 `layr run` contract so tools
-    // invoking `git rev-parse`, `git show`, and `git ls-files` work identically on macOS and Linux.
-    if let Ok(head_git_oid) = layr_objects::GitOid::from_hex(commit_oid) {
-        let mut all_main_refs = BTreeMap::new();
-        if let Ok(refs) = repo.list_refs(Some("main"), None) {
-            for r in refs {
-                if let Ok(o) = layr_objects::GitOid::from_hex(&r.target_oid) {
-                    all_main_refs.insert(r.name, o);
-                }
-            }
+    // invoking `git rev-parse`, `git show`, `git status`, and `git ls-files` work identically on
+    // macOS and Linux. Fail closed if `.git` setup fails so a stale/missing index is never masked.
+    let head_git_oid = layr_objects::GitOid::from_hex(commit_oid)
+        .with_context(|| format!("invalid main commit OID '{commit_oid}' for run workspace"))?;
+    let mut all_main_refs = BTreeMap::new();
+    for r in repo.list_refs(Some("main"), None)? {
+        if let Ok(o) = layr_objects::GitOid::from_hex(&r.target_oid) {
+            all_main_refs.insert(r.name, o);
         }
-        let _ = layr_core::sync_line_dot_git_with_alternates(
-            &run_root,
-            &run_root.join(".git"),
-            &repo.pool,
-            "main",
-            Some(&head_git_oid),
-            &all_main_refs,
-            &[repo.git_packs_dir()],
-        );
     }
+    layr_core::sync_line_dot_git_with_alternates(
+        &run_root,
+        &run_root.join(".git"),
+        &repo.pool,
+        "main",
+        Some(&head_git_oid),
+        &all_main_refs,
+        &[repo.git_packs_dir()],
+    )
+    .with_context(|| format!("sync .git for run workspace {}", run_root.display()))?;
 
     // Materialize warm caches (native reflink + managed symlink + relocation adapter!)
     let rcfg = repo
@@ -564,6 +564,24 @@ pub fn drain_merge_queue(repo: &Repo) -> Result<Vec<QueueDrainOutcome>> {
         let tmp_line_name = format!("_queue-{}", uuid::Uuid::now_v7().simple());
         let target_head = repo.get_ref("main", &ch.target_ref)?.map(|r| r.target_oid);
 
+        if let Some(ref exp) = ch.expected_target_oid {
+            if target_head.as_deref() != Some(exp.as_str()) {
+                set_change_status(repo, &ch.id, ChangeStatus::Open, None)?;
+                outcomes.push(QueueDrainOutcome {
+                    change_id: ch.id,
+                    merged: false,
+                    result_oid: None,
+                    warm_caches_attached: 0,
+                    reason: format!(
+                        "expected target OID {exp} does not match current '{}' ({}); target untouched",
+                        ch.target_ref,
+                        target_head.as_deref().unwrap_or("<missing>")
+                    ),
+                });
+                continue;
+            }
+        }
+
         // Create ephemeral line at change head, rebase onto target head if needed
         let _line = repo.line_new(&tmp_line_name, Some(&ch.head_oid), None)?;
         let candidate_oid = if let Some(ref th) = target_head {
@@ -647,7 +665,13 @@ pub fn drain_merge_queue(repo: &Repo) -> Result<Vec<QueueDrainOutcome>> {
             .get_commit(&candidate_oid)?
             .ok_or_else(|| anyhow!("missing candidate commit {candidate_oid}"))?;
         let count = collected_caches.len();
-        atomic_merge_with_warm_cache(repo, &ch, &merged_commit, &collected_caches)?;
+        atomic_merge_with_warm_cache_cas(
+            repo,
+            &ch,
+            &merged_commit,
+            Some(target_head.as_deref()),
+            &collected_caches,
+        )?;
         outcomes.push(QueueDrainOutcome {
             change_id: ch.id,
             merged: true,
@@ -703,9 +727,10 @@ pub fn drain_merge_queue_speculative(
             }
         }
 
-        // 1. Build cumulative rebased candidate commits `S0, S1, S2...`
+        // 1. Build cumulative rebased candidate commits `S0, S1, S2...`, recording each item's
+        //    exact base OID `prev_base` for atomic CAS verification on landing.
         let mut cur_base = repo.get_ref("main", &target_ref)?.map(|r| r.target_oid);
-        let mut candidates: Vec<(layr_collab::ChangeRecord, String)> = Vec::new();
+        let mut candidates: Vec<(layr_collab::ChangeRecord, Option<String>, String)> = Vec::new();
         let mut skipped_for_later = Vec::new();
         let mut hit_conflict = false;
 
@@ -714,6 +739,24 @@ pub fn drain_merge_queue_speculative(
                 skipped_for_later.push(ch);
                 continue;
             }
+            if let Some(ref exp) = ch.expected_target_oid {
+                if cur_base.as_deref() != Some(exp.as_str()) {
+                    set_change_status(repo, &ch.id, ChangeStatus::Open, None)?;
+                    all_outcomes.push(QueueDrainOutcome {
+                        change_id: ch.id,
+                        merged: false,
+                        result_oid: None,
+                        warm_caches_attached: 0,
+                        reason: format!(
+                            "expected target OID {exp} does not match wave base ({}); target untouched",
+                            cur_base.as_deref().unwrap_or("<missing>")
+                        ),
+                    });
+                    hit_conflict = true;
+                    continue;
+                }
+            }
+            let prev_base = cur_base.clone();
             let tmp_name = format!("_spec-{}", uuid::Uuid::now_v7().simple());
             let _ = repo.line_new(&tmp_name, Some(&ch.head_oid), None)?;
             let cand_oid = if let Some(ref base) = cur_base {
@@ -737,7 +780,7 @@ pub fn drain_merge_queue_speculative(
                 ch.head_oid.clone()
             };
             cur_base = Some(cand_oid.clone());
-            candidates.push((ch, cand_oid));
+            candidates.push((ch, prev_base, cand_oid));
         }
 
         // 2. Run required checks for ALL speculative candidates in parallel!
@@ -753,7 +796,7 @@ pub fn drain_merge_queue_speculative(
         let mut results: Vec<(usize, Result<(bool, Vec<WarmCacheAttach>, String)>)> =
             std::thread::scope(|s| {
                 let mut handles = Vec::new();
-                for (idx, (ch, cand_oid)) in candidates.iter().enumerate() {
+                for (idx, (ch, _prev_base, cand_oid)) in candidates.iter().enumerate() {
                     let home = home.clone();
                     let project = project.clone();
                     let checks = required_checks.clone();
@@ -824,7 +867,7 @@ pub fn drain_merge_queue_speculative(
         // 3. Land the longest contiguous green prefix; reject the first failing change and re-queue the tail!
         let mut failed_idx: Option<usize> = None;
         for (idx, res) in results {
-            let (ref ch, ref cand_oid) = candidates[idx];
+            let (ref ch, ref prev_base, ref cand_oid) = candidates[idx];
             if failed_idx.is_some() {
                 // Re-test this change cleanly on the updated `main` in the next wave!
                 skipped_for_later.push(ch.clone());
@@ -836,7 +879,13 @@ pub fn drain_merge_queue_speculative(
                         .get_commit(cand_oid)?
                         .ok_or_else(|| anyhow!("missing candidate commit {cand_oid}"))?;
                     let count = caches.len();
-                    atomic_merge_with_warm_cache(repo, ch, &merged_commit, &caches)?;
+                    atomic_merge_with_warm_cache_cas(
+                        repo,
+                        ch,
+                        &merged_commit,
+                        Some(prev_base.as_deref()),
+                        &caches,
+                    )?;
                     all_outcomes.push(QueueDrainOutcome {
                         change_id: ch.id.clone(),
                         merged: true,

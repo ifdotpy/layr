@@ -44,6 +44,8 @@ pub struct ChangeRecord {
     pub change_id: String,
     pub target_ref: String,
     pub head_oid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_target_oid: Option<String>,
     pub title: String,
     pub description: String,
     pub status: ChangeStatus,
@@ -263,9 +265,27 @@ pub fn open_change(
     title: &str,
     description: &str,
 ) -> Result<ChangeRecord> {
+    open_change_with_expect(repo, head_oid, target_ref, None, title, description)
+}
+
+pub fn open_change_with_expect(
+    repo: &Repo,
+    head_oid: &str,
+    target_ref: &str,
+    expected_target_oid: Option<&str>,
+    title: &str,
+    description: &str,
+) -> Result<ChangeRecord> {
     let commit = repo
         .get_commit(head_oid)?
         .ok_or_else(|| anyhow!("commit '{head_oid}' not found"))?;
+    let expected_resolved = match expected_target_oid {
+        Some(exp) => Some(
+            repo.resolve_single_rev(None, "main", exp)?
+                .ok_or_else(|| anyhow!("cannot resolve expected target '{exp}'"))?,
+        ),
+        None => None,
+    };
     let now = now_unix();
     let id = format!("ch-{}", uuid::Uuid::now_v7().simple());
     let rec = ChangeRecord {
@@ -273,6 +293,7 @@ pub fn open_change(
         change_id: commit.change_id,
         target_ref: target_ref.to_string(),
         head_oid: commit.oid,
+        expected_target_oid: expected_resolved,
         title: title.to_string(),
         description: description.to_string(),
         status: ChangeStatus::Open,
@@ -282,13 +303,14 @@ pub fn open_change(
     };
     repo.db.write(|tx| {
         tx.execute(
-            "INSERT INTO changes(id, change_id, target_ref, head_oid, title, description, status, author_peer, created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO changes(id, change_id, target_ref, head_oid, expected_target_oid, title, description, status, author_peer, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 rec.id,
                 rec.change_id,
                 rec.target_ref,
                 rec.head_oid,
+                rec.expected_target_oid,
                 rec.title,
                 rec.description,
                 rec.status.as_str(),
@@ -305,23 +327,24 @@ pub fn open_change(
 pub fn get_change(repo: &Repo, id: &str) -> Result<Option<ChangeRecord>> {
     repo.db.read(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT id, change_id, target_ref, head_oid, title, description, status, author_peer, created_at, updated_at
+            "SELECT id, change_id, target_ref, head_oid, expected_target_oid, title, description, status, author_peer, created_at, updated_at
              FROM changes WHERE id = ?1 OR change_id = ?1 LIMIT 1",
         )?;
         let mut rows = stmt.query(params![id])?;
         if let Some(r) = rows.next()? {
-            let st: String = r.get(6)?;
+            let st: String = r.get(7)?;
             Ok(Some(ChangeRecord {
                 id: r.get(0)?,
                 change_id: r.get(1)?,
                 target_ref: r.get(2)?,
                 head_oid: r.get(3)?,
-                title: r.get(4)?,
-                description: r.get(5)?,
+                expected_target_oid: r.get(4)?,
+                title: r.get(5)?,
+                description: r.get(6)?,
                 status: ChangeStatus::from_str(&st),
-                author_peer: r.get(7)?,
-                created_at: r.get(8)?,
-                updated_at: r.get(9)?,
+                author_peer: r.get(8)?,
+                created_at: r.get(9)?,
+                updated_at: r.get(10)?,
             }))
         } else {
             Ok(None)
@@ -332,22 +355,23 @@ pub fn get_change(repo: &Repo, id: &str) -> Result<Option<ChangeRecord>> {
 pub fn list_changes(repo: &Repo, status_filter: Option<ChangeStatus>) -> Result<Vec<ChangeRecord>> {
     repo.db.read(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT id, change_id, target_ref, head_oid, title, description, status, author_peer, created_at, updated_at
+            "SELECT id, change_id, target_ref, head_oid, expected_target_oid, title, description, status, author_peer, created_at, updated_at
              FROM changes ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |r| {
-            let st: String = r.get(6)?;
+            let st: String = r.get(7)?;
             Ok(ChangeRecord {
                 id: r.get(0)?,
                 change_id: r.get(1)?,
                 target_ref: r.get(2)?,
                 head_oid: r.get(3)?,
-                title: r.get(4)?,
-                description: r.get(5)?,
+                expected_target_oid: r.get(4)?,
+                title: r.get(5)?,
+                description: r.get(6)?,
                 status: ChangeStatus::from_str(&st),
-                author_peer: r.get(7)?,
-                created_at: r.get(8)?,
-                updated_at: r.get(9)?,
+                author_peer: r.get(8)?,
+                created_at: r.get(9)?,
+                updated_at: r.get(10)?,
             })
         })?;
         let mut out = Vec::new();
@@ -383,11 +407,33 @@ pub fn set_change_status(repo: &Repo, id: &str, status: ChangeStatus, new_head: 
 }
 
 pub fn queue_change(repo: &Repo, id: &str) -> Result<ChangeRecord> {
+    queue_change_with_expect(repo, id, None)
+}
+
+pub fn queue_change_with_expect(
+    repo: &Repo,
+    id: &str,
+    expected_target_oid: Option<&str>,
+) -> Result<ChangeRecord> {
     let ch = get_change(repo, id)?.ok_or_else(|| anyhow!("change '{id}' not found"))?;
     if ch.status == ChangeStatus::Merged {
         bail!("change '{}' is already merged", ch.id);
     }
-    set_change_status(repo, &ch.id, ChangeStatus::Queued, None)?;
+    if let Some(exp) = expected_target_oid {
+        let exp_oid = repo
+            .resolve_single_rev(None, "main", exp)?
+            .ok_or_else(|| anyhow!("cannot resolve expected target '{exp}'"))?;
+        let now = now_unix();
+        repo.db.write(|tx| {
+            tx.execute(
+                "UPDATE changes SET status = ?1, expected_target_oid = ?2, updated_at = ?3 WHERE id = ?4",
+                params![ChangeStatus::Queued.as_str(), exp_oid, now, ch.id],
+            )?;
+            Ok(())
+        })?;
+    } else {
+        set_change_status(repo, &ch.id, ChangeStatus::Queued, None)?;
+    }
     Ok(get_change(repo, &ch.id)?.unwrap())
 }
 
@@ -547,6 +593,58 @@ pub fn atomic_merge_with_warm_cache(
     merged_commit: &CommitRecord,
     warm_caches: &[WarmCacheAttach],
 ) -> Result<()> {
+    let expected = change.expected_target_oid.as_deref().map(Some);
+    atomic_merge_with_warm_cache_cas(repo, change, merged_commit, expected, warm_caches)
+}
+
+/// Atomically advance `target_ref` together with warm `Cache` entries, enforcing a compare-and-swap
+/// on `target_ref`'s prior OID inside the SQLite `IMMEDIATE` transaction:
+/// - `expected_old = None`: legacy unconstrained advance (when no base expectation was supplied)
+/// - `expected_old = Some(Some(oid))`: `target_ref` MUST currently equal `oid` AND `oid` MUST be an
+///   ancestor of `merged_commit.oid`; otherwise the ref and all attached lines remain untouched.
+/// - `expected_old = Some(None)`: `target_ref` MUST NOT exist yet.
+pub fn atomic_merge_with_warm_cache_cas(
+    repo: &Repo,
+    change: &ChangeRecord,
+    merged_commit: &CommitRecord,
+    expected_old: Option<Option<&str>>,
+    warm_caches: &[WarmCacheAttach],
+) -> Result<()> {
+    // Pre-flight verify expected target OID & ancestry BEFORE mutating any attached working tree.
+    if let Some(exp_opt) = expected_old {
+        let cur_ref = repo.get_ref("main", &change.target_ref)?.map(|r| r.target_oid);
+        match (exp_opt, cur_ref.as_deref()) {
+            (Some(exp), Some(actual)) if actual == exp => {
+                if exp != merged_commit.oid && !repo.is_ancestor(exp, &merged_commit.oid)? {
+                    bail!(
+                        "refusing non-fast-forward queue advance on '{}': expected base {exp} is not an ancestor of {}",
+                        change.target_ref,
+                        merged_commit.oid
+                    );
+                }
+            }
+            (Some(exp), Some(actual)) => {
+                bail!(
+                    "target ref '{}' changed before queue advance: expected {exp}, actual {actual}; target untouched",
+                    change.target_ref
+                );
+            }
+            (Some(exp), None) => {
+                bail!(
+                    "target ref '{}' changed before queue advance: expected {exp}, actual <missing>; target untouched",
+                    change.target_ref
+                );
+            }
+            (None, Some(actual)) => {
+                bail!(
+                    "target ref '{}' changed before queue advance: expected <missing>, actual {actual}; target untouched",
+                    change.target_ref
+                );
+            }
+            (None, None) => {}
+        }
+    }
+
     // Pre-flight check ALL local lines attached to `change.target_ref` BEFORE advancing refs or
     // marking the change merged: unrelated dirty files are preserved, while colliding dirty edits
     // or untracked files refuse cleanly without mutating state.
@@ -569,12 +667,70 @@ pub fn atomic_merge_with_warm_cache(
     }
 
     let now = now_unix();
-    repo.db.write(|tx| {
-        tx.execute(
-            "INSERT INTO refs(layer, name, target_oid, immutable, updated_at) VALUES('main', ?1, ?2, 0, ?3)
-             ON CONFLICT(layer, name) DO UPDATE SET target_oid=excluded.target_oid, updated_at=excluded.updated_at",
-            params![change.target_ref, merged_commit.oid, now],
-        )?;
+    let db_res = repo.db.write(|tx| {
+        match expected_old {
+            Some(Some(exp)) => {
+                let cur_oid: Option<String> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT target_oid FROM refs WHERE layer = 'main' AND name = ?1",
+                    )?;
+                    let mut rows = stmt.query(params![change.target_ref])?;
+                    if let Some(r) = rows.next()? {
+                        Some(r.get(0)?)
+                    } else {
+                        None
+                    }
+                };
+                if cur_oid.as_deref() != Some(exp) {
+                    bail!(
+                        "target ref '{}' changed concurrently: expected {exp}, actual {}; target untouched",
+                        change.target_ref,
+                        cur_oid.as_deref().unwrap_or("<missing>")
+                    );
+                }
+                let changed = tx.execute(
+                    "UPDATE refs SET target_oid = ?1, updated_at = ?2
+                     WHERE layer = 'main' AND name = ?3 AND target_oid = ?4",
+                    params![merged_commit.oid, now, change.target_ref, exp],
+                )?;
+                if changed != 1 {
+                    bail!(
+                        "atomic CAS failed for target ref '{}' (expected {exp}); target untouched",
+                        change.target_ref
+                    );
+                }
+            }
+            Some(None) => {
+                let cur_oid: Option<String> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT target_oid FROM refs WHERE layer = 'main' AND name = ?1",
+                    )?;
+                    let mut rows = stmt.query(params![change.target_ref])?;
+                    if let Some(r) = rows.next()? {
+                        Some(r.get(0)?)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(actual) = cur_oid {
+                    bail!(
+                        "target ref '{}' changed concurrently: expected <missing>, actual {actual}; target untouched",
+                        change.target_ref
+                    );
+                }
+                tx.execute(
+                    "INSERT INTO refs(layer, name, target_oid, immutable, updated_at) VALUES('main', ?1, ?2, 0, ?3)",
+                    params![change.target_ref, merged_commit.oid, now],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO refs(layer, name, target_oid, immutable, updated_at) VALUES('main', ?1, ?2, 0, ?3)
+                     ON CONFLICT(layer, name) DO UPDATE SET target_oid=excluded.target_oid, updated_at=excluded.updated_at",
+                    params![change.target_ref, merged_commit.oid, now],
+                )?;
+            }
+        }
         for wc in warm_caches {
             tx.execute(
                 "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at)
@@ -606,11 +762,21 @@ pub fn atomic_merge_with_warm_cache(
             )?;
         }
         Ok(())
-    })?;
+    });
 
-    // Refresh native `.git` and live dirty-path status (preserving any unrelated dirty edits!).
+    if let Err(err) = db_res {
+        // Concurrent ref update won the CAS race: restore any synced attached working trees cleanly.
+        for (new_line, old_heads) in &attached_updates {
+            let mut revert_line = new_line.clone();
+            revert_line.layer_heads = old_heads.clone();
+            let _ = repo.sync_line_workspace_from_trees(&revert_line, &new_line.layer_heads);
+        }
+        return Err(err);
+    }
+
+    // Refresh native `.git` (fail-closed) and live dirty-path status (preserving unrelated dirty edits!).
     for (new_line, _) in &attached_updates {
-        let _ = repo.refresh_line_git(&new_line.name);
+        repo.refresh_line_git(&new_line.name)?;
         let _ = repo.status(&new_line.name);
     }
     Ok(())

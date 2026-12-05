@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "layr-cli"
-version = "2.0.14"
+version = "2.0.15"
 dependencies = [
  "anyhow",
  "bytes",

@@ -319,6 +319,7 @@ pub fn cmd_merge(
     queue: bool,
     target_ref: String,
     title: Option<String>,
+    expect: Option<String>,
 ) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
@@ -327,7 +328,14 @@ pub fn cmd_merge(
             .resolve_single_rev(Some(&line), "main", &rev)?
             .ok_or_else(|| anyhow!("cannot resolve '{rev}'"))?;
         let ttl = title.unwrap_or_else(|| format!("Merge {} into {target_ref}", short_oid(&oid)));
-        let ch = layr_collab::open_change(&repo, &oid, &target_ref, &ttl, "")?;
+        let ch = layr_collab::open_change_with_expect(
+            &repo,
+            &oid,
+            &target_ref,
+            expect.as_deref(),
+            &ttl,
+            "",
+        )?;
         let ch = layr_collab::queue_change(&repo, &ch.id)?;
         if ctx.json {
             println!("{}", serde_json::to_string_pretty(&ch)?);
@@ -336,7 +344,7 @@ pub fn cmd_merge(
         }
         return Ok(());
     }
-    let prep = repo.prepare_merge_candidate(&line, &rev)?;
+    let prep = repo.prepare_merge_candidate_with_expect(&line, &rev, expect.as_deref())?;
     // If the target ref is protected and requires checks, automatically execute any missing
     // required checks against the candidate commit BEFORE advancing the protected ref (ADR-0008).
     if let Some(ref ref_name) = prep.target_ref {
@@ -381,11 +389,11 @@ pub fn cmd_merge(
     if res.has_conflicts {
         println!(
             "Merged into {} with conflicts in: {}",
-            short_oid(&res.commit_oid),
+            res.commit_oid,
             res.conflicted_paths.join(", ")
         );
     } else {
-        println!("Merged cleanly -> {}", short_oid(&res.commit_oid));
+        println!("Merged cleanly -> {}", res.commit_oid);
     }
     Ok(())
 }
@@ -555,7 +563,7 @@ pub fn cmd_line_new(
                         }
                     }
                 }
-                let _ = layr_core::sync_line_dot_git_with_alternates(
+                layr_core::sync_line_dot_git_with_alternates(
                     &native_git,
                     &native_git,
                     &repo.pool,
@@ -563,12 +571,7 @@ pub fn cmd_line_new(
                     Some(&head_git_oid),
                     &all_main_refs,
                     &[repo.git_packs_dir()],
-                );
-                let _ = std::process::Command::new("git")
-                    .arg("--git-dir")
-                    .arg(&native_git)
-                    .args(["read-tree", main_oid])
-                    .output();
+                )?;
             }
         }
         let mut managed_links = BTreeMap::new();

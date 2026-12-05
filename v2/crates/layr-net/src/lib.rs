@@ -30,8 +30,8 @@ pub use protocol::{
 };
 pub use remote::{
     lazy_clone_project, resolve_remote_policy, sync_pull, sync_pull_git_layers, sync_push,
-    sync_push_git_layers, sync_push_layers, sync_push_tags, GitLayerSyncReport, LazyCloneReport,
-    RemoteTransport, S3Store, SyncReport,
+    sync_push_git_layers, sync_push_layers, sync_push_tags, sync_push_with_expect,
+    GitLayerSyncReport, LazyCloneReport, RemoteTransport, S3Store, SyncReport,
 };
 
 #[cfg(test)]

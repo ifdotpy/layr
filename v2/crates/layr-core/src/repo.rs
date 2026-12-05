@@ -12,7 +12,8 @@ use crate::config::{GlobalConfig, LayerDecl, RepoConfig};
 use crate::conflict::{contains_conflict_markers, merge_3way, unified_diff};
 use crate::db::ProjectDb;
 use crate::git::{
-    git_fetch_public, git_push_public, import_git_dir_objects, sync_line_dot_git_with_alternates,
+    git_fetch_public, git_push_public, git_push_public_with_lease, import_git_dir_objects,
+    sync_line_dot_git_with_alternates,
 };
 use crate::layer::{unlock_peer_layers, LayerRouter};
 use crate::model::*;
@@ -47,6 +48,12 @@ pub struct PreparedMerge {
     pub line_name: String,
     pub source_rev: String,
     pub target_ref: Option<String>,
+    /// Target OID on which `candidate_oid` was computed.
+    pub base_oid: String,
+    /// Target ref's OID observed when `prepare_merge_candidate` ran (for atomic CAS on finalize).
+    pub base_ref_oid: Option<String>,
+    /// Optional explicit expected target OID supplied by the caller (`--expect`).
+    pub expected_target_oid: Option<String>,
     pub before_snapshot: String,
     pub old_heads: BTreeMap<String, String>,
     pub candidate_oid: String,
@@ -2214,6 +2221,18 @@ impl Repo {
     /// Fails immediately if the line has uncommitted changes or if an incoming tracked file would
     /// overwrite an untracked file on disk.
     pub fn prepare_merge_candidate(&self, line_name: &str, source_rev: &str) -> Result<PreparedMerge> {
+        self.prepare_merge_candidate_with_expect(line_name, source_rev, None)
+    }
+
+    /// Like `prepare_merge_candidate`, optionally enforcing an explicit expected target OID
+    /// (`--expect`) before computing or checking the merge candidate, and carrying that base OID
+    /// into `finish_prepared_merge`'s atomic compare-and-swap.
+    pub fn prepare_merge_candidate_with_expect(
+        &self,
+        line_name: &str,
+        source_rev: &str,
+        expected_target_rev: Option<&str>,
+    ) -> Result<PreparedMerge> {
         let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         self.ensure_line_clean_for_tree_op(line_name, "merging")?;
 
@@ -2225,6 +2244,33 @@ impl Repo {
             .get("main")
             .cloned()
             .ok_or_else(|| anyhow!("line '{line_name}' has no commits yet"))?;
+
+        let ref_name = line
+            .attached_ref
+            .clone()
+            .unwrap_or_else(|| format!("refs/heads/{}", line.name));
+        let base_ref_oid = self.get_ref("main", &ref_name)?.map(|r| r.target_oid);
+
+        let expected_target_oid = if let Some(exp_rev) = expected_target_rev {
+            let exp_oid = self
+                .resolve_single_rev(Some(line_name), "main", exp_rev)?
+                .ok_or_else(|| anyhow!("cannot resolve expected target '{exp_rev}'"))?;
+            if ours_oid != exp_oid {
+                bail!(
+                    "expected target OID {exp_oid} does not match current line '{line_name}' head {ours_oid}; target untouched"
+                );
+            }
+            if let Some(ref actual_ref) = base_ref_oid {
+                if actual_ref != &exp_oid {
+                    bail!(
+                        "expected target OID {exp_oid} does not match current ref '{ref_name}' ({actual_ref}); target untouched"
+                    );
+                }
+            }
+            Some(exp_oid)
+        } else {
+            None
+        };
 
         let before = self.snapshot_state_json()?;
         let old_heads = line.layer_heads.clone();
@@ -2245,6 +2291,9 @@ impl Repo {
                 line_name: line_name.to_string(),
                 source_rev: source_rev.to_string(),
                 target_ref: line.attached_ref.clone(),
+                base_oid: ours_oid,
+                base_ref_oid,
+                expected_target_oid,
                 before_snapshot: before,
                 old_heads,
                 candidate_oid: theirs_oid,
@@ -2283,6 +2332,9 @@ impl Repo {
             line_name: line_name.to_string(),
             source_rev: source_rev.to_string(),
             target_ref: line.attached_ref.clone(),
+            base_oid: ours_oid,
+            base_ref_oid,
+            expected_target_oid,
             before_snapshot: before,
             old_heads,
             candidate_oid: commit.oid,
@@ -2294,23 +2346,75 @@ impl Repo {
     }
 
     /// Finalize a prepared merge: enforces protected-ref invariants (`ensure_ref_admits_commit`),
-    /// advances the line head, non-destructively updates the working copy, refreshes `.git`, and
-    /// records the op_log entry.
+    /// verifies that the target line/ref still points at the checked base OID (atomic CAS inside
+    /// SQLite IMMEDIATE write transaction), non-destructively updates the working copy, refreshes
+    /// `.git`, and records the op_log entry.
     pub fn finish_prepared_merge(&self, prep: PreparedMerge) -> Result<MergeResult> {
         let mut line = self
             .get_line(&prep.line_name)?
             .ok_or_else(|| anyhow!("line '{}' not found", prep.line_name))?;
+        let expected_old = prep
+            .expected_target_oid
+            .as_deref()
+            .unwrap_or(&prep.base_oid);
+        let expected_ref_old: Option<&str> = match &prep.expected_target_oid {
+            Some(exp) => Some(exp.as_str()),
+            None => prep.base_ref_oid.as_deref(),
+        };
+
+        // Pre-flight verify target head & ref BEFORE touching the working tree.
+        let cur_line_head = line.layer_heads.get("main").map(String::as_str);
+        if cur_line_head != Some(expected_old) {
+            bail!(
+                "target line '{}' changed before merge finalized: expected {}, actual {}; target untouched",
+                prep.line_name,
+                expected_old,
+                cur_line_head.unwrap_or("<none>")
+            );
+        }
+        let ref_name = line
+            .attached_ref
+            .clone()
+            .unwrap_or_else(|| format!("refs/heads/{}", line.name));
+        let cur_ref_oid = self.get_ref("main", &ref_name)?.map(|r| r.target_oid);
+        if let Some(exp_ref) = expected_ref_old {
+            if cur_ref_oid.as_deref() != Some(exp_ref) {
+                bail!(
+                    "target ref '{ref_name}' changed before merge finalized: expected {exp_ref}, actual {}; target untouched",
+                    cur_ref_oid.as_deref().unwrap_or("<missing>")
+                );
+            }
+        }
+        if expected_old != prep.candidate_oid && !self.is_ancestor(expected_old, &prep.candidate_oid)? {
+            bail!(
+                "refusing non-fast-forward merge advance on '{ref_name}': expected base {expected_old} is not an ancestor of {}",
+                prep.candidate_oid
+            );
+        }
         if let Some(ref_name) = &prep.target_ref {
             self.ensure_ref_admits_commit(ref_name, &prep.candidate_oid)?;
         }
+
         line.layer_heads.insert("main".to_string(), prep.candidate_oid.clone());
         self.sync_line_workspace_from_trees(&line, &prep.old_heads)?;
-        self.update_line_main_head(&line, &prep.candidate_oid)?;
+        if let Err(err) = self.update_line_main_head_cas(
+            &line,
+            expected_old,
+            expected_ref_old,
+            &prep.candidate_oid,
+        ) {
+            // Concurrent writer raced during tree sync: restore working tree cleanly before returning error.
+            let mut revert_line = line.clone();
+            revert_line.layer_heads = prep.old_heads.clone();
+            let _ = self.sync_line_workspace_from_trees(&revert_line, &line.layer_heads);
+            return Err(err);
+        }
         self.refresh_line_git(&prep.line_name)?;
         let after = self.snapshot_state_json()?;
         self.record_op("merge", &prep.op_summary, &prep.before_snapshot, &after)?;
         Ok(MergeResult {
             commit_oid: prep.candidate_oid,
+            base_oid: Some(expected_old.to_string()),
             has_conflicts: prep.has_conflicts,
             conflicted_paths: prep.conflicted_paths,
         })
@@ -2349,6 +2453,7 @@ impl Repo {
                 .unwrap_or(false);
             return Ok(MergeResult {
                 commit_oid: head_oid,
+                base_oid: None,
                 has_conflicts,
                 conflicted_paths: Vec::new(),
             });
@@ -2433,6 +2538,7 @@ impl Repo {
         self.record_op("rebase", &format!("rebase {line_name} onto {onto_rev}"), &before, &after)?;
         Ok(MergeResult {
             commit_oid: new_tip,
+            base_oid: Some(head_oid),
             has_conflicts: !all_conflicts.is_empty(),
             conflicted_paths: all_conflicts,
         })
@@ -2484,6 +2590,7 @@ impl Repo {
         self.record_op("cherry-pick", &format!("cherry-pick {rev} onto {line_name}"), &before, &after)?;
         Ok(MergeResult {
             commit_oid: rec.oid,
+            base_oid: Some(head_oid),
             has_conflicts: !conflicted.is_empty(),
             conflicted_paths: conflicted,
         })
@@ -2532,6 +2639,7 @@ impl Repo {
         self.record_op("revert", &msg, &before, &after)?;
         Ok(MergeResult {
             commit_oid: rec.oid,
+            base_oid: Some(head_oid),
             has_conflicts: !conflicted.is_empty(),
             conflicted_paths: conflicted,
         })
@@ -2549,6 +2657,93 @@ impl Repo {
                 "INSERT INTO refs(layer, name, target_oid, immutable, updated_at) VALUES('main', ?1, ?2, 0, ?3)
                  ON CONFLICT(layer, name) DO UPDATE SET target_oid=excluded.target_oid, updated_at=excluded.updated_at",
                 params![ref_name, new_oid, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Atomically advance `line` and its target ref from `expected_old_oid` to `new_oid` inside a
+    /// single SQLite IMMEDIATE transaction. Fails without modifying the DB if either the line head
+    /// or the target ref moved concurrently.
+    fn update_line_main_head_cas(
+        &self,
+        line: &LineRecord,
+        expected_line_oid: &str,
+        expected_ref_oid: Option<&str>,
+        new_oid: &str,
+    ) -> Result<()> {
+        let now = now_unix();
+        let ref_name = line.attached_ref.clone().unwrap_or_else(|| format!("refs/heads/{}", line.name));
+        self.db.write(|tx| {
+            let cur_heads_json: String = tx
+                .query_row(
+                    "SELECT layer_heads_json FROM lines WHERE name = ?1",
+                    params![line.name],
+                    |r| r.get(0),
+                )
+                .map_err(|_| anyhow!("line '{}' disappeared during merge", line.name))?;
+            let cur_heads: BTreeMap<String, String> =
+                serde_json::from_str(&cur_heads_json).unwrap_or_default();
+            let cur_line_oid = cur_heads.get("main").map(String::as_str);
+            if cur_line_oid != Some(expected_line_oid) {
+                bail!(
+                    "target line '{}' changed concurrently: expected {}, actual {}; target untouched",
+                    line.name,
+                    expected_line_oid,
+                    cur_line_oid.unwrap_or("<none>")
+                );
+            }
+
+            let cur_ref_oid: Option<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT target_oid FROM refs WHERE layer = 'main' AND name = ?1",
+                )?;
+                let mut rows = stmt.query(params![ref_name])?;
+                if let Some(r) = rows.next()? {
+                    Some(r.get(0)?)
+                } else {
+                    None
+                }
+            };
+            match (expected_ref_oid, cur_ref_oid.as_deref()) {
+                (Some(exp_ref), Some(actual)) if actual != exp_ref => {
+                    bail!(
+                        "target ref '{ref_name}' changed concurrently: expected {exp_ref}, actual {actual}; target untouched"
+                    );
+                }
+                (Some(exp_ref), None) => {
+                    bail!(
+                        "target ref '{ref_name}' changed concurrently: expected {exp_ref}, actual <missing>; target untouched"
+                    );
+                }
+                (Some(exp_ref), Some(_)) => {
+                    let changed = tx.execute(
+                        "UPDATE refs SET target_oid = ?1, updated_at = ?2
+                         WHERE layer = 'main' AND name = ?3 AND target_oid = ?4",
+                        params![new_oid, now, ref_name, exp_ref],
+                    )?;
+                    if changed != 1 {
+                        bail!(
+                            "atomic CAS failed for target ref '{ref_name}' (expected {exp_ref}); target untouched"
+                        );
+                    }
+                }
+                (None, Some(actual)) => {
+                    bail!(
+                        "target ref '{ref_name}' changed concurrently: expected <missing>, actual {actual}; target untouched"
+                    );
+                }
+                (None, None) => {
+                    tx.execute(
+                        "INSERT INTO refs(layer, name, target_oid, immutable, updated_at) VALUES('main', ?1, ?2, 0, ?3)",
+                        params![ref_name, new_oid, now],
+                    )?;
+                }
+            }
+
+            tx.execute(
+                "UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]' WHERE name = ?2",
+                params![serde_json::to_string(&line.layer_heads)?, line.name],
             )?;
             Ok(())
         })
@@ -2866,12 +3061,21 @@ impl Repo {
     // -------------------------------------------------------------------------
 
     pub fn push_to_git_remote(&self, remote_url: &str, branch: &str) -> Result<GitOid> {
+        self.push_to_git_remote_with_lease(remote_url, branch, None)
+    }
+
+    pub fn push_to_git_remote_with_lease(
+        &self,
+        remote_url: &str,
+        branch: &str,
+        expected_old_oid: Option<&GitOid>,
+    ) -> Result<GitOid> {
         let ref_name = if branch.starts_with("refs/") { branch.to_string() } else { format!("refs/heads/{branch}") };
         let r = self
             .get_ref("main", &ref_name)?
             .ok_or_else(|| anyhow!("ref '{ref_name}' not found in public layer 'main'"))?;
         let oid = GitOid::from_hex(&r.target_oid)?;
-        git_push_public(&self.pool, remote_url, &oid, &ref_name)?;
+        git_push_public_with_lease(&self.pool, remote_url, &oid, &ref_name, expected_old_oid)?;
         Ok(oid)
     }
 

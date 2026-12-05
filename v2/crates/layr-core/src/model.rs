@@ -151,6 +151,8 @@ pub struct CommitOptions {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MergeResult {
     pub commit_oid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_oid: Option<String>,
     pub has_conflicts: bool,
     pub conflicted_paths: Vec<String>,
 }

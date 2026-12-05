@@ -14,9 +14,9 @@ pub use config::{
 pub use conflict::{contains_conflict_markers, merge_3way, unified_diff, MergeOutcome};
 pub use db::ProjectDb;
 pub use git::{
-    collect_commit_history, collect_snapshot_objects, git_fetch_public, git_push_public,
-    import_git_dir_objects, import_git_objects_batch, sync_line_dot_git,
-    sync_line_dot_git_with_alternates,
+    collect_commit_history, collect_snapshot_objects, git_fetch_public, git_ls_remote_oid,
+    git_push_public, git_push_public_with_lease, import_git_dir_objects, import_git_objects_batch,
+    sync_line_dot_git, sync_line_dot_git_with_alternates,
 };
 pub use layer::{unlock_peer_layers, LayerRouter};
 pub use model::*;
