@@ -1634,6 +1634,65 @@ impl Repo {
         Ok(())
     }
 
+    fn workspace_pending_marker_path(&self, line_name: &str) -> PathBuf {
+        let safe: String = line_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+            .collect();
+        self.project_dir
+            .join("meta/workspace-pending")
+            .join(format!("{safe}.json"))
+    }
+
+    /// Record a durable workspace-sync-pending marker before an atomic DB CAS so that if a
+    /// subsequent working-tree or `.git` write fails, the next access to the line automatically
+    /// repairs the workspace to match the committed DB head.
+    pub fn mark_workspace_sync_pending(
+        &self,
+        line_name: &str,
+        from_heads: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let marker = self.workspace_pending_marker_path(line_name);
+        if let Some(p) = marker.parent() {
+            fs::create_dir_all(p)?;
+        }
+        fs::write(&marker, serde_json::to_vec(from_heads)?)
+            .with_context(|| format!("write workspace pending marker {}", marker.display()))?;
+        Ok(())
+    }
+
+    pub fn clear_workspace_sync_pending(&self, line_name: &str) -> Result<()> {
+        let marker = self.workspace_pending_marker_path(line_name);
+        if let Err(e) = fs::remove_file(&marker) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e).with_context(|| {
+                    format!("remove workspace pending marker {}", marker.display())
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// If a previous atomic DB CAS succeeded but failed while syncing the working tree or `.git`,
+    /// finish reconciling the workspace from the saved pre-CAS heads to the current DB head and
+    /// clear the pending marker.
+    pub fn repair_pending_workspace(&self, line_name: &str) -> Result<bool> {
+        let marker = self.workspace_pending_marker_path(line_name);
+        if !marker.is_file() {
+            return Ok(false);
+        }
+        let raw = fs::read(&marker)
+            .with_context(|| format!("read workspace pending marker {}", marker.display()))?;
+        let from_heads: BTreeMap<String, String> = serde_json::from_slice(&raw)
+            .with_context(|| format!("parse workspace pending marker {}", marker.display()))?;
+        if let Some(line) = self.get_line(line_name)? {
+            self.sync_line_workspace_from_trees(&line, &from_heads)?;
+            self.refresh_line_git(line_name)?;
+        }
+        self.clear_workspace_sync_pending(line_name)?;
+        Ok(true)
+    }
+
     pub fn refresh_line_git(&self, line_name: &str) -> Result<()> {
         let Some(line) = self.get_line(line_name)? else { return Ok(()) };
         let line_dir = Path::new(&line.path);
@@ -1643,11 +1702,17 @@ impl Repo {
         let main_refs = self.list_refs(Some("main"), None)?;
         let mut map = BTreeMap::new();
         for r in main_refs {
-            if let Ok(oid) = GitOid::from_hex(&r.target_oid) {
-                map.insert(r.name, oid);
-            }
+            let oid = GitOid::from_hex(&r.target_oid)
+                .with_context(|| format!("invalid main ref OID '{}' for '{}'", r.target_oid, r.name))?;
+            map.insert(r.name, oid);
         }
-        let head = line.layer_heads.get("main").and_then(|s| GitOid::from_hex(s).ok());
+        let head = match line.layer_heads.get("main") {
+            Some(s) => Some(
+                GitOid::from_hex(s)
+                    .with_context(|| format!("invalid main head OID '{s}' for line '{line_name}'"))?,
+            ),
+            None => None,
+        };
         let dot_git = line_dir.join(".git");
         let packs_dir = self.git_packs_dir();
         let extra_alts = if packs_dir.is_dir() { vec![packs_dir] } else { Vec::new() };
@@ -1770,6 +1835,7 @@ impl Repo {
     }
 
     pub fn status(&self, line_name: &str) -> Result<StatusReport> {
+        self.repair_pending_workspace(line_name)?;
         let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         let current = self.scan_line_workspace(&line)?;
         let mut changes_by_layer: BTreeMap<String, Vec<FileStatus>> = BTreeMap::new();
@@ -2396,18 +2462,23 @@ impl Repo {
         }
 
         line.layer_heads.insert("main".to_string(), prep.candidate_oid.clone());
-        // Verify working-tree safety BEFORE taking the DB transaction, then execute the atomic
-        // SQLite IMMEDIATE CAS BEFORE mutating any files on disk so a lost CAS leaves both DB and
-        // working tree completely untouched (no rollback needed!).
+        // Verify working-tree safety BEFORE taking the DB transaction, write a durable repair
+        // marker, execute the atomic SQLite IMMEDIATE CAS BEFORE mutating disk, and clear the
+        // marker only after both workspace sync and `.git` refresh succeed.
         self.check_tree_transition_safe(&line, &prep.old_heads, &line.layer_heads)?;
-        self.update_line_main_head_cas(
+        self.mark_workspace_sync_pending(&prep.line_name, &prep.old_heads)?;
+        if let Err(err) = self.update_line_main_head_cas(
             &line,
             expected_old,
             expected_ref_old,
             &prep.candidate_oid,
-        )?;
+        ) {
+            let _ = self.clear_workspace_sync_pending(&prep.line_name);
+            return Err(err);
+        }
         self.sync_line_workspace_from_trees(&line, &prep.old_heads)?;
         self.refresh_line_git(&prep.line_name)?;
+        self.clear_workspace_sync_pending(&prep.line_name)?;
         let after = self.snapshot_state_json()?;
         self.record_op("merge", &prep.op_summary, &prep.before_snapshot, &after)?;
         Ok(MergeResult {

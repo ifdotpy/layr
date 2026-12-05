@@ -668,4 +668,178 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&bare);
     }
+
+    #[test]
+    fn upgrade_staged_preserve_refresh_failure_same_candidate_lease_and_workspace_repair() {
+        let home = tmp_home("v2018-regressions");
+        let bare = tmp_home("v2018-bare");
+        assert!(Command::new("git")
+            .args(["init", "--bare", bare.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success());
+
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        fs::write(main_dir.join("a.txt"), "base\n").unwrap();
+        let base_c = repo
+            .commit("main", CommitOptions { message: "base".into(), ..Default::default() })
+            .unwrap()[0]
+            .clone();
+        let base_oid = layr_objects::GitOid::from_hex(&base_c.oid).unwrap();
+
+        // 1. Upgrade staged-change preservation: simulate upgrading from <= v2.0.16 where
+        //    `.git/layr-index-synced` does not exist yet while the user has a staged file.
+        let _ = fs::remove_file(main_dir.join(".git/layr-index-synced"));
+        fs::write(main_dir.join("staged.txt"), "keep-me-staged\n").unwrap();
+        assert!(Command::new("git")
+            .current_dir(&main_dir)
+            .args(["add", "staged.txt"])
+            .status()
+            .unwrap()
+            .success());
+        repo.refresh_line_git("main").unwrap();
+        let cached = Command::new("git")
+            .current_dir(&main_dir)
+            .args(["diff", "--cached", "--name-only"])
+            .output()
+            .unwrap();
+        assert!(cached.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&cached.stdout).trim(),
+            "staged.txt",
+            "first refresh after upgrade MUST NOT discard staged index changes at unchanged HEAD!"
+        );
+        // Clean up staged file for remaining assertions.
+        assert!(Command::new("git")
+            .current_dir(&main_dir)
+            .args(["rm", "-f", "staged.txt"])
+            .status()
+            .unwrap()
+            .success());
+
+        // 2. Direct `update-index --refresh` failure branch (AFTER `read-tree --reset` succeeds!):
+        //    Remove `.git/index` and `.git/layr-index-synced`, pass a non-existent work-tree dir
+        //    so `read-tree --reset` recreates `.git/index` and then `update-index --refresh` fails.
+        let dot_git = main_dir.join(".git");
+        let _ = fs::remove_file(dot_git.join("index"));
+        let _ = fs::remove_file(dot_git.join("layr-index-synced"));
+        let missing_wt = home.join("does-not-exist-worktree");
+        let refs_map = std::collections::BTreeMap::from([("refs/heads/main".to_string(), base_oid)]);
+        let ui_err = sync_line_dot_git_with_alternates(
+            &missing_wt,
+            &dot_git,
+            &repo.pool,
+            "main",
+            Some(&base_oid),
+            &refs_map,
+            &[],
+        )
+        .expect_err("update-index --refresh MUST fail closed on bad work-tree");
+        assert!(
+            ui_err.to_string().contains("update-index --refresh failed"),
+            "expected update-index --refresh error, got: {ui_err}"
+        );
+        assert!(
+            dot_git.join("index").is_file(),
+            "read-tree recreated index before refresh failed"
+        );
+        assert!(
+            !dot_git.join("layr-index-synced").is_file(),
+            "layr-index-synced must NOT be written when update-index --refresh failed"
+        );
+        // Retrying on the SAME OID with the real `main_dir` MUST still run refresh & write marker!
+        sync_line_dot_git_with_alternates(
+            &main_dir,
+            &dot_git,
+            &repo.pool,
+            "main",
+            Some(&base_oid),
+            &refs_map,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(dot_git.join("layr-index-synced")).unwrap().trim(),
+            base_c.oid
+        );
+
+        // 3. Concurrent identical-candidate leased push (`--porcelain` `=` detection):
+        //    Two threads both pass pre-check seeing `base_oid`, synchronize on a Barrier, and
+        //    push the EXACT SAME candidate `c1` with `--expect base_oid`. Exactly ONE succeeds;
+        //    the other fails with "already installed concurrently" (or lease rejected).
+        git_push_public(&repo.pool, bare.to_str().unwrap(), &base_oid, "refs/heads/main").unwrap();
+        let feat = repo.line_new("feat", Some(&base_c.oid), None).unwrap();
+        fs::write(Path::new(&feat.path).join("feat.txt"), "hello\n").unwrap();
+        let feat_c = repo
+            .commit("feat", CommitOptions { message: "feat".into(), ..Default::default() })
+            .unwrap()[0]
+            .clone();
+        let feat_oid = layr_objects::GitOid::from_hex(&feat_c.oid).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let bare_url = bare.to_str().unwrap();
+        let (p1, p2) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                git::git_push_public_with_lease_impl(
+                    &repo.pool,
+                    bare_url,
+                    &feat_oid,
+                    "refs/heads/main",
+                    Some(&base_oid),
+                    Some(&barrier),
+                )
+            });
+            let h2 = s.spawn(|| {
+                git::git_push_public_with_lease_impl(
+                    &repo.pool,
+                    bare_url,
+                    &feat_oid,
+                    "refs/heads/main",
+                    Some(&base_oid),
+                    Some(&barrier),
+                )
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert_eq!(
+            (p1.is_ok() as u8) + (p2.is_ok() as u8),
+            1,
+            "exactly one concurrent pusher of the SAME candidate must succeed: p1={p1:?} p2={p2:?}"
+        );
+        let loser = match (&p1, &p2) {
+            (Ok(()), Err(e)) | (Err(e), Ok(())) => e.to_string(),
+            _ => unreachable!(),
+        };
+        assert!(
+            loser.contains("already installed concurrently") || loser.contains("lease rejected"),
+            "expected already-installed or lease-rejected diagnostic, got: {loser}"
+        );
+
+        // 4. Won CAS followed by failed `.git` refresh leaves durable pending marker, and the
+        //    next `status("main")` automatically repairs the workspace + `.git` and clears it!
+        fs::write(main_dir.join(".git/index.lock"), "locked").unwrap();
+        let prep = repo
+            .prepare_merge_candidate_with_expect("main", &feat_c.oid, Some(&base_c.oid))
+            .unwrap();
+        let merge_err = repo
+            .finish_prepared_merge(prep)
+            .expect_err("finish_prepared_merge must fail when .git/index.lock blocks refresh");
+        assert!(merge_err.to_string().contains("read-tree"));
+        // DB CAS won (head is now feat_c.oid), remove lock and invoke `status` -> auto-repairs!
+        fs::remove_file(main_dir.join(".git/index.lock")).unwrap();
+        let st = repo.status("main").unwrap();
+        assert_eq!(st.layer_heads.get("main").map(String::as_str), Some(feat_c.oid.as_str()));
+        assert!(st.changes_by_layer.values().all(|v| v.is_empty()));
+        assert_eq!(fs::read_to_string(main_dir.join("feat.txt")).unwrap(), "hello\n");
+        let git_st = Command::new("git")
+            .current_dir(&main_dir)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(git_st.status.success());
+        assert_eq!(String::from_utf8_lossy(&git_st.stdout).trim(), "");
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&bare);
+    }
 }

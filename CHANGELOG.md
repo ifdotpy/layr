@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.18](https://github.com/ifdotpy/layr/compare/v2.0.17...v2.0.18) (2026-12-05)
+
+### Bug Fixes
+
+* **git:** preserve staged `.git/index` changes on the first refresh after upgrading (`diff-index --cached --quiet` check before `read-tree --reset` at unchanged HEAD), fail closed on stale `layr-index-synced` marker removal errors, and detect concurrent identical-candidate installs via `git push --porcelain` (`=` status)
+* **cas:** record a durable per-line workspace-sync-pending marker before atomic DB CAS in `finish_prepared_merge` and `atomic_merge_with_warm_cache_cas` and auto-repair on next access (`status` / `commit` / `merge`) if a post-CAS workspace or `.git` write fails; fail closed on malformed ref/head OIDs inside `refresh_line_git`
+
 ## [2.0.17](https://github.com/ifdotpy/layr/compare/v2.0.16...v2.0.17) (2026-12-05)
 
 ### Bug Fixes

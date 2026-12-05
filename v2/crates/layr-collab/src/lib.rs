@@ -661,11 +661,14 @@ pub fn atomic_merge_with_warm_cache_cas(
         }
     }
 
-    // Execute the atomic SQLite IMMEDIATE CAS transaction BEFORE mutating any working-tree files
-    // on disk (all attached lines already passed `check_tree_transition_safe`). If the CAS loses a
-    // concurrent race, neither the DB nor any attached working tree is touched.
+    // Record durable repair markers for all attached lines BEFORE the atomic SQLite IMMEDIATE CAS
+    // transaction so that if the CAS wins and a subsequent working-tree or `.git` write fails,
+    // the next access to that line repairs the workspace automatically.
+    for (new_line, old_heads) in &attached_updates {
+        repo.mark_workspace_sync_pending(&new_line.name, old_heads)?;
+    }
     let now = now_unix();
-    repo.db.write(|tx| {
+    let db_res = repo.db.write(|tx| {
         match expected_old {
             Some(Some(exp)) => {
                 let cur_oid: Option<String> = {
@@ -760,12 +763,20 @@ pub fn atomic_merge_with_warm_cache_cas(
             )?;
         }
         Ok(())
-    })?;
+    });
+    if let Err(err) = db_res {
+        for (new_line, _) in &attached_updates {
+            let _ = repo.clear_workspace_sync_pending(&new_line.name);
+        }
+        return Err(err);
+    }
 
-    // Sync attached working trees and refresh native `.git` (fail-closed) after CAS commit.
+    // Sync attached working trees and refresh native `.git` (fail-closed) after CAS commit,
+    // clearing each line's repair marker only after both succeed.
     for (new_line, old_heads) in &attached_updates {
         repo.sync_line_workspace_from_trees(new_line, old_heads)?;
         repo.refresh_line_git(&new_line.name)?;
+        repo.clear_workspace_sync_pending(&new_line.name)?;
         let _ = repo.status(&new_line.name);
     }
     Ok(())

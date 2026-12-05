@@ -105,36 +105,87 @@ pub fn sync_line_dot_git_with_alternates(
     if let Some(oid) = head_oid {
         let rp = dot_git_dir.join(&branch_ref);
         let oid_hex = oid.to_string();
-        let needs_index_sync = prev_oid.as_deref() != Some(oid_hex.as_str())
-            || prev_synced_oid.as_deref() != Some(oid_hex.as_str())
-            || !dot_git_dir.join("index").is_file();
+        let index_path = dot_git_dir.join("index");
+        let index_exists = index_path.is_file();
         // Ensure symbolic `HEAD` exists so Git recognizes `dot_git_dir` as a valid repository
-        // before running `read-tree`, while deferring the `refs/heads/<branch>` OID write and
-        // `layr-index-synced` marker until after `.git/index` sync succeeds.
+        // before running `read-tree` / `diff-index`, while deferring the `refs/heads/<branch>`
+        // OID write and `layr-index-synced` marker until after `.git/index` sync succeeds.
         fs::write(dot_git_dir.join("HEAD"), format!("ref: {branch_ref}\n"))?;
-        if needs_index_sync {
-            let _ = fs::remove_file(&synced_marker);
-            // Reset `.git/index` to the commit tree and refresh stat info BEFORE advancing
-            // `refs/heads/<branch>` / `HEAD`. Fail closed if Git cannot update `.git/index`
-            // so a stale/missing index is never masked and retries always re-sync.
-            let rt_out = Command::new("git")
+
+        // Upgrade preservation: if an existing line already has `refs/heads/<branch> == oid_hex`
+        // and `.git/index` exists, but `.git/layr-index-synced` is absent (first run after
+        // upgrading from <= v2.0.16), check whether the user has staged index changes before
+        // running `read-tree --reset` so we never discard staged changes at an unchanged HEAD.
+        let upgrade_same_head =
+            prev_oid.as_deref() == Some(oid_hex.as_str()) && prev_synced_oid.is_none() && index_exists;
+        let mut preserve_staged_index = false;
+        let mut skip_read_tree = false;
+        if upgrade_same_head {
+            let diff_out = Command::new("git")
                 .arg("--git-dir")
                 .arg(dot_git_dir)
-                .args(["read-tree", "--reset", &oid_hex])
+                .args(["diff-index", "--cached", "--quiet", &oid_hex])
                 .output()
                 .with_context(|| {
                     format!(
-                        "spawn git read-tree --reset {oid_hex} in {}",
+                        "spawn git diff-index --cached --quiet {oid_hex} in {}",
                         dot_git_dir.display()
                     )
                 })?;
-            if !rt_out.status.success() {
-                bail!(
-                    "git read-tree --reset {oid_hex} failed in {} (exit {:?}): {}",
-                    dot_git_dir.display(),
-                    rt_out.status.code(),
-                    String::from_utf8_lossy(&rt_out.stderr).trim()
-                );
+            match diff_out.status.code() {
+                Some(0) => {
+                    // Index already matches HEAD with zero staged edits; only stat refresh is needed.
+                    skip_read_tree = true;
+                }
+                Some(1) => {
+                    // User has staged changes at unchanged HEAD: preserve `.git/index` intact.
+                    preserve_staged_index = true;
+                }
+                code => {
+                    bail!(
+                        "git diff-index --cached --quiet {oid_hex} failed in {} (exit {:?}): {}",
+                        dot_git_dir.display(),
+                        code,
+                        String::from_utf8_lossy(&diff_out.stderr).trim()
+                    );
+                }
+            }
+        }
+
+        let needs_index_sync = !preserve_staged_index
+            && (prev_oid.as_deref() != Some(oid_hex.as_str())
+                || prev_synced_oid.as_deref() != Some(oid_hex.as_str())
+                || !index_exists);
+        if needs_index_sync {
+            if let Err(e) = fs::remove_file(&synced_marker) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(e).with_context(|| {
+                        format!("remove stale sync marker {}", synced_marker.display())
+                    });
+                }
+            }
+            if !skip_read_tree {
+                // Reset `.git/index` to the commit tree BEFORE advancing `refs/heads/<branch>`
+                // and writing `layr-index-synced`. Fail closed if Git cannot update `.git/index`.
+                let rt_out = Command::new("git")
+                    .arg("--git-dir")
+                    .arg(dot_git_dir)
+                    .args(["read-tree", "--reset", &oid_hex])
+                    .output()
+                    .with_context(|| {
+                        format!(
+                            "spawn git read-tree --reset {oid_hex} in {}",
+                            dot_git_dir.display()
+                        )
+                    })?;
+                if !rt_out.status.success() {
+                    bail!(
+                        "git read-tree --reset {oid_hex} failed in {} (exit {:?}): {}",
+                        dot_git_dir.display(),
+                        rt_out.status.code(),
+                        String::from_utf8_lossy(&rt_out.stderr).trim()
+                    );
+                }
             }
             if line_dir != dot_git_dir {
                 let ui_out = Command::new("git")
@@ -344,7 +395,10 @@ pub(crate) fn git_push_public_with_lease_impl(
             barrier.wait();
         }
 
-        // 3. Enforce the atomic server-side compare-and-swap inside `receive-pack`'s ref transaction.
+        // 3. Enforce the atomic server-side compare-and-swap inside `receive-pack`'s ref transaction,
+        //    and pass `--porcelain` so we can distinguish an actual update installed by this push
+        //    from `=` ("up to date" — already installed concurrently after pre-check!).
+        cmd.arg("--porcelain");
         cmd.arg(format!("--force-with-lease={remote_ref}:{expected_old}"));
     }
 
@@ -367,8 +421,21 @@ pub(crate) fn git_push_public_with_lease_impl(
         bail!("git push to {remote_url} failed: {stderr}");
     }
 
-    if expected_old_oid.is_some() {
-        // 4. Read back the remote ref and verify the installed OID equals `local_oid`.
+    if let Some(expected_old) = expected_old_oid {
+        // 4. Inspect `--porcelain` ref status when `expected_old != local_oid`: if `git push`
+        //    reported `=` (up-to-date), another pusher installed `local_oid` between our
+        //    `ls-remote` pre-check and `receive-pack`, so this push did NOT install it.
+        if expected_old != local_oid {
+            let porcelain = String::from_utf8_lossy(&status.stdout);
+            for line in porcelain.lines() {
+                if line.starts_with('=') && line.contains(remote_ref) {
+                    bail!(
+                        "git push lease mismatch on {remote_ref}: expected {expected_old}, actual {local_oid} (candidate already installed concurrently; remote was up-to-date)"
+                    );
+                }
+            }
+        }
+        // 5. Read back the remote ref and verify the installed OID equals `local_oid`.
         let installed = git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref)?;
         if installed.as_ref() != Some(local_oid) {
             bail!(
