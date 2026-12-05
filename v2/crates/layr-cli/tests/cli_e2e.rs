@@ -892,7 +892,8 @@ fn e2e_native_line_and_run_expose_dot_git_and_index() {
         .trim()
         .to_string();
 
-    // Native line MUST have a populated `.git/index` so `git ls-files` lists tracked files.
+    // Native line MUST have a populated `.git/index` so `git ls-files` lists tracked files
+    // and `git status --porcelain` stays completely clean after commits.
     let ls_out = Command::new("git")
         .current_dir(&main_dir)
         .args(["ls-files"])
@@ -903,6 +904,18 @@ fn e2e_native_line_and_run_expose_dot_git_and_index() {
         String::from_utf8_lossy(&ls_out.stdout).contains("hello.txt"),
         "expected hello.txt in native line git ls-files, got: {}",
         String::from_utf8_lossy(&ls_out.stdout)
+    );
+    let st_out = Command::new("git")
+        .current_dir(&main_dir)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(st_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&st_out.stdout).trim(),
+        "",
+        "expected clean git status after layr commit, got: {}",
+        String::from_utf8_lossy(&st_out.stdout)
     );
 
     // Native `layr run @` MUST expose `.git` with matching HEAD and populated `.git/index`.

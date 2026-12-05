@@ -99,13 +99,22 @@ pub fn sync_line_dot_git_with_alternates(
         fs::write(&rp, format!("{oid_hex}\n"))?;
         fs::write(dot_git_dir.join("HEAD"), format!("ref: {branch_ref}\n"))?;
         if needs_index_sync {
-            // Populate `.git/index` from the commit tree (zero working-tree I/O) so
-            // `git ls-files` and `git status` reflect the line's tracked files cleanly.
+            // Reset `.git/index` to the commit tree and refresh stat info so `git ls-files`,
+            // `git status`, and `git diff-index` stay clean after commit/merge/checkout.
             let _ = Command::new("git")
                 .arg("--git-dir")
                 .arg(dot_git_dir)
-                .args(["read-tree", &oid_hex])
+                .args(["read-tree", "--reset", &oid_hex])
                 .output();
+            if line_dir != dot_git_dir {
+                let _ = Command::new("git")
+                    .arg("--git-dir")
+                    .arg(dot_git_dir)
+                    .arg("--work-tree")
+                    .arg(line_dir)
+                    .args(["update-index", "-q", "--refresh"])
+                    .output();
+            }
         }
     } else {
         fs::write(dot_git_dir.join("HEAD"), format!("ref: refs/heads/{branch_name}\n"))?;

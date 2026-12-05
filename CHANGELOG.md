@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.13](https://github.com/ifdotpy/layr/compare/v2.0.12...v2.0.13) (2026-12-05)
+
+### Bug Fixes
+
+* **git:** use `git read-tree --reset` + `update-index -q --refresh` in `sync_line_dot_git_with_alternates` so `git status --porcelain` and `git diff-index` stay clean immediately after `layr commit`, `layr merge`, and `layr pull`
+
 ## [2.0.12](https://github.com/ifdotpy/layr/compare/v2.0.11...v2.0.12) (2026-12-05)
 
 ### Bug Fixes
