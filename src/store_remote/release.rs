@@ -117,11 +117,18 @@ pub(super) fn model(project: &str, records: &reader::Records, machine: &str) -> 
     layr_model::Project::from_authorized_records(project, authorized_records(project, records)?, machine)
 }
 
+fn release_push_options() -> Options {
+    Options {
+        no_cache_sweep: true,
+        overlays: Some(std::collections::BTreeSet::from(["main".to_string()])),
+        ..Options::default()
+    }
+}
+
 impl Store {
-    fn release_model(&self) -> Result<layr_model::Project> {
+    fn release_model_known(&self, repo: &Repo) -> Result<layr_model::Project> {
         let descriptor = self.descriptor()?;
-        let identity = self.identity(&descriptor, None)?;
-        model(&descriptor.project, &reader::records(&self.backend, &identity, &descriptor.project)?, &self.machine)
+        model(&descriptor.project, &self.known_records(repo)?, &self.machine)
     }
 
     /// The signed records of the remote, read with the local records of `repo`: a segment that an earlier fetch,
@@ -361,8 +368,7 @@ impl Store {
         };
         authorize()?;
         let descriptor = self.descriptor()?;
-        let identity = self.identity(&descriptor, None)?;
-        let history = reader::records(&self.backend, &identity, &descriptor.project)?;
+        let history = self.known_records(repo)?;
         let local = repo.p.db.all_lines()?;
         let trust_source =
             if history.lines.iter().any(|l| crate::oplog::parse_line(l).is_ok_and(|r| r.record.op == "project")) {
@@ -407,40 +413,48 @@ impl Store {
         }
         let descriptor = self.descriptor()?;
         // Ensure the release ref and its state have a remote caller before publishing its files.
-        writer::push(self, ctx, repo, &Options::default())?;
+        let push_opts = release_push_options();
+        writer::push(self, ctx, repo, &push_opts)?;
         let recipient = self.descriptor()?.recipient;
         if descriptor.recipient != recipient {
             bail!("project epoch changed; retry attach");
         }
-        let mut files = Vec::new();
-        let mut plain = Vec::new();
-        let public_version =
-            if public { Some(name.strip_prefix("release/").context("release ref must start with release/")?) } else { None };
-        for (name, file) in prepared {
-            // Capture public bytes during hashing so later source changes cannot alter the release.
-            let (ciphertext, public_copy, size, sha256) = encrypt(file, &recipient, public)?;
-            if let Some(version) = public_version {
-                let key = format!("public/release/{version}/{name}");
-                if let Some(existing) = self.backend.get(&key)? {
-                    if existing.len() as u64 != size || hex::encode(ContentAddress::digest(&existing)) != sha256 {
-                        bail!("{key} already holds other bytes");
+        // Encrypt and upload all release objects concurrently (preserving deterministic output order).
+        let uploaded: Vec<(File, Option<(String, fs::File)>)> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(prepared.len());
+            for (fname, file) in prepared {
+                let backend = &self.backend;
+                let recipient = recipient.as_str();
+                handles.push(scope.spawn(move || -> Result<(File, Option<(String, fs::File)>)> {
+                    let (ciphertext, public_copy, size, sha256) = encrypt(file, recipient, public)?;
+                    let object = format!("files/{}.age", ids::new_id());
+                    if !backend.put_file_new(&object, ciphertext)? {
+                        bail!("release object id already exists; retry attach");
                     }
-                }
+                    let plain_item = public_copy.map(|copy| (fname.clone(), copy));
+                    Ok((File { name: fname, size, sha256, object }, plain_item))
+                }));
             }
-            let object = format!("files/{}.age", ids::new_id());
-            if !self.backend.put_file_new(&object, ciphertext)? {
-                bail!("release object id already exists; retry attach");
+            let mut results = Vec::with_capacity(handles.len());
+            for h in handles {
+                let res = h.join().map_err(|_| anyhow::anyhow!("release upload worker panicked"))??;
+                results.push(res);
             }
-            if let Some(copy) = public_copy {
-                plain.push((name.clone(), copy));
+            Ok::<_, anyhow::Error>(results)
+        })?;
+        let mut files = Vec::with_capacity(uploaded.len());
+        let mut plain = Vec::with_capacity(uploaded.len());
+        for (f, p) in uploaded {
+            files.push(f);
+            if let Some(p) = p {
+                plain.push(p);
             }
-            files.push(File { name, size, sha256, object });
         }
         let lock = repo.p.lock_maintenance()?;
         if repo.p.db.ref_value(name, ids::now_ms())?.as_ref().map(|r| &r.target) != Some(&before.target) {
             bail!("release ref '{name}' changed during attach");
         }
-        check_ref(&self.release_model()?, name, &before.target)?;
+        check_ref(&self.release_model_known(repo)?, name, &before.target)?;
         super::epochs::check_current(self)?;
         crate::access::refs::authorize_update(ctx, repo, name, Some(&before), Some(&before), true)?;
         if let Some(person) = &self.person {
@@ -461,10 +475,10 @@ impl Store {
         let mut record = crate::model::DraftRecord::new("release.files");
         record.data = serde_json::to_value(&files)?;
         repo.commit_record(&lock, ctx, record)?;
-        writer::push_locked(self, ctx, repo, &Options::default())?;
-        // The public copies are plain remote objects: their upload (minutes for large files) holds no project lock.
+        writer::push_locked(self, ctx, repo, &push_opts)?;
+        // The public copies are plain remote objects: their upload holds no project lock.
         drop(lock);
-        check_ref(&self.release_model()?, name, &files.state)?;
+        check_ref(&self.release_model_known(repo)?, name, &files.state)?;
         if public {
             self.publish_plain(&files, plain)?;
         }
@@ -477,17 +491,33 @@ impl Store {
     /// record binds the same digests. A retry after a partial publish finds the same bytes and goes on.
     fn publish_plain(&self, files: &Files, plain: Vec<(String, fs::File)>) -> Result<()> {
         let version = files.reference.strip_prefix("release/").context("release ref must start with release/")?;
-        for (name, mut file) in plain {
-            let entry = files.files.iter().find(|f| f.name == name).context("public file is not in the release list")?;
-            file.seek(SeekFrom::Start(0))?;
-            let key = format!("public/release/{version}/{name}");
-            if !self.backend.put_file_new(&key, file)? {
-                let body = self.backend.get(&key)?.with_context(|| format!("{key} exists but cannot be read"))?;
-                if hex::encode(ContentAddress::digest(&body)) != entry.sha256 {
-                    bail!("{key} already holds other bytes");
-                }
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(plain.len());
+            for (name, mut file) in plain {
+                let entry = files
+                    .files
+                    .iter()
+                    .find(|f| f.name == name)
+                    .context("public file is not in the release list")?;
+                let expected_sha = entry.sha256.clone();
+                let key = format!("public/release/{version}/{name}");
+                let backend = &self.backend;
+                handles.push(scope.spawn(move || -> Result<()> {
+                    file.seek(SeekFrom::Start(0))?;
+                    if !backend.put_file_new(&key, file)? {
+                        let body = backend.get(&key)?.with_context(|| format!("{key} exists but cannot be read"))?;
+                        if hex::encode(ContentAddress::digest(&body)) != expected_sha {
+                            bail!("{key} already holds other bytes");
+                        }
+                    }
+                    Ok(())
+                }));
             }
-        }
+            for h in handles {
+                h.join().map_err(|_| anyhow::anyhow!("public release upload worker panicked"))??;
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
         let list: Vec<serde_json::Value> =
             files.files.iter().map(|f| serde_json::json!({"name": f.name, "size": f.size, "sha256": f.sha256})).collect();
         let body = serde_json::to_vec(&serde_json::json!({"version": version, "state": files.state, "files": list}))?;

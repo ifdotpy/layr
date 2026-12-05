@@ -15,8 +15,10 @@ D=${0:A:h}
 cd $D
 : ${TEAM_ID:?set TEAM_ID to the Apple Developer team}
 NOTARY_PROFILE=${NOTARY_PROFILE:-}
+SKIP_APP_NOTARIZE=${SKIP_APP_NOTARIZE:-}
 VERSION=${VERSION:-$(awk '/MARKETING_VERSION/ { gsub(/"/, "", $2); print $2; exit }' project.yml)}
 OUT=$D/build-release
+XCODE_DERIVED_DIR=${XCODE_DERIVED_DIR:-$HOME/Library/Caches/layr-release/xcode-derived}
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 unregister_build_apps() {
     # Unregister temporary build/archive/export copies so LaunchServices never shadows the
@@ -33,26 +35,27 @@ unregister_build_apps() {
 }
 trap unregister_build_apps EXIT
 rm -rf $OUT
-mkdir -p $OUT
+mkdir -p $OUT "$XCODE_DERIVED_DIR"
 
-if [ -n "$NOTARY_PROFILE" ]; then
-    xcrun notarytool history --keychain-profile $NOTARY_PROFILE >/dev/null 2>&1 ||
-        { echo "no notary credentials named $NOTARY_PROFILE (see the header of this script)" >&2; exit 1; }
-fi
 DESTINATION=export
-[ -n "$NOTARY_PROFILE" ] || DESTINATION=upload
+if [ -z "$SKIP_APP_NOTARIZE" ] && [ -z "$NOTARY_PROFILE" ]; then
+    DESTINATION=upload
+fi
 
 V2_DIR="$D/../../v2"
 V2_TARGET_DIR="${CARGO_TARGET_DIR:-$V2_DIR/target}"
-(cd "$V2_DIR" && CARGO_TARGET_DIR="$V2_TARGET_DIR" cargo build --release -p layr-vfs-fskit)
+LAYR_VFS2_LIB_DIR="${LAYR_VFS2_LIB_DIR:-$V2_TARGET_DIR/release}"
+if [ ! -f "$LAYR_VFS2_LIB_DIR/liblayr_vfs_fskit.a" ]; then
+    (cd "$V2_DIR" && CARGO_TARGET_DIR="$V2_TARGET_DIR" cargo build --release --locked -p layr-vfs-fskit)
+fi
 
 command -v xcodegen >/dev/null && xcodegen generate >/dev/null
 echo "archive"
 xcodebuild -project LayrFSHost.xcodeproj -scheme LayrFSHost -configuration Release \
-    -derivedDataPath $OUT/xcode \
+    -derivedDataPath "$XCODE_DERIVED_DIR" \
     -archivePath $OUT/LayrFSHost.xcarchive DEVELOPMENT_TEAM=$TEAM_ID MARKETING_VERSION=$VERSION \
     CURRENT_PROJECT_VERSION=$VERSION \
-    LAYR_VFS2_LIB_DIR="$V2_TARGET_DIR/release" \
+    LAYR_VFS2_LIB_DIR="$LAYR_VFS2_LIB_DIR" \
     -allowProvisioningUpdates archive > $OUT/archive.log 2>&1 ||
     { grep -E "error:" $OUT/archive.log | sort -u >&2; exit 1; }
 
@@ -75,7 +78,9 @@ xcodebuild -exportArchive -archivePath $OUT/LayrFSHost.xcarchive -exportOptionsP
 APP=$OUT/export/Layr.app
 ZIP=$OUT/Layr-$VERSION.zip
 
-if [ "$DESTINATION" = upload ]; then
+if [ -n "$SKIP_APP_NOTARIZE" ]; then
+    echo "skip app notarization (notarized inside parent .pkg)"
+elif [ "$DESTINATION" = upload ]; then
     # Xcode uploaded the archive for notarization: wait for the ticket, then take the app.
     echo "notarize (Xcode account)"
     for _ in $(seq 1 120); do
@@ -103,8 +108,12 @@ signature=$(codesign -dvv $APP 2>&1)
 entitlements=$(codesign -d --entitlements - $APP/Contents/Extensions/LayrFS.appex 2>/dev/null) || true
 [[ "$entitlements" == *com.apple.developer.fskit.fsmodule* ]] ||
     { echo "the extension lacks the FSKit entitlement" >&2; exit 1; }
-xcrun stapler validate $APP
-spctl --assess --type execute --verbose $APP
-ditto -c -k --keepParent $APP $ZIP
-shasum -a 256 $ZIP | tee $ZIP.sha256
-echo "done: $ZIP"
+if [ -z "$SKIP_APP_NOTARIZE" ]; then
+    xcrun stapler validate $APP
+    spctl --assess --type execute --verbose $APP
+    ditto -c -k --keepParent $APP $ZIP
+    shasum -a 256 $ZIP | tee $ZIP.sha256
+    echo "done: $ZIP"
+else
+    echo "done: $APP"
+fi

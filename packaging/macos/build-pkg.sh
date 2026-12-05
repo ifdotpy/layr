@@ -64,8 +64,6 @@ if [ -z "$UNSIGNED" ]; then
     INSTALLER_ID=$(identity "Developer ID Installer:")
     [ -n "$APP_ID" ] || { echo "no Developer ID Application certificate of team $TEAM_ID (see the header)" >&2; exit 1; }
     [ -n "$INSTALLER_ID" ] || { echo "no Developer ID Installer certificate of team $TEAM_ID (see the header)" >&2; exit 1; }
-    xcrun notarytool history --keychain-profile $NOTARY_PROFILE >/dev/null 2>&1 ||
-        { echo "no notarytool credentials named $NOTARY_PROFILE (see the header)" >&2; exit 1; }
 fi
 rm -rf $OUT
 mkdir -p $OUT/root/usr/local/bin $OUT/root/Applications $OUT/scripts
@@ -91,9 +89,10 @@ ln -s layr $OUT/root/usr/local/bin/layr-cc
 
 echo "Layr.app"
 if [ -z "$UNSIGNED" ]; then
-    # Developer ID signature and notarization of the app (tools/layrfs/release.sh). The app takes the
-    # layr version: without it, Finder and pkgutil showed 0.2 from project.yml for every release.
-    TEAM_ID=$TEAM_ID NOTARY_PROFILE=$NOTARY_PROFILE VERSION=$VERSION $REPO/tools/layrfs/release.sh >/dev/null
+    # Developer ID signature of Layr.app; Apple's notarytool notarizes Layr.app + LayrFS.appex
+    # recursively inside the final .pkg below (avoiding two serial Apple notary waits!).
+    TEAM_ID=$TEAM_ID NOTARY_PROFILE=$NOTARY_PROFILE SKIP_APP_NOTARIZE=1 VERSION=$VERSION \
+        LAYR_VFS2_LIB_DIR="${LAYR_VFS2_LIB_DIR:-}" $REPO/tools/layrfs/release.sh >/dev/null
     ditto $REPO/tools/layrfs/build-release/export/Layr.app $OUT/root/Applications/Layr.app
 else
     (cd $REPO/tools/layrfs && { command -v xcodegen >/dev/null && xcodegen generate >/dev/null || true; } &&
