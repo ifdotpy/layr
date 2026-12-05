@@ -52,7 +52,7 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
         })?;
         repo.set_ref("main", "refs/heads/main", &oid.to_hex(), false)?;
         repo.materialize_line_layers(&line)?;
-        let _ = repo.refresh_line_git("main");
+        repo.refresh_line_git("main")?;
         if ctx.json {
             println!(
                 "{}",
@@ -556,12 +556,10 @@ pub fn cmd_line_new(
         if let Some(ref main_oid) = main_head {
             if let Ok(head_git_oid) = layr_objects::GitOid::from_hex(main_oid) {
                 let mut all_main_refs = BTreeMap::new();
-                if let Ok(refs) = repo.list_refs(Some("main"), None) {
-                    for r in refs {
-                        if let Ok(o) = layr_objects::GitOid::from_hex(&r.target_oid) {
-                            all_main_refs.insert(r.name, o);
-                        }
-                    }
+                for r in repo.list_refs(Some("main"), None)? {
+                    let o = layr_objects::GitOid::from_hex(&r.target_oid)
+                        .map_err(|e| anyhow!("invalid main ref OID '{}' for '{}': {e}", r.target_oid, r.name))?;
+                    all_main_refs.insert(r.name, o);
                 }
                 layr_core::sync_line_dot_git_with_alternates(
                     &native_git,

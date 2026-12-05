@@ -80,8 +80,13 @@ pub fn sync_line_dot_git_with_alternates(
         .ok()
         .map(|s| s.trim().to_string());
 
-    // Write refs for `Layer("main")` ONLY.
+    // Write refs for `Layer("main")` ONLY, deferring `branch_ref` until after `.git/index`
+    // sync succeeds so a failed `read-tree --reset` never advances `branch_ref` and a same-OID
+    // retry always re-runs index synchronization.
     for (ref_name, oid) in all_main_refs {
+        if head_oid.is_some() && ref_name == &branch_ref {
+            continue;
+        }
         if let Some(rel) = ref_name.strip_prefix("refs/") {
             let rp = dot_git_dir.join("refs").join(rel);
             if let Some(p) = rp.parent() {
@@ -96,15 +101,14 @@ pub fn sync_line_dot_git_with_alternates(
         let oid_hex = oid.to_string();
         let needs_index_sync =
             prev_oid.as_deref() != Some(oid_hex.as_str()) || !dot_git_dir.join("index").is_file();
-        if let Some(p) = rp.parent() {
-            fs::create_dir_all(p)?;
-        }
-        fs::write(&rp, format!("{oid_hex}\n"))?;
+        // Ensure symbolic `HEAD` exists so Git recognizes `dot_git_dir` as a valid repository
+        // before running `read-tree`, while deferring the `refs/heads/<branch>` OID write until
+        // after `.git/index` sync succeeds.
         fs::write(dot_git_dir.join("HEAD"), format!("ref: {branch_ref}\n"))?;
         if needs_index_sync {
-            // Reset `.git/index` to the commit tree and refresh stat info so `git ls-files`,
-            // `git status`, and `git diff-index` stay clean after commit/merge/checkout.
-            // Fail closed if Git cannot update `.git/index` so a stale/missing index is never masked.
+            // Reset `.git/index` to the commit tree and refresh stat info BEFORE advancing
+            // `refs/heads/<branch>` / `HEAD`. Fail closed if Git cannot update `.git/index`
+            // so a stale/missing index is never masked and retries always re-sync.
             let rt_out = Command::new("git")
                 .arg("--git-dir")
                 .arg(dot_git_dir)
@@ -130,29 +134,48 @@ pub fn sync_line_dot_git_with_alternates(
                     .arg(dot_git_dir)
                     .arg("--work-tree")
                     .arg(line_dir)
-                    .args(["update-index", "-q", "--refresh"])
+                    .args(["update-index", "--refresh"])
                     .output()
                     .with_context(|| {
                         format!(
-                            "spawn git update-index -q --refresh in {}",
+                            "spawn git update-index --refresh in {}",
                             line_dir.display()
                         )
                     })?;
-                // `git update-index -q --refresh` exits 0 when clean, and exits 1 with empty stderr
-                // when the working tree has legitimately modified tracked files. Any other exit
-                // code or non-empty stderr indicates a real Git error and must fail closed.
+                // `git update-index --refresh` exits 0 when clean. When tracked files in the
+                // working tree have legitimate uncommitted edits, it exits 1 with empty stderr
+                // and emits `<path>: needs update` lines on stdout. Any other exit code,
+                // non-empty stderr, or unrecognized stdout indicates a real Git error.
                 let code = ui_out.status.code();
+                let stdout = String::from_utf8_lossy(&ui_out.stdout);
                 let stderr = String::from_utf8_lossy(&ui_out.stderr);
-                if code != Some(0) && !(code == Some(1) && stderr.trim().is_empty()) {
+                let non_empty_stdout: Vec<&str> = stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                let only_dirty_tracked = code == Some(1)
+                    && stderr.trim().is_empty()
+                    && !non_empty_stdout.is_empty()
+                    && non_empty_stdout
+                        .iter()
+                        .all(|l| l.ends_with(": needs update"));
+                if code != Some(0) && !only_dirty_tracked {
                     bail!(
-                        "git update-index -q --refresh failed in {} (exit {:?}): {}",
+                        "git update-index --refresh failed in {} (exit {:?}): stderr='{}' stdout='{}'",
                         line_dir.display(),
                         code,
-                        stderr.trim()
+                        stderr.trim(),
+                        stdout.trim()
                     );
                 }
             }
         }
+        if let Some(p) = rp.parent() {
+            fs::create_dir_all(p)?;
+        }
+        fs::write(&rp, format!("{oid_hex}\n"))?;
+        fs::write(dot_git_dir.join("HEAD"), format!("ref: {branch_ref}\n"))?;
     } else {
         fs::write(dot_git_dir.join("HEAD"), format!("ref: refs/heads/{branch_name}\n"))?;
     }
@@ -242,6 +265,17 @@ pub fn git_push_public_with_lease(
     remote_ref: &str,
     expected_old_oid: Option<&GitOid>,
 ) -> Result<()> {
+    git_push_public_with_lease_impl(pool, remote_url, local_oid, remote_ref, expected_old_oid, None)
+}
+
+pub(crate) fn git_push_public_with_lease_impl(
+    pool: &ObjectPool,
+    remote_url: &str,
+    local_oid: &GitOid,
+    remote_ref: &str,
+    expected_old_oid: Option<&GitOid>,
+    after_precheck: Option<&std::sync::Barrier>,
+) -> Result<()> {
     let tmp = make_temp_git_bridge(pool)?;
     let _guard = TempDirGuard(tmp.clone());
 
@@ -290,6 +324,10 @@ pub fn git_push_public_with_lease(
                     "git push lease mismatch on {remote_ref}: expected {expected_old}, actual <missing>; remote untouched"
                 );
             }
+        }
+
+        if let Some(barrier) = after_precheck {
+            barrier.wait();
         }
 
         // 3. Enforce the atomic server-side compare-and-swap inside `receive-pack`'s ref transaction.

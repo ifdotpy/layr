@@ -2396,19 +2396,17 @@ impl Repo {
         }
 
         line.layer_heads.insert("main".to_string(), prep.candidate_oid.clone());
-        self.sync_line_workspace_from_trees(&line, &prep.old_heads)?;
-        if let Err(err) = self.update_line_main_head_cas(
+        // Verify working-tree safety BEFORE taking the DB transaction, then execute the atomic
+        // SQLite IMMEDIATE CAS BEFORE mutating any files on disk so a lost CAS leaves both DB and
+        // working tree completely untouched (no rollback needed!).
+        self.check_tree_transition_safe(&line, &prep.old_heads, &line.layer_heads)?;
+        self.update_line_main_head_cas(
             &line,
             expected_old,
             expected_ref_old,
             &prep.candidate_oid,
-        ) {
-            // Concurrent writer raced during tree sync: restore working tree cleanly before returning error.
-            let mut revert_line = line.clone();
-            revert_line.layer_heads = prep.old_heads.clone();
-            let _ = self.sync_line_workspace_from_trees(&revert_line, &line.layer_heads);
-            return Err(err);
-        }
+        )?;
+        self.sync_line_workspace_from_trees(&line, &prep.old_heads)?;
         self.refresh_line_git(&prep.line_name)?;
         let after = self.snapshot_state_json()?;
         self.record_op("merge", &prep.op_summary, &prep.before_snapshot, &after)?;
@@ -2665,7 +2663,7 @@ impl Repo {
     /// Atomically advance `line` and its target ref from `expected_old_oid` to `new_oid` inside a
     /// single SQLite IMMEDIATE transaction. Fails without modifying the DB if either the line head
     /// or the target ref moved concurrently.
-    fn update_line_main_head_cas(
+    pub(crate) fn update_line_main_head_cas(
         &self,
         line: &LineRecord,
         expected_line_oid: &str,
@@ -3051,7 +3049,7 @@ impl Repo {
             } else {
                 let _ = self.materialize_line_layers(l);
             }
-            let _ = self.refresh_line_git(&l.name);
+            self.refresh_line_git(&l.name)?;
         }
         Ok(OpLogEntry { seq, op_id, kind, summary, created_at })
     }

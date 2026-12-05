@@ -419,16 +419,15 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
             if can_ff && repo.ensure_line_clean_for_tree_op(&line_name, "pulling").is_ok() {
                 let old_heads = line.layer_heads.clone();
                 line.layer_heads.insert("main".into(), main_ref.target_oid.clone());
-                if repo.sync_line_workspace_from_trees(&line, &old_heads).is_ok() {
-                    repo.db.write(|tx| {
-                        tx.execute(
-                            "UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]' WHERE name = ?2",
-                            rusqlite::params![serde_json::to_string(&line.layer_heads)?, line_name],
-                        )?;
-                        Ok(())
-                    })?;
-                    repo.refresh_line_git(&line_name)?;
-                }
+                repo.sync_line_workspace_from_trees(&line, &old_heads)?;
+                repo.db.write(|tx| {
+                    tx.execute(
+                        "UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]' WHERE name = ?2",
+                        rusqlite::params![serde_json::to_string(&line.layer_heads)?, line_name],
+                    )?;
+                    Ok(())
+                })?;
+                repo.refresh_line_git(&line_name)?;
             }
         }
     }
@@ -537,7 +536,7 @@ pub fn cmd_clone(
                 Ok(())
             })?;
             repo.materialize_line_layers(&line)?;
-            let _ = repo.refresh_line_git("main");
+            repo.refresh_line_git("main")?;
         }
     }
     // Automatically discover & fetch any authorized `visibility = "git"` stacked access layers

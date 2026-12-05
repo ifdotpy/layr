@@ -480,4 +480,150 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&bare);
     }
+
+    #[test]
+    fn cas_finalization_and_barrier_synchronized_git_lease_race() {
+        let home = tmp_home("cas-final-race");
+        let bare = tmp_home("cas-final-bare");
+        assert!(Command::new("git")
+            .args(["init", "--bare", bare.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success());
+
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        fs::write(main_dir.join("a.txt"), "base\n").unwrap();
+        let base_c = repo
+            .commit("main", CommitOptions { message: "base".into(), ..Default::default() })
+            .unwrap()[0]
+            .clone();
+        let base_oid = layr_objects::GitOid::from_hex(&base_c.oid).unwrap();
+        git_push_public(&repo.pool, bare.to_str().unwrap(), &base_oid, "refs/heads/main").unwrap();
+
+        // 1. Barrier-synchronized server-side `--force-with-lease` race:
+        //    Both threads pass the `ls-remote` pre-check seeing `base_oid`, synchronize on a
+        //    Barrier AFTER pre-check, then race `git push --force-with-lease=refs/heads/main:B`.
+        //    Exactly ONE wins, and the loser MUST be rejected by `receive-pack` ("lease rejected").
+        let l1 = repo.line_new("racer1", Some(&base_c.oid), None).unwrap();
+        let l2 = repo.line_new("racer2", Some(&base_c.oid), None).unwrap();
+        fs::write(Path::new(&l1.path).join("r1.txt"), "one\n").unwrap();
+        let c1 = repo
+            .commit("racer1", CommitOptions { message: "r1".into(), ..Default::default() })
+            .unwrap()[0]
+            .clone();
+        fs::write(Path::new(&l2.path).join("r2.txt"), "two\n").unwrap();
+        let c2 = repo
+            .commit("racer2", CommitOptions { message: "r2".into(), ..Default::default() })
+            .unwrap()[0]
+            .clone();
+        let oid1 = layr_objects::GitOid::from_hex(&c1.oid).unwrap();
+        let oid2 = layr_objects::GitOid::from_hex(&c2.oid).unwrap();
+
+        let barrier = std::sync::Barrier::new(2);
+        let bare_url = bare.to_str().unwrap();
+        let (r1, r2) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                git::git_push_public_with_lease_impl(
+                    &repo.pool,
+                    bare_url,
+                    &oid1,
+                    "refs/heads/main",
+                    Some(&base_oid),
+                    Some(&barrier),
+                )
+            });
+            let h2 = s.spawn(|| {
+                git::git_push_public_with_lease_impl(
+                    &repo.pool,
+                    bare_url,
+                    &oid2,
+                    "refs/heads/main",
+                    Some(&base_oid),
+                    Some(&barrier),
+                )
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert_eq!(
+            (r1.is_ok() as u8) + (r2.is_ok() as u8),
+            1,
+            "exactly one barrier-synchronized leased push must win: r1={r1:?} r2={r2:?}"
+        );
+        let loser_err = match (&r1, &r2) {
+            (Err(e), Ok(())) | (Ok(()), Err(e)) => e.to_string(),
+            _ => unreachable!(),
+        };
+        assert!(
+            loser_err.contains("git push lease rejected"),
+            "loser must be rejected by server-side receive-pack lease (not precheck), got: {loser_err}"
+        );
+
+        // 2. Finalization-level SQLite CAS race (`update_line_main_head_cas` directly):
+        //    Even if preflight passed, advancing `refs/heads/main` concurrently in SQLite causes
+        //    `update_line_main_head_cas` to reject with expected & actual OIDs without modifying DB.
+        let mut stale_line = repo.get_line("main").unwrap().unwrap();
+        stale_line.layer_heads.insert("main".into(), c1.oid.clone());
+        repo.set_ref("main", "refs/heads/main", &c2.oid, false).unwrap();
+        let cas_err = repo
+            .update_line_main_head_cas(&stale_line, &base_c.oid, Some(&base_c.oid), &c1.oid)
+            .expect_err("SQLite CAS must reject concurrent target ref move");
+        let cas_msg = cas_err.to_string();
+        assert!(
+            cas_msg.contains(&base_c.oid) && cas_msg.contains(&c2.oid),
+            "expected expected/actual OIDs in CAS error, got: {cas_msg}"
+        );
+        assert_eq!(
+            repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid,
+            c2.oid,
+            "refs/heads/main must stay at concurrent winner c2"
+        );
+        assert_eq!(
+            repo.get_line("main").unwrap().unwrap().layer_heads.get("main").map(String::as_str),
+            Some(base_c.oid.as_str()),
+            "main line head in DB must stay untouched on lost CAS"
+        );
+
+        // Restore refs/heads/main to base_c.oid, then test same-OID retry after failed `read-tree --reset`:
+        repo.set_ref("main", "refs/heads/main", &base_c.oid, false).unwrap();
+        fs::write(main_dir.join(".git/index.lock"), "locked").unwrap();
+        fs::write(main_dir.join("a.txt"), "v2-retry\n").unwrap();
+        let commit_err = repo
+            .commit("main", CommitOptions { message: "v2 blocked".into(), ..Default::default() })
+            .expect_err("commit must fail closed while .git/index.lock blocks read-tree");
+        assert!(commit_err.to_string().contains("read-tree"));
+        // Remove the lock and retry `refresh_line_git("main")` on the SAME new OID:
+        // because `refs/heads/main` in `.git` was NOT written before `read-tree` succeeded,
+        // the retry MUST re-run `read-tree --reset` and leave `git status` + `write-tree` clean!
+        fs::remove_file(main_dir.join(".git/index.lock")).unwrap();
+        repo.refresh_line_git("main").unwrap();
+        let head_after = Command::new("git")
+            .current_dir(&main_dir)
+            .args(["rev-parse", "HEAD^{tree}"])
+            .output()
+            .unwrap();
+        let wt_after = Command::new("git")
+            .current_dir(&main_dir)
+            .args(["write-tree"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&wt_after.stdout).trim(),
+            String::from_utf8_lossy(&head_after.stdout).trim(),
+            "same-OID retry after failed read-tree MUST repair .git/index to match HEAD^{{tree}}"
+        );
+        let st_after = Command::new("git")
+            .current_dir(&main_dir)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&st_after.stdout).trim(),
+            "",
+            "git status must be clean after same-OID refresh retry"
+        );
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&bare);
+    }
 }

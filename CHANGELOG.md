@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.0.16](https://github.com/ifdotpy/layr/compare/v2.0.15...v2.0.16) (2026-12-05)
+
+### Bug Fixes
+
+* **git:** defer writing `refs/heads/<branch>` in `.git` until after `git read-tree --reset` and `git update-index --refresh` succeed so a same-OID retry never skips a stale index, and accept `update-index --refresh` exit 1 only when stderr is empty and every stdout line explicitly reports `: needs update`
+* **cas:** execute atomic SQLite `IMMEDIATE` CAS transactions in `finish_prepared_merge` and `atomic_merge_with_warm_cache_cas` before mutating working-tree files on disk (after `check_tree_transition_safe`), so a lost CAS leaves both the DB and working tree untouched with zero rollback path
+* **cli:** fail closed on malformed advertised ref OIDs and remaining `refresh_line_git` / `sync_line_workspace_from_trees` error paths in `run`, `pull`, `clone`, `init --from-git`, and `undo`
+
 ## [2.0.15](https://github.com/ifdotpy/layr/compare/v2.0.14...v2.0.15) (2026-12-05)
 
 ### Features

@@ -137,9 +137,9 @@ fn run_local(repo: &Repo, commit_oid: &str, spec: &RunSpec) -> Result<RunResult>
         .with_context(|| format!("invalid main commit OID '{commit_oid}' for run workspace"))?;
     let mut all_main_refs = BTreeMap::new();
     for r in repo.list_refs(Some("main"), None)? {
-        if let Ok(o) = layr_objects::GitOid::from_hex(&r.target_oid) {
-            all_main_refs.insert(r.name, o);
-        }
+        let o = layr_objects::GitOid::from_hex(&r.target_oid)
+            .with_context(|| format!("invalid main ref OID '{}' for '{}'", r.target_oid, r.name))?;
+        all_main_refs.insert(r.name, o);
     }
     layr_core::sync_line_dot_git_with_alternates(
         &run_root,
