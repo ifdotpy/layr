@@ -336,7 +336,44 @@ pub fn cmd_merge(
         }
         return Ok(());
     }
-    let res = repo.merge(&line, &rev)?;
+    let prep = repo.prepare_merge_candidate(&line, &rev)?;
+    // If the target ref is protected and requires checks, automatically execute any missing
+    // required checks against the candidate commit BEFORE advancing the protected ref (ADR-0008).
+    if let Some(ref ref_name) = prep.target_ref {
+        if let Some(prot) = repo.get_protection(ref_name)? {
+            if prep.has_conflicts {
+                bail!(
+                    "ref '{ref_name}' is protected and refuses merge {} with unresolved conflicts in: {}",
+                    short_oid(&prep.candidate_oid),
+                    prep.conflicted_paths.join(", ")
+                );
+            }
+            let missing_checks = repo.missing_required_checks(ref_name, &prep.candidate_oid)?;
+            for req_check in missing_checks {
+                let res = layr_run::run_workspace(
+                    &repo,
+                    layr_run::RunSpec {
+                        rev: prep.candidate_oid.clone(),
+                        line_context: Some(line.clone()),
+                        check_name: Some(req_check.clone()),
+                        save_caches: true,
+                        ..Default::default()
+                    },
+                )?;
+                if res.exit_code != 0 {
+                    bail!(
+                        "protected ref '{ref_name}': required check '{req_check}' failed (exit {}) on {}; ref unchanged",
+                        res.exit_code,
+                        short_oid(&prep.candidate_oid)
+                    );
+                }
+            }
+            if prot.require_approval {
+                // `ensure_ref_admits_commit` inside `finish_prepared_merge` verifies approval attachment.
+            }
+        }
+    }
+    let res = repo.finish_prepared_merge(prep)?;
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&res)?);
         return Ok(());
@@ -479,7 +516,10 @@ pub fn cmd_line_new(
         }
         let mut layer_heads = BTreeMap::new();
         let main_head = if let Some(ref rev) = from {
-            repo.resolve_single_rev(None, "main", rev)?
+            Some(
+                repo.resolve_single_rev(None, "main", rev)?
+                    .ok_or_else(|| anyhow!("cannot resolve revision '{rev}'"))?,
+            )
         } else {
             repo.get_ref("main", "refs/heads/main")?.map(|r| r.target_oid)
         };
@@ -1242,7 +1282,8 @@ pub fn cmd_rev_parse(ctx: &CliCtx, rev: String, layer: String, short: bool) -> R
 
 pub fn cmd_config_list(ctx: &CliCtx) -> Result<()> {
     let repo = ctx.open_repo()?;
-    let cfg = repo.load_repo_config()?;
+    let line_path = repo.get_line(&ctx.active_line())?.map(|l| PathBuf::from(l.path));
+    let cfg = repo.load_effective_config(line_path.as_deref())?;
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&cfg)?);
         return Ok(());
@@ -1267,7 +1308,8 @@ pub fn cmd_config_list(ctx: &CliCtx) -> Result<()> {
 
 pub fn cmd_config_get(ctx: &CliCtx, key: String) -> Result<()> {
     let repo = ctx.open_repo()?;
-    let cfg = repo.load_repo_config()?;
+    let line_path = repo.get_line(&ctx.active_line())?.map(|l| PathBuf::from(l.path));
+    let cfg = repo.load_effective_config(line_path.as_deref())?;
     let value = if let Some(name) = key.strip_prefix("check.") {
         cfg.checks
             .get(name)

@@ -476,10 +476,18 @@ pub fn attach_screenshot(repo: &Repo, target_kind: &str, target_id: &str, image_
 
 /// Evaluate whether `commit_oid` (and optional `change_id`) satisfies all `protect` rules on `target_ref`.
 pub fn check_merge_gate(repo: &Repo, target_ref: &str, commit_oid: &str, change_id: Option<&str>) -> Result<Vec<String>> {
-    repo.ensure_ref_admits_commit(target_ref, commit_oid)?;
+    let Some(commit) = repo.get_commit(commit_oid)? else {
+        bail!("commit '{commit_oid}' not found");
+    };
     let Some(prot) = repo.get_protection(target_ref)? else {
         return Ok(Vec::new());
     };
+    if commit.has_conflicts {
+        bail!(
+            "ref '{target_ref}' is protected and refuses commit {} with unresolved conflicts",
+            layr_core::short_oid(commit_oid)
+        );
+    }
     let mut missing = Vec::new();
     if !prot.checks.is_empty() {
         let check_atts = list_attachments(repo, Some("commit"), Some(commit_oid), Some(AttachmentKind::Check))?;
@@ -571,16 +579,17 @@ pub fn atomic_merge_with_warm_cache(
         )?;
         Ok(())
     })?;
-    // Update local `main` line if attached to `target_ref`
+    // Update local `main` line if attached to `target_ref` (non-destructively!)
     if let Some(mut main_line) = repo.get_line("main")? {
         if main_line.attached_ref.as_deref() == Some(change.target_ref.as_str()) {
+            let old_heads = main_line.layer_heads.clone();
             main_line.layer_heads.insert("main".to_string(), merged_commit.oid.clone());
             let heads_json = serde_json::to_string(&main_line.layer_heads)?;
             repo.db.write(|tx| {
                 tx.execute("UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]' WHERE name = 'main'", params![heads_json])?;
                 Ok(())
             })?;
-            let _ = repo.materialize_line_layers(&main_line);
+            let _ = repo.sync_line_workspace_from_trees(&main_line, &old_heads);
             let _ = repo.refresh_line_git("main");
         }
     }

@@ -655,7 +655,7 @@ pub(crate) fn apply_project_meta_checked(
             }
         }
 
-        // Refs (respect immutability)
+        // Refs (respect immutability AND never rewind local refs/heads/* on pull!)
         for r in &req.refs {
             let existing: Option<(String, i64)> = tx
                 .query_row(
@@ -671,6 +671,44 @@ pub(crate) fn apply_project_meta_checked(
                         r.name,
                         r.layer
                     );
+                }
+                if peer_opt.is_none()
+                    && r.layer == "main"
+                    && r.name.starts_with("refs/heads/")
+                    && cur_target != r.target_oid
+                {
+                    // On local pull (`peer_opt.is_none()`), advance `refs/heads/*` ONLY if
+                    // `cur_target` is an ancestor of `r.target_oid` (never rewind local ahead commits).
+                    let is_ff = {
+                        let mut q = std::collections::VecDeque::new();
+                        let mut seen = std::collections::HashSet::new();
+                        q.push_back(r.target_oid.clone());
+                        let mut found = false;
+                        while let Some(cur) = q.pop_front() {
+                            if cur == cur_target {
+                                found = true;
+                                break;
+                            }
+                            if !seen.insert(cur.clone()) {
+                                continue;
+                            }
+                            if let Ok(pj) = tx.query_row(
+                                "SELECT parents_json FROM commits WHERE oid = ?1",
+                                params![&cur],
+                                |row| row.get::<_, String>(0),
+                            ) {
+                                if let Ok(parents) = serde_json::from_str::<Vec<String>>(&pj) {
+                                    for p in parents {
+                                        q.push_back(p);
+                                    }
+                                }
+                            }
+                        }
+                        found
+                    };
+                    if !is_ff {
+                        continue;
+                    }
                 }
             }
             tx.execute(

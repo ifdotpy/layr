@@ -47,14 +47,15 @@ pub fn cmd_run(
         let mut save_caches_eff = save_caches;
         if let Some(ref check_name) = check {
             if command.is_empty() {
+                let line_rec = repo.get_line(&line)?;
+                let line_path = line_rec.as_ref().map(|l| PathBuf::from(&l.path));
                 let rcfg = repo
-                    .get_line(&line)?
-                    .and_then(|l| RepoConfig::load(Path::new(&l.path)).ok())
+                    .load_effective_config(line_path.as_deref())
                     .unwrap_or_default();
                 let decl = rcfg
                     .checks
                     .get(check_name)
-                    .ok_or_else(|| anyhow!("check '{check_name}' not defined in layr.toml"))?;
+                    .ok_or_else(|| anyhow!("check '{check_name}' not defined in layr.toml or project config"))?;
                 command = vec!["sh".into(), "-c".into(), decl.command.clone()];
                 if decl.save_caches {
                     save_caches_eff = true;

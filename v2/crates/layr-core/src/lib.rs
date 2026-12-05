@@ -20,7 +20,7 @@ pub use git::{
 };
 pub use layer::{unlock_peer_layers, LayerRouter};
 pub use model::*;
-pub use repo::{short_oid, FlatFile, Repo};
+pub use repo::{short_oid, FlatFile, PreparedMerge, Repo};
 pub use revset::{eval_revset, RevsetContext};
 
 #[cfg(test)]
@@ -301,5 +301,183 @@ mod tests {
 
         let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn regression_attar_164_merge_fetch_rebase_status_line_new() {
+        let home = tmp_home("attar-164");
+        let bare = tmp_home("attar-164-bare");
+        assert!(Command::new("git").args(["init", "--bare", bare.to_str().unwrap()]).status().unwrap().success());
+
+        let repo = Repo::init(&home, "app").unwrap();
+        let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+
+        // Setup .gitignore so build outputs are ignored.
+        fs::write(main_dir.join(".gitignore"), "out/\n*.o\n").unwrap();
+        fs::write(main_dir.join("a.txt"), "m0\n").unwrap();
+        let m0 = repo.commit("main", CommitOptions { message: "M0".into(), ..Default::default() }).unwrap()[0].clone();
+
+        // Push M0 to bare git remote.
+        repo.push_to_git_remote(bare.to_str().unwrap(), "main").unwrap();
+
+        // Advance main to M1 and M2 locally (ahead of remote!).
+        fs::write(main_dir.join("a.txt"), "m1\n").unwrap();
+        let m1 = repo.commit("main", CommitOptions { message: "M1".into(), ..Default::default() }).unwrap()[0].clone();
+        fs::write(main_dir.join("b.txt"), "m2\n").unwrap();
+        let m2 = repo.commit("main", CommitOptions { message: "M2".into(), ..Default::default() }).unwrap()[0].clone();
+
+        // Defect #3: fetch from git remote MUST NOT rewind local refs/heads/main when local is ahead!
+        let fetched_tip = repo
+            .fetch_from_git_remote_named(Some("github"), bare.to_str().unwrap(), "main")
+            .unwrap();
+        assert_eq!(fetched_tip.to_hex(), m0.oid);
+        assert_eq!(
+            repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid,
+            m2.oid,
+            "fetch MUST NOT rewind local refs/heads/main"
+        );
+        assert_eq!(
+            repo.get_ref("main", "refs/remotes/github/main").unwrap().unwrap().target_oid,
+            m0.oid,
+            "fetch MUST record remote tracking ref"
+        );
+
+        // Defect #7: line_new --from <unknown OID> MUST fail and leave no directory behind!
+        assert!(repo.line_new("ghost", Some("deadbeef1234567890"), None).is_err());
+        assert!(repo.get_line("ghost").unwrap().is_none());
+        assert!(!repo.project_dir.join("lines/ghost").exists());
+
+        // Defect #1: merge MUST refuse dirty edits/untracked files AND preserve ignored build outputs!
+        let feat = repo.line_new("feat", Some(&m1.oid), None).unwrap();
+        let feat_dir = std::path::PathBuf::from(&feat.path);
+        fs::create_dir_all(feat_dir.join("out")).unwrap();
+        fs::write(feat_dir.join("out/artifact.o"), b"keep-build-output").unwrap();
+
+        // Uncommitted edit in feat -> fast-forward merge MUST fail and preserve edit!
+        fs::write(feat_dir.join("a.txt"), "dirty-uncommitted\n").unwrap();
+        assert!(repo.merge("feat", &m2.oid).is_err());
+        assert_eq!(fs::read_to_string(feat_dir.join("a.txt")).unwrap(), "dirty-uncommitted\n");
+        assert_eq!(fs::read(feat_dir.join("out/artifact.o")).unwrap(), b"keep-build-output");
+
+        // Untracked non-ignored file -> merge MUST fail and preserve untracked file!
+        fs::write(feat_dir.join("a.txt"), "m1\n").unwrap();
+        fs::write(feat_dir.join("scratch.txt"), "do-not-delete\n").unwrap();
+        assert!(repo.merge("feat", &m2.oid).is_err());
+        assert_eq!(fs::read_to_string(feat_dir.join("scratch.txt")).unwrap(), "do-not-delete\n");
+
+        // Clean working copy + ignored build output -> FF merge succeeds AND preserves ignored build output!
+        fs::remove_file(feat_dir.join("scratch.txt")).unwrap();
+        let ff = repo.merge("feat", &m2.oid).unwrap();
+        assert_eq!(ff.commit_oid, m2.oid);
+        assert_eq!(fs::read_to_string(feat_dir.join("b.txt")).unwrap(), "m2\n");
+        assert_eq!(
+            fs::read(feat_dir.join("out/artifact.o")).unwrap(),
+            b"keep-build-output",
+            "ignored build output MUST survive fast-forward merge"
+        );
+
+        // Defect #6: Rebase of a line that merged main MUST NOT walk to root AND MUST preserve original author!
+        let dev = repo.line_new("dev", Some(&m1.oid), None).unwrap();
+        let dev_dir = std::path::PathBuf::from(&dev.path);
+        // Create F1 authored by Alice
+        let mut f1_files = repo.read_commit_files(&repo.get_commit(&m1.oid).unwrap().unwrap()).unwrap();
+        f1_files.insert(
+            "alice.txt".to_string(),
+            FlatFile { mode: 0o644, bytes: b"from-alice\n".to_vec(), symlink: false, mtime: now_unix() },
+        );
+        let f1 = repo
+            .create_main_commit(
+                &f1_files,
+                vec![layr_objects::GitOid::from_hex(&m1.oid).unwrap()],
+                "F1 by Alice",
+                "Alice Dev",
+                "alice@example.com",
+                None,
+                None,
+            )
+            .unwrap();
+        // Advance dev line to F1 cleanly
+        let mut dev_rec = repo.get_line("dev").unwrap().unwrap();
+        let dev_old = dev_rec.layer_heads.clone();
+        dev_rec.layer_heads.insert("main".into(), f1.oid.clone());
+        repo.sync_line_workspace_from_trees(&dev_rec, &dev_old).unwrap();
+        repo.db.write(|tx| {
+            tx.execute(
+                "UPDATE lines SET layer_heads_json = ?1 WHERE name = 'dev'",
+                rusqlite::params![serde_json::to_string(&dev_rec.layer_heads)?],
+            )?;
+            Ok(())
+        }).unwrap();
+        // Merge M2 into dev -> creates merge commit F2 with parents [F1, M2]
+        let f2 = repo.merge("dev", &m2.oid).unwrap();
+        assert!(!f2.has_conflicts);
+        // Add F3 on top of F2 authored by Bob
+        let mut f3_files = repo.read_commit_files(&repo.get_commit(&f2.commit_oid).unwrap().unwrap()).unwrap();
+        f3_files.insert(
+            "bob.txt".to_string(),
+            FlatFile { mode: 0o644, bytes: b"from-bob\n".to_vec(), symlink: false, mtime: now_unix() },
+        );
+        let f3 = repo
+            .create_main_commit(
+                &f3_files,
+                vec![layr_objects::GitOid::from_hex(&f2.commit_oid).unwrap()],
+                "F3 by Bob",
+                "Bob Dev",
+                "bob@example.com",
+                None,
+                None,
+            )
+            .unwrap();
+        let mut dev_rec = repo.get_line("dev").unwrap().unwrap();
+        let dev_old = dev_rec.layer_heads.clone();
+        dev_rec.layer_heads.insert("main".into(), f3.oid.clone());
+        repo.sync_line_workspace_from_trees(&dev_rec, &dev_old).unwrap();
+        repo.db.write(|tx| {
+            tx.execute(
+                "UPDATE lines SET layer_heads_json = ?1 WHERE name = 'dev'",
+                rusqlite::params![serde_json::to_string(&dev_rec.layer_heads)?],
+            )?;
+            Ok(())
+        }).unwrap();
+        // Advance main to M3
+        fs::write(main_dir.join("c.txt"), "m3\n").unwrap();
+        let m3 = repo.commit("main", CommitOptions { message: "M3".into(), ..Default::default() }).unwrap()[0].clone();
+
+        // Rebase dev onto M3: MUST replay ONLY F1 and F3 (2 commits), preserving Alice & Bob as authors!
+        let rb = repo.rebase("dev", &m3.oid).unwrap();
+        assert!(!rb.has_conflicts);
+        let top = repo.get_commit(&rb.commit_oid).unwrap().unwrap();
+        assert_eq!(top.message.trim(), "F3 by Bob");
+        assert_eq!(top.author, "Bob Dev <bob@example.com>");
+        let prev = repo.get_commit(&top.parents[0]).unwrap().unwrap();
+        assert_eq!(prev.message.trim(), "F1 by Alice");
+        assert_eq!(prev.author, "Alice Dev <alice@example.com>");
+        assert_eq!(
+            prev.parents,
+            vec![m3.oid.clone()],
+            "rebase MUST stop at M3 and NOT replay M0/M1 to root!"
+        );
+        assert_eq!(fs::read_to_string(dev_dir.join("alice.txt")).unwrap(), "from-alice\n");
+        assert_eq!(fs::read_to_string(dev_dir.join("bob.txt")).unwrap(), "from-bob\n");
+        assert_eq!(fs::read_to_string(dev_dir.join("c.txt")).unwrap(), "m3\n");
+
+        // Conflicted HEAD immediately after merge MUST report Conflicted in status (without editing file)!
+        let c_a = repo.line_new("conf-a", Some(&m3.oid), None).unwrap();
+        let c_b = repo.line_new("conf-b", Some(&m3.oid), None).unwrap();
+        fs::write(Path::new(&c_a.path).join("a.txt"), "side-a\n").unwrap();
+        repo.commit("conf-a", CommitOptions { message: "side-a".into(), ..Default::default() }).unwrap();
+        fs::write(Path::new(&c_b.path).join("a.txt"), "side-b\n").unwrap();
+        let cb = repo.commit("conf-b", CommitOptions { message: "side-b".into(), ..Default::default() }).unwrap();
+        let cm = repo.merge("conf-a", &cb[0].oid).unwrap();
+        assert!(cm.has_conflicts);
+        let st_after_merge = repo.status("conf-a").unwrap();
+        let main_changes = st_after_merge.changes_by_layer.get("main").expect("conflicted head must show in status");
+        assert!(
+            main_changes.iter().any(|f| f.path == "a.txt" && f.kind == FileChangeKind::Conflicted),
+            "expected a.txt Conflicted right after merge, got {main_changes:?}"
+        );
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&bare);
     }
 }

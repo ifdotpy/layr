@@ -283,23 +283,29 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
     let rname = pick_remote(ctx, remote)?;
     let cache_opt = if include_caches { Some(true) } else { None };
     let report = sync_pull(&repo, &rname, cache_opt)?;
-    // Update active line working copy if main ref advanced cleanly
+    // Update active line working copy if main ref advanced cleanly (strict FF + clean working tree!)
     let line_name = ctx.active_line();
     if let Some(mut line) = repo.get_line(&line_name)? {
         if let Some(main_ref) = repo.get_ref("main", "refs/heads/main")? {
-            if line.layer_heads.get("main").map(|s| s.as_str()) != Some(main_ref.target_oid.as_str())
-                && line.dirty_paths.is_empty()
-            {
+            let cur_head = line.layer_heads.get("main").cloned();
+            let can_ff = match cur_head.as_deref() {
+                None => true,
+                Some(h) if h != main_ref.target_oid => repo.is_ancestor(h, &main_ref.target_oid).unwrap_or(false),
+                _ => false,
+            };
+            if can_ff && repo.ensure_line_clean_for_tree_op(&line_name, "pulling").is_ok() {
+                let old_heads = line.layer_heads.clone();
                 line.layer_heads.insert("main".into(), main_ref.target_oid.clone());
-                repo.db.write(|tx| {
-                    tx.execute(
-                        "UPDATE lines SET layer_heads_json = ?1 WHERE name = ?2",
-                        rusqlite::params![serde_json::to_string(&line.layer_heads)?, line_name],
-                    )?;
-                    Ok(())
-                })?;
-                let _ = repo.materialize_line_layers(&line);
-                let _ = repo.refresh_line_git(&line_name);
+                if repo.sync_line_workspace_from_trees(&line, &old_heads).is_ok() {
+                    repo.db.write(|tx| {
+                        tx.execute(
+                            "UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]' WHERE name = ?2",
+                            rusqlite::params![serde_json::to_string(&line.layer_heads)?, line_name],
+                        )?;
+                        Ok(())
+                    })?;
+                    let _ = repo.refresh_line_git(&line_name);
+                }
             }
         }
     }

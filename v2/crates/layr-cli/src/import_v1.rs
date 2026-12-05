@@ -76,6 +76,7 @@ struct V1Target {
     git_dir: PathBuf,
     layr_sqlite: Option<PathBuf>,
     lines_dir: Option<PathBuf>,
+    is_v1_store: bool,
 }
 
 struct V1LineRow {
@@ -166,8 +167,25 @@ fn migrate_one_target(
     let repo = Repo::init(&ctx.home, &target.project_name)?;
     let all_refs = list_git_refs(&target.git_dir)?;
 
-    let v1_meta = match target.layr_sqlite {
-        Some(ref db_path) if db_path.is_file() => Some(read_v1_sqlite_metadata(db_path)?),
+    let v1_meta = match (&target.layr_sqlite, target.is_v1_store) {
+        (Some(db_path), true) => {
+            // Never silently degrade a Layr v1 store to plain Git when meta/db/layr.sqlite is
+            // missing or unreadable (e.g. root-owned mode 0700).
+            if let Err(e) = fs::File::open(db_path) {
+                bail!(
+                    "cannot read Layr v1 database {}: {e}; refusing to silently degrade to plain Git (fix permissions or run with read access to the v1 store)",
+                    db_path.display()
+                );
+            }
+            Some(read_v1_sqlite_metadata(db_path)?)
+        }
+        (Some(db_path), false) if db_path.is_file() => Some(read_v1_sqlite_metadata(db_path)?),
+        (None, true) => {
+            bail!(
+                "Layr v1 store detected for project '{}' without readable meta/db/layr.sqlite; refusing to silently degrade to plain Git",
+                target.project_name
+            );
+        }
         _ => None,
     };
 
@@ -208,8 +226,8 @@ fn migrate_one_target(
         }
     }
 
-    // Plain Git repository fallback (or if v1 sqlite lacked main).
-    if selected_lines.is_empty() {
+    // Plain Git repository fallback ONLY when the source is not a Layr v1 store.
+    if selected_lines.is_empty() && !target.is_v1_store {
         for (ref_name, sha) in &all_refs {
             if let Some(branch) = ref_name.strip_prefix("refs/heads/") {
                 if let Ok(oid) = GitOid::from_hex(sha) {
@@ -221,7 +239,17 @@ fn migrate_one_target(
         }
     }
     if !seen_line_names.contains("main") {
-        if let Some(oid) = resolve_git_rev(&target.git_dir, "refs/heads/main")
+        if target.is_v1_store {
+            if let Some(oid) = resolve_git_rev(&target.git_dir, "refs/heads/main") {
+                selected_lines.insert(0, ("main".to_string(), oid));
+                seen_line_names.insert("main".to_string());
+            } else {
+                bail!(
+                    "Layr v1 store for project '{}' has no resolvable 'main' line in meta/db/layr.sqlite or refs/heads/main; refusing to guess from remote tracking refs",
+                    target.project_name
+                );
+            }
+        } else if let Some(oid) = resolve_git_rev(&target.git_dir, "refs/heads/main")
             .or_else(|| resolve_git_rev(&target.git_dir, "refs/remotes/github/main"))
             .or_else(|| resolve_git_rev(&target.git_dir, "HEAD"))
         {
@@ -394,15 +422,49 @@ fn migrate_one_target(
             let val_str = parse_v1_json_string(raw_val);
             if let Some(check_name) = k.strip_prefix("check.") {
                 if !check_name.is_empty() && !val_str.is_empty() {
+                    let normalized_cmd = strip_v1_env_prefix(&val_str);
                     rcfg.checks.insert(
                         check_name.to_string(),
                         CheckDecl {
-                            command: val_str,
+                            command: normalized_cmd,
                             save_caches: false,
                             peer: None,
                         },
                     );
                     checks_migrated.push(check_name.to_string());
+                }
+            } else if k == "protect" {
+                // Layr v1 format: {"main":{"check":["unit",...],"rewrite":"admin","update":"maintainer"}}
+                if let Ok(map) = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(raw_val) {
+                    for (branch, obj) in map {
+                        let req_checks: Vec<String> = obj
+                            .get("check")
+                            .or_else(|| obj.get("checks"))
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let require_approval = obj
+                            .get("require_approval")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let ref_name = if branch.starts_with("refs/") {
+                            branch.clone()
+                        } else {
+                            format!("refs/heads/{branch}")
+                        };
+                        let _ = repo.protect_ref(&ref_name, req_checks.clone(), require_approval);
+                        rcfg.protect.insert(
+                            branch,
+                            ProtectDecl {
+                                checks: req_checks,
+                                require_approval,
+                            },
+                        );
+                    }
                 }
             } else if k == "checks.lines" {
                 if let Ok(map) = serde_json::from_str::<BTreeMap<String, Vec<String>>>(raw_val) {
@@ -424,22 +486,82 @@ fn migrate_one_target(
                         }
                     }
                 }
-            } else if let Some(rest) = k.strip_prefix("cloud.remote.") {
+            } else if let Some(rest) = k.strip_prefix("cloud.remote.").or_else(|| k.strip_prefix("remote.")) {
                 if let Some(rname) = rest.strip_suffix(".url") {
-                    if !val_str.is_empty() && !val_str.contains("store-move") {
-                        let safe_url = rewrite_s3_v2_prefix(&val_str, &target.project_name);
+                    if !rname.is_empty() && !val_str.is_empty() && !val_str.contains("store-move") {
+                        let is_git_url = val_str.starts_with("git@")
+                            || val_str.starts_with("ssh://")
+                            || val_str.ends_with(".git")
+                            || val_str.contains("github.com");
+                        let safe_url = if is_git_url {
+                            val_str.clone()
+                        } else {
+                            rewrite_s3_v2_prefix(&val_str, &target.project_name)
+                        };
                         gcfg.remotes.insert(
                             rname.to_string(),
                             RemotePolicyConfig {
                                 url: safe_url.clone(),
-                                priority: if safe_url.starts_with("s3://") { 20 } else { 50 },
-                                caches: CacheSyncPolicy::OnDemand,
+                                priority: if safe_url.starts_with("s3://") {
+                                    20
+                                } else if is_git_url {
+                                    80
+                                } else {
+                                    50
+                                },
+                                caches: if is_git_url {
+                                    CacheSyncPolicy::Never
+                                } else {
+                                    CacheSyncPolicy::OnDemand
+                                },
                                 layers: vec!["main".to_string()],
                                 peer_id: None,
                                 auth_token: None,
                             },
                         );
                         remotes_migrated.push((rname.to_string(), safe_url));
+                    }
+                }
+            } else if k == "regenerable" {
+                if let Ok(paths) = serde_json::from_str::<Vec<String>>(raw_val) {
+                    for rel in paths {
+                        let clean = rel.trim().trim_matches('/').to_string();
+                        if clean.is_empty() {
+                            continue;
+                        }
+                        let adapter = if clean == "target" || clean.ends_with("/target") {
+                            "cargo"
+                        } else if clean == "node_modules" || clean.ends_with("/node_modules") {
+                            "npm"
+                        } else {
+                            "none"
+                        };
+                        let cname = clean.replace('/', "-");
+                        rcfg.caches.entry(cname).or_insert_with(|| CacheDecl {
+                            path: clean,
+                            adapter: adapter.to_string(),
+                            history: 3,
+                            limit_gb: 100,
+                        });
+                    }
+                }
+            } else if let Some(rest) = k.strip_prefix("overlay.cache.") {
+                if let Some(cname) = rest.strip_suffix(".folder") {
+                    let clean = val_str.trim().trim_matches('/').to_string();
+                    if !cname.is_empty() && !clean.is_empty() {
+                        let adapter = if clean == "target" || clean.ends_with("/target") {
+                            "cargo"
+                        } else if clean == "node_modules" || clean.ends_with("/node_modules") {
+                            "npm"
+                        } else {
+                            "none"
+                        };
+                        rcfg.caches.entry(cname.to_string()).or_insert_with(|| CacheDecl {
+                            path: clean,
+                            adapter: adapter.to_string(),
+                            history: 3,
+                            limit_gb: 100,
+                        });
                     }
                 }
             }
@@ -501,12 +623,14 @@ fn migrate_one_target(
     // 9. Cryptographic parity verification (`--verify`): compare every file in v1 `main` Git tree
     //    against v2 `main` Git tree in `ObjectPool`.
     let verified_files = if opts.verify {
-        if let Some(oid) = main_oid {
-            let count = verify_tree_parity(&target.git_dir, &repo, &oid)?;
-            Some(count)
-        } else {
-            Some(0)
-        }
+        let Some(oid) = main_oid else {
+            bail!(
+                "--verify failed for project '{}': no main commit was migrated",
+                target.project_name
+            );
+        };
+        let count = verify_tree_parity(&target.git_dir, &repo, &oid)?;
+        Some(count)
     } else {
         None
     };
@@ -549,11 +673,17 @@ fn discover_v1_targets(root: &Path, filter: Option<&str>) -> Result<Vec<V1Target
             if let Some(git_dir) = find_git_dir_in_v1_project(&pdir) {
                 let layr_sqlite = pdir.join("meta/db/layr.sqlite");
                 let lines_dir = pdir.join("lines");
+                let is_v1_store = pdir.join("meta").exists() || lines_dir.is_dir();
                 out.push(V1Target {
                     project_name: pname,
                     git_dir,
-                    layr_sqlite: layr_sqlite.is_file().then_some(layr_sqlite),
+                    layr_sqlite: if is_v1_store || layr_sqlite.is_file() {
+                        Some(layr_sqlite)
+                    } else {
+                        None
+                    },
                     lines_dir: lines_dir.is_dir().then_some(lines_dir),
+                    is_v1_store,
                 });
             }
         }
@@ -568,11 +698,17 @@ fn discover_v1_targets(root: &Path, filter: Option<&str>) -> Result<Vec<V1Target
             .unwrap_or_else(|| "imported".to_string());
         let layr_sqlite = root.join("meta/db/layr.sqlite");
         let lines_dir = root.join("lines");
+        let is_v1_store = root.join("meta").exists();
         out.push(V1Target {
             project_name: pname,
             git_dir,
-            layr_sqlite: layr_sqlite.is_file().then_some(layr_sqlite),
+            layr_sqlite: if is_v1_store || layr_sqlite.is_file() {
+                Some(layr_sqlite)
+            } else {
+                None
+            },
             lines_dir: lines_dir.is_dir().then_some(lines_dir),
+            is_v1_store,
         });
     }
 
@@ -595,6 +731,29 @@ fn find_git_dir_in_v1_project(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+fn is_missing_table_err(e: &rusqlite::Error) -> bool {
+    e.to_string().contains("no such table")
+}
+
+/// Strip leading Layr v1 store environment exports (`export LAYR_ROOT=... LAYR_SOCKET=... &&`)
+/// when migrating a check command into Layr v2.
+fn strip_v1_env_prefix(cmd: &str) -> String {
+    let trimmed = cmd.trim();
+    if let Some(idx) = trimmed.find("&&") {
+        let head = trimmed[..idx].trim();
+        let tail = trimmed[idx + 2..].trim();
+        if !tail.is_empty()
+            && (head.contains("LAYR_ROOT=") || head.contains("LAYR_SOCKET="))
+            && head
+                .split_whitespace()
+                .all(|tok| tok == "export" || tok.starts_with("LAYR_ROOT=") || tok.starts_with("LAYR_SOCKET="))
+        {
+            return tail.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 fn read_v1_sqlite_metadata(db_path: &Path) -> Result<V1Metadata> {
     let conn = Connection::open_with_flags(
         db_path,
@@ -603,57 +762,91 @@ fn read_v1_sqlite_metadata(db_path: &Path) -> Result<V1Metadata> {
     .with_context(|| format!("open v1 sqlite read-only: {}", db_path.display()))?;
 
     let mut lines = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT l.name, l.head, s.display, COALESCE(l.time, 0)
-         FROM lines l LEFT JOIN states s ON s.id = l.head
-         WHERE COALESCE(l.deleted, 0) = 0
-         ORDER BY CASE WHEN l.name = 'main' THEN 0 ELSE 1 END, l.time DESC",
-    ) {
-        let rows = stmt.query_map([], |r| {
+    let mut stmt = conn
+        .prepare(
+            "SELECT l.name, l.head, s.display, COALESCE(l.time, 0)
+             FROM lines l LEFT JOIN states s ON s.id = l.head
+             WHERE COALESCE(l.deleted, 0) = 0
+             ORDER BY CASE WHEN l.name = 'main' THEN 0 ELSE 1 END, l.time DESC",
+        )
+        .with_context(|| format!("query v1 lines table in {}", db_path.display()))?;
+    let rows = stmt
+        .query_map([], |r| {
             Ok(V1LineRow {
                 name: r.get(0)?,
                 head_state: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                 head_display: r.get(2)?,
                 time_ms: r.get(3)?,
             })
-        })?;
-        for r in rows.flatten() {
-            lines.push(r);
-        }
+        })
+        .with_context(|| format!("read v1 lines rows in {}", db_path.display()))?;
+    for r in rows {
+        lines.push(r.with_context(|| format!("decode v1 line row in {}", db_path.display()))?);
     }
 
+    // Read both unversioned keys and `@<uuidv7>` versioned project keys (choosing latest by UUIDv7).
     let mut config = BTreeMap::new();
-    if let Ok(mut stmt) =
-        conn.prepare("SELECT key, value FROM config WHERE key NOT LIKE '%@%'")
-    {
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for (k, v) in rows.flatten() {
-            config.insert(k, v);
+    let mut versioned: BTreeMap<String, (String, String)> = BTreeMap::new();
+    match conn.prepare("SELECT key, value FROM config WHERE value IS NOT NULL") {
+        Ok(mut stmt) => {
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .with_context(|| format!("read v1 config rows in {}", db_path.display()))?;
+            for row in rows {
+                let (k, v) =
+                    row.with_context(|| format!("decode v1 config row in {}", db_path.display()))?;
+                if let Some((base, ver)) = k.rsplit_once('@') {
+                    let replace = match versioned.get(base) {
+                        None => true,
+                        Some((prev_ver, _)) => ver > prev_ver.as_str(),
+                    };
+                    if replace {
+                        versioned.insert(base.to_string(), (ver.to_string(), v));
+                    }
+                } else {
+                    config.insert(k, v);
+                }
+            }
         }
+        Err(e) if is_missing_table_err(&e) => {}
+        Err(e) => return Err(e).with_context(|| format!("query v1 config table in {}", db_path.display())),
+    }
+    for (base, (_ver, val)) in versioned {
+        config.entry(base).or_insert(val);
     }
 
     let mut tags = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
+    match conn.prepare(
         "SELECT t.name, s.display FROM tags t LEFT JOIN states s ON s.id = t.state WHERE COALESCE(t.deleted, 0) = 0",
     ) {
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-        })?;
-        for r in rows.flatten() {
-            tags.push(r);
+        Ok(mut stmt) => {
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .with_context(|| format!("read v1 tags rows in {}", db_path.display()))?;
+            for r in rows {
+                tags.push(r.with_context(|| format!("decode v1 tag row in {}", db_path.display()))?);
+            }
         }
+        Err(e) if is_missing_table_err(&e) => {}
+        Err(e) => return Err(e).with_context(|| format!("query v1 tags table in {}", db_path.display())),
     }
 
     let mut git_map = BTreeMap::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT state, gcommit FROM git_map") {
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for (s, g) in rows.flatten() {
-            git_map.insert(s, g);
+    match conn.prepare("SELECT state, gcommit FROM git_map") {
+        Ok(mut stmt) => {
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .with_context(|| format!("read v1 git_map rows in {}", db_path.display()))?;
+            for row in rows {
+                let (s, g) =
+                    row.with_context(|| format!("decode v1 git_map row in {}", db_path.display()))?;
+                git_map.insert(s, g);
+            }
         }
+        Err(e) if is_missing_table_err(&e) => {}
+        Err(e) => return Err(e).with_context(|| format!("query v1 git_map table in {}", db_path.display())),
     }
 
     Ok(V1Metadata {

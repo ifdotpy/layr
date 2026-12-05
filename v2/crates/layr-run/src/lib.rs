@@ -19,7 +19,7 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -63,18 +63,19 @@ pub fn run_workspace(repo: &Repo, mut spec: RunSpec) -> Result<RunResult> {
         .resolve_single_rev(spec.line_context.as_deref(), "main", &spec.rev)?
         .ok_or_else(|| anyhow!("cannot resolve revision '{}'", spec.rev))?;
 
-    // If `--check <name>` is passed without explicit command, load command & save_caches from `layr.toml`
+    // If `--check <name>` is passed without explicit command, load command & save_caches from
+    // effective config (tracked `layr.toml` merged with project-level `<project_dir>/layr.toml`).
     if let Some(ref check_name) = spec.check_name {
         if spec.command.is_empty() {
-            let main_line = repo.get_line(spec.line_context.as_deref().unwrap_or("main"))?;
-            let rcfg = main_line
-                .as_ref()
-                .and_then(|l| RepoConfig::load(Path::new(&l.path)).ok())
+            let line_rec = repo.get_line(spec.line_context.as_deref().unwrap_or("main"))?;
+            let line_path = line_rec.as_ref().map(|l| PathBuf::from(&l.path));
+            let rcfg = repo
+                .load_effective_config(line_path.as_deref())
                 .unwrap_or_default();
             let decl = rcfg
                 .checks
                 .get(check_name)
-                .ok_or_else(|| anyhow!("check '{check_name}' not defined in layr.toml"))?;
+                .ok_or_else(|| anyhow!("check '{check_name}' not defined in layr.toml or project config"))?;
             spec.command = vec!["sh".into(), "-c".into(), decl.command.clone()];
             if decl.save_caches {
                 spec.save_caches = true;
@@ -129,7 +130,9 @@ fn run_local(repo: &Repo, commit_oid: &str, spec: &RunSpec) -> Result<RunResult>
     repo.materialize_line_layers(&ephemeral_line)?;
 
     // Materialize warm caches (native reflink + managed symlink + relocation adapter!)
-    let rcfg = RepoConfig::load(&run_root).unwrap_or_default();
+    let rcfg = repo
+        .load_effective_config(Some(&run_root))
+        .unwrap_or_else(|_| RepoConfig::load(&run_root).unwrap_or_default());
     let mut materialized_caches: Vec<(String, layr_core::CacheDecl, PathBuf)> = Vec::new();
     for (cname, decl) in &rcfg.caches {
         // Temporarily register line in DB? No — use cache native root directly to keep runs zero-pollution!
@@ -851,6 +854,7 @@ pub fn drain_merge_queue_speculative(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use layr_collab::{open_change, queue_change};
     use layr_core::{CacheDecl, CheckDecl, CommitOptions};
     use layr_net::{pair_with_peer, PeerPairState, PeerServer};

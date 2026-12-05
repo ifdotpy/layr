@@ -614,8 +614,10 @@ pub fn sync_push_layers(
             let main_refs = repo.list_refs(Some("main"), None)?;
             let mut pushed_refs = 0usize;
             for r in &main_refs {
-                // Only push standard Git branch & tag refs to Git remotes.
-                if !r.name.starts_with("refs/heads/") && !r.name.starts_with("refs/tags/") {
+                // Default Git push: push `refs/heads/main` and tags only — never spray every
+                // local scratch line branch to a shared Git remote (use `layr push --ref <name>`
+                // or `push_to_git_remote` for an explicit branch).
+                if r.name != "refs/heads/main" && !r.name.starts_with("refs/tags/") {
                     continue;
                 }
                 let oid = GitOid::from_hex(&r.target_oid)?;
@@ -879,7 +881,7 @@ pub fn sync_pull(
 
     match &transport {
         RemoteTransport::Git { url } => {
-            let tip = repo.fetch_from_git_remote(url, "main")?;
+            let tip = repo.fetch_from_git_remote_named(Some(remote_name), url, "main")?;
             let filtered: Vec<String> = policy
                 .layers
                 .iter()
