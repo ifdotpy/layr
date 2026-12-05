@@ -32,6 +32,14 @@
 * **mesh:** symmetric `peer://`, `layr://`, `s3://`, and `git://` remotes with Ed25519 + Bearer auth and `layr run --on <peer>`
 * **migration:** built-in `layr migrate-v1` with automatic packing of unpacked v1 Git objects
 
+## [0.66.2](https://github.com/ifdotpy/layr/compare/v0.66.1...v0.66.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* **try:** probe host toolchain when preparing warm caches for layr try and probes
+
+
 ## [0.66.1](https://github.com/ifdotpy/layr/compare/v0.66.0...v0.66.1) (2026-12-04)
 
 
