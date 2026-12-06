@@ -134,9 +134,16 @@ enum CargoFileKind {
     DepInfo,
     FingerprintJson,
     RootOutput,
+    StaleBuildCache,
     Timestamp,
     Artifact,
 }
+
+/// Multi-feature / multi-target workspace builds legitimately emit multiple live
+/// `.fingerprint/<crate>-<hash>` units for the same crate within a single build session.
+/// Only evict duplicate units strictly older than this window relative to the newest unit
+/// in their group (and older orphaned `deps/` files relative to the newest live unit).
+const CARGO_SWEEP_LIVE_WINDOW: Duration = Duration::from_secs(1800);
 
 impl CacheAdapter for CargoAdapter {
     fn name(&self) -> &'static str {
@@ -162,7 +169,7 @@ impl CacheAdapter for CargoAdapter {
         };
 
         let mut work: Vec<(PathBuf, CargoFileKind)> = Vec::new();
-        collect_cargo_metadata_files(&ctx.cache_dir, false, false, &mut work)?;
+        collect_cargo_metadata_files(&ctx.cache_dir, false, false, false, &mut work)?;
 
         let rewritten = AtomicUsize::new(0);
         let checked = AtomicUsize::new(0);
@@ -206,6 +213,22 @@ impl CacheAdapter for CargoAdapter {
                         rewritten.fetch_add(1, Ordering::Relaxed);
                     }
                     clamp_file_mtime_to_baseline(path, baseline, true)?;
+                }
+                CargoFileKind::StaleBuildCache => {
+                    // CMake refuses to reconfigure if `CMakeCache.txt` records a different
+                    // build directory (`old_root != new_root`). Removing stale `CMakeCache.txt`
+                    // on relocation does not invalidate fresh Cargo fingerprints, while allowing
+                    // any `*-sys` crate that legitimately re-runs `build.rs` to configure cleanly.
+                    if need_rewrite {
+                        if let Some(old) = old_prefix.as_deref() {
+                            if let Ok(text) = fs::read_to_string(path) {
+                                if text.contains(old) {
+                                    let _ = fs::remove_file(path);
+                                    rewritten.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
                 }
                 CargoFileKind::Timestamp => {
                     // Always pin `invoked.timestamp` and fingerprint markers to `baseline`
@@ -253,6 +276,7 @@ fn collect_cargo_metadata_files(
     dir: &Path,
     in_fingerprint: bool,
     in_run: bool,
+    in_build: bool,
     out: &mut Vec<(PathBuf, CargoFileKind)>,
 ) -> Result<()> {
     for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
@@ -267,10 +291,12 @@ fn collect_cargo_metadata_files(
             continue;
         }
         if ft.is_dir() {
-            // Support both classic Cargo `.fingerprint/` and Cargo 1.100 `build/<crate>/<hash>/fingerprint/`
+            // Support both classic Cargo `.fingerprint/` / `build/<crate>-<hash>/`
+            // and Cargo 1.100 `build/<crate>/<hash>/fingerprint/` / `run/`.
             let child_in_fp = in_fingerprint || fname == ".fingerprint" || fname == "fingerprint";
             let child_in_run = in_run || fname == "run";
-            collect_cargo_metadata_files(&path, child_in_fp, child_in_run, out)?;
+            let child_in_build = in_build || fname == "build";
+            collect_cargo_metadata_files(&path, child_in_fp, child_in_run, child_in_build, out)?;
         } else if ft.is_file() {
             if path.extension().and_then(|e| e.to_str()) == Some("d") {
                 out.push((path, CargoFileKind::DepInfo));
@@ -278,8 +304,10 @@ fn collect_cargo_metadata_files(
                 && path.extension().and_then(|e| e.to_str()) == Some("json")
             {
                 out.push((path, CargoFileKind::FingerprintJson));
-            } else if in_run && fname == "root-output" {
+            } else if (in_run || in_build) && (fname == "root-output" || fname == "output") {
                 out.push((path, CargoFileKind::RootOutput));
+            } else if in_build && fname == "CMakeCache.txt" {
+                out.push((path, CargoFileKind::StaleBuildCache));
             } else if in_fingerprint || fname == "invoked.timestamp" {
                 out.push((path, CargoFileKind::Timestamp));
             } else {
@@ -538,27 +566,48 @@ fn sweep_cargo_profile_dir(profile_dir: &Path, report: &mut SweepReport) -> Resu
             });
     }
 
+    let build_dir = profile_dir.join("build");
     for (_group, mut units) in by_unit {
         units.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| b.dir_name.cmp(&a.dir_name)));
-        if let Some(newest) = units.first() {
-            live_hashes.insert(newest.hash.clone());
-            if newest.mtime > newest_live_mtime {
-                newest_live_mtime = newest.mtime;
-            }
-        }
-        for stale in units.into_iter().skip(1) {
-            let (files, bytes) = dir_disk_usage(&stale.dir_path);
-            let _ = (&stale.crate_name, &stale.marker_key);
-            if fs::remove_dir_all(&stale.dir_path).is_ok() {
-                report.removed_files += files.max(1);
-                report.freed_bytes += bytes;
-                evicted_hashes.insert(stale.hash);
+        let Some(newest) = units.first() else {
+            continue;
+        };
+        let group_cutoff = newest.mtime.checked_sub(CARGO_SWEEP_LIVE_WINDOW);
+        for (idx, unit) in units.into_iter().enumerate() {
+            let keep = idx == 0
+                || group_cutoff
+                    .map(|cutoff| unit.mtime >= cutoff)
+                    .unwrap_or(true);
+            if keep {
+                live_hashes.insert(unit.hash);
+                if unit.mtime > newest_live_mtime {
+                    newest_live_mtime = unit.mtime;
+                }
+            } else {
+                let (files, bytes) = dir_disk_usage(&unit.dir_path);
+                let _ = (&unit.crate_name, &unit.marker_key);
+                if fs::remove_dir_all(&unit.dir_path).is_ok() {
+                    report.removed_files += files.max(1);
+                    report.freed_bytes += bytes;
+                    evicted_hashes.insert(unit.hash);
+                    // Also remove any matching build-script output dir so stale CMakeCache.txt /
+                    // build artifacts never linger after their fingerprint is evicted.
+                    let matching_build = build_dir.join(&unit.dir_name);
+                    if matching_build.is_dir() {
+                        let (bfiles, bbytes) = dir_disk_usage(&matching_build);
+                        if fs::remove_dir_all(&matching_build).is_ok() {
+                            report.removed_files += bfiles.max(1);
+                            report.freed_bytes += bbytes;
+                        }
+                    }
+                }
             }
         }
     }
 
     // Sweep stale/orphaned artifacts in `<profile>/deps/`
     let deps_dir = profile_dir.join("deps");
+    let orphan_cutoff = newest_live_mtime.checked_sub(CARGO_SWEEP_LIVE_WINDOW);
     if deps_dir.is_dir() && !live_hashes.is_empty() {
         for entry in fs::read_dir(&deps_dir)? {
             let entry = entry?;
@@ -579,8 +628,8 @@ fn sweep_cargo_profile_dir(profile_dir: &Path, report: &mut SweepReport) -> Resu
             };
             let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
             let is_evicted = evicted_hashes.contains(hash);
-            let is_older_than_live = mtime < newest_live_mtime;
-            if is_evicted || is_older_than_live {
+            let is_stale_orphan = orphan_cutoff.map(|cutoff| mtime < cutoff).unwrap_or(false);
+            if is_evicted || is_stale_orphan {
                 let len = meta.len();
                 if fs::remove_file(&path).is_ok() {
                     report.removed_files += 1;

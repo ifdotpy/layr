@@ -1181,4 +1181,75 @@ cat "$src" >> "$out"
 
         let _ = fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn cargo_sweep_preserves_same_session_feature_units_and_relocate_fixes_build_output_and_cmake() {
+        let dir = tmp_dir("cargo-sweep-cmake");
+        let target = dir.join("target");
+        let old_root = "/old/ci/warm/lines/main";
+        let new_root = dir.join("ws");
+        fs::create_dir_all(&new_root).unwrap();
+
+        let now = std::time::SystemTime::now();
+        let recent = now - Duration::from_secs(60);
+        let stale = now - Duration::from_secs(7200);
+
+        // Two live sibling units for highs-sys (different feature hashes in the same build session)
+        let fp_live_a = target.join("debug/.fingerprint/highs-sys-1111111111111111/run-build-script.json");
+        let fp_live_b = target.join("debug/.fingerprint/highs-sys-2222222222222222/run-build-script.json");
+        let fp_stale = target.join("debug/.fingerprint/highs-sys-3333333333333333/run-build-script.json");
+        write_file_all(&fp_live_a, b"{}");
+        write_file_all(&fp_live_b, b"{}");
+        write_file_all(&fp_stale, b"{}");
+        fs::OpenOptions::new().write(true).open(&fp_live_a).unwrap().set_modified(now).unwrap();
+        fs::OpenOptions::new().write(true).open(&fp_live_b).unwrap().set_modified(recent).unwrap();
+        fs::OpenOptions::new().write(true).open(&fp_stale).unwrap().set_modified(stale).unwrap();
+
+        // Matching build dirs: live + stale
+        let build_live_b = target.join("debug/build/highs-sys-2222222222222222");
+        write_file_all(
+            &build_live_b.join("output"),
+            format!("cargo:rustc-link-search=native={old_root}/target/debug/build/highs-sys-2222222222222222/out/lib\n").as_bytes(),
+        );
+        write_file_all(
+            &build_live_b.join("root-output"),
+            format!("{old_root}/target/debug/build/highs-sys-2222222222222222/out\n").as_bytes(),
+        );
+        write_file_all(
+            &build_live_b.join("out/build/CMakeCache.txt"),
+            format!("CMAKE_CACHEFILE_DIR:INTERNAL={old_root}/target/debug/build/highs-sys-2222222222222222/out/build\n").as_bytes(),
+        );
+        let build_stale = target.join("debug/build/highs-sys-3333333333333333");
+        write_file_all(&build_stale.join("out/build/CMakeCache.txt"), b"stale");
+
+        let sweep = CargoAdapter.sweep(&target).unwrap();
+        assert!(sweep.removed_files >= 2);
+        assert!(fp_live_a.is_file(), "newest live unit must be kept");
+        assert!(fp_live_b.is_file(), "same-session sibling feature unit must be kept");
+        assert!(!fp_stale.exists(), "2-hour-old stale unit must be evicted");
+        assert!(!build_stale.exists(), "stale matching build dir must be removed with its fingerprint");
+
+        // Now verify CargoAdapter::relocate rewrites classic build/*/output & root-output and drops stale CMakeCache.txt.
+        let rrep = CargoAdapter
+            .relocate(&RelocateContext {
+                old_root: Some(PathBuf::from(old_root)),
+                new_root: new_root.clone(),
+                cache_dir: target.clone(),
+                cache_rel_path: "target".to_string(),
+                baseline_mtime: layr_core::now_unix() - 60,
+            })
+            .unwrap();
+        assert!(rrep.rewritten_files >= 3);
+        let new_prefix = new_root.to_string_lossy().to_string();
+        let out_txt = fs::read_to_string(build_live_b.join("output")).unwrap();
+        let root_out_txt = fs::read_to_string(build_live_b.join("root-output")).unwrap();
+        assert!(out_txt.contains(&new_prefix) && !out_txt.contains(old_root));
+        assert!(root_out_txt.contains(&new_prefix) && !root_out_txt.contains(old_root));
+        assert!(
+            !build_live_b.join("out/build/CMakeCache.txt").exists(),
+            "stale CMakeCache.txt pointing at old_root must be removed on relocation"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

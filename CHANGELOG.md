@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.23](https://github.com/ifdotpy/layr/compare/v2.0.22...v2.0.23) (2026-12-06)
+
+### Bug Fixes
+
+* **cache:** preserve multi-feature/multi-target Cargo units built within the same session (30m live window) in `CargoAdapter::sweep` while removing matching `build/<crate>-<hash>` directories for genuinely stale evicted units; relocate classic `build/<crate>-<hash>/{output,root-output}` paths and remove stale `CMakeCache.txt` files pointing at `old_root` during `CargoAdapter::relocate`
+
 ## [2.0.22](https://github.com/ifdotpy/layr/compare/v2.0.21...v2.0.22) (2026-12-06)
 
 ### Features
