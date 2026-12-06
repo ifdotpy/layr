@@ -120,7 +120,7 @@ fn fetch_peer_frames(
     let mut out = HashMap::new();
     if let Some(batch) = res {
         for (kind, id_hex, frame) in batch {
-            if kind == 0 {
+            if kind == layr_net::protocol::BATCH_KIND_BLOB {
                 if let Ok(oid) = ObjectId::from_hex(&id_hex) {
                     out.insert(oid, frame);
                 }

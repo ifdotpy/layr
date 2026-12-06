@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.1.1](https://github.com/ifdotpy/layr/compare/v2.1.0...v2.1.1) (2026-12-06)
+
+### Bug Fixes
+
+* **node:** use `layr_net::protocol::BATCH_KIND_BLOB` (`1`) instead of `0` in `layr-node` `batch_get` / `batch_put` calls (`block_store`, `daemon`, `image`, `debug`) so `layr-node-daemon`, `layr image compose`, and `layr debug freeze/restore` exchange chunk frames cleanly with `layr peer serve`
+
 ## [2.1.0](https://github.com/ifdotpy/layr/compare/v2.0.27...v2.1.0) (2026-12-06)
 
 ### Features

@@ -212,7 +212,7 @@ fn push_tree_closure_to_peer(
             let mut items: Vec<(u8, String, Vec<u8>)> = Vec::with_capacity(chunk.len());
             for oid in chunk {
                 if let Ok(frame) = pool.get_blob_raw_frame(oid) {
-                    items.push((0u8, oid.to_hex(), frame));
+                    items.push((layr_net::protocol::BATCH_KIND_BLOB, oid.to_hex(), frame));
                 }
             }
             if !items.is_empty() {

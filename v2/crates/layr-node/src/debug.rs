@@ -423,7 +423,11 @@ fn push_tree_closure_to_peer(
         for batch in missing.chunks(64) {
             let mut items = Vec::with_capacity(batch.len());
             for oid in batch {
-                items.push((0u8, oid.to_hex(), pool.get_blob_raw_frame(oid)?));
+                items.push((
+                    layr_net::protocol::BATCH_KIND_BLOB,
+                    oid.to_hex(),
+                    pool.get_blob_raw_frame(oid)?,
+                ));
             }
             if !items.is_empty() {
                 client.batch_put(&items).await?;
