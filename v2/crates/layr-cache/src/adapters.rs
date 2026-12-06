@@ -219,15 +219,19 @@ impl CacheAdapter for CargoAdapter {
                     // build directory (`old_root != new_root`). Removing stale `CMakeCache.txt`
                     // on relocation does not invalidate fresh Cargo fingerprints, while allowing
                     // any `*-sys` crate that legitimately re-runs `build.rs` to configure cleanly.
+                    let mut removed = false;
                     if need_rewrite {
                         if let Some(old) = old_prefix.as_deref() {
                             if let Ok(text) = fs::read_to_string(path) {
-                                if text.contains(old) {
-                                    let _ = fs::remove_file(path);
+                                if text.contains(old) && fs::remove_file(path).is_ok() {
                                     rewritten.fetch_add(1, Ordering::Relaxed);
+                                    removed = true;
                                 }
                             }
                         }
+                    }
+                    if !removed {
+                        clamp_file_mtime_to_baseline(path, baseline, true)?;
                     }
                 }
                 CargoFileKind::Timestamp => {
@@ -236,7 +240,12 @@ impl CacheAdapter for CargoAdapter {
                     clamp_file_mtime_to_baseline(path, baseline, true)?;
                 }
                 CargoFileKind::Artifact => {
-                    clamp_file_mtime_to_baseline(path, baseline, false)?;
+                    // Pin artifacts uniformly to `baseline` alongside `.fingerprint/*` and
+                    // `build/*/{output,invoked.timestamp}`. Leaving `deps/*.rmeta`/`*.rlib`
+                    // at an earlier build-start mtime while pushing `build_script_build`
+                    // outputs to `baseline` causes Cargo to mark every crate dirty with
+                    // `dependency on 'build_script_build' is newer than we are`.
+                    clamp_file_mtime_to_baseline(path, baseline, true)?;
                 }
             }
             Ok(())
@@ -356,7 +365,11 @@ fn clamp_file_mtime_to_baseline(path: &Path, baseline_mtime: i64, force: bool) -
             }
         }
     }
-    if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .or_else(|_| fs::File::open(path));
+    if let Ok(f) = file {
         let _ = f.set_modified(target);
     }
     Ok(())

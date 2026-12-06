@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.25](https://github.com/ifdotpy/layr/compare/v2.0.24...v2.0.25) (2026-12-06)
+
+### Bug Fixes
+
+* **cache:** pin `CargoFileKind::Artifact` (and retained `CMakeCache.txt`) uniformly to `baseline` in `CargoAdapter::relocate` (with read-only fd fallback for `futimens`) so `build_script_build` outputs/timestamps are never strictly newer than earlier-built `deps/*.rmeta`/`*.rlib` artifacts (`dependency on 'build_script_build' is newer than we are`), restoring 100% Cargo incremental cache hits
+
 ## [2.0.24](https://github.com/ifdotpy/layr/compare/v2.0.23...v2.0.24) (2026-12-06)
 
 ### Features

@@ -1229,14 +1229,27 @@ cat "$src" >> "$out"
         assert!(!fp_stale.exists(), "2-hour-old stale unit must be evicted");
         assert!(!build_stale.exists(), "stale matching build dir must be removed with its fingerprint");
 
-        // Now verify CargoAdapter::relocate rewrites classic build/*/output & root-output and drops stale CMakeCache.txt.
+        // Add a realistic earlier-built `deps/*.rmeta` artifact + `build/*/invoked.timestamp`
+        // (from 5 minutes before `baseline`) so we verify `relocate` aligns ALL target files
+        // uniformly to `baseline` and never leaves `build_script_build` newer than `deps/*.rmeta`.
+        let rmeta_file = target.join("debug/deps/libhighs_sys-2222222222222222.rmeta");
+        let build_invoked = build_live_b.join("invoked.timestamp");
+        write_file_all(&rmeta_file, b"rmeta-bytes");
+        write_file_all(&build_invoked, b"");
+        let earlier = now - Duration::from_secs(360);
+        fs::OpenOptions::new().write(true).open(&rmeta_file).unwrap().set_modified(earlier).unwrap();
+        fs::OpenOptions::new().write(true).open(&build_invoked).unwrap().set_modified(earlier).unwrap();
+
+        // Now verify CargoAdapter::relocate rewrites classic build/*/output & root-output,
+        // drops stale CMakeCache.txt, and pins deps/*.rmeta uniformly to `baseline`.
+        let baseline_secs = layr_core::now_unix() - 60;
         let rrep = CargoAdapter
             .relocate(&RelocateContext {
                 old_root: Some(PathBuf::from(old_root)),
                 new_root: new_root.clone(),
                 cache_dir: target.clone(),
                 cache_rel_path: "target".to_string(),
-                baseline_mtime: layr_core::now_unix() - 60,
+                baseline_mtime: baseline_secs,
             })
             .unwrap();
         assert!(rrep.rewritten_files >= 3);
@@ -1248,6 +1261,17 @@ cat "$src" >> "$out"
         assert!(
             !build_live_b.join("out/build/CMakeCache.txt").exists(),
             "stale CMakeCache.txt pointing at old_root must be removed on relocation"
+        );
+        let expected_ts = std::time::UNIX_EPOCH + Duration::from_secs(rrep.baseline_mtime.unwrap() as u64);
+        let rmeta_ts = fs::metadata(&rmeta_file).unwrap().modified().unwrap();
+        let out_ts = fs::metadata(build_live_b.join("output")).unwrap().modified().unwrap();
+        let inv_ts = fs::metadata(&build_invoked).unwrap().modified().unwrap();
+        assert_eq!(rmeta_ts, expected_ts, "deps/*.rmeta must be pinned to baseline");
+        assert_eq!(out_ts, expected_ts, "build/*/output must be pinned to baseline");
+        assert_eq!(inv_ts, expected_ts, "build/*/invoked.timestamp must be pinned to baseline");
+        assert!(
+            out_ts <= rmeta_ts && inv_ts <= rmeta_ts,
+            "build_script_build output/timestamp must never be newer than deps/*.rmeta"
         );
 
         let _ = fs::remove_dir_all(&dir);
