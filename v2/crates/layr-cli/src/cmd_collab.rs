@@ -643,18 +643,69 @@ pub fn cmd_protect(
     Ok(())
 }
 
-pub fn cmd_cache_save(ctx: &CliCtx, name: Option<String>, sweep: bool) -> Result<()> {
-    let repo = ctx.open_repo()?;
-    let line_name = ctx.active_line();
-    let line = repo
-        .get_line(&line_name)?
-        .ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
-    let head = line
-        .layer_heads
-        .get("main")
-        .ok_or_else(|| anyhow!("line '{line_name}' has no main commit yet"))?;
-    let root = PathBuf::from(&line.path);
-    let rcfg = RepoConfig::load(&root).unwrap_or_default();
+pub fn cmd_cache_save(
+    ctx: &CliCtx,
+    name: Option<String>,
+    sweep: bool,
+    workspace: Option<PathBuf>,
+) -> Result<()> {
+    let (repo, root, head, explicit_origin) = if let Some(ws) = workspace {
+        let root = fs::canonicalize(&ws)
+            .map_err(|e| anyhow!("canonicalize workspace {}: {e}", ws.display()))?;
+        let project = ctx
+            .project
+            .clone()
+            .or_else(|| {
+                root.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(ToOwned::to_owned)
+            })
+            .ok_or_else(|| anyhow!("pass -p <project> (or a named workspace directory)"))?;
+        let repo = layr_core::Repo::open(&ctx.home, &project)
+            .or_else(|_| layr_core::Repo::init(&ctx.home, &project))?;
+        let rev_out = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .map_err(|e| anyhow!("git rev-parse HEAD in {}: {e}", root.display()))?;
+        if !rev_out.status.success() {
+            bail!(
+                "git rev-parse HEAD failed in {}: {}",
+                root.display(),
+                String::from_utf8_lossy(&rev_out.stderr).trim()
+            );
+        }
+        let head = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
+        (repo, root.clone(), head, Some(root))
+    } else {
+        let repo = ctx.open_repo()?;
+        let line_name = ctx.active_line();
+        let line = repo
+            .get_line(&line_name)?
+            .ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+        let head = line
+            .layer_heads
+            .get("main")
+            .cloned()
+            .ok_or_else(|| anyhow!("line '{line_name}' has no main commit yet"))?;
+        (repo, PathBuf::from(&line.path), head, None)
+    };
+
+    let mut rcfg = RepoConfig::load(&root).unwrap_or_default();
+    if rcfg.caches.is_empty() && explicit_origin.is_some() {
+        let cname = name.clone().unwrap_or_else(|| "target".to_string());
+        rcfg.caches.insert(
+            cname.clone(),
+            layr_core::CacheDecl {
+                path: cname,
+                adapter: "cargo".to_string(),
+                history: 3,
+                limit_gb: 20,
+            },
+        );
+    }
+
     let mut saved = 0usize;
     for (cname, decl) in &rcfg.caches {
         if let Some(ref filter) = name {
@@ -673,10 +724,18 @@ pub fn cmd_cache_save(ctx: &CliCtx, name: Option<String>, sweep: bool) -> Result
                 );
             }
             let plat = PlatformKey::for_adapter(&decl.adapter);
-            let entry = CacheManager::save_cache(&repo, head, cname, &dir, &decl.adapter, &plat)?;
+            let entry = CacheManager::save_cache_with_origin(
+                &repo,
+                &head,
+                cname,
+                &dir,
+                &decl.adapter,
+                &plat,
+                explicit_origin.as_deref(),
+            )?;
             println!(
                 "Saved cache '{cname}' for {} ({} bytes, tree {})",
-                short_oid(head),
+                short_oid(&head),
                 entry.bytes,
                 short_oid(&entry.tree_id.to_hex())
             );
@@ -684,7 +743,7 @@ pub fn cmd_cache_save(ctx: &CliCtx, name: Option<String>, sweep: bool) -> Result
         }
     }
     if saved == 0 {
-        println!("No matching cache directories found in layr.toml / line '{line_name}'.");
+        println!("No matching cache directories found in layr.toml / workspace '{}'.", root.display());
     }
     Ok(())
 }

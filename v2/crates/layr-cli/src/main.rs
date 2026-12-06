@@ -515,6 +515,9 @@ enum CacheCmd {
         /// Sweep stale/orphaned adapter artifacts before snapshotting the cache
         #[arg(long)]
         sweep: bool,
+        /// Save directly from an existing Git workspace without `layr init --from-git`
+        #[arg(long)]
+        workspace: Option<PathBuf>,
     },
     Warm { name: Option<String> },
     /// Single-pass in-place streaming fetch + warm directly into a Git workspace (no `layr init` or local pool writes)
@@ -802,7 +805,9 @@ fn run_cli(cli: Cli) -> Result<i32> {
             LayerCmd::Grant { layer, peer_id } => cmd_vcs::cmd_layer_grant(&ctx, layer, peer_id)?,
         },
         Cmd::Cache { sub } => match sub {
-            CacheCmd::Save { name, sweep } => cmd_collab::cmd_cache_save(&ctx, name, sweep)?,
+            CacheCmd::Save { name, sweep, workspace } => {
+                cmd_collab::cmd_cache_save(&ctx, name, sweep, workspace)?
+            }
             CacheCmd::Warm { name } => cmd_collab::cmd_cache_warm(&ctx, name)?,
             CacheCmd::FetchWarm {
                 name,

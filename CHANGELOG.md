@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.24](https://github.com/ifdotpy/layr/compare/v2.0.23...v2.0.24) (2026-12-06)
+
+### Features
+
+* **cache,cli:** add `layr cache save --workspace <dir>` so CI warm-up jobs build and save in-place inside the exact same Git workspace path as PR jobs (eliminating `layr init --from-git` on warm-up jobs and preserving 100% Cargo incremental fingerprint parity with zero path relocation)
+
 ## [2.0.23](https://github.com/ifdotpy/layr/compare/v2.0.22...v2.0.23) (2026-12-06)
 
 ### Bug Fixes

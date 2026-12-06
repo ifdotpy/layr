@@ -211,6 +211,20 @@ impl CacheManager {
         adapter: &str,
         platform: &PlatformKey,
     ) -> Result<CacheEntryRecord> {
+        Self::save_cache_with_origin(repo, commit_oid, cache_name, src_dir, adapter, platform, None)
+    }
+
+    /// Ingest `src_dir` as a content-addressed cache tree with an optional explicit
+    /// `origin_root` (used by in-place `layr cache save --workspace <dir>`).
+    pub fn save_cache_with_origin(
+        repo: &Repo,
+        commit_oid: &str,
+        cache_name: &str,
+        src_dir: &Path,
+        adapter: &str,
+        platform: &PlatformKey,
+        explicit_origin_root: Option<&Path>,
+    ) -> Result<CacheEntryRecord> {
         let real_src = fs::canonicalize(src_dir)
             .with_context(|| format!("cache source directory not found: {}", src_dir.display()))?;
         if !real_src.is_dir() {
@@ -219,7 +233,13 @@ impl CacheManager {
 
         // Determine origin root BEFORE ingesting (so Cargo/Node/Ninja adapters know where
         // the build originated without modifying `src_dir`).
-        let origin_root = infer_origin_root(repo, src_dir, &real_src)?;
+        let origin_root = match explicit_origin_root {
+            Some(root) => {
+                let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+                Some(canon.to_string_lossy().to_string())
+            }
+            None => infer_origin_root(repo, src_dir, &real_src)?,
+        };
         let baseline_mtime = compute_max_mtime(&real_src).unwrap_or_else(now_unix);
         let lockfile_hash = match adapter.to_ascii_lowercase().as_str() {
             "npm" | "pnpm" | "yarn" | "bun" | "node" => match origin_root.as_deref() {
