@@ -1,5 +1,6 @@
 mod cmd_collab;
 mod cmd_net;
+mod cmd_node;
 mod cmd_release;
 mod cmd_vcs;
 mod context;
@@ -270,6 +271,31 @@ enum Cmd {
         #[command(subcommand)]
         sub: PeerCmd,
     },
+    /// Cluster node CoW mount daemon (`layr-node-daemon`, EROFS + NBD + overlayfs / PGDATA CoW)
+    Node {
+        #[command(subcommand)]
+        sub: NodeCmd,
+    },
+    /// Zero-Docker OCI image composer (`layr image compose` -> 64 KiB EROFS CAS + 2 KiB OCI manifest)
+    Image {
+        #[command(subcommand)]
+        sub: ImageCmd,
+    },
+    /// `containerd` v2 proxy snapshotter (`layr snapshotter serve`) for lazy-paged EROFS images
+    Snapshotter {
+        #[command(subcommand)]
+        sub: SnapshotterCmd,
+    },
+    /// Sound VFS memoization (`layr memo run` with `ENOENT` + Ed25519 attestation)
+    Memo {
+        #[command(subcommand)]
+        sub: MemoCmd,
+    },
+    /// Instant crash-state snapshots (`layr debug freeze` / `restore`)
+    Debug {
+        #[command(subcommand)]
+        sub: DebugCmd,
+    },
     /// Symmetric remote mesh (`peer://`, `layr://`, `s3://`, `git://`)
     Remote {
         #[command(subcommand)]
@@ -518,6 +544,19 @@ enum CacheCmd {
         /// Save directly from an existing Git workspace without `layr init --from-git`
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Also publish a chunked EROFS v1 image (`<name>-erofs`) for instant `<100ms` NodeDaemon mounts
+        #[arg(long)]
+        erofs: bool,
+        /// Publish ONLY the chunked EROFS v1 image (`<name>-erofs`), skipping per-file cache tree save
+        #[arg(long)]
+        erofs_only: bool,
+    },
+    /// Chunk a raw ext4 disk image (e.g. warm PGDATA) into 64 KiB BLAKE3 CAS chunks for instant CoW mounts
+    SaveExt4 {
+        name: String,
+        image_path: PathBuf,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
     },
     Warm { name: Option<String> },
     /// Single-pass in-place streaming fetch + warm directly into a Git workspace (no `layr init` or local pool writes)
@@ -601,6 +640,183 @@ enum QueueCmd {
         /// Optional LAN peers to distribute speculative check runs across
         #[arg(long = "peers", value_delimiter = ',')]
         peers: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum NodeCmd {
+    /// Run the per-node Unix-socket CoW mount daemon (`EROFS + NBD + overlayfs` / `ext4 CoW`)
+    Serve {
+        #[arg(long, default_value = "/run/layr/api.sock")]
+        socket: PathBuf,
+        #[arg(long, default_value = "/mnt/k8s-disks/0/layr")]
+        data_root: PathBuf,
+        #[arg(long, default_value = "/run/layr/mounts")]
+        mount_root: PathBuf,
+        #[arg(long)]
+        peer: Option<String>,
+        #[arg(long)]
+        s3: Option<String>,
+        #[arg(long, default_value_t = 512)]
+        mem_cache_mb: usize,
+        #[arg(long, default_value_t = 1001)]
+        uid: u16,
+        #[arg(long, default_value_t = 1001)]
+        gid: u16,
+    },
+    /// Mount a chunked EROFS or writable block-CoW ext4 tree into a pod via `layr-node-daemon`
+    Mount {
+        #[arg(long, default_value = "/run/layr/api.sock")]
+        socket: PathBuf,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long, default_value = "target-erofs")]
+        cache_name: String,
+        #[arg(long, default_value = "target")]
+        target_path: String,
+        #[arg(long)]
+        pod_id: String,
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long)]
+        s3: Option<String>,
+        #[arg(long)]
+        tree_id: Option<String>,
+        #[arg(long = "extra-lower")]
+        extra_lower: Vec<String>,
+        #[arg(long, default_value = "erofs-overlay")]
+        mode: String,
+        #[arg(long)]
+        skip_git_mtime_sync: bool,
+    },
+    /// Unmount and clean up a pod's CoW mount
+    Unmount {
+        #[arg(long, default_value = "/run/layr/api.sock")]
+        socket: PathBuf,
+        #[arg(long)]
+        pod_id: String,
+    },
+    /// Freeze a pod's dirty CoW upperdir into a 32-byte `state_id` for job handoff or crash debug
+    Freeze {
+        #[arg(long, default_value = "/run/layr/api.sock")]
+        socket: PathBuf,
+        #[arg(long)]
+        pod_id: String,
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long)]
+        push: bool,
+    },
+    /// Query `layr-node-daemon` health, hit rates, and NVMe pool usage
+    Status {
+        #[arg(long, default_value = "/run/layr/api.sock")]
+        socket: PathBuf,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ImageCmd {
+    /// Compose directories or tar layers into chunked EROFS CAS + publish 2 KiB OCI v1.1 manifest
+    Compose {
+        #[arg(long = "layer", required = true)]
+        layers: Vec<PathBuf>,
+        #[arg(long, default_value = "arm64")]
+        arch: String,
+        #[arg(long, default_value = "linux")]
+        os: String,
+        #[arg(long = "entrypoint")]
+        entrypoint: Vec<String>,
+        #[arg(long = "cmd")]
+        cmd: Vec<String>,
+        #[arg(long = "env")]
+        env: Vec<String>,
+        #[arg(long, default_value = "/")]
+        workdir: String,
+        #[arg(long, default_value = "0:0")]
+        user: String,
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long)]
+        s3: Option<String>,
+        #[arg(long)]
+        push_oci: Option<String>,
+        #[arg(long)]
+        oci_token: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SnapshotterCmd {
+    /// Serve `containerd.services.snapshots.v1.Snapshots` gRPC over Unix socket
+    Serve {
+        #[arg(long, default_value = "/run/layr/snapshotter.sock")]
+        socket: PathBuf,
+        #[arg(long, default_value = "/mnt/k8s-disks/0/layr-snapshotter")]
+        root: PathBuf,
+        #[arg(long, default_value = "/run/layr/api.sock")]
+        node_socket: PathBuf,
+        #[arg(long)]
+        peer: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum MemoCmd {
+    /// Execute a command with VFS read/ENOENT/dir tracing and Ed25519 signed memoization
+    Run {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long = "env-key")]
+        env_keys: Vec<String>,
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+        #[arg(long = "input")]
+        extra_inputs: Vec<String>,
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long)]
+        cache_failures: bool,
+        #[arg(long)]
+        no_cache: bool,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum DebugCmd {
+    /// Freeze a failing pod overlay and/or directory into a signed 32-byte `state_id`
+    Freeze {
+        #[arg(long, default_value = "/run/layr/api.sock")]
+        socket: PathBuf,
+        #[arg(long)]
+        pod_id: Option<String>,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        command: Option<String>,
+        #[arg(long)]
+        exit_code: Option<i32>,
+        #[arg(long)]
+        notes: Option<String>,
+        #[arg(long)]
+        remote: Option<String>,
+    },
+    /// Restore a frozen crash snapshot by `state_id` with Ed25519 verification
+    Restore {
+        state_id: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long, default_value = "/run/layr/api.sock")]
+        socket: PathBuf,
+        #[arg(long)]
+        mount: bool,
     },
 }
 
@@ -815,9 +1031,18 @@ fn run_cli(cli: Cli) -> Result<i32> {
             LayerCmd::Grant { layer, peer_id } => cmd_vcs::cmd_layer_grant(&ctx, layer, peer_id)?,
         },
         Cmd::Cache { sub } => match sub {
-            CacheCmd::Save { name, sweep, workspace } => {
-                cmd_collab::cmd_cache_save(&ctx, name, sweep, workspace)?
-            }
+            CacheCmd::Save {
+                name,
+                sweep,
+                workspace,
+                erofs,
+                erofs_only,
+            } => cmd_collab::cmd_cache_save(&ctx, name, sweep, workspace, erofs, erofs_only)?,
+            CacheCmd::SaveExt4 {
+                name,
+                image_path,
+                workspace,
+            } => cmd_node::cmd_cache_save_ext4(&ctx, name, image_path, workspace)?,
             CacheCmd::Warm { name } => cmd_collab::cmd_cache_warm(&ctx, name)?,
             CacheCmd::FetchWarm {
                 name,
@@ -926,6 +1151,137 @@ fn run_cli(cli: Cli) -> Result<i32> {
         Cmd::Protect { ref_name, checks, require_review } => {
             cmd_collab::cmd_protect(&ctx, ref_name, checks, require_review)?
         }
+        Cmd::Node { sub } => match sub {
+            NodeCmd::Serve {
+                socket,
+                data_root,
+                mount_root,
+                peer,
+                s3,
+                mem_cache_mb,
+                uid,
+                gid,
+            } => cmd_node::cmd_node_serve(
+                &ctx,
+                socket,
+                data_root,
+                mount_root,
+                peer,
+                s3,
+                mem_cache_mb,
+                uid,
+                gid,
+            )?,
+            NodeCmd::Mount {
+                socket,
+                workspace,
+                cache_name,
+                target_path,
+                pod_id,
+                remote,
+                s3,
+                tree_id,
+                extra_lower,
+                mode,
+                skip_git_mtime_sync,
+            } => cmd_node::cmd_node_mount(
+                &ctx,
+                socket,
+                workspace,
+                cache_name,
+                target_path,
+                pod_id,
+                remote,
+                s3,
+                tree_id,
+                extra_lower,
+                mode,
+                skip_git_mtime_sync,
+            )?,
+            NodeCmd::Unmount { socket, pod_id } => cmd_node::cmd_node_unmount(&ctx, socket, pod_id)?,
+            NodeCmd::Freeze {
+                socket,
+                pod_id,
+                remote,
+                push,
+            } => cmd_node::cmd_node_freeze(&ctx, socket, pod_id, remote, push)?,
+            NodeCmd::Status { socket } => cmd_node::cmd_node_status(&ctx, socket)?,
+        },
+        Cmd::Image { sub } => match sub {
+            ImageCmd::Compose {
+                layers,
+                arch,
+                os,
+                entrypoint,
+                cmd,
+                env,
+                workdir,
+                user,
+                remote,
+                s3,
+                push_oci,
+                oci_token,
+            } => cmd_node::cmd_image_compose(
+                &ctx, layers, arch, os, entrypoint, cmd, env, workdir, user, remote, s3, push_oci,
+                oci_token,
+            )?,
+        },
+        Cmd::Snapshotter { sub } => match sub {
+            SnapshotterCmd::Serve {
+                socket,
+                root,
+                node_socket,
+                peer,
+            } => cmd_node::cmd_snapshotter_serve(socket, root, node_socket, peer)?,
+        },
+        Cmd::Memo { sub } => match sub {
+            MemoCmd::Run {
+                name,
+                workspace,
+                env_keys,
+                exclude,
+                extra_inputs,
+                remote,
+                cache_failures,
+                no_cache,
+                command,
+            } => {
+                let code = cmd_node::cmd_memo_run(
+                    &ctx,
+                    name,
+                    workspace,
+                    env_keys,
+                    exclude,
+                    extra_inputs,
+                    remote,
+                    cache_failures,
+                    no_cache,
+                    command,
+                )?;
+                return Ok(code);
+            }
+        },
+        Cmd::Debug { sub } => match sub {
+            DebugCmd::Freeze {
+                socket,
+                pod_id,
+                dir,
+                workspace,
+                command,
+                exit_code,
+                notes,
+                remote,
+            } => cmd_node::cmd_debug_freeze(
+                &ctx, socket, pod_id, dir, workspace, command, exit_code, notes, remote,
+            )?,
+            DebugCmd::Restore {
+                state_id,
+                out,
+                remote,
+                socket,
+                mount,
+            } => cmd_node::cmd_debug_restore(&ctx, state_id, out, remote, socket, mount)?,
+        },
         Cmd::Peer { sub } => match sub {
             PeerCmd::Id => cmd_net::cmd_peer_id(&ctx)?,
             PeerCmd::Serve {

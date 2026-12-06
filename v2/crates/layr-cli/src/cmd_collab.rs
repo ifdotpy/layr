@@ -648,6 +648,8 @@ pub fn cmd_cache_save(
     name: Option<String>,
     sweep: bool,
     workspace: Option<PathBuf>,
+    erofs: bool,
+    erofs_only: bool,
 ) -> Result<()> {
     let (repo, root, head, explicit_origin) = if let Some(ws) = workspace {
         let root = fs::canonicalize(&ws)
@@ -723,22 +725,38 @@ pub fn cmd_cache_save(
                     srep.freed_bytes as f64 / (1024.0 * 1024.0)
                 );
             }
-            let plat = PlatformKey::for_adapter(&decl.adapter);
-            let entry = CacheManager::save_cache_with_origin(
-                &repo,
-                &head,
-                cname,
-                &dir,
-                &decl.adapter,
-                &plat,
-                explicit_origin.as_deref(),
-            )?;
-            println!(
-                "Saved cache '{cname}' for {} ({} bytes, tree {})",
-                short_oid(&head),
-                entry.bytes,
-                short_oid(&entry.tree_id.to_hex())
-            );
+            if !erofs_only {
+                let plat = PlatformKey::for_adapter(&decl.adapter);
+                let entry = CacheManager::save_cache_with_origin(
+                    &repo,
+                    &head,
+                    cname,
+                    &dir,
+                    &decl.adapter,
+                    &plat,
+                    explicit_origin.as_deref(),
+                )?;
+                println!(
+                    "Saved cache '{cname}' for {} ({} bytes, tree {})",
+                    short_oid(&head),
+                    entry.bytes,
+                    short_oid(&entry.tree_id.to_hex())
+                );
+            }
+            if erofs || erofs_only {
+                let erofs_name = format!("{cname}-erofs");
+                crate::cmd_node::save_erofs_cache_entry(
+                    &repo,
+                    &head,
+                    &erofs_name,
+                    &dir,
+                    &decl.adapter,
+                    explicit_origin
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().to_string()),
+                    None,
+                )?;
+            }
             saved += 1;
         }
     }

@@ -213,6 +213,29 @@ impl ObjectPool {
         self.put_blob_inner(ciphertext, true)
     }
 
+    /// Store a single unchunked raw blob frame (`RAW1`) — used by chunked EROFS / block stores
+    /// that manage fixed-size content-addressed chunks (e.g. 64 KiB / 256 KiB) directly.
+    pub fn put_raw_chunk(&self, data: &[u8]) -> Result<ObjectId> {
+        self.put_raw_frame(b"RAW1", data, false)
+    }
+
+    /// Store a `CHK1` `ChunkManifest` referencing pre-stored chunk `ObjectId`s.
+    /// Automatically participates in `collect_blob_closure`, peer sync, S3 push, and GC.
+    pub fn put_chunked_manifest(&self, total_len: u64, chunks: Vec<ObjectId>) -> Result<ObjectId> {
+        let manifest = ChunkManifest { total_len, chunks };
+        let mbytes = serde_json::to_vec(&manifest)?;
+        self.put_raw_frame(b"CHK1", &mbytes, false)
+    }
+
+    /// Decode a `CHK1` `ChunkManifest` directly without reassembling all chunks into memory.
+    pub fn get_chunk_manifest(&self, id: &ObjectId) -> Result<ChunkManifest> {
+        let frame = self.get_blob_raw_frame(id)?;
+        match decode_and_verify_blob_frame(id, &frame)? {
+            DecodedBlobFrame::Chunked(m) => Ok(m),
+            DecodedBlobFrame::Raw(_) => bail!("object {id} is RAW1, expected CHK1 chunk manifest"),
+        }
+    }
+
     fn put_blob_inner(&self, data: &[u8], private: bool) -> Result<ObjectId> {
         if !private && data.len() > CHUNK_THRESHOLD {
             let mut chunks = Vec::new();

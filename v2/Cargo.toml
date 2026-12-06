@@ -10,6 +10,7 @@ members = [
   "crates/layr-net",
   "crates/layr-collab",
   "crates/layr-run",
+  "crates/layr-node",
   "crates/layr-cli",
 ]
 resolver = "2"
@@ -28,6 +29,7 @@ layr-cache = { path = "crates/layr-cache" }
 layr-net = { path = "crates/layr-net" }
 layr-collab = { path = "crates/layr-collab" }
 layr-run = { path = "crates/layr-run" }
+layr-node = { path = "crates/layr-node" }
 
 anyhow = "1"
 base64 = "0.22"

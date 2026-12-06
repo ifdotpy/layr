@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.1.0](https://github.com/ifdotpy/layr/compare/v2.0.27...v2.1.0) (2026-12-06)
+
+### Features
+
+* **node (Phase 1):** add `layr-node` crate and `layr node serve|mount|unmount|freeze|status`, `layr cache save --erofs|--erofs-only`, and `layr cache save-ext4` for instant `<100ms` lazy-paged `EROFS + NBD + overlayfs` mounts (shared RO kernel page cache across pods with uniform superblock `build_time`), writable 64 KiB block-CoW `ext4` mounts (`PGDATA` / datasets), and 32-byte `freeze` job handoffs
+* **image & snapshotter (Phase 2):** add zero-Docker `layr image compose` (compiles layers directly into 64 KiB chunked EROFS CAS + pushes 2 KiB OCI v1.1 manifest with `containerd.io/snapshot/layr.*` annotations) and pure-Rust gRPC `layr snapshotter serve` (`containerd.services.snapshots.v1.Snapshots` proxy snapshotter)
+* **memo & debug (Phase 3):** add `layr memo run` (sound VFS memoization with Linux unprivileged `SECCOMP_RET_TRACE` + `ptrace` read/`ENOENT`/dir tracing + Ed25519 cryptographic attestation stored on `layr-peer`) and `layr debug freeze|restore` for instant signed crash-state snapshots
+
 ## [2.0.26](https://github.com/ifdotpy/layr/compare/v2.0.25...v2.0.26) (2026-12-06)
 
 ### Bug Fixes

@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "layr-cli"
-version = "2.0.27"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1084,6 +1084,7 @@ dependencies = [
  "layr-collab",
  "layr-core",
  "layr-net",
+ "layr-node",
  "layr-objects",
  "layr-run",
  "layr-vfs-core",
@@ -1161,6 +1162,33 @@ dependencies = [
  "rayon",
  "reqwest",
  "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
+name = "layr-node"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "blake3",
+ "bytes",
+ "flate2",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "layr-cache",
+ "layr-core",
+ "layr-net",
+ "layr-objects",
+ "libc",
+ "rayon",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
