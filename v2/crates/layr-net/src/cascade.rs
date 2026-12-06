@@ -4,7 +4,7 @@
 use crate::protocol::{net_runtime, validate_raw_blob_frame, PeerClient};
 use crate::remote::{effective_remotes, RemoteTransport, S3Store};
 use anyhow::Result;
-use layr_cache::ActionCacheRemote;
+use layr_cache::{ActionCacheRemote, RemoteActionGet};
 use layr_core::{CacheSyncPolicy, GlobalConfig, LocalPeerConfig, RemotePolicyConfig, Repo};
 use layr_objects::{GitOid, ObjectId, ObjectPool, ReadThroughFetcher};
 use std::collections::{HashMap, HashSet};
@@ -442,11 +442,13 @@ struct ActionPeerEndpoint {
 /// Priority-ordered Layr peer client for `layr-cc` (`ActionCacheRemote`).
 ///
 /// Uses a short cross-process offline backoff file under `<home>/peer_backoff/` so parallel
-/// `ninja`/`make` `layr-cc` invocations skip unreachable peers immediately without stalling.
+/// `ninja`/`make` `layr-cc` invocations skip unreachable peers immediately without stalling,
+/// while emitting a visible degraded-mode diagnostic to stderr on every backoff window entry.
 #[derive(Clone, Debug)]
 pub struct PeerActionCache {
     project: String,
     peers: Vec<ActionPeerEndpoint>,
+    last_degraded: Arc<Mutex<Option<String>>>,
 }
 
 impl PeerActionCache {
@@ -500,6 +502,7 @@ impl PeerActionCache {
         Ok(Some(Self {
             project: repo.project.clone(),
             peers,
+            last_degraded: Arc::new(Mutex::new(None)),
         }))
     }
 
@@ -508,6 +511,11 @@ impl PeerActionCache {
             .iter()
             .map(|p| (p.name.clone(), p.priority))
             .collect()
+    }
+
+    /// Return the most recent degraded-mode diagnostic emitted by this instance (for diagnostics/tests).
+    pub fn last_degraded_notice(&self) -> Option<String> {
+        self.last_degraded.lock().ok().and_then(|g| g.clone())
     }
 
     fn is_in_backoff(path: &Path) -> bool {
@@ -524,15 +532,45 @@ impl PeerActionCache {
         now < until
     }
 
-    fn mark_backoff(path: &Path) {
-        if let Some(parent) = path.parent() {
+    fn mark_backoff(&self, ep: &ActionPeerEndpoint, op: &str, err: &anyhow::Error) {
+        let was_active = Self::is_in_backoff(&ep.backoff_file);
+        if let Some(parent) = ep.backoff_file.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let _ = std::fs::write(path, (now + ACTION_PEER_BACKOFF_SECS).to_string());
+        let until_str = (now + ACTION_PEER_BACKOFF_SECS).to_string();
+        let tmp = ep
+            .backoff_file
+            .with_extension(format!("tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, &until_str).is_ok() {
+            let _ = std::fs::rename(&tmp, &ep.backoff_file);
+        } else {
+            let _ = std::fs::write(&ep.backoff_file, &until_str);
+        }
+        if !was_active {
+            let summary = err
+                .to_string()
+                .lines()
+                .next()
+                .unwrap_or("unreachable")
+                .trim()
+                .to_string();
+            let notice = format!(
+                "layr-cc: peer_degraded peer={} url={} op={} backoff_secs={} reason={} (falling back to local cache)",
+                ep.name,
+                ep.client.base_url(),
+                op,
+                ACTION_PEER_BACKOFF_SECS,
+                summary,
+            );
+            eprintln!("{notice}");
+            if let Ok(mut g) = self.last_degraded.lock() {
+                *g = Some(notice);
+            }
+        }
     }
 
     fn clear_backoff(path: &Path) {
@@ -543,30 +581,39 @@ impl PeerActionCache {
 }
 
 impl ActionCacheRemote for PeerActionCache {
-    fn get_action(&self, key: &str) -> Option<(ObjectId, Vec<u8>)> {
+    fn get_action(&self, key: &str) -> RemoteActionGet {
+        let mut saw_error = false;
         for ep in &self.peers {
             if Self::is_in_backoff(&ep.backoff_file) {
+                saw_error = true;
                 continue;
             }
             match ep.client.get_action_blocking(&self.project, key) {
-                Ok(Some(hit)) => {
+                Ok(Some((oid, bytes))) => {
                     Self::clear_backoff(&ep.backoff_file);
-                    return Some(hit);
+                    return RemoteActionGet::Hit(oid, bytes);
                 }
                 Ok(None) => {
                     Self::clear_backoff(&ep.backoff_file);
                 }
-                Err(_) => {
-                    Self::mark_backoff(&ep.backoff_file);
+                Err(err) => {
+                    saw_error = true;
+                    self.mark_backoff(ep, "get", &err);
                 }
             }
         }
-        None
+        if saw_error {
+            RemoteActionGet::Error
+        } else {
+            RemoteActionGet::Miss
+        }
     }
 
-    fn put_action(&self, key: &str, object_id: &ObjectId, payload: &[u8]) {
+    fn put_action(&self, key: &str, object_id: &ObjectId, payload: &[u8]) -> bool {
+        let mut all_ok = true;
         for ep in &self.peers {
             if Self::is_in_backoff(&ep.backoff_file) {
+                all_ok = false;
                 continue;
             }
             match ep
@@ -574,8 +621,12 @@ impl ActionCacheRemote for PeerActionCache {
                 .put_action_blocking(&self.project, key, object_id, payload)
             {
                 Ok(()) => Self::clear_backoff(&ep.backoff_file),
-                Err(_) => Self::mark_backoff(&ep.backoff_file),
+                Err(err) => {
+                    all_ok = false;
+                    self.mark_backoff(ep, "put", &err);
+                }
             }
         }
+        all_ok
     }
 }

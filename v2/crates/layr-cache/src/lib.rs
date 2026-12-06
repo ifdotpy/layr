@@ -12,7 +12,9 @@ pub mod adapters;
 pub mod retest;
 pub mod store;
 
-pub use action_cache::{ActionCache, ActionCacheRemote, ActionCacheStats, ActionExecOutcome};
+pub use action_cache::{
+    ActionCache, ActionCacheRemote, ActionCacheStats, ActionExecOutcome, RemoteActionGet,
+};
 pub use adapters::{
     adapter_for_name, clamp_baseline_mtime, CacheAdapter, CacheOriginMeta, CargoAdapter,
     NinjaAdapter, NodeAdapter, NoopAdapter, RelocateContext, RelocateReport, SweepReport,

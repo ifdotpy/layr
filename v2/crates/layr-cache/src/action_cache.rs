@@ -33,16 +33,26 @@ const STATS_FILE_NAME: &str = "action_cache_stats.json";
 const COMPILER_DIGESTS_FILE_NAME: &str = "compiler_digests.json";
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Outcome of a remote peer action-cache lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteActionGet {
+    Hit(ObjectId, Vec<u8>),
+    Miss,
+    Error,
+}
+
 /// Optional remote backend for `layr-cc` action cache read-through / write-through over Layr peers.
 ///
-/// Implementations must be fail-open: network errors or offline peers return `None` / no-op so
-/// compiler invocations never fail because of remote availability.
+/// Implementations must be fail-open: network errors or offline peers return `RemoteActionGet::Error`
+/// / `false` (and emit a visible degraded-mode diagnostic) so compiler invocations never fail while
+/// still surfacing peer degradation loudly.
 pub trait ActionCacheRemote: Send + Sync {
-    /// Look up `key` on configured peer remote(s), returning `(object_id, artifact_payload)` on hit.
-    fn get_action(&self, key: &str) -> Option<(ObjectId, Vec<u8>)>;
+    /// Look up `key` on configured peer remote(s), returning `Hit`, `Miss`, or `Error`.
+    fn get_action(&self, key: &str) -> RemoteActionGet;
 
     /// Publish `(object_id, artifact_payload)` for `key` to writable peer remote(s).
-    fn put_action(&self, key: &str, object_id: &ObjectId, payload: &[u8]);
+    /// Returns `true` when all attempted peers succeeded, `false` if any peer failed or is in backoff.
+    fn put_action(&self, key: &str, object_id: &ObjectId, payload: &[u8]) -> bool;
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -50,6 +60,8 @@ struct PersistedCounters {
     hits: u64,
     #[serde(default)]
     remote_hits: u64,
+    #[serde(default)]
+    remote_errors: u64,
     misses: u64,
     passthroughs: u64,
 }
@@ -59,6 +71,8 @@ pub struct ActionCacheStats {
     pub hits: u64,
     #[serde(default)]
     pub remote_hits: u64,
+    #[serde(default)]
+    pub remote_errors: u64,
     pub misses: u64,
     pub passthroughs: u64,
     pub stored_entries: usize,
@@ -220,37 +234,44 @@ impl ActionCache {
             }
         }
 
-        // 1b. Local L1 miss -> check configured Layr peer remote(s) read-through (fail-open).
+        // 1b. Local L1 miss -> check configured Layr peer remote(s) read-through (fail-open with loud diagnostic).
         if let Some(rem) = remote {
-            if let Some((expected_oid, raw)) = rem.get_action(&key) {
-                if let Ok(obj_bytes) = decode_artifact(&raw) {
-                    if let Ok(stored_oid) = pool.put_blob(&raw) {
-                        if stored_oid == expected_oid {
-                            write_output_file_atomic(&parsed.output_file, &obj_bytes)?;
-                            if let (Some(dep_dest), Some(dep_tmp)) =
-                                (&parsed.dep_file, dep_tmp_guard.take())
-                            {
-                                commit_temp_file(&dep_tmp, dep_dest)?;
+            match rem.get_action(&key) {
+                RemoteActionGet::Hit(expected_oid, raw) => {
+                    if let Ok(obj_bytes) = decode_artifact(&raw) {
+                        if let Ok(stored_oid) = pool.put_blob(&raw) {
+                            if stored_oid == expected_oid {
+                                write_output_file_atomic(&parsed.output_file, &obj_bytes)?;
+                                if let (Some(dep_dest), Some(dep_tmp)) =
+                                    (&parsed.dep_file, dep_tmp_guard.take())
+                                {
+                                    commit_temp_file(&dep_tmp, dep_dest)?;
+                                }
+                                let now = now_unix();
+                                let stored_len = raw.len() as i64;
+                                let _ = db.write(|tx| {
+                                    tx.execute(
+                                        "INSERT INTO action_cache(key, object_id, bytes, created_at, last_used_at)
+                                         VALUES(?1, ?2, ?3, ?4, ?5)
+                                         ON CONFLICT(key) DO UPDATE SET
+                                            object_id = excluded.object_id,
+                                            bytes = excluded.bytes,
+                                            last_used_at = excluded.last_used_at",
+                                        params![&key, stored_oid.to_hex(), stored_len, now, now],
+                                    )?;
+                                    Ok(())
+                                });
+                                let _ = bump_counter(db, CounterKind::RemoteHit);
+                                return Ok(ActionExecOutcome::Hit { key, object_id: stored_oid });
                             }
-                            let now = now_unix();
-                            let stored_len = raw.len() as i64;
-                            let _ = db.write(|tx| {
-                                tx.execute(
-                                    "INSERT INTO action_cache(key, object_id, bytes, created_at, last_used_at)
-                                     VALUES(?1, ?2, ?3, ?4, ?5)
-                                     ON CONFLICT(key) DO UPDATE SET
-                                        object_id = excluded.object_id,
-                                        bytes = excluded.bytes,
-                                        last_used_at = excluded.last_used_at",
-                                    params![&key, stored_oid.to_hex(), stored_len, now, now],
-                                )?;
-                                Ok(())
-                            });
-                            let _ = bump_counter(db, CounterKind::RemoteHit);
-                            return Ok(ActionExecOutcome::Hit { key, object_id: stored_oid });
                         }
                     }
+                    let _ = bump_counter(db, CounterKind::RemoteError);
                 }
+                RemoteActionGet::Error => {
+                    let _ = bump_counter(db, CounterKind::RemoteError);
+                }
+                RemoteActionGet::Miss => {}
             }
         }
 
@@ -290,9 +311,11 @@ impl ActionCache {
             Ok(())
         })?;
 
-        // 4. Write-through to configured writable Layr peer(s) (fail-open).
+        // 4. Write-through to configured writable Layr peer(s) (fail-open with loud diagnostic).
         if let Some(rem) = remote {
-            rem.put_action(&key, &oid, &payload);
+            if !rem.put_action(&key, &oid, &payload) {
+                let _ = bump_counter(db, CounterKind::RemoteError);
+            }
         }
 
         Ok(ActionExecOutcome::Miss { key, object_id: oid, exit_code: 0 })
@@ -315,6 +338,7 @@ impl ActionCache {
         Ok(ActionCacheStats {
             hits: counters.hits,
             remote_hits: counters.remote_hits,
+            remote_errors: counters.remote_errors,
             misses: counters.misses,
             passthroughs: counters.passthroughs,
             stored_entries,
@@ -877,6 +901,7 @@ fn decode_artifact(raw: &[u8]) -> Result<Vec<u8>> {
 enum CounterKind {
     Hit,
     RemoteHit,
+    RemoteError,
     Miss,
     Passthrough,
 }
@@ -924,6 +949,7 @@ fn bump_counter(db: &ProjectDb, kind: CounterKind) -> Result<()> {
             c.hits += 1;
             c.remote_hits += 1;
         }
+        CounterKind::RemoteError => c.remote_errors += 1,
         CounterKind::Miss => c.misses += 1,
         CounterKind::Passthrough => c.passthroughs += 1,
     }

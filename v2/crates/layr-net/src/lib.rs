@@ -1795,32 +1795,65 @@ mod tests {
         assert_eq!(b_stats.remote_hits, 1);
         assert_eq!(b_stats.misses, 0);
 
-        // 3. Shut down server -> Peer B compiles new source -> fail-open succeeds locally and writes backoff!
+        // 3. Unreachable peer -> Peer C compiles locally (fail-open), emits visible degraded-mode
+        // diagnostic, and increments remote_errors!
         server.shutdown();
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let home_c = tmp_dir("action-peer-c");
+        let repo_c = Repo::init(&home_c, "proj").unwrap();
+        let mut gcfg_c = GlobalConfig::load_or_init(&home_c).unwrap();
+        gcfg_c.remotes.insert(
+            "wsl".into(),
+            RemotePolicyConfig {
+                url: format!("peer://{closed_addr}"),
+                priority: 10,
+                caches: CacheSyncPolicy::OnDemand,
+                layers: vec!["main".into()],
+                peer_id: Some(repo_srv.global_cfg.peer.id.clone()),
+                auth_token: None,
+            },
+        );
+        gcfg_c.save(&home_c).unwrap();
+        let rem_c = PeerActionCache::from_repo(&repo_c).unwrap().unwrap();
+
         let src2 = work.join("hello2.c");
         fs::write(&src2, b"int add_three(int x) { return x + 3; }\n").unwrap();
-        let out_b2 = work.join("b2.o");
-        let args_b2 = vec![
+        let out_c2 = work.join("c2.o");
+        let args_c2 = vec![
             cc,
             "-fdebug-compilation-dir=.".into(),
             "-c".into(),
             src2.to_string_lossy().to_string(),
             "-o".into(),
-            out_b2.to_string_lossy().to_string(),
+            out_c2.to_string_lossy().to_string(),
         ];
-        let res_b2 = ActionCache::exec_compiler_detailed_with_remote(
-            &repo_b.pool,
-            &repo_b.db,
-            &args_b2,
-            Some(&rem_b as &dyn ActionCacheRemote),
+        let res_c2 = ActionCache::exec_compiler_detailed_with_remote(
+            &repo_c.pool,
+            &repo_c.db,
+            &args_c2,
+            Some(&rem_c as &dyn ActionCacheRemote),
         )
         .unwrap();
-        assert!(matches!(res_b2, ActionExecOutcome::Miss { exit_code: 0, .. }));
-        assert!(out_b2.is_file());
+        assert!(matches!(res_c2, ActionExecOutcome::Miss { exit_code: 0, .. }));
+        assert!(out_c2.is_file());
+        let notice = rem_c
+            .last_degraded_notice()
+            .expect("expected visible degraded-mode diagnostic when peer is offline");
+        assert!(notice.contains("layr-cc: peer_degraded peer=wsl "), "{notice}");
+        assert!(notice.contains("falling back to local cache"), "{notice}");
+        let c_stats = ActionCache::stats(&repo_c.db).unwrap();
+        assert!(
+            c_stats.remote_errors >= 1,
+            "expected remote_errors >= 1 after offline peer fallback, got {c_stats:?}"
+        );
 
         let _ = fs::remove_dir_all(&home_srv);
         let _ = fs::remove_dir_all(&home_a);
         let _ = fs::remove_dir_all(&home_b);
+        let _ = fs::remove_dir_all(&home_c);
         let _ = fs::remove_dir_all(&work);
     }
 }
