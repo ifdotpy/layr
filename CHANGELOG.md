@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.1.4](https://github.com/ifdotpy/layr/compare/v2.1.3...v2.1.4) (2026-12-06)
+
+### Bug Fixes
+
+* **memo:** compute tagged blob `ObjectId::hash_tagged(b"blob", ...)` when publishing attestations to `layr peer serve` `/v2/projects/{project}/action/{key}`, fixing cross-pod remote memo hits
+
 ## [2.1.3](https://github.com/ifdotpy/layr/compare/v2.1.1...v2.1.3) (2026-12-06)
 
 ### Bug Fixes

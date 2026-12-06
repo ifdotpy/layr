@@ -263,7 +263,7 @@ pub fn run_memoized(layr_home: &Path, spec: &MemoRunSpec) -> Result<MemoRunRepor
         signature,
     };
     let att_bytes = serde_json::to_vec(&att)?;
-    let att_oid = ObjectId::hash_bytes(&att_bytes);
+    let att_oid = ObjectId::hash_tagged(b"blob", &att_bytes);
     let att_id = att_oid.to_hex();
 
     if att.body.exit_code == 0 || spec.cache_failures {
@@ -529,7 +529,7 @@ fn store_attestation(
         let _ = p.put_action_blocking(project, &att_key, att_oid, att_bytes);
 
         let idx_key = format!("memo-idx:{action_seed}");
-        let idx_oid = ObjectId::hash_bytes(&idx_bytes);
+        let idx_oid = ObjectId::hash_tagged(b"blob", &idx_bytes);
         let _ = p.put_action_blocking(project, &idx_key, &idx_oid, &idx_bytes);
     }
     Ok(())
