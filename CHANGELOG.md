@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.1.5](https://github.com/ifdotpy/layr/compare/v2.1.4...v2.1.5) (2026-12-06)
+
+### Bug Fixes
+
+* **memo:** use `ObjectId::hash_tagged(b"RAW1", ...)` matching `ObjectPool::put_blob` for cross-pod `layr peer serve` `action_cache` attestations
+
 ## [2.1.4](https://github.com/ifdotpy/layr/compare/v2.1.3...v2.1.4) (2026-12-06)
 
 ### Bug Fixes
