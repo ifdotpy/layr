@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.26](https://github.com/ifdotpy/layr/compare/v2.0.25...v2.0.26) (2026-12-06)
+
+### Bug Fixes
+
+* **cache:** raise `CargoAdapter::sweep` live sibling window from 30m to 7 days and preserve units whose `mtime` matches `.layr-cache-meta.json`'s `baseline_mtime`, preventing `--sweep` from ping-pong-evicting untouched cache-hit sibling feature/host-target units between warm runs
+
 ## [2.0.25](https://github.com/ifdotpy/layr/compare/v2.0.24...v2.0.25) (2026-12-06)
 
 ### Bug Fixes

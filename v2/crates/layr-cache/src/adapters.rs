@@ -140,10 +140,13 @@ enum CargoFileKind {
 }
 
 /// Multi-feature / multi-target workspace builds legitimately emit multiple live
-/// `.fingerprint/<crate>-<hash>` units for the same crate within a single build session.
-/// Only evict duplicate units strictly older than this window relative to the newest unit
-/// in their group (and older orphaned `deps/` files relative to the newest live unit).
-const CARGO_SWEEP_LIVE_WINDOW: Duration = Duration::from_secs(1800);
+/// `.fingerprint/<crate>-<hash>` units for the same crate across build targets,
+/// host vs target deps, and feature sets. When a sibling unit gets a 100% Cargo
+/// cache hit, Cargo does NOT update its `mtime` — it remains at the previous warm
+/// cache's `baseline_mtime` while newly-compiled sibling units get `now`.
+/// Use a 7-day stale window (and always preserve units still at `origin_baseline`)
+/// so `sweep` never ping-pong-evicts live cached sibling feature units.
+const CARGO_SWEEP_LIVE_WINDOW: Duration = Duration::from_secs(7 * 86_400);
 
 impl CacheAdapter for CargoAdapter {
     fn name(&self) -> &'static str {
@@ -270,12 +273,17 @@ impl CacheAdapter for CargoAdapter {
         if !cache_dir.is_dir() {
             return Ok(SweepReport::default());
         }
+        let origin_baseline = CacheOriginMeta::load(cache_dir)
+            .ok()
+            .flatten()
+            .filter(|m| m.baseline_mtime > 0)
+            .map(|m| UNIX_EPOCH + Duration::from_secs(m.baseline_mtime as u64));
         let mut report = SweepReport::default();
         let mut profile_dirs = Vec::new();
         find_cargo_profile_dirs(cache_dir, 0, &mut profile_dirs)?;
 
         for profile_dir in profile_dirs {
-            sweep_cargo_profile_dir(&profile_dir, &mut report)?;
+            sweep_cargo_profile_dir(&profile_dir, origin_baseline, &mut report)?;
         }
         Ok(report)
     }
@@ -510,7 +518,11 @@ struct FingerprintUnit {
     mtime: SystemTime,
 }
 
-fn sweep_cargo_profile_dir(profile_dir: &Path, report: &mut SweepReport) -> Result<()> {
+fn sweep_cargo_profile_dir(
+    profile_dir: &Path,
+    origin_baseline: Option<SystemTime>,
+    report: &mut SweepReport,
+) -> Result<()> {
     let fp_root = profile_dir.join(".fingerprint");
     if !fp_root.is_dir() {
         return Ok(());
@@ -587,7 +599,18 @@ fn sweep_cargo_profile_dir(profile_dir: &Path, report: &mut SweepReport) -> Resu
         };
         let group_cutoff = newest.mtime.checked_sub(CARGO_SWEEP_LIVE_WINDOW);
         for (idx, unit) in units.into_iter().enumerate() {
+            let matches_origin_baseline = origin_baseline
+                .map(|base| {
+                    let delta = unit
+                        .mtime
+                        .duration_since(base)
+                        .or_else(|_| base.duration_since(unit.mtime))
+                        .unwrap_or(Duration::MAX);
+                    delta <= Duration::from_secs(2)
+                })
+                .unwrap_or(false);
             let keep = idx == 0
+                || matches_origin_baseline
                 || group_cutoff
                     .map(|cutoff| unit.mtime >= cutoff)
                     .unwrap_or(true);

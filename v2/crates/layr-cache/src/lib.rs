@@ -1191,18 +1191,36 @@ cat "$src" >> "$out"
         fs::create_dir_all(&new_root).unwrap();
 
         let now = std::time::SystemTime::now();
-        let recent = now - Duration::from_secs(60);
-        let stale = now - Duration::from_secs(7200);
+        let prev_warm = now - Duration::from_secs(7200);
+        let restored_baseline = now - Duration::from_secs(14 * 86_400);
+        let stale = now - Duration::from_secs(10 * 86_400);
+        let restored_baseline_secs = restored_baseline
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        fs::create_dir_all(&target).unwrap();
+        CacheOriginMeta {
+            origin_root: Some(old_root.to_string()),
+            adapter: "cargo".to_string(),
+            baseline_mtime: restored_baseline_secs,
+            lockfile_hash: None,
+        }
+        .save(&target)
+        .unwrap();
 
-        // Two live sibling units for highs-sys (different feature hashes in the same build session)
+        // Live sibling units: newest (`now`), cached sibling from 2h ago (`prev_warm`),
+        // untouched baseline-restored sibling (`restored_baseline`), plus genuinely stale 10d-old unit.
         let fp_live_a = target.join("debug/.fingerprint/highs-sys-1111111111111111/run-build-script.json");
         let fp_live_b = target.join("debug/.fingerprint/highs-sys-2222222222222222/run-build-script.json");
+        let fp_live_base = target.join("debug/.fingerprint/highs-sys-4444444444444444/run-build-script.json");
         let fp_stale = target.join("debug/.fingerprint/highs-sys-3333333333333333/run-build-script.json");
         write_file_all(&fp_live_a, b"{}");
         write_file_all(&fp_live_b, b"{}");
+        write_file_all(&fp_live_base, b"{}");
         write_file_all(&fp_stale, b"{}");
         fs::OpenOptions::new().write(true).open(&fp_live_a).unwrap().set_modified(now).unwrap();
-        fs::OpenOptions::new().write(true).open(&fp_live_b).unwrap().set_modified(recent).unwrap();
+        fs::OpenOptions::new().write(true).open(&fp_live_b).unwrap().set_modified(prev_warm).unwrap();
+        fs::OpenOptions::new().write(true).open(&fp_live_base).unwrap().set_modified(restored_baseline).unwrap();
         fs::OpenOptions::new().write(true).open(&fp_stale).unwrap().set_modified(stale).unwrap();
 
         // Matching build dirs: live + stale
@@ -1225,8 +1243,9 @@ cat "$src" >> "$out"
         let sweep = CargoAdapter.sweep(&target).unwrap();
         assert!(sweep.removed_files >= 2);
         assert!(fp_live_a.is_file(), "newest live unit must be kept");
-        assert!(fp_live_b.is_file(), "same-session sibling feature unit must be kept");
-        assert!(!fp_stale.exists(), "2-hour-old stale unit must be evicted");
+        assert!(fp_live_b.is_file(), "2-hour-old cached sibling feature unit must be kept");
+        assert!(fp_live_base.is_file(), "origin_baseline cached sibling unit must be kept");
+        assert!(!fp_stale.exists(), "10-day-old stale unit must be evicted");
         assert!(!build_stale.exists(), "stale matching build dir must be removed with its fingerprint");
 
         // Add a realistic earlier-built `deps/*.rmeta` artifact + `build/*/invoked.timestamp`
