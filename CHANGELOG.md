@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.1.3](https://github.com/ifdotpy/layr/compare/v2.1.1...v2.1.3) (2026-12-06)
+
+### Bug Fixes
+
+* **memo:** add `PTRACE_O_TRACEEXEC` and suppress synthetic post-`execve` `SIGTRAP` in Linux `seccomp-ptrace` VFS tracer so traced child commands run to completion instead of exiting with signal 5 (133)
+
 ## [2.1.1](https://github.com/ifdotpy/layr/compare/v2.1.0...v2.1.1) (2026-12-06)
 
 ### Bug Fixes

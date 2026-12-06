@@ -702,6 +702,7 @@ mod linux_tracer {
     const PTRACE_O_TRACEFORK: libc::c_long = 0x02;
     const PTRACE_O_TRACEVFORK: libc::c_long = 0x04;
     const PTRACE_O_TRACECLONE: libc::c_long = 0x08;
+    const PTRACE_O_TRACEEXEC: libc::c_long = 0x10;
     const PTRACE_O_TRACESECCOMP: libc::c_long = 0x80;
     const PTRACE_EVENT_SECCOMP: i32 = 7;
     const __WALL: libc::c_int = 0x4000_0000;
@@ -956,7 +957,7 @@ mod linux_tracer {
         }
 
         let opts =
-            PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE | PTRACE_O_TRACESECCOMP;
+            PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | PTRACE_O_TRACESECCOMP;
         if unsafe { libc::syscall(libc::SYS_ptrace, PTRACE_SETOPTIONS, pid, 0, opts) } != 0 {
             let err = std::io::Error::last_os_error();
             unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -1012,8 +1013,8 @@ mod linux_tracer {
 
                 if sig == libc::SIGTRAP && event == PTRACE_EVENT_SECCOMP {
                     inspect_seccomp_syscall(wpid, workspace, exclude_prefixes, &mut res);
-                } else if sig == libc::SIGTRAP && event != 0 {
-                    // Fork/vfork/clone event — suppress synthetic SIGTRAP.
+                } else if sig == libc::SIGTRAP {
+                    // Fork/vfork/clone/exec event or post-execve synthetic SIGTRAP — suppress.
                 } else if sig == libc::SIGSTOP && seen_pids.insert(wpid) {
                     // Initial stop of newly cloned child/thread — suppress.
                 } else {
