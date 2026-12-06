@@ -29,9 +29,11 @@ pub use protocol::{
     RemoteRunRequest, RemoteRunResponse, WireCommitRecord, MAX_NETWORK_FRAME_RAW_LEN,
 };
 pub use remote::{
-    lazy_clone_project, resolve_remote_policy, sync_pull, sync_pull_git_layers, sync_push,
+    lazy_clone_project, prune_meta_snapshot_caches, resolve_remote_policy,
+    stream_fetch_and_warm_cache, sync_pull, sync_pull_git_layers, sync_push,
     sync_push_git_layers, sync_push_layers, sync_push_tags, sync_push_with_expect,
-    GitLayerSyncReport, LazyCloneReport, RemoteTransport, S3Store, SyncReport,
+    sync_push_with_options, GitLayerSyncReport, LazyCloneReport, RemoteTransport, S3Store,
+    StreamWarmReport, SyncReport,
 };
 
 #[cfg(test)]
@@ -1318,5 +1320,359 @@ mod tests {
         let _ = fs::remove_dir_all(&home_srv);
         let _ = fs::remove_dir_all(&home_src);
         let _ = fs::remove_dir_all(&home_dst);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn streaming_fetch_warm_in_place_from_peer_relocates_cargo_and_syncs_git_mtimes() {
+        let home_srv = init_named_home("stream-srv", "srv");
+        let home_src = init_named_home("stream-src", "src");
+        let home_cli = init_named_home("stream-cli", "cli");
+        let git_ws = tmp_dir("stream-git-ws");
+
+        // Build a real Git repo with commit M0 (where cache is saved) and PR commit P1 (1 edited file).
+        let run_git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&git_ws)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@layr.local")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@layr.local")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        fs::create_dir_all(git_ws.join("src")).unwrap();
+        fs::write(git_ws.join("src/unchanged.rs"), "pub fn a() -> u32 { 1 }\n").unwrap();
+        fs::write(git_ws.join("src/changed.rs"), "pub fn b() -> u32 { 2 }\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "base main commit"]);
+        let main_oid = String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(&git_ws)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        // Advance git_ws to a PR commit P1 editing only `src/changed.rs`.
+        fs::write(git_ws.join("src/changed.rs"), "pub fn b() -> u32 { 99 }\n").unwrap();
+        run_git(&["add", "src/changed.rs"]);
+        run_git(&["commit", "-q", "-m", "pr edit"]);
+
+        // Start PeerServer and authorize src + cli peers.
+        let srv_db = open_home_peers_db(&home_srv).unwrap();
+        for (h, caps) in [
+            (&home_src, vec!["read".into(), "write".into()]),
+            (&home_cli, vec!["read".into()]),
+        ] {
+            let cfg = GlobalConfig::load_or_init(h).unwrap();
+            register_peer(
+                &srv_db,
+                &PeerRecord {
+                    peer_id: cfg.peer.id,
+                    name: cfg.peer.name,
+                    pub_sign: cfg.peer.sign_public_b64,
+                    pub_box: cfg.peer.box_public_b64,
+                    caps,
+                    added_at: now_unix(),
+                },
+            )
+            .unwrap();
+        }
+        let server = PeerServer::bind(&home_srv, "127.0.0.1:0", None, None)
+            .await
+            .unwrap();
+
+        // Populate a realistic Cargo `target/` cache on home_src keyed to `main_oid`, including:
+        // - `.layr-cache-meta.json` with old_root `/old/ci/build`
+        // - a `.d` dep-info file referencing `/old/ci/build/src/unchanged.rs`
+        // - a >4.5 MiB artifact (exercises CHK1 chunked streaming reassembly!)
+        // - a symlink inside `target/debug/deps`
+        let repo_src = Repo::init(&home_src, "stream-proj").unwrap();
+        let target_fixture = home_src.join("target-fixture");
+        fs::create_dir_all(target_fixture.join("debug/deps")).unwrap();
+        fs::create_dir_all(target_fixture.join("debug/.fingerprint/app-1234")).unwrap();
+        let old_root = "/old/ci/build";
+        let old_baseline = now_unix() - 600;
+        layr_cache::CacheOriginMeta {
+            origin_root: Some(old_root.to_string()),
+            adapter: "cargo".to_string(),
+            baseline_mtime: old_baseline,
+            lockfile_hash: None,
+        }
+        .save(&target_fixture)
+        .unwrap();
+        fs::write(
+            target_fixture.join("debug/deps/app.d"),
+            format!("{old_root}/target/debug/deps/app: {old_root}/src/unchanged.rs\n"),
+        )
+        .unwrap();
+        fs::write(
+            target_fixture.join("debug/.fingerprint/app-1234/invoked.timestamp"),
+            "ts",
+        )
+        .unwrap();
+        let big_payload: Vec<u8> = (0..(4 * 1024 * 1024 + 321_000))
+            .map(|i| ((i * 31) & 0xff) as u8)
+            .collect();
+        fs::write(target_fixture.join("debug/deps/libbig.rlib"), &big_payload).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            "libbig.rlib",
+            target_fixture.join("debug/deps/libbig_alias.rlib"),
+        )
+        .unwrap();
+
+        let (tree_id, total_bytes) = repo_src.pool.ingest_dir_as_cache_tree(&target_fixture).unwrap();
+        let plat = layr_cache::PlatformKey::for_adapter("cargo");
+        repo_src
+            .db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at)
+                     VALUES(?1, 'target', ?2, ?3, ?4, ?5, ?6, ?7, ?6, ?6)",
+                    rusqlite::params![
+                        main_oid,
+                        plat.os,
+                        plat.arch,
+                        plat.toolchain,
+                        tree_id.to_hex(),
+                        old_baseline,
+                        total_bytes as i64
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mut cfg_src = repo_src.load_repo_config().unwrap();
+        cfg_src.remotes.insert(
+            "peer".to_string(),
+            RemotePolicyConfig {
+                url: server.peer_url(),
+                priority: 50,
+                caches: CacheSyncPolicy::Auto,
+                layers: vec!["main".into()],
+                peer_id: None,
+                auth_token: None,
+            },
+        );
+        repo_src.save_repo_config(&cfg_src).unwrap();
+        tokio::task::spawn_blocking(move || sync_push(&repo_src, "peer", Some(true)))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Stream-fetch directly into `git_ws/target` from fresh `home_cli` (no `layr init`!).
+        let peer_url = server.peer_url();
+        let home_cli_cl = home_cli.clone();
+        let git_ws_cl = git_ws.clone();
+        let rep = tokio::task::spawn_blocking(move || {
+            stream_fetch_and_warm_cache(
+                &home_cli_cl,
+                "stream-proj",
+                &peer_url,
+                None,
+                &git_ws_cl,
+                "target",
+                "target",
+                "cargo",
+                false,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(rep.warm_hit, "expected warm hit on ancestor main_oid");
+        assert!(!rep.exact_hit, "PR commit P1 should be an ancestor hit, not exact");
+        assert!(!rep.cold_fallback);
+        assert_eq!(rep.inherited_from.as_deref(), Some(main_oid.as_str()));
+
+        // Verify ZERO blobs were written to local ObjectPool!
+        let local_blobs_dir = home_cli.join("objects/blobs");
+        assert!(
+            !local_blobs_dir.exists() || fs::read_dir(&local_blobs_dir).unwrap().next().is_none(),
+            "streaming fetch-warm must not populate local ObjectPool"
+        );
+
+        // Verify >4 MiB chunked blob reassembled identically + symlink preserved.
+        let got_big = fs::read(git_ws.join("target/debug/deps/libbig.rlib")).unwrap();
+        assert_eq!(got_big.len(), big_payload.len());
+        assert_eq!(got_big, big_payload);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read_link(git_ws.join("target/debug/deps/libbig_alias.rlib"))
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "libbig.rlib"
+        );
+
+        // Verify Cargo `.d` path relocation rewrote `/old/ci/build` -> canonical `git_ws`.
+        let canon_ws = fs::canonicalize(&git_ws).unwrap();
+        let dep_text = fs::read_to_string(git_ws.join("target/debug/deps/app.d")).unwrap();
+        assert!(
+            dep_text.contains(&canon_ws.to_string_lossy().to_string()),
+            "expected relocated dep-info path, got: {dep_text}"
+        );
+        assert!(!dep_text.contains(old_root));
+
+        // Verify Git-native mtime sync: unchanged.rs <= baseline, changed.rs > baseline!
+        let meta = layr_cache::CacheOriginMeta::load(&git_ws.join("target"))
+            .unwrap()
+            .unwrap();
+        let unchanged_mtime = fs::metadata(git_ws.join("src/unchanged.rs"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let changed_mtime = fs::metadata(git_ws.join("src/changed.rs"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!(
+            unchanged_mtime <= meta.baseline_mtime,
+            "unchanged file mtime ({unchanged_mtime}) should be <= baseline ({})",
+            meta.baseline_mtime
+        );
+        assert!(
+            changed_mtime > meta.baseline_mtime,
+            "changed file mtime ({changed_mtime}) should be > baseline ({})",
+            meta.baseline_mtime
+        );
+
+        server.shutdown();
+        let _ = fs::remove_dir_all(&home_srv);
+        let _ = fs::remove_dir_all(&home_src);
+        let _ = fs::remove_dir_all(&home_cli);
+        let _ = fs::remove_dir_all(&git_ws);
+    }
+
+    #[test]
+    fn prune_meta_snapshot_caches_keeps_newest_n_per_platform_bucket() {
+        let mut snap = ProjectMetaSnapshot {
+            project: "p".into(),
+            layers: vec![],
+            refs: vec![],
+            commits: vec![
+                WireCommitRecord {
+                    oid: "c1".into(),
+                    layer: "main".into(),
+                    change_id: "ch1".into(),
+                    parents: vec![],
+                    tree_id: "t1".into(),
+                    on_base: None,
+                    author: "a".into(),
+                    message_blob_b64: "".into(),
+                    has_conflicts: false,
+                    timestamp: 100,
+                    raw_git_b64: None,
+                },
+                WireCommitRecord {
+                    oid: "c2".into(),
+                    layer: "main".into(),
+                    change_id: "ch2".into(),
+                    parents: vec!["c1".into()],
+                    tree_id: "t2".into(),
+                    on_base: None,
+                    author: "a".into(),
+                    message_blob_b64: "".into(),
+                    has_conflicts: false,
+                    timestamp: 200,
+                    raw_git_b64: None,
+                },
+                WireCommitRecord {
+                    oid: "c3".into(),
+                    layer: "main".into(),
+                    change_id: "ch3".into(),
+                    parents: vec!["c2".into()],
+                    tree_id: "t3".into(),
+                    on_base: None,
+                    author: "a".into(),
+                    message_blob_b64: "".into(),
+                    has_conflicts: false,
+                    timestamp: 300,
+                    raw_git_b64: None,
+                },
+            ],
+            cache_entries: vec![
+                CacheEntryRecord {
+                    commit_oid: "c1".into(),
+                    cache_name: "target".into(),
+                    os: "linux".into(),
+                    arch: "aarch64".into(),
+                    toolchain: "rustc-1.90".into(),
+                    tree_id: "ct1".into(),
+                    baseline_mtime: 100,
+                    bytes: 10,
+                    created_at: 100,
+                    last_used_at: 100,
+                },
+                CacheEntryRecord {
+                    commit_oid: "c2".into(),
+                    cache_name: "target".into(),
+                    os: "linux".into(),
+                    arch: "aarch64".into(),
+                    toolchain: "rustc-1.90".into(),
+                    tree_id: "ct2".into(),
+                    baseline_mtime: 200,
+                    bytes: 20,
+                    created_at: 200,
+                    last_used_at: 200,
+                },
+                CacheEntryRecord {
+                    commit_oid: "c3".into(),
+                    cache_name: "target".into(),
+                    os: "linux".into(),
+                    arch: "aarch64".into(),
+                    toolchain: "rustc-1.90".into(),
+                    tree_id: "ct3".into(),
+                    baseline_mtime: 300,
+                    bytes: 30,
+                    created_at: 300,
+                    last_used_at: 300,
+                },
+                CacheEntryRecord {
+                    commit_oid: "c1".into(),
+                    cache_name: "target".into(),
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    toolchain: "rustc-1.90".into(),
+                    tree_id: "ct4".into(),
+                    baseline_mtime: 100,
+                    bytes: 15,
+                    created_at: 100,
+                    last_used_at: 100,
+                },
+            ],
+            changes: vec![],
+            attachments: vec![],
+        };
+        prune_meta_snapshot_caches(&mut snap, 1);
+        assert_eq!(snap.cache_entries.len(), 2);
+        assert!(snap
+            .cache_entries
+            .iter()
+            .any(|e| e.commit_oid == "c3" && e.arch == "aarch64"));
+        assert!(snap
+            .cache_entries
+            .iter()
+            .any(|e| e.commit_oid == "c1" && e.arch == "x86_64"));
+        // c2 is no longer referenced by refs or cache_entries so it is pruned too!
+        assert!(!snap.commits.iter().any(|c| c.oid == "c2"));
     }
 }

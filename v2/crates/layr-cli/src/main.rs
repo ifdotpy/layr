@@ -291,6 +291,9 @@ enum Cmd {
         /// Expected remote `refs/heads/main` OID (enforces server-side lease + readback on Git)
         #[arg(long = "expect", alias = "expect-head")]
         expect: Option<String>,
+        /// Trim remote cache metadata (S3 meta.json) to newest N entries per (cache, os, arch, toolchain)
+        #[arg(long)]
+        keep_cache_entries: Option<usize>,
     },
     /// Fetch objects and refs from a remote without mutating lines
     Fetch {
@@ -507,8 +510,32 @@ enum LayerCmd {
 
 #[derive(Subcommand, Debug)]
 enum CacheCmd {
-    Save { name: Option<String> },
+    Save {
+        name: Option<String>,
+        /// Sweep stale/orphaned adapter artifacts before snapshotting the cache
+        #[arg(long)]
+        sweep: bool,
+    },
     Warm { name: Option<String> },
+    /// Single-pass in-place streaming fetch + warm directly into a Git workspace (no `layr init` or local pool writes)
+    FetchWarm {
+        name: Option<String>,
+        /// Remote URL (`peer://...`, `http://...`, `s3://...`) or configured remote alias
+        #[arg(long)]
+        remote: String,
+        /// Existing Git workspace root directory where `<cache_path>` will be materialized
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        /// Cache path relative to workspace (defaults to `layr.toml` declaration or `target`)
+        #[arg(long)]
+        cache_path: Option<String>,
+        /// Relocation adapter name (defaults to `layr.toml` declaration or `cargo`)
+        #[arg(long)]
+        adapter: Option<String>,
+        /// Require strict Git commit ancestry match instead of falling back to newest platform cache
+        #[arg(long)]
+        no_fallback_latest: bool,
+    },
     Stats,
     Sweep { name: Option<String> },
     Clean,
@@ -588,6 +615,18 @@ enum PeerCmd {
         ttl: u64,
         #[arg(long)]
         pair_project: Option<String>,
+        /// Retain at most N newest cache entries per (cache, os, arch, toolchain) during background GC (0 = unlimited)
+        #[arg(long, default_value_t = 0)]
+        keep_cache_entries: usize,
+        /// Run background retention + cross-project ObjectPool GC every N seconds (0 = disabled)
+        #[arg(long, default_value_t = 0)]
+        gc_interval_secs: u64,
+        /// Minimum age in seconds before unreferenced objects are deleted by background GC
+        #[arg(long, default_value_t = 600)]
+        gc_grace_secs: u64,
+        /// Prewarm the OS page cache for ObjectPool blobs in the background on startup
+        #[arg(long)]
+        prewarm_pool: bool,
     },
     Join {
         addr: String,
@@ -763,8 +802,24 @@ fn run_cli(cli: Cli) -> Result<i32> {
             LayerCmd::Grant { layer, peer_id } => cmd_vcs::cmd_layer_grant(&ctx, layer, peer_id)?,
         },
         Cmd::Cache { sub } => match sub {
-            CacheCmd::Save { name } => cmd_collab::cmd_cache_save(&ctx, name)?,
+            CacheCmd::Save { name, sweep } => cmd_collab::cmd_cache_save(&ctx, name, sweep)?,
             CacheCmd::Warm { name } => cmd_collab::cmd_cache_warm(&ctx, name)?,
+            CacheCmd::FetchWarm {
+                name,
+                remote,
+                workspace,
+                cache_path,
+                adapter,
+                no_fallback_latest,
+            } => cmd_collab::cmd_cache_fetch_warm(
+                &ctx,
+                name,
+                remote,
+                workspace,
+                cache_path,
+                adapter,
+                !no_fallback_latest,
+            )?,
             CacheCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
             CacheCmd::Sweep { name } => cmd_collab::cmd_cache_sweep(&ctx, name)?,
             CacheCmd::Clean => cmd_collab::cmd_cache_clean(&ctx)?,
@@ -858,9 +913,30 @@ fn run_cli(cli: Cli) -> Result<i32> {
         }
         Cmd::Peer { sub } => match sub {
             PeerCmd::Id => cmd_net::cmd_peer_id(&ctx)?,
-            PeerCmd::Serve { listen, pair, layers, ttl, pair_project } => {
-                cmd_net::cmd_peer_serve(&ctx, listen, pair, layers, ttl, pair_project)?
-            }
+            PeerCmd::Serve {
+                listen,
+                pair,
+                layers,
+                ttl,
+                pair_project,
+                keep_cache_entries,
+                gc_interval_secs,
+                gc_grace_secs,
+                prewarm_pool,
+            } => cmd_net::cmd_peer_serve(
+                &ctx,
+                cmd_net::PeerServeOptions {
+                    listen,
+                    enable_pair: pair,
+                    pair_layers: layers,
+                    pair_ttl: ttl,
+                    pair_project,
+                    keep_cache_entries,
+                    gc_interval_secs,
+                    gc_grace_secs,
+                    prewarm_pool,
+                },
+            )?,
             PeerCmd::Join { addr, code, layers } => cmd_net::cmd_peer_join(&ctx, addr, code, layers)?,
             PeerCmd::List => cmd_net::cmd_peer_list(&ctx)?,
             PeerCmd::Grant { peer_id, caps } => cmd_net::cmd_peer_grant(&ctx, peer_id, caps)?,
@@ -884,7 +960,8 @@ fn run_cli(cli: Cli) -> Result<i32> {
             tags,
             all,
             expect,
-        } => cmd_net::cmd_push(&ctx, remote, layers, caches, tags, all, expect)?,
+            keep_cache_entries,
+        } => cmd_net::cmd_push(&ctx, remote, layers, caches, tags, all, expect, keep_cache_entries)?,
         Cmd::Fetch { remote, caches } => cmd_net::cmd_fetch(&ctx, remote, caches)?,
         Cmd::Pull { remote, caches } => cmd_net::cmd_pull(&ctx, remote, caches)?,
         Cmd::Clone {

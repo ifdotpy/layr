@@ -643,7 +643,7 @@ pub fn cmd_protect(
     Ok(())
 }
 
-pub fn cmd_cache_save(ctx: &CliCtx, name: Option<String>) -> Result<()> {
+pub fn cmd_cache_save(ctx: &CliCtx, name: Option<String>, sweep: bool) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line_name = ctx.active_line();
     let line = repo
@@ -664,6 +664,14 @@ pub fn cmd_cache_save(ctx: &CliCtx, name: Option<String>) -> Result<()> {
         }
         let dir = root.join(&decl.path);
         if dir.exists() {
+            if sweep {
+                let srep = layr_cache::adapter_for_name(&decl.adapter).sweep(&dir)?;
+                println!(
+                    "Swept '{cname}': removed {} files, freed {:.2} MiB",
+                    srep.removed_files,
+                    srep.freed_bytes as f64 / (1024.0 * 1024.0)
+                );
+            }
             let plat = PlatformKey::for_adapter(&decl.adapter);
             let entry = CacheManager::save_cache(&repo, head, cname, &dir, &decl.adapter, &plat)?;
             println!(
@@ -677,6 +685,91 @@ pub fn cmd_cache_save(ctx: &CliCtx, name: Option<String>) -> Result<()> {
     }
     if saved == 0 {
         println!("No matching cache directories found in layr.toml / line '{line_name}'.");
+    }
+    Ok(())
+}
+
+pub fn cmd_cache_fetch_warm(
+    ctx: &CliCtx,
+    name: Option<String>,
+    remote: String,
+    workspace: PathBuf,
+    cache_path: Option<String>,
+    adapter: Option<String>,
+    fallback_latest: bool,
+) -> Result<()> {
+    let project = ctx
+        .project
+        .clone()
+        .or_else(|| {
+            workspace
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(ToOwned::to_owned)
+        })
+        .ok_or_else(|| anyhow!("pass -p <project> (or a named workspace directory)"))?;
+
+    let rcfg = RepoConfig::load(&workspace).unwrap_or_default();
+    let cname = name.unwrap_or_else(|| {
+        if rcfg.caches.len() == 1 {
+            rcfg.caches.keys().next().cloned().unwrap_or_else(|| "target".to_string())
+        } else {
+            "target".to_string()
+        }
+    });
+    let decl = rcfg.caches.get(&cname);
+    let eff_path = cache_path
+        .or_else(|| decl.map(|d| d.path.clone()))
+        .unwrap_or_else(|| "target".to_string());
+    let eff_adapter = adapter
+        .or_else(|| decl.map(|d| d.adapter.clone()))
+        .unwrap_or_else(|| "cargo".to_string());
+
+    let cfg = layr_core::GlobalConfig::load_or_init(&ctx.home)?;
+    let (remote_url, auth_token) = if remote.contains("://") {
+        let tok = cfg
+            .remotes
+            .values()
+            .find(|r| r.url == remote)
+            .and_then(|r| r.auth_token.clone())
+            .or_else(|| std::env::var("LAYR_AUTH_TOKEN").ok().filter(|s| !s.is_empty()));
+        (remote, tok)
+    } else if let Some(policy) = cfg.remotes.get(&remote) {
+        (policy.url.clone(), policy.auth_token.clone())
+    } else {
+        bail!("remote '{remote}' is neither a URL nor a configured global remote");
+    };
+
+    let rep = layr_net::stream_fetch_and_warm_cache(
+        &ctx.home,
+        &project,
+        &remote_url,
+        auth_token,
+        &workspace,
+        &cname,
+        &eff_path,
+        &eff_adapter,
+        fallback_latest,
+    )?;
+
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    } else {
+        println!(
+            "Cache '{cname}': warm_hit={} exact={} cold_fallback={} native={} blobs={} bytes={} fetch_ms={} reloc_ms={} total_ms={}",
+            rep.warm_hit,
+            rep.exact_hit,
+            rep.cold_fallback,
+            rep.cache_dir.display(),
+            rep.blobs_fetched,
+            rep.bytes_written,
+            rep.fetch_and_unpack_ms,
+            rep.relocate_ms,
+            rep.total_ms,
+        );
+        if let Some(ref diag) = rep.diagnostic {
+            eprintln!("warning: {diag}");
+        }
     }
     Ok(())
 }

@@ -10,7 +10,10 @@ pub use git_codec::{
     encode_loose_git, git_hash, GitCommitData, GitObjKind, GitTreeEntry,
 };
 pub use id::{GitOid, ObjectId};
-pub use pool::{EntryKind, GcReport, ObjectPool, ReadThroughFetcher, Tree, TreeEntry};
+pub use pool::{
+    decode_and_verify_blob_frame, ChunkManifest, DecodedBlobFrame, EntryKind, GcReport, ObjectPool,
+    ReadThroughFetcher, Tree, TreeEntry,
+};
 pub use reflink::{reflink_dir, reflink_file};
 
 #[cfg(test)]

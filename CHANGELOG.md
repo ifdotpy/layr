@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.22](https://github.com/ifdotpy/layr/compare/v2.0.21...v2.0.22) (2026-12-06)
+
+### Features
+
+* **cache,net,cli:** add single-pass in-place `layr cache fetch-warm` (streams and BLAKE3-verifies blobs once directly into `<workspace>/<cache_path>` with zero local `ObjectPool` writes, Git-native commit ancestry + source mtime sync, and no `layr init --from-git` source copy)
+* **cli:** add native retention and background GC flags to `layr peer serve` (`--keep-cache-entries`, `--gc-interval-secs`, `--gc-grace-secs`), background OS page-cache prewarm (`--prewarm-pool` with `posix_fadvise(POSIX_FADV_WILLNEED)` capped at 80% of cgroup memory limit), clean `SIGTERM` handling, `layr cache save --sweep`, and `layr push --caches --keep-cache-entries N` for S3 `meta.json` retention
+
 ## [2.0.21](https://github.com/ifdotpy/layr/compare/v2.0.20...v2.0.21) (2026-12-05)
 
 ### Performance Improvements

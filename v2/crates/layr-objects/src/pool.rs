@@ -70,9 +70,39 @@ impl Tree {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct ChunkManifest {
-    total_len: u64,
-    chunks: Vec<ObjectId>,
+pub struct ChunkManifest {
+    pub total_len: u64,
+    pub chunks: Vec<ObjectId>,
+}
+
+/// Decoded payload of a raw content-addressed blob frame after BLAKE3 verification.
+#[derive(Clone, Debug)]
+pub enum DecodedBlobFrame {
+    Raw(Vec<u8>),
+    Chunked(ChunkManifest),
+}
+
+/// Decompress and BLAKE3-verify a raw encoded blob frame (`RAW1` / `CHK1`) in memory without
+/// writing it to the local `ObjectPool`. Used by single-pass streaming cache materialization.
+pub fn decode_and_verify_blob_frame(expected_id: &ObjectId, frame: &[u8]) -> Result<DecodedBlobFrame> {
+    if frame.len() < 12 {
+        bail!("truncated object frame for {expected_id}");
+    }
+    let magic = &frame[..4];
+    let raw_len = u64::from_le_bytes(frame[4..12].try_into()?) as usize;
+    let payload = zstd_decompress(&frame[12..], raw_len)?;
+    let actual = ObjectId::hash_tagged(magic, &payload);
+    if actual != *expected_id {
+        bail!("object hash mismatch: expected {expected_id}, got {actual}");
+    }
+    match magic {
+        b"RAW1" => Ok(DecodedBlobFrame::Raw(payload)),
+        b"CHK1" => {
+            let manifest: ChunkManifest = serde_json::from_slice(&payload)?;
+            Ok(DecodedBlobFrame::Chunked(manifest))
+        }
+        _ => bail!("unknown object magic in {expected_id}"),
+    }
 }
 
 /// Shared lock-free content-addressed object pool (`~/.layr/objects/`).

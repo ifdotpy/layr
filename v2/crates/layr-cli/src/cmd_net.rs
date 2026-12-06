@@ -8,14 +8,16 @@ use layr_cache::CacheManager;
 use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo};
 use layr_net::{
     grant_caps, lazy_clone_project, list_peers, open_home_peers_db, pair_with_peer, sync_pull,
-    sync_pull_git_layers, sync_push, sync_push_git_layers, sync_push_layers, sync_push_tags,
-    sync_push_with_expect, PeerPairState, PeerServer,
+    sync_pull_git_layers, sync_push_git_layers, sync_push_tags, sync_push_with_options,
+    PeerPairState, PeerServer,
 };
 use layr_run::build_remote_run_handler;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 pub fn cmd_peer_id(ctx: &CliCtx) -> Result<()> {
     let cfg = GlobalConfig::load_or_init(&ctx.home)?;
@@ -31,18 +33,183 @@ pub fn cmd_peer_id(ctx: &CliCtx) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_peer_serve(
-    ctx: &CliCtx,
-    listen: String,
-    enable_pair: bool,
-    pair_layers: Vec<String>,
-    pair_ttl: u64,
-    pair_project: Option<String>,
-) -> Result<()> {
+pub struct PeerServeOptions {
+    pub listen: String,
+    pub enable_pair: bool,
+    pub pair_layers: Vec<String>,
+    pub pair_ttl: u64,
+    pub pair_project: Option<String>,
+    pub keep_cache_entries: usize,
+    pub gc_interval_secs: u64,
+    pub gc_grace_secs: u64,
+    pub prewarm_pool: bool,
+}
+
+fn prewarm_memory_budget_bytes() -> Option<u64> {
+    if let Ok(raw) = std::env::var("LAYR_PREWARM_MAX_MIB") {
+        if let Ok(mib) = raw.trim().parse::<u64>() {
+            return Some(mib.saturating_mul(1024 * 1024));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = fs::read_to_string("/sys/fs/cgroup/memory.max") {
+            let trimmed = raw.trim();
+            if let Ok(limit) = trimmed.parse::<u64>() {
+                // Cap page-cache prewarm at 80% of cgroup memory limit to leave ample headroom
+                // for the Rust process, SQLite, and active HTTP/2 buffers.
+                return Some(limit.saturating_mul(4) / 5);
+            }
+        }
+    }
+    None
+}
+
+fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
+    let started = Instant::now();
+    let max_bytes = prewarm_memory_budget_bytes();
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    for sub in ["objects/blobs", "objects/git"] {
+        let root = home.join(sub);
+        if !root.is_dir() {
+            continue;
+        }
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    stack.push(p);
+                } else if meta.is_file() {
+                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    files.push((mtime, meta.len(), p));
+                }
+            }
+        }
+    }
+    // Prewarm newest objects first so if the pool exceeds the cgroup RAM cap, the hottest
+    // recent cache entries land in page cache first.
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut warmed_files = 0usize;
+    let mut warmed_bytes = 0u64;
+    let mut capped = false;
+    let mut buf = vec![0u8; 256 * 1024];
+
+    for (_mtime, len, path) in files {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(limit) = max_bytes {
+            if warmed_bytes.saturating_add(len) > limit {
+                capped = true;
+                break;
+            }
+        }
+        let Ok(mut f) = fs::File::open(&path) else {
+            continue;
+        };
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED);
+            }
+        }
+        let mut file_bytes = 0u64;
+        loop {
+            match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => file_bytes += n as u64,
+                Err(_) => break,
+            }
+        }
+        warmed_files += 1;
+        warmed_bytes += file_bytes;
+    }
+
+    if capped {
+        println!(
+            "Prewarmed pool page cache: {} files ({:.2} MiB, capped at {:.2} MiB) in {:.2}s",
+            warmed_files,
+            warmed_bytes as f64 / (1024.0 * 1024.0),
+            max_bytes.unwrap_or(0) as f64 / (1024.0 * 1024.0),
+            started.elapsed().as_secs_f64()
+        );
+    } else {
+        println!(
+            "Prewarmed pool page cache: {} files ({:.2} MiB) in {:.2}s",
+            warmed_files,
+            warmed_bytes as f64 / (1024.0 * 1024.0),
+            started.elapsed().as_secs_f64()
+        );
+    }
+}
+
+pub fn prune_home_cache_entries(home: &Path, keep_entries: usize) -> Result<usize> {
+    if keep_entries == 0 {
+        return Ok(0);
+    }
+    let mut pruned = 0usize;
+    for proj in Repo::list_projects(home)? {
+        let db_path = home.join("projects").join(&proj).join("meta.sqlite");
+        if !db_path.is_file() {
+            continue;
+        }
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let deleted = conn.execute(
+            "DELETE FROM cache_entries
+             WHERE rowid IN (
+                 SELECT rowid FROM (
+                     SELECT rowid,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY cache_name, os, arch, toolchain
+                                ORDER BY created_at DESC, last_used_at DESC, rowid DESC
+                            ) AS rn
+                     FROM cache_entries
+                 )
+                 WHERE rn > ?1
+             )",
+            rusqlite::params![keep_entries as i64],
+        )?;
+        pruned += deleted;
+    }
+    Ok(pruned)
+}
+
+async fn wait_for_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => { res?; }
+            _ = term.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
+}
+
+pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
     let cfg = GlobalConfig::load_or_init(&ctx.home)?;
-    let pair_state = if enable_pair {
-        let proj = pair_project.or_else(|| ctx.project.clone());
-        let ps = Arc::new(PeerPairState::generate(pair_ttl, pair_layers.clone(), proj));
+    let pair_state = if opts.enable_pair {
+        let proj = opts.pair_project.or_else(|| ctx.project.clone());
+        let ps = Arc::new(PeerPairState::generate(opts.pair_ttl, opts.pair_layers.clone(), proj));
         Some(ps)
     } else {
         None
@@ -51,13 +218,24 @@ pub fn cmd_peer_serve(
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         let handler = build_remote_run_handler(ctx.home.clone());
-        let server = PeerServer::bind(&ctx.home, &listen, pair_state.clone(), Some(handler)).await?;
+        let server =
+            PeerServer::bind(&ctx.home, &opts.listen, pair_state.clone(), Some(handler)).await?;
         let addr = server.local_addr();
         println!("Layr v2 PeerServer listening on http://{addr}");
         println!("  peer: {} ({})", cfg.peer.name, cfg.peer.id);
+        if opts.gc_interval_secs > 0 {
+            println!(
+                "  gc:   every {}s (keep_cache_entries={}, grace={}s)",
+                opts.gc_interval_secs, opts.keep_cache_entries, opts.gc_grace_secs
+            );
+        }
+        if opts.prewarm_pool {
+            println!("  pool: background OS page-cache prewarm enabled");
+        }
         if let Some(ref ps) = pair_state {
-            println!("  pair code: {} (valid {}s)", ps.code(), pair_ttl);
-            let layer_flags: String = pair_layers
+            println!("  pair code: {} (valid {}s)", ps.code(), opts.pair_ttl);
+            let layer_flags: String = opts
+                .pair_layers
                 .iter()
                 .map(|l| format!(" --layer {l}"))
                 .collect();
@@ -79,7 +257,61 @@ pub fn cmd_peer_serve(
                 started_at: layr_core::now_unix(),
             },
         );
-        tokio::signal::ctrl_c().await?;
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(tokio::sync::Notify::new());
+
+        if opts.prewarm_pool {
+            let home = ctx.home.clone();
+            let stop = stop_flag.clone();
+            tokio::task::spawn_blocking(move || prewarm_object_pool_page_cache(&home, &stop));
+        }
+
+        let gc_task = if opts.gc_interval_secs > 0 {
+            let home = ctx.home.clone();
+            let keep = opts.keep_cache_entries;
+            let interval = Duration::from_secs(opts.gc_interval_secs);
+            let grace = Duration::from_secs(opts.gc_grace_secs);
+            let notify = stop_notify.clone();
+            Some(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = notify.notified() => break,
+                    }
+                    let h = home.clone();
+                    let res = tokio::task::spawn_blocking(move || -> Result<_> {
+                        let pruned = prune_home_cache_entries(&h, keep)?;
+                        let rep = Repo::gc_all_projects(&h, grace)?;
+                        Ok((pruned, rep))
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok((pruned, rep))) => {
+                            println!(
+                                "Background GC: pruned {} cache entries, scanned {} objects, deleted {}, freed {:.2} MiB (kept {:.2} MiB)",
+                                pruned,
+                                rep.scanned_objects,
+                                rep.deleted_objects,
+                                rep.freed_bytes as f64 / (1024.0 * 1024.0),
+                                rep.kept_bytes as f64 / (1024.0 * 1024.0)
+                            );
+                        }
+                        Ok(Err(e)) => eprintln!("Background GC error: {e:#}"),
+                        Err(e) => eprintln!("Background GC task panicked: {e}"),
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
+        wait_for_shutdown_signal().await?;
+        stop_flag.store(true, Ordering::Relaxed);
+        stop_notify.notify_waiters();
+        if let Some(task) = gc_task {
+            let _ = task.await;
+        }
         let _ = fs::remove_file(ctx.home.join("host.json"));
         server.shutdown();
         Ok::<_, anyhow::Error>(())
@@ -285,6 +517,7 @@ pub fn cmd_push(
     tags_only: bool,
     all_remotes: bool,
     expect: Option<String>,
+    keep_cache_entries: Option<usize>,
 ) -> Result<()> {
     if tags_only && expect.is_some() {
         bail!("--expect cannot be combined with --tags");
@@ -343,13 +576,16 @@ pub fn cmd_push(
     for rname in &target_remotes {
         let mut report = if tags_only {
             sync_push_tags(&repo, rname)?
-        } else if let Some(ref exp) = expect {
-            let layer_slice = if layers.is_empty() { None } else { Some(layers.as_slice()) };
-            sync_push_with_expect(&repo, rname, layer_slice, cache_opt, Some(exp.as_str()))?
-        } else if layers.is_empty() {
-            sync_push(&repo, rname, cache_opt)?
         } else {
-            sync_push_layers(&repo, rname, Some(&layers), cache_opt)?
+            let layer_slice = if layers.is_empty() { None } else { Some(layers.as_slice()) };
+            sync_push_with_options(
+                &repo,
+                rname,
+                layer_slice,
+                cache_opt,
+                expect.as_deref(),
+                keep_cache_entries,
+            )?
         };
         if !tags_only && layers.is_empty() && !git_layer_names.is_empty() {
             let gl_rep = sync_push_git_layers(&repo, None, "main")?;

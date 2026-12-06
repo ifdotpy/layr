@@ -1402,6 +1402,192 @@ pub fn sync_workspace_source_mtimes(
     })
 }
 
+/// Synchronize workspace source file `mtime`s directly against a native Git checkout (without
+/// importing Git objects into a Layr `Repo`). Preserves the exact same soundness invariant as
+/// [`sync_workspace_source_mtimes`]:
+/// - Files changed/added between `warm_commit_oid` and `head_commit_oid` or dirty on disk get
+///   `mtime = max(now, effective_baseline + 2)` (`> baseline`).
+/// - Files unchanged in Git whose on-disk bytes still match their committed Git blob SHA-1 get
+///   `mtime = effective_baseline - 1` (`< baseline`).
+/// - If `warm_commit_oid` is unavailable in the local Git history (e.g. shallow clone), fails
+///   closed by bumping all regular workspace files to `changed_ts`.
+pub fn sync_workspace_source_mtimes_from_git(
+    workspace: &Path,
+    warm_commit_oid: &str,
+    head_commit_oid: &str,
+    effective_baseline: i64,
+) -> Result<SourceMtimeSyncReport> {
+    if effective_baseline <= 0 || !workspace.is_dir() {
+        return Ok(SourceMtimeSyncReport::default());
+    }
+
+    let unchanged_ts = UNIX_EPOCH + Duration::from_secs(effective_baseline.saturating_sub(1) as u64);
+    let changed_secs = now_unix().max(effective_baseline.saturating_add(2));
+    let changed_ts = UNIX_EPOCH + Duration::from_secs(changed_secs as u64);
+
+    // 1. Read tracked HEAD blobs: `<mode> <type> <sha1>\t<path>\0`
+    let ls_tree = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["ls-tree", "-r", "-z", head_commit_oid])
+        .output();
+    let Ok(ls_tree) = ls_tree else {
+        let bumped = bump_all_workspace_files(workspace, changed_ts);
+        return Ok(SourceMtimeSyncReport {
+            unchanged_clamped: 0,
+            changed_bumped: bumped,
+            fail_closed: true,
+        });
+    };
+    if !ls_tree.status.success() {
+        let bumped = bump_all_workspace_files(workspace, changed_ts);
+        return Ok(SourceMtimeSyncReport {
+            unchanged_clamped: 0,
+            changed_bumped: bumped,
+            fail_closed: true,
+        });
+    }
+
+    // 2. Diff `warm_commit_oid` -> `head_commit_oid` (fail closed if warm commit is missing).
+    let mut changed_set: HashSet<String> = HashSet::new();
+    if warm_commit_oid != head_commit_oid {
+        let diff = std::process::Command::new("git")
+            .arg("-C")
+            .arg(workspace)
+            .args([
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                warm_commit_oid,
+                head_commit_oid,
+            ])
+            .output();
+        let Ok(diff) = diff else {
+            let bumped = bump_all_workspace_files(workspace, changed_ts);
+            return Ok(SourceMtimeSyncReport {
+                unchanged_clamped: 0,
+                changed_bumped: bumped,
+                fail_closed: true,
+            });
+        };
+        if !diff.status.success() {
+            let bumped = bump_all_workspace_files(workspace, changed_ts);
+            return Ok(SourceMtimeSyncReport {
+                unchanged_clamped: 0,
+                changed_bumped: bumped,
+                fail_closed: true,
+            });
+        }
+        for raw in diff.stdout.split(|&b| b == 0) {
+            if !raw.is_empty() {
+                if let Ok(rel) = std::str::from_utf8(raw) {
+                    changed_set.insert(rel.to_string());
+                }
+            }
+        }
+    }
+
+    // 3. Collect dirty/untracked paths on disk (`git status --porcelain -z`).
+    if let Ok(st) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["status", "--porcelain", "-z"])
+        .output()
+    {
+        if st.status.success() {
+            let mut entries = st.stdout.split(|&b| b == 0);
+            while let Some(raw) = entries.next() {
+                if raw.len() < 4 {
+                    continue;
+                }
+                let status_xy = &raw[..2];
+                if let Ok(path) = std::str::from_utf8(&raw[3..]) {
+                    changed_set.insert(path.to_string());
+                }
+                if status_xy[0] == b'R' || status_xy[0] == b'C' {
+                    let _ = entries.next();
+                }
+            }
+        }
+    }
+
+    let mut unchanged: Vec<(String, GitOid)> = Vec::new();
+    let mut changed: Vec<String> = Vec::new();
+    for rec in ls_tree.stdout.split(|&b| b == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = rec.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let Ok(header) = std::str::from_utf8(&rec[..tab_pos]) else {
+            continue;
+        };
+        let Ok(rel) = std::str::from_utf8(&rec[tab_pos + 1..]) else {
+            continue;
+        };
+        let mut parts = header.split_whitespace();
+        let (Some(mode), Some(kind), Some(oid_hex)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if kind != "blob" || mode == "120000" {
+            continue;
+        }
+        if changed_set.contains(rel) {
+            changed.push(rel.to_string());
+        } else if let Ok(oid) = GitOid::from_hex(oid_hex) {
+            unchanged.push((rel.to_string(), oid));
+        } else {
+            changed.push(rel.to_string());
+        }
+    }
+
+    let unchanged_clamped = AtomicUsize::new(0);
+    let changed_bumped = AtomicUsize::new(0);
+
+    changed.par_iter().for_each(|rel| {
+        let p = workspace.join(rel);
+        if set_regular_file_mtime(&p, changed_ts) {
+            changed_bumped.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    unchanged.par_iter().for_each(|(rel, expected_oid)| {
+        let p = workspace.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            return;
+        };
+        if !meta.file_type().is_file() {
+            return;
+        }
+        let Ok(bytes) = fs::read(&p) else {
+            return;
+        };
+        if git_hash(GitObjKind::Blob, &bytes) == *expected_oid {
+            if set_regular_file_mtime(&p, unchanged_ts) {
+                unchanged_clamped.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if set_regular_file_mtime(&p, changed_ts) {
+            changed_bumped.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    for rel in &changed_set {
+        let p = workspace.join(rel);
+        if set_regular_file_mtime(&p, changed_ts) {
+            changed_bumped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    Ok(SourceMtimeSyncReport {
+        unchanged_clamped: unchanged_clamped.load(Ordering::Relaxed),
+        changed_bumped: changed_bumped.load(Ordering::Relaxed),
+        fail_closed: false,
+    })
+}
+
 fn set_regular_file_mtime(path: &Path, target: SystemTime) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;

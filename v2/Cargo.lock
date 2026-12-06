@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "layr-cli"
-version = "2.0.21"
+version = "2.0.22"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1154,6 +1154,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "layr-cache",
  "layr-core",
  "layr-objects",
  "rand 0.8.8",

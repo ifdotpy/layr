@@ -12,22 +12,33 @@ use crate::protocol::{
 };
 use crate::s3_sigv4::SigV4S3Client;
 use anyhow::{anyhow, bail, Context, Result};
+use layr_cache::{
+    adapter_for_name, clamp_baseline_mtime, sync_workspace_source_mtimes_from_git,
+    CacheOriginMeta, PlatformKey, RelocateContext,
+};
 use layr_core::{
     git::{git_push_public, git_push_public_with_lease},
     CacheSyncPolicy, GlobalConfig, LayerVisibility, RemotePolicyConfig, Repo,
 };
 use layr_objects::{
-    decode_git_tree, EntryKind, GitObjKind, GitOid, ObjectId, ObjectPool, Tree,
+    decode_and_verify_blob_frame, decode_git_tree, ChunkManifest, DecodedBlobFrame, EntryKind,
+    GitObjKind, GitOid, ObjectId, ObjectPool, Tree,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 /// Number of concurrent object transfers during `sync_push` / `sync_pull` (`LAYR_SYNC_CONCURRENCY`, default 24).
 fn sync_concurrency() -> usize {
@@ -829,6 +840,26 @@ pub fn sync_push_with_expect(
     include_caches_override: Option<bool>,
     expected_target_oid: Option<&str>,
 ) -> Result<SyncReport> {
+    sync_push_with_options(
+        repo,
+        remote_name,
+        explicit_layers,
+        include_caches_override,
+        expected_target_oid,
+        None,
+    )
+}
+
+/// Like [`sync_push_with_expect`], additionally allowing `keep_cache_entries` to bound how many
+/// newest cache entries per `(cache_name, os, arch, toolchain)` are retained in S3 `meta.json`.
+pub fn sync_push_with_options(
+    repo: &Repo,
+    remote_name: &str,
+    explicit_layers: Option<&[String]>,
+    include_caches_override: Option<bool>,
+    expected_target_oid: Option<&str>,
+    keep_cache_entries: Option<usize>,
+) -> Result<SyncReport> {
     let (cfg, policy) = resolve_remote_policy(repo, remote_name)?;
     let transport = RemoteTransport::parse(&policy.url)?;
     let include_caches = effective_include_caches(&transport, &policy, include_caches_override);
@@ -1326,10 +1357,15 @@ pub fn sync_push_with_expect(
                     );
                 }
             }
-            let merged = match existing_meta {
+            let mut merged = match existing_meta {
                 Some(existing) => merge_meta_snapshots(existing, &snapshot),
                 None => snapshot.clone(),
             };
+            if let Some(max_keep) = keep_cache_entries {
+                if max_keep > 0 {
+                    prune_meta_snapshot_caches(&mut merged, max_keep);
+                }
+            }
             s3.put_project_meta(&repo.project, &merged)?;
 
             let mut pushed_ref_oids = BTreeMap::new();
@@ -2456,4 +2492,755 @@ fn merge_meta_snapshots(
         }
     }
     base
+}
+
+/// Trim `meta.cache_entries` to at most `max_keep` newest entries per `(cache_name, os, arch,
+/// toolchain)` and drop commits that are no longer referenced by any ref or retained cache entry.
+pub fn prune_meta_snapshot_caches(meta: &mut ProjectMetaSnapshot, max_keep: usize) {
+    if max_keep == 0 {
+        return;
+    }
+    let mut groups: BTreeMap<(String, String, String, String), Vec<crate::protocol::CacheEntryRecord>> =
+        BTreeMap::new();
+    for ce in meta.cache_entries.drain(..) {
+        let key = (
+            ce.cache_name.clone(),
+            ce.os.clone(),
+            ce.arch.clone(),
+            ce.toolchain.clone(),
+        );
+        groups.entry(key).or_default().push(ce);
+    }
+    let mut kept_entries = Vec::new();
+    for (_key, mut entries) in groups {
+        entries.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.commit_oid.cmp(&a.commit_oid))
+        });
+        entries.truncate(max_keep);
+        kept_entries.extend(entries);
+    }
+    let mut keep_oids: HashSet<String> = meta.refs.iter().map(|r| r.target_oid.clone()).collect();
+    for ce in &kept_entries {
+        keep_oids.insert(ce.commit_oid.clone());
+    }
+    meta.cache_entries = kept_entries;
+    meta.commits.retain(|c| keep_oids.contains(&c.oid));
+}
+
+// =============================================================================
+// Single-Pass In-Place Streaming CI Cache Warm (`layr cache fetch-warm`)
+// =============================================================================
+
+/// Result of [`stream_fetch_and_warm_cache`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StreamWarmReport {
+    pub warm_hit: bool,
+    pub exact_hit: bool,
+    pub cold_fallback: bool,
+    pub inherited_from: Option<String>,
+    pub cache_dir: PathBuf,
+    pub blobs_fetched: usize,
+    pub bytes_written: u64,
+    pub fetch_and_unpack_ms: u64,
+    pub relocate_ms: u64,
+    pub total_ms: u64,
+    pub transport: String,
+    pub diagnostic: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct StreamFileDest {
+    path: PathBuf,
+    mode: u32,
+    mtime: i64,
+}
+
+fn write_streamed_file(dest: &StreamFileDest, bytes: &[u8]) -> Result<()> {
+    let mut f = fs::File::create(&dest.path)
+        .with_context(|| format!("create {}", dest.path.display()))?;
+    f.write_all(bytes)
+        .with_context(|| format!("write {}", dest.path.display()))?;
+    #[cfg(unix)]
+    {
+        let perm = if dest.mode != 0 {
+            dest.mode & 0o777
+        } else {
+            0o644
+        };
+        let _ = f.set_permissions(fs::Permissions::from_mode(perm));
+    }
+    if dest.mtime > 0 {
+        let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(dest.mtime as u64));
+    }
+    Ok(())
+}
+
+async fn fetch_raw_blob_frames(
+    backend: &PullBackend,
+    ids: Vec<ObjectId>,
+    concurrency: usize,
+) -> Result<HashMap<ObjectId, Vec<u8>>> {
+    let mut out: HashMap<ObjectId, Vec<u8>> = HashMap::with_capacity(ids.len());
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let mut remaining = ids;
+
+    if let PullBackend::Peer(client) = backend {
+        if remaining.len() >= 4 {
+            let batch_conc = batch_sync_concurrency(concurrency);
+            for chunk_size in [256usize, 64usize] {
+                if remaining.len() < 4 {
+                    break;
+                }
+                let chunks: Vec<Vec<ObjectId>> =
+                    remaining.chunks(chunk_size).map(|c| c.to_vec()).collect();
+                let mut iter = chunks.into_iter();
+                let Some(first_chunk) = iter.next() else {
+                    break;
+                };
+                let first_ids: Vec<String> = first_chunk.iter().map(|id| id.to_hex()).collect();
+                let Some(first_frames) = client.batch_get(&first_ids, &[]).await? else {
+                    break;
+                };
+                for (kind, id_hex, frame) in first_frames {
+                    if kind == BATCH_KIND_BLOB {
+                        if let Ok(id) = ObjectId::from_hex(&id_hex) {
+                            validate_raw_blob_frame(&frame)?;
+                            out.insert(id, frame);
+                        }
+                    }
+                }
+                let sem = Arc::new(Semaphore::new(batch_conc));
+                let mut set: JoinSet<Result<Vec<(u8, String, Vec<u8>)>>> = JoinSet::new();
+                for chunk in iter {
+                    let permit = sem.clone().acquire_owned().await?;
+                    let c = client.clone();
+                    set.spawn(async move {
+                        let _permit = permit;
+                        let hexes: Vec<String> = chunk.iter().map(|id| id.to_hex()).collect();
+                        Ok(c.batch_get(&hexes, &[]).await?.unwrap_or_default())
+                    });
+                }
+                while let Some(res) = set.join_next().await {
+                    for (kind, id_hex, frame) in res?? {
+                        if kind == BATCH_KIND_BLOB {
+                            if let Ok(id) = ObjectId::from_hex(&id_hex) {
+                                validate_raw_blob_frame(&frame)?;
+                                out.insert(id, frame);
+                            }
+                        }
+                    }
+                }
+                remaining.retain(|id| !out.contains_key(id));
+            }
+        }
+    }
+
+    if !remaining.is_empty() {
+        let sem = Arc::new(Semaphore::new(concurrency));
+        let mut set: JoinSet<Result<(ObjectId, Option<Vec<u8>>)>> = JoinSet::new();
+        for id in remaining {
+            let permit = sem.clone().acquire_owned().await?;
+            let b = backend.clone();
+            set.spawn(async move {
+                let _permit = permit;
+                let frame = b.get_blob(id).await?;
+                Ok((id, frame))
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            let (id, frame_opt) = res??;
+            if let Some(frame) = frame_opt {
+                validate_raw_blob_frame(&frame)?;
+                out.insert(id, frame);
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn stream_write_blob_batch(
+    frames: Vec<(u8, String, Vec<u8>)>,
+    dest_map: Arc<HashMap<ObjectId, Vec<StreamFileDest>>>,
+    bytes_written: Arc<AtomicU64>,
+    blobs_fetched: Arc<AtomicUsize>,
+) -> Result<(Vec<ObjectId>, Vec<(ObjectId, ChunkManifest)>)> {
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        let parsed: Vec<(ObjectId, Vec<u8>)> = frames
+            .into_iter()
+            .filter_map(|(kind, id_hex, frame)| {
+                if kind == BATCH_KIND_BLOB {
+                    ObjectId::from_hex(&id_hex).ok().map(|id| (id, frame))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let results: Vec<Result<(ObjectId, Option<ChunkManifest>)>> = parsed
+            .into_par_iter()
+            .map(|(id, frame)| -> Result<_> {
+                validate_raw_blob_frame(&frame)?;
+                match decode_and_verify_blob_frame(&id, &frame)? {
+                    DecodedBlobFrame::Raw(payload) => {
+                        if let Some(dests) = dest_map.get(&id) {
+                            for dest in dests {
+                                write_streamed_file(dest, &payload)?;
+                                bytes_written.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                            }
+                        }
+                        blobs_fetched.fetch_add(1, Ordering::Relaxed);
+                        Ok((id, None))
+                    }
+                    DecodedBlobFrame::Chunked(manifest) => {
+                        blobs_fetched.fetch_add(1, Ordering::Relaxed);
+                        Ok((id, Some(manifest)))
+                    }
+                }
+            })
+            .collect();
+
+        let mut got = Vec::with_capacity(results.len());
+        let mut chunked = Vec::new();
+        for res in results {
+            let (id, man_opt) = res?;
+            got.push(id);
+            if let Some(man) = man_opt {
+                chunked.push((id, man));
+            }
+        }
+        Ok((got, chunked))
+    })
+    .await
+    .map_err(|e| anyhow!("stream_write_blob_batch panicked: {e}"))?
+}
+
+/// Single-pass in-place CI cache restore (`layr cache fetch-warm`):
+/// Resolves Git ancestry directly from `workspace` (no `layr init --from-git` or source copy),
+/// fetches the nearest warm cache tree from `remote_url` (`peer://` or `s3://`), verifies
+/// BLAKE3 and decompresses each blob ONCE directly onto disk inside `<workspace>/<cache_path>`
+/// without writing a local `ObjectPool`, runs build-system relocation (e.g. `CargoAdapter`),
+/// and synchronizes workspace source mtimes directly against Git.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_fetch_and_warm_cache(
+    home: &Path,
+    project: &str,
+    remote_url: &str,
+    auth_token: Option<String>,
+    workspace: &Path,
+    cache_name: &str,
+    cache_path: &str,
+    adapter_name: &str,
+    fallback_latest: bool,
+) -> Result<StreamWarmReport> {
+    let t_total = Instant::now();
+    let workspace = fs::canonicalize(workspace)
+        .with_context(|| format!("canonicalize workspace {}", workspace.display()))?;
+    let target_dir = workspace.join(cache_path);
+
+    // 1. Resolve Git HEAD + ordered ancestors directly from the existing checkout (~15ms).
+    let rev_out = Command::new("git")
+        .arg("-C")
+        .arg(&workspace)
+        .args(["rev-list", "--max-count=512", "HEAD"])
+        .output()
+        .context("git rev-list HEAD")?;
+    if !rev_out.status.success() {
+        bail!(
+            "git rev-list HEAD failed in {}: {}",
+            workspace.display(),
+            String::from_utf8_lossy(&rev_out.stderr).trim()
+        );
+    }
+    let ancestors: Vec<String> = String::from_utf8_lossy(&rev_out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    let head_oid = ancestors
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow!("git rev-list HEAD returned no commits"))?;
+
+    // 2. Fetch remote metadata (`include_caches = true`).
+    let cfg = GlobalConfig::load_or_init(home)?;
+    let transport = RemoteTransport::parse(remote_url)?;
+    let (backend, transport_label, snap): (PullBackend, String, ProjectMetaSnapshot) =
+        match &transport {
+            RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
+                let client = Arc::new(
+                    PeerClient::new(base_url.clone(), cfg.peer)?
+                        .with_bearer_token(auth_token),
+                );
+                let label = if matches!(transport, RemoteTransport::LayrCloud { .. }) {
+                    "layr"
+                } else {
+                    "peer"
+                };
+                let snap = client.get_project_meta_blocking(project, None, true)?;
+                (PullBackend::Peer(client), label.to_string(), snap)
+            }
+            RemoteTransport::S3 { .. } => {
+                let s3 = Arc::new(S3Store::from_transport(&transport, auth_token)?);
+                let Some(snap) = s3.get_project_meta(project)? else {
+                    return Ok(StreamWarmReport {
+                        warm_hit: false,
+                        exact_hit: false,
+                        inherited_from: None,
+                        cache_dir: target_dir,
+                        transport: "s3".to_string(),
+                        total_ms: t_total.elapsed().as_millis() as u64,
+                        ..Default::default()
+                    });
+                };
+                (PullBackend::S3(s3), "s3".to_string(), snap)
+            }
+            RemoteTransport::Git { .. } => {
+                bail!("git:// remotes do not store build caches");
+            }
+        };
+
+    // 3. Match nearest warm cache entry for current (os, arch, toolchain).
+    let platform = PlatformKey::for_adapter(adapter_name);
+    let mut by_commit: HashMap<&str, &crate::protocol::CacheEntryRecord> = HashMap::new();
+    for ce in &snap.cache_entries {
+        if (ce.cache_name == cache_name || ce.cache_name == cache_path)
+            && ce.os == platform.os
+            && ce.arch == platform.arch
+            && ce.toolchain == platform.toolchain
+        {
+            match by_commit.get(ce.commit_oid.as_str()) {
+                Some(prev) if prev.created_at >= ce.created_at => {}
+                _ => {
+                    by_commit.insert(ce.commit_oid.as_str(), ce);
+                }
+            }
+        }
+    }
+    let matched = ancestors
+        .iter()
+        .find_map(|oid| by_commit.get(oid.as_str()).copied())
+        .or_else(|| {
+            if fallback_latest {
+                by_commit.values().copied().max_by_key(|ce| ce.created_at)
+            } else {
+                None
+            }
+        });
+
+    let Some(entry) = matched else {
+        return Ok(StreamWarmReport {
+            warm_hit: false,
+            exact_hit: false,
+            inherited_from: None,
+            cache_dir: target_dir,
+            transport: transport_label,
+            total_ms: t_total.elapsed().as_millis() as u64,
+            ..Default::default()
+        });
+    };
+
+    let root_tree_id = ObjectId::from_hex(&entry.tree_id)?;
+    let exact_hit = entry.commit_oid == head_oid;
+    let inherited_from = Some(entry.commit_oid.clone());
+
+    // 4. Stage directly next to `<workspace>/<cache_path>` for atomic rename on completion.
+    let parent = target_dir
+        .parent()
+        .ok_or_else(|| anyhow!("cache path has no parent: {}", target_dir.display()))?;
+    fs::create_dir_all(parent)?;
+    let tmp_dir = parent.join(format!(
+        ".tmp-layr-stream-{}-{}-{}",
+        root_tree_id.short(),
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&tmp_dir)?;
+
+    let concurrency = sync_concurrency();
+    let t_fetch = Instant::now();
+    let bytes_written = Arc::new(AtomicU64::new(0));
+    let blobs_fetched = Arc::new(AtomicUsize::new(0));
+
+    let stream_res: Result<()> = block_on_net({
+        let backend = backend.clone();
+        let tmp_dir = tmp_dir.clone();
+        let bytes_written = bytes_written.clone();
+        let blobs_fetched = blobs_fetched.clone();
+        async move {
+            // 4a. BFS walk cache directory Tree blobs in parallel waves.
+            let mut pending_dirs: Vec<(ObjectId, PathBuf)> = vec![(root_tree_id, tmp_dir.clone())];
+            let mut dirs_to_create: Vec<PathBuf> = Vec::new();
+            let mut symlinks: Vec<(PathBuf, String)> = Vec::new();
+            let mut file_dests: HashMap<ObjectId, Vec<StreamFileDest>> = HashMap::new();
+
+            while !pending_dirs.is_empty() {
+                let wave = std::mem::take(&mut pending_dirs);
+                let unique_ids: Vec<ObjectId> = {
+                    let mut seen = HashSet::with_capacity(wave.len());
+                    wave.iter()
+                        .map(|(id, _)| *id)
+                        .filter(|id| seen.insert(*id))
+                        .collect()
+                };
+                let frames = fetch_raw_blob_frames(&backend, unique_ids, concurrency).await?;
+                blobs_fetched.fetch_add(frames.len(), Ordering::Relaxed);
+
+                for (tid, dir_path) in wave {
+                    let frame = frames
+                        .get(&tid)
+                        .ok_or_else(|| anyhow!("missing cache tree blob {tid} on remote"))?;
+                    let tree_bytes = match decode_and_verify_blob_frame(&tid, frame)? {
+                        DecodedBlobFrame::Raw(b) => b,
+                        DecodedBlobFrame::Chunked(manifest) => {
+                            let chunk_frames = fetch_raw_blob_frames(
+                                &backend,
+                                manifest.chunks.clone(),
+                                concurrency,
+                            )
+                            .await?;
+                            let mut assembled = Vec::with_capacity(manifest.total_len as usize);
+                            for cid in &manifest.chunks {
+                                let cf = chunk_frames
+                                    .get(cid)
+                                    .ok_or_else(|| anyhow!("missing tree chunk {cid}"))?;
+                                match decode_and_verify_blob_frame(cid, cf)? {
+                                    DecodedBlobFrame::Raw(part) => assembled.extend_from_slice(&part),
+                                    DecodedBlobFrame::Chunked(_) => {
+                                        bail!("nested chunked blob inside tree {tid}")
+                                    }
+                                }
+                            }
+                            assembled
+                        }
+                    };
+                    let tree = Tree::decode(&tree_bytes)?;
+                    for te in tree.entries.values() {
+                        let p = dir_path.join(&te.name);
+                        match te.kind {
+                            EntryKind::Dir => {
+                                if let Some(sub) = te.object_id {
+                                    dirs_to_create.push(p.clone());
+                                    pending_dirs.push((sub, p));
+                                }
+                            }
+                            EntryKind::Symlink => {
+                                if let Some(target) = &te.symlink_target {
+                                    symlinks.push((p, target.clone()));
+                                }
+                            }
+                            EntryKind::File | EntryKind::Executable | EntryKind::Conflict => {
+                                if let Some(oid) = te.object_id {
+                                    file_dests.entry(oid).or_default().push(StreamFileDest {
+                                        path: p,
+                                        mode: te.mode,
+                                        mtime: te.mtime,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4b. Create all directories and symlinks inside staging dir.
+            for d in &dirs_to_create {
+                fs::create_dir_all(d)?;
+            }
+            for (link_path, link_target) in &symlinks {
+                if link_path.symlink_metadata().is_ok() {
+                    let _ = fs::remove_file(link_path);
+                }
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(link_target, link_path)?;
+            }
+
+            // 4c. Stream all unique file blobs in parallel waves directly to disk (ZERO pool write!).
+            let mut remaining_ids: Vec<ObjectId> = file_dests.keys().copied().collect();
+            let dest_map = Arc::new(file_dests);
+            let mut chunked_files: Vec<(ObjectId, ChunkManifest)> = Vec::new();
+
+            if let PullBackend::Peer(client) = &backend {
+                if remaining_ids.len() >= 4 {
+                    let batch_conc = batch_sync_concurrency(concurrency);
+                    for chunk_size in [256usize, 64usize] {
+                        if remaining_ids.len() < 4 {
+                            break;
+                        }
+                        let chunks: Vec<Vec<ObjectId>> =
+                            remaining_ids.chunks(chunk_size).map(|c| c.to_vec()).collect();
+                        let mut iter = chunks.into_iter();
+                        let Some(first_chunk) = iter.next() else {
+                            break;
+                        };
+                        let first_hex: Vec<String> =
+                            first_chunk.iter().map(|id| id.to_hex()).collect();
+                        let Some(first_frames) = client.batch_get(&first_hex, &[]).await? else {
+                            break;
+                        };
+                        let mut got_set: HashSet<ObjectId> =
+                            HashSet::with_capacity(remaining_ids.len());
+                        let (g0, c0) = stream_write_blob_batch(
+                            first_frames,
+                            dest_map.clone(),
+                            bytes_written.clone(),
+                            blobs_fetched.clone(),
+                        )
+                        .await?;
+                        got_set.extend(g0);
+                        chunked_files.extend(c0);
+
+                        let sem = Arc::new(Semaphore::new(batch_conc));
+                        let mut set: JoinSet<Result<(Vec<ObjectId>, Vec<(ObjectId, ChunkManifest)>)>> =
+                            JoinSet::new();
+                        for chunk in iter {
+                            let permit = sem.clone().acquire_owned().await?;
+                            let c = client.clone();
+                            let dm = dest_map.clone();
+                            let bw = bytes_written.clone();
+                            let bf = blobs_fetched.clone();
+                            set.spawn(async move {
+                                let _permit = permit;
+                                let hexes: Vec<String> =
+                                    chunk.iter().map(|id| id.to_hex()).collect();
+                                match c.batch_get(&hexes, &[]).await? {
+                                    Some(frames) => stream_write_blob_batch(frames, dm, bw, bf).await,
+                                    None => Ok((Vec::new(), Vec::new())),
+                                }
+                            });
+                        }
+                        while let Some(res) = set.join_next().await {
+                            let (g, ch) = res??;
+                            got_set.extend(g);
+                            chunked_files.extend(ch);
+                        }
+                        remaining_ids.retain(|id| !got_set.contains(id));
+                    }
+                }
+            }
+
+            // Individual fallback for oversized Peer blobs or S3 transport.
+            if !remaining_ids.is_empty() {
+                let sem = Arc::new(Semaphore::new(concurrency));
+                let mut set: JoinSet<Result<Option<(ObjectId, ChunkManifest)>>> = JoinSet::new();
+                for id in remaining_ids {
+                    let permit = sem.clone().acquire_owned().await?;
+                    let b = backend.clone();
+                    let dm = dest_map.clone();
+                    let bw = bytes_written.clone();
+                    let bf = blobs_fetched.clone();
+                    set.spawn(async move {
+                        let _permit = permit;
+                        let frame = b
+                            .get_blob(id)
+                            .await?
+                            .ok_or_else(|| anyhow!("missing cache file blob {id} on remote"))?;
+                        tokio::task::spawn_blocking(move || -> Result<_> {
+                            validate_raw_blob_frame(&frame)?;
+                            match decode_and_verify_blob_frame(&id, &frame)? {
+                                DecodedBlobFrame::Raw(payload) => {
+                                    if let Some(dests) = dm.get(&id) {
+                                        for dest in dests {
+                                            write_streamed_file(dest, &payload)?;
+                                            bw.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                                        }
+                                    }
+                                    bf.fetch_add(1, Ordering::Relaxed);
+                                    Ok(None)
+                                }
+                                DecodedBlobFrame::Chunked(manifest) => {
+                                    bf.fetch_add(1, Ordering::Relaxed);
+                                    Ok(Some((id, manifest)))
+                                }
+                            }
+                        })
+                        .await
+                        .map_err(|e| anyhow!("stream individual blob panicked: {e}"))?
+                    });
+                }
+                while let Some(res) = set.join_next().await {
+                    if let Some(ch) = res?? {
+                        chunked_files.push(ch);
+                    }
+                }
+            }
+
+            // 4d. Stream-assemble any >4 MiB chunked files (fetch chunks in parallel, write sequentially).
+            for (file_oid, manifest) in chunked_files {
+                let unique_chunks: Vec<ObjectId> = {
+                    let mut seen = HashSet::with_capacity(manifest.chunks.len());
+                    manifest
+                        .chunks
+                        .iter()
+                        .copied()
+                        .filter(|c| seen.insert(*c))
+                        .collect()
+                };
+                let chunk_frames =
+                    fetch_raw_blob_frames(&backend, unique_chunks, concurrency).await?;
+                blobs_fetched.fetch_add(chunk_frames.len(), Ordering::Relaxed);
+                let dm = dest_map.clone();
+                let bw = bytes_written.clone();
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    let mut decoded_chunks: HashMap<ObjectId, Vec<u8>> =
+                        HashMap::with_capacity(chunk_frames.len());
+                    let pairs: Vec<(ObjectId, Vec<u8>)> = chunk_frames.into_iter().collect();
+                    let decoded: Vec<Result<(ObjectId, Vec<u8>)>> = pairs
+                        .into_par_iter()
+                        .map(|(cid, frame)| match decode_and_verify_blob_frame(&cid, &frame)? {
+                            DecodedBlobFrame::Raw(part) => Ok((cid, part)),
+                            DecodedBlobFrame::Chunked(_) => {
+                                bail!("nested chunked blob {cid} inside {file_oid}")
+                            }
+                        })
+                        .collect();
+                    for res in decoded {
+                        let (cid, part) = res?;
+                        decoded_chunks.insert(cid, part);
+                    }
+                    if let Some(dests) = dm.get(&file_oid) {
+                        for dest in dests {
+                            let mut f = fs::File::create(&dest.path)
+                                .with_context(|| format!("create {}", dest.path.display()))?;
+                            for cid in &manifest.chunks {
+                                let part = decoded_chunks.get(cid).ok_or_else(|| {
+                                    anyhow!("missing chunk {cid} for file {file_oid}")
+                                })?;
+                                f.write_all(part)?;
+                                bw.fetch_add(part.len() as u64, Ordering::Relaxed);
+                            }
+                            #[cfg(unix)]
+                            {
+                                let perm = if dest.mode != 0 {
+                                    dest.mode & 0o777
+                                } else {
+                                    0o644
+                                };
+                                let _ = f.set_permissions(fs::Permissions::from_mode(perm));
+                            }
+                            if dest.mtime > 0 {
+                                let _ = f.set_modified(
+                                    UNIX_EPOCH + Duration::from_secs(dest.mtime as u64),
+                                );
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| anyhow!("assemble chunked file panicked: {e}"))??;
+            }
+            Ok(())
+        }
+    });
+
+    if let Err(err) = stream_res {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+    }
+    let fetch_and_unpack_ms = t_fetch.elapsed().as_millis() as u64;
+
+    // 5. Atomically swap staging dir into `<workspace>/<cache_path>`.
+    if target_dir.symlink_metadata().is_ok() {
+        let rm_res = if target_dir.is_dir()
+            && !target_dir.symlink_metadata()?.file_type().is_symlink()
+        {
+            fs::remove_dir_all(&target_dir)
+        } else {
+            fs::remove_file(&target_dir)
+        };
+        if let Err(err) = rm_res {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(err).with_context(|| format!("remove existing {}", target_dir.display()));
+        }
+    }
+    if let Err(err) = fs::rename(&tmp_dir, &target_dir) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(err).with_context(|| format!("publish streamed cache {}", target_dir.display()));
+    }
+
+    // 6. Run build-system relocation adapter + Git-native source mtime synchronization.
+    let t_reloc = Instant::now();
+    let adapter = adapter_for_name(adapter_name);
+    let origin = CacheOriginMeta::load(&target_dir).ok().flatten();
+    let ctx = RelocateContext {
+        old_root: origin
+            .as_ref()
+            .and_then(|o| o.origin_root.as_deref())
+            .map(PathBuf::from),
+        new_root: workspace.clone(),
+        cache_dir: target_dir.clone(),
+        cache_rel_path: cache_path.to_string(),
+        baseline_mtime: origin
+            .as_ref()
+            .map(|o| o.baseline_mtime)
+            .unwrap_or(entry.baseline_mtime),
+    };
+    match adapter.relocate(&ctx) {
+        Ok(reloc) => {
+            let eff_baseline = reloc
+                .baseline_mtime
+                .unwrap_or_else(|| clamp_baseline_mtime(entry.baseline_mtime));
+
+            let mut meta = origin.unwrap_or_default();
+            meta.origin_root = Some(workspace.to_string_lossy().to_string());
+            meta.adapter = adapter_name.to_string();
+            meta.baseline_mtime = eff_baseline;
+            let _ = meta.save(&target_dir);
+
+            if matches!(
+                adapter_name.to_ascii_lowercase().as_str(),
+                "cargo" | "rust" | "ninja" | "gn"
+            ) {
+                let _ = sync_workspace_source_mtimes_from_git(
+                    &workspace,
+                    &entry.commit_oid,
+                    &head_oid,
+                    eff_baseline,
+                );
+            }
+            let relocate_ms = t_reloc.elapsed().as_millis() as u64;
+
+            Ok(StreamWarmReport {
+                warm_hit: true,
+                exact_hit,
+                cold_fallback: false,
+                inherited_from,
+                cache_dir: target_dir,
+                blobs_fetched: blobs_fetched.load(Ordering::Relaxed),
+                bytes_written: bytes_written.load(Ordering::Relaxed),
+                fetch_and_unpack_ms,
+                relocate_ms,
+                total_ms: t_total.elapsed().as_millis() as u64,
+                transport: transport_label,
+                diagnostic: None,
+            })
+        }
+        Err(err) => {
+            let _ = fs::remove_dir_all(&target_dir);
+            let _ = fs::create_dir_all(&target_dir);
+            let relocate_ms = t_reloc.elapsed().as_millis() as u64;
+            Ok(StreamWarmReport {
+                warm_hit: false,
+                exact_hit: false,
+                cold_fallback: true,
+                inherited_from,
+                cache_dir: target_dir,
+                blobs_fetched: blobs_fetched.load(Ordering::Relaxed),
+                bytes_written: bytes_written.load(Ordering::Relaxed),
+                fetch_and_unpack_ms,
+                relocate_ms,
+                total_ms: t_total.elapsed().as_millis() as u64,
+                transport: transport_label,
+                diagnostic: Some(format!("relocation failed (fell back to cold cache): {err}")),
+            })
+        }
+    }
 }
