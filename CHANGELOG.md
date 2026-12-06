@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.2.0](https://github.com/ifdotpy/layr/compare/v2.1.5...v2.2.0) (2026-12-06)
+
+### Performance
+
+* **node:** replace blocking per-fault prefetch in `ChunkedBlockDevice` with an async coalescing HTTP/2 `batch-get` actor (1.2 ms micro-batching up to 32 chunks, full single-flight dedup across demand + prefetched neighbors, parallel `rayon` zstd decode, and async background NVMe persistence off the NBD critical path)
+* **nbd:** dispatch NBD `READ`s on Tokio's high-concurrency blocking pool instead of starving `rayon` compute threads and tune `/sys/block/nbdX/queue/{read_ahead_kb=1024,nr_requests=256}`
+* **erofs:** pack EROFS file data blocks by Cargo hotness tier (`.fingerprint/**` -> `*.rmeta`/`*.d` -> `*.rlib`/libs -> binaries) and stream Tier-0 hot chunks (`hot_data_chunks`) asynchronously on mount
+* **daemon:** add 5s TTL metadata snapshot cache and persistent `PeerClient` reuse in `layr-node-daemon` for sub-50ms `shared_ro_hit` mounts
+
 ## [2.1.5](https://github.com/ifdotpy/layr/compare/v2.1.4...v2.1.5) (2026-12-06)
 
 ### Bug Fixes

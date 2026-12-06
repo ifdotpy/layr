@@ -65,6 +65,11 @@ pub struct BlockImageManifest {
     /// Number of leading chunks containing EROFS superblock + inodes + directory blocks
     /// (prefetched eagerly on mount so `ls`/`stat`/Cargo `.fingerprint` scan hits RAM in ~15 ms).
     pub metadata_chunks: usize,
+    /// Number of leading chunks (including metadata) covering Tier-0 hot files such as Cargo
+    /// `.fingerprint/**` and cache metadata, streamed asynchronously in the background right
+    /// after mount so incremental fingerprint scans hit RAM with zero network RTTs.
+    #[serde(default)]
+    pub hot_data_chunks: usize,
     /// Optional origin workspace path (for Cargo relocation checks).
     #[serde(default)]
     pub origin_root: Option<String>,
@@ -252,18 +257,33 @@ pub fn build_erofs_tree_to_pool(
     }
     let metadata_end_block = next_blk;
 
-    // Assign block addresses to symlinks & regular files
-    for node in &mut nodes {
+    // Assign block addresses to symlinks & regular files ordered by hotness tier:
+    //   Tier 0: Cargo `.fingerprint/**`, `.layr-cache-meta.json`, `CACHEDIR.TAG` (scanned every run)
+    //   Tier 1: `*.rmeta`, `*.d`, `build/**/output`, `build/**/root-output` (rustc incremental reads)
+    //   Tier 2: `*.rlib`, `*.a`, `*.so`, `*.dylib` (linker reads)
+    //   Tier 3: everything else (test/app binaries, misc)
+    let mut data_indices: Vec<(u8, usize)> = Vec::new();
+    for (idx, node) in nodes.iter().enumerate() {
         if !matches!(node.payload, NodePayload::Dir { .. }) {
-            let blks = node.blocks_needed();
-            if blks > 0 {
-                node.data_blkaddr = next_blk;
-                next_blk = next_blk
-                    .checked_add(blks)
-                    .ok_or_else(|| anyhow!("EROFS image exceeds 16 TiB (u32 4 KiB block limit)"))?;
-            } else {
-                node.data_blkaddr = EROFS_NULL_ADDR;
+            let tier = file_hotness_tier(&nodes, idx);
+            data_indices.push((tier, idx));
+        }
+    }
+    data_indices.sort_by_key(|&(tier, idx)| (tier, idx));
+
+    let mut tier0_end_block = metadata_end_block;
+    for &(tier, idx) in &data_indices {
+        let blks = nodes[idx].blocks_needed();
+        if blks > 0 {
+            nodes[idx].data_blkaddr = next_blk;
+            next_blk = next_blk
+                .checked_add(blks)
+                .ok_or_else(|| anyhow!("EROFS image exceeds 16 TiB (u32 4 KiB block limit)"))?;
+            if tier == 0 {
+                tier0_end_block = next_blk;
             }
+        } else {
+            nodes[idx].data_blkaddr = EROFS_NULL_ADDR;
         }
     }
 
@@ -271,6 +291,10 @@ pub fn build_erofs_tree_to_pool(
     let total_bytes = (total_blocks as u64) * (EROFS_BLOCK_SIZE as u64);
     let metadata_bytes = (metadata_end_block as u64) * (EROFS_BLOCK_SIZE as u64);
     let metadata_chunks = (metadata_bytes as usize).div_ceil(chunk_size);
+    let hot_bytes = (tier0_end_block as u64) * (EROFS_BLOCK_SIZE as u64);
+    let hot_data_chunks = (hot_bytes as usize)
+        .div_ceil(chunk_size)
+        .min(metadata_chunks + 128); // cap background hot prefetch at +32 MiB (128 x 256 KiB)
 
     // 4. Stream blocks directly into `chunk_size` BLAKE3 chunks in parallel batches (~16 MiB peak RAM).
     let mut chunker = ParallelChunkWriter::new(pool, chunk_size);
@@ -314,9 +338,10 @@ pub fn build_erofs_tree_to_pool(
         }
     }
 
-    // 4d. Symlink & regular file data blocks (4 KiB aligned)
+    // 4d. Symlink & regular file data blocks (4 KiB aligned, in exact `data_indices` hotness order!)
     let mut copy_buf = vec![0u8; chunk_size];
-    for node in &nodes {
+    for &(_tier, idx) in &data_indices {
+        let node = &nodes[idx];
         match &node.payload {
             NodePayload::Dir { .. } => {}
             NodePayload::Symlink { target } => {
@@ -371,6 +396,7 @@ pub fn build_erofs_tree_to_pool(
         file_count,
         dir_count,
         metadata_chunks,
+        hot_data_chunks,
         origin_root,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
@@ -456,6 +482,7 @@ pub fn build_raw_ext4_tree_to_pool(
         file_count: 1,
         dir_count: 0,
         metadata_chunks: 16.min(chunk_count),
+        hot_data_chunks: 16.min(chunk_count),
         origin_root: None,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
@@ -498,6 +525,53 @@ pub fn build_raw_ext4_tree_to_pool(
         chunk_count,
         unique_chunks_written: chunk_count,
     })
+}
+
+/// Classify a file node into a contiguous EROFS placement hotness tier (0 = hottest):
+/// - Tier 0: Cargo `.fingerprint/**`, `.layr-cache-meta.json`, `CACHEDIR.TAG`, `.rustc_info.json`
+/// - Tier 1: `*.rmeta`, `*.d`, `build/**/{output,root-output,invoked.timestamp}`
+/// - Tier 2: `*.rlib`, `*.a`, `*.so`, `*.dylib`
+/// - Tier 3: everything else (test/app binaries, large misc blobs)
+fn file_hotness_tier(nodes: &[FsNode], idx: usize) -> u8 {
+    let name = nodes[idx].name.as_str();
+    if name == ".layr-cache-meta.json"
+        || name == "CACHEDIR.TAG"
+        || name == ".rustc_info.json"
+        || name == ".cargo-lock"
+    {
+        return 0;
+    }
+    let mut cur = nodes[idx].parent;
+    let mut in_fingerprint = false;
+    let mut in_build = false;
+    while cur != 0 {
+        let dir_name = nodes[cur].name.as_str();
+        if dir_name == ".fingerprint" {
+            in_fingerprint = true;
+            break;
+        }
+        if dir_name == "build" {
+            in_build = true;
+        }
+        cur = nodes[cur].parent;
+    }
+    if in_fingerprint {
+        return 0;
+    }
+    if name.ends_with(".rmeta")
+        || name.ends_with(".d")
+        || (in_build && (name == "output" || name == "root-output" || name == "invoked.timestamp"))
+    {
+        return 1;
+    }
+    if name.ends_with(".rlib")
+        || name.ends_with(".a")
+        || name.ends_with(".so")
+        || name.ends_with(".dylib")
+    {
+        return 2;
+    }
+    3
 }
 
 fn walk_dir_recursive(

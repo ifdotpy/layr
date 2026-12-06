@@ -55,11 +55,12 @@ pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> R
         match cmd_type {
             NBD_CMD_DISC => break,
             NBD_CMD_READ => {
-                // Dispatch reads concurrently on rayon so multiple in-flight kernel page faults
-                // overlap network/NVMe latency; replies are serialized by `writer` lock.
+                // Dispatch reads concurrently on Tokio's high-concurrency blocking pool (up to 512
+                // in-flight kernel page faults) so network coalescing never starves `rayon` zstd
+                // workers; fall back to `rayon::spawn` when no Tokio handle is attached.
                 let b = backend.clone();
                 let w = writer.clone();
-                rayon::spawn(move || {
+                let task = move || {
                     let mut data = vec![0u8; length];
                     let err_code: u32 = match b.read_at(offset, &mut data) {
                         Ok(()) => 0,
@@ -74,7 +75,12 @@ pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> R
                     if err_code == 0 {
                         let _ = guard.write_all(&data);
                     }
-                });
+                };
+                if let Some(rt) = backend.runtime_handle() {
+                    rt.spawn_blocking(task);
+                } else {
+                    rayon::spawn(task);
+                }
             }
             NBD_CMD_WRITE => {
                 let mut payload = vec![0u8; length];
@@ -254,6 +260,12 @@ mod linux_nbd {
             }
             thread::sleep(std::time::Duration::from_millis(5));
         }
+
+        // Tune Linux NBD queue for high-throughput lazy paging (1 MiB kernel read-ahead +
+        // 256 in-flight request slots so sequential `.rlib`/`.rmeta` reads issue large coalesced
+        // requests instead of small 4–32 KiB faults).
+        let _ = fs::write(format!("/sys/block/{dev_name}/queue/read_ahead_kb"), "1024\n");
+        let _ = fs::write(format!("/sys/block/{dev_name}/queue/nr_requests"), "256\n");
 
         Ok(AttachedNbd {
             dev_path,

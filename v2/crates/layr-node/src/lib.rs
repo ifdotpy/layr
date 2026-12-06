@@ -100,6 +100,7 @@ mod tests {
         assert!(rep.manifest.total_bytes >= 150 * 1024);
         assert!(rep.chunk_count >= 3);
         assert_eq!(rep.manifest.baseline_mtime, baseline);
+        assert!(rep.manifest.hot_data_chunks >= rep.manifest.metadata_chunks);
 
         // Reassemble via ChunkedBlockDevice (simulating lazy paging) and verify every file!
         let tree = Tree::decode(&pool.get_blob(&rep.tree_id).unwrap()).unwrap();

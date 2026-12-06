@@ -139,6 +139,8 @@ struct PodMount {
     _cow_nbd: Option<AttachedNbd>,
 }
 
+const META_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
 struct DaemonState {
     cfg: NodeDaemonConfig,
     pool: ObjectPool,
@@ -147,6 +149,8 @@ struct DaemonState {
     ro_mount_lock: Mutex<()>,
     ro_mounts: Mutex<HashMap<String, Arc<SharedRoMount>>>,
     pod_mounts: Mutex<HashMap<String, PodMount>>,
+    meta_cache: Mutex<HashMap<String, (Instant, layr_net::ProjectMetaSnapshot)>>,
+    peer_clients: Mutex<HashMap<String, Arc<PeerClient>>>,
 }
 
 impl DaemonState {
@@ -187,25 +191,53 @@ impl DaemonState {
         ))
     }
 
+    fn get_or_create_peer_client(&self, peer_url: &str) -> Result<Option<Arc<PeerClient>>> {
+        if let Some(existing) = self.peer_clients.lock().unwrap().get(peer_url).cloned() {
+            return Ok(Some(existing));
+        }
+        let gcfg = GlobalConfig::load_or_init(&self.cfg.layr_home)?;
+        let Ok(RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url }) =
+            RemoteTransport::parse(peer_url)
+        else {
+            return Ok(None);
+        };
+        let tok = gcfg
+            .remotes
+            .values()
+            .find(|r| r.url == peer_url)
+            .and_then(|r| r.auth_token.clone())
+            .or_else(|| std::env::var("LAYR_AUTH_TOKEN").ok().filter(|s| !s.is_empty()));
+        let client = Arc::new(PeerClient::new(base_url, gcfg.peer)?.with_bearer_token(tok));
+        self.peer_clients
+            .lock()
+            .unwrap()
+            .insert(peer_url.to_string(), client.clone());
+        Ok(Some(client))
+    }
+
     fn fetch_meta_snapshot(
         &self,
         project: &str,
         peer_url: Option<&str>,
         s3_url: Option<&str>,
     ) -> Result<layr_net::ProjectMetaSnapshot> {
-        let gcfg = GlobalConfig::load_or_init(&self.cfg.layr_home)?;
+        let cache_key = format!(
+            "{project}|{}|{}",
+            peer_url.unwrap_or(""),
+            s3_url.unwrap_or("")
+        );
+        if let Some((ts, snap)) = self.meta_cache.lock().unwrap().get(&cache_key) {
+            if ts.elapsed() < META_CACHE_TTL {
+                return Ok(snap.clone());
+            }
+        }
         if let Some(u) = peer_url {
-            if let Ok(RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url }) =
-                RemoteTransport::parse(u)
-            {
-                let tok = gcfg
-                    .remotes
-                    .values()
-                    .find(|r| r.url == u)
-                    .and_then(|r| r.auth_token.clone())
-                    .or_else(|| std::env::var("LAYR_AUTH_TOKEN").ok().filter(|s| !s.is_empty()));
-                let client = PeerClient::new(base_url, gcfg.peer.clone())?.with_bearer_token(tok);
+            if let Ok(Some(client)) = self.get_or_create_peer_client(u) {
                 if let Ok(snap) = client.get_project_meta_blocking(project, None, true) {
+                    self.meta_cache
+                        .lock()
+                        .unwrap()
+                        .insert(cache_key, (Instant::now(), snap.clone()));
                     return Ok(snap);
                 }
             }
@@ -214,6 +246,10 @@ impl DaemonState {
             let t = RemoteTransport::parse(u)?;
             let s3 = S3Store::from_transport(&t, None)?;
             if let Some(snap) = s3.get_project_meta(project)? {
+                self.meta_cache
+                    .lock()
+                    .unwrap()
+                    .insert(cache_key, (Instant::now(), snap.clone()));
                 return Ok(snap);
             }
         }
@@ -309,6 +345,10 @@ impl DaemonState {
         fs::create_dir_all(&mount_point)?;
         let nbd = attach_nbd(dev.clone())?;
         mount_fs("erofs", nbd.dev_path(), &mount_point, "ro")?;
+
+        // Stream Tier-0 hot data (e.g. Cargo `.fingerprint/**`) asynchronously into RAM right
+        // after mount so Cargo's initial fingerprint scan hits RAM with zero network RTTs!
+        dev.spawn_prefetch_hot_data();
 
         let shared = Arc::new(SharedRoMount {
             mount_point,
@@ -577,6 +617,8 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
         ro_mount_lock: Mutex::new(()),
         ro_mounts: Mutex::new(HashMap::new()),
         pod_mounts: Mutex::new(HashMap::new()),
+        meta_cache: Mutex::new(HashMap::new()),
+        peer_clients: Mutex::new(HashMap::new()),
     });
 
     let listener = UnixListener::bind(&cfg.socket_path)

@@ -14,12 +14,15 @@ use anyhow::{anyhow, bail, Context, Result};
 use layr_core::GlobalConfig;
 use layr_net::{PeerClient, RemoteTransport, S3Store};
 use layr_objects::{decode_and_verify_blob_frame, DecodedBlobFrame, ObjectId, ObjectPool};
-use std::collections::{HashMap, VecDeque};
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, Semaphore};
 
 /// Abstract block device trait served by the NBD server.
 pub trait BlockBackend: Send + Sync {
@@ -31,6 +34,10 @@ pub trait BlockBackend: Send + Sync {
     }
     fn flush(&self) -> Result<()> {
         Ok(())
+    }
+    /// Optional Tokio runtime handle so NBD can dispatch concurrent reads without starving `rayon`.
+    fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        None
     }
 }
 
@@ -86,20 +93,21 @@ impl RemoteChunkFetcher {
         })
     }
 
-    pub fn fetch_batch(&self, rt: &tokio::runtime::Handle, ids: &[ObjectId]) -> Result<HashMap<ObjectId, Vec<u8>>> {
+    pub async fn fetch_batch_async(&self, ids: &[ObjectId]) -> Result<HashMap<ObjectId, Vec<u8>>> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
         let hexes: Vec<String> = ids.iter().map(|id| id.to_hex()).collect();
         match self {
             Self::None => Ok(HashMap::new()),
-            Self::Peer(peer) => fetch_peer_frames(rt, peer, &hexes),
-            Self::S3(s3) => fetch_s3_frames(rt, s3, ids),
+            Self::Peer(peer) => fetch_peer_frames_async(peer, &hexes).await,
+            Self::S3(s3) => fetch_s3_frames_async(s3, ids).await,
             Self::PeerWithS3 { peer, s3 } => {
-                let mut got = fetch_peer_frames(rt, peer, &hexes).unwrap_or_default();
-                let missing: Vec<ObjectId> = ids.iter().copied().filter(|id| !got.contains_key(id)).collect();
+                let mut got = fetch_peer_frames_async(peer, &hexes).await.unwrap_or_default();
+                let missing: Vec<ObjectId> =
+                    ids.iter().copied().filter(|id| !got.contains_key(id)).collect();
                 if !missing.is_empty() {
-                    if let Ok(extra) = fetch_s3_frames(rt, s3, &missing) {
+                    if let Ok(extra) = fetch_s3_frames_async(s3, &missing).await {
                         got.extend(extra);
                     }
                 }
@@ -107,16 +115,20 @@ impl RemoteChunkFetcher {
             }
         }
     }
+
+    pub fn fetch_batch(&self, rt: &tokio::runtime::Handle, ids: &[ObjectId]) -> Result<HashMap<ObjectId, Vec<u8>>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        rt.block_on(self.fetch_batch_async(ids))
+    }
 }
 
-fn fetch_peer_frames(
-    rt: &tokio::runtime::Handle,
+async fn fetch_peer_frames_async(
     peer: &Arc<PeerClient>,
     hexes: &[String],
 ) -> Result<HashMap<ObjectId, Vec<u8>>> {
-    let p = peer.clone();
-    let h = hexes.to_vec();
-    let res = rt.block_on(async move { p.batch_get(&h, &[]).await })?;
+    let res = peer.batch_get(hexes, &[]).await?;
     let mut out = HashMap::new();
     if let Some(batch) = res {
         for (kind, id_hex, frame) in batch {
@@ -130,22 +142,17 @@ fn fetch_peer_frames(
     Ok(out)
 }
 
-fn fetch_s3_frames(
-    rt: &tokio::runtime::Handle,
+async fn fetch_s3_frames_async(
     s3: &Arc<S3Store>,
     ids: &[ObjectId],
 ) -> Result<HashMap<ObjectId, Vec<u8>>> {
-    let s = s3.clone();
-    let list = ids.to_vec();
-    rt.block_on(async move {
-        let mut out = HashMap::new();
-        for id in list {
-            if let Ok(Some(frame)) = s.get_blob_async(&id).await {
-                out.insert(id, frame);
-            }
+    let mut out = HashMap::new();
+    for &id in ids {
+        if let Ok(Some(frame)) = s3.get_blob_async(&id).await {
+            out.insert(id, frame);
         }
-        Ok(out)
-    })
+    }
+    Ok(out)
 }
 
 struct ChunkLru {
@@ -191,17 +198,35 @@ pub struct ChunkStats {
     pub bytes_fetched: AtomicU64,
 }
 
-/// Shared lazy-paging read-only block device backed by a Layr `ChunkManifest` + 3-tier cache.
+struct FetchReq {
+    id: ObjectId,
+    chunk_idx: usize,
+    reply: oneshot::Sender<Result<Arc<Vec<u8>>>>,
+}
+
+type InflightMap = Arc<Mutex<HashMap<ObjectId, Vec<oneshot::Sender<Result<Arc<Vec<u8>>>>>>>>;
+
+const COALESCE_WINDOW: Duration = Duration::from_micros(1200);
+const MAX_COALESCE_BATCH: usize = 32;
+const MAX_INFLIGHT_RPCS: usize = 8;
+const SEQ_PREFETCH_NEIGHBORS: usize = 6;
+
+/// Shared lazy-paging read-only block device backed by a Layr `ChunkManifest` + 3-tier cache:
+/// - Tier 1: Shared RAM LRU
+/// - Tier 2: Shared local NVMe `ObjectPool` (persisted asynchronously off the NBD critical path!)
+/// - Tier 3: Async coalescing HTTP/2 `batch-get` actor (1.2 ms micro-batching up to 32 chunks,
+///   full single-flight dedup across both demand & prefetch chunks, parallel `rayon` zstd decode).
 pub struct ChunkedBlockDevice {
     pub manifest: BlockImageManifest,
-    pub chunks: Vec<ObjectId>,
+    pub chunks: Arc<Vec<ObjectId>>,
     pool: ObjectPool,
     fetcher: RemoteChunkFetcher,
     rt: tokio::runtime::Handle,
-    lru: Mutex<ChunkLru>,
-    inflight: Mutex<HashMap<ObjectId, Arc<(Mutex<bool>, Condvar)>>>,
+    lru: Arc<Mutex<ChunkLru>>,
+    inflight: InflightMap,
+    fetch_tx: mpsc::UnboundedSender<FetchReq>,
+    nvme_tx: mpsc::Sender<(ObjectId, Vec<u8>)>,
     pub stats: Arc<ChunkStats>,
-    prefetch_ahead: usize,
 }
 
 impl ChunkedBlockDevice {
@@ -215,30 +240,141 @@ impl ChunkedBlockDevice {
         stats: Arc<ChunkStats>,
     ) -> Self {
         let cap_chunks = ((mem_cache_mb * 1024 * 1024) / manifest.chunk_size.max(4096)).max(64);
+        let chunks = Arc::new(chunks);
+        let lru = Arc::new(Mutex::new(ChunkLru::new(cap_chunks)));
+        let inflight: InflightMap = Arc::new(Mutex::new(HashMap::new()));
+
+        // Background NVMe persistence worker (off the NBD page-fault hot path!)
+        let (nvme_tx, mut nvme_rx) = mpsc::channel::<(ObjectId, Vec<u8>)>(2048);
+        {
+            let pool_bg = pool.clone();
+            rt.spawn(async move {
+                let mut batch: Vec<(ObjectId, Vec<u8>)> = Vec::with_capacity(64);
+                while let Some(item) = nvme_rx.recv().await {
+                    batch.push(item);
+                    while batch.len() < 64 {
+                        match nvme_rx.try_recv() {
+                            Ok(next) => batch.push(next),
+                            Err(_) => break,
+                        }
+                    }
+                    let items = std::mem::take(&mut batch);
+                    let p = pool_bg.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        items.into_par_iter().for_each(|(oid, frame)| {
+                            let _ = p.put_blob_raw_frame(&oid, &frame, false);
+                        });
+                    })
+                    .await;
+                }
+            });
+        }
+
+        // Async coalescing HTTP/2 batch-get actor
+        let (fetch_tx, fetch_rx) = mpsc::unbounded_channel::<FetchReq>();
+        {
+            let actor_chunks = chunks.clone();
+            let actor_pool = pool.clone();
+            let actor_fetcher = fetcher.clone();
+            let actor_lru = lru.clone();
+            let actor_inflight = inflight.clone();
+            let actor_stats = stats.clone();
+            let actor_nvme = nvme_tx.clone();
+            let actor_rt = rt.clone();
+            rt.spawn(async move {
+                run_coalescing_fetcher(
+                    fetch_rx,
+                    actor_chunks,
+                    actor_pool,
+                    actor_fetcher,
+                    actor_lru,
+                    actor_inflight,
+                    actor_stats,
+                    actor_nvme,
+                    actor_rt,
+                )
+                .await;
+            });
+        }
+
         Self {
             manifest,
             chunks,
             pool,
             fetcher,
             rt,
-            lru: Mutex::new(ChunkLru::new(cap_chunks)),
-            inflight: Mutex::new(HashMap::new()),
+            lru,
+            inflight,
+            fetch_tx,
+            nvme_tx,
             stats,
-            prefetch_ahead: 4,
         }
     }
 
     /// Eagerly prefetch the leading metadata chunks (EROFS superblock + inodes + dirents) in a
-    /// single pipelined `batch-get` RPC so `ls`/`stat`/Cargo fingerprint scans hit RAM immediately.
+    /// pipelined `batch-get` RPC with parallel `rayon` zstd decompression.
     pub fn prefetch_metadata(&self) -> Result<usize> {
         let count = self.manifest.metadata_chunks.min(self.chunks.len());
         if count == 0 {
             return Ok(0);
         }
-        let missing: Vec<ObjectId> = self.chunks[..count]
+        self.prefetch_range_sync(0, count)
+    }
+
+    /// Stream Tier-0 hot data chunks (e.g. Cargo `.fingerprint/**`) asynchronously in the
+    /// background right after mount so Cargo's initial scan hits RAM with zero network RTTs.
+    pub fn spawn_prefetch_hot_data(&self) {
+        let start = self.manifest.metadata_chunks.min(self.chunks.len());
+        let end = self.manifest.hot_data_chunks.min(self.chunks.len());
+        if end <= start {
+            return;
+        }
+        let ids: Vec<ObjectId> = self.chunks[start..end].to_vec();
+        let pool = self.pool.clone();
+        let fetcher = self.fetcher.clone();
+        let lru = self.lru.clone();
+        let inflight = self.inflight.clone();
+        let stats = self.stats.clone();
+        let nvme_tx = self.nvme_tx.clone();
+        self.rt.spawn(async move {
+            let sem = Arc::new(Semaphore::new(4));
+            for batch in ids.chunks(32) {
+                let mut to_fetch = Vec::with_capacity(batch.len());
+                {
+                    let lru_g = lru.lock().unwrap();
+                    let mut inf_g = inflight.lock().unwrap();
+                    for &oid in batch {
+                        if lru_g.get(&oid).is_some() || pool.has_blob(&oid) || inf_g.contains_key(&oid) {
+                            continue;
+                        }
+                        inf_g.insert(oid, Vec::new());
+                        to_fetch.push(oid);
+                    }
+                }
+                if to_fetch.is_empty() {
+                    continue;
+                }
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
+                let f = fetcher.clone();
+                let l = lru.clone();
+                let inf = inflight.clone();
+                let st = stats.clone();
+                let nv = nvme_tx.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    execute_remote_batch(to_fetch, f, l, inf, st, nv).await;
+                });
+            }
+        });
+    }
+
+    fn prefetch_range_sync(&self, start: usize, end: usize) -> Result<usize> {
+        let missing: Vec<ObjectId> = self.chunks[start..end]
             .iter()
             .copied()
-            .filter(|id| !self.pool.has_blob(id))
+            .filter(|id| !self.pool.has_blob(id) && self.lru.lock().unwrap().get(id).is_none())
             .collect();
         if missing.is_empty() {
             return Ok(0);
@@ -246,14 +382,25 @@ impl ChunkedBlockDevice {
         let mut fetched = 0usize;
         for batch in missing.chunks(64) {
             let frames = self.fetcher.fetch_batch(&self.rt, batch)?;
-            for (oid, frame) in frames {
-                if let DecodedBlobFrame::Raw(payload) = decode_and_verify_blob_frame(&oid, &frame)? {
-                    let _ = self.pool.put_blob_raw_frame(&oid, &frame, false);
-                    self.stats.bytes_fetched.fetch_add(frame.len() as u64, Ordering::Relaxed);
-                    self.stats.remote_fetches.fetch_add(1, Ordering::Relaxed);
-                    self.lru.lock().unwrap().insert(oid, Arc::new(payload));
-                    fetched += 1;
-                }
+            let frame_vec: Vec<(ObjectId, Vec<u8>)> = frames.into_iter().collect();
+            let decoded: Vec<Result<(ObjectId, Vec<u8>, Vec<u8>)>> = frame_vec
+                .into_par_iter()
+                .map(|(oid, frame)| {
+                    match decode_and_verify_blob_frame(&oid, &frame)? {
+                        DecodedBlobFrame::Raw(payload) => Ok((oid, payload, frame)),
+                        _ => bail!("expected raw chunk frame for {oid}"),
+                    }
+                })
+                .collect();
+            for item in decoded {
+                let (oid, payload, frame) = item?;
+                self.stats
+                    .bytes_fetched
+                    .fetch_add(frame.len() as u64, Ordering::Relaxed);
+                self.stats.remote_fetches.fetch_add(1, Ordering::Relaxed);
+                self.lru.lock().unwrap().insert(oid, Arc::new(payload));
+                let _ = self.nvme_tx.try_send((oid, frame));
+                fetched += 1;
             }
         }
         Ok(fetched)
@@ -265,7 +412,7 @@ impl ChunkedBlockDevice {
             .get(chunk_idx)
             .ok_or_else(|| anyhow!("chunk index {chunk_idx} out of bounds ({})", self.chunks.len()))?;
 
-        // Tier 1: RAM LRU
+        // Tier 1: RAM LRU (fast path, zero actor hop)
         if let Some(hit) = self.lru.lock().unwrap().get(&id) {
             self.stats.mem_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
@@ -279,66 +426,210 @@ impl ChunkedBlockDevice {
             return Ok(data);
         }
 
-        // Single-flight dedup across concurrent threads/pods
-        let waiter = {
-            let mut map = self.inflight.lock().unwrap();
-            if let Some(existing) = map.get(&id) {
-                Some(existing.clone())
-            } else {
-                map.insert(id, Arc::new((Mutex::new(false), Condvar::new())));
-                None
+        // Tier 3: Coalescing async batcher (dedup + micro-batch + parallel zstd + async NVMe)
+        let (tx, rx) = oneshot::channel();
+        self.fetch_tx
+            .send(FetchReq {
+                id,
+                chunk_idx,
+                reply: tx,
+            })
+            .map_err(|_| anyhow!("chunk fetcher actor shut down"))?;
+        rx.blocking_recv()
+            .map_err(|_| anyhow!("chunk fetcher dropped reply for {id}"))?
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_coalescing_fetcher(
+    mut rx: mpsc::UnboundedReceiver<FetchReq>,
+    chunks: Arc<Vec<ObjectId>>,
+    pool: ObjectPool,
+    fetcher: RemoteChunkFetcher,
+    lru: Arc<Mutex<ChunkLru>>,
+    inflight: InflightMap,
+    stats: Arc<ChunkStats>,
+    nvme_tx: mpsc::Sender<(ObjectId, Vec<u8>)>,
+    rt: tokio::runtime::Handle,
+) {
+    let sem = Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS));
+
+    while let Some(first) = rx.recv().await {
+        let mut batch_ids: Vec<ObjectId> = Vec::with_capacity(MAX_COALESCE_BATCH);
+        let mut batch_seen: HashSet<ObjectId> = HashSet::with_capacity(MAX_COALESCE_BATCH);
+        let mut last_idx = first.chunk_idx;
+
+        let mut try_enqueue = |req: FetchReq,
+                               batch_ids: &mut Vec<ObjectId>,
+                               batch_seen: &mut HashSet<ObjectId>,
+                               last_idx: &mut usize| {
+            // Re-check RAM LRU first (a previous batch might have just resolved this chunk)
+            if let Some(hit) = lru.lock().unwrap().get(&req.id) {
+                stats.mem_hits.fetch_add(1, Ordering::Relaxed);
+                let _ = req.reply.send(Ok(hit));
+                return;
+            }
+            let mut inf = inflight.lock().unwrap();
+            if let Some(waiters) = inf.get_mut(&req.id) {
+                // Already in flight (either demand or prefetched neighbor) -> zero duplicate fetch!
+                waiters.push(req.reply);
+                return;
+            }
+            inf.insert(req.id, vec![req.reply]);
+            if batch_seen.insert(req.id) {
+                batch_ids.push(req.id);
+                *last_idx = req.chunk_idx;
             }
         };
-        if let Some(pair) = waiter {
-            let (lock, cvar) = &*pair;
-            let mut done = lock.lock().unwrap();
-            while !*done {
-                done = cvar.wait(done).unwrap();
-            }
-            if let Some(hit) = self.lru.lock().unwrap().get(&id) {
-                return Ok(hit);
-            }
-            if self.pool.has_blob(&id) {
-                let data = Arc::new(self.pool.get_blob(&id)?);
-                self.lru.lock().unwrap().insert(id, data.clone());
-                return Ok(data);
+
+        try_enqueue(first, &mut batch_ids, &mut batch_seen, &mut last_idx);
+
+        // Drain any immediately pending requests without sleeping
+        while batch_ids.len() < MAX_COALESCE_BATCH {
+            match rx.try_recv() {
+                Ok(req) => try_enqueue(req, &mut batch_ids, &mut batch_seen, &mut last_idx),
+                Err(_) => break,
             }
         }
 
-        // Tier 3: Remote fetch (this chunk + up to `prefetch_ahead` sequential neighbors)
-        let fetch_result = (|| -> Result<Arc<Vec<u8>>> {
-            let end_idx = (chunk_idx + 1 + self.prefetch_ahead).min(self.chunks.len());
-            let mut to_fetch = Vec::with_capacity(1 + self.prefetch_ahead);
-            to_fetch.push(id);
-            for &nid in &self.chunks[chunk_idx + 1..end_idx] {
-                if nid != id && !self.pool.has_blob(&nid) && self.lru.lock().unwrap().get(&nid).is_none() {
-                    to_fetch.push(nid);
+        // Brief 1.2 ms coalescing window to bundle bursty rustc/ld faults into one HTTP/2 batch-get
+        if !batch_ids.is_empty() && batch_ids.len() < MAX_COALESCE_BATCH {
+            let deadline = tokio::time::Instant::now() + COALESCE_WINDOW;
+            while batch_ids.len() < MAX_COALESCE_BATCH {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(rem, rx.recv()).await {
+                    Ok(Some(req)) => {
+                        try_enqueue(req, &mut batch_ids, &mut batch_seen, &mut last_idx);
+                    }
+                    _ => break,
                 }
             }
-            let frames = self.fetcher.fetch_batch(&self.rt, &to_fetch)?;
-            let mut target_data: Option<Arc<Vec<u8>>> = None;
-            for (oid, frame) in frames {
-                if let DecodedBlobFrame::Raw(payload) = decode_and_verify_blob_frame(&oid, &frame)? {
-                    let _ = self.pool.put_blob_raw_frame(&oid, &frame, false);
-                    self.stats.bytes_fetched.fetch_add(frame.len() as u64, Ordering::Relaxed);
-                    self.stats.remote_fetches.fetch_add(1, Ordering::Relaxed);
-                    let arc = Arc::new(payload);
-                    self.lru.lock().unwrap().insert(oid, arc.clone());
-                    if oid == id {
-                        target_data = Some(arc);
+        }
+
+        if batch_ids.is_empty() {
+            continue;
+        }
+
+        // For small sequential reads, opportunistically prefetch up to `SEQ_PREFETCH_NEIGHBORS`
+        // sequential chunks AND register them in `inflight` so concurrent faults never re-fetch!
+        if batch_ids.len() <= 16 {
+            let end_idx = (last_idx + 1 + SEQ_PREFETCH_NEIGHBORS).min(chunks.len());
+            let lru_g = lru.lock().unwrap();
+            let mut inf_g = inflight.lock().unwrap();
+            for &nid in &chunks[last_idx + 1..end_idx] {
+                if batch_ids.len() >= MAX_COALESCE_BATCH {
+                    break;
+                }
+                if !batch_seen.contains(&nid)
+                    && !inf_g.contains_key(&nid)
+                    && lru_g.get(&nid).is_none()
+                    && !pool.has_blob(&nid)
+                {
+                    inf_g.insert(nid, Vec::new());
+                    batch_seen.insert(nid);
+                    batch_ids.push(nid);
+                }
+            }
+        }
+
+        let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+        };
+        let f = fetcher.clone();
+        let l = lru.clone();
+        let inf = inflight.clone();
+        let st = stats.clone();
+        let nv = nvme_tx.clone();
+        rt.spawn(async move {
+            let _permit = permit;
+            execute_remote_batch(batch_ids, f, l, inf, st, nv).await;
+        });
+    }
+}
+
+async fn execute_remote_batch(
+    batch_ids: Vec<ObjectId>,
+    fetcher: RemoteChunkFetcher,
+    lru: Arc<Mutex<ChunkLru>>,
+    inflight: InflightMap,
+    stats: Arc<ChunkStats>,
+    nvme_tx: mpsc::Sender<(ObjectId, Vec<u8>)>,
+) {
+    let fetch_res = fetcher.fetch_batch_async(&batch_ids).await;
+    let decoded_map: Result<HashMap<ObjectId, (Arc<Vec<u8>>, Vec<u8>)>> = match fetch_res {
+        Ok(frames) => {
+            let frame_vec: Vec<(ObjectId, Vec<u8>)> = frames.into_iter().collect();
+            tokio::task::spawn_blocking(move || {
+                let decoded: Vec<Option<(ObjectId, Arc<Vec<u8>>, Vec<u8>)>> = frame_vec
+                    .into_par_iter()
+                    .map(|(oid, frame)| {
+                        if let Ok(DecodedBlobFrame::Raw(payload)) =
+                            decode_and_verify_blob_frame(&oid, &frame)
+                        {
+                            Some((oid, Arc::new(payload), frame))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let mut map = HashMap::with_capacity(decoded.len());
+                for item in decoded.into_iter().flatten() {
+                    map.insert(item.0, (item.1, item.2));
+                }
+                Ok(map)
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow!("decode worker panicked: {e}")))
+        }
+        Err(e) => Err(e),
+    };
+
+    match decoded_map {
+        Ok(mut map) => {
+            // 1. Insert all decoded chunks into RAM LRU and notify all waiters IMMEDIATELY!
+            {
+                let mut lru_g = lru.lock().unwrap();
+                for (&oid, (arc, frame)) in &map {
+                    stats
+                        .bytes_fetched
+                        .fetch_add(frame.len() as u64, Ordering::Relaxed);
+                    stats.remote_fetches.fetch_add(1, Ordering::Relaxed);
+                    lru_g.insert(oid, arc.clone());
+                }
+            }
+
+            let mut to_persist: Vec<(ObjectId, Vec<u8>)> = Vec::with_capacity(map.len());
+            for id in batch_ids {
+                let waiters = inflight.lock().unwrap().remove(&id).unwrap_or_default();
+                if let Some((arc, frame)) = map.remove(&id) {
+                    for tx in waiters {
+                        let _ = tx.send(Ok(arc.clone()));
+                    }
+                    to_persist.push((id, frame));
+                } else {
+                    for tx in waiters {
+                        let _ = tx.send(Err(anyhow!("chunk {id} missing on all remotes")));
                     }
                 }
             }
-            target_data.ok_or_else(|| anyhow!("chunk {id} (idx {chunk_idx}) missing on all remotes"))
-        })();
 
-        // Wake any single-flight waiters
-        if let Some(pair) = self.inflight.lock().unwrap().remove(&id) {
-            let (lock, cvar) = &*pair;
-            *lock.lock().unwrap() = true;
-            cvar.notify_all();
+            // 2. Persist raw frames to NVMe asynchronously (never blocks NBD replies!)
+            for item in to_persist {
+                let _ = nvme_tx.try_send(item);
+            }
         }
-        fetch_result
+        Err(e) => {
+            let msg = format!("{e:#}");
+            for id in batch_ids {
+                let waiters = inflight.lock().unwrap().remove(&id).unwrap_or_default();
+                for tx in waiters {
+                    let _ = tx.send(Err(anyhow!("remote chunk fetch failed for {id}: {msg}")));
+                }
+            }
+        }
     }
 }
 
@@ -349,6 +640,10 @@ impl BlockBackend for ChunkedBlockDevice {
 
     fn read_only(&self) -> bool {
         true
+    }
+
+    fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        Some(self.rt.clone())
     }
 
     fn read_at(&self, offset: u64, mut buf: &mut [u8]) -> Result<()> {
@@ -495,5 +790,9 @@ impl BlockBackend for CowBlockDevice {
     fn flush(&self) -> Result<()> {
         self.state.lock().unwrap().file.sync_data()?;
         Ok(())
+    }
+
+    fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        self.base.runtime_handle()
     }
 }
