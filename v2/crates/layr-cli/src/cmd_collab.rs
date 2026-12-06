@@ -895,6 +895,9 @@ pub fn cmd_cache_stats(ctx: &CliCtx) -> Result<()> {
         st.unpacked_dir_count
     );
     let mut extra = Vec::new();
+    if cc.direct_hits > 0 {
+        extra.push(format!("direct={}", cc.direct_hits));
+    }
     if cc.remote_hits > 0 {
         extra.push(format!("remote={}", cc.remote_hits));
     }
@@ -972,8 +975,20 @@ pub fn cmd_cache_gc(ctx: &CliCtx, max_gb: u64) -> Result<()> {
 }
 
 pub fn cmd_cache_cc(ctx: &CliCtx, args: Vec<String>) -> Result<i32> {
+    let project = ctx.require_project()?;
+    if let Some(code) = crate::cc_daemon::try_exec_via_cc_daemon(&ctx.home, &project, &args) {
+        return Ok(code);
+    }
     let repo = ctx.open_repo()?;
-    Ok(ActionCache::exec_compiler(&repo.pool, &repo.db, &args))
+    let remote = layr_net::PeerActionCache::from_repo(&repo).ok().flatten();
+    Ok(ActionCache::exec_compiler_with_remote(
+        &repo.pool,
+        &repo.db,
+        &args,
+        remote
+            .as_ref()
+            .map(|r| r as &dyn layr_cache::ActionCacheRemote),
+    ))
 }
 
 pub fn cmd_cache_retest(

@@ -462,6 +462,12 @@ impl PeerActionCache {
         {
             return Ok(None);
         }
+        Self::from_repo_ignoring_env(repo)
+    }
+
+    /// Build a `PeerActionCache` without consulting `LAYR_CC_LOCAL_ONLY` in the current process
+    /// (used by long-lived `layr` daemons where `local_only` is passed per-request by each client).
+    pub fn from_repo_ignoring_env(repo: &Repo) -> Result<Option<Self>> {
         let (cfg, merged) = effective_remotes(repo);
         let mut entries: Vec<(String, RemotePolicyConfig)> = merged
             .into_iter()
@@ -516,6 +522,11 @@ impl PeerActionCache {
     /// Return the most recent degraded-mode diagnostic emitted by this instance (for diagnostics/tests).
     pub fn last_degraded_notice(&self) -> Option<String> {
         self.last_degraded.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Pop the most recent degraded-mode diagnostic so a daemon can forward it to the client's stderr.
+    pub fn take_degraded_notice(&self) -> Option<String> {
+        self.last_degraded.lock().ok().and_then(|mut g| g.take())
     }
 
     fn is_in_backoff(path: &Path) -> bool {

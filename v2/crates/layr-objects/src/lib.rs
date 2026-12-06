@@ -106,4 +106,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
     }
+
+    #[test]
+    fn ingest_dir_as_cache_tree_stat_index_reuses_blobs_and_detects_edits() {
+        let pool_dir = tmp_dir("stat-idx-pool");
+        let src_dir = tmp_dir("stat-idx-src");
+        let out_dir = tmp_dir("stat-idx-out");
+        let pool = ObjectPool::open(&pool_dir).unwrap();
+
+        let f1 = src_dir.join("a.bin");
+        let f2 = src_dir.join("sub/b.bin");
+        std::fs::create_dir_all(f2.parent().unwrap()).unwrap();
+        std::fs::write(&f1, b"alpha-0001").unwrap();
+        std::fs::write(&f2, b"bravo-0002").unwrap();
+
+        // Age mtimes well outside the 1-second racy window so the stat-index fast path engages.
+        let past = std::time::SystemTime::now() - Duration::from_secs(10);
+        std::fs::OpenOptions::new().write(true).open(&f1).unwrap().set_modified(past).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&f2).unwrap().set_modified(past).unwrap();
+
+        let (t1, b1) = pool.ingest_dir_as_cache_tree(&src_dir).unwrap();
+        assert_eq!(b1, 20);
+        assert!(pool_dir.join("stat_index").is_dir());
+
+        // Repeat ingest with unchanged files -> identical tree_id via stat-index reuse.
+        let (t2, b2) = pool.ingest_dir_as_cache_tree(&src_dir).unwrap();
+        assert_eq!(t1, t2);
+        assert_eq!(b1, b2);
+
+        // Same-size edit inside the racy window (current mtime) -> racy guard MUST re-hash!
+        std::fs::write(&f1, b"alpha-9999").unwrap();
+        let (t3, b3) = pool.ingest_dir_as_cache_tree(&src_dir).unwrap();
+        assert_ne!(t1, t3, "racy edit with identical file size must still invalidate stat-index");
+        assert_eq!(b3, 20);
+
+        pool.checkout_cache_tree(&t3, &out_dir).unwrap();
+        assert_eq!(std::fs::read(out_dir.join("a.bin")).unwrap(), b"alpha-9999");
+        assert_eq!(std::fs::read(out_dir.join("sub/b.bin")).unwrap(), b"bravo-0002");
+
+        let _ = std::fs::remove_dir_all(&pool_dir);
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
 }

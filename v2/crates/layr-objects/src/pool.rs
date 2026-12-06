@@ -403,12 +403,22 @@ impl ObjectPool {
     /// Uses a two-phase parallel pipeline (`rayon`): walks directory structure first,
     /// then reads, FastCDC-chunks, BLAKE3-hashes, and zstd-compresses all regular files
     /// across all CPU cores before encoding deterministic bottom-up `Tree` objects.
+    ///
+    /// Uses a racy-safe per-directory stat-index (`<objects>/stat_index/<hash>.tsv`) keyed by
+    /// `(rel_path, dev, ino, size, mtime_secs, mtime_nanos)` so unchanged files in large build
+    /// caches (`target/`, `node_modules/`) skip re-reading, re-hashing, and re-compressing when
+    /// their blob is already present in `ObjectPool`.
     pub fn ingest_dir_as_cache_tree(&self, dir: &Path) -> Result<(ObjectId, u64)> {
         struct PendingFile {
             path: PathBuf,
+            rel_path: String,
             name: String,
             mode: u32,
             mtime: i64,
+            mtime_nanos: u32,
+            size: u64,
+            dev: u64,
+            ino: u64,
         }
         struct PendingDir {
             name: String,
@@ -418,8 +428,102 @@ impl ObjectPool {
             files: Vec<usize>, // indices into flat `all_files`
             subdirs: Vec<PendingDir>,
         }
+        #[derive(Clone, Copy)]
+        struct CachedStatEntry {
+            dev: u64,
+            ino: u64,
+            size: u64,
+            mtime: i64,
+            mtime_nanos: u32,
+            oid: ObjectId,
+        }
 
-        fn scan_dir(dir: &Path, name: String, mode: u32, mtime: i64, all_files: &mut Vec<PendingFile>) -> Result<PendingDir> {
+        fn stat_index_path(pool_root: &Path, dir: &Path) -> PathBuf {
+            let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            let key = hex::encode(&blake3::hash(canon.to_string_lossy().as_bytes()).as_bytes()[..12]);
+            pool_root.join("stat_index").join(format!("{key}.tsv"))
+        }
+
+        fn load_stat_index(path: &Path) -> (i64, std::collections::HashMap<String, CachedStatEntry>) {
+            let mut map = std::collections::HashMap::new();
+            let Ok(text) = fs::read_to_string(path) else {
+                return (0, map);
+            };
+            let mut lines = text.lines();
+            let saved_at = lines
+                .next()
+                .and_then(|hdr| hdr.strip_prefix("#v1 "))
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(0);
+            for line in lines {
+                let mut cols = line.split('\t');
+                let (Some(dev), Some(ino), Some(size), Some(mtime), Some(nanos), Some(oid_hex), Some(rel)) = (
+                    cols.next().and_then(|v| v.parse::<u64>().ok()),
+                    cols.next().and_then(|v| v.parse::<u64>().ok()),
+                    cols.next().and_then(|v| v.parse::<u64>().ok()),
+                    cols.next().and_then(|v| v.parse::<i64>().ok()),
+                    cols.next().and_then(|v| v.parse::<u32>().ok()),
+                    cols.next(),
+                    cols.next(),
+                ) else {
+                    continue;
+                };
+                if let Ok(oid) = ObjectId::from_hex(oid_hex) {
+                    map.insert(
+                        rel.to_string(),
+                        CachedStatEntry {
+                            dev,
+                            ino,
+                            size,
+                            mtime,
+                            mtime_nanos: nanos,
+                            oid,
+                        },
+                    );
+                }
+            }
+            (saved_at, map)
+        }
+
+        fn save_stat_index(path: &Path, now_secs: i64, all_files: &[PendingFile], results: &[(ObjectId, u64)]) {
+            if let Some(parent) = path.parent() {
+                if fs::create_dir_all(parent).is_err() {
+                    return;
+                }
+            }
+            let mut buf = String::with_capacity(all_files.len().saturating_mul(96) + 32);
+            buf.push_str(&format!("#v1 {now_secs}\n"));
+            for (pf, (oid, _len)) in all_files.iter().zip(results.iter()) {
+                if pf.rel_path.contains('\t') || pf.rel_path.contains('\n') {
+                    continue;
+                }
+                use std::fmt::Write;
+                let _ = writeln!(
+                    buf,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    pf.dev,
+                    pf.ino,
+                    pf.size,
+                    pf.mtime,
+                    pf.mtime_nanos,
+                    oid.to_hex(),
+                    pf.rel_path
+                );
+            }
+            let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+            if fs::write(&tmp, buf.as_bytes()).is_ok() {
+                let _ = fs::rename(&tmp, path);
+            }
+        }
+
+        fn scan_dir(
+            dir: &Path,
+            rel_prefix: &str,
+            name: String,
+            mode: u32,
+            mtime: i64,
+            all_files: &mut Vec<PendingFile>,
+        ) -> Result<PendingDir> {
             let mut node = PendingDir {
                 name,
                 mode,
@@ -433,16 +537,25 @@ impl ObjectPool {
                 let ename = entry.file_name().to_string_lossy().to_string();
                 let path = entry.path();
                 let meta = fs::symlink_metadata(&path)?;
-                let emtime = meta
+                let (emtime, emtime_nanos) = meta
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
+                    .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+                    .unwrap_or((0, 0));
                 #[cfg(unix)]
-                let emode = meta.permissions().mode() & 0o7777;
+                let (emode, edev, eino) = {
+                    use std::os::unix::fs::MetadataExt;
+                    (meta.permissions().mode() & 0o7777, meta.dev(), meta.ino())
+                };
                 #[cfg(not(unix))]
-                let emode = 0o644;
+                let (emode, edev, eino) = (0o644u32, 0u64, 0u64);
+
+                let rel = if rel_prefix.is_empty() {
+                    ename.clone()
+                } else {
+                    format!("{rel_prefix}/{ename}")
+                };
 
                 if meta.file_type().is_symlink() {
                     let target = fs::read_link(&path)?.to_string_lossy().to_string();
@@ -457,15 +570,20 @@ impl ObjectPool {
                         symlink_target: Some(target),
                     });
                 } else if meta.is_dir() {
-                    let child = scan_dir(&path, ename, emode | 0o040000, emtime, all_files)?;
+                    let child = scan_dir(&path, &rel, ename, emode | 0o040000, emtime, all_files)?;
                     node.subdirs.push(child);
                 } else if meta.is_file() {
                     let idx = all_files.len();
                     all_files.push(PendingFile {
                         path,
+                        rel_path: rel,
                         name: ename,
                         mode: emode,
                         mtime: emtime,
+                        mtime_nanos: emtime_nanos,
+                        size: meta.len(),
+                        dev: edev,
+                        ino: eino,
                     });
                     node.files.push(idx);
                 }
@@ -473,13 +591,35 @@ impl ObjectPool {
             Ok(node)
         }
 
+        let idx_path = stat_index_path(&self.root, dir);
+        let (index_saved_at, prev_stats) = load_stat_index(&idx_path);
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
         let mut all_files = Vec::new();
-        let root_node = scan_dir(dir, String::new(), 0o040755, 0, &mut all_files)?;
+        let root_node = scan_dir(dir, "", String::new(), 0o040755, 0, &mut all_files)?;
 
         // Phase 2: parallel file read + FastCDC chunking + zstd compression + atomic blob store
+        // (skipping unchanged files whose `(dev, ino, size, mtime)` match the racy-safe stat-index
+        // and whose blob still exists in ObjectPool).
         let file_results: Vec<(ObjectId, u64)> = all_files
             .par_iter()
             .map(|pf| -> Result<(ObjectId, u64)> {
+                if index_saved_at > 0 && pf.mtime + 1 < index_saved_at {
+                    if let Some(prev) = prev_stats.get(&pf.rel_path) {
+                        if prev.dev == pf.dev
+                            && prev.ino == pf.ino
+                            && prev.size == pf.size
+                            && prev.mtime == pf.mtime
+                            && prev.mtime_nanos == pf.mtime_nanos
+                            && self.has_blob(&prev.oid)
+                        {
+                            return Ok((prev.oid, pf.size));
+                        }
+                    }
+                }
                 let bytes = fs::read(&pf.path)
                     .with_context(|| format!("read {}", pf.path.display()))?;
                 let len = bytes.len() as u64;
@@ -487,6 +627,8 @@ impl ObjectPool {
                 Ok((oid, len))
             })
             .collect::<Result<Vec<_>>>()?;
+
+        save_stat_index(&idx_path, now_secs, &all_files, &file_results);
 
         // Phase 3: deterministic bottom-up Tree encoding
         fn build_tree(

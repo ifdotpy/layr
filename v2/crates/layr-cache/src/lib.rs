@@ -13,7 +13,8 @@ pub mod retest;
 pub mod store;
 
 pub use action_cache::{
-    ActionCache, ActionCacheRemote, ActionCacheStats, ActionExecOutcome, RemoteActionGet,
+    ActionCache, ActionCacheRemote, ActionCacheStats, ActionExecCtx, ActionExecOutcome,
+    ActionLookupOutcome, PreparedCompileMiss, RemoteActionGet, CODEGEN_ENV_VARS,
 };
 pub use adapters::{
     adapter_for_name, clamp_baseline_mtime, CacheAdapter, CacheOriginMeta, CargoAdapter,
@@ -1296,5 +1297,109 @@ cat "$src" >> "$out"
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_mode_skips_preprocessor_on_repeat_hit_and_invalidates_on_header_edit() {
+        let Some(real_cc) = ["clang", "cc", "gcc"].into_iter().find(|c| {
+            std::process::Command::new(c)
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        }) else {
+            return;
+        };
+        let home = tmp_dir("direct-mode-home");
+        let work = tmp_dir("direct-mode-work");
+        let repo = Repo::init(&home, "dm").unwrap();
+
+        let log_file = work.join("cc.log");
+        let wrapper = work.join("clang");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\nexec {} \"$@\"\n",
+            log_file.display(),
+            real_cc
+        );
+        fs::write(&wrapper, script).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let inc_dir = work.join("inc");
+        let hdr = inc_dir.join("val.h");
+        write_file_all(&hdr, b"#define VAL 41\n");
+        let src = work.join("main.c");
+        write_file_all(&src, b"#include \"val.h\"\nint get_val(void) { return VAL; }\n");
+        let out = work.join("main.o");
+        let dep = work.join("main.d");
+
+        let args = vec![
+            wrapper.to_string_lossy().to_string(),
+            "-I".into(),
+            inc_dir.to_string_lossy().to_string(),
+            "-MD".into(),
+            "-MF".into(),
+            dep.to_string_lossy().to_string(),
+            "-c".into(),
+            src.to_string_lossy().to_string(),
+            "-o".into(),
+            out.to_string_lossy().to_string(),
+        ];
+
+        // 1st compile: Miss -> runs -E + -c and stores DirectManifest
+        let r1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args).unwrap();
+        assert!(matches!(r1, ActionExecOutcome::Miss { exit_code: 0, .. }));
+        assert!(out.is_file());
+        assert!(dep.is_file());
+        let obj1 = fs::read(&out).unwrap();
+
+        // Reset spy log and remove outputs to prove Direct Mode restores .o + .d WITHOUT invoking -E or -c!
+        let _ = fs::remove_file(&log_file);
+        let _ = fs::remove_file(&out);
+        let _ = fs::remove_file(&dep);
+
+        let r2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args).unwrap();
+        assert!(matches!(r2, ActionExecOutcome::Hit { .. }));
+        assert_eq!(fs::read(&out).unwrap(), obj1);
+        let dep_txt = fs::read_to_string(&dep).unwrap();
+        assert!(dep_txt.contains("val.h"), "direct hit must emit fresh depfile: {dep_txt}");
+        let spy_log = fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            !spy_log.split_whitespace().any(|t| t == "-E"),
+            "direct mode must skip preprocessor -E on repeat hit; spy log:\n{spy_log}"
+        );
+        assert!(
+            !spy_log.split_whitespace().any(|t| t == "-c"),
+            "direct mode must skip compiler -c on repeat hit; spy log:\n{spy_log}"
+        );
+        let st = ActionCache::stats(&repo.db).unwrap();
+        assert_eq!(st.direct_hits, 1);
+        assert_eq!(st.hits, 1);
+
+        // Edit header -> Direct Mode MUST detect changed header BLAKE3 and recompile!
+        write_file_all(&hdr, b"#define VAL 99\n");
+        let _ = fs::remove_file(&log_file);
+        let r3 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args).unwrap();
+        assert!(matches!(r3, ActionExecOutcome::Miss { exit_code: 0, .. }));
+        let spy_log3 = fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            spy_log3.split_whitespace().any(|t| t == "-E"),
+            "header edit must fall back to -E; spy log:\n{spy_log3}"
+        );
+
+        // Repeat after edit -> Direct Mode hits again without -E!
+        let _ = fs::remove_file(&log_file);
+        let r4 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args).unwrap();
+        assert!(matches!(r4, ActionExecOutcome::Hit { .. }));
+        let spy_log4 = fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            !spy_log4.split_whitespace().any(|t| t == "-E"),
+            "repeat hit after edit must use direct mode; spy log:\n{spy_log4}"
+        );
+        let st2 = ActionCache::stats(&repo.db).unwrap();
+        assert_eq!(st2.direct_hits, 2);
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&work);
     }
 }

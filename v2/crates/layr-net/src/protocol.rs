@@ -459,27 +459,10 @@ pub fn read_project_meta_snapshot(
             }
         }
 
-        // Action cache entries (layr-cc / retest)
-        let mut action_cache = Vec::new();
-        if include_caches {
-            let mut stmt = conn.prepare(
-                "SELECT key, object_id, bytes, created_at, last_used_at
-                 FROM action_cache ORDER BY last_used_at DESC",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                let bytes: i64 = r.get(2)?;
-                Ok(ActionCacheRecord {
-                    key: r.get(0)?,
-                    object_id: r.get(1)?,
-                    bytes: bytes.max(0) as u64,
-                    created_at: r.get(3)?,
-                    last_used_at: r.get(4)?,
-                })
-            })?;
-            for r in rows {
-                action_cache.push(r?);
-            }
-        }
+        // Action cache entries (`cc:*` / `dm:*` / `retest:*`) are served on-demand via
+        // `GET`/`PUT /v2/projects/{project}/action/{key}` rather than dumped into the full
+        // ProjectMetaSnapshot JSON (which would bloat to >100 MB on large Chromium action caches).
+        let action_cache = Vec::new();
 
         // Changes
         let mut changes = Vec::new();
@@ -1699,8 +1682,14 @@ async fn dispatch_request(
                             effective.insert(lname);
                         }
                     }
-                    let snap = read_project_meta_snapshot(&repo, Some(&effective), include_caches)
+                    let mut snap = read_project_meta_snapshot(&repo, Some(&effective), include_caches)
                         .map_err(HttpError::internal)?;
+                    if let Some(since_ts) = query.get("since_ts").and_then(|s| s.parse::<i64>().ok()) {
+                        snap.commits.retain(|c| c.timestamp >= since_ts);
+                        snap.cache_entries.retain(|ce| ce.last_used_at >= since_ts);
+                        snap.changes.retain(|ch| ch.updated_at >= since_ts);
+                        snap.attachments.retain(|att| att.created_at >= since_ts);
+                    }
                     return Ok(json_response(StatusCode::OK, &snap));
                 }
                 (Method::POST, "push") => {
@@ -2083,6 +2072,17 @@ impl PeerClient {
         layers: Option<&[String]>,
         include_caches: bool,
     ) -> Result<ProjectMetaSnapshot> {
+        self.get_project_meta_since(project, layers, include_caches, None)
+            .await
+    }
+
+    pub async fn get_project_meta_since(
+        &self,
+        project: &str,
+        layers: Option<&[String]>,
+        include_caches: bool,
+        since_ts: Option<i64>,
+    ) -> Result<ProjectMetaSnapshot> {
         let mut params = Vec::new();
         if let Some(ls) = layers {
             if !ls.is_empty() {
@@ -2093,6 +2093,9 @@ impl PeerClient {
             "include_caches={}",
             if include_caches { "1" } else { "0" }
         ));
+        if let Some(ts) = since_ts {
+            params.push(format!("since_ts={ts}"));
+        }
         let path = format!("/v2/projects/{project}/meta?{}", params.join("&"));
         let resp = self
             .send_signed(reqwest::Method::GET, &path, Vec::new(), None)

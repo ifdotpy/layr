@@ -1,3 +1,4 @@
+mod cc_daemon;
 mod cmd_collab;
 mod cmd_net;
 mod cmd_node;
@@ -922,14 +923,44 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
         return None;
     }
     let compiler_args: Vec<String> = args.collect();
-    let ctx = match CliCtx::resolve(None, None, None, false) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("layr-cc: {e}");
-            return Some(ExitCode::from(1));
+
+    // Fast path: resolve `(home, project)` without opening SQLite when `LAYR_PROJECT` is set,
+    // and dispatch to the local `layr` daemon over Unix Domain Socket (`cc.sock`) if running.
+    let fast_home = layr_core::layr_home();
+    let env_project = env::var("LAYR_PROJECT").ok().filter(|s| !s.trim().is_empty());
+    let (home, project_opt) = if let Some(p) = env_project {
+        (fast_home, Some(p))
+    } else {
+        match CliCtx::resolve(None, None, None, false) {
+            Ok(c) => {
+                let p = c.require_project().ok();
+                (c.home, p)
+            }
+            Err(e) => {
+                eprintln!("layr-cc: {e}");
+                return Some(ExitCode::from(1));
+            }
         }
     };
-    let code = match ctx.open_repo() {
+
+    if let Some(ref project) = project_opt {
+        if let Some(code) = cc_daemon::try_exec_via_cc_daemon(&home, project, &compiler_args) {
+            return Some(ExitCode::from(code.clamp(0, 255) as u8));
+        }
+    }
+
+    let code = match project_opt
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("no project"))
+        .and_then(|p| {
+            let mut repo = layr_core::Repo::open(&home, p)?;
+            if let Ok(cascade) = layr_net::ReadThroughCascade::from_repo(&repo) {
+                if !cascade.is_empty() {
+                    repo.pool = repo.pool.with_fetcher(std::sync::Arc::new(cascade));
+                }
+            }
+            Ok(repo)
+        }) {
         Ok(repo) => {
             let remote = layr_net::PeerActionCache::from_repo(&repo).ok().flatten();
             layr_cache::ActionCache::exec_compiler_with_remote(

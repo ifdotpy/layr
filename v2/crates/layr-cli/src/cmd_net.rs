@@ -220,9 +220,13 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
         let handler = build_remote_run_handler(ctx.home.clone());
         let server =
             PeerServer::bind(&ctx.home, &opts.listen, pair_state.clone(), Some(handler)).await?;
+        let cc_uds = crate::cc_daemon::spawn_cc_uds_server(ctx.home.clone()).ok();
         let addr = server.local_addr();
         println!("Layr v2 PeerServer listening on http://{addr}");
         println!("  peer: {} ({})", cfg.peer.name, cfg.peer.id);
+        if let Some((ref sock, _)) = cc_uds {
+            println!("  cc:   {}", sock.display());
+        }
         if opts.gc_interval_secs > 0 {
             println!(
                 "  gc:   every {}s (keep_cache_entries={}, grace={}s)",
@@ -313,6 +317,9 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
             let _ = task.await;
         }
         let _ = fs::remove_file(ctx.home.join("host.json"));
+        if let Some((_, cc_shutdown)) = cc_uds {
+            let _ = cc_shutdown.send(());
+        }
         server.shutdown();
         Ok::<_, anyhow::Error>(())
     })
@@ -831,6 +838,7 @@ pub fn cmd_host_start(
         let (control_addr, control_shutdown) = bind_host_control_server(vfs_state.clone()).await?;
         let handler = build_remote_run_handler(ctx.home.clone());
         let server = PeerServer::bind(&ctx.home, &listen, None, Some(handler)).await?;
+        let cc_uds = crate::cc_daemon::spawn_cc_uds_server(ctx.home.clone()).ok();
         let peer_addr = server.local_addr();
 
         let state_file = HostStateFile {
@@ -880,6 +888,9 @@ pub fn cmd_host_start(
         println!("Layr v2 Host started (zero SQLite write locks)");
         println!("  peer:    {} ({}) on http://{peer_addr}", cfg.peer.name, cfg.peer.id);
         println!("  control: http://{control_addr}");
+        if let Some((ref sock, _)) = cc_uds {
+            println!("  cc:      {}", sock.display());
+        }
         println!(
             "  vfs:     {} (uring={})",
             vfs_state.vfs_backend, state_file.uring_available
@@ -906,6 +917,9 @@ pub fn cmd_host_start(
             t.abort();
         }
         let _ = fs::remove_file(ctx.home.join("host.json"));
+        if let Some((_, cc_shutdown)) = cc_uds {
+            let _ = cc_shutdown.send(());
+        }
         let _ = control_shutdown.send(());
         let _ = vfs_state.hub.unmount_all();
         server.shutdown();

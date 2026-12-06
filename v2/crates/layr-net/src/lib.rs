@@ -1856,4 +1856,64 @@ mod tests {
         let _ = fs::remove_dir_all(&home_c);
         let _ = fs::remove_dir_all(&work);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn meta_snapshot_is_lean_without_action_cache_and_supports_since_ts() {
+        let home_srv = tmp_dir("meta-lean-srv");
+        let repo_srv = Repo::init(&home_srv, "proj").unwrap();
+        let main_dir = PathBuf::from(repo_srv.get_line("main").unwrap().unwrap().path);
+        fs::write(main_dir.join("hello.txt"), b"hi\n").unwrap();
+        repo_srv
+            .commit(
+                "main",
+                CommitOptions {
+                    message: "init".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Insert a compiler action_cache row: it must NOT bloat full ProjectMetaSnapshot JSON.
+        let dummy_oid = repo_srv.pool.put_blob(b"dummy-o").unwrap();
+        repo_srv
+            .db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO action_cache(key, object_id, bytes, created_at, last_used_at)
+                     VALUES('cc:deadbeef', ?1, 7, 1000, 1000)",
+                    rusqlite::params![dummy_oid.to_hex()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let server = PeerServer::bind(&home_srv, "127.0.0.1:0", None, None)
+            .await
+            .unwrap();
+        let client = PeerClient::new(
+            format!("http://{}", server.local_addr()),
+            repo_srv.global_cfg.peer.clone(),
+        )
+        .unwrap();
+        let snap_full = client
+            .get_project_meta("proj", None, true)
+            .await
+            .unwrap();
+        assert!(
+            snap_full.action_cache.is_empty(),
+            "ProjectMetaSnapshot must exclude action_cache rows to keep push/pull lean"
+        );
+        assert!(!snap_full.commits.is_empty());
+
+        let snap_future = client
+            .get_project_meta_since("proj", None, true, Some(4_000_000_000))
+            .await
+            .unwrap();
+        assert!(
+            snap_future.commits.is_empty(),
+            "since_ts cursor must filter out older commits"
+        );
+
+        server.shutdown();
+        let _ = fs::remove_dir_all(&home_srv);
+    }
 }
