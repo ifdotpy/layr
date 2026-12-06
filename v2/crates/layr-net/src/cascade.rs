@@ -2,9 +2,10 @@
 //! implementing `layr_objects::ReadThroughFetcher` (ADR-0005, ADR-0008).
 
 use crate::protocol::{net_runtime, validate_raw_blob_frame, PeerClient};
-use crate::remote::{RemoteTransport, S3Store};
+use crate::remote::{effective_remotes, RemoteTransport, S3Store};
 use anyhow::Result;
-use layr_core::{GlobalConfig, LocalPeerConfig, RemotePolicyConfig};
+use layr_cache::ActionCacheRemote;
+use layr_core::{CacheSyncPolicy, GlobalConfig, LocalPeerConfig, RemotePolicyConfig, Repo};
 use layr_objects::{GitOid, ObjectId, ObjectPool, ReadThroughFetcher};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -68,6 +69,21 @@ impl ReadThroughCascade {
         let home = home.as_ref();
         let cfg = GlobalConfig::load_or_init(home)?;
         Self::from_config(&cfg, Some(home.join("objects")))
+    }
+
+    /// Build a cascade from merged global + project `layr.toml` remotes for `repo`.
+    pub fn from_repo(repo: &Repo) -> Result<Self> {
+        let (cfg, merged) = effective_remotes(repo);
+        let merged_cfg = GlobalConfig {
+            peer: cfg.peer,
+            remotes: merged,
+            defaults: cfg.defaults,
+        };
+        Self::from_config(&merged_cfg, Some(repo.home.join("objects")))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.remotes.is_empty()
     }
 
     /// Build a cascade from an explicit `GlobalConfig` and optional local `objects_dir`.
@@ -405,5 +421,161 @@ impl ReadThroughFetcher for ReadThroughCascade {
                 }
             }
         });
+    }
+}
+
+// =============================================================================
+// PeerActionCache: fail-open read/write-through for `layr-cc` over Layr peers
+// =============================================================================
+
+const ACTION_PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+const ACTION_PEER_BACKOFF_SECS: u64 = 15;
+
+#[derive(Clone, Debug)]
+struct ActionPeerEndpoint {
+    name: String,
+    priority: u32,
+    client: PeerClient,
+    backoff_file: PathBuf,
+}
+
+/// Priority-ordered Layr peer client for `layr-cc` (`ActionCacheRemote`).
+///
+/// Uses a short cross-process offline backoff file under `<home>/peer_backoff/` so parallel
+/// `ninja`/`make` `layr-cc` invocations skip unreachable peers immediately without stalling.
+#[derive(Clone, Debug)]
+pub struct PeerActionCache {
+    project: String,
+    peers: Vec<ActionPeerEndpoint>,
+}
+
+impl PeerActionCache {
+    /// Build a `PeerActionCache` from merged global + project remotes for `repo`.
+    /// Returns `Ok(None)` when `LAYR_CC_LOCAL_ONLY=1` or no cache-enabled `peer://`/`layr://`
+    /// remotes are configured.
+    pub fn from_repo(repo: &Repo) -> Result<Option<Self>> {
+        if std::env::var("LAYR_CC_LOCAL_ONLY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        let (cfg, merged) = effective_remotes(repo);
+        let mut entries: Vec<(String, RemotePolicyConfig)> = merged
+            .into_iter()
+            .filter(|(_, p)| p.caches != CacheSyncPolicy::Never)
+            .collect();
+        entries.sort_by(|(na, pa), (nb, pb)| pa.priority.cmp(&pb.priority).then_with(|| na.cmp(nb)));
+
+        let backoff_dir = repo.home.join("peer_backoff");
+        let mut peers = Vec::new();
+        for (name, policy) in entries {
+            let Ok(transport) = RemoteTransport::parse(&policy.url) else {
+                continue;
+            };
+            match transport {
+                RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
+                    if let Ok(client) = PeerClient::new_with_timeout(
+                        base_url.clone(),
+                        cfg.peer.clone(),
+                        ACTION_PEER_TIMEOUT,
+                    )
+                    .map(|c| c.with_bearer_token(policy.auth_token.clone()))
+                    {
+                        let tag = hex::encode(&blake3::hash(base_url.as_bytes()).as_bytes()[..8]);
+                        peers.push(ActionPeerEndpoint {
+                            name,
+                            priority: policy.priority,
+                            client,
+                            backoff_file: backoff_dir.join(format!("action-{tag}.ts")),
+                        });
+                    }
+                }
+                RemoteTransport::S3 { .. } | RemoteTransport::Git { .. } => {}
+            }
+        }
+        if peers.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            project: repo.project.clone(),
+            peers,
+        }))
+    }
+
+    pub fn ordered_peer_names(&self) -> Vec<(String, u32)> {
+        self.peers
+            .iter()
+            .map(|p| (p.name.clone(), p.priority))
+            .collect()
+    }
+
+    fn is_in_backoff(path: &Path) -> bool {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(until) = raw.trim().parse::<u64>() else {
+            return false;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        now < until
+    }
+
+    fn mark_backoff(path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = std::fs::write(path, (now + ACTION_PEER_BACKOFF_SECS).to_string());
+    }
+
+    fn clear_backoff(path: &Path) {
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl ActionCacheRemote for PeerActionCache {
+    fn get_action(&self, key: &str) -> Option<(ObjectId, Vec<u8>)> {
+        for ep in &self.peers {
+            if Self::is_in_backoff(&ep.backoff_file) {
+                continue;
+            }
+            match ep.client.get_action_blocking(&self.project, key) {
+                Ok(Some(hit)) => {
+                    Self::clear_backoff(&ep.backoff_file);
+                    return Some(hit);
+                }
+                Ok(None) => {
+                    Self::clear_backoff(&ep.backoff_file);
+                }
+                Err(_) => {
+                    Self::mark_backoff(&ep.backoff_file);
+                }
+            }
+        }
+        None
+    }
+
+    fn put_action(&self, key: &str, object_id: &ObjectId, payload: &[u8]) {
+        for ep in &self.peers {
+            if Self::is_in_backoff(&ep.backoff_file) {
+                continue;
+            }
+            match ep
+                .client
+                .put_action_blocking(&self.project, key, object_id, payload)
+            {
+                Ok(()) => Self::clear_backoff(&ep.backoff_file),
+                Err(_) => Self::mark_backoff(&ep.backoff_file),
+            }
+        }
     }
 }

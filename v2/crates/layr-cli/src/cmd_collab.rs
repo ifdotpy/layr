@@ -876,10 +876,17 @@ pub fn cmd_cache_stats(ctx: &CliCtx) -> Result<()> {
         st.total_bytes as f64 / (1024.0 * 1024.0),
         st.unpacked_dir_count
     );
-    println!(
-        "Action cache (layr-cc): {} entries, hits={}, misses={}",
-        cc.stored_entries, cc.hits, cc.misses
-    );
+    if cc.remote_hits > 0 {
+        println!(
+            "Action cache (layr-cc): {} entries, hits={} (remote={}), misses={}",
+            cc.stored_entries, cc.hits, cc.remote_hits, cc.misses
+        );
+    } else {
+        println!(
+            "Action cache (layr-cc): {} entries, hits={}, misses={}",
+            cc.stored_entries, cc.hits, cc.misses
+        );
+    }
     Ok(())
 }
 

@@ -80,7 +80,13 @@ impl CliCtx {
 
     pub fn open_repo(&self) -> Result<Repo> {
         let project = self.require_project()?;
-        Repo::open(&self.home, &project)
+        let mut repo = Repo::open(&self.home, &project)?;
+        if let Ok(cascade) = layr_net::ReadThroughCascade::from_repo(&repo) {
+            if !cascade.is_empty() {
+                repo.pool = repo.pool.with_fetcher(std::sync::Arc::new(cascade));
+            }
+        }
+        Ok(repo)
     }
 
     pub fn active_line(&self) -> String {

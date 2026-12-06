@@ -9,7 +9,7 @@ pub mod protocol;
 pub mod remote;
 pub mod s3_sigv4;
 
-pub use cascade::{CascadeStats, ReadThroughCascade};
+pub use cascade::{CascadeStats, PeerActionCache, ReadThroughCascade};
 pub use pairing::{
     generate_pair_code, handle_pair_request, pair_with_peer, pair_with_peer_async,
     ConsumedPairGrant, PairGrantedLayer, PairOutcome, PairRequest, PairResponse, PeerPairState,
@@ -23,13 +23,14 @@ pub use peer::{
     MAX_CLOCK_SKEW_SECS,
 };
 pub use protocol::{
-    read_project_meta_snapshot, validate_raw_blob_frame, AttachmentRecord, CacheEntryRecord,
-    ChangeRecord, HealthResponse, ObjectsHasRequest, ObjectsHasResponse, PeerClient, PeerServer,
-    ProjectMetaSnapshot, ProjectPushRequest, ProjectPushResponse, RemoteRunHandler,
-    RemoteRunRequest, RemoteRunResponse, WireCommitRecord, MAX_NETWORK_FRAME_RAW_LEN,
+    read_project_meta_snapshot, validate_raw_blob_frame, ActionCacheRecord, AttachmentRecord,
+    CacheEntryRecord, ChangeRecord, HealthResponse, ObjectsHasRequest, ObjectsHasResponse,
+    PeerClient, PeerServer, ProjectMetaSnapshot, ProjectPushRequest, ProjectPushResponse,
+    RemoteRunHandler, RemoteRunRequest, RemoteRunResponse, WireCommitRecord,
+    MAX_NETWORK_FRAME_RAW_LEN,
 };
 pub use remote::{
-    lazy_clone_project, prune_meta_snapshot_caches, resolve_remote_policy,
+    effective_remotes, lazy_clone_project, prune_meta_snapshot_caches, resolve_remote_policy,
     stream_fetch_and_warm_cache, sync_pull, sync_pull_git_layers, sync_push,
     sync_push_git_layers, sync_push_layers, sync_push_tags, sync_push_with_expect,
     sync_push_with_options, GitLayerSyncReport, LazyCloneReport, RemoteTransport, S3Store,
@@ -1659,6 +1660,7 @@ mod tests {
                     last_used_at: 100,
                 },
             ],
+            action_cache: vec![],
             changes: vec![],
             attachments: vec![],
         };
@@ -1674,5 +1676,151 @@ mod tests {
             .any(|e| e.commit_oid == "c1" && e.arch == "x86_64"));
         // c2 is no longer referenced by refs or cache_entries so it is pruned too!
         assert!(!snap.commits.iter().any(|c| c.oid == "c2"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_action_cache_round_trip_and_offline_fail_open() {
+        use layr_cache::{ActionCache, ActionCacheRemote, ActionExecOutcome};
+        let cc_path = std::path::Path::new("/usr/bin/cc");
+        if !cc_path.is_file() {
+            return;
+        }
+        let cc = cc_path.to_string_lossy().to_string();
+
+        let home_srv = tmp_dir("action-peer-srv");
+        let home_a = tmp_dir("action-peer-a");
+        let home_b = tmp_dir("action-peer-b");
+
+        let repo_srv = Repo::init(&home_srv, "proj").unwrap();
+        let repo_a = Repo::init(&home_a, "proj").unwrap();
+        let repo_b = Repo::init(&home_b, "proj").unwrap();
+
+        // Register peer A and peer B on server with read+write caps.
+        for r in [&repo_a, &repo_b] {
+            register_peer(
+                &repo_srv.db,
+                &PeerRecord {
+                    peer_id: r.global_cfg.peer.id.clone(),
+                    name: r.global_cfg.peer.name.clone(),
+                    pub_sign: r.global_cfg.peer.sign_public_b64.clone(),
+                    pub_box: r.global_cfg.peer.box_public_b64.clone(),
+                    caps: vec!["read".into(), "write".into(), "layer:*".into()],
+                    added_at: now_unix(),
+                },
+            )
+            .unwrap();
+        }
+
+        let server = PeerServer::bind(&home_srv, "127.0.0.1:0", None, None)
+            .await
+            .unwrap();
+        let peer_url = server.peer_url();
+
+        // Configure `wsl` peer remote on both A and B.
+        for home in [&home_a, &home_b] {
+            let mut gcfg = GlobalConfig::load_or_init(home).unwrap();
+            gcfg.remotes.insert(
+                "wsl".into(),
+                RemotePolicyConfig {
+                    url: peer_url.clone(),
+                    priority: 10,
+                    caches: CacheSyncPolicy::OnDemand,
+                    layers: vec!["main".into()],
+                    peer_id: Some(repo_srv.global_cfg.peer.id.clone()),
+                    auth_token: None,
+                },
+            );
+            gcfg.save(home).unwrap();
+        }
+
+        let work = tmp_dir("action-peer-work");
+        let src = work.join("hello.c");
+        fs::write(&src, b"int add_two(int x) { return x + 2; }\n").unwrap();
+        let out_a = work.join("a.o");
+        let out_b = work.join("b.o");
+        let dep_b = work.join("b.d");
+
+        // 1. Peer A compiles -> local miss -> writes through to server!
+        let rem_a = PeerActionCache::from_repo(&repo_a).unwrap().unwrap();
+        let args_a = vec![
+            cc.clone(),
+            "-fdebug-compilation-dir=.".into(),
+            "-c".into(),
+            src.to_string_lossy().to_string(),
+            "-o".into(),
+            out_a.to_string_lossy().to_string(),
+        ];
+        let res_a = ActionCache::exec_compiler_detailed_with_remote(
+            &repo_a.pool,
+            &repo_a.db,
+            &args_a,
+            Some(&rem_a as &dyn ActionCacheRemote),
+        )
+        .unwrap();
+        assert!(matches!(res_a, ActionExecOutcome::Miss { exit_code: 0, .. }));
+        assert!(out_a.is_file());
+
+        // Server now holds the action_cache entry!
+        let srv_stats = ActionCache::stats(&repo_srv.db).unwrap();
+        assert_eq!(srv_stats.stored_entries, 1);
+
+        // 2. Peer B (completely empty local store) compiles -> instant REMOTE HIT from server!
+        let rem_b = PeerActionCache::from_repo(&repo_b).unwrap().unwrap();
+        let args_b = vec![
+            cc.clone(),
+            "-fdebug-compilation-dir=.".into(),
+            "-MMD".into(),
+            "-MF".into(),
+            dep_b.to_string_lossy().to_string(),
+            "-c".into(),
+            src.to_string_lossy().to_string(),
+            "-o".into(),
+            out_b.to_string_lossy().to_string(),
+        ];
+        let res_b = ActionCache::exec_compiler_detailed_with_remote(
+            &repo_b.pool,
+            &repo_b.db,
+            &args_b,
+            Some(&rem_b as &dyn ActionCacheRemote),
+        )
+        .unwrap();
+        assert!(
+            matches!(res_b, ActionExecOutcome::Hit { .. }),
+            "expected remote peer hit on Peer B, got {res_b:?}"
+        );
+        assert_eq!(fs::read(&out_a).unwrap(), fs::read(&out_b).unwrap());
+        assert!(dep_b.is_file());
+        let b_stats = ActionCache::stats(&repo_b.db).unwrap();
+        assert_eq!(b_stats.hits, 1);
+        assert_eq!(b_stats.remote_hits, 1);
+        assert_eq!(b_stats.misses, 0);
+
+        // 3. Shut down server -> Peer B compiles new source -> fail-open succeeds locally and writes backoff!
+        server.shutdown();
+        let src2 = work.join("hello2.c");
+        fs::write(&src2, b"int add_three(int x) { return x + 3; }\n").unwrap();
+        let out_b2 = work.join("b2.o");
+        let args_b2 = vec![
+            cc,
+            "-fdebug-compilation-dir=.".into(),
+            "-c".into(),
+            src2.to_string_lossy().to_string(),
+            "-o".into(),
+            out_b2.to_string_lossy().to_string(),
+        ];
+        let res_b2 = ActionCache::exec_compiler_detailed_with_remote(
+            &repo_b.pool,
+            &repo_b.db,
+            &args_b2,
+            Some(&rem_b as &dyn ActionCacheRemote),
+        )
+        .unwrap();
+        assert!(matches!(res_b2, ActionExecOutcome::Miss { exit_code: 0, .. }));
+        assert!(out_b2.is_file());
+
+        let _ = fs::remove_dir_all(&home_srv);
+        let _ = fs::remove_dir_all(&home_a);
+        let _ = fs::remove_dir_all(&home_b);
+        let _ = fs::remove_dir_all(&work);
     }
 }

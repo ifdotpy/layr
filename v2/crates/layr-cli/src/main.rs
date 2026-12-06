@@ -714,7 +714,17 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
         }
     };
     let code = match ctx.open_repo() {
-        Ok(repo) => layr_cache::ActionCache::exec_compiler(&repo.pool, &repo.db, &compiler_args),
+        Ok(repo) => {
+            let remote = layr_net::PeerActionCache::from_repo(&repo).ok().flatten();
+            layr_cache::ActionCache::exec_compiler_with_remote(
+                &repo.pool,
+                &repo.db,
+                &compiler_args,
+                remote
+                    .as_ref()
+                    .map(|r| r as &dyn layr_cache::ActionCacheRemote),
+            )
+        }
         Err(_) => {
             // Outside a Layr project, run the underlying compiler transparently so builds never break!
             if compiler_args.is_empty() {

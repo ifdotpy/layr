@@ -160,12 +160,20 @@ where
     }
 }
 
+pub const HEADER_OBJECT_ID: &str = "x-layr-object-id";
+
 pub(crate) fn build_http_client() -> Result<reqwest::Client> {
+    build_http_client_with_timeout(std::time::Duration::from_secs(120))
+}
+
+pub(crate) fn build_http_client_with_timeout(
+    timeout: std::time::Duration,
+) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .pool_max_idle_per_host(64)
         .tcp_nodelay(true)
         .connect_timeout(std::time::Duration::from_secs(2))
-        .timeout(std::time::Duration::from_secs(120))
+        .timeout(timeout)
         .build()
         .context("build reqwest client")
 }
@@ -237,6 +245,15 @@ pub struct CacheEntryRecord {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActionCacheRecord {
+    pub key: String,
+    pub object_id: String,
+    pub bytes: u64,
+    pub created_at: i64,
+    pub last_used_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChangeRecord {
     pub id: String,
     pub change_id: String,
@@ -276,6 +293,8 @@ pub struct ProjectMetaSnapshot {
     #[serde(default)]
     pub cache_entries: Vec<CacheEntryRecord>,
     #[serde(default)]
+    pub action_cache: Vec<ActionCacheRecord>,
+    #[serde(default)]
     pub changes: Vec<ChangeRecord>,
     #[serde(default)]
     pub attachments: Vec<AttachmentRecord>,
@@ -292,6 +311,8 @@ pub struct ProjectPushRequest {
     #[serde(default)]
     pub cache_entries: Vec<CacheEntryRecord>,
     #[serde(default)]
+    pub action_cache: Vec<ActionCacheRecord>,
+    #[serde(default)]
     pub changes: Vec<ChangeRecord>,
     #[serde(default)]
     pub attachments: Vec<AttachmentRecord>,
@@ -303,6 +324,8 @@ pub struct ProjectPushResponse {
     pub accepted_commits: usize,
     pub accepted_refs: usize,
     pub accepted_caches: usize,
+    #[serde(default)]
+    pub accepted_action_caches: usize,
     pub accepted_changes: usize,
     pub accepted_attachments: usize,
 }
@@ -373,7 +396,7 @@ pub fn read_project_meta_snapshot(
         .filter(|r| layer_ok(&r.layer))
         .collect();
 
-    let (commits, cache_entries, changes, attachments) = repo.db.read(|conn| {
+    let (commits, cache_entries, action_cache, changes, attachments) = repo.db.read(|conn| {
         // Commits
         let mut commits = Vec::new();
         {
@@ -436,6 +459,28 @@ pub fn read_project_meta_snapshot(
             }
         }
 
+        // Action cache entries (layr-cc / retest)
+        let mut action_cache = Vec::new();
+        if include_caches {
+            let mut stmt = conn.prepare(
+                "SELECT key, object_id, bytes, created_at, last_used_at
+                 FROM action_cache ORDER BY last_used_at DESC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let bytes: i64 = r.get(2)?;
+                Ok(ActionCacheRecord {
+                    key: r.get(0)?,
+                    object_id: r.get(1)?,
+                    bytes: bytes.max(0) as u64,
+                    created_at: r.get(3)?,
+                    last_used_at: r.get(4)?,
+                })
+            })?;
+            for r in rows {
+                action_cache.push(r?);
+            }
+        }
+
         // Changes
         let mut changes = Vec::new();
         {
@@ -488,7 +533,7 @@ pub fn read_project_meta_snapshot(
             }
         }
 
-        Ok((commits, cache_entries, changes, attachments))
+        Ok((commits, cache_entries, action_cache, changes, attachments))
     })?;
 
     Ok(ProjectMetaSnapshot {
@@ -497,6 +542,7 @@ pub fn read_project_meta_snapshot(
         refs,
         commits,
         cache_entries,
+        action_cache,
         changes,
         attachments,
     })
@@ -857,6 +903,26 @@ pub(crate) fn apply_project_meta_checked(
                 ],
             )?;
             resp.accepted_caches += 1;
+        }
+
+        // Action cache entries (layr-cc / retest)
+        for ac in &req.action_cache {
+            tx.execute(
+                "INSERT INTO action_cache(key, object_id, bytes, created_at, last_used_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(key) DO UPDATE SET
+                   object_id = excluded.object_id,
+                   bytes = excluded.bytes,
+                   last_used_at = MAX(action_cache.last_used_at, excluded.last_used_at)",
+                params![
+                    ac.key,
+                    ac.object_id,
+                    ac.bytes as i64,
+                    ac.created_at,
+                    ac.last_used_at,
+                ],
+            )?;
+            resp.accepted_action_caches += 1;
         }
 
         // Changes
@@ -1447,9 +1513,145 @@ async fn dispatch_request(
         }
     }
 
-    // 6. /v2/projects/{project}/{meta|push|run}
+    // 6. /v2/projects/{project}/{meta|push|run} and /v2/projects/{project}/action/{key}
     if let Some(rest) = path.strip_prefix("/v2/projects/") {
         let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() == 3 && !parts[0].is_empty() && parts[1] == "action" {
+            let project = parts[0];
+            let key = parts[2];
+            if project.contains("..") || project.contains('\\') {
+                return Err(HttpError::bad_request("invalid project name"));
+            }
+            if key.is_empty()
+                || key.len() > 256
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'))
+            {
+                return Err(HttpError::bad_request("invalid action cache key"));
+            }
+            match method {
+                Method::GET => {
+                    let _peer = authenticate_request(
+                        &state.home,
+                        Some(project),
+                        &method,
+                        &path_and_query,
+                        &headers,
+                        &body_bytes,
+                        "read",
+                    )?;
+                    let repo = Repo::open(&state.home, project)
+                        .map_err(|_| HttpError::not_found(format!("project '{project}' not found")))?;
+                    let oid_opt: Option<ObjectId> = repo
+                        .db
+                        .read(|conn| {
+                            let mut stmt = conn
+                                .prepare("SELECT object_id FROM action_cache WHERE key = ?1")?;
+                            let mut rows = stmt.query(params![key])?;
+                            if let Some(r) = rows.next()? {
+                                let hex_s: String = r.get(0)?;
+                                Ok(ObjectId::from_hex(&hex_s).ok())
+                            } else {
+                                Ok(None)
+                            }
+                        })
+                        .map_err(HttpError::internal)?;
+                    let Some(oid) = oid_opt else {
+                        return Err(HttpError::not_found(format!("action key '{key}' not found")));
+                    };
+                    let payload = state
+                        .pool
+                        .get_blob(&oid)
+                        .map_err(|_| HttpError::not_found(format!("action blob {oid} not found")))?;
+                    let now = layr_core::now_unix();
+                    let _ = repo.db.write(|tx| {
+                        tx.execute(
+                            "UPDATE action_cache SET last_used_at = ?1 WHERE key = ?2",
+                            params![now, key],
+                        )?;
+                        Ok(())
+                    });
+                    return Ok(Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/octet-stream")
+                        .header(HEADER_OBJECT_ID, oid.to_hex())
+                        .body(Full::new(Bytes::from(payload)))
+                        .expect("build action response"));
+                }
+                Method::PUT => {
+                    let peer = authenticate_request(
+                        &state.home,
+                        Some(project),
+                        &method,
+                        &path_and_query,
+                        &headers,
+                        &body_bytes,
+                        "write",
+                    )?;
+                    let expected_oid_hex = headers
+                        .get(HEADER_OBJECT_ID)
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or_else(|| {
+                            HttpError::bad_request(format!("missing {HEADER_OBJECT_ID} header"))
+                        })?;
+                    let expected_oid = ObjectId::from_hex(expected_oid_hex)
+                        .map_err(|e| HttpError::bad_request(format!("invalid object id: {e}")))?;
+                    let stored_oid = state
+                        .pool
+                        .put_blob(&body_bytes)
+                        .map_err(HttpError::internal)?;
+                    if stored_oid != expected_oid {
+                        return Err(HttpError::bad_request(format!(
+                            "action payload digest mismatch: header={expected_oid} computed={stored_oid}"
+                        )));
+                    }
+                    let repo = if state
+                        .home
+                        .join("projects")
+                        .join(project)
+                        .join("meta.sqlite")
+                        .is_file()
+                    {
+                        Repo::open(&state.home, project).map_err(HttpError::internal)?
+                    } else {
+                        let r = Repo::init(&state.home, project).map_err(HttpError::internal)?;
+                        let _ = register_peer(&r.db, &peer);
+                        r
+                    };
+                    let now = layr_core::now_unix();
+                    let stored_len = body_bytes.len() as i64;
+                    repo.db
+                        .write(|tx| {
+                            tx.execute(
+                                "INSERT INTO action_cache(key, object_id, bytes, created_at, last_used_at)
+                                 VALUES(?1, ?2, ?3, ?4, ?5)
+                                 ON CONFLICT(key) DO UPDATE SET
+                                   object_id = excluded.object_id,
+                                   bytes = excluded.bytes,
+                                   last_used_at = MAX(action_cache.last_used_at, excluded.last_used_at)",
+                                params![key, stored_oid.to_hex(), stored_len, now, now],
+                            )?;
+                            Ok(())
+                        })
+                        .map_err(HttpError::internal)?;
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        &serde_json::json!({
+                            "stored": true,
+                            "key": key,
+                            "object_id": stored_oid.to_hex(),
+                        }),
+                    ));
+                }
+                _ => {
+                    return Err(HttpError::new(
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        "method not allowed",
+                    ))
+                }
+            }
+        }
         if parts.len() == 2 && !parts[0].is_empty() {
             let project = parts[0];
             let action = parts[1];
@@ -1626,8 +1828,16 @@ impl std::fmt::Debug for PeerClient {
 
 impl PeerClient {
     pub fn new(base_url: impl Into<String>, local_peer: LocalPeerConfig) -> Result<Self> {
+        Self::new_with_timeout(base_url, local_peer, std::time::Duration::from_secs(120))
+    }
+
+    pub fn new_with_timeout(
+        base_url: impl Into<String>,
+        local_peer: LocalPeerConfig,
+        timeout: std::time::Duration,
+    ) -> Result<Self> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
-        let client = build_http_client()?;
+        let client = build_http_client_with_timeout(timeout)?;
         let bearer_token = resolve_bearer_token(None);
         Ok(Self {
             base_url,
@@ -2009,6 +2219,93 @@ impl PeerClient {
         let project = project.to_string();
         let req = req.clone();
         block_on_net(async move { me.push_project_meta(&project, &req).await })
+    }
+
+    pub async fn get_action(
+        &self,
+        project: &str,
+        key: &str,
+    ) -> Result<Option<(ObjectId, Vec<u8>)>> {
+        let path = format!("/v2/projects/{project}/action/{key}");
+        let resp = self
+            .send_signed(reqwest::Method::GET, &path, Vec::new(), None)
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            bail!("GET {path} failed ({status}): {}", text.trim());
+        }
+        let oid_hex = resp
+            .headers()
+            .get(HEADER_OBJECT_ID)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| anyhow!("GET {path} missing {HEADER_OBJECT_ID} header"))?;
+        let oid = ObjectId::from_hex(oid_hex)?;
+        let bytes = resp.bytes().await?.to_vec();
+        Ok(Some((oid, bytes)))
+    }
+
+    pub async fn put_action(
+        &self,
+        project: &str,
+        key: &str,
+        oid: &ObjectId,
+        payload: &[u8],
+    ) -> Result<()> {
+        let path = format!("/v2/projects/{project}/action/{key}");
+        let auth = sign_request(&self.local_peer, "PUT", &path, payload)?;
+        let url = format!("{}{}", self.base_url, path);
+        let mut req = self
+            .client
+            .request(reqwest::Method::PUT, &url)
+            .header(HEADER_PEER, auth.peer_id)
+            .header(HEADER_TS, auth.ts)
+            .header(HEADER_SIG, auth.sig)
+            .header(HEADER_OBJECT_ID, oid.to_hex())
+            .header("content-type", "application/octet-stream");
+        if let Some(tok) = &self.bearer_token {
+            req = req.header("authorization", format!("Bearer {tok}"));
+        }
+        let resp = req
+            .body(payload.to_vec())
+            .send()
+            .await
+            .with_context(|| format!("PUT {url}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            bail!("PUT {path} failed ({status}): {}", text.trim());
+        }
+        Ok(())
+    }
+
+    pub fn get_action_blocking(
+        &self,
+        project: &str,
+        key: &str,
+    ) -> Result<Option<(ObjectId, Vec<u8>)>> {
+        let me = self.clone();
+        let project = project.to_string();
+        let key = key.to_string();
+        block_on_net(async move { me.get_action(&project, &key).await })
+    }
+
+    pub fn put_action_blocking(
+        &self,
+        project: &str,
+        key: &str,
+        oid: &ObjectId,
+        payload: &[u8],
+    ) -> Result<()> {
+        let me = self.clone();
+        let project = project.to_string();
+        let key = key.to_string();
+        let oid = *oid;
+        let payload = payload.to_vec();
+        block_on_net(async move { me.put_action(&project, &key, &oid, &payload).await })
     }
 
     pub fn remote_run_blocking(

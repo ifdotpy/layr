@@ -573,6 +573,27 @@ impl S3Store {
 // Unified `sync_push` / `sync_pull`
 // =============================================================================
 
+/// Merge all configured remotes with project `layr.toml` taking precedence over global
+/// `~/.layr/config.toml` (inheriting auth credentials/peer_id from matching global entries).
+pub fn effective_remotes(repo: &Repo) -> (GlobalConfig, BTreeMap<String, RemotePolicyConfig>) {
+    let cfg = GlobalConfig::load_or_init(&repo.home).unwrap_or_else(|_| repo.global_cfg.clone());
+    let mut merged = cfg.remotes.clone();
+    if let Ok(repo_cfg) = repo.load_repo_config() {
+        for (name, mut p) in repo_cfg.remotes {
+            if let Some(global_p) = cfg.remotes.get(&name) {
+                if p.auth_token.is_none() {
+                    p.auth_token = global_p.auth_token.clone();
+                }
+                if p.peer_id.is_none() {
+                    p.peer_id = global_p.peer_id.clone();
+                }
+            }
+            merged.insert(name, p);
+        }
+    }
+    (cfg, merged)
+}
+
 /// Resolve remote policy with per-project precedence (ADR-0009):
 /// 1. Project `layr.toml` (`[remotes.<name>]` in tracked `main/layr.toml` or `<project_dir>/layr.toml`)
 /// 2. Global `~/.layr/config.toml` (`[remotes.<name>]`).
@@ -1252,6 +1273,7 @@ pub fn sync_push_with_options(
                 refs: snapshot.refs,
                 commits: snapshot.commits,
                 cache_entries: snapshot.cache_entries,
+                action_cache: snapshot.action_cache,
                 changes: snapshot.changes,
                 attachments: snapshot.attachments,
             };
@@ -1488,6 +1510,7 @@ pub fn sync_pull(
                 refs: filtered_snap.refs,
                 commits: filtered_snap.commits,
                 cache_entries: filtered_snap.cache_entries,
+                action_cache: filtered_snap.action_cache,
                 changes: filtered_snap.changes,
                 attachments: filtered_snap.attachments,
             };
@@ -1543,6 +1566,7 @@ pub fn sync_pull(
                 refs: filtered_snap.refs,
                 commits: filtered_snap.commits,
                 cache_entries: filtered_snap.cache_entries,
+                action_cache: filtered_snap.action_cache,
                 changes: filtered_snap.changes,
                 attachments: filtered_snap.attachments,
             };
@@ -1648,6 +1672,7 @@ pub fn lazy_clone_project(
         refs: filtered.refs,
         commits: filtered.commits,
         cache_entries: filtered.cache_entries,
+        action_cache: filtered.action_cache,
         changes: filtered.changes,
         attachments: filtered.attachments,
     };
@@ -1748,6 +1773,11 @@ fn filter_snapshot_by_layers(
         } else {
             Vec::new()
         },
+        action_cache: if include_caches {
+            snap.action_cache.clone()
+        } else {
+            Vec::new()
+        },
         changes: snap.changes.clone(),
         attachments: snap.attachments.clone(),
     }
@@ -1822,6 +1852,11 @@ fn collect_push_objects(
         for ce in &snapshot.cache_entries {
             if let Ok(tid) = ObjectId::from_hex(&ce.tree_id) {
                 collect_cache_tree_closure(&repo.pool, &tid, &mut blobs);
+            }
+        }
+        for ac in &snapshot.action_cache {
+            if let Ok(oid) = ObjectId::from_hex(&ac.object_id) {
+                expand_blob_into(&repo.pool, &oid, &mut blobs, None);
             }
         }
     }
@@ -2399,6 +2434,11 @@ fn pull_missing_objects_parallel(
                 tree_wave = next_trees;
             }
             // Fetch ALL cache file blobs (and their 1 MiB CHK1 chunks) concurrently!
+            for ac in &snap.action_cache {
+                if let Ok(oid) = ObjectId::from_hex(&ac.object_id) {
+                    file_blobs.push((oid, false));
+                }
+            }
             drain_blob_wave(
                 &pool,
                 &backend,
@@ -2472,6 +2512,16 @@ fn merge_meta_snapshots(
             *ex = ce.clone();
         } else {
             base.cache_entries.push(ce.clone());
+        }
+    }
+    // Action cache entries
+    for ac in &incoming.action_cache {
+        if let Some(ex) = base.action_cache.iter_mut().find(|x| x.key == ac.key) {
+            if ac.last_used_at >= ex.last_used_at {
+                *ex = ac.clone();
+            }
+        } else {
+            base.action_cache.push(ac.clone());
         }
     }
     // Changes

@@ -30,11 +30,26 @@ use std::time::UNIX_EPOCH;
 
 const ARTIFACT_MAGIC: &[u8; 4] = b"LCC2";
 const STATS_FILE_NAME: &str = "action_cache_stats.json";
+const COMPILER_DIGESTS_FILE_NAME: &str = "compiler_digests.json";
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Optional remote backend for `layr-cc` action cache read-through / write-through over Layr peers.
+///
+/// Implementations must be fail-open: network errors or offline peers return `None` / no-op so
+/// compiler invocations never fail because of remote availability.
+pub trait ActionCacheRemote: Send + Sync {
+    /// Look up `key` on configured peer remote(s), returning `(object_id, artifact_payload)` on hit.
+    fn get_action(&self, key: &str) -> Option<(ObjectId, Vec<u8>)>;
+
+    /// Publish `(object_id, artifact_payload)` for `key` to writable peer remote(s).
+    fn put_action(&self, key: &str, object_id: &ObjectId, payload: &[u8]);
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct PersistedCounters {
     hits: u64,
+    #[serde(default)]
+    remote_hits: u64,
     misses: u64,
     passthroughs: u64,
 }
@@ -42,6 +57,8 @@ struct PersistedCounters {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActionCacheStats {
     pub hits: u64,
+    #[serde(default)]
+    pub remote_hits: u64,
     pub misses: u64,
     pub passthroughs: u64,
     pub stored_entries: usize,
@@ -92,7 +109,17 @@ impl ActionCache {
     /// Multicall entry point: execute a compiler command with transparent C/C++ `.o` caching.
     /// Returns the process exit code (0 on cache hit or successful compile).
     pub fn exec_compiler(pool: &ObjectPool, db: &ProjectDb, args: &[String]) -> i32 {
-        match Self::exec_compiler_detailed(pool, db, args) {
+        Self::exec_compiler_with_remote(pool, db, args, None)
+    }
+
+    /// Multicall entry point with optional peer read-through / write-through remote.
+    pub fn exec_compiler_with_remote(
+        pool: &ObjectPool,
+        db: &ProjectDb,
+        args: &[String],
+        remote: Option<&dyn ActionCacheRemote>,
+    ) -> i32 {
+        match Self::exec_compiler_detailed_with_remote(pool, db, args, remote) {
             Ok(outcome) => outcome.exit_code(),
             Err(_) => {
                 // On any unexpected internal cache error, never break the build: pass through.
@@ -109,6 +136,16 @@ impl ActionCache {
         pool: &ObjectPool,
         db: &ProjectDb,
         args: &[String],
+    ) -> Result<ActionExecOutcome> {
+        Self::exec_compiler_detailed_with_remote(pool, db, args, None)
+    }
+
+    /// Detailed variant with optional peer read-through / write-through remote.
+    pub fn exec_compiler_detailed_with_remote(
+        pool: &ObjectPool,
+        db: &ProjectDb,
+        args: &[String],
+        remote: Option<&dyn ActionCacheRemote>,
     ) -> Result<ActionExecOutcome> {
         if args.is_empty() {
             bail!("empty compiler invocation");
@@ -132,7 +169,7 @@ impl ActionCache {
         }
 
         // Probe effective compiler version with current env; pass through on failure/empty.
-        let Some(version) = compiler_version_fingerprint(compiler) else {
+        let Some(version) = compiler_version_fingerprint(db, compiler) else {
             let code = run_passthrough(compiler, compiler_args)?;
             let _ = bump_counter(db, CounterKind::Passthrough);
             return Ok(ActionExecOutcome::Passthrough { exit_code: code });
@@ -148,7 +185,7 @@ impl ActionCache {
 
         let key = compute_action_key(&version, &parsed, &pp.stdout)?;
 
-        // 1. Lookup in `action_cache` (short WAL read)
+        // 1. Lookup in local `action_cache` (short WAL read)
         let cached_oid: Option<ObjectId> = db.read(|conn| {
             let mut stmt = conn.prepare("SELECT object_id FROM action_cache WHERE key = ?1")?;
             let mut rows = stmt.query(params![&key])?;
@@ -179,6 +216,40 @@ impl ActionCache {
                     });
                     let _ = bump_counter(db, CounterKind::Hit);
                     return Ok(ActionExecOutcome::Hit { key, object_id: oid });
+                }
+            }
+        }
+
+        // 1b. Local L1 miss -> check configured Layr peer remote(s) read-through (fail-open).
+        if let Some(rem) = remote {
+            if let Some((expected_oid, raw)) = rem.get_action(&key) {
+                if let Ok(obj_bytes) = decode_artifact(&raw) {
+                    if let Ok(stored_oid) = pool.put_blob(&raw) {
+                        if stored_oid == expected_oid {
+                            write_output_file_atomic(&parsed.output_file, &obj_bytes)?;
+                            if let (Some(dep_dest), Some(dep_tmp)) =
+                                (&parsed.dep_file, dep_tmp_guard.take())
+                            {
+                                commit_temp_file(&dep_tmp, dep_dest)?;
+                            }
+                            let now = now_unix();
+                            let stored_len = raw.len() as i64;
+                            let _ = db.write(|tx| {
+                                tx.execute(
+                                    "INSERT INTO action_cache(key, object_id, bytes, created_at, last_used_at)
+                                     VALUES(?1, ?2, ?3, ?4, ?5)
+                                     ON CONFLICT(key) DO UPDATE SET
+                                        object_id = excluded.object_id,
+                                        bytes = excluded.bytes,
+                                        last_used_at = excluded.last_used_at",
+                                    params![&key, stored_oid.to_hex(), stored_len, now, now],
+                                )?;
+                                Ok(())
+                            });
+                            let _ = bump_counter(db, CounterKind::RemoteHit);
+                            return Ok(ActionExecOutcome::Hit { key, object_id: stored_oid });
+                        }
+                    }
                 }
             }
         }
@@ -219,6 +290,11 @@ impl ActionCache {
             Ok(())
         })?;
 
+        // 4. Write-through to configured writable Layr peer(s) (fail-open).
+        if let Some(rem) = remote {
+            rem.put_action(&key, &oid, &payload);
+        }
+
         Ok(ActionExecOutcome::Miss { key, object_id: oid, exit_code: 0 })
     }
 
@@ -238,6 +314,7 @@ impl ActionCache {
         })?;
         Ok(ActionCacheStats {
             hits: counters.hits,
+            remote_hits: counters.remote_hits,
             misses: counters.misses,
             passthroughs: counters.passthroughs,
             stored_entries,
@@ -553,18 +630,28 @@ fn run_preprocessor(compiler: &str, parsed: &ParsedCompile) -> Option<Preprocess
     })
 }
 
+fn has_explicit_compilation_dir(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a.starts_with("-fdebug-compilation-dir=")
+            || a.starts_with("-ffile-compilation-dir=")
+            || a == "-fdebug-compilation-dir"
+            || a == "-ffile-compilation-dir"
+    })
+}
+
 fn compute_action_key(
     version: &str,
     parsed: &ParsedCompile,
     preprocessed_source: &[u8],
 ) -> Result<String> {
-    let cwd = std::env::current_dir().context("resolve cwd for action cache key")?;
-
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"layr-cc-v2\0");
     hasher.update(version.as_bytes());
-    hasher.update(b"\0cwd=");
-    hasher.update(cwd.to_string_lossy().as_bytes());
+    if !has_explicit_compilation_dir(&parsed.canonical_args) {
+        let cwd = std::env::current_dir().context("resolve cwd for action cache key")?;
+        hasher.update(b"\0cwd=");
+        hasher.update(cwd.to_string_lossy().as_bytes());
+    }
     hasher.update(b"\0src=");
     hasher.update(parsed.input_spelling.as_bytes());
     hasher.update(b"\0");
@@ -599,7 +686,45 @@ fn compute_action_key(
     Ok(format!("cc:{}", hex::encode(hasher.finalize().as_bytes())))
 }
 
-fn compiler_version_fingerprint(compiler: &str) -> Option<String> {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedCompilerDigest {
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    blake3: String,
+}
+
+fn resolve_compiler_on_path(compiler: &str) -> Option<PathBuf> {
+    let p = Path::new(compiler);
+    if p.components().count() > 1 || p.is_absolute() {
+        return p.is_file().then(|| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(compiler);
+        if cand.is_file() {
+            return Some(fs::canonicalize(&cand).unwrap_or(cand));
+        }
+    }
+    None
+}
+
+fn hash_file_blake3(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut f = fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 256 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize().as_bytes()))
+}
+
+fn compiler_version_fingerprint(db: &ProjectDb, compiler: &str) -> Option<String> {
     let out = Command::new(compiler).arg("--version").output().ok()?;
     if !out.status.success() {
         return None;
@@ -613,27 +738,67 @@ fn compiler_version_fingerprint(compiler: &str) -> Option<String> {
     } else {
         return None;
     };
-    let identity = compiler_identity_key(compiler);
+    let identity = compiler_identity_key(db, compiler);
     Some(format!("{identity}\n{combined}"))
 }
 
-fn compiler_identity_key(compiler: &str) -> String {
-    let p = Path::new(compiler);
-    let resolved = if p.is_file() {
-        fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
-    } else {
-        PathBuf::from(compiler)
+/// Content-addressed compiler binary identity (`blake3:<hex>`), memoized locally by
+/// `(canon_path, len, mtime_secs, mtime_nanos)` so identical pinned compilers produce identical
+/// action keys across machines regardless of install path or extraction timestamp, while any
+/// in-place binary replacement invalidates immediately.
+fn compiler_identity_key(db: &ProjectDb, compiler: &str) -> String {
+    let Some(resolved) = resolve_compiler_on_path(compiler) else {
+        return compiler.to_string();
     };
-    if let Ok(meta) = fs::metadata(&resolved) {
-        let mtime = meta
-            .modified()
+    let Ok(meta) = fs::metadata(&resolved) else {
+        return compiler.to_string();
+    };
+    let len = meta.len();
+    let (mtime_secs, mtime_nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+
+    let cache_path = db.path().with_file_name(COMPILER_DIGESTS_FILE_NAME);
+    let path_key = resolved.to_string_lossy().to_string();
+    let mut map: std::collections::BTreeMap<String, CachedCompilerDigest> =
+        fs::read_to_string(&cache_path)
             .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        format!("{}|{}|{}", resolved.display(), meta.len(), mtime)
-    } else {
-        compiler.to_string()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+    if let Some(entry) = map.get(&path_key) {
+        if entry.len == len
+            && entry.mtime_secs == mtime_secs
+            && entry.mtime_nanos == mtime_nanos
+        {
+            return format!("blake3:{}", entry.blake3);
+        }
+    }
+
+    match hash_file_blake3(&resolved) {
+        Ok(digest) => {
+            map.insert(
+                path_key,
+                CachedCompilerDigest {
+                    len,
+                    mtime_secs,
+                    mtime_nanos,
+                    blake3: digest.clone(),
+                },
+            );
+            if let Ok(bytes) = serde_json::to_vec(&map) {
+                let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp = cache_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+                if fs::write(&tmp, bytes).is_ok() {
+                    let _ = fs::rename(&tmp, &cache_path);
+                }
+            }
+            format!("blake3:{digest}")
+        }
+        Err(_) => format!("{}|{}|{}", resolved.display(), len, mtime_secs),
     }
 }
 
@@ -711,6 +876,7 @@ fn decode_artifact(raw: &[u8]) -> Result<Vec<u8>> {
 #[derive(Clone, Copy)]
 enum CounterKind {
     Hit,
+    RemoteHit,
     Miss,
     Passthrough,
 }
@@ -754,6 +920,10 @@ fn bump_counter(db: &ProjectDb, kind: CounterKind) -> Result<()> {
         .unwrap_or_default();
     match kind {
         CounterKind::Hit => c.hits += 1,
+        CounterKind::RemoteHit => {
+            c.hits += 1;
+            c.remote_hits += 1;
+        }
         CounterKind::Miss => c.misses += 1,
         CounterKind::Passthrough => c.passthroughs += 1,
     }
