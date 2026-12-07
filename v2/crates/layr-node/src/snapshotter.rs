@@ -179,6 +179,7 @@ impl SnapshotterState {
                     cache_name: None,
                     ancestors: Vec::new(),
                     extra_lower_trees: Vec::new(),
+                    from_state: None,
                     remote_url,
                     s3_url,
                     mode: "erofs-overlay".to_string(),

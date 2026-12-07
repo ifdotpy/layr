@@ -272,6 +272,7 @@ pub fn debug_restore(
                             cache_name: None,
                             ancestors: vec![],
                             extra_lower_trees: vec![],
+                            from_state: None,
                             remote_url: remote_url.map(ToOwned::to_owned),
                             s3_url: None,
                             mode: "overlay".to_string(),

@@ -2,12 +2,17 @@
 //! (`EROFS + NBD + overlayfs` for `target/` & datasets, 64 KiB block-CoW `ext4 + NBD` for
 //! `PGDATA`, and 32-byte `freeze` handoff / `debug freeze` crash snapshots) over a Unix socket.
 
-use crate::block_store::{ChunkStats, ChunkedBlockDevice, CowBlockDevice, RemoteChunkFetcher};
-use crate::erofs::{
-    build_erofs_tree_to_pool, BlockImageKind, BlockImageManifest, DEFAULT_IMAGE_CHUNK_SIZE,
-    IMAGE_ENTRY_EROFS, IMAGE_ENTRY_EXT4, IMAGE_ENTRY_MANIFEST,
+use crate::block_store::{
+    BlockBackend, ChunkStats, ChunkedBlockDevice, CowBlockDevice, RemoteChunkFetcher,
 };
-use crate::nbd::{attach_nbd, AttachedNbd};
+use crate::erofs::{
+    build_erofs_tree_to_pool, extract_erofs_bytes, BlockImageKind, BlockImageManifest,
+    DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_EXT4, IMAGE_ENTRY_MANIFEST,
+};
+use crate::nbd::NbdServer;
+use crate::ublk::{
+    is_ublk_fallback_error, resolve_block_backend, BlockBackendMode, UblkServer,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
@@ -18,7 +23,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use layr_core::GlobalConfig;
 use layr_net::{PeerClient, RemoteTransport, S3Store};
-use layr_objects::{decode_and_verify_blob_frame, ObjectId, ObjectPool, Tree};
+use layr_objects::{decode_and_verify_blob_frame, EntryKind, ObjectId, ObjectPool, Tree};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -48,6 +53,9 @@ pub struct NodeDaemonConfig {
     /// Optional TCP bind address (e.g. `"0.0.0.0:9420"`) serving `GET /metrics` and `GET /health`.
     #[serde(default)]
     pub metrics_listen: Option<String>,
+    /// Block device backend (`auto` | `ublk` | `nbd`; defaults to `auto`).
+    #[serde(default)]
+    pub block_backend: BlockBackendMode,
 }
 
 impl Default for NodeDaemonConfig {
@@ -63,6 +71,7 @@ impl Default for NodeDaemonConfig {
             default_uid: 1000,
             default_gid: 1000,
             metrics_listen: None,
+            block_backend: BlockBackendMode::Auto,
         }
     }
 }
@@ -79,6 +88,10 @@ pub struct MountRequest {
     pub ancestors: Vec<String>,
     #[serde(default)]
     pub extra_lower_trees: Vec<String>,
+    /// Optional frozen PR `state_id` (from `layr snap --artifact ...` / `node freeze`)
+    /// prepended as the highest-priority read-only `lowerdir` above `extra_lower_trees` and base.
+    #[serde(default)]
+    pub from_state: Option<String>,
     #[serde(default)]
     pub remote_url: Option<String>,
     #[serde(default)]
@@ -90,6 +103,25 @@ pub struct MountRequest {
     pub owner_uid: Option<u32>,
     #[serde(default)]
     pub owner_gid: Option<u32>,
+}
+
+impl Default for MountRequest {
+    fn default() -> Self {
+        Self {
+            project: String::new(),
+            pod_id: String::new(),
+            tree_id: None,
+            cache_name: None,
+            ancestors: Vec::new(),
+            extra_lower_trees: Vec::new(),
+            from_state: None,
+            remote_url: None,
+            s3_url: None,
+            mode: default_mount_mode(),
+            owner_uid: None,
+            owner_gid: None,
+        }
+    }
 }
 
 fn default_mount_mode() -> String {
@@ -137,6 +169,10 @@ pub struct FreezeResponse {
     pub freeze_ms: u64,
 }
 
+fn default_health_block_backend() -> String {
+    BlockBackendMode::Nbd.as_str().to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeHealthResponse {
     pub status: String,
@@ -150,13 +186,63 @@ pub struct NodeHealthResponse {
     pub nvme_pool_bytes: u64,
     #[serde(default)]
     pub hotset_prefetched_chunks: u64,
+    #[serde(default = "default_health_block_backend")]
+    pub block_backend: String,
+}
+
+enum AttachedBlockDevice {
+    Ublk(UblkServer),
+    Nbd(NbdServer),
+}
+
+impl AttachedBlockDevice {
+    fn dev_path(&self) -> &Path {
+        match self {
+            Self::Ublk(srv) => srv.dev_path(),
+            Self::Nbd(srv) => srv.dev_path(),
+        }
+    }
+
+    fn detach(&mut self) {
+        match self {
+            Self::Ublk(srv) => srv.stop(),
+            Self::Nbd(srv) => srv.detach(),
+        }
+    }
+}
+
+/// Compose overlayfs `lowerdir` paths in exact highest-to-lowest precedence order:
+/// 1. `from_state_dir` (frozen PR artifact / `node freeze` state) — highest priority
+/// 2. `extra_lowers` (explicit extra lower layers, in order)
+/// 3. `base_lower` (warm `main` `target-erofs` base) — lowest priority
+///
+/// Duplicate paths are removed while preserving the highest-precedence occurrence.
+pub fn build_overlay_lowerdirs(
+    base_lower: &Path,
+    from_state_dir: Option<&Path>,
+    extra_lowers: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::with_capacity(extra_lowers.len() + 2);
+    let mut push_unique = |p: &Path| {
+        if !out.iter().any(|existing| existing == p) {
+            out.push(p.to_path_buf());
+        }
+    };
+    if let Some(state_dir) = from_state_dir {
+        push_unique(state_dir);
+    }
+    for extra in extra_lowers {
+        push_unique(extra);
+    }
+    push_unique(base_lower);
+    out
 }
 
 struct SharedRoMount {
     mount_point: PathBuf,
     manifest: BlockImageManifest,
     device: Arc<ChunkedBlockDevice>,
-    _nbd: AttachedNbd,
+    _block_dev: AttachedBlockDevice,
 }
 
 struct PodMount {
@@ -165,7 +251,7 @@ struct PodMount {
     pod_dir: PathBuf,
     devices: Vec<Arc<ChunkedBlockDevice>>,
     is_cow: bool,
-    _cow_nbd: Option<AttachedNbd>,
+    _cow_dev: Option<AttachedBlockDevice>,
 }
 
 const META_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -176,6 +262,7 @@ pub struct DaemonState {
     rt: tokio::runtime::Handle,
     stats: Arc<ChunkStats>,
     ro_mount_lock: Mutex<()>,
+    state_materialize_lock: Mutex<()>,
     ro_mounts: Mutex<HashMap<String, Arc<SharedRoMount>>>,
     pod_mounts: Mutex<HashMap<String, PodMount>>,
     meta_cache: Mutex<HashMap<String, (Instant, layr_net::ProjectMetaSnapshot)>>,
@@ -193,11 +280,16 @@ impl DaemonState {
             rt,
             stats: Arc::new(ChunkStats::default()),
             ro_mount_lock: Mutex::new(()),
+            state_materialize_lock: Mutex::new(()),
             ro_mounts: Mutex::new(HashMap::new()),
             pod_mounts: Mutex::new(HashMap::new()),
             meta_cache: Mutex::new(HashMap::new()),
             peer_clients: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn pool(&self) -> &ObjectPool {
+        &self.pool
     }
 
     pub fn stats(&self) -> &Arc<ChunkStats> {
@@ -377,6 +469,232 @@ impl DaemonState {
         Ok(())
     }
 
+    fn attach_block_device(&self, backend: Arc<dyn BlockBackend>) -> Result<AttachedBlockDevice> {
+        let effective = resolve_block_backend(self.cfg.block_backend);
+        if effective == BlockBackendMode::Ublk {
+            match UblkServer::start(backend.clone()) {
+                Ok(ublk) => return Ok(AttachedBlockDevice::Ublk(ublk)),
+                Err(err) if is_ublk_fallback_error(&err) => {
+                    eprintln!(
+                        "layr-node: ublk unavailable ({err:#}), falling back cleanly to NBD"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(AttachedBlockDevice::Nbd(NbdServer::start(backend)?))
+    }
+
+    fn ensure_tree_closure_local(
+        &self,
+        tree_id: ObjectId,
+        fetcher: &RemoteChunkFetcher,
+    ) -> Result<()> {
+        self.ensure_blob_local(tree_id, fetcher)?;
+        let tree = Tree::decode(&self.pool.get_blob(&tree_id)?)?;
+        let mut needed_blobs: Vec<ObjectId> = Vec::new();
+        for entry in tree.entries.values() {
+            match entry.kind {
+                EntryKind::Dir => {
+                    if let Some(sub) = entry.object_id {
+                        self.ensure_tree_closure_local(sub, fetcher)?;
+                    }
+                }
+                EntryKind::File | EntryKind::Executable | EntryKind::Conflict => {
+                    if let Some(oid) = entry.object_id {
+                        if !self.pool.has_blob(&oid) {
+                            needed_blobs.push(oid);
+                        }
+                    }
+                }
+                EntryKind::Symlink => {}
+            }
+        }
+        self.ensure_blobs_batch_local(&needed_blobs, fetcher)?;
+
+        // If any fetched file is itself chunked, fetch its data chunks too.
+        let mut needed_chunks: Vec<ObjectId> = Vec::new();
+        for entry in tree.entries.values() {
+            if matches!(
+                entry.kind,
+                EntryKind::File | EntryKind::Executable | EntryKind::Conflict
+            ) {
+                if let Some(oid) = entry.object_id {
+                    if let Ok(cm) = self.pool.get_chunk_manifest(&oid) {
+                        for chunk_oid in cm.chunks {
+                            if !self.pool.has_blob(&chunk_oid) {
+                                needed_chunks.push(chunk_oid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.ensure_blobs_batch_local(&needed_chunks, fetcher)?;
+        Ok(())
+    }
+
+    fn ensure_blobs_batch_local(
+        &self,
+        ids: &[ObjectId],
+        fetcher: &RemoteChunkFetcher,
+    ) -> Result<()> {
+        let missing: Vec<ObjectId> = ids
+            .iter()
+            .copied()
+            .filter(|id| !self.pool.has_blob(id))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        for batch in missing.chunks(64) {
+            let frames = fetcher.fetch_batch_with_tier(&self.rt, batch)?;
+            for id in batch {
+                let (frame, tier) = frames
+                    .get(id)
+                    .ok_or_else(|| anyhow!("blob {id} not found on peer or S3"))?;
+                let _ = decode_and_verify_blob_frame(id, frame)?;
+                self.pool.put_blob_raw_frame(id, frame, false)?;
+                self.stats.record_remote_hit(*tier, frame.len() as u64);
+            }
+        }
+        Ok(())
+    }
+
+    fn materialize_tree_to_dir(
+        &self,
+        tree_id: ObjectId,
+        fetcher: &RemoteChunkFetcher,
+        dst: &Path,
+    ) -> Result<()> {
+        self.ensure_blob_local(tree_id, fetcher)?;
+        let raw = self.pool.get_blob(&tree_id)?;
+        let tree = Tree::decode(&raw)?;
+
+        // Case 1: Frozen EROFS delta tree (`node freeze` / `layr snap --artifact --format erofs`)
+        if let (Some(meta_oid), Some(img_oid)) = (
+            tree.entries
+                .get(IMAGE_ENTRY_MANIFEST)
+                .and_then(|e| e.object_id),
+            tree.entries.get(IMAGE_ENTRY_EROFS).and_then(|e| e.object_id),
+        ) {
+            self.ensure_blob_local(meta_oid, fetcher)?;
+            let manifest: BlockImageManifest =
+                serde_json::from_slice(&self.pool.get_blob(&meta_oid)?)?;
+            if manifest.kind != BlockImageKind::Erofs {
+                bail!(
+                    "from_state tree {tree_id} has unsupported block image kind {:?}",
+                    manifest.kind
+                );
+            }
+            self.ensure_blob_local(img_oid, fetcher)?;
+            let cm = self.pool.get_chunk_manifest(&img_oid)?;
+            self.ensure_blobs_batch_local(&cm.chunks, fetcher)?;
+
+            let dev = ChunkedBlockDevice::new(
+                manifest.clone(),
+                cm.chunks,
+                self.pool.clone(),
+                fetcher.clone(),
+                self.rt.clone(),
+                self.cfg.mem_cache_mb,
+                self.stats.clone(),
+            );
+            let mut img_bytes = vec![0u8; manifest.total_bytes as usize];
+            dev.read_at(0, &mut img_bytes)?;
+            fs::create_dir_all(dst)?;
+            extract_erofs_bytes(&img_bytes, dst)?;
+            return Ok(());
+        }
+
+        // Case 2: Standard Layr cache `Tree` (`layr snap --artifact --format tree`)
+        self.ensure_tree_closure_local(tree_id, fetcher)?;
+        self.pool.checkout_cache_tree(&tree_id, dst)?;
+        Ok(())
+    }
+
+    /// Resolve a frozen PR `state_id` into an immutable local directory under
+    /// `<data_root>/states/<state_id>` for zero-copy read-only `lowerdir` composition.
+    ///
+    /// Checks `<data_root>/states/<state_id>` first; if absent, fetches its blobs from local
+    /// `ObjectPool` or configured `peer`/`s3` and materializes them atomically via staging rename.
+    pub fn resolve_from_state_dir(
+        &self,
+        state_id: &str,
+        peer_url: Option<&str>,
+        s3_url: Option<&str>,
+    ) -> Result<PathBuf> {
+        let clean_id = state_id.trim();
+        if clean_id.is_empty()
+            || clean_id.contains('/')
+            || clean_id.contains('\\')
+            || clean_id.contains("..")
+        {
+            bail!("invalid from_state identifier '{state_id}'");
+        }
+
+        let states_root = self.cfg.data_root.join("states");
+        let state_dir = states_root.join(clean_id);
+        if state_dir.is_dir() {
+            return Ok(state_dir);
+        }
+
+        // Serialize concurrent pod mounts referencing the same state_id so it materializes once.
+        let _guard = self.state_materialize_lock.lock().unwrap();
+        if state_dir.is_dir() {
+            return Ok(state_dir);
+        }
+
+        fs::create_dir_all(&states_root)?;
+        let state_oid = ObjectId::from_hex(clean_id)
+            .with_context(|| format!("invalid from_state ObjectId '{clean_id}'"))?;
+        let fetcher = RemoteChunkFetcher::from_urls(&self.cfg.layr_home, peer_url, s3_url)?;
+        self.ensure_blob_local(state_oid, &fetcher)?;
+
+        let raw = self.pool.get_blob(&state_oid)?;
+        let target_tree_id = if Tree::decode(&raw).is_ok() {
+            state_oid
+        } else if let Ok(snap) = serde_json::from_slice::<crate::debug::DebugSnapshotManifest>(&raw)
+        {
+            let hex = snap
+                .body
+                .overlay_tree_id
+                .as_deref()
+                .or(snap.body.capture_tree_id.as_deref())
+                .ok_or_else(|| anyhow!("debug snapshot '{clean_id}' contains no artifact tree"))?;
+            ObjectId::from_hex(hex)?
+        } else {
+            bail!("state '{clean_id}' is neither a Layr tree nor a debug snapshot manifest");
+        };
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staging_dir = states_root.join(format!(".tmp-{clean_id}-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&staging_dir)?;
+
+        if let Err(err) = self.materialize_tree_to_dir(target_tree_id, &fetcher, &staging_dir) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+
+        if let Err(err) = fs::rename(&staging_dir, &state_dir) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            if state_dir.is_dir() {
+                return Ok(state_dir);
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "publish materialized state {} -> {}",
+                    staging_dir.display(),
+                    state_dir.display()
+                )
+            });
+        }
+        Ok(state_dir)
+    }
+
     fn ensure_shared_ro_erofs(
         &self,
         tree_id: ObjectId,
@@ -388,7 +706,7 @@ impl DaemonState {
             return Ok((existing, true, 0));
         }
 
-        // Serialize cold RO mounts per node so 7 concurrent pods share one single NBD+EROFS attach!
+        // Serialize cold RO mounts per node so 7 concurrent pods share one single block+EROFS attach!
         let _guard = self.ro_mount_lock.lock().unwrap();
         if let Some(existing) = self.ro_mounts.lock().unwrap().get(&key).cloned() {
             return Ok((existing, true, 0));
@@ -401,8 +719,8 @@ impl DaemonState {
 
         let mount_point = self.cfg.mount_root.join("ro").join(&key);
         fs::create_dir_all(&mount_point)?;
-        let nbd = attach_nbd(dev.clone())?;
-        mount_fs("erofs", nbd.dev_path(), &mount_point, "ro")?;
+        let block_dev = self.attach_block_device(dev.clone())?;
+        mount_fs("erofs", block_dev.dev_path(), &mount_point, "ro")?;
 
         // Stream learned hot-set chunks first, then Tier-0/Tier-1 hot data asynchronously into RAM
         // right after mount so initial scans hit RAM with zero network RTTs.
@@ -412,7 +730,7 @@ impl DaemonState {
             mount_point,
             manifest,
             device: dev,
-            _nbd: nbd,
+            _block_dev: block_dev,
         });
         let mut map = self.ro_mounts.lock().unwrap();
         let entry = map.entry(key).or_insert_with(|| shared.clone());
@@ -440,8 +758,8 @@ impl DaemonState {
             let _ = base_dev.prefetch_hot_chunks();
             let cow_path = pod_dir.join("cow.blk");
             let cow_dev = Arc::new(CowBlockDevice::create(base_dev.clone(), cow_path)?);
-            let nbd = attach_nbd(cow_dev)?;
-            mount_fs("ext4", nbd.dev_path(), &merged_path, "rw,noatime,nodiratime")?;
+            let block_dev = self.attach_block_device(cow_dev)?;
+            mount_fs("ext4", block_dev.dev_path(), &merged_path, "rw,noatime,nodiratime")?;
 
             let baseline = if manifest.baseline_mtime > 0 {
                 manifest.baseline_mtime
@@ -456,7 +774,7 @@ impl DaemonState {
                     pod_dir,
                     devices: vec![base_dev],
                     is_cow: true,
-                    _cow_nbd: Some(nbd),
+                    _cow_dev: Some(block_dev),
                 },
             );
             return Ok(MountResponse {
@@ -474,10 +792,17 @@ impl DaemonState {
             });
         }
 
-        // Default: shared read-only EROFS (+ optional stacked delta layers) + per-pod NVMe overlayfs!
+        // Default: shared read-only EROFS (+ optional frozen `from_state` & stacked delta layers)
+        // + per-pod NVMe overlayfs!
         let (base_ro, ro_hit, mut prefetched) =
             self.ensure_shared_ro_erofs(tree_id, peer_url, s3_url)?;
-        let mut lower_dirs: Vec<String> = Vec::new();
+        let from_state_dir = match req.from_state.as_deref() {
+            Some(state_id) if !state_id.trim().is_empty() => {
+                Some(self.resolve_from_state_dir(state_id, peer_url, s3_url)?)
+            }
+            _ => None,
+        };
+        let mut extra_lower_paths: Vec<PathBuf> = Vec::new();
         let mut devices: Vec<Arc<ChunkedBlockDevice>> = Vec::new();
         for extra_hex in req.extra_lower_trees.iter().rev() {
             let extra_id = ObjectId::from_hex(extra_hex)?;
@@ -485,10 +810,17 @@ impl DaemonState {
                 self.ensure_shared_ro_erofs(extra_id, peer_url, s3_url)?;
             prefetched += extra_pf;
             devices.push(extra_ro.device.clone());
-            lower_dirs.push(extra_ro.mount_point.to_string_lossy().to_string());
+            extra_lower_paths.push(extra_ro.mount_point.clone());
         }
         devices.push(base_ro.device.clone());
-        lower_dirs.push(base_ro.mount_point.to_string_lossy().to_string());
+        let lower_dirs: Vec<String> = build_overlay_lowerdirs(
+            &base_ro.mount_point,
+            from_state_dir.as_deref(),
+            &extra_lower_paths,
+        )
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
 
         let upper_dir = pod_dir.join("upper");
         let work_dir = pod_dir.join("work");
@@ -523,7 +855,7 @@ impl DaemonState {
                 pod_dir,
                 devices,
                 is_cow: false,
-                _cow_nbd: None,
+                _cow_dev: None,
             },
         );
 
@@ -555,8 +887,8 @@ impl DaemonState {
             }
         }
         let _ = umount_lazy(&pm.merged_path);
-        if let Some(ref mut nbd) = pm._cow_nbd {
-            nbd.detach();
+        if let Some(ref mut dev) = pm._cow_dev {
+            dev.detach();
         }
         let _ = fs::remove_dir_all(&pm.merged_path);
         let _ = fs::remove_dir_all(&pm.pod_dir);
@@ -670,6 +1002,9 @@ impl DaemonState {
                 .stats
                 .hotset_prefetched_chunks
                 .load(Ordering::Relaxed),
+            block_backend: resolve_block_backend(self.cfg.block_backend)
+                .as_str()
+                .to_string(),
         }
     }
 }
@@ -711,6 +1046,12 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
     {
         let _ = Command::new("modprobe").arg("erofs").status();
         let _ = Command::new("modprobe").arg("overlay").status();
+        if matches!(
+            cfg.block_backend,
+            BlockBackendMode::Auto | BlockBackendMode::Ublk
+        ) {
+            let _ = Command::new("modprobe").arg("ublk_drv").status();
+        }
         let _ = crate::nbd::ensure_nbd_module();
     }
 

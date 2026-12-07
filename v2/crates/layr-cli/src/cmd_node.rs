@@ -8,9 +8,9 @@ use layr_core::{now_unix, short_oid, Repo};
 use layr_node::{
     build_erofs_tree_to_pool, build_raw_ext4_tree_to_pool, compose_and_publish_image,
     debug_freeze, debug_restore, node_freeze, node_health, node_mount, node_unmount,
-    run_memoized, run_node_daemon, run_snapshotter_server, DebugFreezeSpec, FreezeRequest,
-    ImageComposeSpec, MemoRunSpec, MountRequest, NodeDaemonConfig, SnapshotterConfig,
-    DEFAULT_CACHE_CHUNK_SIZE, DEFAULT_IMAGE_CHUNK_SIZE,
+    run_memoized, run_node_daemon, run_snapshotter_server, BlockBackendMode, DebugFreezeSpec,
+    FreezeRequest, ImageComposeSpec, MemoRunSpec, MountRequest, NodeDaemonConfig,
+    SnapshotterConfig, DEFAULT_CACHE_CHUNK_SIZE, DEFAULT_IMAGE_CHUNK_SIZE,
 };
 use layr_objects::ObjectPool;
 use rusqlite::params;
@@ -30,7 +30,9 @@ pub fn cmd_node_serve(
     default_uid: u16,
     default_gid: u16,
     metrics_listen: Option<String>,
+    block_backend: String,
 ) -> Result<()> {
+    let backend: BlockBackendMode = block_backend.parse()?;
     let cfg = NodeDaemonConfig {
         socket_path: socket,
         data_root,
@@ -42,6 +44,7 @@ pub fn cmd_node_serve(
         default_uid,
         default_gid,
         metrics_listen,
+        block_backend: backend,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -60,6 +63,7 @@ pub fn cmd_node_mount(
     remote: Option<String>,
     s3: Option<String>,
     tree_id: Option<String>,
+    from_state: Option<String>,
     extra_lower: Vec<String>,
     mode: String,
     skip_git_mtime_sync: bool,
@@ -108,6 +112,7 @@ pub fn cmd_node_mount(
         tree_id,
         cache_name: Some(cache_name.clone()),
         ancestors,
+        from_state,
         extra_lower_trees: extra_lower,
         remote_url: remote,
         s3_url: s3,

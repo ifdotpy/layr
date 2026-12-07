@@ -1744,7 +1744,6 @@ mod tests {
         let rem_a = PeerActionCache::from_repo(&repo_a).unwrap().unwrap();
         let args_a = vec![
             cc.clone(),
-            "-fdebug-compilation-dir=.".into(),
             "-c".into(),
             src.to_string_lossy().to_string(),
             "-o".into(),
@@ -1768,7 +1767,6 @@ mod tests {
         let rem_b = PeerActionCache::from_repo(&repo_b).unwrap().unwrap();
         let args_b = vec![
             cc.clone(),
-            "-fdebug-compilation-dir=.".into(),
             "-MMD".into(),
             "-MF".into(),
             dep_b.to_string_lossy().to_string(),
@@ -1824,7 +1822,6 @@ mod tests {
         let out_c2 = work.join("c2.o");
         let args_c2 = vec![
             cc,
-            "-fdebug-compilation-dir=.".into(),
             "-c".into(),
             src2.to_string_lossy().to_string(),
             "-o".into(),

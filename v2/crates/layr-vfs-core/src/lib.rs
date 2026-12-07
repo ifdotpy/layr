@@ -1,6 +1,7 @@
 //! `layr-vfs-core`: platform-independent LayrFS core shared by macOS FSKit,
 //! Linux FUSE, and Windows ProjFS adapters (ADR-0005).
 
+pub mod access_log;
 pub mod chunk_cache;
 pub mod epoch;
 pub mod fd_cache;
@@ -14,6 +15,7 @@ pub mod tree_cache;
 pub mod types;
 pub mod vfs;
 
+pub use access_log::{VfsAccessRecorder, VfsAccessTrace};
 pub use chunk_cache::{ChunkCache, ChunkCacheKey, ChunkCacheStats, DEFAULT_CHUNK_CACHE_BYTES};
 pub use epoch::{EpochInfo, EpochManager, OverlaySnapshot};
 pub use fd_cache::{FdCache, FdCacheStats, FdMode, DEFAULT_FD_CACHE_CAPACITY};
@@ -1348,6 +1350,135 @@ mod tests {
         assert_eq!(vfs.write(renamed.ino, 0, b"blocked"), Err(VfsError::ReadOnly));
         assert_eq!(vfs.unlink(foo.ino, "renamed.rs"), Err(VfsError::ReadOnly));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vfs_access_recording_captures_reads_enoent_and_readdir_with_overlapping_sessions() {
+        use std::collections::BTreeSet;
+
+        let dir = tmp_dir("access-log");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let main_root = build_sample_git_main(&pool);
+        let tree_cache = Arc::new(TreeCache::new());
+
+        let vfs = Arc::new(
+            LineVfs::open(LineConfig::new(
+                "memo-line",
+                dir.join("state"),
+                pool,
+                tree_cache.clone(),
+                vec![LayerSpec::git("main", main_root, 1_700_000_000)],
+                1_700_000_000,
+            ))
+            .unwrap(),
+        );
+
+        let proj = ProjectVfs::new("memo-proj", tree_cache);
+        let line_root_ino = proj.add_line("memo-line", vfs.clone()).unwrap();
+
+        // Recorder is inactive by default; unknown line returns None.
+        assert!(!vfs.access_recorder().is_active());
+        assert_eq!(proj.begin_line_access_recording("nonexistent"), None);
+        assert_eq!(proj.end_line_access_recording("nonexistent", 1), None);
+
+        // Operations while inactive are not recorded.
+        let readme_pre = vfs.lookup(ROOT_INO, "README.md").unwrap();
+        let _ = vfs.read(readme_pre.ino, 0, 64).unwrap();
+        assert_eq!(vfs.lookup(ROOT_INO, "pre_missing.txt"), Err(VfsError::NotFound));
+        assert!(!vfs.access_recorder().is_active());
+
+        // Session 1 started directly on LineVfs.
+        let s1 = vfs.begin_access_recording();
+        assert!(vfs.access_recorder().is_active());
+
+        // Read an existing lower file (`README.md`) and look up a missing root file.
+        let readme = vfs.lookup(ROOT_INO, "README.md").unwrap();
+        assert_eq!(
+            vfs.read(readme.ino, 0, 64).unwrap(),
+            b"hello from canonical main\n"
+        );
+        assert_eq!(
+            vfs.lookup(ROOT_INO, "does_not_exist.rs"),
+            Err(VfsError::NotFound)
+        );
+
+        // Start overlapping Session 2 via ProjectVfs line wrapper.
+        let s2 = proj
+            .begin_line_access_recording("memo-line")
+            .expect("session 2 id");
+        assert_ne!(s1, s2);
+        assert!(vfs.access_recorder().is_active());
+
+        // Shared activity routed through ProjectVfs: readdir root & `src`, read `src/lib.rs`, ENOENT in `src/`.
+        let _ = proj.readdir(line_root_ino, 0, 0, 32).unwrap();
+        let src = proj.lookup(line_root_ino, "src").unwrap();
+        let _ = proj.readdir(src.ino, 0, 0, 32).unwrap();
+        let lib = proj.lookup(src.ino, "lib.rs").unwrap();
+        assert_eq!(
+            proj.read(lib.ino, 0, 64).unwrap(),
+            b"pub fn answer() -> i32 { 42 }\n"
+        );
+        assert_eq!(
+            proj.lookup(src.ino, "missing_nested.rs"),
+            Err(VfsError::NotFound)
+        );
+
+        // End Session 1: Session 2 remains active!
+        let trace1 = vfs.end_access_recording(s1).expect("trace 1");
+        assert!(vfs.access_recorder().is_active());
+
+        // Activity exclusive to Session 2: upper file read + another ENOENT.
+        let cfg = vfs.lookup(ROOT_INO, "config.toml").unwrap();
+        vfs.write(cfg.ino, 0, b"edited config\n").unwrap();
+        assert_eq!(vfs.read(cfg.ino, 0, 64).unwrap(), b"edited config\n");
+        assert_eq!(
+            vfs.lookup(ROOT_INO, "only_s2_missing.toml"),
+            Err(VfsError::NotFound)
+        );
+
+        // End Session 2 via ProjectVfs: recorder becomes inactive!
+        let trace2 = proj
+            .end_line_access_recording("memo-line", s2)
+            .expect("trace 2");
+        assert!(!vfs.access_recorder().is_active());
+        assert_eq!(vfs.end_access_recording(s2), None);
+
+        // Verify Session 1 captured pre-overlap + overlap events, NOT post-s1 events.
+        assert_eq!(
+            trace1.read_files,
+            BTreeSet::from(["README.md".to_string(), "src/lib.rs".to_string()])
+        );
+        assert_eq!(
+            trace1.enoent_paths,
+            BTreeSet::from([
+                "does_not_exist.rs".to_string(),
+                "src/missing_nested.rs".to_string(),
+            ])
+        );
+        assert_eq!(
+            trace1.read_dirs,
+            BTreeSet::from([String::new(), "src".to_string()])
+        );
+
+        // Verify Session 2 captured overlap + post-s1 events, NOT pre-s2 events.
+        assert_eq!(
+            trace2.read_files,
+            BTreeSet::from(["config.toml".to_string(), "src/lib.rs".to_string()])
+        );
+        assert_eq!(
+            trace2.enoent_paths,
+            BTreeSet::from([
+                "only_s2_missing.toml".to_string(),
+                "src/missing_nested.rs".to_string(),
+            ])
+        );
+        assert_eq!(
+            trace2.read_dirs,
+            BTreeSet::from([String::new(), "src".to_string()])
+        );
+
+        proj.unmount_all();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

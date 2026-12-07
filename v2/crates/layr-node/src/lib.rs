@@ -14,6 +14,7 @@ pub mod image;
 pub mod memo;
 pub mod nbd;
 pub mod snapshotter;
+pub mod ublk;
 
 pub use block_store::{
     hotset_file_path, load_hotset_indices, save_hotset_indices, BlockBackend, ChunkStats,
@@ -22,9 +23,9 @@ pub use block_store::{
 };
 pub use client::{node_freeze, node_health, node_mount, node_unmount, DEFAULT_NODE_SOCKET};
 pub use daemon::{
-    run_node_daemon, spawn_metrics_server, DaemonState, FreezeRequest, FreezeResponse,
-    MountRequest, MountResponse, NodeDaemonConfig, NodeHealthResponse, UnmountRequest,
-    PROMETHEUS_CONTENT_TYPE,
+    build_overlay_lowerdirs, run_node_daemon, spawn_metrics_server, DaemonState, FreezeRequest,
+    FreezeResponse, MountRequest, MountResponse, NodeDaemonConfig, NodeHealthResponse,
+    UnmountRequest, PROMETHEUS_CONTENT_TYPE,
 };
 pub use debug::{
     debug_freeze, debug_restore, DebugFreezeReport, DebugFreezeSpec, DebugRestoreReport,
@@ -40,11 +41,19 @@ pub use image::{
     ANNO_LAYR_PEER, ANNO_LAYR_PROJECT, ANNO_LAYR_S3, ANNO_LAYR_TOTAL_BYTES, ANNO_LAYR_TREE_ID,
 };
 pub use memo::{
-    run_memoized, verify_attestation_against_workspace, MemoRunReport, MemoRunSpec, VfsAttestation,
-    VfsAttestationBody,
+    run_memoized, run_memoized_from_external_trace, run_memoized_with_vfs_trace,
+    verify_attestation_against_workspace, ExternalVfsTrace, MemoManifest, MemoRunOutcome,
+    MemoRunReport, MemoRunSpec, VfsAttestation, VfsAttestationBody,
 };
-pub use nbd::{attach_nbd, ensure_nbd_module, serve_nbd_stream, AttachedNbd};
+pub use nbd::{attach_nbd, ensure_nbd_module, serve_nbd_stream, AttachedNbd, NbdServer};
 pub use snapshotter::{run_snapshotter_server, SnapshotterConfig};
+pub use ublk::{
+    handle_ublk_io_request, is_ublk_fallback_error, resolve_block_backend, ublk_available,
+    BlockBackendMode, UblkParamBasic, UblkParamDevt, UblkParamDiscard, UblkParams, UblkServer,
+    UblksrvCtrlCmd, UblksrvCtrlDevInfo, UblksrvIoCmd, UblksrvIoDesc, UBLK_IO_COMMIT_AND_FETCH_REQ,
+    UBLK_IO_FETCH_REQ, UBLK_U_CMD_ADD_DEV, UBLK_U_CMD_DEL_DEV, UBLK_U_CMD_SET_PARAMS,
+    UBLK_U_CMD_START_DEV, UBLK_U_CMD_STOP_DEV,
+};
 
 #[cfg(test)]
 mod tests {
@@ -621,6 +630,368 @@ mod tests {
 
             let _ = srv_task.await;
         });
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_ublk_abi_sizes_backend_mode_resolution_and_io_dispatch() {
+        use std::mem::size_of;
+        use std::str::FromStr;
+
+        // 1. Verify exact Linux kernel ublk_cmd.h ABI sizes!
+        assert_eq!(size_of::<UblksrvIoDesc>(), 24);
+        assert_eq!(size_of::<UblksrvCtrlCmd>(), 32);
+        assert_eq!(size_of::<UblksrvIoCmd>(), 16);
+        assert_eq!(size_of::<UblksrvCtrlDevInfo>(), 64);
+        assert_eq!(size_of::<UblkParams>(), 80);
+
+        // 2. Verify BlockBackendMode parsing, display, serde, and resolution.
+        assert_eq!(BlockBackendMode::default(), BlockBackendMode::Auto);
+        assert_eq!(BlockBackendMode::Auto.as_str(), "auto");
+        assert_eq!(BlockBackendMode::Ublk.as_str(), "ublk");
+        assert_eq!(BlockBackendMode::Nbd.as_str(), "nbd");
+        assert_eq!(BlockBackendMode::from_str("AUTO").unwrap(), BlockBackendMode::Auto);
+        assert_eq!(BlockBackendMode::from_str("ublk").unwrap(), BlockBackendMode::Ublk);
+        assert_eq!(BlockBackendMode::from_str("nbd").unwrap(), BlockBackendMode::Nbd);
+        assert!(BlockBackendMode::from_str("iscsi").is_err());
+
+        assert_eq!(
+            serde_json::to_string(&BlockBackendMode::Ublk).unwrap(),
+            "\"ublk\""
+        );
+        assert_eq!(
+            serde_json::from_str::<BlockBackendMode>("\"nbd\"").unwrap(),
+            BlockBackendMode::Nbd
+        );
+
+        assert_eq!(
+            ublk::resolve_block_backend_with(BlockBackendMode::Auto, true),
+            BlockBackendMode::Ublk
+        );
+        assert_eq!(
+            ublk::resolve_block_backend_with(BlockBackendMode::Auto, false),
+            BlockBackendMode::Nbd
+        );
+        assert_eq!(
+            ublk::resolve_block_backend_with(BlockBackendMode::Ublk, false),
+            BlockBackendMode::Ublk
+        );
+        assert_eq!(
+            ublk::resolve_block_backend_with(BlockBackendMode::Nbd, true),
+            BlockBackendMode::Nbd
+        );
+        assert_eq!(
+            resolve_block_backend(BlockBackendMode::Auto),
+            if ublk_available() {
+                BlockBackendMode::Ublk
+            } else {
+                BlockBackendMode::Nbd
+            }
+        );
+
+        // 3. Verify graceful fallback error classification (ENOSYS / EPERM / ENOENT).
+        for code in [libc::ENOSYS, libc::EPERM, libc::ENOENT] {
+            let err = anyhow::Error::new(std::io::Error::from_raw_os_error(code))
+                .context("open ublk");
+            assert!(is_ublk_fallback_error(&err), "errno {code} must trigger NBD fallback");
+        }
+        let non_fallback =
+            anyhow::Error::new(std::io::Error::from_raw_os_error(libc::EIO)).context("io fail");
+        assert!(!is_ublk_fallback_error(&non_fallback));
+
+        // 4. Verify UblkParams + handle_ublk_io_request against ChunkedBlockDevice & CowBlockDevice!
+        let dir = tmp_dir("ublk-io");
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("hello.txt"), b"hello-ublk-block").unwrap();
+        let pool = ObjectPool::open(dir.join("pool")).unwrap();
+        let rep = build_erofs_tree_to_pool(
+            &src,
+            1_796_500_000,
+            1000,
+            1000,
+            DEFAULT_IMAGE_CHUNK_SIZE,
+            None,
+            &pool,
+        )
+        .unwrap();
+        let tree = Tree::decode(&pool.get_blob(&rep.tree_id).unwrap()).unwrap();
+        let img_oid = tree.entries.get(IMAGE_ENTRY_EROFS).unwrap().object_id.unwrap();
+        let cm = pool.get_chunk_manifest(&img_oid).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ro_dev = Arc::new(ChunkedBlockDevice::new(
+            rep.manifest.clone(),
+            cm.chunks,
+            pool,
+            RemoteChunkFetcher::None,
+            rt.handle().clone(),
+            16,
+            Arc::new(ChunkStats::default()),
+        ));
+
+        let ro_params = UblkParams::for_backend(ro_dev.total_bytes(), true, 512 * 1024);
+        assert_eq!(ro_params.len, size_of::<UblkParams>() as u32);
+        assert_eq!(ro_params.basic.attrs & ublk::UBLK_ATTR_READ_ONLY, ublk::UBLK_ATTR_READ_ONLY);
+
+        let mut buf = vec![0u8; 4096];
+        let read_desc = UblksrvIoDesc {
+            op_flags: ublk::UBLK_IO_OP_READ as u32,
+            nr_sectors: 8, // 4096 bytes
+            start_sector: 0,
+            addr: 0,
+        };
+        assert_eq!(handle_ublk_io_request(ro_dev.as_ref(), &read_desc, &mut buf), 4096);
+        let write_desc = UblksrvIoDesc {
+            op_flags: ublk::UBLK_IO_OP_WRITE as u32,
+            nr_sectors: 1,
+            start_sector: 0,
+            addr: 0,
+        };
+        assert_eq!(
+            handle_ublk_io_request(ro_dev.as_ref(), &write_desc, &mut buf),
+            -libc::EROFS
+        );
+
+        let cow = Arc::new(CowBlockDevice::create(ro_dev, dir.join("cow.blk")).unwrap());
+        let rw_params = UblkParams::for_backend(cow.total_bytes(), false, 512 * 1024);
+        assert_eq!(rw_params.basic.attrs & ublk::UBLK_ATTR_READ_ONLY, 0);
+        let mut wbuf = vec![0xABu8; 512];
+        assert_eq!(handle_ublk_io_request(cow.as_ref(), &write_desc, &mut wbuf), 512);
+        let mut rbuf = vec![0u8; 512];
+        let read1 = UblksrvIoDesc {
+            op_flags: ublk::UBLK_IO_OP_READ as u32,
+            nr_sectors: 1,
+            start_sector: 0,
+            addr: 0,
+        };
+        assert_eq!(handle_ublk_io_request(cow.as_ref(), &read1, &mut rbuf), 512);
+        assert_eq!(rbuf, wbuf);
+
+        // 5. Verify NodeHealthResponse reports resolved block_backend.
+        let cfg = NodeDaemonConfig {
+            socket_path: dir.join("node.sock"),
+            data_root: dir.join("data"),
+            mount_root: dir.join("mounts"),
+            layr_home: dir.join("home"),
+            block_backend: BlockBackendMode::Nbd,
+            ..NodeDaemonConfig::default()
+        };
+        let st = DaemonState::new(cfg, rt.handle().clone()).unwrap();
+        assert_eq!(st.handle_health().block_backend, "nbd");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_overlay_lowerdirs_precedence_and_from_state_materialization() {
+        use std::path::Path;
+
+        // 1. Verify exact precedence: from_state_dir -> extra_lowers -> base_lower.
+        let base = Path::new("/run/layr/mounts/ro/main-target");
+        let state = Path::new("/var/lib/layr/node/states/pr-123-state");
+        let extra1 = Path::new("/run/layr/mounts/ro/delta-a").to_path_buf();
+        let extra2 = Path::new("/run/layr/mounts/ro/delta-b").to_path_buf();
+
+        let stacked = build_overlay_lowerdirs(base, Some(state), &[extra1.clone(), extra2.clone()]);
+        assert_eq!(
+            stacked,
+            vec![state.to_path_buf(), extra1.clone(), extra2.clone(), base.to_path_buf()]
+        );
+
+        let without_state = build_overlay_lowerdirs(base, None, &[extra1.clone()]);
+        assert_eq!(without_state, vec![extra1.clone(), base.to_path_buf()]);
+
+        // Duplicates are deduplicated keeping highest-precedence position.
+        let deduped = build_overlay_lowerdirs(
+            base,
+            Some(state),
+            &[state.to_path_buf(), extra1.clone(), base.to_path_buf()],
+        );
+        assert_eq!(deduped, vec![state.to_path_buf(), extra1, base.to_path_buf()]);
+
+        // Verify MountRequest serde with and without `from_state`.
+        let legacy_json = r#"{"project":"p","pod_id":"pod-1"}"#;
+        let legacy_req: MountRequest = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy_req.from_state, None);
+        let pr_json = r#"{"project":"p","pod_id":"pod-2","from_state":"deadbeef"}"#;
+        let pr_req: MountRequest = serde_json::from_str(pr_json).unwrap();
+        assert_eq!(pr_req.from_state.as_deref(), Some("deadbeef"));
+
+        // 2. Verify DaemonState::resolve_from_state_dir materializes both EROFS & cache Tree states!
+        let dir = tmp_dir("from-state");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cfg = NodeDaemonConfig {
+            socket_path: dir.join("node.sock"),
+            data_root: dir.join("data"),
+            mount_root: dir.join("mounts"),
+            layr_home: dir.join("home"),
+            ..NodeDaemonConfig::default()
+        };
+        let state_daemon = DaemonState::new(cfg.clone(), rt.handle().clone()).unwrap();
+
+        // 2a. Frozen EROFS delta tree (`node freeze` format)
+        let pr_upper = dir.join("pr-upper");
+        fs::create_dir_all(pr_upper.join("debug/deps")).unwrap();
+        fs::write(pr_upper.join("debug/deps/libapp.rlib"), b"pr-compiled-rlib").unwrap();
+        let erofs_rep = build_erofs_tree_to_pool(
+            &pr_upper,
+            1_796_500_000,
+            1000,
+            1000,
+            DEFAULT_IMAGE_CHUNK_SIZE,
+            None,
+            state_daemon.pool(),
+        )
+        .unwrap();
+        let erofs_state_id = erofs_rep.tree_id.to_hex();
+        let mat_dir = state_daemon
+            .resolve_from_state_dir(&erofs_state_id, None, None)
+            .unwrap();
+        assert_eq!(mat_dir, cfg.data_root.join("states").join(&erofs_state_id));
+        assert_eq!(
+            fs::read(mat_dir.join("debug/deps/libapp.rlib")).unwrap(),
+            b"pr-compiled-rlib"
+        );
+        // Second resolution is an immediate local cache hit.
+        let mat_dir2 = state_daemon
+            .resolve_from_state_dir(&erofs_state_id, None, None)
+            .unwrap();
+        assert_eq!(mat_dir2, mat_dir);
+
+        // 2b. Standard Layr cache Tree (`layr snap --artifact --format tree` format)
+        let tree_src = dir.join("tree-artifact");
+        fs::create_dir_all(tree_src.join("bin")).unwrap();
+        fs::write(tree_src.join("bin/server"), b"elf-binary-payload").unwrap();
+        let (cache_tree_id, _) = state_daemon
+            .pool()
+            .ingest_dir_as_cache_tree(&tree_src)
+            .unwrap();
+        let tree_state_id = cache_tree_id.to_hex();
+        let tree_mat_dir = state_daemon
+            .resolve_from_state_dir(&tree_state_id, None, None)
+            .unwrap();
+        assert_eq!(
+            fs::read(tree_mat_dir.join("bin/server")).unwrap(),
+            b"elf-binary-payload"
+        );
+
+        // Verify no stray staging directories remain under `<data_root>/states`.
+        for entry in fs::read_dir(cfg.data_root.join("states")).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.starts_with(".tmp-"), "stray staging dir left behind: {name}");
+        }
+
+        // Reject path traversal in state_id.
+        assert!(state_daemon
+            .resolve_from_state_dir("../escape", None, None)
+            .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_memo_vfs_native_trace_hit_miss_and_enoent_invalidation() {
+        use std::collections::BTreeSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tmp_dir("wave2-memo-vfs");
+        let home = dir.join("home");
+        let ws = dir.join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/input.txt"), b"v1").unwrap();
+        fs::write(ws.join("unrelated.txt"), b"ignored").unwrap();
+
+        let spec = MemoRunSpec {
+            project: "demo".into(),
+            name: "vfs-native-check".into(),
+            workspace: ws.clone(),
+            command: vec!["cargo".into(), "test".into(), "--lib".into()],
+            env_keys: vec![],
+            exclude_prefixes: vec![".git".into()],
+            remote_url: None,
+            cache_failures: false,
+            no_cache: false,
+            extra_inputs: vec![],
+        };
+
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let ws_for_cb = ws.clone();
+        let inv_for_cb = invocations.clone();
+        let provider = move || -> anyhow::Result<(i32, Vec<u8>, Vec<u8>, ExternalVfsTrace)> {
+            let n = inv_for_cb.fetch_add(1, Ordering::SeqCst) + 1;
+            let content = fs::read_to_string(ws_for_cb.join("src/input.txt"))?;
+            let has_override = ws_for_cb.join("override.toml").exists();
+            let mut trace = ExternalVfsTrace {
+                read_files: BTreeSet::from(["src/input.txt".to_string()]),
+                enoent_paths: BTreeSet::new(),
+                read_dirs: BTreeSet::from(["src".to_string()]),
+            };
+            if has_override {
+                trace.read_files.insert("override.toml".to_string());
+            } else {
+                trace.enoent_paths.insert("override.toml".to_string());
+            }
+            let out = format!("run={n} input={content} override={has_override}\n");
+            Ok((0, out.into_bytes(), Vec::new(), trace))
+        };
+
+        // 1. First run -> cold MISS, executes closure once, records read + ENOENT + dir.
+        let r1 = run_memoized_with_vfs_trace(&home, &spec, Some(&provider)).unwrap();
+        assert!(!r1.hit);
+        assert!(r1.attestation_verified);
+        assert_eq!(r1.trace_backend, "vfs-native");
+        assert_eq!(r1.read_file_count, 1);
+        assert_eq!(r1.negative_path_count, 1);
+        assert_eq!(r1.dir_count, 1);
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+        assert_eq!(r1.stdout, "run=1 input=v1 override=false\n");
+
+        // 2. Second run unchanged -> instant HIT without executing closure!
+        let r2 = run_memoized_with_vfs_trace(&home, &spec, Some(&provider)).unwrap();
+        assert!(r2.hit, "expected instant cache HIT");
+        assert!(r2.attestation_verified);
+        assert_eq!(r2.trace_backend, "vfs-native");
+        assert_eq!(r2.stdout, r1.stdout);
+        assert_eq!(
+            invocations.load(Ordering::SeqCst),
+            1,
+            "provider closure MUST NOT run on cache HIT"
+        );
+
+        // 3. Modifying an untraced file outside watched dir still HITs!
+        fs::write(ws.join("unrelated.txt"), b"changed-but-untraced").unwrap();
+        let r3 = run_memoized_with_vfs_trace(&home, &spec, Some(&provider)).unwrap();
+        assert!(r3.hit, "untraced file change must not invalidate VFS-native memo");
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        // 4. Creating previously-missing ENOENT file `override.toml` MUST invalidate -> MISS!
+        fs::write(ws.join("override.toml"), b"enabled = true\n").unwrap();
+        let r4 = run_memoized_with_vfs_trace(&home, &spec, Some(&provider)).unwrap();
+        assert!(!r4.hit, "creating previously-ENOENT file MUST produce a cache MISS");
+        assert!(
+            r4.miss_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("ENOENT path now exists"),
+            "unexpected miss reason: {:?}",
+            r4.miss_reason
+        );
+        assert_eq!(invocations.load(Ordering::SeqCst), 2);
+        assert_eq!(r4.stdout, "run=2 input=v1 override=true\n");
+
+        // 5. Re-running with `override.toml` intact HITs the newly recorded attestation!
+        let r5 = run_memoized_from_external_trace(&home, &spec, &provider).unwrap();
+        assert!(r5.hit);
+        assert_eq!(r5.stdout, r4.stdout);
+        assert_eq!(invocations.load(Ordering::SeqCst), 2);
+
+        // 6. Modifying traced `src/input.txt` MUST invalidate -> MISS!
+        fs::write(ws.join("src/input.txt"), b"v2").unwrap();
+        let r6 = run_memoized_with_vfs_trace(&home, &spec, Some(&provider)).unwrap();
+        assert!(!r6.hit);
+        assert_eq!(invocations.load(Ordering::SeqCst), 3);
+        assert_eq!(r6.stdout, "run=3 input=v2 override=true\n");
 
         let _ = fs::remove_dir_all(&dir);
     }

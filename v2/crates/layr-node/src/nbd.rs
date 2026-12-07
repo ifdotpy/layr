@@ -136,7 +136,14 @@ pub struct AttachedNbd {
     server_thread: Option<JoinHandle<()>>,
 }
 
+/// Type alias matching [`crate::ublk::UblkServer`] naming for callers selecting block backends.
+pub type NbdServer = AttachedNbd;
+
 impl AttachedNbd {
+    pub fn start(backend: Arc<dyn BlockBackend>) -> Result<Self> {
+        attach_nbd(backend)
+    }
+
     pub fn dev_path(&self) -> &Path {
         &self.dev_path
     }

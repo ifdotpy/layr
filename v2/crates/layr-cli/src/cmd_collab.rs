@@ -3,7 +3,7 @@ use crate::host_vfs::{
     host_health, host_try_mount_line, host_try_unmount_line, MountLineRequest,
 };
 use anyhow::{anyhow, bail, Result};
-use layr_cache::{ActionCache, CacheManager, PlatformKey, TestCache};
+use layr_cache::{ActionCache, CacheManager, PlatformKey, RustcActionCache, TestCache};
 use layr_collab::{
     add_comment, add_review, attach, attach_release_files, attach_screenshot, get_change,
     list_attachments, list_changes, open_change_with_expect, queue_change_with_expect,
@@ -884,8 +884,12 @@ pub fn cmd_cache_stats(ctx: &CliCtx) -> Result<()> {
     let repo = ctx.open_repo()?;
     let st = CacheManager::stats(&repo)?;
     let cc = ActionCache::stats(&repo.db)?;
+    let rc = RustcActionCache::stats(&repo.db)?;
     if ctx.json {
-        println!("{}", serde_json::json!({ "caches": st, "action_cache": cc }));
+        println!(
+            "{}",
+            serde_json::json!({ "caches": st, "action_cache": cc, "rustc_cache": rc })
+        );
         return Ok(());
     }
     println!(
@@ -917,6 +921,29 @@ pub fn cmd_cache_stats(ctx: &CliCtx) -> Result<()> {
             extra.join(", "),
             cc.misses
         );
+    }
+    if rc.stored_entries > 0 || rc.hits > 0 || rc.misses > 0 {
+        let mut rc_extra = Vec::new();
+        if rc.remote_hits > 0 {
+            rc_extra.push(format!("remote={}", rc.remote_hits));
+        }
+        if rc.remote_errors > 0 {
+            rc_extra.push(format!("remote_errors={}", rc.remote_errors));
+        }
+        if rc_extra.is_empty() {
+            println!(
+                "Action cache (layr-rustc): {} entries, hits={}, misses={}",
+                rc.stored_entries, rc.hits, rc.misses
+            );
+        } else {
+            println!(
+                "Action cache (layr-rustc): {} entries, hits={} ({}), misses={}",
+                rc.stored_entries,
+                rc.hits,
+                rc_extra.join(", "),
+                rc.misses
+            );
+        }
     }
     Ok(())
 }

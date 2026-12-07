@@ -1,0 +1,159 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "layr-node.fullname" . }}
+  labels:
+    {{- include "layr-node.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "layr-node.selectorLabels" . | nindent 6 }}
+  {{- with .Values.node.updateStrategy }}
+  updateStrategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "layr-node.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.priorityClassName }}
+      priorityClassName: {{ .Values.priorityClassName | quote }}
+      {{- end }}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: layr-node
+          image: {{ include "layr-node.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - daemon
+            - start
+            - --role
+            - node
+            - --socket
+            - {{ .Values.node.socketPath | quote }}
+            - --data-root
+            - {{ .Values.node.dataRoot | quote }}
+            - --mount-root
+            - {{ .Values.node.mountRoot | quote }}
+            - --block-backend
+            - {{ .Values.node.blockBackend | quote }}
+            - --mem-cache-mb
+            - {{ .Values.node.memCacheMb | quote }}
+            - --uid
+            - {{ .Values.node.uid | quote }}
+            - --gid
+            - {{ .Values.node.gid | quote }}
+            {{- if .Values.node.metrics.enabled }}
+            - --metrics-listen
+            - {{ printf "%s:%v" .Values.node.metrics.bindAddress .Values.node.metrics.port | quote }}
+            {{- end }}
+            {{- if .Values.node.snapshotter.enabled }}
+            - --snapshotter
+            - --snapshotter-socket
+            - {{ .Values.node.snapshotter.socketPath | quote }}
+            - --snapshotter-root
+            - {{ .Values.node.snapshotter.rootDir | quote }}
+            {{- end }}
+            {{- if .Values.node.peer }}
+            - --peer
+            - {{ .Values.node.peer | quote }}
+            {{- else if .Values.peerHub.enabled }}
+            - --peer
+            - {{ printf "http://%s-peer:%v" (include "layr-node.fullname" .) .Values.peerHub.port | quote }}
+            {{- end }}
+            {{- if .Values.node.s3 }}
+            - --s3
+            - {{ .Values.node.s3 | quote }}
+            {{- end }}
+            {{- range .Values.node.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            - name: LAYR_HOME
+              value: {{ printf "%s/home" .Values.node.dataRoot | quote }}
+            {{- with .Values.node.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          securityContext:
+            privileged: true
+          {{- if .Values.node.metrics.enabled }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.node.metrics.port }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: metrics
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          {{- end }}
+          volumeMounts:
+            - name: run-layr
+              mountPath: {{ include "layr-node.socketDir" . | quote }}
+              mountPropagation: Bidirectional
+            - name: data-root
+              mountPath: {{ .Values.node.dataRoot | quote }}
+            {{- if and .Values.node.snapshotter.enabled (ne .Values.node.snapshotter.rootDir .Values.node.dataRoot) }}
+            - name: snapshotter-root
+              mountPath: {{ .Values.node.snapshotter.rootDir | quote }}
+            {{- end }}
+            - name: dev
+              mountPath: /dev
+          {{- with .Values.node.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: run-layr
+          hostPath:
+            path: {{ include "layr-node.socketDir" . | quote }}
+            type: DirectoryOrCreate
+        - name: data-root
+          hostPath:
+            path: {{ .Values.node.dataRoot | quote }}
+            type: DirectoryOrCreate
+        {{- if and .Values.node.snapshotter.enabled (ne .Values.node.snapshotter.rootDir .Values.node.dataRoot) }}
+        - name: snapshotter-root
+          hostPath:
+            path: {{ .Values.node.snapshotter.rootDir | quote }}
+            type: DirectoryOrCreate
+        {{- end }}
+        - name: dev
+          hostPath:
+            path: /dev
+            type: Directory
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

@@ -37,6 +37,7 @@ mod imp {
     use anyhow::{Context, Result};
     use layr_cache::{
         ActionCache, ActionCacheRemote, ActionExecCtx, ActionLookupOutcome, PreparedCompileMiss,
+        PreparedRustcMiss, RustcActionCache, RustcExecCtx, RustcLookupOutcome,
     };
     use layr_core::Repo;
     use layr_net::PeerActionCache;
@@ -72,6 +73,17 @@ mod imp {
             prepared: PreparedCompileMiss,
             local_only: bool,
         },
+        RustcLookup {
+            project: String,
+            args: Vec<String>,
+            ctx: RustcExecCtx,
+            local_only: bool,
+        },
+        RustcStore {
+            project: String,
+            prepared: PreparedRustcMiss,
+            local_only: bool,
+        },
     }
 
     #[derive(Debug, Serialize, Deserialize)]
@@ -83,6 +95,11 @@ mod imp {
         },
         Miss {
             prepared: PreparedCompileMiss,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            degraded: Option<String>,
+        },
+        RustcMiss {
+            prepared: PreparedRustcMiss,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             degraded: Option<String>,
         },
@@ -213,6 +230,86 @@ mod imp {
                                 tokio::task::spawn_blocking(move || {
                                     if !rem.put_action(&key, &oid, &payload) {
                                         ActionCache::record_remote_error(&entry_bg.repo.db);
+                                    }
+                                });
+                            }
+                        }
+                        CcResp::Stored { degraded }
+                    }
+                    Ok(None) => CcResp::Stored { degraded: None },
+                    Err(e) => CcResp::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            CcReq::RustcLookup {
+                project,
+                args,
+                ctx,
+                local_only,
+            } => {
+                let entry = match state.get_or_open(&project) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        return CcResp::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                };
+                let remote_ref = if local_only {
+                    None
+                } else {
+                    entry.remote.as_deref().map(|r| r as &dyn ActionCacheRemote)
+                };
+                let outcome = RustcActionCache::lookup_in_ctx(
+                    &entry.repo.pool,
+                    &entry.repo.db,
+                    &args,
+                    &ctx,
+                    remote_ref,
+                );
+                let degraded = if local_only {
+                    None
+                } else {
+                    entry.remote.as_deref().and_then(|r| r.take_degraded_notice())
+                };
+                match outcome {
+                    Ok(RustcLookupOutcome::Hit { .. }) => CcResp::Hit { degraded },
+                    Ok(RustcLookupOutcome::Miss(prepared)) => {
+                        CcResp::RustcMiss { prepared, degraded }
+                    }
+                    Ok(RustcLookupOutcome::Passthrough) => CcResp::Passthrough { degraded },
+                    Err(e) => CcResp::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            CcReq::RustcStore {
+                project,
+                prepared,
+                local_only,
+            } => {
+                let entry = match state.get_or_open(&project) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        return CcResp::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                };
+                match RustcActionCache::store_prepared(&entry.repo.pool, &entry.repo.db, &prepared) {
+                    Ok(Some((key, oid, payload))) => {
+                        let degraded = if local_only {
+                            None
+                        } else {
+                            entry.remote.as_deref().and_then(|r| r.take_degraded_notice())
+                        };
+                        if !local_only {
+                            if let Some(rem) = entry.remote.clone() {
+                                let entry_bg = entry.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    if !rem.put_action(&key, &oid, &payload) {
+                                        RustcActionCache::record_remote_error(&entry_bg.repo.db);
                                     }
                                 });
                             }
@@ -412,7 +509,82 @@ mod imp {
                 }
                 Some(exit_code)
             }
-            CcResp::Stored { .. } | CcResp::Error { .. } => None,
+            CcResp::Stored { .. } | CcResp::RustcMiss { .. } | CcResp::Error { .. } => None,
+        }
+    }
+
+    /// Zero-Tokio, zero-SQLite client fast path for `layr-rustc` (`RUSTC_WRAPPER=layr-rustc`).
+    pub fn try_exec_rustc_via_cc_daemon(home: &Path, project: &str, args: &[String]) -> Option<i32> {
+        if args.is_empty() {
+            return None;
+        }
+        if std::env::var("LAYR_CC_NO_DAEMON")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let sock = cc_socket_path(home);
+        let mut stream = UnixStream::connect(&sock).ok()?;
+        let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
+        let read_clone = stream.try_clone().ok()?;
+        let mut reader = BufReader::new(read_clone);
+
+        let local_only = std::env::var("LAYR_CC_LOCAL_ONLY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let ctx = RustcExecCtx::from_current_process();
+
+        let resp = send_req(
+            &mut stream,
+            &mut reader,
+            &CcReq::RustcLookup {
+                project: project.to_string(),
+                args: args.to_vec(),
+                ctx,
+                local_only,
+            },
+        )?;
+
+        match resp {
+            CcResp::Hit { degraded } => {
+                if let Some(msg) = degraded {
+                    eprintln!("{msg}");
+                }
+                Some(0)
+            }
+            CcResp::Passthrough { degraded } => {
+                if let Some(msg) = degraded {
+                    eprintln!("{msg}");
+                }
+                Some(run_real_compiler(args))
+            }
+            CcResp::RustcMiss { prepared, degraded } => {
+                if let Some(msg) = degraded {
+                    eprintln!("{msg}");
+                }
+                let exit_code = run_real_compiler(args);
+                if exit_code == 0 {
+                    if let Some(CcResp::Stored {
+                        degraded: store_deg,
+                    }) = send_req(
+                        &mut stream,
+                        &mut reader,
+                        &CcReq::RustcStore {
+                            project: project.to_string(),
+                            prepared,
+                            local_only,
+                        },
+                    ) {
+                        if let Some(msg) = store_deg {
+                            eprintln!("{msg}");
+                        }
+                    }
+                }
+                Some(exit_code)
+            }
+            CcResp::Miss { .. } | CcResp::Stored { .. } | CcResp::Error { .. } => None,
         }
     }
 }
@@ -431,9 +603,17 @@ mod imp {
     pub fn try_exec_via_cc_daemon(_home: &Path, _project: &str, _args: &[String]) -> Option<i32> {
         None
     }
+
+    pub fn try_exec_rustc_via_cc_daemon(
+        _home: &Path,
+        _project: &str,
+        _args: &[String],
+    ) -> Option<i32> {
+        None
+    }
 }
 
-pub use imp::{spawn_cc_uds_server, try_exec_via_cc_daemon};
+pub use imp::{spawn_cc_uds_server, try_exec_rustc_via_cc_daemon, try_exec_via_cc_daemon};
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -510,6 +690,70 @@ mod tests {
         assert_eq!(stats.misses, 1);
         assert_eq!(stats.hits, 1);
         assert_eq!(stats.direct_hits, 1);
+
+        let _ = shutdown_tx.send(());
+        drop(rt);
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn cc_daemon_uds_rustc_roundtrip_miss_store_and_hit() {
+        if !Command::new("rustc")
+            .arg("-vV")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let home = std::env::temp_dir().join(format!(
+            "layr-rustc-uds-home-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let work = std::env::temp_dir().join(format!(
+            "layr-rustc-uds-work-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let out_dir = work.join("out");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        let repo = Repo::init(&home, "demo").unwrap();
+
+        let src = work.join("lib.rs");
+        fs::write(&src, b"pub fn triple(x: i32) -> i32 { x * 3 }\n").unwrap();
+        let args = vec![
+            "rustc".to_string(),
+            "--crate-name".into(),
+            "demo_tri".into(),
+            "--crate-type".into(),
+            "rlib".into(),
+            "--emit=dep-info,metadata,link".into(),
+            "--out-dir".into(),
+            out_dir.to_string_lossy().to_string(),
+            src.to_string_lossy().to_string(),
+        ];
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (_sock, shutdown_tx) = rt
+            .block_on(async { spawn_cc_uds_server(home.clone()) })
+            .unwrap();
+
+        // 1st compile via UDS -> Miss + local rustc + Store
+        assert_eq!(try_exec_rustc_via_cc_daemon(&home, "demo", &args), Some(0));
+        let rlib = out_dir.join("libdemo_tri.rlib");
+        assert!(rlib.is_file());
+        let bytes1 = fs::read(&rlib).unwrap();
+
+        // Remove outputs -> 2nd compile via UDS -> instant Hit!
+        let _ = fs::remove_dir_all(&out_dir);
+        fs::create_dir_all(&out_dir).unwrap();
+        assert_eq!(try_exec_rustc_via_cc_daemon(&home, "demo", &args), Some(0));
+        assert_eq!(fs::read(&rlib).unwrap(), bytes1);
+
+        let st = layr_cache::RustcActionCache::stats(&repo.db).unwrap();
+        assert_eq!(st.misses, 1);
+        assert_eq!(st.hits, 1);
 
         let _ = shutdown_tx.send(());
         drop(rt);

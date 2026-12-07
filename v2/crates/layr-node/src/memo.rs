@@ -96,6 +96,22 @@ pub struct MemoRunReport {
     pub stderr: String,
 }
 
+/// Canonical alias for a signed VFS memoization manifest.
+pub type MemoManifest = VfsAttestation;
+
+/// Canonical alias for a memoized execution outcome.
+pub type MemoRunOutcome = MemoRunReport;
+
+/// VFS-native access trace captured externally by a mounted Layr VFS workspace
+/// (FUSE / FSKit), avoiding `seccomp-ptrace` while preserving identical positive-read,
+/// `ENOENT` negative-lookup, and directory-listing soundness on Linux and macOS.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExternalVfsTrace {
+    pub read_files: BTreeSet<String>,
+    pub enoent_paths: BTreeSet<String>,
+    pub read_dirs: BTreeSet<String>,
+}
+
 #[derive(Default, Debug)]
 struct TraceResult {
     backend: String,
@@ -109,6 +125,31 @@ struct TraceResult {
 }
 
 pub fn run_memoized(layr_home: &Path, spec: &MemoRunSpec) -> Result<MemoRunReport> {
+    run_memoized_with_vfs_trace(layr_home, spec, None)
+}
+
+/// Convenience wrapper for VFS-native memoized runs using a strongly-typed closure.
+pub fn run_memoized_from_external_trace<F>(
+    layr_home: &Path,
+    spec: &MemoRunSpec,
+    trace_provider: F,
+) -> Result<MemoRunOutcome>
+where
+    F: Fn() -> Result<(i32, Vec<u8>, Vec<u8>, ExternalVfsTrace)>,
+{
+    run_memoized_with_vfs_trace(layr_home, spec, Some(&trace_provider))
+}
+
+/// Run a memoized action using an optional external VFS trace provider (e.g. a mounted
+/// Layr VFS workspace). On a cache hit, `trace_provider` is NEVER invoked. On a cache miss,
+/// `trace_provider` runs the command natively (zero `seccomp-ptrace`) and returns
+/// `(exit_code, stdout, stderr, ExternalVfsTrace)` which is hashed, signed with Ed25519,
+/// and stored in the exact same attestation format as `run_memoized`.
+pub fn run_memoized_with_vfs_trace(
+    layr_home: &Path,
+    spec: &MemoRunSpec,
+    trace_provider: Option<&dyn Fn() -> Result<(i32, Vec<u8>, Vec<u8>, ExternalVfsTrace)>>,
+) -> Result<MemoRunOutcome> {
     let t0 = Instant::now();
     if spec.command.is_empty() {
         bail!("layr memo run requires a command after `--`");
@@ -176,9 +217,21 @@ pub fn run_memoized(layr_home: &Path, spec: &MemoRunSpec) -> Result<MemoRunRepor
         last_miss_reason = Some("bypassed via --no-cache".to_string());
     }
 
-    // 2. Cache MISS: run command under kernel VFS tracer!
+    // 2. Cache MISS: run via VFS-native external trace provider (if supplied) or kernel VFS tracer!
     let exec_start = Instant::now();
-    let traced = execute_with_vfs_trace(&workspace, &spec.command, &spec.exclude_prefixes)?;
+    let traced = if let Some(provider) = trace_provider {
+        let (exit_code, stdout_bytes, stderr_bytes, ext_trace) = provider()?;
+        external_trace_to_result(
+            &workspace,
+            &spec.exclude_prefixes,
+            exit_code,
+            stdout_bytes,
+            stderr_bytes,
+            ext_trace,
+        )
+    } else {
+        execute_with_vfs_trace(&workspace, &spec.command, &spec.exclude_prefixes)?
+    };
     let exec_ms = exec_start.elapsed().as_millis() as u64;
 
     // Combine explicit extra inputs + traced reads, excluding outputs written by the command itself.
@@ -581,6 +634,70 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+fn normalize_external_vfs_path(
+    workspace: &Path,
+    raw: &str,
+    excludes: &[String],
+    allow_root: bool,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    let rel = if Path::new(trimmed).is_absolute() {
+        workspace_rel(workspace, Path::new(trimmed), excludes)?
+    } else {
+        let norm = normalize_rel_path(trimmed)?;
+        if !norm.is_empty() {
+            for ex in excludes {
+                let ex_clean = ex.trim_end_matches('/');
+                if !ex_clean.is_empty()
+                    && (norm == ex_clean || norm.starts_with(&format!("{ex_clean}/")))
+                {
+                    return None;
+                }
+            }
+        }
+        norm
+    };
+    if rel.is_empty() && !allow_root {
+        return None;
+    }
+    Some(rel)
+}
+
+fn external_trace_to_result(
+    workspace: &Path,
+    exclude_prefixes: &[String],
+    exit_code: i32,
+    stdout_bytes: Vec<u8>,
+    stderr_bytes: Vec<u8>,
+    ext: ExternalVfsTrace,
+) -> TraceResult {
+    let read_paths = ext
+        .read_files
+        .iter()
+        .filter_map(|p| normalize_external_vfs_path(workspace, p, exclude_prefixes, false))
+        .collect();
+    let negative_paths = ext
+        .enoent_paths
+        .iter()
+        .filter_map(|p| normalize_external_vfs_path(workspace, p, exclude_prefixes, false))
+        .collect();
+    let dir_paths = ext
+        .read_dirs
+        .iter()
+        .filter_map(|p| normalize_external_vfs_path(workspace, p, exclude_prefixes, true))
+        .collect();
+    TraceResult {
+        backend: "vfs-native".to_string(),
+        exit_code,
+        stdout: String::from_utf8_lossy(&stdout_bytes).to_string(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).to_string(),
+        read_paths,
+        negative_paths,
+        dir_paths,
+        written_paths: BTreeSet::new(),
+    }
 }
 
 fn execute_with_vfs_trace(

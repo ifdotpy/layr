@@ -5,11 +5,13 @@
 //!   with `inherit-warm` ancestor lookup, native reflink materialization, and managed symlinks
 //! - Build-system relocation & sweep adapters (`CargoAdapter`, `NodeAdapter`, `NinjaAdapter`)
 //! - Optional C/C++ compiler action cache (`ActionCache` / `layr-cc`)
+//! - Content-addressed Rust compiler action cache (`RustcActionCache` / `layr-rustc`)
 //! - Incremental test result memoization (`TestCache` / `retest`)
 
 pub mod action_cache;
 pub mod adapters;
 pub mod retest;
+pub mod rustc_cache;
 pub mod store;
 
 pub use action_cache::{
@@ -22,6 +24,10 @@ pub use adapters::{
     CACHE_META_FILE,
 };
 pub use retest::{RetestLookup, TestCache, TestResultRecord, TestStatus};
+pub use rustc_cache::{
+    PreparedRustcMiss, RustcActionCache, RustcCacheStats, RustcExecCtx, RustcLookupOutcome,
+    RUSTC_CODEGEN_ENV_VARS,
+};
 pub use store::{
     cache_native_dir, diff_commit_changed_paths, sync_workspace_source_mtimes,
     sync_workspace_source_mtimes_from_git, CacheEntryRecord, CacheManager, CacheStats, CleanReport,
@@ -1398,6 +1404,330 @@ cat "$src" >> "$out"
         );
         let st2 = ActionCache::stats(&repo.db).unwrap();
         assert_eq!(st2.direct_hits, 2);
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn rustc_action_cache_round_trip_dep_info_invalidation_and_incremental_passthrough() {
+        let home = tmp_dir("rustc-action-cache");
+        let work = tmp_dir("rustc-action-work");
+        let repo = Repo::init(&home, "rsproj").unwrap();
+
+        let src_dir = work.join("src");
+        let out_dir = work.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let lib_rs = src_dir.join("lib.rs");
+        let sub_rs = src_dir.join("sub.rs");
+        let data_txt = src_dir.join("data.txt");
+        write_file_all(&data_txt, b"hello-v1");
+        write_file_all(
+            &lib_rs,
+            b"pub mod sub;\npub fn answer() -> (&'static str, u32) { (sub::DATA, sub::VALUE) }\n",
+        );
+        write_file_all(
+            &sub_rs,
+            b"pub const VALUE: u32 = 42;\npub const DATA: &str = include_str!(\"data.txt\");\n",
+        );
+
+        let args = vec![
+            "rustc".to_string(),
+            "--crate-name".to_string(),
+            "demo_lib".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "--out-dir".to_string(),
+            out_dir.to_string_lossy().to_string(),
+            lib_rs.to_string_lossy().to_string(),
+        ];
+
+        let out_rlib = out_dir.join("libdemo_lib.rlib");
+        let out_rmeta = out_dir.join("libdemo_lib.rmeta");
+        let out_d = out_dir.join("demo_lib.d");
+
+        // 1st compile: Miss -> invokes rustc and produces .rlib, .rmeta, .d
+        let r1 = RustcActionCache::exec_rustc_detailed(&repo.pool, &repo.db, &args).unwrap();
+        assert!(
+            matches!(r1, ActionExecOutcome::Miss { exit_code: 0, .. }),
+            "expected Miss on 1st compile, got {r1:?}"
+        );
+        assert!(out_rlib.is_file(), "expected .rlib output");
+        assert!(out_rmeta.is_file(), "expected .rmeta output");
+        assert!(out_d.is_file(), "expected .d dep-info output");
+        let rlib_v1 = fs::read(&out_rlib).unwrap();
+        let rmeta_v1 = fs::read(&out_rmeta).unwrap();
+        let d_v1 = fs::read(&out_d).unwrap();
+        assert!(!rlib_v1.is_empty());
+        assert!(!rmeta_v1.is_empty());
+        assert!(!d_v1.is_empty());
+
+        // Delete outputs -> 2nd compile: Hit -> restores byte-identical .rlib + .rmeta + .d!
+        fs::remove_file(&out_rlib).unwrap();
+        fs::remove_file(&out_rmeta).unwrap();
+        fs::remove_file(&out_d).unwrap();
+
+        let r2 = RustcActionCache::exec_rustc_detailed(&repo.pool, &repo.db, &args).unwrap();
+        assert!(
+            matches!(r2, ActionExecOutcome::Hit { .. }),
+            "expected Hit on 2nd compile, got {r2:?}"
+        );
+        assert_eq!(fs::read(&out_rlib).unwrap(), rlib_v1);
+        assert_eq!(fs::read(&out_rmeta).unwrap(), rmeta_v1);
+        assert_eq!(fs::read(&out_d).unwrap(), d_v1);
+
+        let st = RustcActionCache::stats(&repo.db).unwrap();
+        assert_eq!(st.hits, 1);
+        assert_eq!(st.misses, 1);
+        assert_eq!(st.stored_entries, 1);
+        assert!(st.stored_bytes > 0);
+        // Must not pollute C/C++ ActionCache stats
+        assert_eq!(ActionCache::stats(&repo.db).unwrap().stored_entries, 0);
+
+        // Edit transitive module `sub.rs` -> 3rd compile MUST Miss!
+        write_file_all(
+            &sub_rs,
+            b"pub const VALUE: u32 = 99;\npub const DATA: &str = include_str!(\"data.txt\");\n",
+        );
+        let r3 = RustcActionCache::exec_rustc_detailed(&repo.pool, &repo.db, &args).unwrap();
+        assert!(
+            matches!(r3, ActionExecOutcome::Miss { exit_code: 0, .. }),
+            "editing transitive mod sub.rs must invalidate cache, got {r3:?}"
+        );
+        assert_ne!(
+            fs::read(&out_rlib).unwrap(),
+            rlib_v1,
+            "recompiled .rlib after sub.rs edit must differ"
+        );
+
+        // Edit transitive `include_str!("data.txt")` file -> MUST Miss via `.d` manifest!
+        write_file_all(&data_txt, b"hello-v2");
+        let r4 = RustcActionCache::exec_rustc_detailed(&repo.pool, &repo.db, &args).unwrap();
+        assert!(
+            matches!(r4, ActionExecOutcome::Miss { exit_code: 0, .. }),
+            "editing include_str! input must invalidate cache, got {r4:?}"
+        );
+
+        // Split-phase daemon API (`lookup_in_ctx` + `PreparedRustcMiss` serde round-trip + `store_prepared`)
+        // with a distinct `CARGO_CFG_*` env var must miss, serialize/deserialize cleanly, store, then hit!
+        let mut ctx_cfg = RustcExecCtx::from_current_process();
+        ctx_cfg
+            .env
+            .insert("CARGO_CFG_LAYR_TEST_FLAG".to_string(), "enabled".to_string());
+        let split_miss =
+            RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx_cfg, None).unwrap();
+        let prepared = match split_miss {
+            RustcLookupOutcome::Miss(p) => p,
+            other => panic!("expected split-phase Miss for new CARGO_CFG_*, got {other:?}"),
+        };
+        let encoded_prep = serde_json::to_vec(&prepared).unwrap();
+        let decoded_prep: PreparedRustcMiss = serde_json::from_slice(&encoded_prep).unwrap();
+        let status = std::process::Command::new(&args[0])
+            .args(&args[1..])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let stored =
+            RustcActionCache::store_prepared(&repo.pool, &repo.db, &decoded_prep).unwrap();
+        assert!(stored.is_some(), "store_prepared must persist LRC1 bundle");
+        fs::remove_file(&out_rlib).unwrap();
+        let split_hit =
+            RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx_cfg, None).unwrap();
+        assert!(
+            matches!(split_hit, RustcLookupOutcome::Hit { .. }),
+            "expected split-phase Hit after store_prepared, got {split_hit:?}"
+        );
+        assert!(out_rlib.is_file());
+
+        // Invocation with `-C incremental=...` MUST Passthrough!
+        let inc_dir = work.join("inc");
+        let mut inc_args = args.clone();
+        inc_args.insert(1, "-C".to_string());
+        inc_args.insert(2, format!("incremental={}", inc_dir.display()));
+        let r_inc = RustcActionCache::exec_rustc_detailed(&repo.pool, &repo.db, &inc_args).unwrap();
+        assert!(
+            matches!(r_inc, ActionExecOutcome::Passthrough { exit_code: 0 }),
+            "incremental build must pass through, got {r_inc:?}"
+        );
+
+        // Probe flags (`-vV`, `--print`) and `--test` without `--out-dir` MUST Passthrough!
+        let r_vv = RustcActionCache::exec_rustc_detailed(
+            &repo.pool,
+            &repo.db,
+            &["rustc".to_string(), "-vV".to_string()],
+        )
+        .unwrap();
+        assert!(matches!(r_vv, ActionExecOutcome::Passthrough { exit_code: 0 }));
+
+        let r_print = RustcActionCache::exec_rustc_detailed(
+            &repo.pool,
+            &repo.db,
+            &["rustc".to_string(), "--print".to_string(), "cfg".to_string()],
+        )
+        .unwrap();
+        assert!(matches!(r_print, ActionExecOutcome::Passthrough { exit_code: 0 }));
+
+        // Missing `--extern` path MUST Passthrough during `lookup_in_ctx`!
+        let mut bad_extern = args.clone();
+        bad_extern.insert(1, "--extern".to_string());
+        bad_extern.insert(2, format!("ghost={}", work.join("does_not_exist.rlib").display()));
+        let ctx = RustcExecCtx::from_current_process();
+        let bad_ext_out =
+            RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &bad_extern, &ctx, None).unwrap();
+        assert!(matches!(bad_ext_out, RustcLookupOutcome::Passthrough));
+
+        // `--test` without `--out-dir` MUST Passthrough during `lookup_in_ctx`!
+        let test_no_outdir = vec![
+            "rustc".to_string(),
+            "--crate-name".to_string(),
+            "demo_test".to_string(),
+            "--test".to_string(),
+            "--emit=dep-info,link".to_string(),
+            "-o".to_string(),
+            work.join("demo_test_bin").to_string_lossy().to_string(),
+            lib_rs.to_string_lossy().to_string(),
+        ];
+        let test_pt =
+            RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &test_no_outdir, &ctx, None)
+                .unwrap();
+        assert!(matches!(test_pt, RustcLookupOutcome::Passthrough));
+
+        let st_final = RustcActionCache::stats(&repo.db).unwrap();
+        assert_eq!(st_final.hits, 2);
+        assert_eq!(st_final.misses, 4);
+        assert_eq!(st_final.stored_entries, 4);
+        assert!(st_final.passthroughs >= 5);
+
+        RustcActionCache::zero_stats(&repo.db).unwrap();
+        let st_zero = RustcActionCache::stats(&repo.db).unwrap();
+        assert_eq!(st_zero.hits, 0);
+        assert_eq!(st_zero.misses, 0);
+        assert_eq!(st_zero.passthroughs, 0);
+        assert_eq!(st_zero.stored_entries, 4);
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn rustc_action_cache_extern_invalidation_and_remote_read_write_through() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        struct MemRemote {
+            store: Mutex<HashMap<String, (layr_objects::ObjectId, Vec<u8>)>>,
+        }
+        impl ActionCacheRemote for MemRemote {
+            fn get_action(&self, key: &str) -> RemoteActionGet {
+                let guard = self.store.lock().unwrap();
+                match guard.get(key) {
+                    Some((oid, bytes)) => RemoteActionGet::Hit(*oid, bytes.clone()),
+                    None => RemoteActionGet::Miss,
+                }
+            }
+            fn put_action(&self, key: &str, oid: &layr_objects::ObjectId, payload: &[u8]) -> bool {
+                self.store
+                    .lock()
+                    .unwrap()
+                    .insert(key.to_string(), (*oid, payload.to_vec()));
+                true
+            }
+        }
+
+        let home = tmp_dir("rustc-extern-home");
+        let work = tmp_dir("rustc-extern-work");
+        let repo = Repo::init(&home, "rsext").unwrap();
+        let out_dir = work.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let dep_rs = work.join("dep.rs");
+        let app_rs = work.join("app.rs");
+        write_file_all(&dep_rs, b"pub fn magic() -> u32 { 7 }\n");
+        write_file_all(&app_rs, b"pub fn doubled() -> u32 { dep::magic() * 2 }\n");
+
+        // Compile upstream crate `dep`
+        let dep_args = vec![
+            "rustc".to_string(),
+            "--crate-name".to_string(),
+            "dep".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "--out-dir".to_string(),
+            out_dir.to_string_lossy().to_string(),
+            dep_rs.to_string_lossy().to_string(),
+        ];
+        assert_eq!(RustcActionCache::exec_rustc(&repo.pool, &repo.db, &dep_args), 0);
+        let dep_rlib = out_dir.join("libdep.rlib");
+        assert!(dep_rlib.is_file());
+
+        // Compile downstream crate `app` with `--extern dep=...` + remote write-through
+        let remote = MemRemote { store: Mutex::new(HashMap::new()) };
+        let app_args = vec![
+            "rustc".to_string(),
+            "--crate-name".to_string(),
+            "app".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--edition=2021".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "--extern".to_string(),
+            format!("dep={}", dep_rlib.display()),
+            "--out-dir".to_string(),
+            out_dir.to_string_lossy().to_string(),
+            app_rs.to_string_lossy().to_string(),
+        ];
+        let a1 = RustcActionCache::exec_rustc_detailed_with_remote(
+            &repo.pool,
+            &repo.db,
+            &app_args,
+            Some(&remote),
+        )
+        .unwrap();
+        let app_key = match a1 {
+            ActionExecOutcome::Miss { key, exit_code: 0, .. } => key,
+            other => panic!("expected Miss for app, got {other:?}"),
+        };
+        assert!(remote.store.lock().unwrap().contains_key(&app_key));
+
+        // Evict local `rc:` row for `app` (keeping `rdm:` manifest) and delete outputs ->
+        // next compile must hit via remote read-through and increment `remote_hits`!
+        let app_rlib = out_dir.join("libapp.rlib");
+        let app_rlib_bytes = fs::read(&app_rlib).unwrap();
+        fs::remove_file(&app_rlib).unwrap();
+        repo.db
+            .write(|tx| {
+                tx.execute("DELETE FROM action_cache WHERE key = ?1", params![&app_key])?;
+                Ok(())
+            })
+            .unwrap();
+        let a2 = RustcActionCache::exec_rustc_detailed_with_remote(
+            &repo.pool,
+            &repo.db,
+            &app_args,
+            Some(&remote),
+        )
+        .unwrap();
+        assert!(matches!(a2, ActionExecOutcome::Hit { .. }));
+        assert_eq!(fs::read(&app_rlib).unwrap(), app_rlib_bytes);
+        assert_eq!(RustcActionCache::stats(&repo.db).unwrap().remote_hits, 1);
+
+        // Rebuild upstream `dep` with different body -> `--extern` BLAKE3 changes -> `app` MUST Miss!
+        write_file_all(&dep_rs, b"pub fn magic() -> u32 { 123 }\n");
+        assert_eq!(RustcActionCache::exec_rustc(&repo.pool, &repo.db, &dep_args), 0);
+        let a3 = RustcActionCache::exec_rustc_detailed_with_remote(
+            &repo.pool,
+            &repo.db,
+            &app_args,
+            Some(&remote),
+        )
+        .unwrap();
+        assert!(
+            matches!(a3, ActionExecOutcome::Miss { exit_code: 0, .. }),
+            "upstream --extern .rlib edit must invalidate downstream crate, got {a3:?}"
+        );
 
         let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&work);

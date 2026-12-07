@@ -1,0 +1,118 @@
+# Default values for layr-node (tuned for EKS AL2023 NVMe nodes).
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ghcr.io/ifdotpy/layr
+  tag: v2.5.0
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+priorityClassName: system-node-critical
+
+podAnnotations: {}
+podLabels: {}
+
+nodeSelector:
+  kubernetes.io/os: linux
+
+tolerations: []
+affinity: {}
+
+node:
+  # Local NVMe scratch directory for Layr EROFS/chunk caches on EKS AL2023.
+  dataRoot: /mnt/k8s-disks/0/layr
+  # Host directory for active pod overlayfs/EROFS CoW mounts (shared with CI pods).
+  mountRoot: /run/layr/mounts
+  # Unix domain socket exposed to CI pods for `layr fork --pod-id ...`.
+  socketPath: /run/layr/api.sock
+  # Block CoW backend: auto | ublk | nbd | loop
+  blockBackend: auto
+  # In-memory chunk cache per node (MiB).
+  memCacheMb: 512
+  # Default UID/GID owning mounted workspace upper layers.
+  uid: 1001
+  gid: 1001
+  # Optional upstream Layr peer URL (defaults to peerHub Service when peerHub.enabled=true).
+  peer: ""
+  # Optional S3 cold-tier prefix (e.g. s3://my-bucket/layr).
+  s3: ""
+  # Additional CLI flags passed to `layr daemon start --role node`.
+  extraArgs: []
+  # Additional environment variables for the node daemon container.
+  extraEnv: []
+
+  snapshotter:
+    enabled: true
+    socketPath: /run/layr/snapshotter.sock
+    rootDir: /mnt/k8s-disks/0/layr-snapshotter
+
+  metrics:
+    enabled: true
+    bindAddress: 0.0.0.0
+    port: 9108
+
+  serviceMonitor:
+    enabled: false
+    namespace: ""
+    interval: 15s
+    scrapeTimeout: 10s
+    labels: {}
+
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+
+  resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+# Optional in-cluster Layr peer cache hub (StatefulSet with persistent storage).
+peerHub:
+  enabled: false
+  replicas: 1
+  port: 7420
+  gcIntervalSecs: 3600
+  gcGraceSecs: 600
+  keepCacheEntries: 0
+  prewarmPool: true
+  extraArgs: []
+  extraEnv: []
+
+  storage:
+    size: 200Gi
+    storageClassName: ""
+    accessModes:
+      - ReadWriteOnce
+
+  service:
+    type: ClusterIP
+    annotations: {}
+
+  serviceMonitor:
+    enabled: false
+    namespace: ""
+    interval: 15s
+    scrapeTimeout: 10s
+    labels: {}
+
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "4"
+      memory: 8Gi
+
+  nodeSelector:
+    kubernetes.io/os: linux
+
+  tolerations: []
+  affinity: {}

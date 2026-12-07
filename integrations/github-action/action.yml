@@ -1,0 +1,122 @@
+name: Setup Layr
+description: Install Layr v2.3+ (layr-cc/layr-rustc) and mount CoW or stream-warmed build caches.
+author: Layr
+branding:
+  icon: layers
+  color: blue
+
+inputs:
+  version:
+    description: Layr release tag (e.g. v2.5.0) or "latest".
+    default: latest
+  project:
+    description: Layr project name exported as LAYR_PROJECT.
+    default: ${{ github.event.repository.name }}
+  remote:
+    description: Optional Layr peer or S3 remote URL.
+    default: ""
+  mount:
+    description: Comma-separated cache names to mount or warm (e.g. target-erofs).
+    default: ""
+  from-state:
+    description: Optional frozen PR state_id for cross-pod build-once mounts.
+    default: ""
+  enable-cc:
+    description: Install layr-cc symlink and export CC/CXX wrappers.
+    default: "true"
+  enable-rustc:
+    description: Install layr-rustc symlink and export RUSTC_WRAPPER=layr-rustc.
+    default: "false"
+  node-socket:
+    description: Path to the local layr-node daemon Unix socket.
+    default: /run/layr/api.sock
+  pod-id:
+    description: Unique pod/job identifier for node daemon CoW mounts.
+    default: ${{ github.run_id }}-${{ github.job }}
+
+outputs:
+  version:
+    description: Installed Layr release tag.
+    value: ${{ steps.install.outputs.version }}
+  layr-bin:
+    description: Absolute path to the installed layr binary.
+    value: ${{ steps.install.outputs.layr-bin }}
+  state-id:
+    description: Mounted or frozen state_id (when node mount is used).
+    value: ${{ steps.mount.outputs.state-id }}
+
+runs:
+  using: composite
+  steps:
+    - id: install
+      name: Install and verify Layr
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_PROJECT: ${{ inputs.project }}
+        INPUT_ENABLE_CC: ${{ inputs.enable-cc }}
+        INPUT_ENABLE_RUSTC: ${{ inputs.enable-rustc }}
+      run: |
+        set -euo pipefail
+        case "$(uname -s)-$(uname -m)" in
+          Linux-x86_64)                TARGET="linux-x86_64" ;;
+          Linux-aarch64|Linux-arm64)   TARGET="linux-aarch64" ;;
+          Darwin-arm64|Darwin-aarch64) TARGET="darwin-aarch64" ;;
+          *) echo "::error::Unsupported platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
+        esac
+        if [ "${INPUT_VERSION}" = "latest" ]; then
+          TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/ifdotpy/layr/releases/latest | awk -F/ '{print $NF}')"
+        else
+          TAG="v${INPUT_VERSION#v}"
+        fi
+        BASE="https://github.com/ifdotpy/layr/releases/download/${TAG}"
+        ASSET="layr-${TAG}-${TARGET}.tar.gz"
+        TMP="$(mktemp -d)"; trap 'rm -rf "${TMP}"' EXIT
+        curl -fsSL "${BASE}/${ASSET}" -o "${TMP}/${ASSET}"
+        curl -fsSL "${BASE}/${ASSET}.sha256" -o "${TMP}/${ASSET}.sha256"
+        EXPECTED="$(awk '{print $1}' "${TMP}/${ASSET}.sha256")"
+        ACTUAL="$( (sha256sum "${TMP}/${ASSET}" 2>/dev/null || shasum -a 256 "${TMP}/${ASSET}") | awk '{print $1}' )"
+        if [ "${ACTUAL}" != "${EXPECTED}" ]; then echo "::error::SHA-256 mismatch for ${ASSET}" >&2; exit 1; fi
+        BIN_DIR="${RUNNER_TOOL_CACHE:-$HOME/.local}/layr/${TAG}/bin"
+        mkdir -p "${BIN_DIR}" "${TMP}/extract"
+        tar -xzf "${TMP}/${ASSET}" -C "${TMP}/extract"
+        install -m 0755 "$(find "${TMP}/extract" -type f -name layr | head -n1)" "${BIN_DIR}/layr"
+        ln -sf layr "${BIN_DIR}/layr-cc"
+        ln -sf layr "${BIN_DIR}/layr-rustc"
+        echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+        {
+          echo "LAYR_HOME=${LAYR_HOME:-$HOME/.layr}"
+          echo "LAYR_PROJECT=${INPUT_PROJECT}"
+          if [ "${INPUT_ENABLE_CC}" = "true" ]; then echo "CC=layr-cc ${CC:-cc}"; echo "CXX=layr-cc ${CXX:-c++}"; fi
+          if [ "${INPUT_ENABLE_RUSTC}" = "true" ]; then echo "RUSTC_WRAPPER=layr-rustc"; fi
+        } >> "${GITHUB_ENV}"
+        printf 'version=%s\nlayr-bin=%s\n' "${TAG}" "${BIN_DIR}/layr" >> "${GITHUB_OUTPUT}"
+
+    - id: mount
+      name: Mount or warm Layr build caches
+      if: inputs.mount != ''
+      shell: bash
+      env:
+        INPUT_MOUNT: ${{ inputs.mount }}
+        INPUT_REMOTE: ${{ inputs.remote }}
+        INPUT_FROM_STATE: ${{ inputs.from-state }}
+        INPUT_NODE_SOCKET: ${{ inputs.node-socket }}
+        INPUT_POD_ID: ${{ inputs.pod-id }}
+      run: |
+        set -euo pipefail
+        STATE_ID="${INPUT_FROM_STATE}"
+        IFS=',' read -ra CACHES <<< "${INPUT_MOUNT}"
+        for RAW in "${CACHES[@]}"; do
+          CACHE="$(echo "${RAW}" | xargs)"
+          if [ -z "${CACHE}" ]; then continue; fi
+          if [ -S "${INPUT_NODE_SOCKET}" ]; then
+            ARGS=(fork --socket "${INPUT_NODE_SOCKET}" --pod-id "${INPUT_POD_ID}" --cache-name "${CACHE}" --workspace "${GITHUB_WORKSPACE}")
+            if [ -n "${INPUT_FROM_STATE}" ]; then ARGS+=(--from-state "${INPUT_FROM_STATE}"); fi
+            if [[ "${INPUT_REMOTE}" == s3://* ]]; then ARGS+=(--s3 "${INPUT_REMOTE}"); elif [ -n "${INPUT_REMOTE}" ]; then ARGS+=(--remote "${INPUT_REMOTE}"); fi
+            OUT="$(layr "${ARGS[@]}")"; echo "${OUT}"
+            if [ -z "${STATE_ID}" ]; then STATE_ID="$(echo "${OUT}" | sed -nE 's/.*(state_id|tree)=([0-9a-fA-F]+).*/\2/p' | head -n1)"; fi
+          elif [ -n "${INPUT_REMOTE}" ]; then
+            layr cache fetch-warm "${CACHE}" --remote "${INPUT_REMOTE}" --workspace "${GITHUB_WORKSPACE}"
+          fi
+        done
+        echo "state-id=${STATE_ID}" >> "${GITHUB_OUTPUT}"

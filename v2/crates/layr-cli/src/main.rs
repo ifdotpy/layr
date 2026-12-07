@@ -118,6 +118,9 @@ enum Cmd {
         s3: Option<String>,
         #[arg(long)]
         tree_id: Option<String>,
+        /// Frozen PR state_id to stack as top read-only overlay lowerdir (cross-pod build-once)
+        #[arg(long = "from-state")]
+        from_state: Option<String>,
         #[arg(long = "extra-lower")]
         extra_lower: Vec<String>,
         #[arg(long, default_value = "erofs-overlay")]
@@ -906,6 +909,9 @@ enum DaemonCmd {
         /// Optional TCP address to expose read-only Prometheus `/metrics` and `/health` (`node` role, e.g. `0.0.0.0:9108`)
         #[arg(long)]
         metrics_listen: Option<String>,
+        /// Block device backend for EROFS/ext4 mounts (`node` role): `auto` (ublk if available else nbd), `ublk`, or `nbd`
+        #[arg(long, default_value = "auto")]
+        block_backend: String,
         /// Also serve the `containerd` v2 proxy snapshotter alongside the node daemon (`node` role)
         #[arg(long)]
         snapshotter: bool,
@@ -1262,6 +1268,8 @@ enum NodeCmd {
         gid: u16,
         #[arg(long)]
         metrics_listen: Option<String>,
+        #[arg(long, default_value = "auto")]
+        block_backend: String,
     },
     Mount {
         #[arg(long, default_value = "/run/layr/api.sock")]
@@ -1280,6 +1288,8 @@ enum NodeCmd {
         s3: Option<String>,
         #[arg(long)]
         tree_id: Option<String>,
+        #[arg(long = "from-state")]
+        from_state: Option<String>,
         #[arg(long = "extra-lower")]
         extra_lower: Vec<String>,
         #[arg(long, default_value = "erofs-overlay")]
@@ -1503,7 +1513,9 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    if bin_name != "layr-cc" && bin_name != "layr2-cc" {
+    let is_cc = bin_name == "layr-cc" || bin_name == "layr2-cc";
+    let is_rustc = bin_name == "layr-rustc" || bin_name == "layr2-rustc";
+    if !is_cc && !is_rustc {
         return None;
     }
     let compiler_args: Vec<String> = args.collect();
@@ -1521,14 +1533,19 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
                 (c.home, p)
             }
             Err(e) => {
-                eprintln!("layr-cc: {e}");
+                eprintln!("{bin_name}: {e}");
                 return Some(ExitCode::from(1));
             }
         }
     };
 
     if let Some(ref project) = project_opt {
-        if let Some(code) = cc_daemon::try_exec_via_cc_daemon(&home, project, &compiler_args) {
+        let daemon_code = if is_rustc {
+            cc_daemon::try_exec_rustc_via_cc_daemon(&home, project, &compiler_args)
+        } else {
+            cc_daemon::try_exec_via_cc_daemon(&home, project, &compiler_args)
+        };
+        if let Some(code) = daemon_code {
             return Some(ExitCode::from(code.clamp(0, 255) as u8));
         }
     }
@@ -1547,14 +1564,24 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
         }) {
         Ok(repo) => {
             let remote = layr_net::PeerActionCache::from_repo(&repo).ok().flatten();
-            layr_cache::ActionCache::exec_compiler_with_remote(
-                &repo.pool,
-                &repo.db,
-                &compiler_args,
-                remote
-                    .as_ref()
-                    .map(|r| r as &dyn layr_cache::ActionCacheRemote),
-            )
+            let remote_ref = remote
+                .as_ref()
+                .map(|r| r as &dyn layr_cache::ActionCacheRemote);
+            if is_rustc {
+                layr_cache::RustcActionCache::exec_rustc_with_remote(
+                    &repo.pool,
+                    &repo.db,
+                    &compiler_args,
+                    remote_ref,
+                )
+            } else {
+                layr_cache::ActionCache::exec_compiler_with_remote(
+                    &repo.pool,
+                    &repo.db,
+                    &compiler_args,
+                    remote_ref,
+                )
+            }
         }
         Err(_) => {
             // Outside a Layr project, run the underlying compiler transparently so builds never break!
@@ -1620,6 +1647,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             workspace,
             s3,
             tree_id,
+            from_state,
             extra_lower,
             mode,
             skip_git_mtime_sync,
@@ -1645,6 +1673,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 workspace,
                 s3,
                 tree_id,
+                from_state,
                 extra_lower,
                 mode,
                 skip_git_mtime_sync,
@@ -1983,6 +2012,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 uid,
                 gid,
                 metrics_listen,
+                block_backend,
                 snapshotter,
                 snapshotter_socket,
                 snapshotter_root,
@@ -2010,6 +2040,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                     uid,
                     gid,
                     metrics_listen,
+                    block_backend,
                     snapshotter,
                     snapshotter_socket,
                     snapshotter_root,
@@ -2268,6 +2299,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 uid,
                 gid,
                 metrics_listen,
+                block_backend,
             } => cmd_node::cmd_node_serve(
                 &ctx,
                 socket,
@@ -2279,6 +2311,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 uid,
                 gid,
                 metrics_listen,
+                block_backend,
             )?,
             NodeCmd::Mount {
                 socket,
@@ -2289,6 +2322,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 remote,
                 s3,
                 tree_id,
+                from_state,
                 extra_lower,
                 mode,
                 skip_git_mtime_sync,
@@ -2302,6 +2336,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 remote,
                 s3,
                 tree_id,
+                from_state,
                 extra_lower,
                 mode,
                 skip_git_mtime_sync,

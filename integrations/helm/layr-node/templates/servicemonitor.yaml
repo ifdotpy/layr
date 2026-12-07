@@ -1,0 +1,47 @@
+{{- if and .Values.node.metrics.enabled .Values.node.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "layr-node.fullname" . }}
+  {{- if .Values.node.serviceMonitor.namespace }}
+  namespace: {{ .Values.node.serviceMonitor.namespace }}
+  {{- end }}
+  labels:
+    {{- include "layr-node.labels" . | nindent 4 }}
+    {{- with .Values.node.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "layr-node.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ .Values.node.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.node.serviceMonitor.scrapeTimeout }}
+{{- end }}
+{{- if and .Values.peerHub.enabled .Values.peerHub.serviceMonitor.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "layr-node.fullname" . }}-peer
+  {{- if .Values.peerHub.serviceMonitor.namespace }}
+  namespace: {{ .Values.peerHub.serviceMonitor.namespace }}
+  {{- end }}
+  labels:
+    {{- include "layr-node.peerLabels" . | nindent 4 }}
+    {{- with .Values.peerHub.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "layr-node.peerSelectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.peerHub.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.peerHub.serviceMonitor.scrapeTimeout }}
+{{- end }}

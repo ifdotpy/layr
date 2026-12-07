@@ -7,6 +7,7 @@
 //! - O(1) lock-free 64-bit global inode bit-packing:
 //!   `global_ino = ((mount_id as u64) << 40) | (local_ino & ((1 << 40) - 1))`.
 
+use crate::access_log::VfsAccessTrace;
 use crate::mtime::wall_clock_now;
 use crate::overlap::OverlapRegistry;
 use crate::readdir::{DirEntry, ReaddirCache, ReaddirPage, DEFAULT_READDIR_CACHE_CAPACITY};
@@ -232,6 +233,17 @@ impl ProjectVfs {
     pub fn fsmonitor_since(&self, line_name: &str, token: u64) -> VfsResult<(u64, Vec<String>)> {
         let vfs = self.line(line_name).ok_or(VfsError::NotFound)?;
         Ok(vfs.fsmonitor_since(token))
+    }
+
+    /// Start a VFS-native access recording session on `/lines/<line>`.
+    pub fn begin_line_access_recording(&self, line: &str) -> Option<u64> {
+        self.line(line).map(|vfs| vfs.begin_access_recording())
+    }
+
+    /// End a VFS-native access recording session on `/lines/<line>` and return its captured trace.
+    pub fn end_line_access_recording(&self, line: &str, session_id: u64) -> Option<VfsAccessTrace> {
+        self.line(line)
+            .and_then(|vfs| vfs.end_access_recording(session_id))
     }
 
     /// Unmount all lines and runs cleanly (zero FD leaks).

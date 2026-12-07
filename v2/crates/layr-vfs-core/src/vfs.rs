@@ -10,6 +10,7 @@
 //! - Deterministic `MtimePolicy` (`lower <= baseline`, `dirty upper > baseline`)
 //! - `O(dirty)` `OverlapRegistry` + built-in `git fsmonitor` v2 (`FsMonitorLog`)
 
+use crate::access_log::{VfsAccessRecorder, VfsAccessTrace};
 use crate::epoch::{
     ensure_owner_dir, ensure_owner_rw_file, EpochInfo, EpochManager, OverlaySnapshot,
     SnapshotEntry, SnapshotEntryKind,
@@ -112,6 +113,7 @@ pub struct LineVfs {
     fsmonitor: FsMonitorLog,
     has_write_policy: AtomicBool,
     write_policy: RwLock<CompiledWritePolicy>,
+    access_recorder: Arc<VfsAccessRecorder>,
 }
 
 impl std::fmt::Debug for LineVfs {
@@ -161,6 +163,7 @@ impl LineVfs {
             fsmonitor: FsMonitorLog::new(),
             has_write_policy: AtomicBool::new(has_write_policy),
             write_policy: RwLock::new(compiled_policy),
+            access_recorder: Arc::new(VfsAccessRecorder::new()),
         };
 
         if !replayed_ops.is_empty() {
@@ -188,6 +191,20 @@ impl LineVfs {
 
     pub fn fd_cache(&self) -> &FdCache {
         &self.fd_cache
+    }
+
+    pub fn access_recorder(&self) -> &Arc<VfsAccessRecorder> {
+        &self.access_recorder
+    }
+
+    /// Start a VFS-native access recording session on this line and return its session ID.
+    pub fn begin_access_recording(&self) -> u64 {
+        self.access_recorder.begin_session()
+    }
+
+    /// End a VFS-native access recording session on this line and return its captured trace.
+    pub fn end_access_recording(&self, session_id: u64) -> Option<VfsAccessTrace> {
+        self.access_recorder.end_session(session_id)
     }
 
     pub fn live_inode_count(&self) -> usize {
@@ -257,8 +274,23 @@ impl LineVfs {
     pub fn lookup(&self, parent: u64, name: &str) -> VfsResult<FileAttr> {
         validate_name(name)?;
         let _eg = self.epoch_lock.read().unwrap();
-        let child = self.resolve_child(parent, name, true)?;
-        Ok(child.attr(self.uid, self.gid, &self.mtime_policy))
+        match self.resolve_child(parent, name, true) {
+            Ok(child) => Ok(child.attr(self.uid, self.gid, &self.mtime_policy)),
+            Err(VfsError::NotFound) => {
+                if self.access_recorder.is_active() {
+                    if let Some(parent_path) = self.slab.path_of(parent) {
+                        let rel = if parent_path.is_empty() {
+                            name.to_string()
+                        } else {
+                            format!("{parent_path}/{name}")
+                        };
+                        self.access_recorder.record_enoent(&rel);
+                    }
+                }
+                Err(VfsError::NotFound)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// 2. `getattr`: return attributes of `ino` using lock-free per-inode atomics.
@@ -353,14 +385,26 @@ impl LineVfs {
     ) -> VfsResult<ReaddirPage> {
         let _eg = self.epoch_lock.read().unwrap();
         if cookie > 0 {
-            return self
+            let page = self
                 .readdir_cache
-                .continue_read(dir_ino, cookie, verifier, max_entries);
+                .continue_read(dir_ino, cookie, verifier, max_entries)?;
+            if self.access_recorder.is_active() {
+                if let Some(rel_path) = self.slab.path_of(dir_ino) {
+                    self.access_recorder.record_readdir(&rel_path);
+                }
+            }
+            return Ok(page);
         }
 
         let dir_node = self.slab.get(dir_ino).ok_or(VfsError::NotFound)?;
         if dir_node.kind != FileType::Directory {
             return Err(VfsError::NotDir);
+        }
+
+        if self.access_recorder.is_active() {
+            if let Some(rel_path) = self.slab.path_of(dir_ino) {
+                self.access_recorder.record_readdir(&rel_path);
+            }
         }
 
         // Gather lower bindings and whiteouts without holding dir mutex across disk/network I/O.
@@ -437,6 +481,11 @@ impl LineVfs {
             } else {
                 VfsError::InvalidInput("cannot read non-regular file".into())
             });
+        }
+        if self.access_recorder.is_active() {
+            if let Some(rel_path) = self.slab.path_of(ino) {
+                self.access_recorder.record_read(&rel_path);
+            }
         }
         if size == 0 {
             return Ok(Vec::new());
@@ -1220,6 +1269,7 @@ impl LineVfs {
             fsmonitor: FsMonitorLog::new(),
             has_write_policy: AtomicBool::new(has_write_policy),
             write_policy: RwLock::new(write_policy),
+            access_recorder: Arc::new(VfsAccessRecorder::new()),
         };
 
         forked.restore_overlay_snapshot(&snap)?;

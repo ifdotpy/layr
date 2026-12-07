@@ -1,0 +1,40 @@
+{{- if .Values.node.metrics.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "layr-node.fullname" . }}-metrics
+  labels:
+    {{- include "layr-node.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  selector:
+    {{- include "layr-node.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: metrics
+      port: {{ .Values.node.metrics.port }}
+      targetPort: metrics
+      protocol: TCP
+{{- end }}
+{{- if .Values.peerHub.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "layr-node.fullname" . }}-peer
+  labels:
+    {{- include "layr-node.peerLabels" . | nindent 4 }}
+  {{- with .Values.peerHub.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.peerHub.service.type }}
+  selector:
+    {{- include "layr-node.peerSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.peerHub.port }}
+      targetPort: http
+      protocol: TCP
+{{- end }}

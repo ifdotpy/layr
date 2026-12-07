@@ -1,0 +1,19 @@
+apiVersion: v2
+name: layr-node
+description: Official Helm chart for the Layr EKS/CI node CoW daemon, containerd snapshotter, and optional in-cluster peer cache hub.
+type: application
+version: 0.1.0
+appVersion: "2.5.0"
+home: https://github.com/ifdotpy/layr
+sources:
+  - https://github.com/ifdotpy/layr
+keywords:
+  - layr
+  - cache
+  - erofs
+  - overlayfs
+  - ublk
+  - containerd
+  - snapshotter
+  - ci
+  - eks

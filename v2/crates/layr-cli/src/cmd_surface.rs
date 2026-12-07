@@ -12,7 +12,9 @@ use crate::cmd_release;
 use crate::cmd_vcs;
 use crate::context::CliCtx;
 use anyhow::{anyhow, bail, Result};
-use layr_node::{run_node_daemon, run_snapshotter_server, NodeDaemonConfig, SnapshotterConfig};
+use layr_node::{
+    run_node_daemon, run_snapshotter_server, BlockBackendMode, NodeDaemonConfig, SnapshotterConfig,
+};
 use std::path::{Path, PathBuf};
 
 fn is_remote_source(s: &str) -> bool {
@@ -85,6 +87,7 @@ pub struct ForkOptions {
     pub workspace: Option<PathBuf>,
     pub s3: Option<String>,
     pub tree_id: Option<String>,
+    pub from_state: Option<String>,
     pub extra_lower: Vec<String>,
     pub mode: String,
     pub skip_git_mtime_sync: bool,
@@ -128,6 +131,7 @@ pub fn cmd_fork(ctx: &CliCtx, opts: ForkOptions) -> Result<()> {
             opts.remote,
             opts.s3,
             opts.tree_id,
+            opts.from_state,
             opts.extra_lower,
             opts.mode,
             opts.skip_git_mtime_sync,
@@ -544,6 +548,7 @@ pub struct DaemonStartOptions {
     pub uid: u16,
     pub gid: u16,
     pub metrics_listen: Option<String>,
+    pub block_backend: String,
     pub snapshotter: bool,
     pub snapshotter_socket: PathBuf,
     pub snapshotter_root: PathBuf,
@@ -586,8 +591,10 @@ pub fn cmd_daemon_start(ctx: &CliCtx, opts: DaemonStartOptions) -> Result<()> {
                     opts.uid,
                     opts.gid,
                     opts.metrics_listen,
+                    opts.block_backend,
                 );
             }
+            let backend: BlockBackendMode = opts.block_backend.parse()?;
             let node_cfg = NodeDaemonConfig {
                 socket_path: opts.socket.clone(),
                 data_root: opts.data_root,
@@ -599,6 +606,7 @@ pub fn cmd_daemon_start(ctx: &CliCtx, opts: DaemonStartOptions) -> Result<()> {
                 default_uid: opts.uid,
                 default_gid: opts.gid,
                 metrics_listen: opts.metrics_listen,
+                block_backend: backend,
             };
             let snap_cfg = SnapshotterConfig {
                 socket_path: opts.snapshotter_socket,
