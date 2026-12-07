@@ -328,7 +328,7 @@ impl ChunkStats {
 pub const HOTSET_MAX_CHUNKS: usize = 4096;
 /// Duration after first data chunk access during which accessed chunk indices are recorded for
 /// self-learning hot-set prefetching (lazy start avoids expiring during pre-build CI setup).
-pub const HOTSET_RECORD_WINDOW: Duration = Duration::from_secs(30);
+pub const HOTSET_RECORD_WINDOW: Duration = Duration::from_secs(600);
 const HOTSET_MAGIC: &[u8; 4] = b"LHS1";
 
 /// Return the canonical persisted hot-set path `<data_root>/hotsets/<tree_id_hex>.bin`.
@@ -519,8 +519,10 @@ impl HotsetRecorder {
         let key = hotset_action_key(&self.tree_id_hex);
         sync.rt.spawn_blocking(move || {
             let bytes = encode_hotset_indices(&snapshot);
-            let oid = ObjectId::hash_bytes(&bytes);
-            let _ = peer.put_action_blocking(&project, &key, &oid, &bytes);
+            let oid = ObjectId::hash_tagged(b"RAW1", &bytes);
+            if let Err(err) = peer.put_action_blocking(&project, &key, &oid, &bytes) {
+                eprintln!("layr-node: failed to upload LHS1 hotset {key} to peer: {err}");
+            }
         });
     }
 
