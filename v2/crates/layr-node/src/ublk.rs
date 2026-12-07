@@ -549,8 +549,9 @@ mod linux_ublk {
         cqe_stride: usize,
     }
 
-    // RawRing owns exclusively mapped kernel ring pointers and is moved/used from one owner at a time.
+    // RawRing owns exclusively mapped kernel ring pointers; all mutating methods require `&mut self`.
     unsafe impl Send for RawRing {}
+    unsafe impl Sync for RawRing {}
 
     impl RawRing {
         fn new(entries: u32, sqe128: bool, cqe32: bool) -> Result<Self> {
