@@ -1,5 +1,5 @@
-// Machines: for each project of each store, its remotes, the machines it knows and their trust, and the copies of
-// the store.
+// Peers & Remotes: Ed25519/X25519 peer identities (`layr trust id`, `layr trust peers`) per home,
+// and configured project remotes (`layr trust remote list`) with one-click Pull.
 
 import SwiftUI
 
@@ -8,82 +8,113 @@ struct MachinesView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                ErrorBanners(errors: model.remotesErrors)
-                if model.remotes.isEmpty && model.remotesErrors.isEmpty { ProgressView() }
-                ForEach(model.projects.filter { model.remotes[$0.id] != nil }) { p in
-                    Text(model.label(p)).font(.title3.bold())
-                    project(p, model.remotes[p.id]!)
+            VStack(alignment: .leading, spacing: 18) {
+                ErrorBanners(errors: model.networkErrors)
+
+                if model.homes.isEmpty && model.networkErrors.isEmpty {
+                    ProgressView()
+                }
+
+                ForEach(model.homes) { home in
+                    homeSection(home)
+                }
+
+                ForEach(model.projects) { p in
+                    if let list = model.remotes[p.id] {
+                        projectSection(p, list)
+                    }
                 }
             }
             .padding(20)
         }
-        .navigationTitle("Machines")
-        .task { await model.refreshRemotes() }
+        .navigationTitle("Peers & Remotes")
+        .task { await model.refreshNetwork() }
     }
 
     @ViewBuilder
-    private func project(_ p: ProjectRef, _ list: RemoteList) -> some View {
-            GroupBox("Remotes") {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(list.remotes, id: \.name) { r in
-                        HStack {
-                            Text(r.name).bold().frame(width: 110, alignment: .leading)
-                            Text(r.url).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                            Spacer()
-                            // The heads only: the history comes on first read.
-                            Button("Fetch") { model.perform("layr fetch \(r.name) --heads", ["fetch", r.name, "--heads"], in: [p]) }
-                        }
-                    }
+    private func homeSection(_ home: FoundHome) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Peer Mesh · \(home.displayName)").font(.title3.bold())
+                Spacer()
+                Button("Copy Identity") {
+                    if let id = model.peerIdentities[home.path]?.id { copy(id) }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .disabled(model.peerIdentities[home.path] == nil)
             }
-            GroupBox("Machines (\(list.machines.count))") {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(list.machines.sorted { ($0.current ? 0 : 1, $0.name) < ($1.current ? 0 : 1, $1.name) }) { m in
-                        HStack {
-                            Image(systemName: m.trusted ? "checkmark.shield.fill" : "shield.slash")
-                                .foregroundStyle(m.trusted ? .green : .secondary)
-                            Text(m.id.short).font(.system(.body, design: .monospaced)).frame(width: 80, alignment: .leading)
-                            Text(m.name).frame(width: 220, alignment: .leading)
-                            Text(m.current ? "this Mac" : (m.trusted ? "trusted" : "untrusted"))
-                                .foregroundStyle(m.current ? .blue : .secondary)
-                            Spacer()
-                            Button { copy(m.id) } label: { Image(systemName: "doc.on.doc") }.buttonStyle(.borderless)
-                                .help("Copy the machine id")
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if let copies = list.copies, !copies.isEmpty {
-                GroupBox("Copies of the store") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(copies) { c in
-                            HStack(alignment: .firstTextBaseline) {
-                                Text(c.name ?? c.kind ?? "").bold().frame(width: 110, alignment: .leading)
-                                VStack(alignment: .leading) {
-                                    Text(c.address ?? c.id).font(.system(.callout, design: .monospaced))
-                                    if let last = c.last {
-                                        Text(transfer(last)).font(.caption).foregroundStyle(last.result == "success" ? Color.secondary : Color.red)
-                                    }
-                                }
-                                Spacer()
-                                if let m = c.machine { Text(m.short).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary) }
-                            }
-                        }
+
+            if let ident = model.peerIdentities[home.path] {
+                GroupBox("This Machine") {
+                    HStack {
+                        Image(systemName: "checkmark.shield.fill").foregroundStyle(.blue)
+                        Text(ident.id).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                        Text("· \(ident.name)").foregroundStyle(.secondary)
+                        Spacer()
+                        Button { copy(ident.id) } label: { Image(systemName: "doc.on.doc") }
+                            .buttonStyle(.borderless)
+                            .help("Copy peer ID")
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+
+            let peers = model.pairedPeers[home.path] ?? []
+            GroupBox("Paired Peers (\(peers.count))") {
+                VStack(alignment: .leading, spacing: 6) {
+                    if peers.isEmpty {
+                        Text("No paired peers yet. Use `layr trust invite --role contributor` or `layr trust join`.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    ForEach(peers) { peer in
+                        HStack {
+                            Image(systemName: "checkmark.shield.fill").foregroundStyle(.green)
+                            Text(peer.peer_id.short).font(.system(.body, design: .monospaced)).frame(width: 90, alignment: .leading)
+                            Text(peer.displayName).frame(width: 160, alignment: .leading)
+                            Text(peer.capsSummary.isEmpty ? "no caps" : peer.capsSummary)
+                                .font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            if let dt = unixSeconds(peer.added_at) {
+                                Text(dt.ago).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Button { copy(peer.peer_id) } label: { Image(systemName: "doc.on.doc") }
+                                .buttonStyle(.borderless)
+                                .help("Copy peer ID")
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
     }
 
-    private func transfer(_ t: Transfer) -> String {
-        var parts = ["last \(t.direction ?? "transfer")"]
-        if let d = millis(t.time) { parts.append(d.ago) }
-        parts.append(t.result ?? "")
-        if let s = t.bytes_sent, s > 0 { parts.append("sent \(s.bytes)") }
-        if let r = t.bytes_received, r > 0 { parts.append("received \(r.bytes)") }
-        return parts.joined(separator: ", ")
+    @ViewBuilder
+    private func projectSection(_ p: ProjectRef, _ list: [NamedRemote]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Remotes · \(model.label(p))").font(.title3.bold())
+            GroupBox("Configured Remotes (\(list.count))") {
+                VStack(alignment: .leading, spacing: 8) {
+                    if list.isEmpty {
+                        Text("No remotes configured.").font(.callout).foregroundStyle(.secondary)
+                    }
+                    ForEach(list) { r in
+                        HStack {
+                            Text(r.name).bold().frame(width: 95, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(r.config.url).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                                let layers = (r.config.layers ?? []).joined(separator: ", ")
+                                let caches = r.config.caches ?? "default"
+                                Text("layers: \(layers.isEmpty ? "main" : layers) · caches: \(caches)")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Pull") {
+                                model.perform("layr pull \(r.name)", ["pull", r.name], in: [p])
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
     }
 }

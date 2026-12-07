@@ -122,7 +122,7 @@ struct MainView: View {
 
     private func badge(_ s: Pane) -> Int {
         switch s {
-        case .queue: model.myPending.count
+        case .queue: model.queuedChanges.count
         case .jobs: model.jobs.filter(\.failing).count
         default: 0
         }

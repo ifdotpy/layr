@@ -1,196 +1,243 @@
-// The JSON of the layr commands the app reads. Each type takes only the fields the app shows; layr may add fields
-// (the schemas allow additional properties), and a missing optional field is nil.
+// JSON models for the Layr v2.5 CLI (`layr ... --json`).
 
 import Foundation
 
-/// Any JSON value, for fields whose type varies (overlay properties).
-enum JSONValue: Decodable, Hashable, CustomStringConvertible {
-    case string(String), number(Double), bool(Bool), array([JSONValue]), object([String: JSONValue]), null
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.singleValueContainer()
-        if c.decodeNil() { self = .null }
-        else if let v = try? c.decode(Bool.self) { self = .bool(v) }
-        else if let v = try? c.decode(Double.self) { self = .number(v) }
-        else if let v = try? c.decode(String.self) { self = .string(v) }
-        else if let v = try? c.decode([JSONValue].self) { self = .array(v) }
-        else { self = .object(try c.decode([String: JSONValue].self)) }
-    }
-
-    var description: String {
-        switch self {
-        case .string(let s): s
-        case .number(let n): n == n.rounded() ? String(Int64(n)) : String(n)
-        case .bool(let b): b ? "yes" : "no"
-        case .array(let a): a.map(\.description).joined(separator: ", ")
-        case .object(let o): o.keys.sorted().map { "\($0)=\(o[$0]!)" }.joined(separator: " ")
-        case .null: ""
-        }
-    }
-}
-
-struct Project: Identifiable, Hashable {
-    let name: String
-    let lines: Int
+/// A discovered Layr v2 home directory (`LAYR_HOME`, e.g. `~/.layr` or `/Users/igor/Projects/attar-shared/layr-v2`).
+struct FoundHome: Identifiable, Hashable {
     let path: String
-    var id: String { name }
-
-    /// `layr projects` prints `<name>\t<n> line(s)\t<path>`.
-    static func parse(_ text: String) -> [Project] {
-        text.split(separator: "\n").compactMap { row in
-            let cols = row.split(separator: "\t").map(String.init)
-            guard cols.count >= 3 else { return nil }
-            let n = Int(cols[1].split(separator: " ").first ?? "") ?? 0
-            return Project(name: cols[0], lines: n, path: cols[2])
-        }
+    let sources: [String]
+    var id: String { path }
+    var displayName: String {
+        if path == Layr.defaultHome { return "~/.layr" }
+        return (path as NSString).lastPathComponent
     }
 }
 
-/// A project of one store. The app shows the projects of all stores that `layr store list` finds.
+/// A project inside a Layr v2 home.
 struct ProjectRef: Identifiable, Hashable {
-    let store: String
+    let home: String
     let name: String
-    let lines: Int
-    var id: String { store + "\n" + name }
-    /// The folder name of the store, to tell the projects of two stores apart.
-    var storeName: String { (store as NSString).lastPathComponent }
+    var id: String { home + "\n" + name }
+    var homeName: String {
+        if home == Layr.defaultHome { return "~/.layr" }
+        return (home as NSString).lastPathComponent
+    }
 }
 
-/// A row of one project: a line, a queue entry, an overlay or the disk use of a line.
+/// A row scoped to one project (workspace, stacked layer, review/queue change).
 struct Scoped<T: Identifiable & Hashable>: Identifiable, Hashable where T.ID == String {
     let project: ProjectRef
     let item: T
     var id: String { project.id + "\n" + item.id }
 }
 
-struct Line: Decodable, Identifiable, Hashable {
-    let id: String
+/// Output of `layr --home <H> sys doctor --json`.
+struct DoctorReport: Decodable, Hashable {
+    let git: String?
+    let home: String
+    let objects_blobs: Int64?
+    let objects_bytes: Int64?
+    let objects_git: Int64?
+    let peer_id: String?
+    let peer_name: String?
+    let projects: [String]
+    let remotes: Int?
+    let vfs: String?
+}
+
+/// Output of `layr --home <H> daemon status --json` when running.
+struct DaemonStatus: Decodable, Hashable {
+    struct Live: Decodable, Hashable {
+        let mounted_lines: [String]?
+        let pid: Int?
+        let uring_available: Bool?
+        let vfs_backend: String?
+    }
+    struct State: Decodable, Hashable {
+        let control_addr: String?
+        let listen_addr: String?
+        let pid: Int?
+        let started_at: Int64?
+        let uring_available: Bool?
+        let vfs_backend: String?
+    }
+    let live: Live?
+    let state: State?
+
+    var running: Bool { live != nil }
+    var pid: Int? { live?.pid ?? state?.pid }
+    var listenAddr: String? { state?.listen_addr }
+    var vfsBackend: String? { live?.vfs_backend ?? state?.vfs_backend }
+    var mountedLines: [String] { live?.mounted_lines ?? [] }
+}
+
+/// Output of `layr --home <H> sys stats --json`.
+struct SysStats: Decodable, Hashable {
+    struct ActionCache: Decodable, Hashable {
+        let direct_hits: Int64?
+        let hits: Int64?
+        let misses: Int64?
+        let passthroughs: Int64?
+        let remote_errors: Int64?
+        let remote_hits: Int64?
+        let stored_bytes: Int64?
+        let stored_entries: Int64?
+
+        var totalHits: Int64 { (hits ?? 0) + (direct_hits ?? 0) + (remote_hits ?? 0) }
+        var totalLookups: Int64 { totalHits + (misses ?? 0) }
+        var hitRateText: String {
+            guard totalLookups > 0 else { return "—" }
+            let pct = Double(totalHits) * 100.0 / Double(totalLookups)
+            return String(format: "%.0f%%", pct)
+        }
+    }
+
+    struct CacheEntry: Decodable, Identifiable, Hashable {
+        let cache_name: String
+        let os: String?
+        let arch: String?
+        let toolchain: String?
+        let commit_oid: String?
+        let bytes: Int64?
+        let created_at: Int64?
+        let last_used_at: Int64?
+        let tree_id: String?
+
+        var id: String { "\(cache_name):\(tree_id ?? commit_oid ?? ""):\(created_at ?? 0)" }
+        var platform: String {
+            [os, arch].compactMap { $0 }.joined(separator: "/")
+        }
+    }
+
+    struct Caches: Decodable, Hashable {
+        let action_cache_bytes: Int64?
+        let action_cache_count: Int64?
+        let cache_entry_bytes: Int64?
+        let cache_entry_count: Int64?
+        let total_bytes: Int64?
+        let entries: [CacheEntry]?
+    }
+
+    let action_cache: ActionCache?
+    let rustc_cache: ActionCache?
+    let caches: Caches?
+}
+
+/// Output item of `layr fork --list --json`.
+struct WorkspaceLine: Decodable, Identifiable, Hashable {
     let name: String
     let path: String
-    let head: String?
-    let owner: Int?
-    let machine: String?
-}
-
-struct DiskUse: Decodable, Identifiable, Hashable {
-    let line: String
-    let path: String
-    let total: Int64
-    let unique: Int64
-    var id: String { path }
-}
-
-struct Change: Decodable, Hashable {
-    let path: String
-    let status: String?
-}
-
-struct LineStatus: Decodable {
-    let line: String?
-    let head: String?
-    let staged: [Change]
-    let unstaged: [Change]
-    let untracked: [JSONValue]
-    let conflicts: [JSONValue]
-
-    var changes: Int { staged.count + unstaged.count + untracked.count }
-}
-
-struct QueueEntry: Decodable, Identifiable, Hashable {
-    let id: String
-    let status: String
-    let state: String
-    let into: String
-    let target_line_name: String?
-    let time: Int64
-    let title: String?
-    let reason: String?
-    let attempts: Int?
-    let added_by: Int?
-    let result: String?
+    let mount_kind: String?
+    let layer_heads: [String: String]?
+    let active_epoch: Int?
+    let attached_ref: String?
     let change_id: String?
+    let dirty_paths: [String]?
+    let created_at: Int64?
 
-    var date: Date { Date(timeIntervalSince1970: TimeInterval(time) / 1000) }
-    var target: String { target_line_name ?? into }
-    var mine: Bool { added_by == Int(getuid()) }
-    var label: String { title ?? "state \(state.short)" }
-}
-
-struct Overlay: Decodable, Identifiable, Hashable {
-    let name: String
-    let mode: String?
-    let kind: String?
-    let folder: String?
-    let state: String?
-    let hidden: Bool?
-    let shown: Bool?
-    let properties: [String: JSONValue]?
     var id: String { name }
-    var platform: String { properties?["platform"]?.description ?? "" }
+    var mainHead: String? { layer_heads?["main"] ?? layer_heads?.values.first }
+    var dirtyCount: Int { dirty_paths?.count ?? 0 }
+    var createdDate: Date? { created_at.map { Date(timeIntervalSince1970: TimeInterval($0)) } }
 }
 
-struct Remote: Decodable, Hashable {
-    let name: String
-    let url: String
-}
-
-struct Machine: Decodable, Identifiable, Hashable {
-    let id: String
-    let name: String
-    let key: String?
-    let current: Bool
-    let trusted: Bool
-}
-
-struct Transfer: Decodable, Hashable {
-    let direction: String?
-    let result: String?
-    let time: Int64?
-    let bytes_sent: Int64?
-    let bytes_received: Int64?
-    let states_sent: Int?
-    let states_received: Int?
-}
-
-struct Copy: Decodable, Identifiable, Hashable {
-    let id: String
-    let address: String?
-    let kind: String?
-    let name: String?
-    let machine: String?
-    let time: Int64?
-    let last: Transfer?
-}
-
-struct RemoteList: Decodable {
-    let remotes: [Remote]
-    let machines: [Machine]
-    let copies: [Copy]?
-}
-
-struct Version: Decodable, Hashable {
-    let version: String
-    let build: String?
-    var text: String { build.map { "\(version) (\($0))" } ?? version }
-}
-
-/// A store that `layr store list --json` found: LAYR_ROOT, the default store, or LAYR_ROOT of a launchd job.
-struct FoundStore: Decodable, Identifiable, Hashable {
+/// Output of `layr status --json`.
+struct FileStatus: Decodable, Hashable {
     let path: String
-    let current: Bool
-    let store: Bool
-    let projects: Int?
-    let daemon: Bool
-    let sources: [String]
-    var id: String { path }
+    let layer: String
+    let kind: String
+
+    var badge: String {
+        switch kind {
+        case "Added": "A"
+        case "Modified": "M"
+        case "Deleted": "D"
+        case "Conflicted": "!"
+        default: "?"
+        }
+    }
 }
 
-struct StoreVersion: Decodable {
-    let binary: Version
-    let store: Version
-    let daemon: Version?
-    let compatible: Bool
-    let state: String
+struct StatusReport: Decodable, Hashable {
+    let line: String
+    let layer_heads: [String: String]
+    let changes_by_layer: [String: [FileStatus]]
+    let overlaps: [String: [String]]
+
+    var totalChanges: Int { changes_by_layer.values.reduce(0) { $0 + $1.count } }
+    var allChanges: [FileStatus] {
+        changes_by_layer.keys.sorted().flatMap { changes_by_layer[$0] ?? [] }
+    }
+    var conflictCount: Int { allChanges.filter { $0.kind == "Conflicted" }.count }
+}
+
+/// Output item of `layr layer list --json`.
+struct LayerInfo: Decodable, Identifiable, Hashable {
+    let name: String
+    let visibility: String
+    let key_id: String?
+    let paths: [String]?
+    let created_at: Int64?
+
+    var id: String { name }
+    var pathsSummary: String {
+        guard let paths, !paths.isEmpty else { return "(default)" }
+        return paths.joined(separator: ", ")
+    }
+}
+
+/// Output item of `layr review ls --json` / `layr land --list-queue --json`.
+struct ChangeRecord: Decodable, Identifiable, Hashable {
+    let id: String
+    let change_id: String
+    let target_ref: String
+    let head_oid: String
+    let expected_target_oid: String?
+    let title: String
+    let description: String
+    let status: String
+    let author_peer: String
+    let created_at: Int64
+    let updated_at: Int64
+
+    var targetBranch: String { target_ref.replacingOccurrences(of: "refs/heads/", with: "") }
+    var label: String { title.isEmpty ? "change \(change_id.short)" : title }
+    var createdDate: Date { Date(timeIntervalSince1970: TimeInterval(created_at)) }
+    var updatedDate: Date { Date(timeIntervalSince1970: TimeInterval(updated_at)) }
+}
+
+/// Output of `layr trust id --json`.
+struct PeerIdentity: Decodable, Hashable {
+    let id: String
+    let name: String
+    let email: String?
+}
+
+/// Output item of `layr trust peers --json`.
+struct PairedPeer: Decodable, Identifiable, Hashable {
+    let peer_id: String
+    let name: String?
+    let caps: [String]?
+    let added_at: Int64?
+
+    var id: String { peer_id }
+    var displayName: String { (name?.isEmpty == false ? name! : peer_id.short) }
+    var capsSummary: String { (caps ?? []).sorted().joined(separator: ", ") }
+}
+
+/// Value of `layr trust remote list --json` (`[String: RemoteConfig]`).
+struct RemoteConfig: Decodable, Hashable {
+    let url: String
+    let priority: Int?
+    let caches: String?
+    let layers: [String]?
+    let peer_id: String?
+}
+
+struct NamedRemote: Identifiable, Hashable {
+    let name: String
+    let config: RemoteConfig
+    var id: String { name }
 }
 
 extension Int64 {
@@ -205,4 +252,4 @@ extension Date {
     }
 }
 
-func millis(_ ms: Int64?) -> Date? { ms.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) } }
+func unixSeconds(_ s: Int64?) -> Date? { s.map { Date(timeIntervalSince1970: TimeInterval($0)) } }

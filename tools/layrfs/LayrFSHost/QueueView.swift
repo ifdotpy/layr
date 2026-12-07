@@ -1,76 +1,78 @@
-// Queue: the merge queues of all projects, like the builds of Docker. An entry shows why it waits or failed and the
-// checks of its state; a failed entry can go into the queue again.
+// Queue & Reviews: merge queue and signed reviews (`layr review ls --json`, `layr land --drain`).
 
 import SwiftUI
 
 struct QueueView: View {
     @Environment(AppModel.self) private var model
-    @State private var filter = "pending"
-    @State private var mineOnly = false
+    @State private var filter = "queued"
     @State private var search = ""
-    @State private var selection: Scoped<QueueEntry>.ID?
+    @State private var selection: Scoped<ChangeRecord>.ID?
 
     var body: some View {
         HSplitView {
             VStack(spacing: 0) {
                 Picker("", selection: $filter) {
-                    Text("Pending (\(count("pending")))").tag("pending")
-                    Text("Failed (\(count("failed")))").tag("failed")
-                    Text("Done (\(count("done")))").tag("done")
-                    Text("All").tag("all")
+                    Text("Queued (\(count("queued")))").tag("queued")
+                    Text("Open (\(count("open")))").tag("open")
+                    Text("Merged (\(count("merged")))").tag("merged")
+                    Text("All (\(model.changes.count))").tag("all")
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .padding(8)
-                ErrorBanners(errors: model.queueErrors)
+                ErrorBanners(errors: model.changesErrors)
                 Table(rows, selection: $selection) {
                     TableColumn("") { e in StatusIcon(status: e.item.status) }.width(22)
-                    TableColumn("Title") { e in
-                        Text(e.item.label).lineLimit(1).fontWeight(e.item.mine ? .medium : .regular)
-                    }
-                    TableColumn("Project") { e in Text(model.label(e.project)).foregroundStyle(.secondary) }.width(min: 70, ideal: 110)
-                    TableColumn("Into") { e in Text(e.item.target) }.width(min: 50, ideal: 70)
-                    TableColumn("Added") { e in Text(e.item.date.ago).foregroundStyle(.secondary) }.width(min: 70, ideal: 90)
-                    TableColumn("Tries") { e in Text(e.item.attempts.map(String.init) ?? "").monospacedDigit() }.width(40)
+                    TableColumn("Title") { e in Text(e.item.label).lineLimit(1) }
+                    TableColumn("Project") { e in Text(model.label(e.project)).foregroundStyle(.secondary) }
+                        .width(min: 70, ideal: 110)
+                    TableColumn("Target") { e in Text(e.item.targetBranch) }.width(min: 60, ideal: 80)
+                    TableColumn("Updated") { e in Text(e.item.updatedDate.ago).foregroundStyle(.secondary) }
+                        .width(min: 70, ideal: 95)
                 }
-                .contextMenu(forSelectionType: Scoped<QueueEntry>.ID.self) { ids in
-                    if let e = model.queue.first(where: { ids.contains($0.id) }) {
-                        Button("Copy Entry ID") { copy(e.item.id) }
-                        Button("Copy State ID") { copy(e.item.state) }
+                .contextMenu(forSelectionType: Scoped<ChangeRecord>.ID.self) { ids in
+                    if let e = model.changes.first(where: { ids.contains($0.id) }) {
+                        Button("Copy Change ID") { copy(e.item.change_id) }
+                        Button("Copy Head OID") { copy(e.item.head_oid) }
                     }
                 }
                 Divider()
                 HStack {
-                    Toggle("Only mine", isOn: $mineOnly).toggleStyle(.checkbox)
+                    Text("\(rows.count) change(s)").foregroundStyle(.secondary)
                     Spacer()
-                    Text("\(rows.count) entries").foregroundStyle(.secondary)
+                    ProjectMenu("Drain Queue") {
+                        model.perform("layr land --drain", ["land", "--drain"], in: $0)
+                    }
+                    ProjectMenu("Drain Speculative") {
+                        model.perform("layr land --drain --speculative", ["land", "--drain", "--speculative"], in: $0)
+                    }
                 }
                 .padding(8)
             }
             .frame(minWidth: 520)
             Group {
-                if let e = model.queue.first(where: { $0.id == selection }) {
+                if let e = model.changes.first(where: { $0.id == selection }) {
                     QueueDetail(scoped: e).id(e.id)
                 } else {
-                    Text("Select an entry").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Text("Select a change").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             .frame(minWidth: 340, idealWidth: 420)
         }
-        .searchable(text: $search, prompt: "Filter entries")
-        .navigationTitle("Queue")
+        .searchable(text: $search, prompt: "Filter changes")
+        .navigationTitle("Queue & Reviews")
     }
 
     private func count(_ status: String) -> Int {
-        model.queue.filter { $0.item.status == status && (!mineOnly || $0.item.mine) }.count
+        model.changes.filter { $0.item.status == status }.count
     }
 
-    private var rows: [Scoped<QueueEntry>] {
-        model.queue
+    private var rows: [Scoped<ChangeRecord>] {
+        model.changes
             .filter { filter == "all" || $0.item.status == filter }
-            .filter { !mineOnly || $0.item.mine }
             .filter {
-                search.isEmpty || $0.item.label.localizedCaseInsensitiveContains(search) || $0.item.id.hasPrefix(search)
+                search.isEmpty || $0.item.label.localizedCaseInsensitiveContains(search)
+                    || $0.item.change_id.localizedCaseInsensitiveContains(search)
                     || model.label($0.project).localizedCaseInsensitiveContains(search)
             }
     }
@@ -80,9 +82,10 @@ struct StatusIcon: View {
     let status: String
     var body: some View {
         switch status {
-        case "done": Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-        case "failed": Image(systemName: "xmark.circle.fill").foregroundStyle(.red)
-        case "pending": Image(systemName: "clock").foregroundStyle(.orange)
+        case "merged": Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+        case "queued": Image(systemName: "clock").foregroundStyle(.orange)
+        case "open": Image(systemName: "circle.dashed").foregroundStyle(.blue)
+        case "closed": Image(systemName: "xmark.circle").foregroundStyle(.secondary)
         default: Image(systemName: "circle.dotted").foregroundStyle(.secondary)
         }
     }
@@ -90,12 +93,9 @@ struct StatusIcon: View {
 
 struct QueueDetail: View {
     @Environment(AppModel.self) private var model
-    let scoped: Scoped<QueueEntry>
-    private var entry: QueueEntry { scoped.item }
-    @State private var checks = ""
-    @State private var requeueing = false
-    @State private var removing = false
-    @State private var title = ""
+    let scoped: Scoped<ChangeRecord>
+    private var entry: ChangeRecord { scoped.item }
+    @State private var details = ""
 
     var body: some View {
         ScrollView {
@@ -107,30 +107,30 @@ struct QueueDetail: View {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
                     GridRow { Text("Status").foregroundStyle(.secondary); Text(entry.status) }
                     GridRow { Text("Project").foregroundStyle(.secondary); Text(model.label(scoped.project)) }
-                    GridRow { Text("Into").foregroundStyle(.secondary); Text(entry.target) }
-                    GridRow { Text("Added").foregroundStyle(.secondary); Text("\(entry.date.formatted()) (\(entry.date.ago))") }
-                    GridRow { Text("Entry").foregroundStyle(.secondary); Text(entry.id).font(.system(.caption, design: .monospaced)).textSelection(.enabled) }
-                    GridRow { Text("State").foregroundStyle(.secondary); Text(entry.state).font(.system(.caption, design: .monospaced)).textSelection(.enabled) }
-                    if let result = entry.result {
-                        GridRow { Text("Result").foregroundStyle(.secondary); Text(result.short).font(.system(.body, design: .monospaced)) }
-                    }
+                    GridRow { Text("Target").foregroundStyle(.secondary); Text(entry.targetBranch) }
+                    GridRow { Text("Author").foregroundStyle(.secondary); Text(entry.author_peer.short).font(.system(.caption, design: .monospaced)) }
+                    GridRow { Text("Updated").foregroundStyle(.secondary); Text("\(entry.updatedDate.formatted()) (\(entry.updatedDate.ago))") }
+                    GridRow { Text("Change").foregroundStyle(.secondary); Text(entry.change_id).font(.system(.caption, design: .monospaced)).textSelection(.enabled) }
+                    GridRow { Text("Head").foregroundStyle(.secondary); Text(entry.head_oid).font(.system(.caption, design: .monospaced)).textSelection(.enabled) }
                 }
-                if let reason = entry.reason {
-                    GroupBox(entry.status == "failed" ? "Why it failed" : "Why it waits") {
-                        Text(reason).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                if !entry.description.isEmpty {
+                    GroupBox("Description") {
+                        Text(entry.description).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                     }
                 }
                 HStack {
-                    if entry.status == "failed" {
-                        Button("Queue Again…") { title = entry.title ?? ""; requeueing = true }
+                    if entry.status == "open" || entry.status == "queued" {
+                        Button("Approve") {
+                            model.perform("Approve \(entry.change_id.short)", ["review", "approve", entry.id], in: [scoped.project])
+                        }
+                        Button("Close", role: .destructive) {
+                            model.perform("Close \(entry.change_id.short)", ["review", "close", entry.id], in: [scoped.project])
+                        }
                     }
-                    if entry.status == "pending" {
-                        Button("Remove…", role: .destructive) { removing = true }
-                    }
-                    Button("Copy State") { copy(entry.state) }
+                    Button("Copy OID") { copy(entry.head_oid) }
                 }
-                GroupBox("Checks of the state") {
-                    Text(checks.isEmpty ? "…" : checks)
+                GroupBox("Review & Attestations") {
+                    Text(details.isEmpty ? "…" : details)
                         .font(.system(.caption, design: .monospaced))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
@@ -139,27 +139,8 @@ struct QueueDetail: View {
             .padding(16)
         }
         .task {
-            let r = await Layr.run(["attestations", entry.state], in: scoped.project, timeout: 120)
-            checks = r.ok ? (r.text.isEmpty ? "No attestations yet." : r.text) : r.error
-        }
-        .sheet(isPresented: $requeueing) {
-            Form {
-                TextField("Title (Conventional Commits)", text: $title)
-                Text("Adds the same state again and pushes the queue to the remote.").foregroundStyle(.secondary)
-            }
-            .formStyle(.grouped)
-            .frame(width: 520)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { requeueing = false } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Queue Again") { requeueing = false; model.requeue(scoped, title: title) }.disabled(title.isEmpty)
-                }
-            }
-        }
-        .confirmationDialog("Remove this entry from the queue?", isPresented: $removing) {
-            Button("Remove", role: .destructive) {
-                model.perform("Remove queue entry", ["queue", "remove", entry.id], in: [scoped.project])
-            }
+            let r = await Layr.run(["review", "show", entry.id], in: scoped.project, timeout: 60)
+            details = r.ok ? (r.text.isEmpty ? "No details." : r.text) : r.error
         }
     }
 }

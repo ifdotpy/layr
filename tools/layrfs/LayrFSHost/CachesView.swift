@@ -1,90 +1,134 @@
-// Caches: the overlays of all projects and the disk use of their lines, like the images and volumes of Docker,
-// with layr gc as prune.
+// Caches & Layers: stacked access layers (`layr layer list`), `layr-cc` / `layr-rustc` action cache metrics,
+// and build cache entries (`layr sys stats --json`) with GC & sweep controls.
 
 import SwiftUI
 
 struct CachesView: View {
     @Environment(AppModel.self) private var model
-    @State private var sort = [KeyPathComparator(\DiskRow.unique, order: .reverse)]
-    @State private var cleaning: [ProjectRef]?
+    @State private var sort = [KeyPathComparator(\CacheRow.bytes, order: .reverse)]
+    @State private var cleaning = false
 
     var body: some View {
         VSplitView {
             VStack(alignment: .leading, spacing: 0) {
-                header("Overlays", detail: "\(model.overlays.count) overlays: caches and files with their own readers")
-                ErrorBanners(errors: model.overlaysErrors)
-                Table(model.overlays) {
-                    TableColumn("Name") { o in Text(o.item.name).lineLimit(1) }
-                    TableColumn("Project") { o in Text(model.label(o.project)).foregroundStyle(.secondary) }.width(min: 70, ideal: 110)
-                    TableColumn("Kind") { o in Text(o.item.kind ?? "") }.width(min: 50, ideal: 70)
-                    TableColumn("Platform") { o in Text(o.item.platform) }.width(min: 80, ideal: 110)
-                    TableColumn("Folder") { o in Text(o.item.folder ?? "").font(.system(.body, design: .monospaced)) }
-                    TableColumn("Mode") { o in Text(o.item.mode ?? "") }.width(min: 50, ideal: 70)
-                    TableColumn("Shown") { o in
-                        Image(systemName: o.item.shown == true ? "eye" : "eye.slash").foregroundStyle(.secondary)
+                header("Stacked Layers", detail: "\(model.layers.count) layer(s) across \(model.projects.count) project(s)")
+                ErrorBanners(errors: model.layersErrors)
+                Table(model.layers) {
+                    TableColumn("Layer") { l in Text(l.item.name).fontWeight(l.item.name == "main" ? .semibold : .regular) }
+                    TableColumn("Project") { l in Text(model.label(l.project)).foregroundStyle(.secondary) }
+                        .width(min: 80, ideal: 120)
+                    TableColumn("Visibility") { l in
+                        Label(l.item.visibility, systemImage: visibilityIcon(l.item.visibility))
+                            .foregroundStyle(visibilityColor(l.item.visibility))
                     }
-                    .width(50)
+                    .width(min: 80, ideal: 100)
+                    TableColumn("Paths") { l in
+                        Text(l.item.pathsSummary).font(.system(.callout, design: .monospaced)).foregroundStyle(.secondary)
+                    }
                 }
             }
-            .frame(minHeight: 160)
+            .frame(minHeight: 150)
+
             VStack(alignment: .leading, spacing: 0) {
-                header("Disk use", detail: total)
+                compilerStrip
+                Divider()
+                header("Build Caches", detail: cacheSummary)
                 Table(rows, sortOrder: $sort) {
-                    TableColumn("Line", value: \.line)
-                    TableColumn("Project", value: \.projectName) { d in Text(model.label(d.project)).foregroundStyle(.secondary) }
-                        .width(min: 70, ideal: 110)
-                    TableColumn("Own", value: \.unique) { d in Text(d.unique.bytes).monospacedDigit() }.width(min: 80, ideal: 100)
-                    TableColumn("Total", value: \.total) { d in Text(d.total.bytes).monospacedDigit().foregroundStyle(.secondary) }
-                        .width(min: 80, ideal: 100)
-                    TableColumn("Share") { d in
-                        ProgressView(value: Double(d.unique), total: Double(max(maxUnique, 1))).frame(width: 120)
+                    TableColumn("Cache", value: \.name) { c in Text(c.name).lineLimit(1) }
+                    TableColumn("Home", value: \.homeName) { c in Text(c.homeName).foregroundStyle(.secondary) }
+                        .width(min: 70, ideal: 100)
+                    TableColumn("Platform", value: \.platform) { c in Text(c.platform).font(.caption) }
+                        .width(min: 85, ideal: 110)
+                    TableColumn("Toolchain", value: \.toolchain) { c in
+                        Text(c.toolchain).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    .width(140)
-                }
-                .contextMenu(forSelectionType: DiskRow.ID.self) { ids in
-                    if let path = ids.first.flatMap({ id in model.disk.values.first { $0.id == id }?.item.path }) {
-                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
-                        Button("Copy Path") { copy(path) }
+                    TableColumn("Size", value: \.bytes) { c in Text(c.bytes.bytes).monospacedDigit() }
+                        .width(min: 75, ideal: 95)
+                    TableColumn("Commit", value: \.commitShort) { c in
+                        Text(c.commitShort).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
                     }
+                    .width(min: 75, ideal: 90)
                 }
                 Divider()
                 HStack {
-                    if model.diskLoading { ProgressView().controlSize(.small); Text("Measuring…").foregroundStyle(.secondary) }
-                    if let free = model.freeSpace.values.min() { Text("\(free.bytes) free on the disk").foregroundStyle(.secondary) }
-                    Spacer()
-                    Button("Measure") { Task { await model.refreshDisk() } }.disabled(model.diskLoading)
-                    ProjectMenu("Preview Clean Up") { model.perform("layr gc -n", ["gc", "-n"], in: $0) }
-                    ProjectMenu("Clean Up") { cleaning = $0 }
-                    Menu("More") {
-                        ProjectMenu("Repair and Clean Up") { model.perform("layr gc --repair", ["gc", "--repair"], in: $0) }
-                        ProjectMenu("Check Overlays (fsck --overlays)") {
-                            model.perform("layr fsck --overlays", ["fsck", "--overlays"], in: $0)
-                        }
+                    if let free = model.freeSpace.values.min() {
+                        Text("\(free.bytes) free · Object pools \(model.totalObjectBytes.bytes)")
+                            .foregroundStyle(.secondary)
                     }
-                    .fixedSize()
+                    Spacer()
+                    Button("GC Stats") {
+                        model.perform("layr sys gc --stats", ["sys", "gc", "--stats"], in: model.homes.map { Target(home: $0.path) })
+                    }
+                    .disabled(model.homes.isEmpty)
+                    Button("Run GC") { cleaning = true }
+                        .disabled(model.homes.isEmpty)
+                    ProjectMenu("Sweep Caches") {
+                        model.perform("layr sys sweep", ["sys", "sweep"], in: $0)
+                    }
                 }
                 .padding(8)
             }
-            .frame(minHeight: 220)
+            .frame(minHeight: 240)
         }
-        .navigationTitle("Caches")
-        .confirmationDialog(cleaning?.count == 1 ? "Clean up \(cleaning.map { model.label($0[0]) } ?? "")?"
-                                : "Clean up \(cleaning?.count ?? 0) projects?",
-                            isPresented: Binding(get: { cleaning != nil }, set: { if !$0 { cleaning = nil } })) {
-            if let projects = cleaning {
-                Button("Clean Up", role: .destructive) { model.perform("layr gc", ["gc"], in: projects) }
+        .navigationTitle("Caches & Layers")
+        .confirmationDialog("Run mark-and-sweep GC across \(model.homes.count) home(s)?", isPresented: $cleaning) {
+            Button("Run GC", role: .destructive) {
+                model.perform("layr sys gc", ["sys", "gc"], in: model.homes.map { Target(home: $0.path) })
             }
         } message: {
-            Text("layr gc deletes the states and cache parts that no line, tag or keep holds.")
+            Text("layr sys gc deletes unreferenced objects and stale cache entries past their grace window.")
         }
-        .task { if model.disk.isEmpty { await model.refreshDisk() } }
     }
 
-    private var rows: [DiskRow] { model.disk.values.map(DiskRow.init).sorted(using: sort) }
-    private var maxUnique: Int64 { model.disk.values.map(\.item.unique).max() ?? 1 }
-    private var total: String {
-        let own = model.disk.values.map(\.item.unique).reduce(0, +)
-        return model.disk.isEmpty ? "" : "\(own.bytes) of own data in \(model.disk.count) lines"
+    private var compilerStrip: some View {
+        HStack(spacing: 20) {
+            let ccBytes = model.sysStats.values.reduce(Int64(0)) { $0 + ($1.action_cache?.stored_bytes ?? 0) }
+            let ccEntries = model.sysStats.values.reduce(Int64(0)) { $0 + ($1.action_cache?.stored_entries ?? 0) }
+            let rsBytes = model.sysStats.values.reduce(Int64(0)) { $0 + ($1.rustc_cache?.stored_bytes ?? 0) }
+            let rsEntries = model.sysStats.values.reduce(Int64(0)) { $0 + ($1.rustc_cache?.stored_entries ?? 0) }
+
+            Label("layr-cc: \(model.totalCcHits)/\(model.totalCcLookups) hits (\(ccEntries) objs, \(ccBytes.bytes))",
+                  systemImage: "hammer")
+                .font(.callout)
+            Label("layr-rustc: \(model.totalRustcHits)/\(model.totalRustcLookups) hits (\(rsEntries) objs, \(rsBytes.bytes))",
+                  systemImage: "gearshape.2")
+                .font(.callout)
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(.background.secondary)
+    }
+
+    private var rows: [CacheRow] {
+        var out: [CacheRow] = []
+        for home in model.homes {
+            let entries = model.sysStats[home.path]?.caches?.entries ?? []
+            for e in entries {
+                out.append(CacheRow(home: home, entry: e))
+            }
+        }
+        return out.sorted(using: sort)
+    }
+
+    private var cacheSummary: String {
+        "\(rows.count) snapshot(s), \(model.totalCacheBytes.bytes) tracked"
+    }
+
+    private func visibilityIcon(_ v: String) -> String {
+        switch v.lowercased() {
+        case "private": "lock.shield"
+        case "git": "arrow.triangle.branch"
+        default: "globe"
+        }
+    }
+
+    private func visibilityColor(_ v: String) -> Color {
+        switch v.lowercased() {
+        case "private": .purple
+        case "git": .blue
+        default: .secondary
+        }
     }
 
     private func header(_ title: String, detail: String) -> some View {
@@ -97,13 +141,14 @@ struct CachesView: View {
     }
 }
 
-/// A row of the disk use table.
-struct DiskRow: Identifiable {
-    let scoped: Scoped<DiskUse>
-    var id: String { scoped.id }
-    var project: ProjectRef { scoped.project }
-    var projectName: String { scoped.project.name + " " + scoped.project.storeName }
-    var line: String { scoped.item.line }
-    var unique: Int64 { scoped.item.unique }
-    var total: Int64 { scoped.item.total }
+struct CacheRow: Identifiable {
+    let home: FoundHome
+    let entry: SysStats.CacheEntry
+    var id: String { home.path + "\n" + entry.id }
+    var name: String { entry.cache_name }
+    var homeName: String { home.displayName }
+    var platform: String { entry.platform }
+    var toolchain: String { entry.toolchain ?? "" }
+    var bytes: Int64 { entry.bytes ?? 0 }
+    var commitShort: String { entry.commit_oid?.short ?? "" }
 }

@@ -1,4 +1,4 @@
-// Jobs: the launchd jobs of layr on this Mac with their state and logs; Troubleshoot: the repair commands.
+// Jobs: launchd agents for Layr on this Mac; Troubleshoot: Layr v2.5 maintenance and diagnostics.
 
 import FSKit
 import SwiftUI
@@ -116,27 +116,45 @@ struct TroubleshootView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                action("Restart the daemon", "Stops and starts ws.layr.daemon. Lines stay mounted by LayrFS.", "arrow.clockwise.circle") {
-                    model.perform("Restart the daemon", program: "/bin/launchctl", ["kickstart", "-k", "\(Launchd.domain)/ws.layr.daemon"])
+                if let d = model.daemonJob {
+                    action("Restart daemon (\(d.label))",
+                           "Restarts the LaunchAgent serving LayrFS, PeerServer (:7420), and cc.sock.",
+                           "arrow.clockwise.circle") {
+                        model.perform("Restart \(d.label)", program: "/bin/launchctl", ["kickstart", "-k", "\(Launchd.domain)/\(d.label)"])
+                    }
                 }
-                projectAction("Check the store", "layr fsck reads the store of a project and names damaged states.",
-                              "checkmark.shield") { model.perform("layr fsck", ["fsck"], in: $0) }
-                projectAction("Check overlays", "layr fsck --overlays checks the caches and overlays of a project.",
-                              "square.stack.3d.up") { model.perform("layr fsck --overlays", ["fsck", "--overlays"], in: $0) }
-                projectAction("Repair the store", "layr gc --repair frees broken parts and rebuilds what it can.",
-                              "wrench.and.screwdriver") { model.perform("layr gc --repair", ["gc", "--repair"], in: $0) }
-                projectAction("Rebuild the index", "layr reindex rebuilds the database of a project from its records.",
-                              "arrow.triangle.2.circlepath") { model.perform("layr reindex", ["reindex"], in: $0) }
-                action("Store version", "Shows the versions of layr, the daemon and the format of each store.", "info.circle") {
-                    model.perform("layr store-version", ["store-version"], in: model.stores.map { Target(root: $0.path) })
+                action("Run diagnostics (layr sys doctor)",
+                       "Checks Git, VFS backend, object pool size, and projects for every discovered LAYR_HOME.",
+                       "stethoscope") {
+                    model.perform("layr sys doctor", ["sys", "doctor"], in: model.homes.map { Target(home: $0.path) })
+                }
+                action("Cache & compiler stats (layr sys stats)",
+                       "Shows layr-cc, layr-rustc, and build cache hit rates and storage breakdown.",
+                       "chart.bar.xaxis") {
+                    model.perform("layr sys stats", ["sys", "stats"], in: model.homes.map { Target(home: $0.path) })
+                }
+                action("Preview garbage collection (layr sys gc --stats)",
+                       "Reports reachable vs reclaimable objects without deleting anything.",
+                       "trash.circle") {
+                    model.perform("layr sys gc --stats", ["sys", "gc", "--stats"], in: model.homes.map { Target(home: $0.path) })
+                }
+                action("Run garbage collection (layr sys gc)",
+                       "Frees unreferenced objects and evicts expired cache snapshots.",
+                       "wrench.and.screwdriver") {
+                    model.perform("layr sys gc", ["sys", "gc"], in: model.homes.map { Target(home: $0.path) })
+                }
+                action("Update CLI (layr sys update)",
+                       "Checks Layr Cloud / GitHub Releases and updates the installed layr binary.",
+                       "arrow.down.circle") {
+                    model.perform("layr sys update", ["sys", "update"])
                 }
                 action("LayrFS settings", "Opens File System Extensions in System Settings.", "gearshape") {
                     _ = FSClient.shared.openFileSystemExtensionsSettings()
                 }
-                action("Open the logs", "Opens ~/Library/Logs, where the daemon and the jobs write.", "doc.text.magnifyingglass") {
+                action("Open logs", "Opens ~/Library/Logs, where Layr jobs write logs.", "doc.text.magnifyingglass") {
                     NSWorkspace.shared.open(URL(fileURLWithPath: "\(Layr.home)/Library/Logs"))
                 }
-                action("Copy diagnostics", "Copies versions, the jobs and the issues for a bug report.", "doc.on.clipboard") {
+                action("Copy diagnostics", "Copies versions, homes, daemon status, issues, and jobs for a bug report.", "doc.on.clipboard") {
                     copy(diagnostics)
                 }
             }
@@ -146,24 +164,26 @@ struct TroubleshootView: View {
     }
 
     private var diagnostics: String {
-        var lines = ["Layr.app \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")",
-                     "layr \(model.storeVersion?.binary.text ?? "?") at \(Layr.binary)",
-                     "daemon \(model.storeVersion?.daemon?.text ?? "none")",
-                     "LayrFS \(model.fsState?.rawValue ?? "?")", "", "Stores:"]
-        lines += model.stores.map { store in
-            let projects = model.projects.filter { $0.store == store.path }.count
-            return "- \(store.path): \(model.storeVersions[store.path]?.state ?? "?"), \(projects) projects, "
-                + "free \(model.freeSpace[store.path]?.bytes ?? "?") (\(store.sources.joined(separator: ", ")))"
+        var out = [
+            "Layr.app \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")",
+            "layr \(model.binaryVersion ?? "?") at \(Layr.binary)",
+            "LayrFS \(model.fsState?.rawValue ?? "?")",
+            "",
+            "Homes:"
+        ]
+        for home in model.homes {
+            let doc = model.doctors[home.path]
+            let daemon = model.daemonStatuses[home.path]
+            let projs = doc?.projects.joined(separator: ", ") ?? "none"
+            let pool = doc?.objects_bytes?.bytes ?? "?"
+            let free = model.freeSpace[home.path]?.bytes ?? "?"
+            let daemonDesc = daemon?.running == true ? "running (pid \(daemon?.pid ?? 0), \(daemon?.listenAddr ?? "-"))" : "not running"
+            out.append("- \(home.path) [\(home.sources.joined(separator: ", "))]: projects=\(projs), pool=\(pool), free=\(free), daemon=\(daemonDesc)")
         }
-        lines += ["", "Issues:"]
-        lines += model.issues.map { "- \($0.text)" }
-        lines += ["", "Jobs:"] + model.jobs.map { "- \($0.label): \($0.stateText)" }
-        return lines.joined(separator: "\n")
-    }
-
-    private func projectAction(_ title: String, _ detail: String, _ icon: String,
-                               run: @escaping ([ProjectRef]) -> Void) -> some View {
-        row(title, detail, icon) { ProjectMenu("Run", action: run) }
+        out += ["", "Issues:"]
+        out += model.issues.isEmpty ? ["- none"] : model.issues.map { "- \($0.text)" }
+        out += ["", "Jobs:"] + model.jobs.map { "- \($0.label): \($0.stateText)" }
+        return out.joined(separator: "\n")
     }
 
     private func action(_ title: String, _ detail: String, _ icon: String, run: @escaping () -> Void) -> some View {

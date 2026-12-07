@@ -1,4 +1,4 @@
-// Runs the layr CLI. The app has no other way into a store: every view reads `layr ... --json`, and every action
+// Runs the layr v2 CLI. The app has no other way into a store: every view reads `layr ... --json`, and every action
 // is a layr (or launchctl) command, so the app shows what the CLI shows and does what a person could type.
 
 import Foundation
@@ -103,73 +103,140 @@ enum Layr {
 
     static var installed: Bool { FileManager.default.isExecutableFile(atPath: binary) }
 
-    /// The store of the commands of no project (`store list`, `store-version`): LAYR_ROOT from Settings, else the
-    /// daemon's, else layr's own default. An app opened from Finder has no LAYR_ROOT of the shell; without the daemon's
-    /// it showed an empty store and "project 'layr' not found". The views show the projects of all stores.
-    static var root: String? {
-        let set = UserDefaults.standard.string(forKey: Prefs.layrRoot) ?? ""
-        if !set.isEmpty { return (set as NSString).expandingTildeInPath }
-        return daemonRoot
+    /// The default Layr v2 home directory (`~/.layr`).
+    static var defaultHome: String { "\(home)/.layr" }
+
+    /// Extra LAYR_HOME configured in Settings, if any.
+    static var configuredHome: String? {
+        let set = (UserDefaults.standard.string(forKey: Prefs.layrRoot) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return set.isEmpty ? nil : (set as NSString).expandingTildeInPath
     }
 
-    /// LAYR_ROOT in the environment of the daemon job (~/Library/LaunchAgents/ws.layr.daemon.plist).
-    static var daemonRoot: String? {
-        guard let data = FileManager.default.contents(atPath: "\(home)/Library/LaunchAgents/ws.layr.daemon.plist"),
-              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-              let env = plist["EnvironmentVariables"] as? [String: String],
-              let root = env["LAYR_ROOT"], !root.isEmpty else { return nil }
-        return (root as NSString).expandingTildeInPath
+    /// Discovers all Layr v2 home directories on this Mac:
+    /// 1) Extra home from Settings, 2) LaunchAgents (`LAYR_HOME` env var or `--home` arg), 3) `~/.layr`.
+    static func discoverHomes() -> [(path: String, sources: [String])] {
+        var order: [String] = []
+        var sourcesByPath: [String: [String]] = [:]
+        let fm = FileManager.default
+
+        func add(_ raw: String, source: String) {
+            let expanded = ((raw as NSString).expandingTildeInPath as NSString).standardizingPath
+            guard !expanded.isEmpty else { return }
+            if sourcesByPath[expanded] == nil {
+                order.append(expanded)
+                sourcesByPath[expanded] = [source]
+            } else if !(sourcesByPath[expanded]!.contains(source)) {
+                sourcesByPath[expanded]!.append(source)
+            }
+        }
+
+        if let extra = configuredHome {
+            add(extra, source: "Settings")
+        }
+
+        // Inspect Layr LaunchAgents for LAYR_HOME or `--home <path>`.
+        let agentsDir = "\(home)/Library/LaunchAgents"
+        if let files = try? fm.contentsOfDirectory(atPath: agentsDir) {
+            for file in files.sorted() where file.hasSuffix(".plist") {
+                let path = "\(agentsDir)/\(file)"
+                guard let data = fm.contents(atPath: path),
+                      let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                      let label = plist["Label"] as? String, Jobs.isLayr(label) else { continue }
+                if let env = plist["EnvironmentVariables"] as? [String: String],
+                   let layrHome = env["LAYR_HOME"], !layrHome.isEmpty {
+                    add(layrHome, source: label)
+                }
+                if let args = plist["ProgramArguments"] as? [String] {
+                    for i in args.indices {
+                        if args[i] == "--home", i + 1 < args.count {
+                            add(args[i + 1], source: label)
+                        } else if args[i].hasPrefix("--home=") {
+                            add(String(args[i].dropFirst("--home=".count)), source: label)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Default ~/.layr if present or if no other home was found.
+        if fm.fileExists(atPath: defaultHome) || order.isEmpty {
+            add(defaultHome, source: "default")
+        }
+
+        // Keep only directories that look like a Layr v2 home (or were explicitly added in Settings / fallback).
+        let valid = order.filter { p in
+            let isExplicit = sourcesByPath[p]?.contains("Settings") == true
+            return isExplicit
+                || fm.fileExists(atPath: "\(p)/projects")
+                || fm.fileExists(atPath: "\(p)/objects")
+                || fm.fileExists(atPath: "\(p)/identity.json")
+        }
+        let finalOrder = valid.isEmpty ? order : valid
+        return finalOrder.map { ($0, sourcesByPath[$0] ?? []) }
     }
 
-    /// The default store of layr: the store without LAYR_ROOT.
-    static var builtinRoot: String { "\(home)/Library/Application Support/layr" }
-
-    static func environment(root: String? = Layr.root) -> [String: String] {
+    static func environment(layrHome: String? = nil) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         // An app started from Finder has a short PATH; layr runs git and other tools.
         let extra = ["\(home)/.local/bin", "/usr/local/bin", "/opt/homebrew/bin"]
         env["PATH"] = (extra + [env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]).joined(separator: ":")
         env["NO_COLOR"] = "1"
-        if let root { env["LAYR_ROOT"] = root }
+        if let layrHome {
+            env["LAYR_HOME"] = layrHome
+        }
         if let token = UserDefaults.standard.string(forKey: Prefs.tokenFile), !token.isEmpty {
             env["LAYR_GATEWAY_TOKEN_FILE"] = (token as NSString).expandingTildeInPath
         }
         return env
     }
 
-    /// Runs layr in the store `root` (nil: `Layr.root`), for `project` when one is given.
-    static func run(_ args: [String], root: String? = nil, project: String? = nil, cwd: String? = nil,
-                    timeout: TimeInterval = 300) async -> CommandResult {
-        var full = args
-        if let project { full = ["--project", project] + args }
-        return await Shell.run(binary, full, cwd: cwd, env: environment(root: root ?? Layr.root), timeout: timeout)
+    /// Runs `layr` against `layrHome` and optional `project` / `line`.
+    static func run(_ args: [String], home layrHome: String? = nil, project: String? = nil, line: String? = nil,
+                    cwd: String? = nil, timeout: TimeInterval = 300) async -> CommandResult {
+        var prefix: [String] = []
+        if let layrHome { prefix += ["--home", layrHome] }
+        if let project { prefix += ["-p", project] }
+        if let line { prefix += ["-l", line] }
+        return await Shell.run(binary, prefix + args, cwd: cwd, env: environment(layrHome: layrHome), timeout: timeout)
     }
 
-    static func run(_ args: [String], in project: ProjectRef, cwd: String? = nil, timeout: TimeInterval = 300) async -> CommandResult {
-        await run(args, root: project.store, project: project.name, cwd: cwd, timeout: timeout)
+    static func run(_ args: [String], in project: ProjectRef, line: String? = nil, cwd: String? = nil,
+                    timeout: TimeInterval = 300) async -> CommandResult {
+        await run(args, home: project.home, project: project.name, line: line, cwd: cwd, timeout: timeout)
     }
 
     /// Runs a command that prints JSON and decodes it.
-    static func json<T: Decodable>(_ type: T.Type, _ args: [String], root: String? = nil, project: String? = nil,
-                                   cwd: String? = nil, timeout: TimeInterval = 300) async throws -> T {
-        let result = await run(args, root: root, project: project, cwd: cwd, timeout: timeout)
+    static func json<T: Decodable>(_ type: T.Type, _ args: [String], home layrHome: String? = nil,
+                                   project: String? = nil, line: String? = nil, cwd: String? = nil,
+                                   timeout: TimeInterval = 300) async throws -> T {
+        let result = await run(args, home: layrHome, project: project, line: line, cwd: cwd, timeout: timeout)
         guard result.ok else {
-            throw CommandError(command: display(args, root: root, project: project), result: result)
+            throw CommandError(command: display(args, home: layrHome, project: project, line: line), result: result)
         }
         return try JSONDecoder().decode(T.self, from: result.stdout)
     }
 
-    static func json<T: Decodable>(_ type: T.Type, _ args: [String], in project: ProjectRef, timeout: TimeInterval = 300)
-        async throws -> T {
-        try await json(type, args, root: project.store, project: project.name, timeout: timeout)
+    static func json<T: Decodable>(_ type: T.Type, _ args: [String], in project: ProjectRef, line: String? = nil,
+                                   timeout: TimeInterval = 300) async throws -> T {
+        try await json(type, args, home: project.home, project: project.name, line: line, timeout: timeout)
     }
 
-    /// The command as a person types it; a store other than `Layr.root` comes as LAYR_ROOT=.
-    static func display(_ args: [String], root: String? = nil, project: String? = nil) -> String {
+    /// Reads the CLI binary version from `layr --version` (e.g. `"2.5.1"`).
+    static func binaryVersion() async -> String? {
+        let r = await Shell.run(binary, ["--version"], env: environment(), timeout: 15)
+        guard r.ok else { return nil }
+        let parts = r.text.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: \.isWhitespace)
+        guard parts.count >= 2 else { return nil }
+        return String(parts[1])
+    }
+
+    /// The command as a person types it.
+    static func display(_ args: [String], home layrHome: String? = nil, project: String? = nil, line: String? = nil) -> String {
         var full = ["layr"]
-        if let project { full += ["--project", project] }
-        let env = root.flatMap { $0 == Layr.root ? nil : "LAYR_ROOT=\(quote($0)) " } ?? ""
-        return env + (full + args).map(quote).joined(separator: " ")
+        if let layrHome, layrHome != defaultHome { full += ["--home", layrHome] }
+        if let project { full += ["-p", project] }
+        if let line { full += ["-l", line] }
+        return (full + args).map(quote).joined(separator: " ")
     }
 
     private static func quote(_ s: String) -> String { s.contains(" ") ? "'\(s)'" : s }
@@ -193,10 +260,9 @@ enum Prefs {
 }
 
 extension String {
-    /// The first 8 characters of a layr id, as layr prints it.
+    /// Short 10-character hex OID prefix.
     var short: String {
-        let hex = replacingOccurrences(of: "-", with: "")
-        // `layr log --oneline` names a state by the first 7 characters of the last group of its id.
-        return hex.count == 32 ? String(hex.suffix(12).prefix(7)) : String(prefix(8))
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.count > 10 ? String(trimmed.prefix(10)) : trimmed
     }
 }

@@ -1,125 +1,132 @@
-// Lines: the folders of all projects of all stores, like the containers of Docker. Each row can open its folder,
-// show its changes and history, and be deleted; a new line starts from a revision.
+// Workspaces: instant CoW workspaces (`layr fork --list --json`) across every project and Layr home.
 
 import SwiftUI
 
 struct LinesView: View {
     @Environment(AppModel.self) private var model
-    @State private var selection: LineRow.ID?
+    @State private var selection: WorkspaceRow.ID?
     @State private var search = ""
-    @State private var mineOnly = false
+    @State private var dirtyOnly = false
     @State private var creating = false
-    @State private var deleting: Scoped<Line>?
-    @State private var sort = [KeyPathComparator(\LineRow.name)]
+    @State private var closing: Scoped<WorkspaceLine>?
+    @State private var sort = [KeyPathComparator(\WorkspaceRow.name)]
 
     var body: some View {
         HSplitView {
             VStack(spacing: 0) {
                 ErrorBanners(errors: model.linesErrors)
                 Table(rows, selection: $selection, sortOrder: $sort) {
-                    TableColumn("Line", value: \.name) { r in
+                    TableColumn("Workspace", value: \.name) { r in
                         Text(r.name).fontWeight(r.name == "main" ? .semibold : .regular)
                     }
-                    TableColumn("Project", value: \.projectName) { r in Text(model.label(r.line.project)).foregroundStyle(.secondary) }
-                        .width(min: 80, ideal: 120)
-                    TableColumn("Size", value: \.unique) { r in
-                        Text(r.unique > 0 ? r.unique.bytes : (model.diskLoading ? "…" : "")).monospacedDigit()
+                    TableColumn("Project", value: \.projectName) { r in
+                        Text(model.label(r.line.project)).foregroundStyle(.secondary)
                     }
-                    .width(min: 70, ideal: 90)
-                    TableColumn("Total", value: \.total) { r in
-                        Text(r.total > 0 ? r.total.bytes : "").monospacedDigit().foregroundStyle(.secondary)
+                    .width(min: 80, ideal: 130)
+                    TableColumn("Mount", value: \.mountKind) { r in
+                        Text(r.mountKind).font(.caption).foregroundStyle(.secondary)
                     }
-                    .width(min: 70, ideal: 90)
+                    .width(min: 55, ideal: 75)
+                    TableColumn("Dirty", value: \.dirtyCount) { r in
+                        Text(r.dirtyCount > 0 ? "\(r.dirtyCount)" : "—")
+                            .monospacedDigit()
+                            .foregroundStyle(r.dirtyCount > 0 ? .orange : .secondary)
+                    }
+                    .width(min: 45, ideal: 60)
                     TableColumn("Head", value: \.headShort) { r in
                         Text(r.headShort).font(.system(.body, design: .monospaced))
                     }
-                    .width(min: 70, ideal: 80)
-                    TableColumn("Owner", value: \.ownerName) { r in Text(r.ownerName) }
-                        .width(min: 60, ideal: 80)
+                    .width(min: 80, ideal: 95)
+                    TableColumn("Created", value: \.createdAt) { r in
+                        Text(r.createdAgo).foregroundStyle(.secondary)
+                    }
+                    .width(min: 70, ideal: 95)
                 }
-                .contextMenu(forSelectionType: LineRow.ID.self) { ids in
-                    if let line = model.lines.first(where: { ids.contains($0.id) }) { LineActions(line: line, deleting: $deleting) }
+                .contextMenu(forSelectionType: WorkspaceRow.ID.self) { ids in
+                    if let line = model.lines.first(where: { ids.contains($0.id) }) {
+                        LineActions(line: line, closing: $closing)
+                    }
                 }
                 Divider()
                 HStack {
-                    Text("\(rows.count) of \(model.lines.count) lines").foregroundStyle(.secondary)
-                    if model.diskLoading { ProgressView().controlSize(.small); Text("Sizes…").foregroundStyle(.secondary) }
+                    Text("\(rows.count) of \(model.lines.count) workspaces").foregroundStyle(.secondary)
                     Spacer()
-                    Toggle("Mine", isOn: $mineOnly).toggleStyle(.checkbox)
-                    Button("Sizes") { Task { await model.refreshDisk() } }.disabled(model.diskLoading)
-                    Button("New Line…") { creating = true }
+                    Toggle("Dirty only", isOn: $dirtyOnly).toggleStyle(.checkbox)
+                    Button("Fork Workspace…") { creating = true }
+                        .disabled(model.projects.isEmpty)
                 }
                 .padding(8)
             }
             .frame(minWidth: 520)
             Group {
                 if let line = model.lines.first(where: { $0.id == selection }) {
-                    LineDetail(scoped: line, deleting: $deleting).id(line.id)
+                    LineDetail(scoped: line, closing: $closing).id(line.id)
                 } else {
-                    Text("Select a line").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Text("Select a workspace").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .frame(minWidth: 320, idealWidth: 400)
+            .frame(minWidth: 320, idealWidth: 420)
         }
-        .searchable(text: $search, prompt: "Filter lines")
-        .navigationTitle("Lines")
+        .searchable(text: $search, prompt: "Filter workspaces")
+        .navigationTitle("Workspaces")
         .sheet(isPresented: $creating) {
-            NewLineSheet(project: model.lines.first(where: { $0.id == selection })?.project ?? model.mainProject)
+            ForkWorkspaceSheet(project: model.lines.first(where: { $0.id == selection })?.project ?? model.mainProject)
         }
-        .confirmationDialog("Delete line \(deleting?.item.name ?? "")?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
-            if let line = deleting {
-                Button("Delete", role: .destructive) {
-                    model.perform("Delete line \(line.item.name)", ["line", "delete", line.item.name], in: [line.project])
+        .confirmationDialog("Close workspace \(closing?.item.name ?? "")?",
+                            isPresented: Binding(get: { closing != nil }, set: { if !$0 { closing = nil } })) {
+            if let line = closing {
+                Button("Close", role: .destructive) {
+                    model.perform("Close \(line.item.name)", ["close", line.item.name], in: [line.project])
                 }
-                Button("Delete and Discard Changes", role: .destructive) {
-                    model.perform("Delete line \(line.item.name)", ["line", "delete", line.item.name, "--discard"], in: [line.project])
+                Button("Force Close (Discard Changes)", role: .destructive) {
+                    model.perform("Force close \(line.item.name)", ["close", line.item.name, "--force"], in: [line.project])
                 }
             }
         } message: {
-            Text("layr line delete removes the folder. Its saved states stay in the store.")
+            Text("layr close removes the workspace folder. Committed snapshots stay in the object pool.")
         }
         .task { if model.lines.isEmpty { await model.refreshLists() } }
     }
 
-    private var rows: [LineRow] {
+    private var rows: [WorkspaceRow] {
         model.lines
             .filter {
                 search.isEmpty || $0.item.name.localizedCaseInsensitiveContains(search)
                     || model.label($0.project).localizedCaseInsensitiveContains(search)
             }
-            .filter { !mineOnly || $0.item.owner == Int(getuid()) }
-            .map { LineRow(line: $0, disk: model.disk[$0.item.path]?.item) }
+            .filter { !dirtyOnly || $0.item.dirtyCount > 0 }
+            .map(WorkspaceRow.init)
             .sorted(using: sort)
     }
 }
 
-struct LineRow: Identifiable {
-    let line: Scoped<Line>
-    let disk: DiskUse?
+struct WorkspaceRow: Identifiable {
+    let line: Scoped<WorkspaceLine>
     var id: String { line.id }
     var name: String { line.item.name }
-    var projectName: String { line.project.name + " " + line.project.storeName }
-    var unique: Int64 { disk?.unique ?? 0 }
-    var total: Int64 { disk?.total ?? 0 }
-    var headShort: String { line.item.head?.short ?? "" }
-    var ownerName: String {
-        guard let owner = line.item.owner else { return "" }
-        if owner == 0 { return "root" }
-        return owner == Int(getuid()) ? NSUserName() : String(owner)
-    }
+    var projectName: String { line.project.name + " " + line.project.homeName }
+    var mountKind: String { line.item.mount_kind ?? "native" }
+    var dirtyCount: Int { line.item.dirtyCount }
+    var headShort: String { line.item.mainHead?.short ?? "" }
+    var createdAt: Int64 { line.item.created_at ?? 0 }
+    var createdAgo: String { line.item.createdDate?.ago ?? "" }
 }
 
 struct LineActions: View {
-    let line: Scoped<Line>
-    @Binding var deleting: Scoped<Line>?
+    @Environment(AppModel.self) private var model
+    let line: Scoped<WorkspaceLine>
+    @Binding var closing: Scoped<WorkspaceLine>?
 
     var body: some View {
         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: line.item.path)]) }
         Button("Open in Terminal") { openTerminal(line.item.path) }
         Button("Copy Path") { copy(line.item.path) }
-        Button("Copy Head") { copy(line.item.head ?? "") }
+        if let head = line.item.mainHead { Button("Copy Head") { copy(head) } }
         Divider()
-        Button("Delete…", role: .destructive) { deleting = line }.disabled(line.item.name == "main")
+        Button("Save 1 ms Checkpoint") {
+            model.perform("Checkpoint \(line.item.name)", ["snap", "--checkpoint"], in: [Target(line.project, line: line.item.name)])
+        }
+        Button("Close…", role: .destructive) { closing = line }.disabled(line.item.name == "main")
     }
 }
 
@@ -137,10 +144,10 @@ func openTerminal(_ path: String) {
 
 struct LineDetail: View {
     @Environment(AppModel.self) private var model
-    let scoped: Scoped<Line>
-    @Binding var deleting: Scoped<Line>?
-    private var line: Line { scoped.item }
-    @State private var status: LineStatus?
+    let scoped: Scoped<WorkspaceLine>
+    @Binding var closing: Scoped<WorkspaceLine>?
+    private var line: WorkspaceLine { scoped.item }
+    @State private var status: StatusReport?
     @State private var statusError: String?
     @State private var log = ""
 
@@ -148,39 +155,70 @@ struct LineDetail: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 Text(line.name).font(.title2.bold())
-                Text("Project \(model.label(scoped.project)), store \(scoped.project.store)").foregroundStyle(.secondary)
+                Text("Project \(model.label(scoped.project)) · \(line.mount_kind ?? "native")")
+                    .foregroundStyle(.secondary)
                 Text(line.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 HStack {
                     Button("Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: line.path)]) }
                     Button("Terminal") { openTerminal(line.path) }
-                    Button("Copy Path") { copy(line.path) }
+                    Button("Checkpoint") {
+                        model.perform("Checkpoint \(line.name)", ["snap", "--checkpoint"], in: [Target(scoped.project, line: line.name)])
+                    }
                     Spacer()
-                    Button("Delete…", role: .destructive) { deleting = scoped }.disabled(line.name == "main")
+                    Button("Close…", role: .destructive) { closing = scoped }.disabled(line.name == "main")
                 }
-                if let d = model.disk[line.path]?.item {
-                    Text("\(d.unique.bytes) of its own, \(d.total.bytes) in all").foregroundStyle(.secondary)
+
+                if let heads = line.layer_heads, !heads.isEmpty {
+                    GroupBox("Layer Heads") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(heads.keys.sorted(), id: \.self) { k in
+                                HStack {
+                                    Text(k).bold().frame(width: 80, alignment: .leading)
+                                    Text(heads[k]?.short ?? "").font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
+
+                if let s = status, !s.overlaps.isEmpty {
+                    GroupBox("Overlap Radar") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(s.overlaps.keys.sorted(), id: \.self) { path in
+                                let siblings = (s.overlaps[path] ?? []).joined(separator: ", ")
+                                HStack(spacing: 6) {
+                                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                                    Text("\(path) ↔ \(siblings)").font(.system(.callout, design: .monospaced))
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+
                 GroupBox("Changes") {
                     VStack(alignment: .leading, spacing: 4) {
                         if let s = status {
-                            if s.changes == 0 && s.conflicts.isEmpty {
-                                Text("No changes since the last save.").foregroundStyle(.secondary)
+                            if s.totalChanges == 0 {
+                                Text("Working copy clean.").foregroundStyle(.secondary)
                             }
-                            if !s.conflicts.isEmpty { Text("\(s.conflicts.count) conflicts").foregroundStyle(.red) }
-                            ForEach(Array((s.staged + s.unstaged).prefix(40).enumerated()), id: \.offset) { _, c in
+                            if s.conflictCount > 0 {
+                                Text("\(s.conflictCount) conflict(s)").foregroundStyle(.red)
+                            }
+                            ForEach(Array(s.allChanges.prefix(50).enumerated()), id: \.offset) { _, c in
                                 HStack(spacing: 6) {
-                                    Text(c.status ?? "M").font(.system(.caption, design: .monospaced)).frame(width: 14)
+                                    Text(c.badge)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(c.kind == "Conflicted" ? .red : .primary)
+                                        .frame(width: 14)
+                                    Text("[\(c.layer)]").font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
                                     Text(c.path).font(.system(.callout, design: .monospaced)).lineLimit(1)
                                 }
                             }
-                            ForEach(Array(s.untracked.prefix(20).enumerated()), id: \.offset) { _, u in
-                                HStack(spacing: 6) {
-                                    Text("?").font(.system(.caption, design: .monospaced)).frame(width: 14)
-                                    Text(untrackedPath(u)).font(.system(.callout, design: .monospaced)).lineLimit(1)
-                                }
+                            if s.totalChanges > 50 {
+                                Text("and \(s.totalChanges - 50) more").foregroundStyle(.secondary)
                             }
-                            let shown = min(s.staged.count + s.unstaged.count, 40) + min(s.untracked.count, 20)
-                            if s.changes > shown { Text("and \(s.changes - shown) more").foregroundStyle(.secondary) }
                         } else if let statusError {
                             Text(statusError).foregroundStyle(.red).font(.caption)
                         } else {
@@ -189,9 +227,10 @@ struct LineDetail: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+
                 GroupBox("History") {
                     Text(log.isEmpty ? "…" : log)
-                        .font(.system(.callout, design: .monospaced))
+                        .font(.system(.caption, design: .monospaced))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
                 }
@@ -201,49 +240,56 @@ struct LineDetail: View {
         .task { await load() }
     }
 
-    private func untrackedPath(_ v: JSONValue) -> String {
-        if case .object(let o) = v, let p = o["path"] { return p.description }
-        return v.description
-    }
-
     private func load() async {
         do {
-            // Without overlaps: the overlap radar of a large project takes many seconds.
-            status = try await Layr.json(LineStatus.self, ["status", "--json", "--no-overlaps", "--no-ignored"],
-                                         root: scoped.project.store, cwd: line.path, timeout: 120)
+            status = try await Layr.json(StatusReport.self, ["status", "--json"], in: scoped.project, line: line.name, timeout: 60)
         } catch {
             statusError = error.localizedDescription
         }
-        let r = await Layr.run(["log", "--oneline", "-20"], root: scoped.project.store, cwd: line.path, timeout: 60)
+        let r = await Layr.run(["log", "-n", "20"], in: scoped.project, line: line.name, timeout: 60)
         log = r.ok ? r.text : r.error
     }
 }
 
-struct NewLineSheet: View {
+struct ForkWorkspaceSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State var project: ProjectRef?
     @State private var name = ""
     @State private var from = "main"
+    @State private var mountCaches = ""
+    @State private var noPrivate = false
+
+    private var forkArgs: [String] {
+        var args = ["fork", name.isEmpty ? "<name>" : name]
+        if !from.isEmpty && from != "main" { args += ["--from", from] }
+        if !mountCaches.isEmpty { args += ["--mount", mountCaches] }
+        if noPrivate { args.append("--no-private") }
+        return args
+    }
 
     var body: some View {
         Form {
             Picker("Project", selection: $project) {
                 ForEach(model.projects) { p in Text(model.label(p)).tag(Optional(p)) }
             }
-            TextField("Name", text: $name)
-            TextField("From (line or state)", text: $from)
-            Text(Layr.display(["line", "new", name.isEmpty ? "<name>" : name, from], root: project?.store, project: project?.name))
+            TextField("Workspace name", text: $name)
+            TextField("From (branch, revision, or crash:<id>)", text: $from)
+            TextField("Warm caches (--mount, e.g. target)", text: $mountCaches)
+            Toggle("Exclude private layers (--no-private)", isOn: $noPrivate)
+            Text(Layr.display(forkArgs, home: project?.home, project: project?.name))
                 .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
         }
         .formStyle(.grouped)
-        .frame(width: 440)
+        .frame(width: 480)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
             ToolbarItem(placement: .confirmationAction) {
-                Button("Create") {
+                Button("Fork") {
                     dismiss()
-                    if let project { model.perform("New line \(name)", ["line", "new", name, from], in: [project]) }
+                    if let project {
+                        model.perform("Fork \(name)", forkArgs, in: [project])
+                    }
                 }
                 .disabled(project == nil || name.isEmpty || name.contains(" "))
             }

@@ -1,4 +1,4 @@
-// The overview (engine, LayrFS, updates, disk, issues), the menu bar window and the settings.
+// Overview (Engine, LayrFS, Updates, Homes, Queue & Reviews, Jobs), Menu Bar, and Settings for Layr v2.5.
 
 import FSKit
 import SwiftUI
@@ -14,7 +14,7 @@ struct Card<Content: View>: View {
             content
         }
         .padding(14)
-        .frame(maxWidth: .infinity, minHeight: 120, alignment: .topLeading)
+        .frame(maxWidth: .infinity, minHeight: 132, alignment: .topLeading)
         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
     }
 }
@@ -79,8 +79,8 @@ struct OverviewView: View {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)], spacing: 16) {
                     engine
                     layrfs
+                    homesCard
                     updates
-                    storesCard
                     queue
                     jobs
                 }
@@ -95,22 +95,37 @@ struct OverviewView: View {
 
     private var engine: some View {
         Card(title: "Engine", icon: "engine.combustion") {
+            let live = model.activeDaemon
+            let running = live != nil || (model.daemonJob?.running ?? false)
             HStack {
-                StatusDot(ok: model.daemon.map(\.running))
-                Text(model.daemon.map { "Daemon \($0.stateText)" } ?? "No daemon job (ws.layr.daemon)")
+                StatusDot(ok: running ? true : (model.daemonJob == nil ? nil : false))
+                if let live {
+                    let pidText = live.status.pid.map { "pid \($0)" } ?? "running"
+                    Text("Daemon running (\(pidText))")
+                } else if let d = model.daemonJob {
+                    Text("Daemon \(d.stateText) (\(d.label))")
+                } else {
+                    Text("Daemonless mode (SQLite WAL direct)")
+                }
             }
-            if let v = model.storeVersion {
-                Text("layr \(v.binary.text)").font(.callout)
-                Text("daemon \(v.daemon?.text ?? "not running"), store format \(v.store.version)")
-                    .font(.callout).foregroundStyle(.secondary)
-                if !v.compatible { Text("Store: \(v.state)").foregroundStyle(.red) }
-            } else if let e = model.storeErrors.values.first {
-                Text(e).foregroundStyle(.red).font(.callout)
+            if let v = model.binaryVersion {
+                Text("layr \(v)").font(.callout)
+            }
+            if let live {
+                let meta = [live.status.listenAddr, live.status.vfsBackend].compactMap { $0 }
+                if !meta.isEmpty {
+                    Text(meta.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if model.totalCcLookups > 0 || model.totalRustcLookups > 0 {
+                Text("cc hits \(model.totalCcHits)/\(model.totalCcLookups) · rustc hits \(model.totalRustcHits)/\(model.totalRustcLookups)")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             HStack {
-                if let d = model.daemon {
+                if let d = model.daemonJob {
                     Button("Restart Daemon") {
-                        model.perform("Restart the daemon", program: "/bin/launchctl", ["kickstart", "-k", "\(Launchd.domain)/\(d.label)"])
+                        model.perform("Restart \(d.label)", program: "/bin/launchctl", ["kickstart", "-k", "\(Launchd.domain)/\(d.label)"])
                     }
                 }
                 Text(Layr.binary).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
@@ -123,11 +138,15 @@ struct OverviewView: View {
             HStack {
                 StatusDot(ok: model.fsState.map { $0 == .enabled })
                 switch model.fsState {
-                case .enabled: Text("On. Fast lines (layr line new --fast) mount.")
+                case .enabled: Text("On. Instant CoW workspaces (`layr fork`) mount via LayrFS.")
                 case .disabled: Text("Off. Turn it on in File System Extensions.")
-                case .missing: Text("\(moduleID) is not installed. Keep Layr in /Applications.")
+                case .missing: Text("\(moduleID) is not registered. Keep Layr in /Applications.")
                 case nil: Text("Checking…")
                 }
+            }
+            if let live = model.activeDaemon, !live.status.mountedLines.isEmpty {
+                Text("\(live.status.mountedLines.count) active mount(s)")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Button("Open File System Extensions Settings") {
                 _ = FSClient.shared.openFileSystemExtensionsSettings()
@@ -139,21 +158,26 @@ struct OverviewView: View {
         Card(title: "Software Update", icon: "arrow.down.circle") {
             if let release = model.release {
                 if model.updateAvailable {
-                    Text("layr \(release.version) is available (you have \(model.storeVersion?.binary.version ?? "?")).")
+                    Text("layr \(release.version) is available (you have \(model.binaryVersion ?? "?")).")
                     HStack {
-                        Button(installing ? "Downloading…" : "Download and Install") {
-                            installing = true
-                            Task {
-                                do {
-                                    let path = try await Updates.install(release)
-                                    installMessage = "Installer opened \(path)."
-                                } catch {
-                                    installMessage = error.localizedDescription
+                        if release.pkg != nil {
+                            Button(installing ? "Downloading…" : "Download .pkg") {
+                                installing = true
+                                Task {
+                                    do {
+                                        let path = try await Updates.install(release)
+                                        installMessage = "Installer opened \(path)."
+                                    } catch {
+                                        installMessage = error.localizedDescription
+                                    }
+                                    installing = false
                                 }
-                                installing = false
                             }
+                            .disabled(installing)
                         }
-                        .disabled(installing || release.pkg == nil)
+                        Button("Update CLI") {
+                            model.perform("layr sys update", ["sys", "update"])
+                        }
                         Link("Release Notes", destination: URL(string: release.html_url)!)
                     }
                 } else {
@@ -170,41 +194,49 @@ struct OverviewView: View {
         }
     }
 
-    private var storesCard: some View {
-        Card(title: model.stores.count == 1 ? "Store" : "Stores", icon: "internaldrive") {
-            ForEach(model.stores) { store in
-                let projects = model.projects.filter { $0.store == store.path }
+    private var homesCard: some View {
+        Card(title: model.homes.count == 1 ? "Store" : "Stores", icon: "internaldrive") {
+            ForEach(model.homes) { home in
+                let projects = model.projects.filter { $0.home == home.path }
+                let wsCount = model.lines.filter { $0.project.home == home.path }.count
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
-                        if let free = model.freeSpace[store.path] { StatusDot(ok: free >= 20_000_000_000) }
-                        Text(store.path).font(.callout).textSelection(.enabled)
+                        if let free = model.freeSpace[home.path] { StatusDot(ok: free >= 20_000_000_000) }
+                        Text(home.path).font(.callout).textSelection(.enabled)
                     }
-                    Text(storeText(store, projects)).font(.caption).foregroundStyle(.secondary)
+                    Text(homeText(home, projects: projects.count, workspaces: wsCount))
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if model.stores.isEmpty { Text("Looking for stores…").foregroundStyle(.secondary) }
-            Button("Show Caches") { model.section = .caches }
+            if model.homes.isEmpty { Text("Looking for Layr homes…").foregroundStyle(.secondary) }
+            Button("Show Caches & Layers") { model.section = .caches }
         }
     }
 
-    private func storeText(_ store: FoundStore, _ projects: [ProjectRef]) -> String {
-        var parts = ["\(projects.count) projects, \(projects.map(\.lines).reduce(0, +)) lines"]
-        if store.daemon { parts.append("daemon") }
-        if let free = model.freeSpace[store.path] { parts.append("\(free.bytes) free") }
+    private func homeText(_ home: FoundHome, projects: Int, workspaces: Int) -> String {
+        var parts = ["\(projects) project(s)", "\(workspaces) workspace(s)"]
+        if let bytes = model.doctors[home.path]?.objects_bytes, bytes > 0 {
+            parts.append("pool \(bytes.bytes)")
+        }
+        if model.daemonStatuses[home.path]?.running == true {
+            parts.append("daemon")
+        }
+        if let free = model.freeSpace[home.path] {
+            parts.append("\(free.bytes) free")
+        }
         return parts.joined(separator: ", ")
     }
 
     private var queue: some View {
-        Card(title: "Merge Queue", icon: "tray.full") {
-            Text("\(model.queue.filter { $0.item.status == "pending" }.count) pending in \(model.projects.count) projects, "
-                + "\(model.myPending.count) of them yours")
-            if model.myFailedToday.isEmpty {
-                Text("None of your entries failed today.").foregroundStyle(.secondary)
+        Card(title: "Queue & Reviews", icon: "tray.full") {
+            Text("\(model.queuedChanges.count) queued, \(model.openChanges.count) open in \(model.projects.count) project(s)")
+            if model.mergedChanges.isEmpty {
+                Text("No landed review records yet.").foregroundStyle(.secondary)
             } else {
-                Text("\(model.myFailedToday.count) of your entries failed today.").foregroundStyle(.orange)
+                Text("\(model.mergedChanges.count) landed change(s).").foregroundStyle(.secondary)
             }
-            ForEach(model.queueErrors, id: \.self) { Text($0).foregroundStyle(.red).font(.caption) }
-            Button("Show Queue") { model.section = .queue }
+            ForEach(model.changesErrors, id: \.self) { Text($0).foregroundStyle(.red).font(.caption) }
+            Button("Show Queue & Reviews") { model.section = .queue }
         }
     }
 
@@ -232,7 +264,7 @@ struct MenuBarView: View {
             HStack {
                 Text("Layr").font(.headline)
                 Spacer()
-                Text(model.storeVersion?.binary.version ?? "").foregroundStyle(.secondary)
+                Text(model.binaryVersion ?? "").foregroundStyle(.secondary)
             }
             Divider()
             if model.issues.isEmpty {
@@ -244,16 +276,14 @@ struct MenuBarView: View {
                 }
             }
             Divider()
-            HStack { StatusDot(ok: model.daemon.map(\.running)); Text("Daemon") }
-            HStack { StatusDot(ok: model.fsState.map { $0 == .enabled }); Text("LayrFS") }
-            Text("Queue: \(model.myPending.count) of yours pending")
-            if let free = model.freeSpace.values.min() { Text("\(free.bytes) free") }
-            if !model.myPending.isEmpty {
-                Divider()
-                ForEach(model.myPending.prefix(5)) { e in
-                    Text("• \(e.item.label) (\(model.label(e.project)))").lineLimit(1).font(.callout)
-                }
+            HStack {
+                StatusDot(ok: model.activeDaemon != nil || model.daemonJob?.running == true)
+                Text(model.activeDaemon != nil ? "Daemon running" : "Daemonless / Idle")
             }
+            HStack { StatusDot(ok: model.fsState.map { $0 == .enabled }); Text("LayrFS") }
+            Text("Workspaces: \(model.lines.count) across \(model.projects.count) project(s)")
+            Text("Queue: \(model.queuedChanges.count) queued, \(model.openChanges.count) open")
+            if let free = model.freeSpace.values.min() { Text("\(free.bytes) free") }
             Divider()
             HStack {
                 Button("Open Layr") { show() }
@@ -283,17 +313,17 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            Section("layr") {
+            Section("Layr v2") {
                 TextField("layr binary", text: $layrPath, prompt: Text(Layr.binary))
-                TextField("Extra store (LAYR_ROOT)", text: $layrRoot, prompt: Text("none"))
-                Text("The app shows the projects of all stores that `layr store list` finds. Add a store here that it does not find.")
+                TextField("Extra home (LAYR_HOME)", text: $layrRoot, prompt: Text("~/.layr"))
+                Text("The app automatically discovers ~/.layr and every LAYR_HOME configured in Layr LaunchAgents. Add an extra store path here if needed.")
                     .font(.caption).foregroundStyle(.secondary)
                 TextField("Gateway token file", text: $tokenFile, prompt: Text("none"))
-                TextField("Remote for queue pushes", text: $remote)
+                TextField("Default remote", text: $remote)
             }
             Section("App") {
                 Stepper("Refresh every \(Int(interval)) s", value: $interval, in: 10...600, step: 10)
-                Toggle("Notifications (merged and failed entries, updates)", isOn: $notify)
+                Toggle("Notifications (landed changes, updates)", isOn: $notify)
                     .onChange(of: notify) { _, on in if on { Task { _ = await AppModel.enableNotifications() } } }
                 Toggle("Open at login", isOn: $login)
                     .onChange(of: login) { _, on in AppModel.launchAtLogin = on }
