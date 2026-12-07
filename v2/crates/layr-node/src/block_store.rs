@@ -99,6 +99,13 @@ impl RemoteChunkFetcher {
         })
     }
 
+    pub fn peer_client(&self) -> Option<Arc<PeerClient>> {
+        match self {
+            Self::Peer(peer) | Self::PeerWithS3 { peer, .. } => Some(peer.clone()),
+            Self::None | Self::S3(_) => None,
+        }
+    }
+
     pub async fn fetch_batch_with_tier_async(
         &self,
         ids: &[ObjectId],
@@ -319,9 +326,9 @@ impl ChunkStats {
 /// Maximum number of unique chunk indices recorded per mounted tree during the hot-set learning
 /// window (4096 * 4 B = 16 KiB max on disk and in RAM).
 pub const HOTSET_MAX_CHUNKS: usize = 4096;
-/// Duration after mount during which accessed chunk indices are recorded for self-learning
-/// hot-set prefetching.
-pub const HOTSET_RECORD_WINDOW: Duration = Duration::from_secs(10);
+/// Duration after first data chunk access during which accessed chunk indices are recorded for
+/// self-learning hot-set prefetching (lazy start avoids expiring during pre-build CI setup).
+pub const HOTSET_RECORD_WINDOW: Duration = Duration::from_secs(30);
 const HOTSET_MAGIC: &[u8; 4] = b"LHS1";
 
 /// Return the canonical persisted hot-set path `<data_root>/hotsets/<tree_id_hex>.bin`.
@@ -331,12 +338,13 @@ pub fn hotset_file_path(data_root: &Path, tree_id_hex: &str) -> PathBuf {
         .join(format!("{tree_id_hex}.bin"))
 }
 
-/// Atomically persist a learned hot-set chunk index list (tmp + `sync_all` + rename).
-pub fn save_hotset_indices(path: &Path, indices: &[u32]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create hotset directory {}", parent.display()))?;
-    }
+/// Action-cache key used to share compact `LHS1` hot-set manifests cluster-wide via a Layr peer.
+pub fn hotset_action_key(tree_id_hex: &str) -> String {
+    format!("lhs:{tree_id_hex}")
+}
+
+/// Encode a learned hot-set chunk index list into the compact `LHS1` binary format.
+pub fn encode_hotset_indices(indices: &[u32]) -> Vec<u8> {
     let count = indices.len().min(HOTSET_MAX_CHUNKS);
     let mut buf = Vec::with_capacity(8 + count * 4);
     buf.extend_from_slice(HOTSET_MAGIC);
@@ -344,6 +352,45 @@ pub fn save_hotset_indices(path: &Path, indices: &[u32]) -> Result<()> {
     for &idx in &indices[..count] {
         buf.extend_from_slice(&idx.to_le_bytes());
     }
+    buf
+}
+
+/// Decode a compact `LHS1` binary hot-set payload into deduplicated chunk indices.
+pub fn decode_hotset_indices(bytes: &[u8]) -> Result<Vec<u32>> {
+    if bytes.len() < 8 || &bytes[0..4] != HOTSET_MAGIC {
+        bail!("corrupt hotset payload: invalid magic header");
+    }
+    let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let needed = 8usize
+        .checked_add(count.saturating_mul(4))
+        .ok_or_else(|| anyhow!("corrupt hotset payload: count overflow"))?;
+    if bytes.len() < needed {
+        bail!(
+            "corrupt hotset payload: expected {} bytes, got {}",
+            needed,
+            bytes.len()
+        );
+    }
+    let capped = count.min(HOTSET_MAX_CHUNKS);
+    let mut out = Vec::with_capacity(capped);
+    let mut seen = HashSet::with_capacity(capped);
+    for i in 0..capped {
+        let off = 8 + i * 4;
+        let idx = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        if seen.insert(idx) {
+            out.push(idx);
+        }
+    }
+    Ok(out)
+}
+
+/// Atomically persist a learned hot-set chunk index list (tmp + `sync_all` + rename).
+pub fn save_hotset_indices(path: &Path, indices: &[u32]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create hotset directory {}", parent.display()))?;
+    }
+    let buf = encode_hotset_indices(indices);
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -388,49 +435,33 @@ pub fn load_hotset_indices(path: &Path) -> Result<Vec<u32>> {
     }
     let bytes = std::fs::read(path)
         .with_context(|| format!("read hotset file {}", path.display()))?;
-    if bytes.len() < 8 || &bytes[0..4] != HOTSET_MAGIC {
-        bail!("corrupt hotset file {}: invalid magic header", path.display());
-    }
-    let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-    let needed = 8usize
-        .checked_add(count.saturating_mul(4))
-        .ok_or_else(|| anyhow!("corrupt hotset file {}: count overflow", path.display()))?;
-    if bytes.len() < needed {
-        bail!(
-            "corrupt hotset file {}: expected {} bytes, got {}",
-            path.display(),
-            needed,
-            bytes.len()
-        );
-    }
-    let capped = count.min(HOTSET_MAX_CHUNKS);
-    let mut out = Vec::with_capacity(capped);
-    let mut seen = HashSet::with_capacity(capped);
-    for i in 0..capped {
-        let off = 8 + i * 4;
-        let idx = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
-        if seen.insert(idx) {
-            out.push(idx);
-        }
-    }
-    Ok(out)
+    decode_hotset_indices(&bytes)
+        .with_context(|| format!("decode hotset file {}", path.display()))
 }
 
 struct HotsetRecorderState {
-    started_at: Instant,
+    started_at: Option<Instant>,
     closed: bool,
     persisted_len: usize,
     seen: HashSet<u32>,
     order: Vec<u32>,
 }
 
+#[derive(Clone)]
+struct HotsetPeerSync {
+    peer: Arc<PeerClient>,
+    project: String,
+    rt: tokio::runtime::Handle,
+}
+
 /// Per-tree self-learning hot-set recorder capturing unique accessed chunk indices (up to
-/// [`HOTSET_MAX_CHUNKS`]) during the initial [`HOTSET_RECORD_WINDOW`] of a mount.
+/// [`HOTSET_MAX_CHUNKS`]) during the initial [`HOTSET_RECORD_WINDOW`] after first access.
 pub struct HotsetRecorder {
     tree_id_hex: String,
     data_root: PathBuf,
     window: Duration,
     recording_active: AtomicBool,
+    peer_sync: Option<HotsetPeerSync>,
     state: Mutex<HotsetRecorderState>,
 }
 
@@ -449,8 +480,9 @@ impl HotsetRecorder {
             data_root: data_root.into(),
             window,
             recording_active: AtomicBool::new(true),
+            peer_sync: None,
             state: Mutex::new(HotsetRecorderState {
-                started_at: Instant::now(),
+                started_at: None,
                 closed: false,
                 persisted_len: 0,
                 seen: HashSet::new(),
@@ -475,22 +507,50 @@ impl HotsetRecorder {
         self.state.lock().unwrap().order.clone()
     }
 
-    /// Record a chunk index access if still within the recording window and under the 4096-chunk cap.
-    pub fn record(&self, chunk_idx: usize) {
-        if !self.recording_active.load(Ordering::Relaxed) {
-            return;
-        }
-        let Ok(idx_u32) = u32::try_from(chunk_idx) else {
+    fn spawn_peer_upload(&self, snapshot: Vec<u32>) {
+        let Some(ref sync) = self.peer_sync else {
             return;
         };
+        if snapshot.is_empty() {
+            return;
+        }
+        let peer = sync.peer.clone();
+        let project = sync.project.clone();
+        let key = hotset_action_key(&self.tree_id_hex);
+        sync.rt.spawn_blocking(move || {
+            let bytes = encode_hotset_indices(&snapshot);
+            let oid = ObjectId::hash_bytes(&bytes);
+            let _ = peer.put_action_blocking(&project, &key, &oid, &bytes);
+        });
+    }
 
+    /// Record a chunk index access if still within the recording window and under the 4096-chunk cap.
+    /// Returns `true` on the very first recorded access (when the lazy window timer should start).
+    pub fn record(&self, chunk_idx: usize) -> bool {
+        if !self.recording_active.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Ok(idx_u32) = u32::try_from(chunk_idx) else {
+            return false;
+        };
+
+        let mut start_timer = false;
         let to_persist: Option<Vec<u32>> = {
             let mut st = self.state.lock().unwrap();
             if st.closed {
                 self.recording_active.store(false, Ordering::Relaxed);
-                return;
+                return false;
             }
-            if st.started_at.elapsed() >= self.window {
+            let started_at = match st.started_at {
+                Some(t) => t,
+                None => {
+                    let now = Instant::now();
+                    st.started_at = Some(now);
+                    start_timer = true;
+                    now
+                }
+            };
+            if started_at.elapsed() >= self.window {
                 st.closed = true;
                 self.recording_active.store(false, Ordering::Relaxed);
                 if !st.order.is_empty() && st.order.len() != st.persisted_len {
@@ -520,7 +580,9 @@ impl HotsetRecorder {
 
         if let Some(snapshot) = to_persist {
             let _ = save_hotset_indices(&self.path(), &snapshot);
+            self.spawn_peer_upload(snapshot);
         }
+        start_timer
     }
 
     fn persist_inner(&self, close_window: bool) -> Result<usize> {
@@ -540,6 +602,7 @@ impl HotsetRecorder {
         };
 
         save_hotset_indices(&self.path(), &snapshot)?;
+        self.spawn_peer_upload(snapshot.clone());
         let mut st = self.state.lock().unwrap();
         st.persisted_len = st.persisted_len.max(snapshot.len());
         Ok(snapshot.len())
@@ -687,39 +750,73 @@ impl ChunkedBlockDevice {
     }
 
     /// Attach a self-learning hot-set recorder (`<data_root>/hotsets/<tree_id_hex>.bin`) with the
-    /// default 10-second learning window and spawn a background flush timer.
+    /// default 30-second lazy learning window (starts on first data access) and optional cluster-wide
+    /// peer sharing when `project` is non-empty and a peer client is configured.
+    pub fn with_hotset_peer(
+        self,
+        tree_id_hex: impl Into<String>,
+        data_root: impl Into<PathBuf>,
+        project: Option<&str>,
+    ) -> Self {
+        self.with_hotset_window_and_peer(tree_id_hex, data_root, HOTSET_RECORD_WINDOW, project)
+    }
+
+    /// Attach a self-learning hot-set recorder (`<data_root>/hotsets/<tree_id_hex>.bin`) with the
+    /// default learning window.
     pub fn with_hotset(
         self,
         tree_id_hex: impl Into<String>,
         data_root: impl Into<PathBuf>,
     ) -> Self {
-        self.with_hotset_window(tree_id_hex, data_root, HOTSET_RECORD_WINDOW)
+        self.with_hotset_window_and_peer(tree_id_hex, data_root, HOTSET_RECORD_WINDOW, None)
     }
 
     /// Attach a self-learning hot-set recorder with a custom recording window duration (useful for
     /// deterministic tests).
     pub fn with_hotset_window(
-        mut self,
+        self,
         tree_id_hex: impl Into<String>,
         data_root: impl Into<PathBuf>,
         window: Duration,
     ) -> Self {
-        let recorder = Arc::new(HotsetRecorder::with_window(tree_id_hex, data_root, window));
-        let weak: Weak<HotsetRecorder> = Arc::downgrade(&recorder);
-        self.rt.spawn(async move {
-            tokio::time::sleep(window).await;
-            if let Some(rec) = weak.upgrade() {
-                let _ = tokio::task::spawn_blocking(move || rec.flush()).await;
-            }
-        });
-        self.hotset = Some(recorder);
+        self.with_hotset_window_and_peer(tree_id_hex, data_root, window, None)
+    }
+
+    fn with_hotset_window_and_peer(
+        mut self,
+        tree_id_hex: impl Into<String>,
+        data_root: impl Into<PathBuf>,
+        window: Duration,
+        project: Option<&str>,
+    ) -> Self {
+        let mut recorder = HotsetRecorder::with_window(tree_id_hex, data_root, window);
+        if let (Some(peer), Some(proj)) = (
+            self.fetcher.peer_client(),
+            project.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            recorder.peer_sync = Some(HotsetPeerSync {
+                peer,
+                project: proj.to_string(),
+                rt: self.rt.clone(),
+            });
+        }
+        self.hotset = Some(Arc::new(recorder));
         self
     }
 
     /// Record a chunk index access in the attached hot-set recorder (if within the learning window).
     pub fn record_chunk_access(&self, chunk_idx: usize) {
         if let Some(ref rec) = self.hotset {
-            rec.record(chunk_idx);
+            if rec.record(chunk_idx) {
+                let weak: Weak<HotsetRecorder> = Arc::downgrade(rec);
+                let win = rec.window();
+                self.rt.spawn(async move {
+                    tokio::time::sleep(win).await;
+                    if let Some(r) = weak.upgrade() {
+                        let _ = tokio::task::spawn_blocking(move || r.flush()).await;
+                    }
+                });
+            }
         }
     }
 
@@ -813,15 +910,32 @@ impl ChunkedBlockDevice {
         // Complement / fall back to existing static Tier-0 + Tier-1 hot-data heuristics.
         let start = self.manifest.metadata_chunks.min(self.chunks.len());
         let end = self.manifest.hot_data_chunks.min(self.chunks.len());
+        let mut heuristic_ids: Vec<ObjectId> = Vec::new();
         if end > start {
             for idx in start..end {
                 if seen.insert(idx) {
-                    ordered_ids.push(self.chunks[idx]);
+                    heuristic_ids.push(self.chunks[idx]);
                 }
             }
         }
 
-        if ordered_ids.is_empty() {
+        let remote_hotset_fetch = if learned_indices.is_empty() {
+            self.hotset.as_ref().and_then(|rec| {
+                rec.peer_sync.as_ref().map(|sync| {
+                    (
+                        sync.peer.clone(),
+                        sync.project.clone(),
+                        hotset_action_key(&rec.tree_id_hex),
+                        rec.path(),
+                        self.chunks.clone(),
+                    )
+                })
+            })
+        } else {
+            None
+        };
+
+        if ordered_ids.is_empty() && heuristic_ids.is_empty() && remote_hotset_fetch.is_none() {
             return learned_indices;
         }
 
@@ -833,11 +947,69 @@ impl ChunkedBlockDevice {
         let stats = self.stats.clone();
         let nvme_tx = self.nvme_tx.clone();
         self.rt.spawn(async move {
+            let mut effective_learned = learned_count;
+            let mut all_ids = ordered_ids;
+            if let Some((peer, project, key, local_path, all_chunks)) = remote_hotset_fetch {
+                let fetched = tokio::task::spawn_blocking(move || {
+                    match peer.get_action_blocking(&project, &key) {
+                        Ok(Some((_oid, bytes))) => {
+                            if let Ok(indices) = decode_hotset_indices(&bytes) {
+                                let _ = save_hotset_indices(&local_path, &indices);
+                                return Some(indices);
+                            }
+                            None
+                        }
+                        _ => None,
+                    }
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(remote_indices) = fetched {
+                    let mut remote_oids = Vec::new();
+                    let mut remote_seen = HashSet::new();
+                    let lru_g = lru.lock().unwrap();
+                    for raw_idx in remote_indices {
+                        let idx = raw_idx as usize;
+                        if idx < all_chunks.len() && remote_seen.insert(idx) {
+                            let oid = all_chunks[idx];
+                            if lru_g.get(&oid).is_none() {
+                                remote_oids.push(oid);
+                            }
+                        }
+                    }
+                    drop(lru_g);
+                    if !remote_oids.is_empty() {
+                        stats
+                            .hotset_prefetched_chunks
+                            .fetch_add(remote_oids.len() as u64, Ordering::Relaxed);
+                        effective_learned = remote_oids.len();
+                        let remote_set: HashSet<ObjectId> = remote_oids.iter().copied().collect();
+                        all_ids = remote_oids;
+                        for oid in heuristic_ids {
+                            if !remote_set.contains(&oid) {
+                                all_ids.push(oid);
+                            }
+                        }
+                    } else {
+                        all_ids.extend(heuristic_ids);
+                    }
+                } else {
+                    all_ids.extend(heuristic_ids);
+                }
+            } else {
+                all_ids.extend(heuristic_ids);
+            }
+
+            if all_ids.is_empty() {
+                return;
+            }
+
             // 1. Warm learned hot-set chunks that already reside in local NVMe into RAM LRU.
-            if learned_count > 0 {
+            if effective_learned > 0 {
                 let local_warm: Vec<ObjectId> = {
                     let lru_g = lru.lock().unwrap();
-                    ordered_ids[..learned_count]
+                    all_ids[..effective_learned]
                         .iter()
                         .copied()
                         .filter(|oid| lru_g.get(oid).is_none() && pool.has_blob(oid))
@@ -860,7 +1032,7 @@ impl ChunkedBlockDevice {
             // 2. Fetch any remaining missing chunks (learned hot-set first, then heuristic tier)
             //    from remote peer / S3 in pipelined batches of 32.
             let sem = Arc::new(Semaphore::new(6));
-            for batch in ordered_ids.chunks(32) {
+            for batch in all_ids.chunks(32) {
                 let mut to_fetch = Vec::with_capacity(batch.len());
                 {
                     let lru_g = lru.lock().unwrap();

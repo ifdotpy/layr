@@ -1714,6 +1714,26 @@ cat "$src" >> "$out"
         assert_eq!(fs::read(&app_rlib).unwrap(), app_rlib_bytes);
         assert_eq!(RustcActionCache::stats(&repo.db).unwrap().remote_hits, 1);
 
+        // Cold ephemeral CI runner test: brand-new empty Repo (no local `rdm:` manifest AND no
+        // local `rc:` blob) MUST discover `rdm:` from remote and restore `app` with ZERO rustc run!
+        let cold_home = tmp_dir("rustc-cold-runner-home");
+        let cold_repo = layr_core::Repo::init(&cold_home, "demo-cold").unwrap();
+        fs::remove_file(&app_rlib).unwrap();
+        let cold_hit = RustcActionCache::exec_rustc_detailed_with_remote(
+            &cold_repo.pool,
+            &cold_repo.db,
+            &app_args,
+            Some(&remote),
+        )
+        .unwrap();
+        assert!(
+            matches!(cold_hit, ActionExecOutcome::Hit { .. }),
+            "cold runner with empty SQLite must hit remote rdm:+rc:, got {cold_hit:?}"
+        );
+        assert_eq!(fs::read(&app_rlib).unwrap(), app_rlib_bytes);
+        assert_eq!(RustcActionCache::stats(&cold_repo.db).unwrap().remote_hits, 1);
+        let _ = fs::remove_dir_all(&cold_home);
+
         // Rebuild upstream `dep` with different body -> `--extern` BLAKE3 changes -> `app` MUST Miss!
         write_file_all(&dep_rs, b"pub fn magic() -> u32 { 123 }\n");
         assert_eq!(RustcActionCache::exec_rustc(&repo.pool, &repo.db, &dep_args), 0);

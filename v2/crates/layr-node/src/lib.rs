@@ -995,4 +995,95 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn from_state_erofs_detection_state_dir_pruning_and_lazy_hotset_window() {
+        let dir = tmp_dir("v253-universal");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cfg = NodeDaemonConfig {
+            socket_path: dir.join("node.sock"),
+            data_root: dir.join("data"),
+            mount_root: dir.join("mounts"),
+            layr_home: dir.join("home"),
+            ..NodeDaemonConfig::default()
+        };
+        let state = DaemonState::new(cfg.clone(), rt.handle().clone()).unwrap();
+
+        // 1. EROFS tree -> `resolve_from_state_erofs_tree_id` returns `Some(tree_id)` for lazy NBD mount.
+        let src = dir.join("erofs-src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("bin.rlib"), vec![0xABu8; 4096]).unwrap();
+        let rep = build_erofs_tree_to_pool(
+            &src,
+            1_700_000_000,
+            1000,
+            1000,
+            64 * 1024,
+            None,
+            state.pool(),
+        )
+        .unwrap();
+        let resolved = state
+            .resolve_from_state_erofs_tree_id(&rep.tree_id.to_hex(), None, None)
+            .unwrap();
+        assert_eq!(resolved, Some(rep.tree_id));
+
+        // 2. Plain non-EROFS Tree -> returns `None` (falls back to `resolve_from_state_dir`).
+        let mut plain_tree = layr_objects::Tree::default();
+        let file_oid = state.pool().put_blob(b"hello").unwrap();
+        plain_tree.entries.insert(
+            "hello.txt".to_string(),
+            layr_objects::TreeEntry {
+                name: "hello.txt".to_string(),
+                kind: layr_objects::EntryKind::File,
+                mode: 0o644,
+                size: 5,
+                mtime: 0,
+                git_oid: None,
+                object_id: Some(file_oid),
+                symlink_target: None,
+            },
+        );
+        let plain_oid = state.pool().put_blob(&plain_tree.encode().unwrap()).unwrap();
+        let resolved_plain = state
+            .resolve_from_state_erofs_tree_id(&plain_oid.to_hex(), None, None)
+            .unwrap();
+        assert_eq!(resolved_plain, None);
+
+        // 3. `prune_old_state_dirs` keeps newest `max_keep` dirs and ignores `.tmp-*` staging dirs.
+        let states_root = dir.join("states-gc");
+        fs::create_dir_all(states_root.join(".tmp-staging")).unwrap();
+        for i in 0..5 {
+            fs::create_dir_all(states_root.join(format!("state-{i}"))).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        crate::daemon::prune_old_state_dirs(&states_root, 2);
+        assert!(states_root.join(".tmp-staging").is_dir());
+        let kept: Vec<String> = fs::read_dir(&states_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| !n.starts_with(".tmp-"))
+            .collect();
+        assert_eq!(kept.len(), 2);
+
+        // 4. Lazy hot-set window does NOT expire during idle pre-build setup before first access.
+        let encoded = crate::block_store::encode_hotset_indices(&[7, 2, 7, 9]);
+        assert_eq!(
+            crate::block_store::decode_hotset_indices(&encoded).unwrap(),
+            vec![7, 2, 9]
+        );
+        let rec = Arc::new(HotsetRecorder::with_window(
+            "lazy-tree",
+            dir.join("data"),
+            std::time::Duration::from_millis(40),
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(70));
+        assert!(rec.is_recording(), "window must stay open until first chunk access");
+        rec.record(42);
+        rec.record(99);
+        assert_eq!(rec.recorded_indices(), vec![42, 99]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

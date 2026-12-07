@@ -1,29 +1,50 @@
 name: Setup Layr
-description: Install Layr v2.3+ (layr-cc/layr-rustc) and mount CoW or stream-warmed build caches.
+description: Universal Layr v2.5+ CI action — install/reuse binary, CoW EROFS mount/unmount, cross-pod build-once freeze, crash-freeze, and warm-cache save.
 author: Layr
 branding:
   icon: layers
   color: blue
 
 inputs:
+  mode:
+    description: Operation mode (`mount`, `freeze`, `unmount`, `debug-freeze`, `save`, or `install`).
+    default: mount
   version:
-    description: Layr release tag (e.g. v2.5.0) or "latest".
+    description: Layr release tag (e.g. v2.5.3) or "latest".
     default: latest
+  prefer-preinstalled:
+    description: Reuse `layr` already on PATH when it matches `version` (avoids GitHub downloads on custom runners).
+    default: "true"
   project:
     description: Layr project name exported as LAYR_PROJECT.
     default: ${{ github.event.repository.name }}
+  layr-home:
+    description: Path to LAYR_HOME (defaults to $RUNNER_TEMP/layr-home or $HOME/.layr).
+    default: ""
+  workspace:
+    description: Workspace directory to mount or snapshot.
+    default: ${{ github.workspace }}
   remote:
-    description: Optional Layr peer or S3 remote URL.
+    description: Optional Layr peer (`peer://...`) or S3 (`s3://...`) remote URL.
+    default: ""
+  s3:
+    description: Optional S3 cold-tier fallback / backup URL (`s3://bucket/prefix`).
+    default: ""
+  peer-config:
+    description: Optional readable path to a Layr peer config.toml (installed 0600 into LAYR_HOME).
     default: ""
   mount:
-    description: Comma-separated cache names to mount or warm (e.g. target-erofs).
+    description: Comma-separated cache names to mount or warm (e.g. target-erofs, node_modules-erofs).
+    default: ""
+  target-path:
+    description: Optional workspace-relative target path (e.g. target or node_modules) for single-cache mount/save.
     default: ""
   from-state:
     description: Optional frozen PR state_id for cross-pod build-once mounts.
     default: ""
   enable-cc:
     description: Install layr-cc symlink and export CC/CXX wrappers.
-    default: "true"
+    default: "false"
   enable-rustc:
     description: Install layr-rustc symlink and export RUSTC_WRAPPER=layr-rustc.
     default: "false"
@@ -32,7 +53,22 @@ inputs:
     default: /run/layr/api.sock
   pod-id:
     description: Unique pod/job identifier for node daemon CoW mounts.
-    default: ${{ github.run_id }}-${{ github.job }}
+    default: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+  peer-push-retries:
+    description: Retry count for pushing saved caches to the peer server (mode=save).
+    default: "3"
+  keep-cache-entries:
+    description: Number of cache entries retained on S3 during save (mode=save).
+    default: "1"
+  command:
+    description: Failing command label for mode=debug-freeze.
+    default: ""
+  exit-code:
+    description: Exit code recorded by mode=debug-freeze.
+    default: "1"
+  notes:
+    description: Optional note attached to mode=debug-freeze crash snapshot.
+    default: ""
 
 outputs:
   version:
@@ -42,81 +78,254 @@ outputs:
     description: Absolute path to the installed layr binary.
     value: ${{ steps.install.outputs.layr-bin }}
   state-id:
-    description: Mounted or frozen state_id (when node mount is used).
-    value: ${{ steps.mount.outputs.state-id }}
+    description: Mounted, frozen, or crash snapshot state_id.
+    value: ${{ steps.run.outputs.state-id }}
+  pod-id:
+    description: Effective pod_id used with layr-node-daemon.
+    value: ${{ steps.run.outputs.pod-id }}
+  use-layr:
+    description: '"true" when Layr successfully mounted or warmed a cache.'
+    value: ${{ steps.run.outputs.use-layr }}
+  cache-backend:
+    description: Backend used (node-erofs, peer, s3, s3-fallback, or none).
+    value: ${{ steps.run.outputs.cache-backend }}
+  restore-seconds:
+    description: Wall-clock seconds spent in mount/warm.
+    value: ${{ steps.run.outputs.restore-seconds }}
 
 runs:
   using: composite
   steps:
     - id: install
-      name: Install and verify Layr
+      name: Install or reuse Layr
       shell: bash
       env:
         INPUT_VERSION: ${{ inputs.version }}
+        INPUT_PREFER_PREINSTALLED: ${{ inputs.prefer-preinstalled }}
         INPUT_PROJECT: ${{ inputs.project }}
+        INPUT_LAYR_HOME: ${{ inputs.layr-home }}
+        INPUT_PEER_CONFIG: ${{ inputs.peer-config }}
         INPUT_ENABLE_CC: ${{ inputs.enable-cc }}
         INPUT_ENABLE_RUSTC: ${{ inputs.enable-rustc }}
       run: |
         set -euo pipefail
-        case "$(uname -s)-$(uname -m)" in
-          Linux-x86_64)                TARGET="linux-x86_64" ;;
-          Linux-aarch64|Linux-arm64)   TARGET="linux-aarch64" ;;
-          Darwin-arm64|Darwin-aarch64) TARGET="darwin-aarch64" ;;
-          *) echo "::error::Unsupported platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
-        esac
-        if [ "${INPUT_VERSION}" = "latest" ]; then
-          TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/ifdotpy/layr/releases/latest | awk -F/ '{print $NF}')"
-        else
-          TAG="v${INPUT_VERSION#v}"
+        LAYR_HOME_DIR="${INPUT_LAYR_HOME:-${LAYR_HOME:-${RUNNER_TEMP:-$HOME}/layr-home}}"
+        mkdir -p "${LAYR_HOME_DIR}"
+        PEER_CFG="${INPUT_PEER_CONFIG:-${LAYR_CI_PEER_CONFIG:-}}"
+        if [ -n "${PEER_CFG}" ] && [ -r "${PEER_CFG}" ]; then
+          install -m 0600 "${PEER_CFG}" "${LAYR_HOME_DIR}/config.toml"
         fi
-        BASE="https://github.com/ifdotpy/layr/releases/download/${TAG}"
-        ASSET="layr-${TAG}-${TARGET}.tar.gz"
-        TMP="$(mktemp -d)"; trap 'rm -rf "${TMP}"' EXIT
-        curl -fsSL "${BASE}/${ASSET}" -o "${TMP}/${ASSET}"
-        curl -fsSL "${BASE}/${ASSET}.sha256" -o "${TMP}/${ASSET}.sha256"
-        EXPECTED="$(awk '{print $1}' "${TMP}/${ASSET}.sha256")"
-        ACTUAL="$( (sha256sum "${TMP}/${ASSET}" 2>/dev/null || shasum -a 256 "${TMP}/${ASSET}") | awk '{print $1}' )"
-        if [ "${ACTUAL}" != "${EXPECTED}" ]; then echo "::error::SHA-256 mismatch for ${ASSET}" >&2; exit 1; fi
-        BIN_DIR="${RUNNER_TOOL_CACHE:-$HOME/.local}/layr/${TAG}/bin"
-        mkdir -p "${BIN_DIR}" "${TMP}/extract"
-        tar -xzf "${TMP}/${ASSET}" -C "${TMP}/extract"
-        install -m 0755 "$(find "${TMP}/extract" -type f -name layr | head -n1)" "${BIN_DIR}/layr"
-        ln -sf layr "${BIN_DIR}/layr-cc"
-        ln -sf layr "${BIN_DIR}/layr-rustc"
-        echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+
+        WANT_VER="${INPUT_VERSION#v}"
+        LAYR_BIN=""
+        RESOLVED_TAG=""
+        if [ "${INPUT_PREFER_PREINSTALLED}" = "true" ] && PRE="$(command -v layr 2>/dev/null)" && [ -x "${PRE}" ]; then
+          VER_OUT="$("${PRE}" --version 2>/dev/null || true)"
+          if [ "${INPUT_VERSION}" = "latest" ] || printf '%s' "${VER_OUT}" | grep -Fq "layr ${WANT_VER}"; then
+            LAYR_BIN="${PRE}"
+            RESOLVED_TAG="v$(printf '%s' "${VER_OUT}" | awk '{print $2}')"
+            echo "layr: reusing preinstalled ${LAYR_BIN} (${VER_OUT})"
+          fi
+        fi
+
+        if [ -z "${LAYR_BIN}" ]; then
+          case "$(uname -s)-$(uname -m)" in
+            Linux-x86_64)                TARGET="linux-x86_64" ;;
+            Linux-aarch64|Linux-arm64)   TARGET="linux-aarch64" ;;
+            Darwin-arm64|Darwin-aarch64) TARGET="darwin-aarch64" ;;
+            *) echo "::error::Unsupported platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
+          esac
+          if [ "${INPUT_VERSION}" = "latest" ]; then
+            RESOLVED_TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/ifdotpy/layr/releases/latest | awk -F/ '{print $NF}')"
+          else
+            RESOLVED_TAG="v${WANT_VER}"
+          fi
+          BASE="https://github.com/ifdotpy/layr/releases/download/${RESOLVED_TAG}"
+          ASSET="layr-${RESOLVED_TAG}-${TARGET}.tar.gz"
+          TMP="$(mktemp -d)"; trap 'rm -rf "${TMP}"' EXIT
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 "${BASE}/${ASSET}" -o "${TMP}/${ASSET}"
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 "${BASE}/${ASSET}.sha256" -o "${TMP}/${ASSET}.sha256"
+          EXPECTED="$(awk '{print $1}' "${TMP}/${ASSET}.sha256")"
+          ACTUAL="$( (sha256sum "${TMP}/${ASSET}" 2>/dev/null || shasum -a 256 "${TMP}/${ASSET}") | awk '{print $1}' )"
+          if [ "${ACTUAL}" != "${EXPECTED}" ]; then echo "::error::SHA-256 mismatch for ${ASSET}" >&2; exit 1; fi
+          BIN_DIR="${RUNNER_TOOL_CACHE:-$HOME/.local}/layr/${RESOLVED_TAG}/bin"
+          mkdir -p "${BIN_DIR}" "${TMP}/extract"
+          tar -xzf "${TMP}/${ASSET}" -C "${TMP}/extract"
+          install -m 0755 "$(find "${TMP}/extract" -type f -name layr | head -n1)" "${BIN_DIR}/layr"
+          ln -sf layr "${BIN_DIR}/layr-cc"
+          ln -sf layr "${BIN_DIR}/layr-rustc"
+          echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+          LAYR_BIN="${BIN_DIR}/layr"
+        fi
+
         {
-          echo "LAYR_HOME=${LAYR_HOME:-$HOME/.layr}"
+          echo "LAYR_HOME=${LAYR_HOME_DIR}"
           echo "LAYR_PROJECT=${INPUT_PROJECT}"
           if [ "${INPUT_ENABLE_CC}" = "true" ]; then echo "CC=layr-cc ${CC:-cc}"; echo "CXX=layr-cc ${CXX:-c++}"; fi
           if [ "${INPUT_ENABLE_RUSTC}" = "true" ]; then echo "RUSTC_WRAPPER=layr-rustc"; fi
         } >> "${GITHUB_ENV}"
-        printf 'version=%s\nlayr-bin=%s\n' "${TAG}" "${BIN_DIR}/layr" >> "${GITHUB_OUTPUT}"
+        printf 'version=%s\nlayr-bin=%s\n' "${RESOLVED_TAG}" "${LAYR_BIN}" >> "${GITHUB_OUTPUT}"
 
-    - id: mount
-      name: Mount or warm Layr build caches
-      if: inputs.mount != ''
+    - id: run
+      name: Execute Layr CI operation
+      if: inputs.mode != 'install'
       shell: bash
       env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_PROJECT: ${{ inputs.project }}
+        INPUT_WORKSPACE: ${{ inputs.workspace }}
         INPUT_MOUNT: ${{ inputs.mount }}
+        INPUT_TARGET_PATH: ${{ inputs.target-path }}
         INPUT_REMOTE: ${{ inputs.remote }}
+        INPUT_S3: ${{ inputs.s3 }}
         INPUT_FROM_STATE: ${{ inputs.from-state }}
         INPUT_NODE_SOCKET: ${{ inputs.node-socket }}
         INPUT_POD_ID: ${{ inputs.pod-id }}
+        INPUT_PEER_PUSH_RETRIES: ${{ inputs.peer-push-retries }}
+        INPUT_KEEP_CACHE_ENTRIES: ${{ inputs.keep-cache-entries }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_EXIT_CODE: ${{ inputs.exit-code }}
+        INPUT_NOTES: ${{ inputs.notes }}
       run: |
         set -euo pipefail
+        LAYR_BIN="${{ steps.install.outputs.layr-bin }}"
+        POD_ID="${INPUT_POD_ID}"
         STATE_ID="${INPUT_FROM_STATE}"
-        IFS=',' read -ra CACHES <<< "${INPUT_MOUNT}"
-        for RAW in "${CACHES[@]}"; do
-          CACHE="$(echo "${RAW}" | xargs)"
-          if [ -z "${CACHE}" ]; then continue; fi
-          if [ -S "${INPUT_NODE_SOCKET}" ]; then
-            ARGS=(fork --socket "${INPUT_NODE_SOCKET}" --pod-id "${INPUT_POD_ID}" --cache-name "${CACHE}" --workspace "${GITHUB_WORKSPACE}")
-            if [ -n "${INPUT_FROM_STATE}" ]; then ARGS+=(--from-state "${INPUT_FROM_STATE}"); fi
-            if [[ "${INPUT_REMOTE}" == s3://* ]]; then ARGS+=(--s3 "${INPUT_REMOTE}"); elif [ -n "${INPUT_REMOTE}" ]; then ARGS+=(--remote "${INPUT_REMOTE}"); fi
-            OUT="$(layr "${ARGS[@]}")"; echo "${OUT}"
-            if [ -z "${STATE_ID}" ]; then STATE_ID="$(echo "${OUT}" | sed -nE 's/.*(state_id|tree)=([0-9a-fA-F]+).*/\2/p' | head -n1)"; fi
-          elif [ -n "${INPUT_REMOTE}" ]; then
-            layr cache fetch-warm "${CACHE}" --remote "${INPUT_REMOTE}" --workspace "${GITHUB_WORKSPACE}"
+        USE_LAYR="false"
+        BACKEND="none"
+        T0="$(date +%s)"
+
+        peer_ok() {
+          local url="$1"
+          [ -n "${url}" ] || return 1
+          [[ "${url}" == peer://* || "${url}" == layr://* || "${url}" == http://* || "${url}" == https://* ]] || return 1
+          local http_url="${url%/}"
+          http_url="${http_url/#peer:\/\//http://}"
+          http_url="${http_url/#layr:\/\//http://}"
+          curl -fsS --connect-timeout 1 --max-time 2 "${http_url}/v2/health" >/dev/null 2>&1
+        }
+
+        PEER_URL=""
+        S3_URL="${INPUT_S3}"
+        if [[ "${INPUT_REMOTE}" == s3://* ]]; then
+          S3_URL="${S3_URL:-${INPUT_REMOTE}}"
+        elif [ -n "${INPUT_REMOTE}" ]; then
+          if peer_ok "${INPUT_REMOTE}"; then
+            PEER_URL="${INPUT_REMOTE}"
+          else
+            echo "layr: peer ${INPUT_REMOTE} unreachable; falling back to S3 if configured" >&2
           fi
-        done
-        echo "state-id=${STATE_ID}" >> "${GITHUB_OUTPUT}"
+        fi
+
+        case "${INPUT_MODE}" in
+          mount)
+            if [ -n "${INPUT_MOUNT}" ]; then
+              IFS=',' read -ra CACHES <<< "${INPUT_MOUNT}"
+              for RAW in "${CACHES[@]}"; do
+                CACHE="$(echo "${RAW}" | xargs)"
+                [ -n "${CACHE}" ] || continue
+                if [ -S "${INPUT_NODE_SOCKET}" ]; then
+                  ARGS=(-p "${INPUT_PROJECT}" fork --socket "${INPUT_NODE_SOCKET}" --pod-id "${POD_ID}" --cache-name "${CACHE}" --workspace "${INPUT_WORKSPACE}")
+                  if [ -n "${INPUT_TARGET_PATH}" ]; then ARGS+=(--target-path "${INPUT_TARGET_PATH}"); fi
+                  if [ -n "${INPUT_FROM_STATE}" ]; then ARGS+=(--from-state "${INPUT_FROM_STATE}"); fi
+                  if [ -n "${PEER_URL}" ]; then ARGS+=(--remote "${PEER_URL}"); fi
+                  if [ -n "${S3_URL}" ]; then ARGS+=(--s3 "${S3_URL}"); fi
+                  if OUT="$("${LAYR_BIN}" "${ARGS[@]}" 2>&1)"; then
+                    echo "${OUT}"
+                    USE_LAYR="true"
+                    BACKEND="node-erofs"
+                    if [ -z "${STATE_ID}" ]; then
+                      STATE_ID="$(echo "${OUT}" | sed -nE 's/.*(state_id|tree)=([0-9a-fA-F]+).*/\2/p' | head -n1 || true)"
+                    fi
+                    continue
+                  else
+                    echo "layr: node-erofs mount failed (${OUT}); trying stream warm fallback" >&2
+                  fi
+                fi
+                FALLBACK_CACHE="${CACHE%-erofs}"
+                if [ -n "${PEER_URL}" ]; then
+                  if OUT="$("${LAYR_BIN}" -p "${INPUT_PROJECT}" cache fetch-warm "${FALLBACK_CACHE}" --remote "${PEER_URL}" --workspace "${INPUT_WORKSPACE}" 2>&1)"; then
+                    echo "${OUT}"
+                    if printf '%s\n' "${OUT}" | grep -Fq "warm_hit=true"; then USE_LAYR="true"; BACKEND="peer"; continue; fi
+                  fi
+                fi
+                if [ -n "${S3_URL}" ]; then
+                  if OUT="$("${LAYR_BIN}" -p "${INPUT_PROJECT}" cache fetch-warm "${FALLBACK_CACHE}" --remote "${S3_URL}" --workspace "${INPUT_WORKSPACE}" 2>&1)"; then
+                    echo "${OUT}"
+                    if printf '%s\n' "${OUT}" | grep -Fq "warm_hit=true"; then USE_LAYR="true"; BACKEND="s3"; fi
+                  fi
+                fi
+              done
+            fi
+            ;;
+
+          freeze)
+            if [ -S "${INPUT_NODE_SOCKET}" ]; then
+              ARGS=(-p "${INPUT_PROJECT}" node freeze --socket "${INPUT_NODE_SOCKET}" --pod-id "${POD_ID}" --push)
+              if [ -n "${PEER_URL}" ]; then ARGS+=(--remote "${PEER_URL}"); fi
+              OUT="$("${LAYR_BIN}" "${ARGS[@]}")"
+              echo "${OUT}"
+              STATE_ID="$(echo "${OUT}" | sed -nE 's/.*state_id=([0-9a-fA-F]+).*/\1/p' | head -n1 || true)"
+              USE_LAYR="true"
+              BACKEND="node-erofs"
+            fi
+            ;;
+
+          unmount)
+            if [ -S "${INPUT_NODE_SOCKET}" ]; then
+              "${LAYR_BIN}" -p "${INPUT_PROJECT}" node unmount --socket "${INPUT_NODE_SOCKET}" --pod-id "${POD_ID}" || true
+            fi
+            ;;
+
+          debug-freeze)
+            ARGS=(-p "${INPUT_PROJECT}" debug freeze --socket "${INPUT_NODE_SOCKET}" --workspace "${INPUT_WORKSPACE}" --exit-code "${INPUT_EXIT_CODE}")
+            if [ -S "${INPUT_NODE_SOCKET}" ]; then ARGS+=(--pod-id "${POD_ID}"); fi
+            if [ -n "${INPUT_COMMAND}" ]; then ARGS+=(--command "${INPUT_COMMAND}"); fi
+            if [ -n "${INPUT_NOTES}" ]; then ARGS+=(--notes "${INPUT_NOTES}"); fi
+            DEBUG_REMOTE="${S3_URL:-${PEER_URL}}"
+            if [ -n "${DEBUG_REMOTE}" ]; then ARGS+=(--remote "${DEBUG_REMOTE}"); fi
+            OUT="$("${LAYR_BIN}" "${ARGS[@]}")"
+            echo "${OUT}"
+            STATE_ID="$(echo "${OUT}" | sed -nE 's/.*state_id=([0-9a-fA-F]+).*/\1/p' | head -n1 || true)"
+            USE_LAYR="true"
+            ;;
+
+          save)
+            ARTIFACT="${INPUT_TARGET_PATH:-target}"
+            if [ ! -d "${LAYR_HOME}/projects/${INPUT_PROJECT}" ]; then
+              "${LAYR_BIN}" new "${INPUT_PROJECT}" --from-git "${INPUT_WORKSPACE}"
+            fi
+            "${LAYR_BIN}" -p "${INPUT_PROJECT}" snap --artifact "${ARTIFACT}" --format erofs --workspace "${INPUT_WORKSPACE}"
+            if [ -n "${PEER_URL}" ]; then
+              "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote list 2>/dev/null | grep -Eq '^peer[[:space:]]' || \
+                "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote add peer "${PEER_URL}" --caches auto
+              attempt=1
+              while [ "${attempt}" -le "${INPUT_PEER_PUSH_RETRIES}" ]; do
+                if "${LAYR_BIN}" -p "${INPUT_PROJECT}" push peer --caches; then break; fi
+                if [ "${attempt}" -lt "${INPUT_PEER_PUSH_RETRIES}" ]; then sleep $((attempt * 2)); fi
+                attempt=$((attempt + 1))
+              done
+            fi
+            if [ -n "${S3_URL}" ]; then
+              "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote list 2>/dev/null | grep -Eq '^s3[[:space:]]' || \
+                "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote add s3 "${S3_URL}" --caches auto
+              "${LAYR_BIN}" -p "${INPUT_PROJECT}" push s3 --caches --keep-cache-entries "${INPUT_KEEP_CACHE_ENTRIES}"
+            fi
+            USE_LAYR="true"
+            BACKEND="save"
+            ;;
+
+          *)
+            echo "::error::Unknown Layr action mode: ${INPUT_MODE}" >&2
+            exit 1
+            ;;
+        esac
+
+        RESTORE_S=$(( $(date +%s) - T0 ))
+        {
+          echo "state-id=${STATE_ID}"
+          echo "pod-id=${POD_ID}"
+          echo "use-layr=${USE_LAYR}"
+          echo "cache-backend=${BACKEND}"
+          echo "restore-seconds=${RESTORE_S}"
+        } >> "${GITHUB_OUTPUT}"

@@ -161,6 +161,18 @@ struct RustcDirectManifest {
     entries: Vec<RustcDirectEntry>,
 }
 
+/// Persisted bundle + Direct Mode manifest returned by [`RustcActionCache::store_prepared_with_manifest`]
+/// for write-through replication to remote Layr peers.
+#[derive(Clone, Debug)]
+pub struct StoredRustcArtifacts {
+    pub action_key: String,
+    pub action_oid: ObjectId,
+    pub action_payload: Vec<u8>,
+    pub direct_key: String,
+    pub manifest_oid: ObjectId,
+    pub manifest_payload: Vec<u8>,
+}
+
 /// Content-addressed Rust compiler action cache backed by `ObjectPool` + `meta.sqlite`
 /// `action_cache` (`rc:` output bundles and `rdm:` Direct Mode dep-info manifests).
 pub struct RustcActionCache;
@@ -279,12 +291,23 @@ impl RustcActionCache {
     /// Phase 2 (daemon-safe): after a successful `rustc` miss, parse the emitted `.d` dep-info
     /// file, bundle all crate output files (`LRC1`) into `ObjectPool` + `action_cache`
     /// (`rc:<action_key>`), and store/update the `RustcDirectManifest` (`rdm:<direct_key>`).
-    /// Returns `Some((action_key, object_id, payload))` for optional remote peer write-through.
+    /// Returns `Some((action_key, object_id, payload))` for backward compatibility.
     pub fn store_prepared(
         pool: &ObjectPool,
         db: &ProjectDb,
         prepared: &PreparedRustcMiss,
     ) -> Result<Option<(String, ObjectId, Vec<u8>)>> {
+        Ok(Self::store_prepared_with_manifest(pool, db, prepared)?
+            .map(|a| (a.action_key, a.action_oid, a.action_payload)))
+    }
+
+    /// Phase 2 (daemon-safe) returning both the `rc:<action_key>` output bundle and the updated
+    /// `rdm:<direct_key>` Direct Mode manifest so remote peers can serve cold ephemeral runners.
+    pub fn store_prepared_with_manifest(
+        pool: &ObjectPool,
+        db: &ProjectDb,
+        prepared: &PreparedRustcMiss,
+    ) -> Result<Option<StoredRustcArtifacts>> {
         let _ = bump_counter(db, CounterKind::Miss);
 
         let abs_base = resolve_under(&prepared.cwd, &prepared.output_base_dir);
@@ -337,9 +360,17 @@ impl RustcActionCache {
         let oid = pool.put_blob(&payload)?;
         upsert_action_row(db, &action_key, &oid, payload.len() as i64)?;
 
-        store_direct_manifest(pool, db, &prepared.direct_key, &action_key, deps)?;
+        let (manifest_oid, manifest_payload) =
+            store_direct_manifest(pool, db, &prepared.direct_key, &action_key, deps)?;
 
-        Ok(Some((action_key, oid, payload)))
+        Ok(Some(StoredRustcArtifacts {
+            action_key,
+            action_oid: oid,
+            action_payload: payload,
+            direct_key: prepared.direct_key.clone(),
+            manifest_oid,
+            manifest_payload,
+        }))
     }
 
     /// Record a remote write-through error in persisted counters (used by async daemon uploader).
@@ -379,16 +410,32 @@ impl RustcActionCache {
                         exit_code,
                     });
                 }
-                match Self::store_prepared(pool, db, &prepared)? {
-                    Some((key, oid, payload)) => {
+                match Self::store_prepared_with_manifest(pool, db, &prepared)? {
+                    Some(stored) => {
                         if let Some(rem) = remote {
-                            if !rem.put_action(&key, &oid, &payload) {
+                            // Replicate output bundle first, then Direct Mode manifest so readers
+                            // fetching `rdm:` always find the referenced `rc:` bundle on the peer.
+                            let bundle_ok = rem.put_action(
+                                &stored.action_key,
+                                &stored.action_oid,
+                                &stored.action_payload,
+                            );
+                            let manifest_ok = if bundle_ok {
+                                rem.put_action(
+                                    &stored.direct_key,
+                                    &stored.manifest_oid,
+                                    &stored.manifest_payload,
+                                )
+                            } else {
+                                false
+                            };
+                            if !bundle_ok || !manifest_ok {
                                 Self::record_remote_error(db);
                             }
                         }
                         Ok(ActionExecOutcome::Miss {
-                            key,
-                            object_id: oid,
+                            key: stored.action_key,
+                            object_id: stored.action_oid,
                             exit_code: 0,
                         })
                     }
@@ -1203,7 +1250,7 @@ fn store_direct_manifest(
     direct_key: &str,
     action_key: &str,
     deps: Vec<(String, String)>,
-) -> Result<()> {
+) -> Result<(ObjectId, Vec<u8>)> {
     let mut manifest = lookup_action_oid(db, direct_key)?
         .and_then(|oid| pool.get_blob(&oid).ok())
         .and_then(|raw| serde_json::from_slice::<RustcDirectManifest>(&raw).ok())
@@ -1222,29 +1269,17 @@ fn store_direct_manifest(
     let bytes = serde_json::to_vec(&manifest)?;
     let oid = pool.put_blob(&bytes)?;
     upsert_action_row(db, direct_key, &oid, bytes.len() as i64)?;
-    Ok(())
+    Ok((oid, bytes))
 }
 
-fn try_direct_mode_hit(
+fn try_match_manifest(
     pool: &ObjectPool,
     db: &ProjectDb,
-    parsed: &ParsedRustc,
+    abs_base: &Path,
     direct_key: &str,
-    ctx: &RustcExecCtx,
+    manifest: &RustcDirectManifest,
     remote: Option<&dyn ActionCacheRemote>,
 ) -> Result<Option<(String, ObjectId)>> {
-    let Some(manifest_oid) = lookup_action_oid(db, direct_key)? else {
-        return Ok(None);
-    };
-    let Ok(manifest_raw) = pool.get_blob(&manifest_oid) else {
-        return Ok(None);
-    };
-    let Ok(manifest) = serde_json::from_slice::<RustcDirectManifest>(&manifest_raw) else {
-        return Ok(None);
-    };
-
-    let abs_base = resolve_under(&ctx.cwd, &parsed.output_base_dir);
-
     for entry in &manifest.entries {
         let mut all_match = true;
         for (dep_path, expected_hex) in &entry.deps {
@@ -1266,7 +1301,7 @@ fn try_direct_mode_hit(
         if let Some(oid) = lookup_action_oid(db, &key)? {
             if let Ok(raw) = pool.get_blob(&oid) {
                 if let Ok(files) = decode_bundle(&raw) {
-                    restore_bundle_atomic(&abs_base, &files)?;
+                    restore_bundle_atomic(abs_base, &files)?;
                     let now = now_unix();
                     let _ = db.write(|tx| {
                         tx.execute(
@@ -1287,7 +1322,7 @@ fn try_direct_mode_hit(
                     if let Ok(files) = decode_bundle(&raw) {
                         if let Ok(stored_oid) = pool.put_blob(&raw) {
                             if stored_oid == expected_oid {
-                                restore_bundle_atomic(&abs_base, &files)?;
+                                restore_bundle_atomic(abs_base, &files)?;
                                 upsert_action_row(db, &key, &stored_oid, raw.len() as i64)?;
                                 let now = now_unix();
                                 let _ = db.write(|tx| {
@@ -1313,6 +1348,67 @@ fn try_direct_mode_hit(
 
         // Exact dep set matched this entry, so no other entry can match.
         break;
+    }
+    Ok(None)
+}
+
+fn try_direct_mode_hit(
+    pool: &ObjectPool,
+    db: &ProjectDb,
+    parsed: &ParsedRustc,
+    direct_key: &str,
+    ctx: &RustcExecCtx,
+    remote: Option<&dyn ActionCacheRemote>,
+) -> Result<Option<(String, ObjectId)>> {
+    let abs_base = resolve_under(&ctx.cwd, &parsed.output_base_dir);
+
+    let local_oid = lookup_action_oid(db, direct_key)?;
+    if let Some(manifest_oid) = local_oid {
+        if let Ok(manifest_raw) = pool.get_blob(&manifest_oid) {
+            if let Ok(manifest) = serde_json::from_slice::<RustcDirectManifest>(&manifest_raw) {
+                if let Some(hit) =
+                    try_match_manifest(pool, db, &abs_base, direct_key, &manifest, remote)?
+                {
+                    return Ok(Some(hit));
+                }
+            }
+        }
+    }
+
+    // Read-through remote Direct Mode manifest (`rdm:<direct_key>`) so cold ephemeral CI runners
+    // can discover and fetch compiled `rc:<action_key>` bundles pushed by sibling pods.
+    if let Some(rem) = remote {
+        match rem.get_action(direct_key) {
+            RemoteActionGet::Hit(expected_oid, raw) => {
+                if local_oid != Some(expected_oid) {
+                    if let Ok(manifest) = serde_json::from_slice::<RustcDirectManifest>(&raw) {
+                        if let Ok(stored_oid) = pool.put_blob(&raw) {
+                            if stored_oid == expected_oid {
+                                let _ = upsert_action_row(
+                                    db,
+                                    direct_key,
+                                    &stored_oid,
+                                    raw.len() as i64,
+                                );
+                                return try_match_manifest(
+                                    pool,
+                                    db,
+                                    &abs_base,
+                                    direct_key,
+                                    &manifest,
+                                    remote,
+                                );
+                            }
+                        }
+                    }
+                    let _ = bump_counter(db, CounterKind::RemoteError);
+                }
+            }
+            RemoteActionGet::Error => {
+                let _ = bump_counter(db, CounterKind::RemoteError);
+            }
+            RemoteActionGet::Miss => {}
+        }
     }
 
     Ok(None)

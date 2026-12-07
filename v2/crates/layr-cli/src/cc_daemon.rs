@@ -297,8 +297,12 @@ mod imp {
                         };
                     }
                 };
-                match RustcActionCache::store_prepared(&entry.repo.pool, &entry.repo.db, &prepared) {
-                    Ok(Some((key, oid, payload))) => {
+                match RustcActionCache::store_prepared_with_manifest(
+                    &entry.repo.pool,
+                    &entry.repo.db,
+                    &prepared,
+                ) {
+                    Ok(Some(stored)) => {
                         let degraded = if local_only {
                             None
                         } else {
@@ -308,7 +312,21 @@ mod imp {
                             if let Some(rem) = entry.remote.clone() {
                                 let entry_bg = entry.clone();
                                 tokio::task::spawn_blocking(move || {
-                                    if !rem.put_action(&key, &oid, &payload) {
+                                    let bundle_ok = rem.put_action(
+                                        &stored.action_key,
+                                        &stored.action_oid,
+                                        &stored.action_payload,
+                                    );
+                                    let manifest_ok = if bundle_ok {
+                                        rem.put_action(
+                                            &stored.direct_key,
+                                            &stored.manifest_oid,
+                                            &stored.manifest_payload,
+                                        )
+                                    } else {
+                                        false
+                                    };
+                                    if !bundle_ok || !manifest_ok {
                                         RustcActionCache::record_remote_error(&entry_bg.repo.db);
                                     }
                                 });

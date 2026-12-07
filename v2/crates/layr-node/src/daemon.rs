@@ -30,7 +30,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::net::{TcpListener, UnixListener};
@@ -242,6 +242,7 @@ struct SharedRoMount {
     mount_point: PathBuf,
     manifest: BlockImageManifest,
     device: Arc<ChunkedBlockDevice>,
+    last_used_seq: AtomicU64,
     _block_dev: AttachedBlockDevice,
 }
 
@@ -250,11 +251,14 @@ struct PodMount {
     upper_path: Option<PathBuf>,
     pod_dir: PathBuf,
     devices: Vec<Arc<ChunkedBlockDevice>>,
+    ro_keys: Vec<String>,
     is_cow: bool,
     _cow_dev: Option<AttachedBlockDevice>,
 }
 
 const META_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_IDLE_RO_MOUNTS: usize = 8;
+const MAX_CACHED_STATE_DIRS: usize = 16;
 
 pub struct DaemonState {
     cfg: NodeDaemonConfig,
@@ -264,6 +268,7 @@ pub struct DaemonState {
     shared_lru: Arc<Mutex<ChunkLru>>,
     ro_mount_lock: Mutex<()>,
     state_materialize_lock: Mutex<()>,
+    ro_use_seq: AtomicU64,
     ro_mounts: Mutex<HashMap<String, Arc<SharedRoMount>>>,
     pod_mounts: Mutex<HashMap<String, PodMount>>,
     meta_cache: Mutex<HashMap<String, (Instant, layr_net::ProjectMetaSnapshot)>>,
@@ -286,6 +291,7 @@ impl DaemonState {
             shared_lru,
             ro_mount_lock: Mutex::new(()),
             state_materialize_lock: Mutex::new(()),
+            ro_use_seq: AtomicU64::new(1),
             ro_mounts: Mutex::new(HashMap::new()),
             pod_mounts: Mutex::new(HashMap::new()),
             meta_cache: Mutex::new(HashMap::new()),
@@ -416,6 +422,7 @@ impl DaemonState {
         tree_id: ObjectId,
         peer_url: Option<&str>,
         s3_url: Option<&str>,
+        project: Option<&str>,
     ) -> Result<(BlockImageManifest, Arc<ChunkedBlockDevice>, usize)> {
         let fetcher = RemoteChunkFetcher::from_urls(&self.cfg.layr_home, peer_url, s3_url)?;
 
@@ -454,7 +461,7 @@ impl DaemonState {
                 self.shared_lru.clone(),
                 self.stats.clone(),
             )
-            .with_hotset(tree_id.to_hex(), self.cfg.data_root.clone()),
+            .with_hotset_peer(tree_id.to_hex(), self.cfg.data_root.clone(), project),
         );
         let prefetched = dev.prefetch_metadata()?;
         Ok((manifest, dev, prefetched))
@@ -697,7 +704,93 @@ impl DaemonState {
                 )
             });
         }
+        prune_old_state_dirs(&states_root, MAX_CACHED_STATE_DIRS);
         Ok(state_dir)
+    }
+
+    /// Resolve a `from_state` identifier (raw tree or debug snapshot manifest) and return
+    /// `Some(tree_id)` when it points to an EROFS block image tree that can be mounted lazily via
+    /// `ensure_shared_ro_erofs` (zero full-image RAM buffering, shared global `ChunkLru`).
+    pub fn resolve_from_state_erofs_tree_id(
+        &self,
+        state_id: &str,
+        peer_url: Option<&str>,
+        s3_url: Option<&str>,
+    ) -> Result<Option<ObjectId>> {
+        let clean_id = state_id.trim();
+        if clean_id.is_empty()
+            || clean_id.contains('/')
+            || clean_id.contains('\\')
+            || clean_id.contains("..")
+        {
+            bail!("invalid from_state identifier '{state_id}'");
+        }
+        let state_oid = ObjectId::from_hex(clean_id)
+            .with_context(|| format!("invalid from_state ObjectId '{clean_id}'"))?;
+        let fetcher = RemoteChunkFetcher::from_urls(&self.cfg.layr_home, peer_url, s3_url)?;
+        self.ensure_blob_local(state_oid, &fetcher)?;
+
+        let raw = self.pool.get_blob(&state_oid)?;
+        let target_tree_id = if Tree::decode(&raw).is_ok() {
+            state_oid
+        } else if let Ok(snap) = serde_json::from_slice::<crate::debug::DebugSnapshotManifest>(&raw)
+        {
+            let hex = snap
+                .body
+                .overlay_tree_id
+                .as_deref()
+                .or(snap.body.capture_tree_id.as_deref())
+                .ok_or_else(|| anyhow!("debug snapshot '{clean_id}' contains no artifact tree"))?;
+            ObjectId::from_hex(hex)?
+        } else {
+            bail!("state '{clean_id}' is neither a Layr tree nor a debug snapshot manifest");
+        };
+
+        self.ensure_blob_local(target_tree_id, &fetcher)?;
+        let tree_raw = self.pool.get_blob(&target_tree_id)?;
+        let tree = Tree::decode(&tree_raw)?;
+        if tree.entries.contains_key(IMAGE_ENTRY_MANIFEST)
+            && tree.entries.contains_key(IMAGE_ENTRY_EROFS)
+        {
+            Ok(Some(target_tree_id))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Evict least-recently-used RO EROFS mounts not referenced by any active pod when idle RO
+    /// mounts exceed `keep_idle` so long-lived nodes never exhaust `/dev/nbd*` devices.
+    fn evict_idle_ro_mounts(&self, keep_idle: usize) {
+        let active_keys: std::collections::HashSet<String> = {
+            let pods = self.pod_mounts.lock().unwrap();
+            pods.values()
+                .flat_map(|pm| pm.ro_keys.iter().cloned())
+                .collect()
+        };
+        let evicted: Vec<Arc<SharedRoMount>> = {
+            let mut ro_map = self.ro_mounts.lock().unwrap();
+            let mut idle: Vec<(u64, String)> = ro_map
+                .iter()
+                .filter(|(k, _)| !active_keys.contains(*k))
+                .map(|(k, v)| (v.last_used_seq.load(Ordering::Relaxed), k.clone()))
+                .collect();
+            if idle.len() <= keep_idle {
+                return;
+            }
+            idle.sort_by_key(|(seq, _)| *seq);
+            let remove_count = idle.len() - keep_idle;
+            idle.into_iter()
+                .take(remove_count)
+                .filter_map(|(_, key)| ro_map.remove(&key))
+                .collect()
+        };
+        for ro in evicted {
+            let _ = ro.device.flush_hotset();
+            let _ = umount_lazy(&ro.mount_point);
+            let mount_point = ro.mount_point.clone();
+            drop(ro);
+            let _ = fs::remove_dir(&mount_point);
+        }
     }
 
     fn ensure_shared_ro_erofs(
@@ -705,19 +798,29 @@ impl DaemonState {
         tree_id: ObjectId,
         peer_url: Option<&str>,
         s3_url: Option<&str>,
+        project: Option<&str>,
     ) -> Result<(Arc<SharedRoMount>, bool, usize)> {
         let key = tree_id.to_hex();
         if let Some(existing) = self.ro_mounts.lock().unwrap().get(&key).cloned() {
+            existing
+                .last_used_seq
+                .store(self.ro_use_seq.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
             return Ok((existing, true, 0));
         }
 
         // Serialize cold RO mounts per node so 7 concurrent pods share one single block+EROFS attach!
         let _guard = self.ro_mount_lock.lock().unwrap();
         if let Some(existing) = self.ro_mounts.lock().unwrap().get(&key).cloned() {
+            existing
+                .last_used_seq
+                .store(self.ro_use_seq.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
             return Ok((existing, true, 0));
         }
 
-        let (manifest, dev, prefetched) = self.load_block_device(tree_id, peer_url, s3_url)?;
+        self.evict_idle_ro_mounts(MAX_IDLE_RO_MOUNTS);
+
+        let (manifest, dev, prefetched) =
+            self.load_block_device(tree_id, peer_url, s3_url, project)?;
         if manifest.kind != BlockImageKind::Erofs {
             bail!("expected EROFS image for shared RO mount, got {:?}", manifest.kind);
         }
@@ -735,6 +838,7 @@ impl DaemonState {
             mount_point,
             manifest,
             device: dev,
+            last_used_seq: AtomicU64::new(self.ro_use_seq.fetch_add(1, Ordering::Relaxed)),
             _block_dev: block_dev,
         });
         let mut map = self.ro_mounts.lock().unwrap();
@@ -759,7 +863,7 @@ impl DaemonState {
         if req.mode == "cow-block" {
             // Writable 64 KiB block-CoW ext4 mount (ideal for PGDATA — zero 500 MB file copy-up!)
             let (manifest, base_dev, prefetched) =
-                self.load_block_device(tree_id, peer_url, s3_url)?;
+                self.load_block_device(tree_id, peer_url, s3_url, Some(&req.project))?;
             let _ = base_dev.prefetch_hot_chunks();
             let cow_path = pod_dir.join("cow.blk");
             let cow_dev = Arc::new(CowBlockDevice::create(base_dev.clone(), cow_path)?);
@@ -778,6 +882,7 @@ impl DaemonState {
                     upper_path: None,
                     pod_dir,
                     devices: vec![base_dev],
+                    ro_keys: Vec::new(),
                     is_cow: true,
                     _cow_dev: Some(block_dev),
                 },
@@ -800,21 +905,38 @@ impl DaemonState {
         // Default: shared read-only EROFS (+ optional frozen `from_state` & stacked delta layers)
         // + per-pod NVMe overlayfs!
         let (base_ro, ro_hit, mut prefetched) =
-            self.ensure_shared_ro_erofs(tree_id, peer_url, s3_url)?;
+            self.ensure_shared_ro_erofs(tree_id, peer_url, s3_url, Some(&req.project))?;
+        let mut devices: Vec<Arc<ChunkedBlockDevice>> = Vec::new();
+        let mut ro_keys: Vec<String> = vec![tree_id.to_hex()];
+
         let from_state_dir = match req.from_state.as_deref() {
             Some(state_id) if !state_id.trim().is_empty() => {
-                Some(self.resolve_from_state_dir(state_id, peer_url, s3_url)?)
+                match self.resolve_from_state_erofs_tree_id(state_id, peer_url, s3_url)? {
+                    Some(state_erofs_id) => {
+                        let (state_ro, _, state_pf) = self.ensure_shared_ro_erofs(
+                            state_erofs_id,
+                            peer_url,
+                            s3_url,
+                            Some(&req.project),
+                        )?;
+                        prefetched += state_pf;
+                        devices.push(state_ro.device.clone());
+                        ro_keys.push(state_erofs_id.to_hex());
+                        Some(state_ro.mount_point.clone())
+                    }
+                    None => Some(self.resolve_from_state_dir(state_id, peer_url, s3_url)?),
+                }
             }
             _ => None,
         };
         let mut extra_lower_paths: Vec<PathBuf> = Vec::new();
-        let mut devices: Vec<Arc<ChunkedBlockDevice>> = Vec::new();
         for extra_hex in req.extra_lower_trees.iter().rev() {
             let extra_id = ObjectId::from_hex(extra_hex)?;
             let (extra_ro, _, extra_pf) =
-                self.ensure_shared_ro_erofs(extra_id, peer_url, s3_url)?;
+                self.ensure_shared_ro_erofs(extra_id, peer_url, s3_url, Some(&req.project))?;
             prefetched += extra_pf;
             devices.push(extra_ro.device.clone());
+            ro_keys.push(extra_id.to_hex());
             extra_lower_paths.push(extra_ro.mount_point.clone());
         }
         devices.push(base_ro.device.clone());
@@ -859,6 +981,7 @@ impl DaemonState {
                 upper_path: Some(upper_dir.clone()),
                 pod_dir,
                 devices,
+                ro_keys,
                 is_cow: false,
                 _cow_dev: None,
             },
@@ -897,6 +1020,7 @@ impl DaemonState {
         }
         let _ = fs::remove_dir_all(&pm.merged_path);
         let _ = fs::remove_dir_all(&pm.pod_dir);
+        self.evict_idle_ro_mounts(MAX_IDLE_RO_MOUNTS);
         Ok(true)
     }
 
@@ -1261,6 +1385,38 @@ fn mount_fs(fstype: &str, src: &Path, target: &Path, options: &str) -> Result<()
 fn umount_lazy(target: &Path) -> Result<()> {
     let _ = Command::new("umount").args(["-l"]).arg(target).status();
     Ok(())
+}
+
+/// Remove oldest materialized non-EROFS state directories under `<data_root>/states/` once count
+/// exceeds `max_keep` (skips `.tmp-*` staging directories).
+pub(crate) fn prune_old_state_dirs(states_root: &Path, max_keep: usize) {
+    let Ok(rd) = fs::read_dir(states_root) else {
+        return;
+    };
+    let mut entries: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with(".tmp-") {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            if !meta.is_dir() {
+                return None;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((mtime, e.path()))
+        })
+        .collect();
+    if entries.len() <= max_keep {
+        return;
+    }
+    entries.sort_by_key(|(mtime, _)| *mtime);
+    let remove_count = entries.len() - max_keep;
+    for (_, path) in entries.into_iter().take(remove_count) {
+        let _ = fs::remove_dir_all(path);
+    }
 }
 
 fn chown_path(path: &Path, uid: u32, gid: u32) {
