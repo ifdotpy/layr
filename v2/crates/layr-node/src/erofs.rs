@@ -271,7 +271,7 @@ pub fn build_erofs_tree_to_pool(
     }
     data_indices.sort_by_key(|&(tier, idx)| (tier, idx));
 
-    let mut tier0_end_block = metadata_end_block;
+    let mut hot_end_block = metadata_end_block;
     for &(tier, idx) in &data_indices {
         let blks = nodes[idx].blocks_needed();
         if blks > 0 {
@@ -279,8 +279,8 @@ pub fn build_erofs_tree_to_pool(
             next_blk = next_blk
                 .checked_add(blks)
                 .ok_or_else(|| anyhow!("EROFS image exceeds 16 TiB (u32 4 KiB block limit)"))?;
-            if tier == 0 {
-                tier0_end_block = next_blk;
+            if tier <= 1 {
+                hot_end_block = next_blk;
             }
         } else {
             nodes[idx].data_blkaddr = EROFS_NULL_ADDR;
@@ -291,10 +291,10 @@ pub fn build_erofs_tree_to_pool(
     let total_bytes = (total_blocks as u64) * (EROFS_BLOCK_SIZE as u64);
     let metadata_bytes = (metadata_end_block as u64) * (EROFS_BLOCK_SIZE as u64);
     let metadata_chunks = (metadata_bytes as usize).div_ceil(chunk_size);
-    let hot_bytes = (tier0_end_block as u64) * (EROFS_BLOCK_SIZE as u64);
+    let hot_bytes = (hot_end_block as u64) * (EROFS_BLOCK_SIZE as u64);
     let hot_data_chunks = (hot_bytes as usize)
         .div_ceil(chunk_size)
-        .min(metadata_chunks + 128); // cap background hot prefetch at +32 MiB (128 x 256 KiB)
+        .min(metadata_chunks + 1024); // cap background hot prefetch (Tier 0 + Tier 1) at +256 MiB (1024 x 256 KiB)
 
     // 4. Stream blocks directly into `chunk_size` BLAKE3 chunks in parallel batches (~16 MiB peak RAM).
     let mut chunker = ParallelChunkWriter::new(pool, chunk_size);

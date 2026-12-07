@@ -1375,7 +1375,16 @@ fn e2e_v23_unified_cli_surface_and_legacy_aliases() {
     let d_stat = assert_ok(&run_layr(&home, Some(&main_dir), &["daemon", "status"]), "layr daemon status");
     assert!(d_stat.contains("layr-host:"), "daemon status: {d_stat}");
     let ver = assert_ok(&run_layr(&home, Some(&main_dir), &["sys", "version"]), "layr sys version");
-    assert!(ver.contains("layr version 2.3.0"), "sys version: {ver}");
+    assert!(
+        ver.contains(&format!("layr version {}", env!("CARGO_PKG_VERSION"))),
+        "sys version: {ver}"
+    );
+    let node_missing = run_layr(
+        &home,
+        Some(&main_dir),
+        &["daemon", "status", "--role", "node", "--socket", "/tmp/layr-nonexistent-node-e2e.sock"],
+    );
+    assert!(!node_missing.status.success(), "daemon status --role node should fail when socket is absent");
     let stats = assert_ok(&run_layr(&home, Some(&main_dir), &["sys", "stats"]), "layr sys stats");
     assert!(stats.contains("Action cache (layr-cc):"), "sys stats: {stats}");
     assert_ok(&run_layr(&home, Some(&main_dir), &["sys", "doctor"]), "layr sys doctor");

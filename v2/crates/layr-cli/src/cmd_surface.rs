@@ -618,12 +618,20 @@ pub fn cmd_daemon_start(ctx: &CliCtx, opts: DaemonStartOptions) -> Result<()> {
 }
 
 /// `layr daemon status` — check local/peer host daemon and (if present) node CoW socket.
-pub fn cmd_daemon_status(ctx: &CliCtx, node_socket: PathBuf) -> Result<()> {
-    cmd_net::cmd_host_status(ctx)?;
-    if node_socket.exists() {
-        let _ = cmd_node::cmd_node_status(ctx, node_socket);
+/// Pass `--role node` for strict cluster node-daemon readiness probes.
+pub fn cmd_daemon_status(ctx: &CliCtx, role: Option<String>, node_socket: PathBuf) -> Result<()> {
+    match role.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("node") => cmd_node::cmd_node_status(ctx, node_socket),
+        Some("local") | Some("peer") => cmd_net::cmd_host_status(ctx),
+        Some(other) => bail!("unknown --role '{other}' (expected: local, peer, or node)"),
+        None => {
+            cmd_net::cmd_host_status(ctx)?;
+            if node_socket.exists() {
+                let _ = cmd_node::cmd_node_status(ctx, node_socket);
+            }
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 /// `layr sys version` — print canonical version string.

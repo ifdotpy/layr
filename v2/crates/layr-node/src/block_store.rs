@@ -321,8 +321,9 @@ impl ChunkedBlockDevice {
         self.prefetch_range_sync(0, count)
     }
 
-    /// Stream Tier-0 hot data chunks (e.g. Cargo `.fingerprint/**`) asynchronously in the
-    /// background right after mount so Cargo's initial scan hits RAM with zero network RTTs.
+    /// Stream Tier-0 + Tier-1 hot data chunks (e.g. Cargo `.fingerprint/**`, `*.rmeta`, `*.d`)
+    /// asynchronously in the background right after mount so Cargo's initial scan and metadata
+    /// loads hit RAM with zero network RTTs.
     pub fn spawn_prefetch_hot_data(&self) {
         let start = self.manifest.metadata_chunks.min(self.chunks.len());
         let end = self.manifest.hot_data_chunks.min(self.chunks.len());
@@ -337,7 +338,7 @@ impl ChunkedBlockDevice {
         let stats = self.stats.clone();
         let nvme_tx = self.nvme_tx.clone();
         self.rt.spawn(async move {
-            let sem = Arc::new(Semaphore::new(4));
+            let sem = Arc::new(Semaphore::new(6));
             for batch in ids.chunks(32) {
                 let mut to_fetch = Vec::with_capacity(batch.len());
                 {

@@ -876,6 +876,9 @@ enum DaemonCmd {
     Stop,
     /// Show daemon health, active mounts, and node NVMe pool stats
     Status {
+        /// Optional daemon role filter (`local` or `node`); omit to check both
+        #[arg(long)]
+        role: Option<String>,
         #[arg(long, default_value = "/run/layr/api.sock")]
         socket: PathBuf,
     },
@@ -1950,7 +1953,9 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 },
             )?,
             DaemonCmd::Stop => cmd_net::cmd_host_stop(&ctx)?,
-            DaemonCmd::Status { socket } => cmd_surface::cmd_daemon_status(&ctx, socket)?,
+            DaemonCmd::Status { role, socket } => {
+                cmd_surface::cmd_daemon_status(&ctx, role, socket)?
+            }
         },
         Cmd::Sys { sub } => match sub {
             SysCmd::Gc {

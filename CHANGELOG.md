@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.3.1](https://github.com/ifdotpy/layr/compare/v2.3.0...v2.3.1) (2026-12-07)
+
+### Performance
+
+* **erofs,node:** extend background `hot_data_chunks` prefetch to cover Tier-0 + Tier-1 Cargo metadata (`.fingerprint/**`, `*.rmeta`, `*.d`, build outputs) up to `+256 MiB` with 6-way concurrent async HTTP/2 streaming on mount
+* **cli:** add `--role <local|peer|node>` filter to `layr daemon status` for strict cluster node-daemon readiness probes
+
 ## [2.2.0](https://github.com/ifdotpy/layr/compare/v2.1.5...v2.2.0) (2026-12-06)
 
 ### Performance
