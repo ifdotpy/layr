@@ -8,6 +8,7 @@ mod cmd_vcs;
 mod context;
 mod host_vfs;
 mod import_v1;
+mod mcp;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -432,7 +433,7 @@ enum Cmd {
     // =========================================================================
     // 6. Trust, Unified Daemon, Maintenance & Git Plumbing
     // =========================================================================
-    /// Security & mesh topology: `id`, `pair`, `join`, `peers`, `grant`, `gate`, `remote`
+    /// Security & mesh topology: `id`, `invite`, `pair`, `join`, `peers`, `grant`, `revoke`, `gate`, `remote`
     Trust {
         #[command(subcommand)]
         sub: TrustCmd,
@@ -451,6 +452,11 @@ enum Cmd {
     Git {
         #[command(subcommand)]
         sub: GitBridgeCmd,
+    },
+    /// Native Model Context Protocol (`MCP`) stdio server for AI coding agents (`layr mcp serve`)
+    Mcp {
+        #[command(subcommand)]
+        sub: McpCmd,
     },
 
     // =========================================================================
@@ -771,9 +777,29 @@ enum ReviewCmd {
 }
 
 #[derive(Subcommand, Debug)]
+enum McpCmd {
+    /// Serve Layr tools over newline-delimited JSON-RPC 2.0 on stdin/stdout
+    Serve,
+}
+
+#[derive(Subcommand, Debug)]
 enum TrustCmd {
     /// Show this machine's Ed25519/X25519 peer identity
     Id,
+    /// Create a role-scoped one-time invite (`--role contributor|reader|admin`) without sharing `layer:*` by default
+    Invite {
+        /// Preset capability role: `reader` (`read`), `contributor` (`read,write`), or `admin` (`read,write,run`)
+        #[arg(long, default_value = "contributor")]
+        role: String,
+        #[arg(long, default_value = "0.0.0.0:7420")]
+        listen: String,
+        #[arg(long = "layer", value_delimiter = ',')]
+        layers: Vec<String>,
+        #[arg(long, default_value_t = 600)]
+        ttl: u64,
+        #[arg(long)]
+        pair_project: Option<String>,
+    },
     /// Start a one-time LAN pairing session (`peer serve --pair`)
     Pair {
         #[arg(long, default_value = "0.0.0.0:7420")]
@@ -800,6 +826,19 @@ enum TrustCmd {
         peer_id: String,
         #[arg(value_delimiter = ',')]
         caps: Vec<String>,
+    },
+    /// Revoke peer capabilities (or entire peer with `--all`) and optionally rotate E2EE private layer keys
+    Revoke {
+        peer_id: String,
+        /// Specific capabilities to remove (comma-separated); omit or pass `--all` to remove peer completely
+        #[arg(long = "cap", value_delimiter = ',')]
+        caps: Vec<String>,
+        /// Remove the peer entry completely
+        #[arg(long)]
+        all: bool,
+        /// Rotate E2EE private layer key(s) after revocation so future commits cannot be decrypted by the revoked peer
+        #[arg(long = "rotate-layer", value_delimiter = ',')]
+        rotate_layers: Vec<String>,
     },
     /// Configure branch protection gates (required checks + review approval)
     Gate {
@@ -864,6 +903,9 @@ enum DaemonCmd {
         uid: u16,
         #[arg(long, default_value_t = 1001)]
         gid: u16,
+        /// Optional TCP address to expose read-only Prometheus `/metrics` and `/health` (`node` role, e.g. `0.0.0.0:9108`)
+        #[arg(long)]
+        metrics_listen: Option<String>,
         /// Also serve the `containerd` v2 proxy snapshotter alongside the node daemon (`node` role)
         #[arg(long)]
         snapshotter: bool,
@@ -1218,6 +1260,8 @@ enum NodeCmd {
         uid: u16,
         #[arg(long, default_value_t = 1001)]
         gid: u16,
+        #[arg(long)]
+        metrics_listen: Option<String>,
     },
     Mount {
         #[arg(long, default_value = "/run/layr/api.sock")]
@@ -1870,6 +1914,13 @@ fn run_cli(cli: Cli) -> Result<i32> {
         )?,
         Cmd::Trust { sub } => match sub {
             TrustCmd::Id => cmd_net::cmd_peer_id(&ctx)?,
+            TrustCmd::Invite {
+                role,
+                listen,
+                layers,
+                ttl,
+                pair_project,
+            } => cmd_net::cmd_trust_invite(&ctx, role, listen, layers, ttl, pair_project)?,
             TrustCmd::Pair {
                 listen,
                 layers,
@@ -1880,6 +1931,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 cmd_net::PeerServeOptions {
                     listen,
                     enable_pair: true,
+                    pair_caps: None,
                     pair_layers: layers,
                     pair_ttl: ttl,
                     pair_project,
@@ -1892,12 +1944,21 @@ fn run_cli(cli: Cli) -> Result<i32> {
             TrustCmd::Join { addr, code, layers } => cmd_net::cmd_peer_join(&ctx, addr, code, layers)?,
             TrustCmd::Peers => cmd_net::cmd_peer_list(&ctx)?,
             TrustCmd::Grant { peer_id, caps } => cmd_net::cmd_peer_grant(&ctx, peer_id, caps)?,
+            TrustCmd::Revoke {
+                peer_id,
+                caps,
+                all,
+                rotate_layers,
+            } => cmd_net::cmd_trust_revoke(&ctx, peer_id, caps, all, rotate_layers)?,
             TrustCmd::Gate {
                 ref_name,
                 checks,
                 require_review,
             } => cmd_collab::cmd_protect(&ctx, ref_name, checks, require_review)?,
             TrustCmd::Remote { sub } => dispatch_remote_cmd(&ctx, sub)?,
+        },
+        Cmd::Mcp { sub } => match sub {
+            McpCmd::Serve => mcp::cmd_mcp_serve(&ctx)?,
         },
         Cmd::Daemon { sub } => match sub {
             DaemonCmd::Start {
@@ -1921,6 +1982,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 mem_cache_mb,
                 uid,
                 gid,
+                metrics_listen,
                 snapshotter,
                 snapshotter_socket,
                 snapshotter_root,
@@ -1947,6 +2009,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                     mem_cache_mb,
                     uid,
                     gid,
+                    metrics_listen,
                     snapshotter,
                     snapshotter_socket,
                     snapshotter_root,
@@ -2204,6 +2267,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 mem_cache_mb,
                 uid,
                 gid,
+                metrics_listen,
             } => cmd_node::cmd_node_serve(
                 &ctx,
                 socket,
@@ -2214,6 +2278,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 mem_cache_mb,
                 uid,
                 gid,
+                metrics_listen,
             )?,
             NodeCmd::Mount {
                 socket,
@@ -2342,6 +2407,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 cmd_net::PeerServeOptions {
                     listen,
                     enable_pair: pair,
+                    pair_caps: None,
                     pair_layers: layers,
                     pair_ttl: ttl,
                     pair_project,

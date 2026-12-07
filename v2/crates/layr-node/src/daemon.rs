@@ -22,24 +22,49 @@ use layr_objects::{decode_and_verify_blob_frame, ObjectId, ObjectPool, Tree};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokio::net::UnixListener;
+use tokio::net::{TcpListener, UnixListener};
 
-#[derive(Clone, Debug)]
+pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeDaemonConfig {
     pub socket_path: PathBuf,
     pub data_root: PathBuf,
     pub mount_root: PathBuf,
     pub layr_home: PathBuf,
+    #[serde(default)]
     pub peer_url: Option<String>,
+    #[serde(default)]
     pub s3_prefix: Option<String>,
     pub mem_cache_mb: usize,
     pub default_uid: u16,
     pub default_gid: u16,
+    /// Optional TCP bind address (e.g. `"0.0.0.0:9420"`) serving `GET /metrics` and `GET /health`.
+    #[serde(default)]
+    pub metrics_listen: Option<String>,
+}
+
+impl Default for NodeDaemonConfig {
+    fn default() -> Self {
+        Self {
+            socket_path: PathBuf::from(crate::client::DEFAULT_NODE_SOCKET),
+            data_root: PathBuf::from("/var/lib/layr/node"),
+            mount_root: PathBuf::from("/run/layr/mounts"),
+            layr_home: PathBuf::from("/var/lib/layr"),
+            peer_url: None,
+            s3_prefix: None,
+            mem_cache_mb: 512,
+            default_uid: 1000,
+            default_gid: 1000,
+            metrics_listen: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -123,12 +148,14 @@ pub struct NodeHealthResponse {
     pub remote_fetches: u64,
     pub bytes_fetched: u64,
     pub nvme_pool_bytes: u64,
+    #[serde(default)]
+    pub hotset_prefetched_chunks: u64,
 }
 
 struct SharedRoMount {
     mount_point: PathBuf,
     manifest: BlockImageManifest,
-    _device: Arc<ChunkedBlockDevice>,
+    device: Arc<ChunkedBlockDevice>,
     _nbd: AttachedNbd,
 }
 
@@ -136,12 +163,14 @@ struct PodMount {
     merged_path: PathBuf,
     upper_path: Option<PathBuf>,
     pod_dir: PathBuf,
+    devices: Vec<Arc<ChunkedBlockDevice>>,
+    is_cow: bool,
     _cow_nbd: Option<AttachedNbd>,
 }
 
 const META_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
-struct DaemonState {
+pub struct DaemonState {
     cfg: NodeDaemonConfig,
     pool: ObjectPool,
     rt: tokio::runtime::Handle,
@@ -154,6 +183,35 @@ struct DaemonState {
 }
 
 impl DaemonState {
+    pub fn new(cfg: NodeDaemonConfig, rt: tokio::runtime::Handle) -> Result<Self> {
+        fs::create_dir_all(&cfg.data_root)?;
+        fs::create_dir_all(&cfg.mount_root)?;
+        let pool = ObjectPool::open(cfg.data_root.join("objects"))?;
+        Ok(Self {
+            cfg,
+            pool,
+            rt,
+            stats: Arc::new(ChunkStats::default()),
+            ro_mount_lock: Mutex::new(()),
+            ro_mounts: Mutex::new(HashMap::new()),
+            pod_mounts: Mutex::new(HashMap::new()),
+            meta_cache: Mutex::new(HashMap::new()),
+            peer_clients: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn stats(&self) -> &Arc<ChunkStats> {
+        &self.stats
+    }
+
+    pub fn active_mounts(&self) -> usize {
+        self.pod_mounts.lock().unwrap().len()
+    }
+
+    /// Render Prometheus v0.0.4 text metrics for this node daemon.
+    pub fn render_prometheus_metrics(&self) -> String {
+        self.stats.render_prometheus_metrics(self.active_mounts())
+    }
     fn resolve_tree_id(&self, req: &MountRequest) -> Result<(ObjectId, i64, Option<String>)> {
         if let Some(ref tid) = req.tree_id {
             return Ok((ObjectId::from_hex(tid)?, 0, None));
@@ -289,15 +347,18 @@ impl DaemonState {
         self.ensure_blob_local(img_oid, &fetcher)?;
         let chunk_manifest = self.pool.get_chunk_manifest(&img_oid)?;
 
-        let dev = Arc::new(ChunkedBlockDevice::new(
-            manifest.clone(),
-            chunk_manifest.chunks,
-            self.pool.clone(),
-            fetcher,
-            self.rt.clone(),
-            self.cfg.mem_cache_mb,
-            self.stats.clone(),
-        ));
+        let dev = Arc::new(
+            ChunkedBlockDevice::new(
+                manifest.clone(),
+                chunk_manifest.chunks,
+                self.pool.clone(),
+                fetcher,
+                self.rt.clone(),
+                self.cfg.mem_cache_mb,
+                self.stats.clone(),
+            )
+            .with_hotset(tree_id.to_hex(), self.cfg.data_root.clone()),
+        );
         let prefetched = dev.prefetch_metadata()?;
         Ok((manifest, dev, prefetched))
     }
@@ -306,16 +367,13 @@ impl DaemonState {
         if self.pool.has_blob(&id) {
             return Ok(());
         }
-        let frames = fetcher.fetch_batch(&self.rt, &[id])?;
-        let frame = frames
+        let frames = fetcher.fetch_batch_with_tier(&self.rt, &[id])?;
+        let (frame, tier) = frames
             .get(&id)
             .ok_or_else(|| anyhow!("blob {id} not found on peer or S3"))?;
         let _ = decode_and_verify_blob_frame(&id, frame)?;
         self.pool.put_blob_raw_frame(&id, frame, false)?;
-        self.stats
-            .bytes_fetched
-            .fetch_add(frame.len() as u64, Ordering::Relaxed);
-        self.stats.remote_fetches.fetch_add(1, Ordering::Relaxed);
+        self.stats.record_remote_hit(*tier, frame.len() as u64);
         Ok(())
     }
 
@@ -346,14 +404,14 @@ impl DaemonState {
         let nbd = attach_nbd(dev.clone())?;
         mount_fs("erofs", nbd.dev_path(), &mount_point, "ro")?;
 
-        // Stream Tier-0 hot data (e.g. Cargo `.fingerprint/**`) asynchronously into RAM right
-        // after mount so Cargo's initial fingerprint scan hits RAM with zero network RTTs!
-        dev.spawn_prefetch_hot_data();
+        // Stream learned hot-set chunks first, then Tier-0/Tier-1 hot data asynchronously into RAM
+        // right after mount so initial scans hit RAM with zero network RTTs.
+        let _ = dev.prefetch_hot_chunks();
 
         let shared = Arc::new(SharedRoMount {
             mount_point,
             manifest,
-            _device: dev,
+            device: dev,
             _nbd: nbd,
         });
         let mut map = self.ro_mounts.lock().unwrap();
@@ -379,8 +437,9 @@ impl DaemonState {
             // Writable 64 KiB block-CoW ext4 mount (ideal for PGDATA — zero 500 MB file copy-up!)
             let (manifest, base_dev, prefetched) =
                 self.load_block_device(tree_id, peer_url, s3_url)?;
+            let _ = base_dev.prefetch_hot_chunks();
             let cow_path = pod_dir.join("cow.blk");
-            let cow_dev = Arc::new(CowBlockDevice::create(base_dev, cow_path)?);
+            let cow_dev = Arc::new(CowBlockDevice::create(base_dev.clone(), cow_path)?);
             let nbd = attach_nbd(cow_dev)?;
             mount_fs("ext4", nbd.dev_path(), &merged_path, "rw,noatime,nodiratime")?;
 
@@ -395,6 +454,8 @@ impl DaemonState {
                     merged_path: merged_path.clone(),
                     upper_path: None,
                     pod_dir,
+                    devices: vec![base_dev],
+                    is_cow: true,
                     _cow_nbd: Some(nbd),
                 },
             );
@@ -417,13 +478,16 @@ impl DaemonState {
         let (base_ro, ro_hit, mut prefetched) =
             self.ensure_shared_ro_erofs(tree_id, peer_url, s3_url)?;
         let mut lower_dirs: Vec<String> = Vec::new();
+        let mut devices: Vec<Arc<ChunkedBlockDevice>> = Vec::new();
         for extra_hex in req.extra_lower_trees.iter().rev() {
             let extra_id = ObjectId::from_hex(extra_hex)?;
             let (extra_ro, _, extra_pf) =
                 self.ensure_shared_ro_erofs(extra_id, peer_url, s3_url)?;
             prefetched += extra_pf;
+            devices.push(extra_ro.device.clone());
             lower_dirs.push(extra_ro.mount_point.to_string_lossy().to_string());
         }
+        devices.push(base_ro.device.clone());
         lower_dirs.push(base_ro.mount_point.to_string_lossy().to_string());
 
         let upper_dir = pod_dir.join("upper");
@@ -457,6 +521,8 @@ impl DaemonState {
                 merged_path: merged_path.clone(),
                 upper_path: Some(upper_dir.clone()),
                 pod_dir,
+                devices,
+                is_cow: false,
                 _cow_nbd: None,
             },
         );
@@ -481,6 +547,13 @@ impl DaemonState {
         let Some(mut pm) = pm else {
             return Ok(false);
         };
+        for dev in &pm.devices {
+            if pm.is_cow {
+                let _ = dev.flush_hotset();
+            } else {
+                let _ = dev.persist_hotset_snapshot();
+            }
+        }
         let _ = umount_lazy(&pm.merged_path);
         if let Some(ref mut nbd) = pm._cow_nbd {
             nbd.detach();
@@ -494,13 +567,20 @@ impl DaemonState {
     /// optionally push it to `layr-peer` for instant 32-byte job handoff or crash-state replay.
     fn handle_freeze(&self, req: FreezeRequest) -> Result<FreezeResponse> {
         let t0 = Instant::now();
-        let upper = {
+        let (upper, devices) = {
             let guard = self.pod_mounts.lock().unwrap();
-            guard
+            let pm = guard
                 .get(&req.pod_id)
-                .and_then(|pm| pm.upper_path.clone())
-                .ok_or_else(|| anyhow!("no overlayfs upperdir mounted for pod '{}'", req.pod_id))?
+                .ok_or_else(|| anyhow!("no overlayfs upperdir mounted for pod '{}'", req.pod_id))?;
+            let upper = pm
+                .upper_path
+                .clone()
+                .ok_or_else(|| anyhow!("no overlayfs upperdir mounted for pod '{}'", req.pod_id))?;
+            (upper, pm.devices.clone())
         };
+        for dev in &devices {
+            let _ = dev.persist_hotset_snapshot();
+        }
         let now = layr_core::now_unix();
         let rep = build_erofs_tree_to_pool(
             &upper,
@@ -574,7 +654,7 @@ impl DaemonState {
         Ok(pushed)
     }
 
-    fn handle_health(&self) -> NodeHealthResponse {
+    pub fn handle_health(&self) -> NodeHealthResponse {
         let (_, nvme_bytes) = self.pool.disk_stats().unwrap_or((0, 0));
         NodeHealthResponse {
             status: "ok".to_string(),
@@ -586,8 +666,34 @@ impl DaemonState {
             remote_fetches: self.stats.remote_fetches.load(Ordering::Relaxed),
             bytes_fetched: self.stats.bytes_fetched.load(Ordering::Relaxed),
             nvme_pool_bytes: nvme_bytes,
+            hotset_prefetched_chunks: self
+                .stats
+                .hotset_prefetched_chunks
+                .load(Ordering::Relaxed),
         }
     }
+}
+
+/// Bind a lightweight TCP HTTP server exposing only read-only `GET /metrics` and `GET /health`.
+pub async fn spawn_metrics_server(
+    addr: &str,
+    state: Arc<DaemonState>,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let tcp = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("bind NodeDaemon metrics TCP listener on {addr}"))?;
+    let local_addr = tcp.local_addr()?;
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = tcp.accept().await {
+            let st = state.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req| handle_metrics_http(req, st.clone()));
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+    Ok((local_addr, handle))
 }
 
 /// Start the per-node Unix-socket HTTP daemon (`layr node serve`).
@@ -608,18 +714,18 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
         let _ = crate::nbd::ensure_nbd_module();
     }
 
-    let pool = ObjectPool::open(cfg.data_root.join("objects"))?;
-    let state = Arc::new(DaemonState {
-        cfg: cfg.clone(),
-        pool,
-        rt: tokio::runtime::Handle::current(),
-        stats: Arc::new(ChunkStats::default()),
-        ro_mount_lock: Mutex::new(()),
-        ro_mounts: Mutex::new(HashMap::new()),
-        pod_mounts: Mutex::new(HashMap::new()),
-        meta_cache: Mutex::new(HashMap::new()),
-        peer_clients: Mutex::new(HashMap::new()),
-    });
+    let state = Arc::new(DaemonState::new(
+        cfg.clone(),
+        tokio::runtime::Handle::current(),
+    )?);
+
+    let metrics_task = if let Some(ref addr) = cfg.metrics_listen {
+        let (bound, handle) = spawn_metrics_server(addr, state.clone()).await?;
+        println!("Layr v2 NodeDaemon metrics listening on http://{bound}/metrics");
+        Some(handle)
+    } else {
+        None
+    };
 
     let listener = UnixListener::bind(&cfg.socket_path)
         .with_context(|| format!("bind Unix socket {}", cfg.socket_path.display()))?;
@@ -649,6 +755,9 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
             }
             _ = shutdown_signal() => {
                 println!("Layr NodeDaemon shutting down cleanly...");
+                if let Some(handle) = metrics_task {
+                    handle.abort();
+                }
                 let pod_ids: Vec<String> = state.pod_mounts.lock().unwrap().keys().cloned().collect();
                 for pid in pod_ids {
                     let _ = state.handle_unmount(&pid);
@@ -658,6 +767,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
                     guard.drain().map(|(_, v)| v).collect()
                 };
                 for ro in ro_list {
+                    let _ = ro.device.flush_hotset();
                     let _ = umount_lazy(&ro.mount_point);
                 }
                 let _ = fs::remove_file(&cfg.socket_path);
@@ -671,15 +781,20 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
 async fn handle_http_inner(
     req: Request<Incoming>,
     state: Arc<DaemonState>,
-) -> Result<(StatusCode, Vec<u8>)> {
+) -> Result<(StatusCode, &'static str, Vec<u8>)> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
     match (method, path.as_str()) {
-        (Method::GET, "/v1/health") => {
+        (Method::GET, "/v1/health") | (Method::GET, "/health") => {
             let h = state.handle_health();
-            Ok((StatusCode::OK, serde_json::to_vec(&h)?))
+            Ok((StatusCode::OK, "application/json", serde_json::to_vec(&h)?))
         }
+        (Method::GET, "/metrics") => Ok((
+            StatusCode::OK,
+            PROMETHEUS_CONTENT_TYPE,
+            state.render_prometheus_metrics().into_bytes(),
+        )),
         (Method::POST, "/v1/mount") => {
             let body = req.into_body().collect().await?.to_bytes();
             let mreq: MountRequest = serde_json::from_slice(&body)?;
@@ -687,7 +802,11 @@ async fn handle_http_inner(
             let mrep = tokio::task::spawn_blocking(move || st.handle_mount(mreq))
                 .await
                 .map_err(|e| anyhow!("mount task panicked: {e}"))??;
-            Ok((StatusCode::OK, serde_json::to_vec(&mrep)?))
+            Ok((
+                StatusCode::OK,
+                "application/json",
+                serde_json::to_vec(&mrep)?,
+            ))
         }
         (Method::POST, "/v1/unmount") => {
             let body = req.into_body().collect().await?.to_bytes();
@@ -698,6 +817,7 @@ async fn handle_http_inner(
                 .map_err(|e| anyhow!("unmount task panicked: {e}"))??;
             Ok((
                 StatusCode::OK,
+                "application/json",
                 serde_json::to_vec(&serde_json::json!({ "ok": true, "unmounted": removed }))?,
             ))
         }
@@ -708,23 +828,28 @@ async fn handle_http_inner(
             let frep = tokio::task::spawn_blocking(move || st.handle_freeze(freq))
                 .await
                 .map_err(|e| anyhow!("freeze task panicked: {e}"))??;
-            Ok((StatusCode::OK, serde_json::to_vec(&frep)?))
+            Ok((
+                StatusCode::OK,
+                "application/json",
+                serde_json::to_vec(&frep)?,
+            ))
         }
         _ => Ok((
             StatusCode::NOT_FOUND,
+            "application/json",
             serde_json::to_vec(&serde_json::json!({ "error": "not found" }))?,
         )),
     }
 }
 
-async fn handle_http(
+pub(crate) async fn handle_http(
     req: Request<Incoming>,
     state: Arc<DaemonState>,
 ) -> std::result::Result<Response<Full<Bytes>>, hyper::Error> {
     match handle_http_inner(req, state).await {
-        Ok((code, body)) => Ok(Response::builder()
+        Ok((code, content_type, body)) => Ok(Response::builder()
             .status(code)
-            .header("content-type", "application/json")
+            .header("content-type", content_type)
             .body(Full::new(Bytes::from(body)))
             .unwrap()),
         Err(err) => Ok(Response::builder()
@@ -736,6 +861,37 @@ async fn handle_http(
             )))
             .unwrap()),
     }
+}
+
+async fn handle_metrics_http(
+    req: Request<Incoming>,
+    state: Arc<DaemonState>,
+) -> std::result::Result<Response<Full<Bytes>>, hyper::Error> {
+    let (code, content_type, body) = match (req.method().clone(), req.uri().path()) {
+        (Method::GET, "/metrics") => (
+            StatusCode::OK,
+            PROMETHEUS_CONTENT_TYPE,
+            state.render_prometheus_metrics().into_bytes(),
+        ),
+        (Method::GET, "/health") | (Method::GET, "/v1/health") => {
+            let h = state.handle_health();
+            (
+                StatusCode::OK,
+                "application/json",
+                serde_json::to_vec(&h).unwrap_or_default(),
+            )
+        }
+        _ => (
+            StatusCode::NOT_FOUND,
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({ "error": "not found" })).unwrap_or_default(),
+        ),
+    };
+    Ok(Response::builder()
+        .status(code)
+        .header("content-type", content_type)
+        .body(Full::new(Bytes::from(body)))
+        .unwrap())
 }
 
 fn mount_fs(fstype: &str, src: &Path, target: &Path, options: &str) -> Result<()> {

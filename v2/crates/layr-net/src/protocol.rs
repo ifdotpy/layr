@@ -22,7 +22,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body as _, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
@@ -36,7 +36,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -44,6 +46,8 @@ use tokio::sync::oneshot;
 /// Prevents OOM DoS from untrusted or corrupt `raw_len` headers before calling `ObjectPool::put_blob_raw_frame`.
 pub const MAX_NETWORK_FRAME_RAW_LEN: u64 = 64 * 1024 * 1024;
 const MAX_BATCH_GET_BYTES: usize = 48 * 1024 * 1024;
+const POOL_STATS_CACHE_TTL: Duration = Duration::from_secs(5);
+const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 pub const BATCH_MAGIC: &[u8; 4] = b"LBP1";
 pub const BATCH_MEDIA_TYPE: &str = "application/vnd.layr.batch-v2";
@@ -975,11 +979,215 @@ pub(crate) fn apply_project_meta_checked(
 // PeerServer (HTTP/1.1 + HTTP/2 over hyper + tokio)
 // =============================================================================
 
+struct ServerMetrics {
+    requests_total: AtomicU64,
+    action_hits_total: AtomicU64,
+    action_misses_total: AtomicU64,
+    bytes_sent_total: AtomicU64,
+    bytes_received_total: AtomicU64,
+    pool_stats_cache: Mutex<Option<(Instant, u64, u64)>>,
+}
+
+impl ServerMetrics {
+    fn new() -> Self {
+        Self {
+            requests_total: AtomicU64::new(0),
+            action_hits_total: AtomicU64::new(0),
+            action_misses_total: AtomicU64::new(0),
+            bytes_sent_total: AtomicU64::new(0),
+            bytes_received_total: AtomicU64::new(0),
+            pool_stats_cache: Mutex::new(None),
+        }
+    }
+
+    fn invalidate_pool_stats(&self) {
+        let mut guard = self
+            .pool_stats_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    async fn pool_stats(&self, pool: ObjectPool) -> (u64, u64) {
+        {
+            let guard = self
+                .pool_stats_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((captured_at, blobs, bytes)) = *guard {
+                if captured_at.elapsed() < POOL_STATS_CACHE_TTL {
+                    return (blobs, bytes);
+                }
+            }
+        }
+        let (blobs, bytes) = tokio::task::spawn_blocking(move || pool.disk_stats().unwrap_or((0, 0)))
+            .await
+            .unwrap_or((0, 0));
+        let mut guard = self
+            .pool_stats_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some((Instant::now(), blobs, bytes));
+        (blobs, bytes)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ProjectActionCacheCounters {
+    #[serde(default)]
+    hits: u64,
+    #[serde(default)]
+    direct_hits: u64,
+    #[serde(default)]
+    remote_hits: u64,
+    #[serde(default)]
+    remote_errors: u64,
+    #[serde(default)]
+    misses: u64,
+}
+
+fn escape_prom_label(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+async fn render_prometheus_metrics(state: &ServerState) -> String {
+    use std::fmt::Write as _;
+
+    let requests = state.metrics.requests_total.load(Ordering::Relaxed);
+    let action_hits = state.metrics.action_hits_total.load(Ordering::Relaxed);
+    let action_misses = state.metrics.action_misses_total.load(Ordering::Relaxed);
+    let bytes_sent = state.metrics.bytes_sent_total.load(Ordering::Relaxed);
+    let bytes_received = state.metrics.bytes_received_total.load(Ordering::Relaxed);
+    let (pool_blobs, pool_bytes) = state.metrics.pool_stats(state.pool.clone()).await;
+
+    let projects_dir = state.home.join("projects");
+    let project_stats: Vec<(String, ProjectActionCacheCounters)> = tokio::task::spawn_blocking(move || {
+        let mut items = Vec::new();
+        let Ok(rd) = std::fs::read_dir(&projects_dir) else {
+            return items;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let stats_path = path.join("action_cache_stats.json");
+            if !stats_path.is_file() {
+                continue;
+            }
+            let Some(proj_name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if let Ok(raw) = std::fs::read_to_string(&stats_path) {
+                if let Ok(counters) = serde_json::from_str::<ProjectActionCacheCounters>(&raw) {
+                    items.push((proj_name, counters));
+                }
+            }
+        }
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items
+    })
+    .await
+    .unwrap_or_default();
+
+    let mut out = String::with_capacity(1024 + project_stats.len() * 256);
+    let _ = writeln!(out, "# HELP layr_peer_requests_total Total HTTP requests handled by this Layr peer server.");
+    let _ = writeln!(out, "# TYPE layr_peer_requests_total counter");
+    let _ = writeln!(out, "layr_peer_requests_total {requests}");
+
+    let _ = writeln!(out, "# HELP layr_peer_action_hits_total Total remote action cache hits served by this Layr peer server.");
+    let _ = writeln!(out, "# TYPE layr_peer_action_hits_total counter");
+    let _ = writeln!(out, "layr_peer_action_hits_total {action_hits}");
+
+    let _ = writeln!(out, "# HELP layr_peer_action_misses_total Total remote action cache misses on this Layr peer server.");
+    let _ = writeln!(out, "# TYPE layr_peer_action_misses_total counter");
+    let _ = writeln!(out, "layr_peer_action_misses_total {action_misses}");
+
+    let _ = writeln!(out, "# HELP layr_peer_bytes_sent_total Total HTTP response body bytes sent by this Layr peer server.");
+    let _ = writeln!(out, "# TYPE layr_peer_bytes_sent_total counter");
+    let _ = writeln!(out, "layr_peer_bytes_sent_total {bytes_sent}");
+
+    let _ = writeln!(out, "# HELP layr_peer_bytes_received_total Total HTTP request body bytes received by this Layr peer server.");
+    let _ = writeln!(out, "# TYPE layr_peer_bytes_received_total counter");
+    let _ = writeln!(out, "layr_peer_bytes_received_total {bytes_received}");
+
+    let _ = writeln!(out, "# HELP layr_object_pool_blobs Total objects stored in the local Layr object pool.");
+    let _ = writeln!(out, "# TYPE layr_object_pool_blobs gauge");
+    let _ = writeln!(out, "layr_object_pool_blobs {pool_blobs}");
+
+    let _ = writeln!(out, "# HELP layr_object_pool_bytes Total bytes stored in the local Layr object pool.");
+    let _ = writeln!(out, "# TYPE layr_object_pool_bytes gauge");
+    let _ = writeln!(out, "layr_object_pool_bytes {pool_bytes}");
+
+    let _ = writeln!(out, "# HELP layr_action_cache_hits_total Total action cache hits per project.");
+    let _ = writeln!(out, "# TYPE layr_action_cache_hits_total counter");
+    for (proj, stats) in &project_stats {
+        let p = escape_prom_label(proj);
+        let _ = writeln!(out, "layr_action_cache_hits_total{{project=\"{p}\"}} {}", stats.hits);
+    }
+
+    let _ = writeln!(out, "# HELP layr_action_cache_direct_hits_total Total direct-mode action cache hits per project.");
+    let _ = writeln!(out, "# TYPE layr_action_cache_direct_hits_total counter");
+    for (proj, stats) in &project_stats {
+        let p = escape_prom_label(proj);
+        let _ = writeln!(
+            out,
+            "layr_action_cache_direct_hits_total{{project=\"{p}\"}} {}",
+            stats.direct_hits
+        );
+    }
+
+    let _ = writeln!(out, "# HELP layr_action_cache_remote_hits_total Total remote peer action cache hits per project.");
+    let _ = writeln!(out, "# TYPE layr_action_cache_remote_hits_total counter");
+    for (proj, stats) in &project_stats {
+        let p = escape_prom_label(proj);
+        let _ = writeln!(
+            out,
+            "layr_action_cache_remote_hits_total{{project=\"{p}\"}} {}",
+            stats.remote_hits
+        );
+    }
+
+    let _ = writeln!(out, "# HELP layr_action_cache_remote_errors_total Total remote action cache errors per project.");
+    let _ = writeln!(out, "# TYPE layr_action_cache_remote_errors_total counter");
+    for (proj, stats) in &project_stats {
+        let p = escape_prom_label(proj);
+        let _ = writeln!(
+            out,
+            "layr_action_cache_remote_errors_total{{project=\"{p}\"}} {}",
+            stats.remote_errors
+        );
+    }
+
+    let _ = writeln!(out, "# HELP layr_action_cache_misses_total Total action cache misses per project.");
+    let _ = writeln!(out, "# TYPE layr_action_cache_misses_total counter");
+    for (proj, stats) in &project_stats {
+        let p = escape_prom_label(proj);
+        let _ = writeln!(
+            out,
+            "layr_action_cache_misses_total{{project=\"{p}\"}} {}",
+            stats.misses
+        );
+    }
+
+    out
+}
+
 struct ServerState {
     home: PathBuf,
     pool: ObjectPool,
     pair_state: Option<Arc<PeerPairState>>,
     remote_run_handler: Option<RemoteRunHandler>,
+    metrics: ServerMetrics,
 }
 
 /// Live HTTP/1.1 + HTTP/2 Peer Server serving objects, metadata, pairing, and remote runs.
@@ -1012,6 +1220,7 @@ impl PeerServer {
             pool,
             pair_state: pair_state.clone(),
             remote_run_handler,
+            metrics: ServerMetrics::new(),
         });
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -1118,10 +1327,18 @@ async fn handle_http_request(
     state: Arc<ServerState>,
     req: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
-    match dispatch_request(state, req).await {
+    state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+    let resp = match dispatch_request(state.clone(), req).await {
         Ok(resp) => resp,
         Err(err) => error_response(err),
+    };
+    if let Some(len) = resp.body().size_hint().exact() {
+        state
+            .metrics
+            .bytes_sent_total
+            .fetch_add(len, Ordering::Relaxed);
     }
+    resp
 }
 
 fn authenticate_request(
@@ -1198,6 +1415,10 @@ async fn dispatch_request(
         .await
         .map_err(|e| HttpError::bad_request(format!("read request body: {e}")))?
         .to_bytes();
+    state
+        .metrics
+        .bytes_received_total
+        .fetch_add(body_bytes.len() as u64, Ordering::Relaxed);
 
     // 1. GET /v2/health
     if method == Method::GET && path == "/v2/health" {
@@ -1212,6 +1433,16 @@ async fn dispatch_request(
                 version: "2".to_string(),
             },
         ));
+    }
+
+    // 1b. GET /metrics (Prometheus text exposition format 0.0.4, unauthenticated)
+    if method == Method::GET && path == "/metrics" {
+        let body = render_prometheus_metrics(&state).await;
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", PROMETHEUS_CONTENT_TYPE)
+            .body(Full::new(Bytes::from(body)))
+            .expect("build metrics response"));
     }
 
     // 2. POST /v2/pair
@@ -1334,6 +1565,7 @@ async fn dispatch_request(
         })
         .await
         .map_err(|e| HttpError::internal(anyhow!("objects/batch-put task panicked: {e}")))??;
+        state.metrics.invalidate_pool_stats();
         return Ok(json_response(
             StatusCode::OK,
             &serde_json::json!({
@@ -1441,6 +1673,7 @@ async fn dispatch_request(
                     .map_err(|e| HttpError::bad_request(e.to_string()))?;
                 pool.put_blob_raw_frame(&oid, &body_bytes, is_private)
                     .map_err(|e| HttpError::bad_request(e.to_string()))?;
+                state.metrics.invalidate_pool_stats();
                 return Ok(json_response(
                     StatusCode::OK,
                     &serde_json::json!({ "stored": true, "id": oid.to_hex() }),
@@ -1487,6 +1720,7 @@ async fn dispatch_request(
                 )?;
                 pool.put_git_raw(&git_oid, &body_bytes)
                     .map_err(|e| HttpError::bad_request(e.to_string()))?;
+                state.metrics.invalidate_pool_stats();
                 return Ok(json_response(
                     StatusCode::OK,
                     &serde_json::json!({ "stored": true, "oid": git_oid.to_hex() }),
@@ -1541,12 +1775,28 @@ async fn dispatch_request(
                         })
                         .map_err(HttpError::internal)?;
                     let Some(oid) = oid_opt else {
+                        state
+                            .metrics
+                            .action_misses_total
+                            .fetch_add(1, Ordering::Relaxed);
                         return Err(HttpError::not_found(format!("action key '{key}' not found")));
                     };
-                    let payload = state
-                        .pool
-                        .get_blob(&oid)
-                        .map_err(|_| HttpError::not_found(format!("action blob {oid} not found")))?;
+                    let payload = match state.pool.get_blob(&oid) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            state
+                                .metrics
+                                .action_misses_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Err(HttpError::not_found(format!(
+                                "action blob {oid} not found"
+                            )));
+                        }
+                    };
+                    state
+                        .metrics
+                        .action_hits_total
+                        .fetch_add(1, Ordering::Relaxed);
                     let now = layr_core::now_unix();
                     let _ = repo.db.write(|tx| {
                         tx.execute(
@@ -1589,6 +1839,7 @@ async fn dispatch_request(
                             "action payload digest mismatch: header={expected_oid} computed={stored_oid}"
                         )));
                     }
+                    state.metrics.invalidate_pool_stats();
                     let repo = if state
                         .home
                         .join("projects")
@@ -1885,6 +2136,17 @@ impl PeerClient {
             bail!("GET /v2/health failed ({status}): {}", text.trim());
         }
         resp.json().await.context("decode HealthResponse")
+    }
+
+    pub async fn metrics(&self) -> Result<String> {
+        let url = format!("{}/metrics", self.base_url);
+        let resp = self.client.get(&url).send().await.with_context(|| format!("GET {url}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            bail!("GET /metrics failed ({status}): {}", text.trim());
+        }
+        resp.text().await.context("decode Prometheus metrics body")
     }
 
     pub async fn pair(&self, req: &PairRequest) -> Result<PairResponse> {

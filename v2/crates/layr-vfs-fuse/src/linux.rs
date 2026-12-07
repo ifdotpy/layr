@@ -25,7 +25,7 @@
 //!   sharing ONE `Arc<TreeCache>` and ONE `Arc<OverlapRegistry>`, joining each FUSE
 //!   session thread BEFORE invoking `LineVfs::unmount()`.
 
-use crate::FuseMountConfig;
+use crate::{parse_fuse_conf_allow_other, FuseMountConfig};
 use anyhow::{anyhow, Context, Result};
 use fuser::{
     AccessFlags, BackgroundSession, BsdFileFlags, Config as FuserConfig, Errno,
@@ -98,6 +98,63 @@ pub fn fuse_uring_available() -> bool {
     } else {
         false
     }
+}
+
+/// Determine whether FUSE3 mounts should attempt `allow_other` + `default_permissions`.
+///
+/// Precedence:
+/// 1. `LAYR_FUSE_ALLOW_OTHER`: `"0"`/`"false"` -> `false`, `"1"`/`"true"` -> `true`.
+/// 2. Running as root (`geteuid() == 0`) -> `true`.
+/// 3. `/etc/fuse.conf` containing an uncommented `user_allow_other` directive -> `true`.
+fn fuse_allow_other_enabled() -> bool {
+    if let Ok(val) = std::env::var("LAYR_FUSE_ALLOW_OTHER") {
+        let trimmed = val.trim();
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+            return false;
+        }
+        if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    // SAFETY: `geteuid` is a thread-safe POSIX syscall taking no pointer arguments.
+    if unsafe { libc::geteuid() == 0 } {
+        return true;
+    }
+    fs::read_to_string("/etc/fuse.conf")
+        .map(|content| parse_fuse_conf_allow_other(&content))
+        .unwrap_or(false)
+}
+
+fn build_fuser_config(name: &str, allow_other: bool) -> FuserConfig {
+    let mut fuser_cfg = FuserConfig::default();
+    fuser_cfg.acl = if allow_other {
+        SessionACL::All
+    } else {
+        SessionACL::Owner
+    };
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(2);
+    fuser_cfg.n_threads = Some(n_threads);
+    fuser_cfg.clone_fd = true;
+    let mut mount_options = vec![
+        MountOption::FSName(format!("layr:{name}")),
+        MountOption::Subtype("layrfs".to_string()),
+        MountOption::RW,
+        MountOption::NoDev,
+        MountOption::NoSuid,
+        MountOption::NoAtime,
+    ];
+    if allow_other {
+        mount_options.push(MountOption::DefaultPermissions);
+    }
+    fuser_cfg.mount_options = mount_options;
+    fuser_cfg
+}
+
+fn is_permission_denied(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES))
 }
 
 #[inline]
@@ -1306,26 +1363,7 @@ impl FuseHub {
         // Attach the hub's shared OverlapRegistry so cross-line overlap queries stay live.
         vfs.attach_overlap_registry(self.overlap_registry.clone());
 
-        let mut fuser_cfg = FuserConfig::default();
-        fuser_cfg.acl = if cfg.allow_other {
-            SessionACL::All
-        } else {
-            SessionACL::Owner
-        };
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 8))
-            .unwrap_or(2);
-        fuser_cfg.n_threads = Some(n_threads);
-        fuser_cfg.clone_fd = true;
-        fuser_cfg.mount_options = vec![
-            MountOption::FSName(format!("layr:{name}")),
-            MountOption::Subtype("layrfs".to_string()),
-            MountOption::DefaultPermissions,
-            MountOption::RW,
-            MountOption::NoDev,
-            MountOption::NoSuid,
-            MountOption::NoAtime,
-        ];
+        let try_allow_other = cfg.allow_other || fuse_allow_other_enabled();
 
         // Serialize global `fuser::set_uring` + session handshake + readiness probe so
         // concurrent `mount_line` calls never race on `fuser`'s static `PAYLOAD`.
@@ -1334,14 +1372,35 @@ impl FuseHub {
             let want_uring = cfg.use_uring && fuse_uring_available();
             fuser::set_uring(if want_uring { URING_PAYLOAD_SIZE } else { 0 });
 
-            let fs_adapter = LayrFuseFs::new(vfs.clone(), cfg.clone(), want_uring);
-            let session =
-                Session::new(fs_adapter, &cfg.mount_point, &fuser_cfg).with_context(|| {
-                    format!(
+            let mut mount_cfg = cfg.clone();
+            mount_cfg.allow_other = try_allow_other;
+            let fuser_cfg = build_fuser_config(&name, try_allow_other);
+            let fs_adapter = LayrFuseFs::new(vfs.clone(), mount_cfg, want_uring);
+            let session = match Session::new(fs_adapter, &cfg.mount_point, &fuser_cfg) {
+                Ok(session) => session,
+                Err(err) if try_allow_other && is_permission_denied(&err) => {
+                    // Graceful fallback for unprivileged hosts without `user_allow_other`:
+                    // retry cleanly without `allow_other` / `default_permissions`.
+                    fuser::set_uring(if want_uring { URING_PAYLOAD_SIZE } else { 0 });
+                    let mut fallback_cfg = cfg.clone();
+                    fallback_cfg.allow_other = false;
+                    let fallback_fuser_cfg = build_fuser_config(&name, false);
+                    let fallback_adapter = LayrFuseFs::new(vfs.clone(), fallback_cfg, want_uring);
+                    Session::new(fallback_adapter, &cfg.mount_point, &fallback_fuser_cfg)
+                        .with_context(|| {
+                            format!(
+                                "failed to mount FUSE line '{name}' at {} (fallback without allow_other after: {err})",
+                                cfg.mount_point.display()
+                            )
+                        })?
+                }
+                Err(err) => {
+                    return Err(anyhow::Error::from(err).context(format!(
                         "failed to mount FUSE line '{name}' at {}",
                         cfg.mount_point.display()
-                    )
-                })?;
+                    )));
+                }
+            };
             let notifier = session.notifier();
             let mut bg = session.spawn().with_context(|| {
                 format!(
@@ -1801,6 +1860,35 @@ mod tests {
 
         let t = unix_to_system_time(1_700_000_000, 123_456_789);
         assert_eq!(system_time_to_unix(t), (1_700_000_000, 123_456_789));
+    }
+
+    #[test]
+    fn build_fuser_config_and_permission_denied_helpers() {
+        let cfg_allow = build_fuser_config("alpha", true);
+        assert_eq!(cfg_allow.acl, SessionACL::All);
+        assert!(cfg_allow
+            .mount_options
+            .contains(&MountOption::DefaultPermissions));
+
+        let cfg_owner = build_fuser_config("alpha", false);
+        assert_eq!(cfg_owner.acl, SessionACL::Owner);
+        assert!(!cfg_owner
+            .mount_options
+            .contains(&MountOption::DefaultPermissions));
+
+        assert!(is_permission_denied(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "only allowed if 'user_allow_other' is set"
+        )));
+        assert!(is_permission_denied(&io::Error::from_raw_os_error(
+            libc::EPERM
+        )));
+        assert!(is_permission_denied(&io::Error::from_raw_os_error(
+            libc::EACCES
+        )));
+        assert!(!is_permission_denied(&io::Error::from_raw_os_error(
+            libc::ENOENT
+        )));
     }
 
     #[test]

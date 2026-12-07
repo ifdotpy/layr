@@ -16,12 +16,15 @@ pub mod nbd;
 pub mod snapshotter;
 
 pub use block_store::{
-    BlockBackend, ChunkStats, ChunkedBlockDevice, CowBlockDevice, RemoteChunkFetcher,
+    hotset_file_path, load_hotset_indices, save_hotset_indices, BlockBackend, ChunkStats,
+    ChunkedBlockDevice, CowBlockDevice, FetchTier, HotsetRecorder, RemoteChunkFetcher,
+    HOTSET_MAX_CHUNKS, HOTSET_RECORD_WINDOW,
 };
 pub use client::{node_freeze, node_health, node_mount, node_unmount, DEFAULT_NODE_SOCKET};
 pub use daemon::{
-    run_node_daemon, FreezeRequest, FreezeResponse, MountRequest, MountResponse, NodeDaemonConfig,
-    NodeHealthResponse, UnmountRequest,
+    run_node_daemon, spawn_metrics_server, DaemonState, FreezeRequest, FreezeResponse,
+    MountRequest, MountResponse, NodeDaemonConfig, NodeHealthResponse, UnmountRequest,
+    PROMETHEUS_CONTENT_TYPE,
 };
 pub use debug::{
     debug_freeze, debug_restore, DebugFreezeReport, DebugFreezeSpec, DebugRestoreReport,
@@ -347,6 +350,277 @@ mod tests {
         );
         assert_eq!(rrep.metadata.exit_code, Some(101));
         assert!(out_dir.join("DEBUG_META.json").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotset_record_persist_reload_and_prefetch_enqueues_exact_chunks() {
+        let dir = tmp_dir("hotset");
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        // Create enough data (> 6 x 64 KiB chunks) so we have distinct cold data chunks beyond metadata.
+        for i in 0..8 {
+            let payload: Vec<u8> = (0..(64 * 1024))
+                .map(|b| ((b + i * 31) % 251) as u8)
+                .collect();
+            fs::write(src.join(format!("blob_{i:02}.bin")), &payload).unwrap();
+        }
+
+        let data_root = dir.join("node-data");
+        let pool = ObjectPool::open(data_root.join("objects")).unwrap();
+        let rep = build_erofs_tree_to_pool(
+            &src,
+            1_796_500_000,
+            1001,
+            1001,
+            DEFAULT_IMAGE_CHUNK_SIZE,
+            None,
+            &pool,
+        )
+        .unwrap();
+        assert!(rep.chunk_count >= 8, "expected >= 8 chunks, got {}", rep.chunk_count);
+
+        let tree = Tree::decode(&pool.get_blob(&rep.tree_id).unwrap()).unwrap();
+        let img_oid = tree.entries.get(IMAGE_ENTRY_EROFS).unwrap().object_id.unwrap();
+        let cm = pool.get_chunk_manifest(&img_oid).unwrap();
+        let tree_hex = rep.tree_id.to_hex();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // Mount #1: access specific non-sequential chunks (with duplicates) during learning window.
+        let stats1 = Arc::new(ChunkStats::default());
+        let dev1 = ChunkedBlockDevice::new(
+            rep.manifest.clone(),
+            cm.chunks.clone(),
+            pool.clone(),
+            RemoteChunkFetcher::None,
+            rt.handle().clone(),
+            32,
+            stats1,
+        )
+        .with_hotset(tree_hex.clone(), data_root.clone());
+
+        let _ = dev1.load_chunk(5).unwrap();
+        let _ = dev1.load_chunk(2).unwrap();
+        let _ = dev1.load_chunk(7).unwrap();
+        let _ = dev1.load_chunk(2).unwrap(); // duplicate should not be recorded twice
+        let flushed = dev1.flush_hotset().unwrap();
+        assert_eq!(flushed, 3);
+
+        // Recording after flush/close must be ignored.
+        dev1.record_chunk_access(4);
+        assert_eq!(dev1.flush_hotset().unwrap(), 3);
+
+        let hs_path = hotset_file_path(&data_root, &tree_hex);
+        assert!(hs_path.is_file(), "expected hotset file at {}", hs_path.display());
+        assert_eq!(load_hotset_indices(&hs_path).unwrap(), vec![5, 2, 7]);
+        // Ensure atomic tmp+rename left no stray .tmp files.
+        let hotset_dir = hs_path.parent().unwrap();
+        for entry in fs::read_dir(hotset_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.contains(".tmp."), "stray temp file left behind: {name}");
+        }
+
+        // Mount #2: fresh device with cold RAM LRU loads learned hotset and enqueues exact chunks.
+        let stats2 = Arc::new(ChunkStats::default());
+        let dev2 = ChunkedBlockDevice::new(
+            rep.manifest.clone(),
+            cm.chunks.clone(),
+            pool.clone(),
+            RemoteChunkFetcher::None,
+            rt.handle().clone(),
+            32,
+            stats2.clone(),
+        )
+        .with_hotset(tree_hex.clone(), data_root.clone());
+
+        assert_eq!(dev2.load_learned_hotset().unwrap(), vec![5, 2, 7]);
+        let enqueued = dev2.prefetch_hot_chunks();
+        assert_eq!(enqueued, vec![5, 2, 7]);
+        assert_eq!(
+            stats2
+                .hotset_prefetched_chunks
+                .load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
+
+        // Wait briefly for the async NVMe->RAM warm task to populate the LRU for learned chunks.
+        rt.block_on(async {
+            for _ in 0..50 {
+                if dev2.is_chunk_in_ram(5) && dev2.is_chunk_in_ram(2) && dev2.is_chunk_in_ram(7) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        assert!(dev2.is_chunk_in_ram(5));
+        assert!(dev2.is_chunk_in_ram(2));
+        assert!(dev2.is_chunk_in_ram(7));
+
+        // Verify the 4096 unique chunk cap in HotsetRecorder.
+        let cap_rec = HotsetRecorder::new("cap-test-tree", data_root.clone());
+        for i in 0..(HOTSET_MAX_CHUNKS + 250) {
+            cap_rec.record(i);
+        }
+        assert!(!cap_rec.is_recording());
+        assert_eq!(cap_rec.recorded_indices().len(), HOTSET_MAX_CHUNKS);
+        assert_eq!(
+            load_hotset_indices(&cap_rec.path()).unwrap().len(),
+            HOTSET_MAX_CHUNKS
+        );
+
+        // Verify background timer auto-persists hotset when the recording window closes.
+        let win_tree = "window-auto-flush-tree";
+        let dev_win = ChunkedBlockDevice::new(
+            rep.manifest.clone(),
+            cm.chunks,
+            pool,
+            RemoteChunkFetcher::None,
+            rt.handle().clone(),
+            32,
+            Arc::new(ChunkStats::default()),
+        )
+        .with_hotset_window(
+            win_tree,
+            data_root.clone(),
+            std::time::Duration::from_millis(25),
+        );
+        dev_win.record_chunk_access(1);
+        dev_win.record_chunk_access(3);
+        let win_path = hotset_file_path(&data_root, win_tree);
+        rt.block_on(async {
+            for _ in 0..50 {
+                if win_path.is_file() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        assert_eq!(load_hotset_indices(&win_path).unwrap(), vec![1, 3]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prometheus_metrics_render_and_http_endpoints() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tmp_dir("prom-metrics");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let cfg = NodeDaemonConfig {
+            socket_path: dir.join("node.sock"),
+            data_root: dir.join("data"),
+            mount_root: dir.join("mounts"),
+            layr_home: dir.join("home"),
+            ..NodeDaemonConfig::default()
+        };
+        assert_eq!(cfg.metrics_listen, None);
+
+        let state = Arc::new(DaemonState::new(cfg.clone(), rt.handle().clone()).unwrap());
+        state.stats().mem_hits.store(7, Ordering::Relaxed);
+        state.stats().nvme_hits.store(11, Ordering::Relaxed);
+        state.stats().record_remote_hit(FetchTier::Peer, 4096);
+        state.stats().record_remote_hit(FetchTier::Peer, 8192);
+        state.stats().record_remote_hit(FetchTier::S3, 16384);
+        state
+            .stats()
+            .hotset_prefetched_chunks
+            .store(42, Ordering::Relaxed);
+
+        let rendered = state.render_prometheus_metrics();
+        assert!(rendered.contains("# HELP layr_node_chunk_hits_total "));
+        assert!(rendered.contains("# TYPE layr_node_chunk_hits_total counter\n"));
+        assert!(rendered.contains("layr_node_chunk_hits_total{tier=\"ram\"} 7\n"));
+        assert!(rendered.contains("layr_node_chunk_hits_total{tier=\"nvme\"} 11\n"));
+        assert!(rendered.contains("layr_node_chunk_hits_total{tier=\"peer\"} 2\n"));
+        assert!(rendered.contains("layr_node_chunk_hits_total{tier=\"s3\"} 1\n"));
+        assert!(rendered.contains("# TYPE layr_node_bytes_fetched_total counter\n"));
+        assert!(rendered.contains("layr_node_bytes_fetched_total 28672\n"));
+        assert!(rendered.contains("# TYPE layr_node_mounts_active gauge\n"));
+        assert!(rendered.contains("layr_node_mounts_active 0\n"));
+        assert!(rendered.contains("# TYPE layr_node_hotset_prefetched_chunks_total counter\n"));
+        assert!(rendered.contains("layr_node_hotset_prefetched_chunks_total 42\n"));
+
+        // Verify gauge formatting with non-zero active mount count.
+        let with_mounts = state.stats().render_prometheus_metrics(3);
+        assert!(with_mounts.contains("layr_node_mounts_active 3\n"));
+
+        // Verify optional TCP metrics_listen server serves GET /metrics & GET /health (and rejects /v1/mount).
+        rt.block_on(async {
+            let (addr, handle) = spawn_metrics_server("127.0.0.1:0", state.clone())
+                .await
+                .unwrap();
+
+            let client = reqwest::Client::new();
+            let resp = client
+                .get(format!("http://{addr}/metrics"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            assert_eq!(
+                resp.headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok()),
+                Some(PROMETHEUS_CONTENT_TYPE)
+            );
+            let body = resp.text().await.unwrap();
+            assert_eq!(body, rendered);
+
+            let health_resp = client
+                .get(format!("http://{addr}/health"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(health_resp.status(), reqwest::StatusCode::OK);
+            let health_json: NodeHealthResponse = health_resp.json().await.unwrap();
+            assert_eq!(health_json.status, "ok");
+            assert_eq!(health_json.hotset_prefetched_chunks, 42);
+
+            let forbidden_resp = client
+                .post(format!("http://{addr}/v1/mount"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(forbidden_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+            handle.abort();
+        });
+
+        // Verify GET /metrics over the Unix socket HTTP server returns 200 OK + Prometheus Content-Type.
+        rt.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let (mut cli, srv) = tokio::net::UnixStream::pair().unwrap();
+            let st = state.clone();
+            let srv_task = tokio::spawn(async move {
+                let io = hyper_util::rt::TokioIo::new(srv);
+                let svc = hyper::service::service_fn(move |req| {
+                    crate::daemon::handle_http(req, st.clone())
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+
+            cli.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut raw = String::new();
+            cli.read_to_string(&mut raw).await.unwrap();
+
+            assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected response: {raw}");
+            assert!(
+                raw.to_ascii_lowercase()
+                    .contains(&format!("content-type: {}", PROMETHEUS_CONTENT_TYPE)),
+                "missing Prometheus content-type header in: {raw}"
+            );
+            assert!(raw.ends_with(&rendered));
+
+            let _ = srv_task.await;
+        });
 
         let _ = fs::remove_dir_all(&dir);
     }

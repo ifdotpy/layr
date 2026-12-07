@@ -24,6 +24,22 @@ const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// Default pairing code lifetime (10 minutes).
 pub const DEFAULT_PAIR_TTL_SECS: u64 = 600;
 
+/// Map a named pairing role (`"reader"`, `"contributor"`, `"admin"`) to its base capabilities.
+pub fn caps_for_role(role: &str) -> Result<Vec<String>> {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "reader" => Ok(vec!["read".to_string()]),
+        "contributor" => Ok(vec!["read".to_string(), "write".to_string()]),
+        "admin" => Ok(vec![
+            "read".to_string(),
+            "write".to_string(),
+            "run".to_string(),
+        ]),
+        other => bail!(
+            "unknown pairing role '{other}' (expected 'reader', 'contributor', or 'admin')"
+        ),
+    }
+}
+
 /// Generate a human-friendly 8-character single-use Crockford Base32 code (`XXXX-XXXX`).
 pub fn generate_pair_code() -> String {
     let mut rnd = [0u8; 8];
@@ -81,33 +97,70 @@ pub struct ConsumedPairGrant {
 }
 
 impl PeerPairState {
-    /// Create a fresh single-use pairing state with an automatically generated 8-char code.
+    /// Create a fresh single-use pairing state with an automatically generated 8-char code
+    /// and default full capabilities (`read`, `write`, `run`).
     pub fn generate(
         ttl_secs: u64,
         granted_layers: Vec<String>,
         project: Option<String>,
     ) -> Self {
-        let code = generate_pair_code();
-        Self::with_code(code, ttl_secs, granted_layers, project)
+        Self::generate_with_caps(
+            ttl_secs,
+            vec!["read".into(), "write".into(), "run".into()],
+            granted_layers,
+            project,
+        )
     }
 
-    /// Create a single-use pairing state with a caller-specified code.
+    /// Create a fresh single-use pairing state with explicit base capabilities (`base_caps`)
+    /// and an optional list of private `layers` to unlock.
+    pub fn generate_with_caps(
+        ttl_secs: u64,
+        base_caps: Vec<String>,
+        layers: Vec<String>,
+        project: Option<String>,
+    ) -> Self {
+        let code = generate_pair_code();
+        Self::with_code_and_caps(code, ttl_secs, base_caps, layers, project)
+    }
+
+    /// Create a single-use pairing state with a caller-specified code and default capabilities
+    /// (`read`, `write`, `run`).
     pub fn with_code(
         code: impl Into<String>,
         ttl_secs: u64,
         granted_layers: Vec<String>,
         project: Option<String>,
     ) -> Self {
+        Self::with_code_and_caps(
+            code,
+            ttl_secs,
+            vec!["read".into(), "write".into(), "run".into()],
+            granted_layers,
+            project,
+        )
+    }
+
+    /// Create a single-use pairing state with a caller-specified code, explicit `base_caps`,
+    /// and optional private `granted_layers`.
+    pub fn with_code_and_caps(
+        code: impl Into<String>,
+        ttl_secs: u64,
+        base_caps: Vec<String>,
+        granted_layers: Vec<String>,
+        project: Option<String>,
+    ) -> Self {
         let display_code = code.into();
         let normalized_code = normalize_code(&display_code);
-        let mut caps: BTreeSet<String> = ["read", "write", "run"]
+        let mut caps: BTreeSet<String> = base_caps
             .into_iter()
-            .map(str::to_string)
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty() && !c.starts_with("layer:"))
             .collect();
         let clean_layers: Vec<String> = granted_layers
             .into_iter()
             .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty() && l != "main")
+            .filter(|l| !l.is_empty() && l != "main" && l != "*")
             .collect();
         for l in &clean_layers {
             caps.insert(format!("layer:{l}"));
@@ -243,10 +296,9 @@ pub fn handle_pair_request(
             .collect()
     };
 
-    let mut caps: BTreeSet<String> = ["read", "write", "run"]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    // Grant ONLY the pairing state's base capabilities plus `layer:<l>` for each
+    // explicitly authorized private layer (never implicitly grant `layer:*` or `run`).
+    let mut caps: BTreeSet<String> = BTreeSet::new();
     for c in &grant.granted_caps {
         if !c.starts_with("layer:") {
             caps.insert(c.clone());

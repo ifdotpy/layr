@@ -543,6 +543,7 @@ pub struct DaemonStartOptions {
     pub mem_cache_mb: usize,
     pub uid: u16,
     pub gid: u16,
+    pub metrics_listen: Option<String>,
     pub snapshotter: bool,
     pub snapshotter_socket: PathBuf,
     pub snapshotter_root: PathBuf,
@@ -562,6 +563,7 @@ pub fn cmd_daemon_start(ctx: &CliCtx, opts: DaemonStartOptions) -> Result<()> {
             cmd_net::PeerServeOptions {
                 listen: opts.listen,
                 enable_pair: opts.pair,
+                pair_caps: None,
                 pair_layers: opts.layers,
                 pair_ttl: opts.ttl,
                 pair_project: opts.pair_project,
@@ -583,6 +585,7 @@ pub fn cmd_daemon_start(ctx: &CliCtx, opts: DaemonStartOptions) -> Result<()> {
                     opts.mem_cache_mb,
                     opts.uid,
                     opts.gid,
+                    opts.metrics_listen,
                 );
             }
             let node_cfg = NodeDaemonConfig {
@@ -595,6 +598,7 @@ pub fn cmd_daemon_start(ctx: &CliCtx, opts: DaemonStartOptions) -> Result<()> {
                 mem_cache_mb: opts.mem_cache_mb,
                 default_uid: opts.uid,
                 default_gid: opts.gid,
+                metrics_listen: opts.metrics_listen,
             };
             let snap_cfg = SnapshotterConfig {
                 socket_path: opts.snapshotter_socket,

@@ -7,9 +7,9 @@ use anyhow::{anyhow, bail, Result};
 use layr_cache::CacheManager;
 use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo};
 use layr_net::{
-    grant_caps, lazy_clone_project, list_peers, open_home_peers_db, pair_with_peer, sync_pull,
-    sync_pull_git_layers, sync_push_git_layers, sync_push_tags, sync_push_with_options,
-    PeerPairState, PeerServer,
+    caps_for_role, grant_caps, lazy_clone_project, list_peers, open_home_peers_db, pair_with_peer,
+    revoke_caps, revoke_peer, rotate_private_layer_key, sync_pull, sync_pull_git_layers,
+    sync_push_git_layers, sync_push_tags, sync_push_with_options, PeerPairState, PeerServer,
 };
 use layr_run::build_remote_run_handler;
 use std::fs;
@@ -36,6 +36,7 @@ pub fn cmd_peer_id(ctx: &CliCtx) -> Result<()> {
 pub struct PeerServeOptions {
     pub listen: String,
     pub enable_pair: bool,
+    pub pair_caps: Option<Vec<String>>,
     pub pair_layers: Vec<String>,
     pub pair_ttl: u64,
     pub pair_project: Option<String>,
@@ -209,7 +210,19 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
     let cfg = GlobalConfig::load_or_init(&ctx.home)?;
     let pair_state = if opts.enable_pair {
         let proj = opts.pair_project.or_else(|| ctx.project.clone());
-        let ps = Arc::new(PeerPairState::generate(opts.pair_ttl, opts.pair_layers.clone(), proj));
+        let ps = match opts.pair_caps.clone() {
+            Some(caps) => Arc::new(PeerPairState::generate_with_caps(
+                opts.pair_ttl,
+                caps,
+                opts.pair_layers.clone(),
+                proj,
+            )),
+            None => Arc::new(PeerPairState::generate(
+                opts.pair_ttl,
+                opts.pair_layers.clone(),
+                proj,
+            )),
+        };
         Some(ps)
     } else {
         None
@@ -238,13 +251,16 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
         }
         if let Some(ref ps) = pair_state {
             println!("  pair code: {} (valid {}s)", ps.code(), opts.pair_ttl);
+            if let Some(ref caps) = opts.pair_caps {
+                println!("  caps:      {caps:?}");
+            }
             let layer_flags: String = opts
                 .pair_layers
                 .iter()
                 .map(|l| format!(" --layer {l}"))
                 .collect();
             println!(
-                "  join cmd:  layr peer join http://{addr} {}{}",
+                "  join cmd:  layr trust join http://{addr} {}{}",
                 ps.code(),
                 layer_flags
             );
@@ -382,6 +398,85 @@ pub fn cmd_peer_grant(ctx: &CliCtx, peer_id: String, caps: Vec<String>) -> Resul
     let db = open_home_peers_db(&ctx.home)?;
     grant_caps(&db, &peer_id, &caps)?;
     println!("Granted caps {:?} to peer '{peer_id}'", caps);
+    Ok(())
+}
+
+pub fn cmd_trust_invite(
+    ctx: &CliCtx,
+    role: String,
+    listen: String,
+    layers: Vec<String>,
+    ttl: u64,
+    pair_project: Option<String>,
+) -> Result<()> {
+    let caps = caps_for_role(&role)?;
+    println!("Creating one-time '{role}' invite (caps={caps:?}, layers={layers:?})");
+    cmd_peer_serve(
+        ctx,
+        PeerServeOptions {
+            listen,
+            enable_pair: true,
+            pair_caps: Some(caps),
+            pair_layers: layers,
+            pair_ttl: ttl,
+            pair_project,
+            keep_cache_entries: 0,
+            gc_interval_secs: 0,
+            gc_grace_secs: 600,
+            prewarm_pool: false,
+        },
+    )
+}
+
+pub fn cmd_trust_revoke(
+    ctx: &CliCtx,
+    peer_id: String,
+    caps: Vec<String>,
+    all: bool,
+    rotate_layers: Vec<String>,
+) -> Result<()> {
+    let db = open_home_peers_db(&ctx.home)?;
+    if all || caps.is_empty() {
+        let removed = revoke_peer(&db, &peer_id)?;
+        if removed {
+            println!("Revoked peer '{peer_id}' completely");
+        } else {
+            println!("Peer '{peer_id}' was not registered");
+        }
+    } else {
+        let remaining = revoke_caps(&db, &peer_id, &caps)?;
+        println!(
+            "Revoked caps {:?} from peer '{peer_id}' (remaining={:?})",
+            caps, remaining
+        );
+    }
+
+    let mut layers_to_rotate: Vec<String> = rotate_layers;
+    for cap in &caps {
+        if let Some(lname) = cap.strip_prefix("layer:") {
+            if !lname.is_empty() && lname != "*" && !layers_to_rotate.iter().any(|l| l == lname) {
+                layers_to_rotate.push(lname.to_string());
+            }
+        }
+    }
+    if !layers_to_rotate.is_empty() {
+        let repo = ctx.open_repo()?;
+        for lname in layers_to_rotate {
+            let rep = rotate_private_layer_key(&repo, &lname)?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "Rotated E2EE key for private layer '{}': {} -> {} (authorized_peers={}, history={})",
+                    rep.layer,
+                    rep.old_key_id,
+                    rep.new_key_id,
+                    rep.authorized_peers.len(),
+                    rep.history_path.display()
+                );
+            }
+        }
+    }
     Ok(())
 }
 

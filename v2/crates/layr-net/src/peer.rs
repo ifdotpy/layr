@@ -6,11 +6,19 @@ use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use ed25519_dalek::VerifyingKey;
 use layr_core::{
-    now_unix, verify_peer_signature, GlobalConfig, LocalPeerConfig, PeerRecord, ProjectDb, Repo,
+    now_unix, verify_peer_signature, GlobalConfig, LayerVisibility, LocalPeerConfig, PeerRecord,
+    ProjectDb, Repo,
 };
+use layr_objects::{wrap_layer_key, LayerKey};
 use rusqlite::params;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 pub const HEADER_PEER: &str = "x-layr-peer";
 pub const HEADER_SIG: &str = "x-layr-sig";
@@ -154,6 +162,28 @@ pub fn remove_peer(db: &ProjectDb, peer_id: &str) -> Result<bool> {
     Ok(n > 0)
 }
 
+/// Remove a peer from the `peers` table completely. Returns `true` if a row was deleted.
+/// When called on the home-wide `peers.sqlite`, also removes the peer from all
+/// `<home>/projects/*/meta.sqlite` registries so `PeerServer` immediately rejects it.
+pub fn revoke_peer(db: &ProjectDb, peer_id: &str) -> Result<bool> {
+    let mut removed = remove_peer(db, peer_id)?;
+    if db.path().file_name() == Some(OsStr::new("peers.sqlite")) {
+        if let Some(home) = db.path().parent() {
+            for proj in Repo::list_projects(home).unwrap_or_default() {
+                let proj_db_path = home.join("projects").join(&proj).join("meta.sqlite");
+                if proj_db_path.is_file() {
+                    if let Ok(pdb) = ProjectDb::open(&proj_db_path) {
+                        if let Ok(true) = remove_peer(&pdb, peer_id) {
+                            removed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// Add declarative capabilities (`read`, `write`, `admin`, `run`, `layer:<name>`) to a peer.
 pub fn grant_caps(db: &ProjectDb, peer_id: &str, caps: &[String]) -> Result<PeerRecord> {
     let mut peer = get_peer(db, peer_id)?
@@ -176,11 +206,22 @@ pub fn grant_caps(db: &ProjectDb, peer_id: &str, caps: &[String]) -> Result<Peer
     Ok(peer)
 }
 
-/// Revoke capabilities from a peer.
-pub fn revoke_caps(db: &ProjectDb, peer_id: &str, caps: &[String]) -> Result<PeerRecord> {
+/// Revoke capabilities from a peer. Returns the peer's remaining capabilities.
+/// Fails if the peer is not found in `db`.
+/// When called on the home-wide `peers.sqlite`, also propagates the revocation
+/// to matching peer rows in `<home>/projects/*/meta.sqlite`.
+pub fn revoke_caps(
+    db: &ProjectDb,
+    peer_id: &str,
+    caps_to_remove: &[String],
+) -> Result<Vec<String>> {
     let mut peer = get_peer(db, peer_id)?
         .ok_or_else(|| anyhow!("peer '{peer_id}' not found in registry"))?;
-    let revoke: BTreeSet<&str> = caps.iter().map(|s| s.as_str()).collect();
+    let revoke: BTreeSet<&str> = caps_to_remove
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
     peer.caps.retain(|c| !revoke.contains(c.as_str()));
     let caps_json = serde_json::to_string(&peer.caps)?;
     db.write(|tx| {
@@ -190,7 +231,180 @@ pub fn revoke_caps(db: &ProjectDb, peer_id: &str, caps: &[String]) -> Result<Pee
         )?;
         Ok(())
     })?;
-    Ok(peer)
+
+    if db.path().file_name() == Some(OsStr::new("peers.sqlite")) {
+        if let Some(home) = db.path().parent() {
+            for proj in Repo::list_projects(home).unwrap_or_default() {
+                let proj_db_path = home.join("projects").join(&proj).join("meta.sqlite");
+                if proj_db_path.is_file() {
+                    if let Ok(pdb) = ProjectDb::open(&proj_db_path) {
+                        if let Ok(Some(mut proj_peer)) = get_peer(&pdb, peer_id) {
+                            proj_peer.caps.retain(|c| !revoke.contains(c.as_str()));
+                            if let Ok(proj_caps_json) = serde_json::to_string(&proj_peer.caps) {
+                                let _ = pdb.write(|tx| {
+                                    tx.execute(
+                                        "UPDATE peers SET caps_json = ?1 WHERE peer_id = ?2",
+                                        params![proj_caps_json, peer_id],
+                                    )?;
+                                    Ok(())
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(peer.caps)
+}
+
+/// Result of rotating a private layer's symmetric 32-byte encryption key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LayerKeyRotationReport {
+    pub layer: String,
+    pub old_key_id: String,
+    pub new_key_id: String,
+    pub history_path: PathBuf,
+    pub archived_key_count: usize,
+    /// Peer IDs in `<home>/peers.sqlite` that still hold `layer:<layer>` and received
+    /// a wrapped copy of the new key.
+    pub authorized_peers: Vec<String>,
+    /// Peer IDs that previously held a wrapped key for `<layer>` and no longer have access.
+    pub revoked_peers: Vec<String>,
+}
+
+/// Rotate the active 32-byte symmetric key for a private layer.
+///
+/// 1. Verifies `layer_name` is a private layer and the local peer holds its current key.
+/// 2. Archives the previous base64 key in append-only `<project>/keys/<layer>.history.json`.
+/// 3. Generates a brand-new random 32-byte `LayerKey`, wraps it for the local peer plus all
+///    remaining peers in `<home>/peers.sqlite` that still hold `layer:<layer_name>`, and
+///    updates `layers.key_id` and `layers.wrapped_keys_json` in `repo.db`.
+pub fn rotate_private_layer_key(
+    repo: &Repo,
+    layer_name: &str,
+) -> Result<LayerKeyRotationReport> {
+    let layer_name = layer_name.trim();
+    if layer_name.is_empty()
+        || layer_name == "main"
+        || layer_name.contains('/')
+        || layer_name.contains('\\')
+        || layer_name.contains("..")
+    {
+        bail!("invalid private layer name '{layer_name}'");
+    }
+
+    let layers = repo.list_layers()?;
+    let layer_rec = layers
+        .iter()
+        .find(|l| l.name == layer_name)
+        .ok_or_else(|| anyhow!("private layer '{layer_name}' not found"))?;
+    if layer_rec.visibility != LayerVisibility::Private {
+        bail!("layer '{layer_name}' is not a private layer");
+    }
+
+    let current_keys = repo.layer_keys()?;
+    let old_key = current_keys.get(layer_name).ok_or_else(|| {
+        anyhow!("local peer does not hold active key for private layer '{layer_name}'")
+    })?;
+    let old_key_id = old_key.key_id();
+    let old_key_b64 = old_key.to_base64();
+
+    let new_key = LayerKey::generate();
+    let new_key_id = new_key.key_id();
+    let local_peer_id = repo.global_cfg.peer.id.clone();
+    let my_box_pub = repo.global_cfg.peer.box_public_bytes()?;
+    let mut new_wrapped_keys = vec![wrap_layer_key(
+        &new_key,
+        layer_name,
+        &local_peer_id,
+        &my_box_pub,
+    )?];
+
+    // Inspect `<home>/peers.sqlite` for remaining peers that still hold `layer:<layer_name>`.
+    let mut authorized_set: BTreeSet<String> = BTreeSet::new();
+    let home_peers_path = repo.home.join("peers.sqlite");
+    if home_peers_path.is_file() {
+        let home_db = open_home_peers_db(&repo.home)?;
+        for peer in list_peers(&home_db)? {
+            if peer.peer_id == local_peer_id {
+                continue;
+            }
+            if has_layer_cap(&peer, layer_name) {
+                let peer_box_pub = decode_box_public(&peer.pub_box)?;
+                new_wrapped_keys.push(wrap_layer_key(
+                    &new_key,
+                    layer_name,
+                    &peer.peer_id,
+                    &peer_box_pub,
+                )?);
+                authorized_set.insert(peer.peer_id);
+            }
+        }
+    }
+
+    // Any peer that previously held a wrapped key and is no longer authorized lost access.
+    let mut revoked_set: BTreeSet<String> = BTreeSet::new();
+    for wk in &layer_rec.wrapped_keys {
+        if wk.peer_id != local_peer_id && !authorized_set.contains(&wk.peer_id) {
+            revoked_set.insert(wk.peer_id.clone());
+        }
+    }
+
+    // Archive the previous key under `<project>/keys/<layer>.history.json` (append-only)
+    // BEFORE overwriting the active key in `meta.sqlite`.
+    let keys_dir = repo.project_dir.join("keys");
+    fs::create_dir_all(&keys_dir)?;
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&keys_dir, fs::Permissions::from_mode(0o700));
+    }
+    let history_path = keys_dir.join(format!("{layer_name}.history.json"));
+    let mut history: Vec<String> = if history_path.is_file() {
+        let raw = fs::read_to_string(&history_path)?;
+        serde_json::from_str(&raw).map_err(|e| {
+            anyhow!(
+                "corrupt key history file '{}': {e}",
+                history_path.display()
+            )
+        })?
+    } else {
+        Vec::new()
+    };
+    history.push(old_key_b64);
+    let history_bytes = serde_json::to_vec_pretty(&history)?;
+    let tmp_path = keys_dir.join(format!(
+        ".{layer_name}.history.tmp.{}.{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    fs::write(&tmp_path, &history_bytes)?;
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp_path, &history_path)?;
+
+    // Persist the rotated key into the active layer keystore (`layers` table in `meta.sqlite`).
+    let wrapped_json = serde_json::to_string(&new_wrapped_keys)?;
+    repo.db.write(|tx| {
+        tx.execute(
+            "UPDATE layers SET key_id = ?1, wrapped_keys_json = ?2 WHERE name = ?3",
+            params![new_key_id, wrapped_json, layer_name],
+        )?;
+        Ok(())
+    })?;
+
+    Ok(LayerKeyRotationReport {
+        layer: layer_name.to_string(),
+        old_key_id,
+        new_key_id,
+        history_path,
+        archived_key_count: history.len(),
+        authorized_peers: authorized_set.into_iter().collect(),
+        revoked_peers: revoked_set.into_iter().collect(),
+    })
 }
 
 /// Check whether `peer` possesses capability `required` (with `"admin"` implying all caps).

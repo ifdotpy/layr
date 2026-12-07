@@ -1268,6 +1268,7 @@ fn e2e_v23_unified_cli_surface_and_legacy_aliases() {
         "  daemon ",
         "  sys ",
         "  git ",
+        "  mcp ",
     ] {
         assert!(help.contains(expected), "missing v2.3 command `{expected}` in --help:\n{help}");
     }
@@ -1388,6 +1389,28 @@ fn e2e_v23_unified_cli_surface_and_legacy_aliases() {
     let stats = assert_ok(&run_layr(&home, Some(&main_dir), &["sys", "stats"]), "layr sys stats");
     assert!(stats.contains("Action cache (layr-cc):"), "sys stats: {stats}");
     assert_ok(&run_layr(&home, Some(&main_dir), &["sys", "doctor"]), "layr sys doctor");
+
+    // 6. Native MCP stdio server (`layr mcp serve`) end-to-end tool call.
+    use std::io::Write as _;
+    let mut mcp_child = Command::new(layr_bin())
+        .current_dir(&main_dir)
+        .env("LAYR_HOME", &home)
+        .args(["mcp", "serve"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = mcp_child.stdin.take().unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"layr_sys_stats","arguments":{{}}}}}}"#).unwrap();
+    }
+    let mcp_out = mcp_child.wait_with_output().unwrap();
+    assert!(mcp_out.status.success(), "layr mcp serve failed: {}", String::from_utf8_lossy(&mcp_out.stderr));
+    let mcp_stdout = String::from_utf8_lossy(&mcp_out.stdout);
+    assert!(mcp_stdout.contains("layr_status") && mcp_stdout.contains("layr_fork"), "mcp tools/list: {mcp_stdout}");
+    assert!(mcp_stdout.contains("action_cache"), "mcp layr_sys_stats call: {mcp_stdout}");
 
     let _ = fs::remove_dir_all(&home);
 }

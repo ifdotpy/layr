@@ -11,16 +11,16 @@ pub mod s3_sigv4;
 
 pub use cascade::{CascadeStats, PeerActionCache, ReadThroughCascade};
 pub use pairing::{
-    generate_pair_code, handle_pair_request, pair_with_peer, pair_with_peer_async,
+    caps_for_role, generate_pair_code, handle_pair_request, pair_with_peer, pair_with_peer_async,
     ConsumedPairGrant, PairGrantedLayer, PairOutcome, PairRequest, PairResponse, PeerPairState,
     DEFAULT_PAIR_TTL_SECS,
 };
 pub use peer::{
     canonical_request_payload, decode_box_public, derive_peer_id, find_peer_in_home, get_peer,
     grant_caps, has_cap, has_layer_cap, list_peers, open_home_peers_db, register_peer,
-    register_peer_in_home, remove_peer, revoke_caps, sign_request, validate_peer_record,
-    verify_request_sig, RequestAuthHeaders, HEADER_PEER, HEADER_SIG, HEADER_TS,
-    MAX_CLOCK_SKEW_SECS,
+    register_peer_in_home, remove_peer, revoke_caps, revoke_peer, rotate_private_layer_key,
+    sign_request, validate_peer_record, verify_request_sig, LayerKeyRotationReport,
+    RequestAuthHeaders, HEADER_PEER, HEADER_SIG, HEADER_TS, MAX_CLOCK_SKEW_SECS,
 };
 pub use protocol::{
     read_project_meta_snapshot, validate_raw_blob_frame, ActionCacheRecord, AttachmentRecord,
@@ -1915,5 +1915,411 @@ mod tests {
 
         server.shutdown();
         let _ = fs::remove_dir_all(&home_srv);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prometheus_metrics_endpoint_exposes_live_counters_pool_and_action_cache() {
+        let home = init_named_home("prom-metrics", "studio-prom");
+        let repo = Repo::init(&home, "demo").unwrap();
+
+        // Seed an object in the pool and persisted action_cache_stats.json for project `demo`.
+        let seeded_blob = repo.pool.put_blob(b"prometheus-test-blob-payload").unwrap();
+        assert!(repo.pool.has_blob(&seeded_blob));
+        fs::write(
+            repo.project_dir.join("action_cache_stats.json"),
+            serde_json::json!({
+                "hits": 12,
+                "direct_hits": 7,
+                "remote_hits": 4,
+                "remote_errors": 1,
+                "misses": 3,
+                "passthroughs": 2
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let server = PeerServer::bind(&home, "127.0.0.1:0", None, None)
+            .await
+            .unwrap();
+        let client = PeerClient::new(server.http_url(), repo.global_cfg.peer.clone()).unwrap();
+
+        // Exercise live server traffic: health + action miss + action put + action hit.
+        let _ = client.health().await.unwrap();
+        assert!(client.get_action("demo", "cc:missing_key").await.unwrap().is_none());
+        let action_payload = b"compiled-object-bytes-1234567890";
+        let action_oid = repo.pool.put_blob(action_payload).unwrap();
+        client
+            .put_action("demo", "cc:hit_key", &action_oid, action_payload)
+            .await
+            .unwrap();
+        let fetched = client.get_action("demo", "cc:hit_key").await.unwrap();
+        assert!(fetched.is_some());
+
+        // Scrape unauthenticated GET /metrics directly via reqwest to inspect Content-Type + body.
+        let http = reqwest::Client::new();
+        let resp = http
+            .get(format!("{}/metrics", server.http_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(ct, "text/plain; version=0.0.4; charset=utf-8");
+        let body = resp.text().await.unwrap();
+
+        let metric_u64 = |prefix: &str| -> u64 {
+            body.lines()
+                .find_map(|line| line.strip_prefix(prefix).and_then(|v| v.trim().parse::<u64>().ok()))
+                .unwrap_or_else(|| panic!("missing metric '{prefix}' in:\n{body}"))
+        };
+
+        assert!(metric_u64("layr_peer_requests_total ") >= 5);
+        assert_eq!(metric_u64("layr_peer_action_hits_total "), 1);
+        assert_eq!(metric_u64("layr_peer_action_misses_total "), 1);
+        assert!(metric_u64("layr_peer_bytes_sent_total ") > 0);
+        assert!(metric_u64("layr_peer_bytes_received_total ") >= action_payload.len() as u64);
+        assert!(metric_u64("layr_object_pool_blobs ") >= 2);
+        assert!(metric_u64("layr_object_pool_bytes ") > 0);
+
+        assert_eq!(metric_u64("layr_action_cache_hits_total{project=\"demo\"} "), 12);
+        assert_eq!(metric_u64("layr_action_cache_direct_hits_total{project=\"demo\"} "), 7);
+        assert_eq!(metric_u64("layr_action_cache_remote_hits_total{project=\"demo\"} "), 4);
+        assert_eq!(metric_u64("layr_action_cache_remote_errors_total{project=\"demo\"} "), 1);
+        assert_eq!(metric_u64("layr_action_cache_misses_total{project=\"demo\"} "), 3);
+
+        // Verify PeerClient::metrics() helper returns valid Prometheus text too.
+        let body2 = client.metrics().await.unwrap();
+        assert!(body2.contains("# TYPE layr_peer_requests_total counter"));
+
+        server.shutdown();
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revoke_caps_and_revoke_peer_immediately_block_peer_server_requests() {
+        let home_a = init_named_home("revoke-a", "studio-a");
+        let home_b = init_named_home("revoke-b", "studio-b");
+        let _repo_a = Repo::init(&home_a, "demo").unwrap();
+
+        let pair_state = Arc::new(PeerPairState::generate(
+            DEFAULT_PAIR_TTL_SECS,
+            vec![],
+            Some("demo".into()),
+        ));
+        let code = pair_state.code();
+        let server = PeerServer::bind(&home_a, "127.0.0.1:0", Some(pair_state), None)
+            .await
+            .unwrap();
+
+        pair_with_peer_async(
+            &home_b,
+            Some("demo"),
+            &server.local_addr().to_string(),
+            &code,
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        let cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
+        let client_b = PeerClient::new(server.http_url(), cfg_b.peer.clone()).unwrap();
+
+        // Initially authorized for both read and write.
+        let pool_b = ObjectPool::open(home_b.join("objects")).unwrap();
+        let blob_id = pool_b.put_blob(b"authorized-write-payload").unwrap();
+        let raw_frame = pool_b.get_blob_raw_frame(&blob_id).unwrap();
+        client_b.has_objects(&[blob_id], &[]).await.unwrap();
+        client_b.put_blob(&blob_id, &raw_frame, false).await.unwrap();
+
+        // Revoking caps for an unknown peer must error.
+        let home_db = open_home_peers_db(&home_a).unwrap();
+        assert!(revoke_caps(&home_db, "nonexistent-peer-id", &["write".into()]).is_err());
+
+        // Revoke `write` from peer B -> returns remaining caps without `write`.
+        let remaining = revoke_caps(&home_db, &cfg_b.peer.id, &["write".into()]).unwrap();
+        assert!(remaining.contains(&"read".to_string()));
+        assert!(!remaining.contains(&"write".to_string()));
+
+        // PeerServer immediately rejects write with 403 Forbidden while read still succeeds!
+        let blob_id_2 = pool_b.put_blob(b"blocked-write-payload").unwrap();
+        let raw_frame_2 = pool_b.get_blob_raw_frame(&blob_id_2).unwrap();
+        let write_err = client_b
+            .put_blob(&blob_id_2, &raw_frame_2, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            write_err.contains("403"),
+            "expected 403 Forbidden after revoking write cap, got: {write_err}"
+        );
+        client_b.has_objects(&[blob_id], &[]).await.unwrap();
+
+        // Revoke peer B completely -> returns true, then false on repeat.
+        assert!(revoke_peer(&home_db, &cfg_b.peer.id).unwrap());
+        assert!(!revoke_peer(&home_db, &cfg_b.peer.id).unwrap());
+
+        // PeerServer immediately rejects ALL requests from peer B with 401 Unauthorized!
+        let read_err = client_b
+            .has_objects(&[blob_id], &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            read_err.contains("401"),
+            "expected 401 Unauthorized after revoking peer, got: {read_err}"
+        );
+
+        server.shutdown();
+        let _ = fs::remove_dir_all(&home_a);
+        let _ = fs::remove_dir_all(&home_b);
+    }
+
+    #[test]
+    fn rotate_private_layer_key_replaces_active_key_archives_old_and_tracks_peers() {
+        let home_a = init_named_home("rot-a", "studio-a");
+        let home_keep = init_named_home("rot-keep", "studio-keep");
+        let home_drop = init_named_home("rot-drop", "studio-drop");
+
+        let repo_a = Repo::init(&home_a, "demo").unwrap();
+        repo_a
+            .create_private_layer("private", vec![".env*".into()])
+            .unwrap();
+
+        // Reject public or missing layers.
+        assert!(rotate_private_layer_key(&repo_a, "main").is_err());
+        assert!(rotate_private_layer_key(&repo_a, "does-not-exist").is_err());
+
+        let old_key = repo_a.layer_keys().unwrap().remove("private").unwrap();
+
+        // Register two peers in `<home>/peers.sqlite` and grant both `layer:private`.
+        let cfg_keep = GlobalConfig::load_or_init(&home_keep).unwrap();
+        let cfg_drop = GlobalConfig::load_or_init(&home_drop).unwrap();
+        let home_db = open_home_peers_db(&home_a).unwrap();
+
+        for cfg in [&cfg_keep, &cfg_drop] {
+            register_peer(
+                &home_db,
+                &PeerRecord {
+                    peer_id: cfg.peer.id.clone(),
+                    name: cfg.peer.name.clone(),
+                    pub_sign: cfg.peer.sign_public_b64.clone(),
+                    pub_box: cfg.peer.box_public_b64.clone(),
+                    caps: vec!["read".into(), "write".into(), "layer:private".into()],
+                    added_at: now_unix(),
+                },
+            )
+            .unwrap();
+            repo_a
+                .grant_layer_to_peer(
+                    "private",
+                    &cfg.peer.id,
+                    &cfg.peer.box_public_bytes().unwrap(),
+                )
+                .unwrap();
+        }
+
+        // Revoke `layer:private` from `studio-drop`, then rotate the key.
+        revoke_caps(&home_db, &cfg_drop.peer.id, &["layer:private".into()]).unwrap();
+        let rep = rotate_private_layer_key(&repo_a, "private").unwrap();
+
+        assert_eq!(rep.layer, "private");
+        assert_eq!(rep.old_key_id, old_key.key_id());
+        assert_ne!(rep.new_key_id, rep.old_key_id);
+        assert_eq!(rep.archived_key_count, 1);
+        assert_eq!(
+            rep.history_path,
+            repo_a.project_dir.join("keys").join("private.history.json")
+        );
+        assert_eq!(rep.authorized_peers, vec![cfg_keep.peer.id.clone()]);
+        assert_eq!(rep.revoked_peers, vec![cfg_drop.peer.id.clone()]);
+
+        // Active key in `repo_a.layer_keys()` is brand-new and 32 bytes.
+        let new_key = repo_a.layer_keys().unwrap().remove("private").unwrap();
+        assert_ne!(new_key, old_key);
+        assert_eq!(new_key.key_id(), rep.new_key_id);
+
+        // History file archives the exact prior base64 key.
+        let archived: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(&rep.history_path).unwrap()).unwrap();
+        assert_eq!(archived, vec![old_key.to_base64()]);
+
+        // `studio-keep` can unwrap the new key; `studio-drop` was stripped from wrapped_keys.
+        let layer_rec = repo_a
+            .list_layers()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.name == "private")
+            .unwrap();
+        assert!(layer_rec
+            .wrapped_keys
+            .iter()
+            .all(|wk| wk.peer_id != cfg_drop.peer.id));
+        let keep_wk = layer_rec
+            .wrapped_keys
+            .iter()
+            .find(|wk| wk.peer_id == cfg_keep.peer.id)
+            .expect("authorized peer should receive wrapped copy of rotated key");
+        let unwrapped_keep = layr_objects::unwrap_layer_key(
+            keep_wk,
+            "private",
+            &cfg_keep.peer.box_secret_bytes().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unwrapped_keep, new_key);
+
+        // Second rotation appends to history without overwriting the first archived key.
+        let rep2 = rotate_private_layer_key(&repo_a, "private").unwrap();
+        assert_eq!(rep2.archived_key_count, 2);
+        let archived2: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(&rep2.history_path).unwrap()).unwrap();
+        assert_eq!(archived2, vec![old_key.to_base64(), new_key.to_base64()]);
+
+        let _ = fs::remove_dir_all(&home_a);
+        let _ = fs::remove_dir_all(&home_keep);
+        let _ = fs::remove_dir_all(&home_drop);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn role_based_invite_pairing_contributor_grants_only_read_write_and_no_private_layers() {
+        assert_eq!(caps_for_role("reader").unwrap(), vec!["read"]);
+        assert_eq!(caps_for_role("contributor").unwrap(), vec!["read", "write"]);
+        assert_eq!(
+            caps_for_role("admin").unwrap(),
+            vec!["read", "write", "run"]
+        );
+        assert!(caps_for_role("superuser").is_err());
+
+        let home_a = init_named_home("role-pair-a", "studio-a");
+        let home_b = init_named_home("role-pair-b", "studio-contrib");
+        let home_r = init_named_home("role-pair-r", "studio-reader");
+
+        let repo_a = Repo::init(&home_a, "demo").unwrap();
+        repo_a
+            .create_private_layer("private", vec![".env*".into()])
+            .unwrap();
+
+        let contributor_caps = caps_for_role("contributor").unwrap();
+        let pair_state = Arc::new(PeerPairState::generate_with_caps(
+            DEFAULT_PAIR_TTL_SECS,
+            contributor_caps,
+            vec![],
+            Some("demo".into()),
+        ));
+        let code = pair_state.code();
+
+        let server = PeerServer::bind(&home_a, "127.0.0.1:0", Some(pair_state), None)
+            .await
+            .unwrap();
+
+        // Contributor tries to request `private` layer during pairing — must NOT be unlocked!
+        let outcome = pair_with_peer_async(
+            &home_b,
+            Some("demo"),
+            &server.local_addr().to_string(),
+            &code,
+            vec!["private".into()],
+        )
+        .await
+        .unwrap();
+        assert!(
+            outcome.unlocked_layers.is_empty(),
+            "contributor invite without private layer must not unlock private layers"
+        );
+        assert_eq!(
+            outcome.remote_policy.layers,
+            vec!["main".to_string()]
+        );
+
+        let cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
+        let home_db = open_home_peers_db(&home_a).unwrap();
+        let registered_b = get_peer(&home_db, &cfg_b.peer.id).unwrap().unwrap();
+        assert_eq!(registered_b.caps, vec!["read".to_string(), "write".to_string()]);
+        assert!(!has_cap(&registered_b, "run"));
+        assert!(!has_cap(&registered_b, "admin"));
+        assert!(!has_layer_cap(&registered_b, "private"));
+
+        // Contributor can read & write, CANNOT run remote commands (403), and CANNOT see `private` meta.
+        let client_b = PeerClient::new(server.http_url(), cfg_b.peer.clone()).unwrap();
+        let pool_b = ObjectPool::open(home_b.join("objects")).unwrap();
+        let blob_id = pool_b.put_blob(b"contrib-write-ok").unwrap();
+        let frame = pool_b.get_blob_raw_frame(&blob_id).unwrap();
+        client_b.put_blob(&blob_id, &frame, false).await.unwrap();
+
+        let run_err = client_b
+            .remote_run(
+                "demo",
+                &RemoteRunRequest {
+                    project: "demo".into(),
+                    commit_oid: "0123456789abcdef0123456789abcdef01234567".into(),
+                    layers: BTreeMap::new(),
+                    command: vec!["true".into()],
+                    check_name: None,
+                    env: BTreeMap::new(),
+                    save_caches: false,
+                    requester_peer_id: None,
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            run_err.contains("403"),
+            "contributor must be denied remote_run with 403, got: {run_err}"
+        );
+
+        let snap = client_b
+            .get_project_meta("demo", Some(&["main".into(), "private".into()]), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            snap.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+            vec!["main"]
+        );
+
+        // Also verify `reader` role grants ONLY `read` and blocks `put_blob` with 403!
+        server.shutdown();
+        let reader_state = Arc::new(PeerPairState::generate_with_caps(
+            DEFAULT_PAIR_TTL_SECS,
+            caps_for_role("reader").unwrap(),
+            vec![],
+            Some("demo".into()),
+        ));
+        let reader_code = reader_state.code();
+        let server2 = PeerServer::bind(&home_a, "127.0.0.1:0", Some(reader_state), None)
+            .await
+            .unwrap();
+        pair_with_peer_async(
+            &home_r,
+            Some("demo"),
+            &server2.local_addr().to_string(),
+            &reader_code,
+            vec!["private".into()],
+        )
+        .await
+        .unwrap();
+        let cfg_r = GlobalConfig::load_or_init(&home_r).unwrap();
+        let registered_r = get_peer(&home_db, &cfg_r.peer.id).unwrap().unwrap();
+        assert_eq!(registered_r.caps, vec!["read".to_string()]);
+        let client_r = PeerClient::new(server2.http_url(), cfg_r.peer.clone()).unwrap();
+        client_r.has_objects(&[blob_id], &[]).await.unwrap();
+        let reader_write_err = client_r
+            .put_blob(&blob_id, &frame, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            reader_write_err.contains("403"),
+            "reader must be denied put_blob with 403, got: {reader_write_err}"
+        );
+
+        server2.shutdown();
+        let _ = fs::remove_dir_all(&home_a);
+        let _ = fs::remove_dir_all(&home_b);
+        let _ = fs::remove_dir_all(&home_r);
     }
 }

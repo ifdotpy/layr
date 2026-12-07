@@ -17,6 +17,18 @@ use std::path::{Path, PathBuf};
 /// Default attribute and entry cache TTL (seconds) for FUSE replies.
 pub const DEFAULT_ATTR_TTL_SECS: u64 = 3600;
 
+/// Parse `/etc/fuse.conf` contents and return `true` iff any non-comment line
+/// (ignoring leading/trailing whitespace and `#...` comments) equals `user_allow_other`.
+pub fn parse_fuse_conf_allow_other(content: &str) -> bool {
+    content.lines().any(|line| {
+        let active = match line.split_once('#') {
+            Some((before, _)) => before,
+            None => line,
+        };
+        active.trim() == "user_allow_other"
+    })
+}
+
 /// Configuration for mounting a single [`layr_vfs_core::LineVfs`] via Linux FUSE.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FuseMountConfig {
@@ -78,6 +90,34 @@ mod tests {
     use super::*;
     use layr_vfs_core::{OverlapRegistry, TreeCache};
     use std::sync::Arc;
+
+    #[test]
+    fn parse_fuse_conf_allow_other_handles_comments_and_options() {
+        // Commented-out directive
+        assert!(!parse_fuse_conf_allow_other("#user_allow_other\n"));
+        assert!(!parse_fuse_conf_allow_other("  # user_allow_other\n"));
+        assert!(!parse_fuse_conf_allow_other(
+            "# Set the maximum number of FUSE mounts\n#mount_max = 1000\n#user_allow_other\n"
+        ));
+
+        // Uncommented directive (plain, with surrounding whitespace, and CRLF)
+        assert!(parse_fuse_conf_allow_other("user_allow_other\n"));
+        assert!(parse_fuse_conf_allow_other("  \t user_allow_other  \r\n"));
+        assert!(parse_fuse_conf_allow_other(
+            "mount_max = 1000\nuser_allow_other\n"
+        ));
+
+        // Inline comment
+        assert!(parse_fuse_conf_allow_other("user_allow_other # ok\n"));
+        assert!(parse_fuse_conf_allow_other("  user_allow_other#ok\n"));
+
+        // Unrelated options / empty / near-matches
+        assert!(!parse_fuse_conf_allow_other(""));
+        assert!(!parse_fuse_conf_allow_other("mount_max = 1000\n"));
+        assert!(!parse_fuse_conf_allow_other("user_allow_other = 1\n"));
+        assert!(!parse_fuse_conf_allow_other("user_allow_other_extra\n"));
+        assert!(!parse_fuse_conf_allow_other("allow_other\n"));
+    }
 
     #[test]
     fn config_defaults_and_json_roundtrip() {

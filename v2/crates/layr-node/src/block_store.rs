@@ -19,9 +19,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
 /// Abstract block device trait served by the NBD server.
@@ -39,6 +39,12 @@ pub trait BlockBackend: Send + Sync {
     fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
         None
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchTier {
+    Peer,
+    S3,
 }
 
 #[derive(Clone)]
@@ -93,22 +99,41 @@ impl RemoteChunkFetcher {
         })
     }
 
-    pub async fn fetch_batch_async(&self, ids: &[ObjectId]) -> Result<HashMap<ObjectId, Vec<u8>>> {
+    pub async fn fetch_batch_with_tier_async(
+        &self,
+        ids: &[ObjectId],
+    ) -> Result<HashMap<ObjectId, (Vec<u8>, FetchTier)>> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
         let hexes: Vec<String> = ids.iter().map(|id| id.to_hex()).collect();
         match self {
             Self::None => Ok(HashMap::new()),
-            Self::Peer(peer) => fetch_peer_frames_async(peer, &hexes).await,
-            Self::S3(s3) => fetch_s3_frames_async(s3, ids).await,
+            Self::Peer(peer) => Ok(fetch_peer_frames_async(peer, &hexes)
+                .await?
+                .into_iter()
+                .map(|(id, frame)| (id, (frame, FetchTier::Peer)))
+                .collect()),
+            Self::S3(s3) => Ok(fetch_s3_frames_async(s3, ids)
+                .await?
+                .into_iter()
+                .map(|(id, frame)| (id, (frame, FetchTier::S3)))
+                .collect()),
             Self::PeerWithS3 { peer, s3 } => {
-                let mut got = fetch_peer_frames_async(peer, &hexes).await.unwrap_or_default();
+                let mut got: HashMap<ObjectId, (Vec<u8>, FetchTier)> =
+                    fetch_peer_frames_async(peer, &hexes)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(id, frame)| (id, (frame, FetchTier::Peer)))
+                        .collect();
                 let missing: Vec<ObjectId> =
                     ids.iter().copied().filter(|id| !got.contains_key(id)).collect();
                 if !missing.is_empty() {
                     if let Ok(extra) = fetch_s3_frames_async(s3, &missing).await {
-                        got.extend(extra);
+                        for (id, frame) in extra {
+                            got.insert(id, (frame, FetchTier::S3));
+                        }
                     }
                 }
                 Ok(got)
@@ -116,7 +141,31 @@ impl RemoteChunkFetcher {
         }
     }
 
-    pub fn fetch_batch(&self, rt: &tokio::runtime::Handle, ids: &[ObjectId]) -> Result<HashMap<ObjectId, Vec<u8>>> {
+    pub async fn fetch_batch_async(&self, ids: &[ObjectId]) -> Result<HashMap<ObjectId, Vec<u8>>> {
+        Ok(self
+            .fetch_batch_with_tier_async(ids)
+            .await?
+            .into_iter()
+            .map(|(id, (frame, _))| (id, frame))
+            .collect())
+    }
+
+    pub fn fetch_batch_with_tier(
+        &self,
+        rt: &tokio::runtime::Handle,
+        ids: &[ObjectId],
+    ) -> Result<HashMap<ObjectId, (Vec<u8>, FetchTier)>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        rt.block_on(self.fetch_batch_with_tier_async(ids))
+    }
+
+    pub fn fetch_batch(
+        &self,
+        rt: &tokio::runtime::Handle,
+        ids: &[ObjectId],
+    ) -> Result<HashMap<ObjectId, Vec<u8>>> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -194,8 +243,295 @@ impl ChunkLru {
 pub struct ChunkStats {
     pub mem_hits: AtomicU64,
     pub nvme_hits: AtomicU64,
+    pub peer_hits: AtomicU64,
+    pub s3_hits: AtomicU64,
     pub remote_fetches: AtomicU64,
     pub bytes_fetched: AtomicU64,
+    pub hotset_prefetched_chunks: AtomicU64,
+}
+
+impl ChunkStats {
+    /// Record a remote chunk hit against both the tier-specific counter (`peer` or `s3`) and
+    /// `remote_fetches`.
+    pub fn record_remote_hit(&self, tier: FetchTier, bytes: u64) {
+        self.bytes_fetched.fetch_add(bytes, Ordering::Relaxed);
+        self.remote_fetches.fetch_add(1, Ordering::Relaxed);
+        match tier {
+            FetchTier::Peer => {
+                self.peer_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            FetchTier::S3 => {
+                self.s3_hits.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Render node chunk cache and mount metrics in Prometheus text exposition format (v0.0.4).
+    pub fn render_prometheus_metrics(&self, active_mounts: usize) -> String {
+        let ram = self.mem_hits.load(Ordering::Relaxed);
+        let nvme = self.nvme_hits.load(Ordering::Relaxed);
+        let peer = self.peer_hits.load(Ordering::Relaxed);
+        let s3 = self.s3_hits.load(Ordering::Relaxed);
+        let bytes = self.bytes_fetched.load(Ordering::Relaxed);
+        let hotset_prefetched = self.hotset_prefetched_chunks.load(Ordering::Relaxed);
+        format!(
+            "# HELP layr_node_chunk_hits_total Total chunk reads satisfied by cache tier.\n\
+             # TYPE layr_node_chunk_hits_total counter\n\
+             layr_node_chunk_hits_total{{tier=\"ram\"}} {ram}\n\
+             layr_node_chunk_hits_total{{tier=\"nvme\"}} {nvme}\n\
+             layr_node_chunk_hits_total{{tier=\"peer\"}} {peer}\n\
+             layr_node_chunk_hits_total{{tier=\"s3\"}} {s3}\n\
+             # HELP layr_node_bytes_fetched_total Total compressed chunk bytes fetched from remote tiers.\n\
+             # TYPE layr_node_bytes_fetched_total counter\n\
+             layr_node_bytes_fetched_total {bytes}\n\
+             # HELP layr_node_mounts_active Current number of active mounts on this node.\n\
+             # TYPE layr_node_mounts_active gauge\n\
+             layr_node_mounts_active {active_mounts}\n\
+             # HELP layr_node_hotset_prefetched_chunks_total Total learned hot-set chunks enqueued for async prefetch.\n\
+             # TYPE layr_node_hotset_prefetched_chunks_total counter\n\
+             layr_node_hotset_prefetched_chunks_total {hotset_prefetched}\n"
+        )
+    }
+}
+
+/// Maximum number of unique chunk indices recorded per mounted tree during the hot-set learning
+/// window (4096 * 4 B = 16 KiB max on disk and in RAM).
+pub const HOTSET_MAX_CHUNKS: usize = 4096;
+/// Duration after mount during which accessed chunk indices are recorded for self-learning
+/// hot-set prefetching.
+pub const HOTSET_RECORD_WINDOW: Duration = Duration::from_secs(10);
+const HOTSET_MAGIC: &[u8; 4] = b"LHS1";
+
+/// Return the canonical persisted hot-set path `<data_root>/hotsets/<tree_id_hex>.bin`.
+pub fn hotset_file_path(data_root: &Path, tree_id_hex: &str) -> PathBuf {
+    data_root
+        .join("hotsets")
+        .join(format!("{tree_id_hex}.bin"))
+}
+
+/// Atomically persist a learned hot-set chunk index list (tmp + `sync_all` + rename).
+pub fn save_hotset_indices(path: &Path, indices: &[u32]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create hotset directory {}", parent.display()))?;
+    }
+    let count = indices.len().min(HOTSET_MAX_CHUNKS);
+    let mut buf = Vec::with_capacity(8 + count * 4);
+    buf.extend_from_slice(HOTSET_MAGIC);
+    buf.extend_from_slice(&(count as u32).to_le_bytes());
+    for &idx in &indices[..count] {
+        buf.extend_from_slice(&idx.to_le_bytes());
+    }
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("hotset.bin");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<()> {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .with_context(|| format!("create temp hotset {}", tmp_path.display()))?;
+        f.write_all(&buf)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| {
+            format!(
+                "atomic rename hotset {} -> {}",
+                tmp_path.display(),
+                path.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+/// Load a persisted hot-set chunk index list. Returns an empty `Vec` if the file does not exist.
+pub fn load_hotset_indices(path: &Path) -> Result<Vec<u32>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("read hotset file {}", path.display()))?;
+    if bytes.len() < 8 || &bytes[0..4] != HOTSET_MAGIC {
+        bail!("corrupt hotset file {}: invalid magic header", path.display());
+    }
+    let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let needed = 8usize
+        .checked_add(count.saturating_mul(4))
+        .ok_or_else(|| anyhow!("corrupt hotset file {}: count overflow", path.display()))?;
+    if bytes.len() < needed {
+        bail!(
+            "corrupt hotset file {}: expected {} bytes, got {}",
+            path.display(),
+            needed,
+            bytes.len()
+        );
+    }
+    let capped = count.min(HOTSET_MAX_CHUNKS);
+    let mut out = Vec::with_capacity(capped);
+    let mut seen = HashSet::with_capacity(capped);
+    for i in 0..capped {
+        let off = 8 + i * 4;
+        let idx = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        if seen.insert(idx) {
+            out.push(idx);
+        }
+    }
+    Ok(out)
+}
+
+struct HotsetRecorderState {
+    started_at: Instant,
+    closed: bool,
+    persisted_len: usize,
+    seen: HashSet<u32>,
+    order: Vec<u32>,
+}
+
+/// Per-tree self-learning hot-set recorder capturing unique accessed chunk indices (up to
+/// [`HOTSET_MAX_CHUNKS`]) during the initial [`HOTSET_RECORD_WINDOW`] of a mount.
+pub struct HotsetRecorder {
+    tree_id_hex: String,
+    data_root: PathBuf,
+    window: Duration,
+    recording_active: AtomicBool,
+    state: Mutex<HotsetRecorderState>,
+}
+
+impl HotsetRecorder {
+    pub fn new(tree_id_hex: impl Into<String>, data_root: impl Into<PathBuf>) -> Self {
+        Self::with_window(tree_id_hex, data_root, HOTSET_RECORD_WINDOW)
+    }
+
+    pub fn with_window(
+        tree_id_hex: impl Into<String>,
+        data_root: impl Into<PathBuf>,
+        window: Duration,
+    ) -> Self {
+        Self {
+            tree_id_hex: tree_id_hex.into(),
+            data_root: data_root.into(),
+            window,
+            recording_active: AtomicBool::new(true),
+            state: Mutex::new(HotsetRecorderState {
+                started_at: Instant::now(),
+                closed: false,
+                persisted_len: 0,
+                seen: HashSet::new(),
+                order: Vec::new(),
+            }),
+        }
+    }
+
+    pub fn path(&self) -> PathBuf {
+        hotset_file_path(&self.data_root, &self.tree_id_hex)
+    }
+
+    pub fn window(&self) -> Duration {
+        self.window
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recording_active.load(Ordering::Relaxed)
+    }
+
+    pub fn recorded_indices(&self) -> Vec<u32> {
+        self.state.lock().unwrap().order.clone()
+    }
+
+    /// Record a chunk index access if still within the recording window and under the 4096-chunk cap.
+    pub fn record(&self, chunk_idx: usize) {
+        if !self.recording_active.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(idx_u32) = u32::try_from(chunk_idx) else {
+            return;
+        };
+
+        let to_persist: Option<Vec<u32>> = {
+            let mut st = self.state.lock().unwrap();
+            if st.closed {
+                self.recording_active.store(false, Ordering::Relaxed);
+                return;
+            }
+            if st.started_at.elapsed() >= self.window {
+                st.closed = true;
+                self.recording_active.store(false, Ordering::Relaxed);
+                if !st.order.is_empty() && st.order.len() != st.persisted_len {
+                    let snap = st.order.clone();
+                    st.persisted_len = snap.len();
+                    Some(snap)
+                } else {
+                    None
+                }
+            } else {
+                if st.order.len() < HOTSET_MAX_CHUNKS && st.seen.insert(idx_u32) {
+                    st.order.push(idx_u32);
+                    if st.order.len() >= HOTSET_MAX_CHUNKS {
+                        st.closed = true;
+                        self.recording_active.store(false, Ordering::Relaxed);
+                        let snap = st.order.clone();
+                        st.persisted_len = snap.len();
+                        Some(snap)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some(snapshot) = to_persist {
+            let _ = save_hotset_indices(&self.path(), &snapshot);
+        }
+    }
+
+    fn persist_inner(&self, close_window: bool) -> Result<usize> {
+        let snapshot = {
+            let mut st = self.state.lock().unwrap();
+            if close_window {
+                st.closed = true;
+                self.recording_active.store(false, Ordering::Relaxed);
+            }
+            if st.order.is_empty() {
+                return Ok(0);
+            }
+            if st.order.len() == st.persisted_len {
+                return Ok(st.order.len());
+            }
+            st.order.clone()
+        };
+
+        save_hotset_indices(&self.path(), &snapshot)?;
+        let mut st = self.state.lock().unwrap();
+        st.persisted_len = st.persisted_len.max(snapshot.len());
+        Ok(snapshot.len())
+    }
+
+    /// Persist currently recorded chunk indices without closing the recording window (e.g. on freeze).
+    pub fn persist_snapshot(&self) -> Result<usize> {
+        self.persist_inner(false)
+    }
+
+    /// Close the recording window and atomically persist all recorded chunk indices to disk.
+    pub fn flush(&self) -> Result<usize> {
+        self.persist_inner(true)
+    }
 }
 
 struct FetchReq {
@@ -226,6 +562,7 @@ pub struct ChunkedBlockDevice {
     inflight: InflightMap,
     fetch_tx: mpsc::UnboundedSender<FetchReq>,
     nvme_tx: mpsc::Sender<(ObjectId, Vec<u8>)>,
+    hotset: Option<Arc<HotsetRecorder>>,
     pub stats: Arc<ChunkStats>,
 }
 
@@ -307,8 +644,88 @@ impl ChunkedBlockDevice {
             inflight,
             fetch_tx,
             nvme_tx,
+            hotset: None,
             stats,
         }
+    }
+
+    /// Attach a self-learning hot-set recorder (`<data_root>/hotsets/<tree_id_hex>.bin`) with the
+    /// default 10-second learning window and spawn a background flush timer.
+    pub fn with_hotset(
+        self,
+        tree_id_hex: impl Into<String>,
+        data_root: impl Into<PathBuf>,
+    ) -> Self {
+        self.with_hotset_window(tree_id_hex, data_root, HOTSET_RECORD_WINDOW)
+    }
+
+    /// Attach a self-learning hot-set recorder with a custom recording window duration (useful for
+    /// deterministic tests).
+    pub fn with_hotset_window(
+        mut self,
+        tree_id_hex: impl Into<String>,
+        data_root: impl Into<PathBuf>,
+        window: Duration,
+    ) -> Self {
+        let recorder = Arc::new(HotsetRecorder::with_window(tree_id_hex, data_root, window));
+        let weak: Weak<HotsetRecorder> = Arc::downgrade(&recorder);
+        self.rt.spawn(async move {
+            tokio::time::sleep(window).await;
+            if let Some(rec) = weak.upgrade() {
+                let _ = tokio::task::spawn_blocking(move || rec.flush()).await;
+            }
+        });
+        self.hotset = Some(recorder);
+        self
+    }
+
+    /// Record a chunk index access in the attached hot-set recorder (if within the learning window).
+    pub fn record_chunk_access(&self, chunk_idx: usize) {
+        if let Some(ref rec) = self.hotset {
+            rec.record(chunk_idx);
+        }
+    }
+
+    /// Persist the currently learned hot-set chunk indices atomically and close the recording window.
+    pub fn flush_hotset(&self) -> Result<usize> {
+        match &self.hotset {
+            Some(rec) => rec.flush(),
+            None => Ok(0),
+        }
+    }
+
+    /// Atomically persist the currently learned hot-set snapshot without closing the window.
+    pub fn persist_hotset_snapshot(&self) -> Result<usize> {
+        match &self.hotset {
+            Some(rec) => rec.persist_snapshot(),
+            None => Ok(0),
+        }
+    }
+
+    /// Return the path of the attached hot-set file, if hot-set learning is enabled.
+    pub fn hotset_path(&self) -> Option<PathBuf> {
+        self.hotset.as_ref().map(|r| r.path())
+    }
+
+    /// Load previously learned hot-set chunk indices for this tree (filtered to valid bounds).
+    pub fn load_learned_hotset(&self) -> Result<Vec<usize>> {
+        let Some(ref rec) = self.hotset else {
+            return Ok(Vec::new());
+        };
+        let raw = load_hotset_indices(&rec.path())?;
+        Ok(raw
+            .into_iter()
+            .map(|i| i as usize)
+            .filter(|&i| i < self.chunks.len())
+            .collect())
+    }
+
+    /// Return whether `chunk_idx` is currently cached in the in-memory RAM LRU.
+    pub fn is_chunk_in_ram(&self, chunk_idx: usize) -> bool {
+        let Some(&oid) = self.chunks.get(chunk_idx) else {
+            return false;
+        };
+        self.lru.lock().unwrap().get(&oid).is_some()
     }
 
     /// Eagerly prefetch the leading metadata chunks (EROFS superblock + inodes + dirents) in a
@@ -321,16 +738,57 @@ impl ChunkedBlockDevice {
         self.prefetch_range_sync(0, count)
     }
 
-    /// Stream Tier-0 + Tier-1 hot data chunks (e.g. Cargo `.fingerprint/**`, `*.rmeta`, `*.d`)
-    /// asynchronously in the background right after mount so Cargo's initial scan and metadata
-    /// loads hit RAM with zero network RTTs.
-    pub fn spawn_prefetch_hot_data(&self) {
+    /// Load `<data_root>/hotsets/<tree_id_hex>.bin` first and enqueue those learned hot chunk IDs
+    /// for immediate async prefetch (incrementing `stats.hotset_prefetched_chunks`), falling back
+    /// to / complementing static hot-tier heuristics (`metadata_chunks..hot_data_chunks`).
+    ///
+    /// Returns the ordered list of learned hot-set chunk indices enqueued for prefetch.
+    pub fn prefetch_hot_chunks(&self) -> Vec<usize> {
+        let mut seen = HashSet::new();
+        let mut learned_indices: Vec<usize> = Vec::new();
+
+        if let Some(ref rec) = self.hotset {
+            if let Ok(saved) = load_hotset_indices(&rec.path()) {
+                let lru_g = self.lru.lock().unwrap();
+                for raw_idx in saved {
+                    let idx = raw_idx as usize;
+                    if idx < self.chunks.len() && seen.insert(idx) {
+                        let oid = self.chunks[idx];
+                        if lru_g.get(&oid).is_none() {
+                            learned_indices.push(idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !learned_indices.is_empty() {
+            self.stats
+                .hotset_prefetched_chunks
+                .fetch_add(learned_indices.len() as u64, Ordering::Relaxed);
+        }
+
+        let mut ordered_ids: Vec<ObjectId> = Vec::with_capacity(learned_indices.len());
+        for &idx in &learned_indices {
+            ordered_ids.push(self.chunks[idx]);
+        }
+
+        // Complement / fall back to existing static Tier-0 + Tier-1 hot-data heuristics.
         let start = self.manifest.metadata_chunks.min(self.chunks.len());
         let end = self.manifest.hot_data_chunks.min(self.chunks.len());
-        if end <= start {
-            return;
+        if end > start {
+            for idx in start..end {
+                if seen.insert(idx) {
+                    ordered_ids.push(self.chunks[idx]);
+                }
+            }
         }
-        let ids: Vec<ObjectId> = self.chunks[start..end].to_vec();
+
+        if ordered_ids.is_empty() {
+            return learned_indices;
+        }
+
+        let learned_count = learned_indices.len();
         let pool = self.pool.clone();
         let fetcher = self.fetcher.clone();
         let lru = self.lru.clone();
@@ -338,14 +796,43 @@ impl ChunkedBlockDevice {
         let stats = self.stats.clone();
         let nvme_tx = self.nvme_tx.clone();
         self.rt.spawn(async move {
+            // 1. Warm learned hot-set chunks that already reside in local NVMe into RAM LRU.
+            if learned_count > 0 {
+                let local_warm: Vec<ObjectId> = {
+                    let lru_g = lru.lock().unwrap();
+                    ordered_ids[..learned_count]
+                        .iter()
+                        .copied()
+                        .filter(|oid| lru_g.get(oid).is_none() && pool.has_blob(oid))
+                        .collect()
+                };
+                if !local_warm.is_empty() {
+                    let p = pool.clone();
+                    let l = lru.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for oid in local_warm {
+                            if let Ok(data) = p.get_blob(&oid) {
+                                l.lock().unwrap().insert(oid, Arc::new(data));
+                            }
+                        }
+                    })
+                    .await;
+                }
+            }
+
+            // 2. Fetch any remaining missing chunks (learned hot-set first, then heuristic tier)
+            //    from remote peer / S3 in pipelined batches of 32.
             let sem = Arc::new(Semaphore::new(6));
-            for batch in ids.chunks(32) {
+            for batch in ordered_ids.chunks(32) {
                 let mut to_fetch = Vec::with_capacity(batch.len());
                 {
                     let lru_g = lru.lock().unwrap();
                     let mut inf_g = inflight.lock().unwrap();
                     for &oid in batch {
-                        if lru_g.get(&oid).is_some() || pool.has_blob(&oid) || inf_g.contains_key(&oid) {
+                        if lru_g.get(&oid).is_some()
+                            || pool.has_blob(&oid)
+                            || inf_g.contains_key(&oid)
+                        {
                             continue;
                         }
                         inf_g.insert(oid, Vec::new());
@@ -369,6 +856,15 @@ impl ChunkedBlockDevice {
                 });
             }
         });
+
+        learned_indices
+    }
+
+    /// Stream learned hot-set + Tier-0/Tier-1 hot data chunks (e.g. Cargo `.fingerprint/**`,
+    /// `*.rmeta`, `*.d`) asynchronously in the background right after mount so Cargo's initial
+    /// scan and metadata loads hit RAM with zero network RTTs.
+    pub fn spawn_prefetch_hot_data(&self) {
+        let _ = self.prefetch_hot_chunks();
     }
 
     fn prefetch_range_sync(&self, start: usize, end: usize) -> Result<usize> {
@@ -382,23 +878,23 @@ impl ChunkedBlockDevice {
         }
         let mut fetched = 0usize;
         for batch in missing.chunks(64) {
-            let frames = self.fetcher.fetch_batch(&self.rt, batch)?;
-            let frame_vec: Vec<(ObjectId, Vec<u8>)> = frames.into_iter().collect();
-            let decoded: Vec<Result<(ObjectId, Vec<u8>, Vec<u8>)>> = frame_vec
+            let frames = self.fetcher.fetch_batch_with_tier(&self.rt, batch)?;
+            let frame_vec: Vec<(ObjectId, Vec<u8>, FetchTier)> = frames
+                .into_iter()
+                .map(|(oid, (frame, tier))| (oid, frame, tier))
+                .collect();
+            let decoded: Vec<Result<(ObjectId, Vec<u8>, Vec<u8>, FetchTier)>> = frame_vec
                 .into_par_iter()
-                .map(|(oid, frame)| {
+                .map(|(oid, frame, tier)| {
                     match decode_and_verify_blob_frame(&oid, &frame)? {
-                        DecodedBlobFrame::Raw(payload) => Ok((oid, payload, frame)),
+                        DecodedBlobFrame::Raw(payload) => Ok((oid, payload, frame, tier)),
                         _ => bail!("expected raw chunk frame for {oid}"),
                     }
                 })
                 .collect();
             for item in decoded {
-                let (oid, payload, frame) = item?;
-                self.stats
-                    .bytes_fetched
-                    .fetch_add(frame.len() as u64, Ordering::Relaxed);
-                self.stats.remote_fetches.fetch_add(1, Ordering::Relaxed);
+                let (oid, payload, frame, tier) = item?;
+                self.stats.record_remote_hit(tier, frame.len() as u64);
                 self.lru.lock().unwrap().insert(oid, Arc::new(payload));
                 let _ = self.nvme_tx.try_send((oid, frame));
                 fetched += 1;
@@ -412,6 +908,9 @@ impl ChunkedBlockDevice {
             .chunks
             .get(chunk_idx)
             .ok_or_else(|| anyhow!("chunk index {chunk_idx} out of bounds ({})", self.chunks.len()))?;
+
+        // Record access during the initial hot-set learning window (relaxed atomic no-op once closed).
+        self.record_chunk_access(chunk_idx);
 
         // Tier 1: RAM LRU (fast path, zero actor hop)
         if let Some(hit) = self.lru.lock().unwrap().get(&id) {
@@ -460,10 +959,10 @@ async fn run_coalescing_fetcher(
         let mut batch_seen: HashSet<ObjectId> = HashSet::with_capacity(MAX_COALESCE_BATCH);
         let mut last_idx = first.chunk_idx;
 
-        let mut try_enqueue = |req: FetchReq,
-                               batch_ids: &mut Vec<ObjectId>,
-                               batch_seen: &mut HashSet<ObjectId>,
-                               last_idx: &mut usize| {
+        let try_enqueue = |req: FetchReq,
+                           batch_ids: &mut Vec<ObjectId>,
+                           batch_seen: &mut HashSet<ObjectId>,
+                           last_idx: &mut usize| {
             // Re-check RAM LRU first (a previous batch might have just resolved this chunk)
             if let Some(hit) = lru.lock().unwrap().get(&req.id) {
                 stats.mem_hits.fetch_add(1, Ordering::Relaxed);
@@ -559,18 +1058,21 @@ async fn execute_remote_batch(
     stats: Arc<ChunkStats>,
     nvme_tx: mpsc::Sender<(ObjectId, Vec<u8>)>,
 ) {
-    let fetch_res = fetcher.fetch_batch_async(&batch_ids).await;
-    let decoded_map: Result<HashMap<ObjectId, (Arc<Vec<u8>>, Vec<u8>)>> = match fetch_res {
+    let fetch_res = fetcher.fetch_batch_with_tier_async(&batch_ids).await;
+    let decoded_map: Result<HashMap<ObjectId, (Arc<Vec<u8>>, Vec<u8>, FetchTier)>> = match fetch_res {
         Ok(frames) => {
-            let frame_vec: Vec<(ObjectId, Vec<u8>)> = frames.into_iter().collect();
+            let frame_vec: Vec<(ObjectId, Vec<u8>, FetchTier)> = frames
+                .into_iter()
+                .map(|(oid, (frame, tier))| (oid, frame, tier))
+                .collect();
             tokio::task::spawn_blocking(move || {
-                let decoded: Vec<Option<(ObjectId, Arc<Vec<u8>>, Vec<u8>)>> = frame_vec
+                let decoded: Vec<Option<(ObjectId, Arc<Vec<u8>>, Vec<u8>, FetchTier)>> = frame_vec
                     .into_par_iter()
-                    .map(|(oid, frame)| {
+                    .map(|(oid, frame, tier)| {
                         if let Ok(DecodedBlobFrame::Raw(payload)) =
                             decode_and_verify_blob_frame(&oid, &frame)
                         {
-                            Some((oid, Arc::new(payload), frame))
+                            Some((oid, Arc::new(payload), frame, tier))
                         } else {
                             None
                         }
@@ -578,7 +1080,7 @@ async fn execute_remote_batch(
                     .collect();
                 let mut map = HashMap::with_capacity(decoded.len());
                 for item in decoded.into_iter().flatten() {
-                    map.insert(item.0, (item.1, item.2));
+                    map.insert(item.0, (item.1, item.2, item.3));
                 }
                 Ok(map)
             })
@@ -593,11 +1095,8 @@ async fn execute_remote_batch(
             // 1. Insert all decoded chunks into RAM LRU and notify all waiters IMMEDIATELY!
             {
                 let mut lru_g = lru.lock().unwrap();
-                for (&oid, (arc, frame)) in &map {
-                    stats
-                        .bytes_fetched
-                        .fetch_add(frame.len() as u64, Ordering::Relaxed);
-                    stats.remote_fetches.fetch_add(1, Ordering::Relaxed);
+                for (&oid, (arc, frame, tier)) in &map {
+                    stats.record_remote_hit(*tier, frame.len() as u64);
                     lru_g.insert(oid, arc.clone());
                 }
             }
@@ -605,7 +1104,7 @@ async fn execute_remote_batch(
             let mut to_persist: Vec<(ObjectId, Vec<u8>)> = Vec::with_capacity(map.len());
             for id in batch_ids {
                 let waiters = inflight.lock().unwrap().remove(&id).unwrap_or_default();
-                if let Some((arc, frame)) = map.remove(&id) {
+                if let Some((arc, frame, _tier)) = map.remove(&id) {
                     for tx in waiters {
                         let _ = tx.send(Ok(arc.clone()));
                     }

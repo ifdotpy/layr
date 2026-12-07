@@ -1,89 +1,25 @@
 <h1 align="center">Layr</h1>
 
 <p align="center">
-  <b>Version control that snapshots folders, not files.</b><br>
-  Every line of work is a real folder. Every save is an instant, read-only copy of it.<br>
-  Every step, by a person, a script or an AI agent, can be undone.
+  <b>Unified copy-on-write state system for code, stacked layers, build caches, and AI agents.</b><br>
+  Instant CoW workspaces, zero-leak stacked Git &amp; E2EE private layers, content-addressed build caches, and a symmetric Ed25519 peer mesh — 100% Git-compatible.
 </p>
 
 <p align="center">
-  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue">
-  <img alt="Status: alpha" src="https://img.shields.io/badge/status-alpha-orange">
+  <a href="https://github.com/ifdotpy/layr/blob/main/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  <img alt="Version: v2.4.0" src="https://img.shields.io/badge/version-v2.4.0-brightgreen">
   <img alt="Platforms: Linux and macOS" src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-lightgrey">
 </p>
 
-```console
-$ layr line new fix                # a new working folder, ready in milliseconds
-$ cd ../fix && vim src/parser.rs
-$ layr save -am "Fix the parser"   # freeze the folder as a state
-$ rm -rf src                       # a mistake: yours, or an AI agent's
-$ layr restore .                   # and it is back
-```
-
 ## Why Layr
 
-Git was built for one person, one working copy, and files that change by hand. Today a project
-has a dozen agents working at once, each with its own folder, its own build cache, and shell
-commands that change files behind the editor's back. Layr is built for that.
+Git was designed for one developer, one checkout, and hand-edited source files. Modern engineering runs dozens of parallel AI agents, multi-gigabyte build caches, multi-audience repositories, and ephemeral CI pods. **Layr v2.4.0** unifies them into one content-addressed state engine:
 
-- **Parallel work is cheap.** A new line is a file system snapshot: constant time, no copy.
-  Build caches are bound to their absolute workspace and target location by default; a new line
-  starts cold. Explicitly portable caches can share blocks across lines ([cache contract](docs/cache-overlays.md#build-location-safety)).
-- **Nothing gets lost.** Layr snapshots the folder itself, so it sees what `rm -rf`, `sed -i` or a
-  code generator did. Every operation is a signed record, and `layr undo` reverses it.
-- **You ship what you checked.** Checks, approvals and deploys name one exact state. Change one
-  byte and the approval no longer applies. A merge queue keeps `main` green.
-- **Secrets are versioned and pushed securely.** `.env` files and keys live in private overlays:
-  their own history, their own readers, their own encryption key. They travel with every push,
-  and only the people and machines you allow can open them. Layr refuses any save or push that
-  would copy a secret's value into shared files.
-- **Copies are encrypted and yours.** Push to a peer, a folder, your own S3 bucket or Layr Cloud.
-  Data is encrypted end to end with `age` before it leaves the machine: storage and cloud see
-  ciphertext only.
-- **Sharing is per person.** One person key opens every project that person may read. Grant it
-  with one command; nobody else, the cloud included, ever holds the key.
-
-## See it
-
-Real commands and their real output, recorded on Linux with btrfs.
-
-**A mistake is one command away from undone.** Delete a folder, then bring it back:
-
-![layr line new, save, rm -rf, restore](docs/assets/undo.gif)
-
-**Sixteen agents, sixteen folders, a fraction of a second.**
-
-![layr line new agent main --count 16](docs/assets/agents.gif)
-
-**Production takes only what passed.** The ref refuses until the exact state has a passing check:
-
-![layr protect, ref set refused, try --check, ref set](docs/assets/ship.gif)
-
-**Secrets stay private, and still travel.** The token lives in an overlay. Copying its value into
-shared code is refused, and the push stores the overlay encrypted:
-
-![secret refused in shared code, overlay pushed encrypted](docs/assets/secrets.gif)
-
-## How it works
-
-Layr has five ideas. Everything else is built from them.
-
-```text
-  line   main/              a real folder you work in
-           │ save
-           ▼
-  state  7d3e               a frozen, read-only copy of that folder
-           ▲        ▲
-           │        └─ attestation   a signed note about one state: "tests passed", "approved"
-           └────────── ref           a name for a state: env/prod, release/1.4.2
-
-  remote                    another place with the same states: a peer, a folder, S3, Layr Cloud
-```
-
-Lines and states are btrfs subvolumes and snapshots, so creating one costs the same for ten files
-or ten million. Changes between states come from file system metadata in time proportional to
-the change, not to the project. A root service performs every operation, checks who asks, and
-signs a record for it. The [design document](docs/design.md) explains each choice.
+- **Millisecond CoW workspaces (`layr fork`).** Every workspace is a real folder backed by `LayrFS` (Linux FUSE3 with `io_uring` and automatic `allow_other` fallback; macOS FSKit / APFS CoW) sharing one deduplicated object pool and deterministic `mtime` so incremental builds stay warm.
+- **Built for parallel AI agents.** Give each agent an isolated workspace with write-policy globs (`--allow-write`, `--no-private`), watch cross-workspace collisions in `O(dirty)` via `layr status`, undo any mistake with `layr undo`, or plug agents directly into `layr mcp serve`.
+- **Zero-leak stacked layers ([ADR-0009](docs/adr/0009-git-backed-access-layers-and-cloud-accelerator.md)).** Project `public` (`main`), `git`-backed access layers (separate private Git remotes, no submodules), and `private` end-to-end encrypted layers (`XChaCha20-Poly1305`) into one unified directory tree with independent DAGs and strict zero-leak `git://` push guards.
+- **First-class build caches & `layr-cc` Direct Mode.** Share compilation outputs across machines and CI via the local `cc.sock` daemon, paired LAN peers, S3, or [Layr Cloud](https://cloud.layr.ws/) — with zero 10 GB cache caps.
+- **EKS / CI node daemon & `crash:<id>` replay.** Stream EROFS + overlayfs workspaces and `containerd` images on demand with self-learning hot-set prefetch, Prometheus `/metrics`, and signed crash snapshots you can `layr fork` locally in milliseconds.
 
 ## Install
 
@@ -91,156 +27,261 @@ signs a record for it. The [design document](docs/design.md) explains each choic
 curl -fsSL https://cloud.layr.ws/p/layr/install.sh | sh
 ```
 
-| Platform | Store on | Notes |
+The installer places `layr` and the sibling `layr-cc` multicall symlink on your `PATH`. Keep binaries current with `layr sys update`.
+
+Or build from source ([github.com/ifdotpy/layr](https://github.com/ifdotpy/layr)):
+
+```sh
+git clone https://github.com/ifdotpy/layr.git
+cd layr/v2 && cargo build --release -p layr-cli
+```
+
+| Platform | VFS / CoW Backend | Notes |
 |---|---|---|
-| Linux | btrfs (a loop file works) | Needs `btrfs-progs`, `git`, `zstd`. Run the service with systemd ([Linux service](#linux-service)) |
-| macOS | any APFS folder, also on the default volume | Set `LAYR_ROOT` to a folder, for example `~/Projects/layr-store`. Commands run as you; the root service is optional ([details](docs/apfs.md)) |
-| Linux | ext4 or XFS, through OverlayFS | Build with `--features overlayfs`; needs root mount permission ([details](docs/overlayfs-backend.md)) |
+| **Linux** (`x86_64` / `arm64`) | `LayrFS` over FUSE3 + `io_uring` (auto `/dev/fuse` & `allow_other` fallback); EROFS + overlayfs on EKS/CI nodes | Works unprivileged out of the box; set `user_allow_other` in `/etc/fuse.conf` or `LAYR_FUSE_ALLOW_OTHER=0\|1` to control multi-user mounts |
+| **macOS** (Apple Silicon) | `LayrFS` (FSKit on macOS 27+) / APFS clonefile CoW | Zero root required; optional `layr-<version>.pkg` bundles the FSKit extension |
 
-On macOS 27 and later (Apple silicon), the installer `layr-<version>.pkg` also brings LayrFS,
-the file system of fast lines ([fast lines](docs/fast-lines.md)). It puts layr in `/usr/local/bin`, brings an
-older layr in `~/.local/bin` (from `install.sh`) to the same version, and restarts the daemon job.
+---
 
-All three keep the same store and record formats, so machines on different platforms sync with
-each other.
-
-### Linux service
-
-Install the root service unit (it runs `layr daemon` as root):
+## 3-Minute Quickstart
 
 ```sh
-sudo install -m 0755 "$(command -v layr)" /usr/local/bin/layr
-sudo install -m 0644 packaging/systemd/layr.service /etc/systemd/system/layr.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now layr
+# 1. Start the local daemon (LayrFS mounts, LAN peer server, cc.sock fast path)
+layr daemon start --role local
+
+# 2. Import a local Git repo or lazily open a remote (peer://, git://, s3://)
+layr new my-app --from-git ~/src/my-app
+
+# 3. Fork an instant CoW workspace with warm build caches
+layr fork fix-parser --mount target
+cd ~/.layr/projects/my-app/lines/fix-parser
+
+# 4. Edit files, inspect status + live overlap radar, and view diffs
+$EDITOR src/parser.rs
+layr status
+layr diff
+
+# 5. Snapshot code (advances HEAD) and run verified checks
+layr snap -m "Fix parser edge case"
+layr run --check test
+
+# 6. Open a review, land atomically with compare-and-swap, push to Git, and close
+layr review open --title "Fix parser edge case"
+layr land --expect "$(layr git rev-parse main)"
+layr push origin
+layr close fix-parser
 ```
 
-The unit has `RequiresMountsFor=/var/lib/layr`. Keep it when the store is a separate mount: systemd
-then waits for that mount before it starts layr.
+---
 
-layr refuses a store that sits in the root subvolume, because a system snapshot rollback would
-empty it. Put the store in its own subvolume: [Btrfs root snapshots](docs/btrfs-root-snapshots.md).
+## Workflows & Examples
 
-The daemon also runs `layr follow` passes on its tick: every followed line is kept at its remote
-branch ([layr follow](docs/follow.md)).
+### 1. Parallel AI Agents, Overlap Radar, Undo & Native MCP
 
-### macOS daemon
-
-`layr follow` passes run in a LaunchAgent as your user. It needs no root:
+Spawn isolated workspaces per agent with kernel-enforced write boundaries, detect overlapping edits before merge time, roll back instantly, and expose Layr natively over MCP:
 
 ```sh
-# The store your layr commands use. Empty means the default store:
-export LAYR_ROOT="${LAYR_ROOT:-$HOME/Library/Application Support/layr}"
-cp packaging/launchd/ws.layr.daemon.plist ~/Library/LaunchAgents/
-plutil -replace EnvironmentVariables.LAYR_ROOT -string "$LAYR_ROOT" ~/Library/LaunchAgents/ws.layr.daemon.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ws.layr.daemon.plist
+# Fork two isolated agent workspaces sharing one deduplicated object pool
+layr fork agent-auth --mount target --allow-write "crates/auth/**"
+layr fork agent-ui   --mount target --no-private --allow-write "web/**"
+
+# Live O(dirty) overlap radar shows any files edited concurrently in other workspaces
+layr status
+
+# Save a 1 ms checkpoint before a risky refactor — roll back or undo any operation atomically
+layr snap --checkpoint -m "before agent refactor"
+layr undo --checkpoint 0       # restore checkpoint epoch 0 in milliseconds
+layr undo --log                # inspect the full operation log
+layr undo                      # atomically reverse the last Layr operation
+
+# Start the native Model Context Protocol (MCP) stdio JSON-RPC 2.0 server
+layr mcp serve
 ```
 
-The daemon must see the same store as your commands (`LAYR_ROOT`). After an earlier install, stop
-the agent first: `launchctl bootout gui/$(id -u)/ws.layr.daemon`.
+Point any MCP-compatible agent (Claude Code, Cursor, Windsurf, custom orchestrators) at `layr mcp serve`:
 
-Logs go to `~/Library/Logs/layr-daemon.log`. Details: [layr follow](docs/follow.md#install-on-macos).
+```json
+{
+  "mcpServers": {
+    "layr": {
+      "command": "layr",
+      "args": ["mcp", "serve"]
+    }
+  }
+}
+```
 
-## Quick start
+Exposed tools: `layr_status`, `layr_fork`, `layr_close`, `layr_snap`, `layr_undo`, `layr_diff`, `layr_log`, `layr_run`, `layr_land`, and `layr_sys_stats`.
+
+---
+
+### 2. Stacked Public, Git Access (ADR-0009) & E2EE Private Layers
+
+Combine public code (`main`), access-controlled internal folders backed by their own private Git repositories ([ADR-0009](docs/adr/0009-git-backed-access-layers-and-cloud-accelerator.md)), and zero-knowledge encrypted secrets (`XChaCha20-Poly1305`) inside one working tree — with zero submodules and zero cross-layer leaks:
 
 ```sh
-sudo layr init app --from ~/src/app --owner alice     # import a folder; main is protected
-cd /var/lib/layr/projects/app/lines/main
-layr line new topic                                     # a new line next to main
-cd ../topic && $EDITOR src/lib.rs
-layr status && layr diff
-layr save -am "Fix the parser"                          # a new state
-cd ../main
-layr merge topic --expect "$(layr rev-parse topic)"     # exactly the state you reviewed
-layr git push origin main                               # mirror to GitHub when you want
+# Add a Git-backed access layer (dedicated private GitHub repo, native PRs & RBAC)
+layr layer create internal \
+  --visibility git \
+  --paths "internal/**" \
+  --remote git@github.com:org/my-app-internal.git
+
+# Add a zero-knowledge E2EE private layer (never touches a Git forge)
+layr layer create secrets \
+  --visibility private \
+  --paths ".env*,secrets/**"
+
+# Inspect the stacked layer table
+layr layer list
+
+# Snapshots stay strictly scoped per layer (cross-layer edits are blocked by default)
+layr snap --layer internal -m "Add internal billing hook"
+layr snap --layer secrets  -m "Rotate staging API token"
+
+# Zero-leak push: `origin` (git://) receives ONLY canonical `main` Git commits —
+# `internal` and `secrets` blobs/history can never leak into the public repo.
+layr push origin
+
+# Push the `internal` layer to its dedicated private Git remote
+layr push origin --layer internal
+
+# Push the E2EE `secrets` layer over peer://, s3://, or Layr Cloud
+layr push vault --layer secrets
 ```
 
-## If you know Git
+External contributors or scoped agents who lack access to `internal` or `secrets` still `layr pull` cleanly — Layr mounts only their authorized layers into the working copy.
 
-| Git | Layr | Difference |
+---
+
+### 3. `layr-cc` Direct Mode, `cc.sock` Daemon & Peer Mesh
+
+Accelerate C/C++/Rust compilation across laptops, workstations, and LAN build boxes with `layr-cc` Direct Mode over the local `cc.sock` Unix domain socket (zero per-invocation SQLite/Tokio/TLS startup overhead, async peer write-through):
+
+```sh
+# 1. Run the local daemon (serves LayrFS + PeerServer :7420 + ~/.layr/cc.sock)
+layr daemon start --role local
+
+# 2. Wrap your compiler or Rust builds with `layr-cc`
+CC="layr-cc clang" CXX="layr-cc clang++" ninja -C build
+RUSTC_WRAPPER=layr-cc cargo build --workspace
+
+# 3. Inspect Direct Mode and peer remote cache hit rates
+layr sys stats
+```
+
+Build a zero-config Ed25519/X25519 peer mesh with role-scoped invites and instant revocation:
+
+```sh
+# On your workstation / build server: generate a scoped contributor invite
+layr trust invite --role contributor
+
+# On a teammate's laptop or CI runner: join the mesh using the one-time code
+layr trust join 10.0.1.42:7420 <INVITE_CODE>
+
+# Inspect paired peers or revoke access immediately
+layr trust peers
+layr trust revoke <PEER_ID>
+```
+
+---
+
+### 4. EKS / CI Node Daemon, Self-Learning Prefetch, `crash:<id>` Replay & Prometheus `/metrics`
+
+Run `layr daemon` in `node` role on Kubernetes / EKS workers or CI hosts to serve instant EROFS + overlayfs pod workspaces and `containerd` images directly from your peer mesh or S3:
+
+```sh
+# Start the EKS/CI node daemon with the containerd v2 proxy snapshotter
+layr daemon start \
+  --role node \
+  --snapshotter \
+  --peer peer://builder-1:7420 \
+  --s3 s3://acme-layr-cache/prod \
+  --mem-cache-mb 2048
+
+# Check daemon health, active pod mounts, and NVMe pool stats
+layr daemon status --role node
+```
+
+Key node capabilities:
+- **Self-learning hot-set prefetch:** Eagerly warms EROFS metadata and learned hot chunk sets into RAM/NVMe with single-flight deduplication so `cargo`, `ninja`, and test runners hit local memory instead of network RTT.
+- **Prometheus `/metrics`:** Exposes scrape-ready metrics for cache hit ratios, chunk fetch latency, hot-set prefetch efficiency, active pod mounts, and NVMe pool occupancy.
+- **Instant `crash:<id>` replay:** Freeze any failing CI run into a signed, content-addressed snapshot and fork the exact failing filesystem onto your laptop in seconds:
+
+```sh
+# In CI: automatically freeze workspace + dirty state on non-zero exit
+layr run --check e2e --freeze-on-fail
+# -> prints: crash:0195a3f0-...
+
+# Locally on your laptop: mount/fork the exact failing state to debug immediately
+layr fork debug-e2e --from crash:0195a3f0-... --remote peer://ci-node:7420
+```
+
+---
+
+## Unified CLI Reference (v2.4.0)
+
+| Group | Command | Purpose |
 |---|---|---|
-| branch + worktree | **line** | One thing: a line is its own folder, with its own caches |
-| commit | **state** (`layr save -m`) | A snapshot of the whole folder, signed by the machine |
-| `HEAD` | `head` | |
-| `git stash` | `layr park` | |
-| `cherry-pick`, `rebase`, `revert` | `pick`, `replay`, `invert` | Conflicts never stop the operation; they are part of the new state |
-| tag | **ref** | Moves only with compare-and-swap (`--expect`), keeps its history (`env/prod@{1}`) |
-| CI status, PR approval | **attestation** | Signed, stored with the state, bound to its exact content |
-| reflog | `layr op log`, `layr undo` | Covers every operation, not only branch moves |
+| **Workspaces & State** | `layr new` | Create a project or lazily open a remote (`peer://`, `git://`, `s3://`) |
+| | `layr fork` | Open an instant CoW workspace (code + layers + warm caches, or `crash:<id>`) |
+| | `layr close` | Close and remove a local workspace (or unmount a node pod) |
+| | `layr snap` | Snapshot code (`HEAD`), 1 ms `--checkpoint`, or binary `--artifact` (`tree`, `erofs`, `ext4`, `crash`) |
+| | `layr status` | Working copy status, stacked layers, and live `O(dirty)` overlap radar |
+| | `layr diff` | Unified diff of working copy or between revisions |
+| | `layr log` | Commit history with revsets (`@`, `main..@`, `conflicts()`, `author(x)`) |
+| | `layr undo` | Atomically undo operations (`--log`), or roll back `--checkpoint <epoch>` |
+| **Compute** | `layr run` | Run checks/commands (`--check`, `--memo`, `--on <peer>`, `--freeze-on-fail`, `--bisect`, `--sandbox`) |
+| **Stacked Layers** | `layr layer` | Manage `public`, Git-backed (`--visibility git`), and E2EE `private` layers |
+| **Delivery & Review** | `layr review` | Signed changes & verdicts (`open`, `ls`, `show`, `approve`, `request-changes`, `comment`, `attach`) |
+| | `layr land` | Land into a target branch with `--expect` CAS, `--queue`, `--speculative`, and `--peers` |
+| | `layr release` | Attach signed artifacts to a tag or publish directly to Layr Cloud (`--public-url`) |
+| **Network** | `layr pull` | Read-only sync inward from `peer://`, `s3://`, or `git://` (never writes outward) |
+| | `layr push` | Explicit publish outward (`git://` zero-leak + `--expect`, `peer://`, `s3://`, `oci://`) |
+| **Trust & Operations** | `layr trust` | Peer identity & mesh (`id`, `invite`, `pair`, `join`, `peers`, `grant`, `revoke`, `gate`, `remote`) |
+| | `layr daemon` | Unified background daemon (`start --role local\|peer\|node`, `stop`, `status`) |
+| | `layr sys` | Maintenance & diagnostics (`gc`, `sweep`, `stats`, `doctor`, `config`, `update`, `version`, `watch`) |
+| | `layr git` | Git bridge & plumbing (`fsmonitor`, `rev-parse`, `import-v1`, `show`, `blame`, `ref`, `tag`, `stash`, `rebase`, `cherry-pick`, `revert`) |
+| | `layr mcp` | Native Model Context Protocol stdio JSON-RPC 2.0 server (`layr mcp serve`) |
 
-`diff`, `status --porcelain`, `show` and `log --format` print Git's formats byte for byte, so
-editors and tools that read Git output keep working.
+> **Backwards-compatible hidden aliases:** All legacy v2 commands (`commit`, `line`, `merge`, `cache`, `peer`, `host`, `node`, `debug`, as well as `init`, `clone`, `fetch`, `remote`, `change`, `queue`, `protect`, `bisect`, `doctor`, `gc`, `update`, `watch`, `show`, `blame`, `ref`, `tag`, `stash`, `rebase`, `cherry-pick`, `revert`, `op`, `checkpoint`) remain **100% supported** as hidden CLI aliases so existing scripts, editors, and CI jobs keep working without changes.
 
-## A tour
+---
 
-| | |
+## Architecture & ADRs
+
+Layr stores all canonical Git objects and encrypted private objects in a single content-addressed `ObjectPool` (`~/.layr/objects`) paired with a per-project SQLite WAL database — no global lock, millisecond transactions, and exact canonical Git SHA-1 identity on `main` and `git`-backed layers.
+
+| ADR | Topic |
 |---|---|
-| **Undo what an agent did** | `layr op log`, `layr undo`, `layr restore --source <state> .` ([review](docs/review.md)) |
-| **Run many agents at once** | `layr line new agent main --count 16`: separate folders, location-bound caches (portable sharing is opt-in) |
-| **See conflicts before merging** | `layr status` lists files that other live lines change too |
-| **Merge lockfiles by rebuilding them** | `package-lock.json derive=npm` in `.layrattributes` ([merge](docs/merge.md)) |
-| **Find the step that broke it** | `layr bisect run --auto -- cargo test` searches every saved step, not only states with messages |
-| **Review versions of one change** | `layr change show`, `layr change diff --from v2 --to v3`: a change keeps its id through amends and replays |
-| **Review behavior** | `layr probe run`, `layr probe diff` compare API answers, metrics and files between exact states |
-| **Sign what happened** | `layr attest`, `layr approve`, `layr try`: signed checks and approvals bound to exact states |
-| **Keep `main` green** | `layr queue add`, `layr queue run`: merges only after checks pass on the exact result |
-| **Protect production** | `layr protect env/prod --check unit --approvals 1`, `layr ref set env/prod … --expect`, rollback with `env/prod@{1}` |
-| **Run any ref as a container** | images and Helm charts from `layr.toml`, served by the daemon: `docker pull <host>/shop/app:prod` ([OCI](docs/oci.md)) |
-| **Version secrets** | private overlays with their own readers and keys; a detector stops secret values in shared files ([overlays](docs/overlays.md)) |
-| **Stack layers into views** | `layr view`: shared files plus overlays as one addressable stack, `views/<id>` |
-| **Keep encrypted copies** | `layr remote add vault s3://bucket/app`, `layr push vault`, `layr clone`, `layr mount vault` ([remotes](docs/remotes.md)) |
-| **Share with people** | `layr person keys`, `layr remote grant vault --person alice --recipient age1…` |
-| **Sync your own machines** | `layr remote add laptop ssh://laptop/app`, `layr sync laptop` |
-| **Move from Layr Desk** | `layr clone s3://desk-bucket/project` imports a Desk vault with its signatures checked |
-| **Mirror to Git** | `layr git push origin main`: every state becomes a Git commit with the same parents |
+| [ADR-0001](docs/adr/0001-vision-and-core-ontology.md) | Vision, Target Workload, and Core Ontology |
+| [ADR-0002](docs/adr/0002-storage-and-daemonless-concurrency.md) | Content-Addressed Storage, Per-Project WAL State, and Concurrency |
+| [ADR-0003](docs/adr/0003-stacked-layers-and-git-compatibility.md) | Stacked Source Layers, Independent DAGs, and Zero-Leak Git Compatibility |
+| [ADR-0004](docs/adr/0004-working-copy-ergonomics-and-local-lines.md) | Working-Copy Ergonomics, `undo`, and Local Lines |
+| [ADR-0005](docs/adr/0005-layrfs-deterministic-mtime-and-overlap-radar.md) | Cross-Platform `LayrFS`, Deterministic `mtime`, and `O(1)` Overlap Radar |
+| [ADR-0006](docs/adr/0006-first-class-build-caches-and-atomic-warm-merge.md) | First-Class Build Caches, `layr-cc`, and Atomic Warm Merge |
+| [ADR-0007](docs/adr/0007-unified-run-and-actor-collaboration.md) | Unified `Run` Execution (`--on <peer>`) and Signed Collaboration |
+| [ADR-0008](docs/adr/0008-peer-identity-and-symmetric-remote-mesh.md) | Cryptographic Ed25519/X25519 Peer Identity and Symmetric Mesh |
+| [ADR-0009](docs/adr/0009-git-backed-access-layers-and-cloud-accelerator.md) | Git-Backed Access Layers and Cloud Accelerator Boundary |
 
-## Status
-
-Layr is **alpha**. The btrfs backend is the supported one and has an integration suite of more
-than a thousand checks that runs on real btrfs file systems; the core commands also run on APFS.
-The store format and command names may still change. There has been no external security audit.
-See [what this version does not do](docs/limits.md).
+Browse the complete [ADR Index](docs/adr/README.md) for invariants and trade-offs.
 
 ## Layr Cloud
 
-[Layr Cloud](https://cloud.layr.ws/) runs Layr in your own AWS account:
+[Layr Cloud](https://cloud.layr.ws/) accelerates teams without replacing your Git forge ([ADR-0009](docs/adr/0009-git-backed-access-layers-and-cloud-accelerator.md)):
 
-- an end-to-end encrypted S3 store per project, in an account you own;
-- a gateway, so machines and people reach stores without AWS credentials (`layr+https://`);
-- person keys, invites and pins, so one key opens every project a person may read;
-- an executor host that runs the merge queue, the checks and the container registry;
-- CloudFormation templates and a runbook; no operator ever holds your keys.
-
-Layr talks to it as an ordinary remote.
-
-## Documentation
-
-[Commands](docs/commands.md) ·
-[JSON output](docs/json.md) ·
-[Volumes](docs/volumes.md) ·
-[Btrfs root snapshots](docs/btrfs-root-snapshots.md) ·
-[Review and delivery](docs/review.md) ·
-[Merging](docs/merge.md) ·
-[Remotes](docs/remotes.md) ·
-[Containers](docs/oci.md) ·
-[Overlays](docs/overlays.md) ·
-[Virtual lines (experimental)](docs/views.md) ·
-[Security](docs/security.md) ·
-[Performance](docs/performance.md) ·
-[Design](docs/design.md)
+- Unlimited content-addressed build caches (`layr snap --artifact`, `layr-cc`, `layr run --memo`) over HTTP/2 + S3/CDN;
+- Zero-knowledge storage and Ed25519 peer sync for E2EE `private` layers;
+- Warm Spot/local runners executing `layr run --sandbox` and reporting native GitHub Check Runs;
+- Two-phase public release hosting (`/p/<project>/install.sh`, `layr sys update`).
 
 ## Contributing
 
-The toolchain is pinned to the exact latest stable Rust release; bump `rust-toolchain.toml` and `rust-version` together on each release.
-
 ```sh
-cargo test --workspace      # unit tests
-sudo tests/run.sh           # integration tests: each file gets a fresh btrfs on a loop file
+cd v2
+cargo test --workspace
 ```
 
-Unsafe code is limited to `src/sys.rs`. Commit messages say what changed and why, in plain words.
-Code adapts to its machine: limits such as thread counts come from the system, not developer-tuned constants.
-Work that a user or a running build waits on comes first. Background jobs, scans and reports run at lowered CPU and I/O priority.
+Repository: [https://github.com/ifdotpy/layr](https://github.com/ifdotpy/layr)
 
 ## License
 

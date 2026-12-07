@@ -18,6 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_node_serve(
     ctx: &CliCtx,
     socket: PathBuf,
@@ -28,6 +29,7 @@ pub fn cmd_node_serve(
     mem_cache_mb: usize,
     default_uid: u16,
     default_gid: u16,
+    metrics_listen: Option<String>,
 ) -> Result<()> {
     let cfg = NodeDaemonConfig {
         socket_path: socket,
@@ -39,6 +41,7 @@ pub fn cmd_node_serve(
         mem_cache_mb,
         default_uid,
         default_gid,
+        metrics_listen,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
