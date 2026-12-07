@@ -204,19 +204,37 @@ async fn fetch_s3_frames_async(
     Ok(out)
 }
 
-struct ChunkLru {
-    cap_chunks: usize,
+/// Strictly byte-bounded FIFO/LRU chunk cache shared across all mounted trees in a
+/// `layr-node-daemon` instance so multi-tree nodes never multiply RAM usage by `ro_trees`.
+pub struct ChunkLru {
+    cap_bytes: usize,
+    total_bytes: usize,
     map: HashMap<ObjectId, Arc<Vec<u8>>>,
     order: VecDeque<ObjectId>,
 }
 
 impl ChunkLru {
-    fn new(cap_chunks: usize) -> Self {
+    pub fn with_max_bytes(cap_bytes: usize) -> Self {
+        let cap_bytes = cap_bytes.max(4 * 1024 * 1024);
+        let est_chunks = (cap_bytes / (256 * 1024)).clamp(16, 4096);
         Self {
-            cap_chunks: cap_chunks.max(16),
-            map: HashMap::with_capacity(cap_chunks.min(4096)),
-            order: VecDeque::with_capacity(cap_chunks.min(4096)),
+            cap_bytes,
+            total_bytes: 0,
+            map: HashMap::with_capacity(est_chunks),
+            order: VecDeque::with_capacity(est_chunks),
         }
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
     }
 
     fn get(&self, id: &ObjectId) -> Option<Arc<Vec<u8>>> {
@@ -227,13 +245,17 @@ impl ChunkLru {
         if self.map.contains_key(&id) {
             return;
         }
-        while self.map.len() >= self.cap_chunks {
+        let added = data.len();
+        while self.total_bytes.saturating_add(added) > self.cap_bytes && !self.map.is_empty() {
             if let Some(evicted) = self.order.pop_front() {
-                self.map.remove(&evicted);
+                if let Some(removed) = self.map.remove(&evicted) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+                }
             } else {
                 break;
             }
         }
+        self.total_bytes = self.total_bytes.saturating_add(added);
         self.map.insert(id, data);
         self.order.push_back(id);
     }
@@ -576,13 +598,28 @@ impl ChunkedBlockDevice {
         mem_cache_mb: usize,
         stats: Arc<ChunkStats>,
     ) -> Self {
-        let cap_chunks = ((mem_cache_mb * 1024 * 1024) / manifest.chunk_size.max(4096)).max(64);
+        let lru = Arc::new(Mutex::new(ChunkLru::with_max_bytes(
+            mem_cache_mb.saturating_mul(1024 * 1024),
+        )));
+        Self::new_with_shared_lru(manifest, chunks, pool, fetcher, rt, lru, stats)
+    }
+
+    pub fn new_with_shared_lru(
+        manifest: BlockImageManifest,
+        chunks: Vec<ObjectId>,
+        pool: ObjectPool,
+        fetcher: RemoteChunkFetcher,
+        rt: tokio::runtime::Handle,
+        lru: Arc<Mutex<ChunkLru>>,
+        stats: Arc<ChunkStats>,
+    ) -> Self {
         let chunks = Arc::new(chunks);
-        let lru = Arc::new(Mutex::new(ChunkLru::new(cap_chunks)));
         let inflight: InflightMap = Arc::new(Mutex::new(HashMap::new()));
 
-        // Background NVMe persistence worker (off the NBD page-fault hot path!)
-        let (nvme_tx, mut nvme_rx) = mpsc::channel::<(ObjectId, Vec<u8>)>(2048);
+        // Background NVMe persistence worker (off the NBD page-fault hot path!).
+        // Bounded to 128 frames (~16 MiB compressed) so bursty cold-node streaming
+        // never balloons RSS into a container cgroup OOMKill.
+        let (nvme_tx, mut nvme_rx) = mpsc::channel::<(ObjectId, Vec<u8>)>(128);
         {
             let pool_bg = pool.clone();
             rt.spawn(async move {

@@ -3,7 +3,7 @@
 //! `PGDATA`, and 32-byte `freeze` handoff / `debug freeze` crash snapshots) over a Unix socket.
 
 use crate::block_store::{
-    BlockBackend, ChunkStats, ChunkedBlockDevice, CowBlockDevice, RemoteChunkFetcher,
+    BlockBackend, ChunkLru, ChunkStats, ChunkedBlockDevice, CowBlockDevice, RemoteChunkFetcher,
 };
 use crate::erofs::{
     build_erofs_tree_to_pool, extract_erofs_bytes, BlockImageKind, BlockImageManifest,
@@ -261,6 +261,7 @@ pub struct DaemonState {
     pool: ObjectPool,
     rt: tokio::runtime::Handle,
     stats: Arc<ChunkStats>,
+    shared_lru: Arc<Mutex<ChunkLru>>,
     ro_mount_lock: Mutex<()>,
     state_materialize_lock: Mutex<()>,
     ro_mounts: Mutex<HashMap<String, Arc<SharedRoMount>>>,
@@ -274,11 +275,15 @@ impl DaemonState {
         fs::create_dir_all(&cfg.data_root)?;
         fs::create_dir_all(&cfg.mount_root)?;
         let pool = ObjectPool::open(cfg.data_root.join("objects"))?;
+        let shared_lru = Arc::new(Mutex::new(ChunkLru::with_max_bytes(
+            cfg.mem_cache_mb.saturating_mul(1024 * 1024),
+        )));
         Ok(Self {
             cfg,
             pool,
             rt,
             stats: Arc::new(ChunkStats::default()),
+            shared_lru,
             ro_mount_lock: Mutex::new(()),
             state_materialize_lock: Mutex::new(()),
             ro_mounts: Mutex::new(HashMap::new()),
@@ -440,13 +445,13 @@ impl DaemonState {
         let chunk_manifest = self.pool.get_chunk_manifest(&img_oid)?;
 
         let dev = Arc::new(
-            ChunkedBlockDevice::new(
+            ChunkedBlockDevice::new_with_shared_lru(
                 manifest.clone(),
                 chunk_manifest.chunks,
                 self.pool.clone(),
                 fetcher,
                 self.rt.clone(),
-                self.cfg.mem_cache_mb,
+                self.shared_lru.clone(),
                 self.stats.clone(),
             )
             .with_hotset(tree_id.to_hex(), self.cfg.data_root.clone()),
@@ -591,13 +596,13 @@ impl DaemonState {
             let cm = self.pool.get_chunk_manifest(&img_oid)?;
             self.ensure_blobs_batch_local(&cm.chunks, fetcher)?;
 
-            let dev = ChunkedBlockDevice::new(
+            let dev = ChunkedBlockDevice::new_with_shared_lru(
                 manifest.clone(),
                 cm.chunks,
                 self.pool.clone(),
                 fetcher.clone(),
                 self.rt.clone(),
-                self.cfg.mem_cache_mb,
+                self.shared_lru.clone(),
                 self.stats.clone(),
             );
             let mut img_bytes = vec![0u8; manifest.total_bytes as usize];
