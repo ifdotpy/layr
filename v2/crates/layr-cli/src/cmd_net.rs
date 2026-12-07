@@ -233,7 +233,12 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
         let handler = build_remote_run_handler(ctx.home.clone());
         let server =
             PeerServer::bind(&ctx.home, &opts.listen, pair_state.clone(), Some(handler)).await?;
-        let cc_uds = crate::cc_daemon::spawn_cc_uds_server(ctx.home.clone()).ok();
+        let owns_host_files = !opts.enable_pair;
+        let cc_uds = if owns_host_files {
+            crate::cc_daemon::spawn_cc_uds_server(ctx.home.clone()).ok()
+        } else {
+            None
+        };
         let addr = server.local_addr();
         println!("Layr v2 PeerServer listening on http://{addr}");
         println!("  peer: {} ({})", cfg.peer.name, cfg.peer.id);
@@ -266,17 +271,20 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
             );
         }
         // Write host status file so `layr2 host status` / `stop` can inspect it
-        let _ = save_host_state(
-            &ctx.home,
-            &HostStateFile {
-                pid: std::process::id(),
-                listen_addr: addr.to_string(),
-                control_addr: String::new(),
-                vfs_backend: "peer-only".to_string(),
-                uring_available: layr_vfs_fuse::fuse_uring_available(),
-                started_at: layr_core::now_unix(),
-            },
-        );
+        // (skip during ephemeral `trust invite` / `trust pair` so a live daemon's host.json is preserved).
+        if owns_host_files {
+            let _ = save_host_state(
+                &ctx.home,
+                &HostStateFile {
+                    pid: std::process::id(),
+                    listen_addr: addr.to_string(),
+                    control_addr: String::new(),
+                    vfs_backend: "peer-only".to_string(),
+                    uring_available: layr_vfs_fuse::fuse_uring_available(),
+                    started_at: layr_core::now_unix(),
+                },
+            );
+        }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_notify = Arc::new(tokio::sync::Notify::new());
@@ -332,7 +340,9 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
         if let Some(task) = gc_task {
             let _ = task.await;
         }
-        let _ = fs::remove_file(ctx.home.join("host.json"));
+        if owns_host_files {
+            let _ = fs::remove_file(ctx.home.join("host.json"));
+        }
         if let Some((_, cc_shutdown)) = cc_uds {
             let _ = cc_shutdown.send(());
         }

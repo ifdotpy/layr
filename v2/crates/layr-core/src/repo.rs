@@ -222,8 +222,29 @@ impl Repo {
 
         if self.project_dir.join("layr.toml").is_file() {
             let local = RepoConfig::load(&self.project_dir)?;
+            // Tracked `main/layr.toml` is authoritative for shared `[layers.*]` routing `paths`;
+            // `<project_dir>/layr.toml` only supplies machine-local overrides (`auto_snap`,
+            // `max_cache_gb`, `remote`) or backfills layers not declared in tracked config.
             for (k, v) in local.layers {
-                cfg.layers.insert(k, v);
+                match cfg.layers.get_mut(&k) {
+                    Some(existing) => {
+                        if existing.paths.is_empty() && !v.paths.is_empty() {
+                            existing.paths = v.paths;
+                        }
+                        if v.auto_snap {
+                            existing.auto_snap = true;
+                        }
+                        if v.max_cache_gb.is_some() {
+                            existing.max_cache_gb = v.max_cache_gb;
+                        }
+                        if v.remote.is_some() {
+                            existing.remote = v.remote;
+                        }
+                    }
+                    None => {
+                        cfg.layers.insert(k, v);
+                    }
+                }
             }
             for (k, v) in local.remotes {
                 cfg.remotes.insert(k, v);

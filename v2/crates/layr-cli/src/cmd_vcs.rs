@@ -53,6 +53,11 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
         repo.set_ref("main", "refs/heads/main", &oid.to_hex(), false)?;
         repo.materialize_line_layers(&line)?;
         repo.refresh_line_git("main")?;
+        let (uncommitted, gitignored) = if git_src.join(".git").is_dir() {
+            scan_git_working_tree_unimported(&git_src)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         if ctx.json {
             println!(
                 "{}",
@@ -60,11 +65,43 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
                     "project": project_name,
                     "path": main_line.path,
                     "imported_oid": oid.to_hex(),
+                    "skipped_uncommitted": uncommitted,
+                    "skipped_gitignored": gitignored,
                 })
             );
         } else {
             println!("Initialized Layr v2 project '{project_name}' from Git ({})", short_oid(&oid.to_hex()));
             println!("  main line: {}", main_line.path);
+            if !uncommitted.is_empty() || !gitignored.is_empty() {
+                eprintln!(
+                    "warning: --from-git imported committed Git history only; local files remain in {} (not copied):",
+                    git_src.display()
+                );
+                if !uncommitted.is_empty() {
+                    let preview: Vec<&str> = uncommitted.iter().take(10).map(|s| s.as_str()).collect();
+                    let extra = uncommitted.len().saturating_sub(preview.len());
+                    eprintln!(
+                        "  uncommitted ({}): {}{}",
+                        uncommitted.len(),
+                        preview.join(", "),
+                        if extra > 0 { format!(" (+{extra} more)") } else { String::new() }
+                    );
+                }
+                if !gitignored.is_empty() {
+                    let preview: Vec<&str> = gitignored.iter().take(10).map(|s| s.as_str()).collect();
+                    let extra = gitignored.len().saturating_sub(preview.len());
+                    eprintln!(
+                        "  gitignored ({}): {}{}",
+                        gitignored.len(),
+                        preview.join(", "),
+                        if extra > 0 { format!(" (+{extra} more)") } else { String::new() }
+                    );
+                }
+                eprintln!(
+                    "  Keep '{}' until you migrate needed local/private files (e.g. via `layr layer create private --visibility private`).",
+                    git_src.display()
+                );
+            }
         }
         return Ok(());
     }
@@ -1489,4 +1526,118 @@ pub fn cmd_config_set(ctx: &CliCtx, key: String, value: String) -> Result<()> {
         println!("Set {key} = {value}");
     }
     Ok(())
+}
+
+/// Inspect a local Git working tree before/after `--from-git` import to surface uncommitted
+/// changes and non-build-cache gitignored paths that are NOT copied by Git history import.
+fn scan_git_working_tree_unimported(git_src: &Path) -> (Vec<String>, Vec<String>) {
+    let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(git_src)
+        .args(["status", "--porcelain", "--ignored=matching", "-uall"])
+        .output()
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    if !out.status.success() {
+        return (Vec::new(), Vec::new());
+    }
+    const IGNORED_NOISE: &[&str] = &[
+        ".DS_Store",
+        "target",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        "dist",
+        "build",
+        ".next",
+        ".turbo",
+    ];
+    let mut uncommitted = Vec::new();
+    let mut gitignored = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let code = &line[..2];
+        let path = line[3..].trim().trim_matches('"').to_string();
+        if path.is_empty() {
+            continue;
+        }
+        let top = path.trim_end_matches('/').split('/').next().unwrap_or("");
+        if code == "!!" {
+            if IGNORED_NOISE.contains(&top) || path.ends_with("/.DS_Store") {
+                continue;
+            }
+            gitignored.push(path);
+        } else {
+            if path == ".DS_Store" || path.ends_with("/.DS_Store") {
+                continue;
+            }
+            uncommitted.push(path);
+        }
+    }
+    uncommitted.sort();
+    gitignored.sort();
+    (uncommitted, gitignored)
+}
+
+#[cfg(test)]
+mod from_git_scan_tests {
+    use super::scan_git_working_tree_unimported;
+    use std::fs;
+    use std::process::Command;
+
+    #[test]
+    fn scan_git_working_tree_reports_uncommitted_and_gitignored() {
+        let dir = std::env::temp_dir().join(format!(
+            "layr-from-git-scan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("interview/candidates")).unwrap();
+        fs::create_dir_all(dir.join("target/debug")).unwrap();
+        fs::write(dir.join(".gitignore"), "/interview/\n/target/\n.env\n.DS_Store\n").unwrap();
+        fs::write(dir.join("README.md"), "v1\n").unwrap();
+
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@layr.local"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["add", ".gitignore", "README.md"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Create uncommitted edit + untracked file + gitignored sensitive data + build noise
+        fs::write(dir.join("README.md"), "v2-dirty\n").unwrap();
+        fs::write(dir.join("draft.txt"), "untracked\n").unwrap();
+        fs::write(dir.join("interview/candidates/notes.md"), "secret notes\n").unwrap();
+        fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
+        fs::write(dir.join(".DS_Store"), "noise").unwrap();
+        fs::write(dir.join("target/debug/bin"), "noise").unwrap();
+
+        let (uncommitted, gitignored) = scan_git_working_tree_unimported(&dir);
+        assert!(uncommitted.contains(&"README.md".to_string()), "got {uncommitted:?}");
+        assert!(uncommitted.contains(&"draft.txt".to_string()), "got {uncommitted:?}");
+        assert!(gitignored.contains(&"interview/".to_string()), "got {gitignored:?}");
+        assert!(gitignored.contains(&".env".to_string()), "got {gitignored:?}");
+        assert!(!gitignored.iter().any(|p| p.starts_with("target")), "noise leaked: {gitignored:?}");
+        assert!(!gitignored.iter().any(|p| p.contains(".DS_Store")), "noise leaked: {gitignored:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

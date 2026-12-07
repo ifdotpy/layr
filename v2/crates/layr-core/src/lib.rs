@@ -948,11 +948,14 @@ mod tests {
         assert!(!tree_files.contains("hero.glb"), "asset file leaked to git remote!");
 
         // sync_declared_layers_from_config updates paths_json for existing asset layer
+        // even when a stale project-level `<project_dir>/layr.toml` holds older layer globs.
+        let stale_project_cfg = repo.load_repo_config().unwrap();
+        repo.save_repo_config(&stale_project_cfg).unwrap();
         let mut updated_cfg = RepoConfig::load(&main_dir).unwrap();
         updated_cfg.layers.get_mut("assets").unwrap().paths =
             vec!["assets/**".to_string(), "textures/**".to_string()];
         updated_cfg.save(&main_dir).unwrap();
-        repo.sync_declared_layers_from_config(Some(&main_dir)).unwrap();
+        repo.sync_declared_layers_from_config(None).unwrap();
         assert_eq!(
             repo.get_layer("assets").unwrap().unwrap().paths,
             vec!["assets/**".to_string(), "textures/**".to_string()]
