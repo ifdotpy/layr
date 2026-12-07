@@ -32,9 +32,10 @@ pub use debug::{
     DebugSnapshotBody, DebugSnapshotManifest,
 };
 pub use erofs::{
-    build_erofs_tree_to_pool, build_raw_ext4_tree_to_pool, extract_erofs_bytes, verify_erofs_bytes,
-    BlockImageKind, BlockImageManifest, ErofsBuildReport, DEFAULT_CACHE_CHUNK_SIZE,
-    DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_EXT4, IMAGE_ENTRY_MANIFEST,
+    build_erofs_tree_to_pool, build_erofs_tree_to_pool_filtered, build_raw_ext4_tree_to_pool,
+    extract_erofs_bytes, verify_erofs_bytes, BlockImageKind, BlockImageManifest, ErofsBuildReport,
+    DEFAULT_CACHE_CHUNK_SIZE, DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_EXT4,
+    IMAGE_ENTRY_MANIFEST,
 };
 pub use image::{
     build_layr_oci_artifacts, compose_and_publish_image, ImageComposeReport, ImageComposeSpec,
@@ -1083,6 +1084,95 @@ mod tests {
         rec.record(42);
         rec.record(99);
         assert_eq!(rec.recorded_indices(), vec![42, 99]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn erofs_freeze_filter_skips_untouched_copyups_and_health_uses_cached_disk_stats() {
+        let dir = tmp_dir("filter-health");
+        let upper = dir.join("upper");
+        fs::create_dir_all(upper.join("build/pkg-1")).unwrap();
+        let untouched = upper.join("build/pkg-1/build-script-build");
+        let modified = upper.join("build/pkg-1/output");
+        fs::write(&untouched, b"old-copyup").unwrap();
+        fs::write(&modified, b"new-artifact").unwrap();
+
+        let cutoff = 1_700_000_000i64;
+        #[cfg(unix)]
+        {
+            let set_mtime = |p: &std::path::Path, secs: i64| {
+                let cpath = std::ffi::CString::new(p.to_string_lossy().as_bytes()).unwrap();
+                let ts = [
+                    libc::timespec {
+                        tv_sec: secs as libc::time_t,
+                        tv_nsec: 0,
+                    },
+                    libc::timespec {
+                        tv_sec: secs as libc::time_t,
+                        tv_nsec: 0,
+                    },
+                ];
+                unsafe {
+                    assert_eq!(libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), ts.as_ptr(), 0), 0);
+                }
+            };
+            set_mtime(&untouched, cutoff);
+            set_mtime(&modified, cutoff + 10);
+        }
+
+        let pool = ObjectPool::open(dir.join("pool")).unwrap();
+        let rep = build_erofs_tree_to_pool_filtered(
+            &upper,
+            cutoff + 20,
+            1000,
+            1000,
+            64 * 1024,
+            None,
+            Some(cutoff),
+            &pool,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                rep.manifest.file_count, 1,
+                "untouched copy-up at cutoff mtime must be skipped, modified file kept"
+            );
+            let tree = Tree::decode(&pool.get_blob(&rep.tree_id).unwrap()).unwrap();
+            let img_oid = tree.entries.get(IMAGE_ENTRY_EROFS).unwrap().object_id.unwrap();
+            let cm = pool.get_chunk_manifest(&img_oid).unwrap();
+            let mut img_bytes = Vec::with_capacity(rep.manifest.total_bytes as usize);
+            for chunk in &cm.chunks {
+                img_bytes.extend_from_slice(&pool.get_blob(chunk).unwrap());
+            }
+            img_bytes.truncate(rep.manifest.total_bytes as usize);
+            let out_dir = dir.join("extracted");
+            extract_erofs_bytes(&img_bytes, &out_dir).unwrap();
+            assert!(!out_dir.join("build/pkg-1/build-script-build").exists());
+            assert_eq!(fs::read(out_dir.join("build/pkg-1/output")).unwrap(), b"new-artifact");
+        }
+
+        // Verify `DaemonState::refresh_nvme_pool_bytes` populates cached `handle_health().nvme_pool_bytes`.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cfg = NodeDaemonConfig {
+            socket_path: dir.join("api.sock"),
+            data_root: dir.join("node-data"),
+            mount_root: dir.join("mounts"),
+            layr_home: dir.join("home"),
+            peer_url: None,
+            s3_prefix: None,
+            mem_cache_mb: 16,
+            default_uid: 1000,
+            default_gid: 1000,
+            block_backend: BlockBackendMode::Nbd,
+            metrics_listen: None,
+        };
+        let state = DaemonState::new(cfg, rt.handle().clone()).unwrap();
+        assert_eq!(state.handle_health().nvme_pool_bytes, 0);
+        state.pool().put_blob(&vec![7u8; 4096]).unwrap();
+        state.refresh_nvme_pool_bytes();
+        assert!(state.handle_health().nvme_pool_bytes > 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

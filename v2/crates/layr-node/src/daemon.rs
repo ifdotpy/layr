@@ -6,7 +6,7 @@ use crate::block_store::{
     BlockBackend, ChunkLru, ChunkStats, ChunkedBlockDevice, CowBlockDevice, RemoteChunkFetcher,
 };
 use crate::erofs::{
-    build_erofs_tree_to_pool, extract_erofs_bytes, BlockImageKind, BlockImageManifest,
+    build_erofs_tree_to_pool_filtered, extract_erofs_bytes, BlockImageKind, BlockImageManifest,
     DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_EXT4, IMAGE_ENTRY_MANIFEST,
 };
 use crate::nbd::NbdServer;
@@ -273,6 +273,7 @@ pub struct DaemonState {
     pod_mounts: Mutex<HashMap<String, PodMount>>,
     meta_cache: Mutex<HashMap<String, (Instant, layr_net::ProjectMetaSnapshot)>>,
     peer_clients: Mutex<HashMap<String, Arc<PeerClient>>>,
+    nvme_pool_bytes: Arc<AtomicU64>,
 }
 
 impl DaemonState {
@@ -296,7 +297,14 @@ impl DaemonState {
             pod_mounts: Mutex::new(HashMap::new()),
             meta_cache: Mutex::new(HashMap::new()),
             peer_clients: Mutex::new(HashMap::new()),
+            nvme_pool_bytes: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    pub fn refresh_nvme_pool_bytes(&self) {
+        if let Ok((_, bytes)) = self.pool.disk_stats() {
+            self.nvme_pool_bytes.store(bytes, Ordering::Relaxed);
+        }
     }
 
     pub fn pool(&self) -> &ObjectPool {
@@ -1028,7 +1036,7 @@ impl DaemonState {
     /// optionally push it to `layr-peer` for instant 32-byte job handoff or crash-state replay.
     fn handle_freeze(&self, req: FreezeRequest) -> Result<FreezeResponse> {
         let t0 = Instant::now();
-        let (upper, devices) = {
+        let (upper, devices, ro_keys) = {
             let guard = self.pod_mounts.lock().unwrap();
             let pm = guard
                 .get(&req.pod_id)
@@ -1037,19 +1045,32 @@ impl DaemonState {
                 .upper_path
                 .clone()
                 .ok_or_else(|| anyhow!("no overlayfs upperdir mounted for pod '{}'", req.pod_id))?;
-            (upper, pm.devices.clone())
+            (upper, pm.devices.clone(), pm.ro_keys.clone())
+        };
+        let base_mtime_cutoff = {
+            let guard = self.ro_mounts.lock().unwrap();
+            ro_keys
+                .iter()
+                .filter_map(|k| guard.get(k).map(|ro| ro.manifest.baseline_mtime))
+                .filter(|&m| m > 0)
+                .max()
         };
         for dev in &devices {
             let _ = dev.persist_hotset_snapshot();
         }
         let now = layr_core::now_unix();
-        let rep = build_erofs_tree_to_pool(
+        // Skip untouched overlayfs copy-ups (e.g. Cargo `hard_link()` of base build-script
+        // binaries whose mtime stayed at the read-only EROFS `baseline_mtime`) so freezing
+        // with uniform `now` does not spuriously invalidate unchanged base artifacts.
+        let skip_cutoff = base_mtime_cutoff.filter(|&m| m < now);
+        let rep = build_erofs_tree_to_pool_filtered(
             &upper,
             now,
             self.cfg.default_uid,
             self.cfg.default_gid,
             DEFAULT_IMAGE_CHUNK_SIZE,
             None,
+            skip_cutoff,
             &self.pool,
         )?;
 
@@ -1153,7 +1174,7 @@ impl DaemonState {
     }
 
     pub fn handle_health(&self) -> NodeHealthResponse {
-        let (_, nvme_bytes) = self.pool.disk_stats().unwrap_or((0, 0));
+        let nvme_bytes = self.nvme_pool_bytes.load(Ordering::Relaxed);
         NodeHealthResponse {
             status: "ok".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1234,6 +1255,19 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
         None
     };
 
+    // Refresh NVMe pool disk usage off the request path so `/v1/health` and readiness probes
+    // return in <1 ms even when the local pool holds 100k+ blobs.
+    let disk_stats_state = state.clone();
+    let disk_stats_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let st = disk_stats_state.clone();
+            let _ = tokio::task::spawn_blocking(move || st.refresh_nvme_pool_bytes()).await;
+        }
+    });
+
     let listener = UnixListener::bind(&cfg.socket_path)
         .with_context(|| format!("bind Unix socket {}", cfg.socket_path.display()))?;
     #[cfg(unix)]
@@ -1265,6 +1299,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
                 if let Some(handle) = metrics_task {
                     handle.abort();
                 }
+                disk_stats_task.abort();
                 let pod_ids: Vec<String> = state.pod_mounts.lock().unwrap().keys().cloned().collect();
                 for pid in pod_ids {
                     let _ = state.handle_unmount(&pid);

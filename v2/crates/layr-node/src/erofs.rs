@@ -18,7 +18,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 pub const EROFS_SUPER_MAGIC_V1: u32 = 0xE0F5_E1E2;
 pub const EROFS_SUPER_OFFSET: usize = 1024;
@@ -153,6 +153,33 @@ pub fn build_erofs_tree_to_pool(
     origin_root: Option<String>,
     pool: &ObjectPool,
 ) -> Result<ErofsBuildReport> {
+    build_erofs_tree_to_pool_filtered(
+        dir,
+        baseline_mtime,
+        default_uid,
+        default_gid,
+        chunk_size,
+        origin_root,
+        None,
+        pool,
+    )
+}
+
+/// Same as [`build_erofs_tree_to_pool`], with an optional `skip_files_at_or_before_mtime` cutoff
+/// (Unix seconds). When set, regular files whose mtime is at or before `(cutoff, 0)` are omitted
+/// from the EROFS image so untouched overlayfs copy-ups (e.g. Cargo `hard_link()` of base
+/// `build-script-build` binaries) are not re-stamped with the freeze timestamp.
+#[allow(clippy::too_many_arguments)]
+pub fn build_erofs_tree_to_pool_filtered(
+    dir: &Path,
+    baseline_mtime: i64,
+    default_uid: u16,
+    default_gid: u16,
+    chunk_size: usize,
+    origin_root: Option<String>,
+    skip_files_at_or_before_mtime: Option<i64>,
+    pool: &ObjectPool,
+) -> Result<ErofsBuildReport> {
     if !dir.is_dir() {
         bail!("EROFS source directory does not exist: {}", dir.display());
     }
@@ -188,6 +215,7 @@ pub fn build_erofs_tree_to_pool(
         0,
         default_uid as u32,
         default_gid as u32,
+        skip_files_at_or_before_mtime,
         &mut nodes,
         &mut file_count,
         &mut dir_count,
@@ -574,11 +602,35 @@ fn file_hotness_tier(nodes: &[FsNode], idx: usize) -> u8 {
     3
 }
 
+fn is_mtime_at_or_before(meta: &fs::Metadata, cutoff_secs: i64) -> bool {
+    #[cfg(unix)]
+    {
+        let secs = meta.mtime();
+        let nsec = meta.mtime_nsec();
+        secs < cutoff_secs || (secs == cutoff_secs && nsec == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        match meta.modified() {
+            Ok(modified) => match modified.duration_since(std::time::UNIX_EPOCH) {
+                Ok(dur) => {
+                    let secs = dur.as_secs() as i64;
+                    secs < cutoff_secs || (secs == cutoff_secs && dur.subsec_nanos() == 0)
+                }
+                Err(_) => cutoff_secs >= 0,
+            },
+            Err(_) => false,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn walk_dir_recursive(
     dir: &Path,
     parent_idx: usize,
     default_uid: u32,
     default_gid: u32,
+    skip_files_at_or_before_mtime: Option<i64>,
     nodes: &mut Vec<FsNode>,
     file_count: &mut u64,
     dir_count: &mut u64,
@@ -652,11 +704,17 @@ fn walk_dir_recursive(
                 idx,
                 default_uid,
                 default_gid,
+                skip_files_at_or_before_mtime,
                 nodes,
                 file_count,
                 dir_count,
             )?;
         } else if ft.is_file() {
+            if let Some(cutoff) = skip_files_at_or_before_mtime {
+                if is_mtime_at_or_before(&meta, cutoff) {
+                    continue;
+                }
+            }
             *file_count += 1;
             nodes.push(FsNode {
                 name,
