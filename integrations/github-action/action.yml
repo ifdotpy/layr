@@ -265,7 +265,7 @@ runs:
               if [ -n "${PEER_URL}" ]; then ARGS+=(--remote "${PEER_URL}"); fi
               OUT="$("${LAYR_BIN}" "${ARGS[@]}")"
               echo "${OUT}"
-              STATE_ID="$(echo "${OUT}" | sed -nE 's/.*state_id=([0-9a-fA-F]+).*/\1/p' | head -n1 || true)"
+              STATE_ID="$(echo "${OUT}" | sed -nE 's/.*(Froze state |state_id=)([0-9a-fA-F]+).*/\2/p' | head -n1 || true)"
               USE_LAYR="true"
               BACKEND="node-erofs"
             fi
@@ -286,7 +286,7 @@ runs:
             if [ -n "${DEBUG_REMOTE}" ]; then ARGS+=(--remote "${DEBUG_REMOTE}"); fi
             OUT="$("${LAYR_BIN}" "${ARGS[@]}")"
             echo "${OUT}"
-            STATE_ID="$(echo "${OUT}" | sed -nE 's/.*state_id=([0-9a-fA-F]+).*/\1/p' | head -n1 || true)"
+            STATE_ID="$(echo "${OUT}" | sed -nE 's/.*(state_id=|crash:|Froze state )([0-9a-fA-F]+).*/\2/p' | head -n1 || true)"
             USE_LAYR="true"
             ;;
 
