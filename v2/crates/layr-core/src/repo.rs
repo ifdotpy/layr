@@ -1175,6 +1175,16 @@ impl Repo {
     }
 
     pub fn line_new(&self, name: &str, rev: Option<&str>, attach_path: Option<&Path>) -> Result<LineRecord> {
+        self.line_new_with_options(name, rev, attach_path, true)
+    }
+
+    pub fn line_new_with_options(
+        &self,
+        name: &str,
+        rev: Option<&str>,
+        attach_path: Option<&Path>,
+        include_private: bool,
+    ) -> Result<LineRecord> {
         if self.get_line(name)?.is_some() {
             bail!("line '{name}' already exists");
         }
@@ -1202,7 +1212,7 @@ impl Repo {
             if layer.name == "main" {
                 continue;
             }
-            if layer.visibility == LayerVisibility::Private && !keys.contains_key(&layer.name) {
+            if layer.visibility == LayerVisibility::Private && (!include_private || !keys.contains_key(&layer.name)) {
                 continue;
             }
             if let Some(r) =

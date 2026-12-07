@@ -741,18 +741,7 @@ pub fn cmd_line_new(
         return Ok(());
     }
 
-    let mut line = repo.line_new(&name, from.as_deref(), attach_path.as_deref())?;
-    if no_private {
-        line.layer_heads.retain(|k, _| k == "main");
-        repo.db.write(|tx| {
-            tx.execute(
-                "UPDATE lines SET layer_heads_json = ?1 WHERE name = ?2",
-                rusqlite::params![serde_json::to_string(&line.layer_heads)?, name],
-            )?;
-            Ok(())
-        })?;
-        repo.materialize_line_layers(&line)?;
-    }
+    let line = repo.line_new_with_options(&name, from.as_deref(), attach_path.as_deref(), !no_private)?;
     // Materialize warm caches declared in layr.toml automatically!
     let rcfg = RepoConfig::load(Path::new(&line.path)).unwrap_or_default();
     if let Some(head_oid) = line.layer_heads.get("main") {
