@@ -42,7 +42,7 @@ mod tests {
     use super::*;
     use layr_core::{
         now_unix, verify_peer_signature, CacheSyncPolicy, CommitOptions, GlobalConfig, PeerRecord,
-        RemotePolicyConfig, Repo,
+        RemotePolicyConfig, Repo, SyncMode,
     };
     use layr_objects::{GitObjKind, ObjectPool};
     use std::collections::BTreeMap;
@@ -464,6 +464,7 @@ mod tests {
                 layers: vec!["main".into()],
                 peer_id: None,
                 auth_token: None,
+                sync: SyncMode::Manual,
             },
         );
         cfg_b.remotes.insert(
@@ -475,6 +476,7 @@ mod tests {
                 layers: vec!["main".into()],
                 peer_id: None,
                 auth_token: None,
+                sync: SyncMode::Manual,
             },
         );
         cfg_b.save(&home_b).unwrap();
@@ -697,6 +699,7 @@ mod tests {
                 layers: vec!["main".into(), "private".into()],
                 peer_id: None,
                 auth_token: None,
+                sync: SyncMode::Manual,
             },
         );
         cfg_a.save(&home_a).unwrap();
@@ -744,6 +747,7 @@ mod tests {
                 layers: vec!["main".into()],
                 peer_id: None,
                 auth_token: None,
+                sync: SyncMode::Manual,
             },
         );
         cfg_b.save(&home_b).unwrap();
@@ -793,6 +797,7 @@ mod tests {
             layers: vec!["main".into(), "private".into()],
             peer_id: None,
             auth_token: None,
+            sync: SyncMode::Manual,
         };
 
         let mut cfg_a = GlobalConfig::load_or_init(&home_a).unwrap();
@@ -1032,6 +1037,7 @@ mod tests {
                 layers: vec!["main".into()],
                 peer_id: None,
                 auth_token: None,
+                sync: SyncMode::Manual,
             },
         );
         repo_a.save_repo_config(&proj_cfg).unwrap();
@@ -1168,6 +1174,7 @@ mod tests {
                 layers: vec!["main".into()],
                 peer_id: None,
                 auth_token: None,
+                sync: SyncMode::Manual,
             },
         );
         repo_b.save_repo_config(&cfg_b).unwrap();
@@ -1268,6 +1275,7 @@ mod tests {
                 layers: vec!["main".into()],
                 peer_id: None,
                 auth_token: None,
+                sync: SyncMode::Manual,
             },
         );
         repo_src.save_repo_config(&cfg_src).unwrap();
@@ -1293,6 +1301,7 @@ mod tests {
                 layers: vec!["main".into()],
                 peer_id: None,
                 auth_token: None,
+                sync: SyncMode::Manual,
             },
         );
         repo_dst.save_repo_config(&cfg_dst).unwrap();
@@ -1464,6 +1473,7 @@ mod tests {
                 layers: vec!["main".into()],
                 peer_id: None,
                 auth_token: None,
+                sync: SyncMode::Manual,
             },
         );
         repo_src.save_repo_config(&cfg_src).unwrap();
@@ -1728,6 +1738,7 @@ mod tests {
                     layers: vec!["main".into()],
                     peer_id: Some(repo_srv.global_cfg.peer.id.clone()),
                     auth_token: None,
+                    sync: SyncMode::Manual,
                 },
             );
             gcfg.save(home).unwrap();
@@ -1812,6 +1823,7 @@ mod tests {
                 layers: vec!["main".into()],
                 peer_id: Some(repo_srv.global_cfg.peer.id.clone()),
                 auth_token: None,
+                sync: SyncMode::Manual,
             },
         );
         gcfg_c.save(&home_c).unwrap();
@@ -2318,5 +2330,118 @@ mod tests {
         let _ = fs::remove_dir_all(&home_a);
         let _ = fs::remove_dir_all(&home_b);
         let _ = fs::remove_dir_all(&home_r);
+    }
+
+    #[tokio::test]
+    async fn asset_layer_e2ee_zero_leak_and_pairing_preserves_visibility() {
+        let home_a = tmp_dir("asset-a");
+        let home_b = tmp_dir("asset-b");
+        let bare = tmp_dir("asset-bare-git");
+        let _ = fs::remove_dir_all(&bare);
+        fs::create_dir_all(&bare).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "--bare", "-b", "main"])
+            .current_dir(&bare)
+            .status()
+            .unwrap()
+            .success());
+
+        let repo_a = Repo::init(&home_a, "studio").unwrap();
+        let main_a = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
+        fs::write(main_a.join("README.md"), "public\n").unwrap();
+        repo_a
+            .commit(
+                "main",
+                CommitOptions {
+                    message: "init".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        repo_a
+            .create_asset_layer("assets", vec!["assets/**".into()], Some(16))
+            .unwrap();
+        fs::create_dir_all(main_a.join("assets")).unwrap();
+        fs::write(main_a.join("assets/model.glb"), b"SECRET-ASSET-BYTES").unwrap();
+        repo_a
+            .commit(
+                "main",
+                CommitOptions {
+                    message: "add hero asset".into(),
+                    layer: Some("assets".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // 1. Zero-leak guard: pushing to a git:// remote must filter out `assets` and refuse explicit `--layer assets`.
+        let mut cfg_a = GlobalConfig::load_or_init(&home_a).unwrap();
+        cfg_a.remotes.insert(
+            "github".into(),
+            RemotePolicyConfig {
+                url: bare.to_string_lossy().to_string(),
+                priority: 100,
+                caches: CacheSyncPolicy::Never,
+                layers: vec!["main".into(), "assets".into()],
+                peer_id: None,
+                auth_token: None,
+                sync: SyncMode::Manual,
+            },
+        );
+        cfg_a.save(&home_a).unwrap();
+
+        let git_rep = sync_push(&repo_a, "github", None).unwrap();
+        assert!(
+            git_rep.filtered_layers.contains(&"assets".to_string()),
+            "git push must filter out E2EE asset layer: {:?}",
+            git_rep.filtered_layers
+        );
+        let explicit_err = sync_push_layers(&repo_a, "github", Some(&["assets".into()]), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            explicit_err.contains("zero-leak"),
+            "explicit push of asset layer to git remote must fail zero-leak guard: {explicit_err}"
+        );
+
+        // 2. Pairing with `layer:assets` grants wrapped key AND preserves `LayerVisibility::Asset`!
+        let pair_state = Arc::new(PeerPairState::generate(
+            DEFAULT_PAIR_TTL_SECS,
+            vec!["assets".into()],
+            Some("studio".into()),
+        ));
+        let code = pair_state.code();
+        let server = PeerServer::bind(&home_a, "127.0.0.1:0", Some(pair_state), None)
+            .await
+            .unwrap();
+        let outcome = pair_with_peer_async(
+            &home_b,
+            Some("studio"),
+            &server.local_addr().to_string(),
+            &code,
+            vec!["assets".into()],
+        )
+        .await
+        .unwrap();
+        assert!(outcome.unlocked_layers.contains(&"assets".to_string()));
+
+        let repo_b = Repo::open(&home_b, "studio").unwrap();
+        let asset_layer_b = repo_b
+            .list_layers()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.name == "assets")
+            .expect("paired peer must receive assets layer");
+        assert_eq!(asset_layer_b.visibility, layr_core::LayerVisibility::Asset);
+
+        // 3. Key rotation works on `Asset` layers just like `Private`.
+        let rot = rotate_private_layer_key(&repo_a, "assets").unwrap();
+        assert_ne!(rot.old_key_id, rot.new_key_id);
+
+        server.shutdown();
+        let _ = fs::remove_dir_all(&home_a);
+        let _ = fs::remove_dir_all(&home_b);
+        let _ = fs::remove_dir_all(&bare);
     }
 }

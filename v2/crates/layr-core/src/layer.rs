@@ -1,7 +1,7 @@
 //! Stacked `Layer` path routing and key management (ADR-0003).
 
 use crate::config::LocalPeerConfig;
-use crate::model::{LayerRecord, LayerVisibility};
+use crate::model::LayerRecord;
 use anyhow::{anyhow, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use layr_objects::{unwrap_layer_key, LayerKey};
@@ -40,7 +40,7 @@ impl LayerRouter {
     }
 }
 
-/// Unwrap all private layer keys authorized for the local peer.
+/// Unwrap all encrypted layer keys (`private` and `asset`) authorized for the local peer.
 pub fn unlock_peer_layers(
     layers: &[LayerRecord],
     local_peer: &LocalPeerConfig,
@@ -48,7 +48,7 @@ pub fn unlock_peer_layers(
     let my_sec = local_peer.box_secret_bytes()?;
     let mut keys = BTreeMap::new();
     for layer in layers {
-        if layer.visibility != LayerVisibility::Private {
+        if !layer.visibility.is_encrypted() {
             continue;
         }
         if let Some(wrapped) = layer.wrapped_keys.iter().find(|w| w.peer_id == local_peer.id) {

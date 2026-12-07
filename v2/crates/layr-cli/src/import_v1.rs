@@ -10,6 +10,7 @@ use layr_cache::{CacheManager, PlatformKey};
 use layr_core::{
     collect_commit_history, collect_snapshot_objects, import_git_objects_batch, short_oid,
     CacheDecl, CacheSyncPolicy, CheckDecl, GlobalConfig, ProtectDecl, RemotePolicyConfig, Repo,
+    SyncMode,
 };
 use layr_objects::{git_hash, reflink_file, GitObjKind, GitOid};
 use rusqlite::{Connection, OpenFlags};
@@ -517,6 +518,7 @@ fn migrate_one_target(
                                 layers: vec!["main".to_string()],
                                 peer_id: None,
                                 auth_token: None,
+                                sync: SyncMode::Manual,
                             },
                         );
                         remotes_migrated.push((rname.to_string(), safe_url));
@@ -580,6 +582,7 @@ fn migrate_one_target(
                     layers: vec!["main".to_string()],
                     peer_id: None,
                     auth_token: None,
+                    sync: SyncMode::Manual,
                 },
             );
             remotes_migrated.push((rname, url));

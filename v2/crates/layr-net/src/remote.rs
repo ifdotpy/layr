@@ -18,7 +18,7 @@ use layr_cache::{
 };
 use layr_core::{
     git::{git_push_public, git_push_public_with_lease},
-    CacheSyncPolicy, GlobalConfig, LayerVisibility, RemotePolicyConfig, Repo,
+    CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo, SyncMode,
 };
 use layr_objects::{
     decode_and_verify_blob_frame, decode_git_tree, ChunkManifest, DecodedBlobFrame, EntryKind,
@@ -917,7 +917,7 @@ pub fn sync_push_with_options(
                 }
             }
             for l in repo.list_layers()? {
-                if l.name != "main" || l.visibility == LayerVisibility::Private {
+                if l.name != "main" || l.visibility.is_encrypted() {
                     filtered.insert(l.name);
                 }
             }
@@ -1629,6 +1629,7 @@ pub fn lazy_clone_project(
                 layers: vec!["main".to_string(), "private".to_string()],
                 peer_id: None,
                 auth_token: None,
+                sync: SyncMode::Manual,
             });
         cfg.save(home)?;
     }
@@ -1692,7 +1693,7 @@ pub fn lazy_clone_project(
         if layer.name == "main" {
             continue;
         }
-        if layer.visibility == LayerVisibility::Private && !unlocked.contains_key(&layer.name) {
+        if layer.visibility.is_encrypted() && !unlocked.contains_key(&layer.name) {
             continue;
         }
         if let Ok(Some(r)) =

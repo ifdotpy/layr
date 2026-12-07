@@ -6,8 +6,7 @@ use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use ed25519_dalek::VerifyingKey;
 use layr_core::{
-    now_unix, verify_peer_signature, GlobalConfig, LayerVisibility, LocalPeerConfig, PeerRecord,
-    ProjectDb, Repo,
+    now_unix, verify_peer_signature, GlobalConfig, LocalPeerConfig, PeerRecord, ProjectDb, Repo,
 };
 use layr_objects::{wrap_layer_key, LayerKey};
 use rusqlite::params;
@@ -300,8 +299,8 @@ pub fn rotate_private_layer_key(
         .iter()
         .find(|l| l.name == layer_name)
         .ok_or_else(|| anyhow!("private layer '{layer_name}' not found"))?;
-    if layer_rec.visibility != LayerVisibility::Private {
-        bail!("layer '{layer_name}' is not a private layer");
+    if !layer_rec.visibility.is_encrypted() {
+        bail!("layer '{layer_name}' is not an encrypted layer");
     }
 
     let current_keys = repo.layer_keys()?;

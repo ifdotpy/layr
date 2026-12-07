@@ -810,8 +810,7 @@ pub(crate) fn apply_project_meta_checked(
                     );
                 }
                 if peer_opt.is_none()
-                    && r.layer == "main"
-                    && r.name.starts_with("refs/heads/")
+                    && (r.name.starts_with("refs/heads/") || r.name.contains("/heads/"))
                     && cur_target != r.target_oid
                 {
                     // On local pull (`peer_opt.is_none()`), advance `refs/heads/*` ONLY if

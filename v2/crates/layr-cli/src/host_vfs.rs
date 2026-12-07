@@ -96,6 +96,8 @@ pub struct HostHealthResponse {
     pub vfs_backend: String,
     pub uring_available: bool,
     pub mounted_lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<crate::sync_loop::SyncStatusSnapshot>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -168,6 +170,7 @@ pub struct VfsHostState {
     pub home: PathBuf,
     pub hub: Arc<FuseHub>,
     pub vfs_backend: String,
+    pub sync: Arc<crate::sync_loop::SyncCoordinator>,
 }
 
 impl VfsHostState {
@@ -176,6 +179,8 @@ impl VfsHostState {
             Arc::new(TreeCache::new()),
             Arc::new(OverlapRegistry::new()),
         ));
+        let sync = Arc::new(crate::sync_loop::SyncCoordinator::new(home.clone()));
+        sync.attach_overlap_registry(hub.overlap_registry());
         let vfs_backend = if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() {
             if fuse_uring_available() {
                 "linux-fuse3-uring".to_string()
@@ -191,6 +196,7 @@ impl VfsHostState {
             home,
             hub,
             vfs_backend,
+            sync,
         }
     }
 }
@@ -267,6 +273,7 @@ async fn handle_control_req(
                 vfs_backend: state.vfs_backend.clone(),
                 uring_available: fuse_uring_available(),
                 mounted_lines: state.hub.list_mounted(),
+                sync: Some(state.sync.snapshot()),
             };
             json_resp(StatusCode::OK, &resp)
         }

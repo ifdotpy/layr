@@ -1,6 +1,6 @@
 [package]
 name = "layr-cli"
-version = "2.5.3"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 

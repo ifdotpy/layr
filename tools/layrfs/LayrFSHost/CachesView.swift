@@ -119,6 +119,7 @@ struct CachesView: View {
         switch v.lowercased() {
         case "private": "lock.shield"
         case "git": "arrow.triangle.branch"
+        case "asset": "externaldrive.badge.icloud"
         default: "globe"
         }
     }
@@ -127,6 +128,7 @@ struct CachesView: View {
         switch v.lowercased() {
         case "private": .purple
         case "git": .blue
+        case "asset": .teal
         default: .secondary
         }
     }

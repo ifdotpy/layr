@@ -65,6 +65,8 @@ pub struct RemotePolicyConfig {
     pub peer_id: Option<String>,
     #[serde(default)]
     pub auth_token: Option<String>,
+    #[serde(default)]
+    pub sync: SyncMode,
 }
 
 fn default_priority() -> u32 {
@@ -72,6 +74,14 @@ fn default_priority() -> u32 {
 }
 fn default_layers() -> Vec<String> {
     vec!["main".to_string()]
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyncMode {
+    #[default]
+    Manual,
+    Continuous,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -98,10 +108,10 @@ pub struct RepoConfig {
     pub protect: BTreeMap<String, ProtectDecl>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LayerDecl {
     /// `"public"` (base `main` only), `"git"` (Git-backed stacked access layer, ADR-0009),
-    /// or `"private"` (client-side AEAD encrypted, ADR-0003).
+    /// `"private"` (client-side AEAD encrypted, ADR-0003), or `"asset"` (E2EE large-asset layer).
     #[serde(default)]
     pub visibility: String,
     /// Glob patterns owned by this layer (e.g. `["internal/**"]` or `[".env*", "secrets/**"]`).
@@ -110,6 +120,12 @@ pub struct LayerDecl {
     /// Dedicated Git remote URL for `visibility = "git"` layers (ADR-0009).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
+    /// Optional local cache limit in GiB for `visibility = "asset"` layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cache_gb: Option<u64>,
+    /// Enable automatic snapshotting on changes in this layer.
+    #[serde(default)]
+    pub auto_snap: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -268,6 +284,8 @@ impl RepoConfig {
                     "public".to_string()
                 } else if decl.remote.is_some() {
                     "git".to_string()
+                } else if decl.max_cache_gb.is_some() {
+                    "asset".to_string()
                 } else {
                     "private".to_string()
                 };
@@ -275,9 +293,9 @@ impl RepoConfig {
             if name == "main" && decl.visibility != "public" {
                 bail!("layer 'main' must have visibility = 'public'");
             }
-            if !matches!(decl.visibility.as_str(), "public" | "git" | "private") {
+            if !matches!(decl.visibility.as_str(), "public" | "git" | "private" | "asset") {
                 bail!(
-                    "layer '{name}' has invalid visibility '{}' (expected public, git, or private)",
+                    "layer '{name}' has invalid visibility '{}' (expected public, git, private, or asset)",
                     decl.visibility
                 );
             }

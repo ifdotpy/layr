@@ -5,7 +5,7 @@ use crate::host_vfs::{
 };
 use anyhow::{anyhow, bail, Result};
 use layr_cache::CacheManager;
-use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo};
+use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo, SyncMode};
 use layr_net::{
     caps_for_role, grant_caps, lazy_clone_project, list_peers, open_home_peers_db, pair_with_peer,
     revoke_caps, revoke_peer, rotate_private_layer_key, sync_pull, sync_pull_git_layers,
@@ -480,6 +480,7 @@ pub fn cmd_trust_revoke(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_remote_add(
     ctx: &CliCtx,
     name: String,
@@ -487,12 +488,22 @@ pub fn cmd_remote_add(
     priority: u32,
     layers: Vec<String>,
     caches: String,
+    sync: String,
     local: bool,
 ) -> Result<()> {
     let policy = match caches.as_str() {
         "never" => CacheSyncPolicy::Never,
         "auto" => CacheSyncPolicy::Auto,
         _ => CacheSyncPolicy::OnDemand,
+    };
+    let sync_mode = match sync.trim().to_ascii_lowercase().as_str() {
+        "manual" => SyncMode::Manual,
+        "continuous" => SyncMode::Continuous,
+        other => bail!("invalid --sync mode '{other}' (expected 'manual' or 'continuous')"),
+    };
+    let sync_str = match sync_mode {
+        SyncMode::Manual => "manual",
+        SyncMode::Continuous => "continuous",
     };
     let final_layers = if layers.is_empty() {
         if url.starts_with("git://")
@@ -514,6 +525,7 @@ pub fn cmd_remote_add(
         caches: policy,
         peer_id: None,
         auth_token: None,
+        sync: sync_mode,
     };
     if local {
         let repo = ctx.open_repo()?;
@@ -521,7 +533,7 @@ pub fn cmd_remote_add(
         rcfg.remotes.insert(name.clone(), remote_cfg);
         repo.save_repo_config(&rcfg)?;
         println!(
-            "Added project-local remote '{name}' -> {url} (priority={priority}) in project '{}'",
+            "Added project-local remote '{name}' -> {url} (priority={priority}, sync={sync_str}) in project '{}'",
             repo.project
         );
         return Ok(());
@@ -529,7 +541,7 @@ pub fn cmd_remote_add(
     let mut cfg = GlobalConfig::load_or_init(&ctx.home)?;
     cfg.remotes.insert(name.clone(), remote_cfg);
     cfg.save(&ctx.home)?;
-    println!("Added remote '{name}' -> {url} (priority={priority})");
+    println!("Added remote '{name}' -> {url} (priority={priority}, sync={sync_str})");
     Ok(())
 }
 
@@ -560,9 +572,13 @@ pub fn cmd_remote_list(ctx: &CliCtx) -> Result<()> {
     let mut items: Vec<_> = merged.iter().collect();
     items.sort_by_key(|(_, (r, _))| r.priority);
     for (name, (r, scope)) in items {
+        let sync_str = match r.sync {
+            SyncMode::Manual => "manual",
+            SyncMode::Continuous => "continuous",
+        };
         println!(
-            "{:<16} [{:<7}] prio={:<3} layers={:?} caches={:?}  {}",
-            name, scope, r.priority, r.layers, r.caches, r.url
+            "{:<16} [{:<7}] prio={:<3} sync={:<10} layers={:?} caches={:?}  {}",
+            name, scope, r.priority, sync_str, r.layers, r.caches, r.url
         );
     }
     Ok(())
@@ -866,6 +882,7 @@ pub fn cmd_clone(
                 layers: default_layers,
                 peer_id: None,
                 auth_token: None,
+                sync: SyncMode::Manual,
             },
         );
         repo.save_repo_config(&rcfg)?;
@@ -930,6 +947,7 @@ pub fn cmd_host_start(
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         let vfs_state = Arc::new(VfsHostState::new(ctx.home.clone()));
+        let sync_task = vfs_state.sync.clone().spawn();
         let (control_addr, control_shutdown) = bind_host_control_server(vfs_state.clone()).await?;
         let handler = build_remote_run_handler(ctx.home.clone());
         let server = PeerServer::bind(&ctx.home, &listen, None, Some(handler)).await?;
@@ -1011,6 +1029,8 @@ pub fn cmd_host_start(
         if let Some(t) = autoupdate_task {
             t.abort();
         }
+        sync_task.abort();
+        vfs_state.hub.overlap_registry().set_dirty_listener(None);
         let _ = fs::remove_file(ctx.home.join("host.json"));
         if let Some((_, cc_shutdown)) = cc_uds {
             let _ = cc_shutdown.send(());
@@ -1033,8 +1053,22 @@ pub fn cmd_host_status(ctx: &CliCtx) -> Result<()> {
         return Ok(());
     }
     if let Some(h) = live {
+        let sync_suffix = match h.sync.as_ref() {
+            Some(s) if s.enabled => {
+                let err_part = s
+                    .last_error
+                    .as_deref()
+                    .map(|e| format!(", err={e}"))
+                    .unwrap_or_default();
+                format!(
+                    " sync={}(cycles={}, projects={:?}, dirty={}{err_part})",
+                    s.mode, s.cycles, s.synced_projects, s.dirty_events_seen
+                )
+            }
+            _ => String::new(),
+        };
         println!(
-            "layr-host: RUNNING pid={} peer=http://{} control=http://{} vfs={} uring={} mounted={:?}",
+            "layr-host: RUNNING pid={} peer=http://{} control=http://{} vfs={} uring={} mounted={:?}{sync_suffix}",
             h.pid, st.listen_addr, st.control_addr, h.vfs_backend, h.uring_available, h.mounted_lines
         );
     } else {

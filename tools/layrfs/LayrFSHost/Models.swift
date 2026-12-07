@@ -1,4 +1,4 @@
-// JSON models for the Layr v2.5 CLI (`layr ... --json`).
+// JSON models for the Layr v2.6 CLI (`layr ... --json`).
 
 import Foundation
 
@@ -47,11 +47,21 @@ struct DoctorReport: Decodable, Hashable {
 
 /// Output of `layr --home <H> daemon status --json` when running.
 struct DaemonStatus: Decodable, Hashable {
+    struct SyncStatus: Decodable, Hashable {
+        let enabled: Bool
+        let mode: String?
+        let last_sync_at: Int64?
+        let last_error: String?
+        let cycles: Int64?
+        let synced_projects: [String]?
+        let dirty_events_seen: Int64?
+    }
     struct Live: Decodable, Hashable {
         let mounted_lines: [String]?
         let pid: Int?
         let uring_available: Bool?
         let vfs_backend: String?
+        let sync: SyncStatus?
     }
     struct State: Decodable, Hashable {
         let control_addr: String?
@@ -232,6 +242,7 @@ struct RemoteConfig: Decodable, Hashable {
     let caches: String?
     let layers: [String]?
     let peer_id: String?
+    let sync: String?
 }
 
 struct NamedRemote: Identifiable, Hashable {

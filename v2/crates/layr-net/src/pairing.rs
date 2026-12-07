@@ -10,6 +10,7 @@ use crate::protocol::{block_on_net, build_http_client};
 use anyhow::{bail, Context, Result};
 use layr_core::{
     now_unix, CacheSyncPolicy, GlobalConfig, LayerVisibility, PeerRecord, RemotePolicyConfig, Repo,
+    SyncMode,
 };
 use layr_objects::{unwrap_layer_key, WrappedLayerKey};
 use rand::RngCore;
@@ -228,11 +229,17 @@ pub struct PairRequest {
     pub requested_layers: Vec<String>,
 }
 
-/// A private layer key wrapped for the joining peer during pairing.
+fn default_private_visibility() -> LayerVisibility {
+    LayerVisibility::Private
+}
+
+/// An encrypted (`private` or `asset`) layer key wrapped for the joining peer during pairing.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PairGrantedLayer {
     pub project: String,
     pub layer_name: String,
+    #[serde(default = "default_private_visibility")]
+    pub visibility: LayerVisibility,
     pub key_id: Option<String>,
     pub paths: Vec<String>,
     pub wrapped_key: WrappedLayerKey,
@@ -352,7 +359,7 @@ pub fn handle_pair_request(
             let Some(layer_rec) = layers.iter().find(|l| l.name == *layer_name) else {
                 continue;
             };
-            if layer_rec.visibility != LayerVisibility::Private {
+            if !layer_rec.visibility.is_encrypted() {
                 continue;
             }
             // Wrap and persist on server if server holds the layer key.
@@ -367,6 +374,7 @@ pub fn handle_pair_request(
                         granted_layers_out.push(PairGrantedLayer {
                             project: proj.clone(),
                             layer_name: layer_name.clone(),
+                            visibility: updated.visibility,
                             key_id: updated.key_id,
                             paths: updated.paths,
                             wrapped_key: wk,
@@ -538,6 +546,7 @@ pub async fn pair_with_peer_async(
         layers: layers_allowed.into_iter().collect(),
         peer_id: Some(pair_resp.peer_id.clone()),
         auth_token: None,
+        sync: SyncMode::Manual,
     };
     cfg.remotes.insert(remote_name.clone(), remote_policy.clone());
     cfg.save(home)?;
@@ -581,16 +590,22 @@ fn upsert_wrapped_layer(repo: &Repo, gl: &PairGrantedLayer) -> Result<()> {
         .or_else(|| existing.and_then(|l| l.key_id));
     let now = now_unix();
 
+    let vis_str = if gl.visibility.is_encrypted() {
+        gl.visibility.as_str()
+    } else {
+        "private"
+    };
     repo.db.write(|tx| {
         tx.execute(
             "INSERT INTO layers(name, visibility, key_id, wrapped_keys_json, paths_json, created_at)
-             VALUES(?1, 'private', ?2, ?3, ?4, ?5)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(name) DO UPDATE SET
                key_id = COALESCE(excluded.key_id, layers.key_id),
                wrapped_keys_json = excluded.wrapped_keys_json,
                paths_json = CASE WHEN excluded.paths_json != '[]' THEN excluded.paths_json ELSE layers.paths_json END",
             params![
                 gl.layer_name,
+                vis_str,
                 key_id,
                 serde_json::to_string(&wrapped_keys)?,
                 serde_json::to_string(&paths)?,

@@ -1,4 +1,4 @@
-// Overview (Engine, LayrFS, Updates, Homes, Queue & Reviews, Jobs), Menu Bar, and Settings for Layr v2.5.
+// Overview (Engine, LayrFS, Updates, Homes, Queue & Reviews, Jobs), Menu Bar, and Settings for Layr v2.6.
 
 import FSKit
 import SwiftUI
@@ -23,6 +23,38 @@ struct StatusDot: View {
     let ok: Bool?
     var body: some View {
         Circle().fill(ok == nil ? Color.gray : (ok! ? Color.green : Color.red)).frame(width: 9, height: 9)
+    }
+}
+
+private struct SyncStatusLine: View {
+    let sync: DaemonStatus.SyncStatus
+
+    var body: some View {
+        if let err = sync.last_error, !err.isEmpty {
+            Label("Sync warning: \(err)", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .lineLimit(2)
+        } else {
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .foregroundStyle(.green)
+                Text(healthyText)
+                    .foregroundStyle(.secondary)
+            }
+            .font(.caption)
+        }
+    }
+
+    private var healthyText: String {
+        var parts = ["Continuous sync"]
+        if let ts = sync.last_sync_at, ts > 0, let dt = unixSeconds(ts) {
+            parts.append("Synced \(dt.ago)")
+        }
+        if let count = sync.synced_projects?.count {
+            parts.append("\(count) project(s)")
+        }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -116,6 +148,9 @@ struct OverviewView: View {
                 if !meta.isEmpty {
                     Text(meta.joined(separator: " · "))
                         .font(.caption).foregroundStyle(.secondary)
+                }
+                if let sync = live.status.live?.sync, sync.enabled {
+                    SyncStatusLine(sync: sync)
                 }
             }
             if model.totalCcLookups > 0 || model.totalRustcLookups > 0 {
@@ -279,6 +314,9 @@ struct MenuBarView: View {
             HStack {
                 StatusDot(ok: model.activeDaemon != nil || model.daemonJob?.running == true)
                 Text(model.activeDaemon != nil ? "Daemon running" : "Daemonless / Idle")
+            }
+            if let sync = model.activeDaemon?.status.live?.sync, sync.enabled {
+                SyncStatusLine(sync: sync)
             }
             HStack { StatusDot(ok: model.fsState.map { $0 == .enabled }); Text("LayrFS") }
             Text("Workspaces: \(model.lines.count) across \(model.projects.count) project(s)")

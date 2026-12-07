@@ -9,6 +9,7 @@ mod context;
 mod host_vfs;
 mod import_v1;
 mod mcp;
+mod sync_loop;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -1138,7 +1139,7 @@ enum LayerCmd {
     /// List configured layers and their visibility/remotes
     #[command(alias = "ls")]
     List,
-    /// Create a stacked Git-backed (`--visibility git`) or E2EE private (`--visibility private`) layer
+    /// Create a stacked Git-backed (`--visibility git`), E2EE private (`--visibility private`), or E2EE asset (`--visibility asset`) layer
     Create {
         name: String,
         #[arg(long, value_delimiter = ',')]
@@ -1146,12 +1147,24 @@ enum LayerCmd {
         /// Dedicated Git remote URL for a Git-backed stacked access layer (`visibility = "git"`, ADR-0009)
         #[arg(long)]
         remote: Option<String>,
-        /// Layer visibility: `git` (dedicated Git remote) or `private` (client-side AEAD encrypted)
+        /// Layer visibility: `git` (dedicated Git remote), `private` (client-side AEAD encrypted), or `asset` (E2EE large-asset layer)
         #[arg(long)]
         visibility: Option<String>,
+        /// Import an existing local Git repository into a `visibility = "git"` layer
+        #[arg(long)]
+        from_git: Option<PathBuf>,
+        /// Optional local cache limit in GiB for `visibility = "asset"` layers
+        #[arg(long)]
+        max_cache_gb: Option<u64>,
     },
     /// Grant a peer access to a layer (`layer:<name>`)
     Grant { layer: String, peer_id: String },
+    /// Pin a path or glob in a layer so it stays hydrated locally
+    Pin { layer: String, path_glob: String },
+    /// Unpin a previously pinned path or glob in a layer
+    Unpin { layer: String, path_glob: String },
+    /// List pinned paths/globs (optionally filtered to a single layer)
+    Pins { layer: Option<String> },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1468,6 +1481,9 @@ enum RemoteCmd {
         layers: Vec<String>,
         #[arg(long, default_value = "auto")]
         caches: String,
+        /// Sync cadence: `manual` (default) or `continuous` (background event-driven daemon sync)
+        #[arg(long, default_value = "manual")]
+        sync: String,
         #[arg(long)]
         local: bool,
     },
@@ -1607,8 +1623,9 @@ fn dispatch_remote_cmd(ctx: &CliCtx, sub: RemoteCmd) -> Result<()> {
             priority,
             layers,
             caches,
+            sync,
             local,
-        } => cmd_net::cmd_remote_add(ctx, name, url, priority, layers, caches, local),
+        } => cmd_net::cmd_remote_add(ctx, name, url, priority, layers, caches, sync, local),
         RemoteCmd::List => cmd_net::cmd_remote_list(ctx),
         RemoteCmd::Remove { name, local } => cmd_net::cmd_remote_remove(ctx, name, local),
     }
@@ -1808,8 +1825,23 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 paths,
                 remote,
                 visibility,
-            } => cmd_vcs::cmd_layer_create(&ctx, name, paths, remote, visibility)?,
+                from_git,
+                max_cache_gb,
+            } => cmd_vcs::cmd_layer_create(
+                &ctx,
+                name,
+                paths,
+                remote,
+                visibility,
+                from_git,
+                max_cache_gb,
+            )?,
             LayerCmd::Grant { layer, peer_id } => cmd_vcs::cmd_layer_grant(&ctx, layer, peer_id)?,
+            LayerCmd::Pin { layer, path_glob } => cmd_vcs::cmd_layer_pin(&ctx, layer, path_glob)?,
+            LayerCmd::Unpin { layer, path_glob } => {
+                cmd_vcs::cmd_layer_unpin(&ctx, layer, path_glob)?
+            }
+            LayerCmd::Pins { layer } => cmd_vcs::cmd_layer_pins(&ctx, layer)?,
         },
         Cmd::Review {
             sub,

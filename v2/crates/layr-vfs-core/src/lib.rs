@@ -16,13 +16,16 @@ pub mod types;
 pub mod vfs;
 
 pub use access_log::{VfsAccessRecorder, VfsAccessTrace};
-pub use chunk_cache::{ChunkCache, ChunkCacheKey, ChunkCacheStats, DEFAULT_CHUNK_CACHE_BYTES};
+pub use chunk_cache::{
+    AssetBudgetStats, AssetEvictionStats, AssetHydrationBudget, ChunkCache, ChunkCacheKey,
+    ChunkCacheStats, DEFAULT_CHUNK_CACHE_BYTES,
+};
 pub use epoch::{EpochInfo, EpochManager, OverlaySnapshot};
 pub use fd_cache::{FdCache, FdCacheStats, FdMode, DEFAULT_FD_CACHE_CAPACITY};
 pub use inode::{DirState, Inode, InodeInit, InodeSlab, LowerDirBinding, LowerRef};
 pub use journal::{JournalOp, MetadataJournal};
 pub use mtime::{wall_clock_now, MtimePolicy};
-pub use overlap::{FsMonitorLog, OverlapRegistry};
+pub use overlap::{DirtyEventCallback, FsMonitorLog, OverlapRegistry};
 pub use project_vfs::{
     decode_global_ino, encode_global_ino, ProjectVfs, LINES_DIR_INO, PROJECT_ROOT_INO,
     RUNS_DIR_INO,
@@ -1479,6 +1482,86 @@ mod tests {
         );
 
         proj.unmount_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_vfs_create_write_rename_unlink_trigger_dirty_callback_without_deadlock() {
+        let dir = tmp_dir("dirty-callback");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let main_root = build_sample_git_main(&pool);
+        let tree_cache = Arc::new(TreeCache::new());
+        let registry = Arc::new(OverlapRegistry::new());
+
+        let vfs = LineVfs::open(
+            LineConfig::new(
+                "reactive-line",
+                dir.join("state"),
+                pool,
+                tree_cache,
+                vec![LayerSpec::git("main", main_root, 1_700_000_000)],
+                1_700_000_000,
+            )
+            .with_overlap_registry(registry.clone()),
+        )
+        .unwrap();
+
+        let seq_before = registry.dirty_seq();
+        let events: Arc<Mutex<Vec<(String, String, u64, Vec<String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
+        let reg_cb = registry.clone();
+        let ev_cb = events.clone();
+        let cb: DirtyEventCallback = Arc::new(move |line, path, seq| {
+            // Querying the registry inside the callback MUST NOT deadlock!
+            let dirty = reg_cb.dirty_paths_for(line);
+            let _ = reg_cb.overlaps_for(line);
+            ev_cb
+                .lock()
+                .unwrap()
+                .push((line.to_string(), path.to_string(), seq, dirty));
+        });
+        registry.set_dirty_listener(Some(cb));
+
+        // 1. Create a new file
+        let created = vfs.create(ROOT_INO, "draft.txt", 0o644).unwrap();
+        // 2. Write to the newly created file (already dirty; must still emit event!)
+        vfs.write(created.ino, 0, b"hello reactive stream").unwrap();
+        // 3. Rename the file (`draft.txt` -> `final.txt`)
+        vfs.rename(ROOT_INO, "draft.txt", ROOT_INO, "final.txt")
+            .unwrap();
+        // 4. Unlink the renamed file
+        vfs.unlink(ROOT_INO, "final.txt").unwrap();
+
+        let captured = events.lock().unwrap();
+        let expected_paths = vec![
+            "draft.txt",
+            "draft.txt",
+            "draft.txt",
+            "final.txt",
+            "final.txt",
+        ];
+        assert_eq!(captured.len(), expected_paths.len());
+
+        let mut prev_seq = seq_before;
+        for ((line, path, seq, dirty), expected_path) in
+            captured.iter().zip(expected_paths.iter())
+        {
+            assert_eq!(line, "reactive-line");
+            assert_eq!(path, expected_path);
+            assert!(
+                *seq > prev_seq,
+                "dirty sequence numbers must be strictly increasing ({seq} <= {prev_seq})"
+            );
+            assert!(
+                dirty.contains(&(*expected_path).to_string()),
+                "registry.dirty_paths_for() inside callback must already contain {expected_path:?}"
+            );
+            prev_seq = *seq;
+        }
+        assert_eq!(registry.dirty_seq(), prev_seq);
+
+        vfs.unmount();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

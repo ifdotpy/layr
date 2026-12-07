@@ -1497,22 +1497,26 @@ impl LineVfs {
         if rel_path.is_empty() {
             return;
         }
-        let inserted = {
+        {
             let mut g = self.dirty_paths.write().unwrap();
-            g.insert(rel_path.to_string())
-        };
-        if inserted {
-            if let Some(reg) = self.overlap_registry.read().unwrap().as_ref() {
-                reg.mark_dirty(&self.line_name(), rel_path);
+            if !g.contains(rel_path) {
+                g.insert(rel_path.to_string());
             }
+        }
+        let reg = self.overlap_registry.read().unwrap().clone();
+        if let Some(reg) = reg {
+            let line_name = self.line_name();
+            reg.mark_dirty(&line_name, rel_path);
         }
         self.fsmonitor.record_change(rel_path);
     }
 
     fn sync_overlap_registry(&self) {
-        if let Some(reg) = self.overlap_registry.read().unwrap().as_ref() {
+        let reg = self.overlap_registry.read().unwrap().clone();
+        if let Some(reg) = reg {
             let paths: Vec<String> = self.dirty_paths.read().unwrap().iter().cloned().collect();
-            reg.replace_line_dirty(&self.line_name(), paths);
+            let line_name = self.line_name();
+            reg.replace_line_dirty(&line_name, paths);
         }
     }
 

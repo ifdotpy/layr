@@ -7,7 +7,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+
+/// Callback invoked on real-time dirty-path events with `(line_name, rel_path, seq)`.
+pub type DirtyEventCallback = Arc<dyn Fn(&str, &str, u64) + Send + Sync>;
 
 struct RegistryInner {
     /// `line_name -> set of dirty relative paths`
@@ -19,6 +22,8 @@ struct RegistryInner {
 /// Process-wide / project-wide `O(dirty)` overlap registry shared across all active lines.
 pub struct OverlapRegistry {
     inner: RwLock<RegistryInner>,
+    seq: AtomicU64,
+    listener: RwLock<Option<DirtyEventCallback>>,
 }
 
 impl std::fmt::Debug for OverlapRegistry {
@@ -27,6 +32,7 @@ impl std::fmt::Debug for OverlapRegistry {
         f.debug_struct("OverlapRegistry")
             .field("lines", &g.line_to_paths.len())
             .field("tracked_paths", &g.path_to_lines.len())
+            .field("seq", &self.dirty_seq())
             .finish()
     }
 }
@@ -44,6 +50,26 @@ impl OverlapRegistry {
                 line_to_paths: HashMap::new(),
                 path_to_lines: HashMap::new(),
             }),
+            seq: AtomicU64::new(0),
+            listener: RwLock::new(None),
+        }
+    }
+
+    /// Return the current monotonic dirty-event sequence number.
+    #[inline]
+    pub fn dirty_seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    /// Register or clear the real-time dirty-event callback.
+    pub fn set_dirty_listener(&self, cb: Option<DirtyEventCallback>) {
+        *self.listener.write().unwrap() = cb;
+    }
+
+    fn notify_dirty_listener(&self, line_name: &str, rel_path: &str, seq: u64) {
+        let cb = self.listener.read().unwrap().clone();
+        if let Some(cb) = cb {
+            cb(line_name, rel_path, seq);
         }
     }
 
@@ -52,33 +78,51 @@ impl OverlapRegistry {
         if rel_path.is_empty() {
             return;
         }
-        let mut g = self.inner.write().unwrap();
-        let inserted = g
-            .line_to_paths
-            .entry(line_name.to_string())
-            .or_default()
-            .insert(rel_path.to_string());
-        if inserted {
-            g.path_to_lines
-                .entry(rel_path.to_string())
-                .or_default()
-                .insert(line_name.to_string());
-        }
+        let seq = {
+            let mut g = self.inner.write().unwrap();
+            let already_tracked = g
+                .line_to_paths
+                .get(line_name)
+                .map(|paths| paths.contains(rel_path))
+                .unwrap_or(false);
+            if !already_tracked {
+                g.line_to_paths
+                    .entry(line_name.to_string())
+                    .or_default()
+                    .insert(rel_path.to_string());
+                g.path_to_lines
+                    .entry(rel_path.to_string())
+                    .or_default()
+                    .insert(line_name.to_string());
+            }
+            self.seq.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+        };
+        self.notify_dirty_listener(line_name, rel_path, seq);
     }
 
     /// Remove a path from `line_name`'s dirty set in `O(1)`.
     pub fn unmark_dirty(&self, line_name: &str, rel_path: &str) {
-        let mut g = self.inner.write().unwrap();
-        if let Some(paths) = g.line_to_paths.get_mut(line_name) {
-            if paths.remove(rel_path) {
-                if let Some(lines) = g.path_to_lines.get_mut(rel_path) {
-                    lines.remove(line_name);
-                    if lines.is_empty() {
-                        g.path_to_lines.remove(rel_path);
+        if rel_path.is_empty() {
+            return;
+        }
+        let seq = {
+            let mut g = self.inner.write().unwrap();
+            if let Some(paths) = g.line_to_paths.get_mut(line_name) {
+                if paths.remove(rel_path) {
+                    if paths.is_empty() {
+                        g.line_to_paths.remove(line_name);
+                    }
+                    if let Some(lines) = g.path_to_lines.get_mut(rel_path) {
+                        lines.remove(line_name);
+                        if lines.is_empty() {
+                            g.path_to_lines.remove(rel_path);
+                        }
                     }
                 }
             }
-        }
+            self.seq.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+        };
+        self.notify_dirty_listener(line_name, rel_path, seq);
     }
 
     /// Replace the entire dirty path set of `line_name` (used on rollback, switch_base, fork).
@@ -114,6 +158,7 @@ impl OverlapRegistry {
         if !set.is_empty() {
             g.line_to_paths.insert(line_name.to_string(), set);
         }
+        self.seq.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Remove `line_name` completely (e.g. on line removal / unmount).
@@ -341,5 +386,62 @@ mod tests {
         log.record_changes(["src/a.rs", "src/b.rs"]);
         let (_t3, changed3) = log.fsmonitor_since(t2);
         assert_eq!(changed3, vec!["src/a.rs", "src/b.rs"]);
+    }
+
+    #[test]
+    fn dirty_listener_receives_monotonic_seq_and_queries_registry_without_deadlock() {
+        let reg = Arc::new(OverlapRegistry::new());
+        assert_eq!(reg.dirty_seq(), 0);
+
+        let observed: Arc<Mutex<Vec<(String, String, u64, Vec<String>, Vec<(String, Vec<String>)>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
+        let reg_cb = reg.clone();
+        let obs_cb = observed.clone();
+        reg.set_dirty_listener(Some(Arc::new(move |line, path, seq| {
+            let dirty = reg_cb.dirty_paths_for(line);
+            let overlaps = reg_cb.overlaps_for(line);
+            obs_cb
+                .lock()
+                .unwrap()
+                .push((line.to_string(), path.to_string(), seq, dirty, overlaps));
+        })));
+
+        reg.mark_dirty("line-a", "src/lib.rs");
+        reg.mark_dirty("line-b", "src/lib.rs");
+        reg.unmark_dirty("line-a", "src/lib.rs");
+        assert_eq!(reg.dirty_seq(), 3);
+
+        // replace_line_dirty also advances seq cleanly.
+        reg.replace_line_dirty("line-b", ["src/new.rs"]);
+        assert_eq!(reg.dirty_seq(), 4);
+
+        // Clearing listener stops further callbacks while still advancing seq.
+        reg.set_dirty_listener(None);
+        reg.mark_dirty("line-a", "src/after.rs");
+        assert_eq!(reg.dirty_seq(), 5);
+
+        let events = observed.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].0, "line-a");
+        assert_eq!(events[0].1, "src/lib.rs");
+        assert_eq!(events[0].2, 1);
+        assert_eq!(events[0].3, vec!["src/lib.rs".to_string()]);
+        assert!(events[0].4.is_empty());
+
+        assert_eq!(events[1].0, "line-b");
+        assert_eq!(events[1].1, "src/lib.rs");
+        assert_eq!(events[1].2, 2);
+        assert_eq!(events[1].3, vec!["src/lib.rs".to_string()]);
+        assert_eq!(
+            events[1].4,
+            vec![("line-a".to_string(), vec!["src/lib.rs".to_string()])]
+        );
+
+        assert_eq!(events[2].0, "line-a");
+        assert_eq!(events[2].1, "src/lib.rs");
+        assert_eq!(events[2].2, 3);
+        assert!(events[2].3.is_empty());
+        assert!(events[2].4.is_empty());
     }
 }

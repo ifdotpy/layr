@@ -9,7 +9,7 @@ pub mod revset;
 
 pub use config::{
     CacheDecl, CacheSyncPolicy, CheckDecl, GlobalConfig, LayerDecl, LocalPeerConfig, ProtectDecl,
-    RemotePolicyConfig, RepoConfig, layr_home, verify_peer_signature,
+    RemotePolicyConfig, RepoConfig, SyncMode, layr_home, verify_peer_signature,
 };
 pub use conflict::{contains_conflict_markers, merge_3way, unified_diff, MergeOutcome};
 pub use db::ProjectDb;
@@ -863,5 +863,310 @@ mod tests {
 
         let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn asset_layer_encryption_zero_leak_grant_sync_and_line_new_exclusion() {
+        let home = tmp_home("asset-layer");
+        let bare = tmp_home("asset-bare");
+        assert!(Command::new("git")
+            .args(["init", "--bare", bare.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success());
+
+        let repo = Repo::init(&home, "studio").unwrap();
+        let asset = repo
+            .create_asset_layer("assets", vec!["assets/**".to_string()], Some(25))
+            .unwrap();
+        assert_eq!(asset.visibility, LayerVisibility::Asset);
+        assert_eq!(asset.visibility.as_str(), "asset");
+        assert_eq!(LayerVisibility::from_str("asset"), LayerVisibility::Asset);
+        assert!(asset.visibility.is_encrypted());
+        assert!(!asset.visibility.is_git_backed());
+        assert!(asset.key_id.is_some());
+        assert_eq!(asset.wrapped_keys.len(), 1);
+
+        // Verify layr.toml persisted visibility = "asset" and max_cache_gb = 25
+        let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        let rcfg = RepoConfig::load(&main_dir).unwrap();
+        let decl = rcfg.layers.get("assets").expect("assets decl in layr.toml");
+        assert_eq!(decl.visibility, "asset");
+        assert_eq!(decl.max_cache_gb, Some(25));
+        assert_eq!(decl.paths, vec!["assets/**".to_string()]);
+        assert!(!decl.auto_snap);
+
+        // Grant asset layer to a second peer succeeds (and fails on public layer)
+        let peer_b = LocalPeerConfig::generate("peer-b");
+        let peer_b_box = peer_b.box_public_bytes().unwrap();
+        repo.grant_layer_to_peer("assets", &peer_b.id, &peer_b_box).unwrap();
+        let refreshed = repo.get_layer("assets").unwrap().unwrap();
+        assert_eq!(refreshed.wrapped_keys.len(), 2);
+        let unlocked_b = unlock_peer_layers(&[refreshed], &peer_b).unwrap();
+        assert!(unlocked_b.contains_key("assets"), "peer-b must unlock granted asset layer");
+        assert!(repo.grant_layer_to_peer("main", &peer_b.id, &peer_b_box).is_err());
+
+        // Write public + asset files and commit separately
+        fs::write(main_dir.join("README.md"), "# Studio\n").unwrap();
+        fs::create_dir_all(main_dir.join("assets/models")).unwrap();
+        fs::write(main_dir.join("assets/models/hero.glb"), b"GLB_BINARY_DATA_1234").unwrap();
+
+        // Leak guard refuses mixed public + asset commit
+        assert!(repo
+            .commit("main", CommitOptions { message: "mixed".into(), ..Default::default() })
+            .is_err());
+
+        let pub_c = repo
+            .commit(
+                "main",
+                CommitOptions { message: "add readme".into(), layer: Some("main".into()), ..Default::default() },
+            )
+            .unwrap();
+        let asset_c = repo
+            .commit(
+                "main",
+                CommitOptions { message: "add hero glb".into(), layer: Some("assets".into()), ..Default::default() },
+            )
+            .unwrap();
+        assert_eq!(asset_c[0].oid.len(), 64); // Encrypted BLAKE3 ObjectId
+        assert_eq!(asset_c[0].on_base.unwrap().to_hex(), pub_c[0].oid);
+        assert_eq!(repo.get_commit(&asset_c[0].oid).unwrap().unwrap().message, "add hero glb");
+
+        // Strict zero-leak: push_to_git_remote NEVER leaks assets, and push_layer_to_git_remote rejects asset layers
+        repo.push_to_git_remote(bare.to_str().unwrap(), "main").unwrap();
+        assert!(repo
+            .push_layer_to_git_remote("assets", bare.to_str().unwrap(), "main")
+            .is_err());
+        let ls_tree = Command::new("git")
+            .arg("--git-dir")
+            .arg(&bare)
+            .args(["ls-tree", "-r", "--name-only", "refs/heads/main"])
+            .output()
+            .unwrap();
+        let tree_files = String::from_utf8_lossy(&ls_tree.stdout);
+        assert!(tree_files.contains("README.md"));
+        assert!(!tree_files.contains("hero.glb"), "asset file leaked to git remote!");
+
+        // sync_declared_layers_from_config updates paths_json for existing asset layer
+        let mut updated_cfg = RepoConfig::load(&main_dir).unwrap();
+        updated_cfg.layers.get_mut("assets").unwrap().paths =
+            vec!["assets/**".to_string(), "textures/**".to_string()];
+        updated_cfg.save(&main_dir).unwrap();
+        repo.sync_declared_layers_from_config(Some(&main_dir)).unwrap();
+        assert_eq!(
+            repo.get_layer("assets").unwrap().unwrap().paths,
+            vec!["assets/**".to_string(), "textures/**".to_string()]
+        );
+
+        // line_new_with_options(..., false) MUST exclude Asset layers (just like Private)
+        let public_only = repo.line_new_with_options("pub-only", None, None, false).unwrap();
+        assert!(public_only.layer_heads.contains_key("main"));
+        assert!(!public_only.layer_heads.contains_key("assets"));
+        assert!(!Path::new(&public_only.path).join("assets/models/hero.glb").exists());
+
+        // line_new_with_options(..., true) includes Asset layer and materializes its files
+        let with_assets = repo.line_new_with_options("full", None, None, true).unwrap();
+        assert_eq!(with_assets.layer_heads.get("assets"), Some(&asset_c[0].oid));
+        assert_eq!(
+            fs::read(Path::new(&with_assets.path).join("assets/models/hero.glb")).unwrap(),
+            b"GLB_BINARY_DATA_1234"
+        );
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn layer_pins_exact_prefix_and_glob_matching() {
+        let home = tmp_home("layer-pins");
+        let repo = Repo::init(&home, "pinned").unwrap();
+        repo.create_asset_layer("assets", vec!["assets/**".into()], None).unwrap();
+
+        let p1 = repo.pin_layer_path("assets", "assets/hero.glb").unwrap();
+        assert_eq!(p1.layer, "assets");
+        assert_eq!(p1.path_glob, "assets/hero.glb");
+
+        repo.pin_layer_path("assets", "assets/models/").unwrap();
+        repo.pin_layer_path("assets", "assets/**/*.psd").unwrap();
+        repo.pin_layer_path("private", "secrets/prod.env").unwrap();
+
+        let asset_pins = repo.list_layer_pins(Some("assets")).unwrap();
+        assert_eq!(asset_pins.len(), 3);
+        let all_pins = repo.list_layer_pins(None).unwrap();
+        assert_eq!(all_pins.len(), 4);
+
+        // Exact match
+        assert!(repo.is_path_pinned("assets", "assets/hero.glb").unwrap());
+        assert!(repo.is_path_pinned("assets", "./assets/hero.glb").unwrap());
+        assert!(!repo.is_path_pinned("assets", "assets/villain.glb").unwrap());
+
+        // Directory prefix match (`assets/models` matches `assets/models/...` but NOT `assets/models_v2/...`)
+        assert!(repo.is_path_pinned("assets", "assets/models/tree.glb").unwrap());
+        assert!(repo.is_path_pinned("assets", "assets/models/nested/rock.glb").unwrap());
+        assert!(!repo.is_path_pinned("assets", "assets/models_v2/tree.glb").unwrap());
+
+        // Glob match
+        assert!(repo.is_path_pinned("assets", "assets/ui/icons/logo.psd").unwrap());
+        assert!(!repo.is_path_pinned("assets", "assets/ui/icons/logo.png").unwrap());
+
+        // Layer isolation
+        assert!(!repo.is_path_pinned("private", "assets/hero.glb").unwrap());
+        assert!(repo.is_path_pinned("private", "secrets/prod.env").unwrap());
+
+        // Unpin
+        assert!(repo.unpin_layer_path("assets", "assets/models/").unwrap());
+        assert!(!repo.unpin_layer_path("assets", "assets/models/").unwrap());
+        assert!(!repo.is_path_pinned("assets", "assets/models/tree.glb").unwrap());
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn sync_mode_and_layer_decl_config_round_trip_and_backwards_compat() {
+        let dir = tmp_home("cfg-compat");
+
+        // Legacy layr.toml omitting `sync`, `max_cache_gb`, and `auto_snap`
+        let legacy_toml = r#"
+[layers.private]
+visibility = "private"
+paths = [".env*"]
+
+[remotes.origin]
+url = "git://example.com/repo.git"
+"#;
+        fs::write(dir.join("layr.toml"), legacy_toml).unwrap();
+        let loaded = RepoConfig::load(&dir).unwrap();
+        let priv_decl = loaded.layers.get("private").unwrap();
+        assert_eq!(priv_decl.visibility, "private");
+        assert_eq!(priv_decl.max_cache_gb, None);
+        assert!(!priv_decl.auto_snap);
+        let origin = loaded.remotes.get("origin").unwrap();
+        assert_eq!(origin.sync, SyncMode::Manual);
+
+        // New v2.6 fields round-trip cleanly
+        let mut cfg = loaded;
+        cfg.remotes.get_mut("origin").unwrap().sync = SyncMode::Continuous;
+        cfg.layers.insert(
+            "media".to_string(),
+            LayerDecl {
+                visibility: "asset".to_string(),
+                paths: vec!["media/**".to_string()],
+                remote: None,
+                max_cache_gb: Some(50),
+                auto_snap: true,
+            },
+        );
+        cfg.save(&dir).unwrap();
+
+        let reloaded = RepoConfig::load(&dir).unwrap();
+        assert_eq!(reloaded.remotes.get("origin").unwrap().sync, SyncMode::Continuous);
+        let media = reloaded.layers.get("media").unwrap();
+        assert_eq!(media.visibility, "asset");
+        assert_eq!(media.max_cache_gb, Some(50));
+        assert!(media.auto_snap);
+
+        // Verify kebab-case serialization
+        let serialized = fs::read_to_string(dir.join("layr.toml")).unwrap();
+        assert!(serialized.contains("sync = \"continuous\""));
+        assert!(serialized.contains("max_cache_gb = 50"));
+        assert!(serialized.contains("auto_snap = true"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_git_layer_from_local_repo_detects_origin_and_materializes() {
+        let home = tmp_home("import-git-layer");
+        let src_repo = tmp_home("import-git-layer-src");
+
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@layr.local")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@layr.local")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // Build a real multi-commit local Git repository with an `origin` remote
+        run_git(&src_repo, &["init"]);
+        run_git(&src_repo, &["remote", "add", "origin", "https://example.com/org/internal.git"]);
+        fs::create_dir_all(src_repo.join("internal/sub")).unwrap();
+        fs::write(src_repo.join("internal/spec.md"), "# Internal Spec v1\n").unwrap();
+        run_git(&src_repo, &["add", "."]);
+        run_git(&src_repo, &["commit", "-m", "initial internal spec"]);
+        let c1 = run_git(&src_repo, &["rev-parse", "HEAD"]);
+
+        fs::write(src_repo.join("internal/sub/data.txt"), "confidential-42\n").unwrap();
+        run_git(&src_repo, &["add", "."]);
+        run_git(&src_repo, &["commit", "-m", "add nested data"]);
+        let c2 = run_git(&src_repo, &["rev-parse", "HEAD"]);
+
+        // Create Layr project with a base `main` commit
+        let repo = Repo::init(&home, "monorepo").unwrap();
+        let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        fs::write(main_dir.join("README.md"), "# Public Base\n").unwrap();
+        repo.commit("main", CommitOptions { message: "base".into(), ..Default::default() }).unwrap();
+
+        // Import the local Git repository as a stacked `git` layer (auto-detecting `origin`)
+        let (layer, imported_oid) = repo
+            .import_git_layer("internal", vec!["internal/**".to_string()], &src_repo, None)
+            .unwrap();
+        assert_eq!(layer.name, "internal");
+        assert_eq!(layer.visibility, LayerVisibility::Git);
+        assert_eq!(layer.remote_url.as_deref(), Some("https://example.com/org/internal.git"));
+        assert_eq!(imported_oid, c2);
+
+        // Verify ref, commits table, and object pool contents
+        let layer_ref = repo
+            .get_ref("internal", "refs/layers/internal/heads/main")
+            .unwrap()
+            .expect("refs/layers/internal/heads/main must be set");
+        assert_eq!(layer_ref.target_oid, c2);
+
+        let rec_c2 = repo.get_commit(&c2).unwrap().expect("HEAD commit indexed");
+        assert_eq!(rec_c2.layer, "internal");
+        assert_eq!(rec_c2.parents, vec![c1.clone()]);
+        assert_eq!(rec_c2.message.trim(), "add nested data");
+        let rec_c1 = repo.get_commit(&c1).unwrap().expect("ancestor commit indexed");
+        assert_eq!(rec_c1.layer, "internal");
+
+        let files = repo.read_commit_files(&rec_c2).unwrap();
+        assert_eq!(files.get("internal/spec.md").unwrap().bytes, b"# Internal Spec v1\n");
+        assert_eq!(files.get("internal/sub/data.txt").unwrap().bytes, b"confidential-42\n");
+
+        // Verify new line materializes both `main` and imported `internal` git layer
+        let dev = repo.line_new("dev", None, None).unwrap();
+        assert_eq!(dev.layer_heads.get("internal"), Some(&c2));
+        assert_eq!(fs::read_to_string(Path::new(&dev.path).join("README.md")).unwrap(), "# Public Base\n");
+        assert_eq!(
+            fs::read_to_string(Path::new(&dev.path).join("internal/sub/data.txt")).unwrap(),
+            "confidential-42\n"
+        );
+
+        // Verify explicit remote_url override takes precedence over `origin`
+        let (layer2, imported_oid2) = repo
+            .import_git_layer(
+                "internal-override",
+                vec!["internal/**".to_string()],
+                &src_repo,
+                Some("ssh://git@custom.host/repo.git".to_string()),
+            )
+            .unwrap();
+        assert_eq!(layer2.remote_url.as_deref(), Some("ssh://git@custom.host/repo.git"));
+        assert_eq!(imported_oid2, c2);
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&src_repo);
     }
 }

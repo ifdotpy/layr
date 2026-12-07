@@ -1152,11 +1152,21 @@ pub fn cmd_layer_list(ctx: &CliCtx) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&layers)?);
         return Ok(());
     }
+    let rcfg = repo.load_repo_config().unwrap_or_default();
     for l in layers {
         let extra = match (&l.visibility, &l.remote_url) {
             (layr_core::LayerVisibility::Git, Some(url)) => format!("remote={url}"),
             (layr_core::LayerVisibility::Git, None) => "remote=(local)".to_string(),
             (layr_core::LayerVisibility::Private, _) => format!("peers={}", l.wrapped_keys.len()),
+            (layr_core::LayerVisibility::Asset, _) => {
+                let cap = rcfg
+                    .layers
+                    .get(&l.name)
+                    .and_then(|d| d.max_cache_gb)
+                    .map(|gb| format!(" max_cache_gb={gb}GiB"))
+                    .unwrap_or_default();
+                format!("peers={}{cap}", l.wrapped_keys.len())
+            }
             (layr_core::LayerVisibility::Public, _) => "base".to_string(),
         };
         println!(
@@ -1176,39 +1186,118 @@ pub fn cmd_layer_create(
     paths: Vec<String>,
     remote: Option<String>,
     visibility: Option<String>,
+    from_git: Option<PathBuf>,
+    max_cache_gb: Option<u64>,
 ) -> Result<()> {
     let repo = ctx.open_repo()?;
     let vis = match visibility.as_deref() {
         Some("git") => "git",
         Some("private") => "private",
-        Some(other) => bail!("invalid layer visibility '{other}' (expected 'git' or 'private')"),
+        Some("asset") => "asset",
+        Some(other) => {
+            bail!("invalid layer visibility '{other}' (expected 'git', 'private', or 'asset')")
+        }
         None => {
-            if remote.is_some() {
+            if remote.is_some() || from_git.is_some() {
                 "git"
             } else {
                 "private"
             }
         }
     };
-    let l = if vis == "git" {
-        repo.create_git_layer(&name, paths, remote)?
-    } else {
-        if remote.is_some() {
-            bail!("--remote is only valid for visibility='git' layers (ADR-0009)");
+    if vis != "git" && from_git.is_some() {
+        bail!("--from-git is only valid for visibility='git' layers");
+    }
+    if vis != "git" && remote.is_some() {
+        bail!("--remote is only valid for visibility='git' layers (ADR-0009)");
+    }
+    if vis != "asset" && max_cache_gb.is_some() {
+        bail!("--max-cache-gb is only valid for visibility='asset' layers");
+    }
+
+    let (l, imported_tip) = match vis {
+        "git" => {
+            if let Some(git_path) = from_git {
+                let (rec, tip) = repo.import_git_layer(&name, paths, &git_path, remote)?;
+                (rec, Some(tip))
+            } else {
+                (repo.create_git_layer(&name, paths, remote)?, None)
+            }
         }
-        repo.create_private_layer(&name, paths)?
+        "asset" => (repo.create_asset_layer(&name, paths, max_cache_gb)?, None),
+        _ => (repo.create_private_layer(&name, paths)?, None),
     };
+
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&l)?);
     } else if l.visibility == layr_core::LayerVisibility::Git {
-        println!(
-            "Created git-backed access layer '{}' (paths={:?}, remote={})",
-            l.name,
-            l.paths,
-            l.remote_url.as_deref().unwrap_or("(none)")
-        );
+        if let Some(tip) = imported_tip {
+            println!(
+                "Created git-backed access layer '{}' (imported tip={}, paths={:?}, remote={})",
+                l.name,
+                short_oid(&tip),
+                l.paths,
+                l.remote_url.as_deref().unwrap_or("(none)")
+            );
+        } else {
+            println!(
+                "Created git-backed access layer '{}' (paths={:?}, remote={})",
+                l.name,
+                l.paths,
+                l.remote_url.as_deref().unwrap_or("(none)")
+            );
+        }
+    } else if l.visibility == layr_core::LayerVisibility::Asset {
+        let cap = max_cache_gb
+            .map(|gb| format!(", max_cache_gb={gb}GiB"))
+            .unwrap_or_default();
+        println!("Created E2EE asset layer '{}' (paths={:?}{cap})", l.name, l.paths);
     } else {
         println!("Created encrypted layer '{}' (paths={:?})", l.name, l.paths);
+    }
+    Ok(())
+}
+
+pub fn cmd_layer_pin(ctx: &CliCtx, layer: String, path_glob: String) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let pin = repo.pin_layer_path(&layer, &path_glob)?;
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&pin)?);
+    } else {
+        println!("Pinned '{}' in layer '{}'", pin.path_glob, pin.layer);
+    }
+    Ok(())
+}
+
+pub fn cmd_layer_unpin(ctx: &CliCtx, layer: String, path_glob: String) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let removed = repo.unpin_layer_path(&layer, &path_glob)?;
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::json!({ "layer": layer, "path_glob": path_glob, "removed": removed })
+        );
+    } else if removed {
+        println!("Unpinned '{}' from layer '{}'", path_glob, layer);
+    } else {
+        println!("Pin '{}' not found in layer '{}'", path_glob, layer);
+    }
+    Ok(())
+}
+
+pub fn cmd_layer_pins(ctx: &CliCtx, layer: Option<String>) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let pins = repo.list_layer_pins(layer.as_deref())?;
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&pins)?);
+        return Ok(());
+    }
+    if pins.is_empty() {
+        println!("(no layer pins configured)");
+        return Ok(());
+    }
+    for p in pins {
+        println!("{:<14} {}", p.layer, p.path_glob);
     }
     Ok(())
 }

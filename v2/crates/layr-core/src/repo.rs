@@ -362,6 +362,68 @@ impl Repo {
                         visibility: "private".to_string(),
                         paths: patterns,
                         remote: None,
+                        max_cache_gb: None,
+                        auto_snap: false,
+                    },
+                );
+                let _ = rcfg.save(&line_path);
+            }
+        }
+        Ok(rec)
+    }
+
+    /// Create an E2EE large-asset layer (`visibility = "asset"`).
+    /// Encrypted with XChaCha20-Poly1305 like `private` layers, never pushed to `git://` remotes,
+    /// and persisted to `main` line's `layr.toml` with optional `max_cache_gb`.
+    pub fn create_asset_layer(
+        &self,
+        name: &str,
+        patterns: Vec<String>,
+        max_cache_gb: Option<u64>,
+    ) -> Result<LayerRecord> {
+        if name == "main" || name.is_empty() {
+            bail!("invalid asset layer name '{name}'");
+        }
+        let key = LayerKey::generate();
+        let my_pub = self.global_cfg.peer.box_public_bytes()?;
+        let wrapped = wrap_layer_key(&key, name, &self.global_cfg.peer.id, &my_pub)?;
+        let now = now_unix();
+        let rec = LayerRecord {
+            name: name.to_string(),
+            visibility: LayerVisibility::Asset,
+            key_id: Some(key.key_id()),
+            wrapped_keys: vec![wrapped],
+            paths: patterns.clone(),
+            remote_url: None,
+            created_at: now,
+        };
+        self.db.write(|tx| {
+            tx.execute(
+                "INSERT INTO layers(name, visibility, key_id, wrapped_keys_json, paths_json, remote_url, created_at)
+                 VALUES(?1, 'asset', ?2, ?3, ?4, NULL, ?5)",
+                params![
+                    rec.name,
+                    rec.key_id,
+                    serde_json::to_string(&rec.wrapped_keys)?,
+                    serde_json::to_string(&rec.paths)?,
+                    now
+                ],
+            )?;
+            Ok(())
+        })?;
+        // Mirror layer declaration into `main` line's layr.toml if present.
+        if let Some(main_line) = self.get_line("main")? {
+            let line_path = PathBuf::from(&main_line.path);
+            if line_path.is_dir() {
+                let mut rcfg = RepoConfig::load(&line_path).unwrap_or_default();
+                rcfg.layers.insert(
+                    name.to_string(),
+                    LayerDecl {
+                        visibility: "asset".to_string(),
+                        paths: patterns,
+                        remote: None,
+                        max_cache_gb,
+                        auto_snap: false,
                     },
                 );
                 let _ = rcfg.save(&line_path);
@@ -420,6 +482,8 @@ impl Repo {
                         visibility: "git".to_string(),
                         paths: patterns,
                         remote: remote_url,
+                        max_cache_gb: None,
+                        auto_snap: false,
                     },
                 );
                 let _ = rcfg.save(&line_path);
@@ -456,12 +520,12 @@ impl Repo {
                             params![name, paths_json, decl.remote, now],
                         )?;
                     }
-                    LayerVisibility::Private => {
+                    LayerVisibility::Private | LayerVisibility::Asset => {
                         // Update routing globs if the encrypted layer already exists locally.
                         if !decl.paths.is_empty() {
                             tx.execute(
-                                "UPDATE layers SET paths_json = ?1 WHERE name = ?2 AND visibility = 'private'",
-                                params![paths_json, name],
+                                "UPDATE layers SET paths_json = ?1 WHERE name = ?2 AND visibility = ?3",
+                                params![paths_json, name, vis.as_str()],
                             )?;
                         }
                     }
@@ -484,8 +548,8 @@ impl Repo {
             .find(|l| l.name == layer_name)
             .cloned()
             .ok_or_else(|| anyhow!("layer '{layer_name}' not found"))?;
-        if layer.visibility != LayerVisibility::Private {
-            bail!("layer '{layer_name}' is public and does not need a key grant");
+        if !layer.visibility.is_encrypted() {
+            bail!("layer '{layer_name}' is not encrypted and does not need a key grant");
         }
         let keys = unlock_peer_layers(&layers, &self.global_cfg.peer)?;
         let key = keys
@@ -506,6 +570,114 @@ impl Repo {
     pub fn layer_keys(&self) -> Result<BTreeMap<String, LayerKey>> {
         let layers = self.list_layers()?;
         unlock_peer_layers(&layers, &self.global_cfg.peer)
+    }
+
+    // -------------------------------------------------------------------------
+    // Layer Pins (Per-layer path / prefix / glob pinning)
+    // -------------------------------------------------------------------------
+
+    pub fn pin_layer_path(&self, layer: &str, path_glob: &str) -> Result<LayerPinRecord> {
+        let layer_trimmed = layer.trim();
+        if layer_trimmed.is_empty() {
+            bail!("layer name cannot be empty");
+        }
+        let norm_glob = normalize_pin_glob(path_glob);
+        if norm_glob.is_empty() {
+            bail!("pin path_glob cannot be empty");
+        }
+        globset::Glob::new(&norm_glob)
+            .with_context(|| format!("invalid pin glob '{norm_glob}'"))?;
+        let now = now_unix();
+        self.db.write(|tx| {
+            tx.execute(
+                "INSERT INTO layer_pins(layer, path_glob, pinned_at) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(layer, path_glob) DO UPDATE SET pinned_at = excluded.pinned_at",
+                params![layer_trimmed, norm_glob, now],
+            )?;
+            Ok(())
+        })?;
+        Ok(LayerPinRecord {
+            layer: layer_trimmed.to_string(),
+            path_glob: norm_glob,
+            pinned_at: now,
+        })
+    }
+
+    pub fn unpin_layer_path(&self, layer: &str, path_glob: &str) -> Result<bool> {
+        let layer_trimmed = layer.trim();
+        let norm_glob = normalize_pin_glob(path_glob);
+        let removed = self.db.write(|tx| {
+            let n = tx.execute(
+                "DELETE FROM layer_pins WHERE layer = ?1 AND (path_glob = ?2 OR path_glob = ?3)",
+                params![layer_trimmed, norm_glob, path_glob],
+            )?;
+            Ok(n)
+        })?;
+        Ok(removed > 0)
+    }
+
+    pub fn list_layer_pins(&self, layer: Option<&str>) -> Result<Vec<LayerPinRecord>> {
+        self.db.read(|conn| {
+            let mut out = Vec::new();
+            if let Some(l) = layer {
+                let mut stmt = conn.prepare(
+                    "SELECT layer, path_glob, pinned_at FROM layer_pins WHERE layer = ?1 ORDER BY path_glob",
+                )?;
+                let rows = stmt.query_map(params![l], |r| {
+                    Ok(LayerPinRecord {
+                        layer: r.get(0)?,
+                        path_glob: r.get(1)?,
+                        pinned_at: r.get(2)?,
+                    })
+                })?;
+                for r in rows {
+                    out.push(r?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT layer, path_glob, pinned_at FROM layer_pins ORDER BY layer, path_glob",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok(LayerPinRecord {
+                        layer: r.get(0)?,
+                        path_glob: r.get(1)?,
+                        pinned_at: r.get(2)?,
+                    })
+                })?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn is_path_pinned(&self, layer: &str, rel_path: &str) -> Result<bool> {
+        let norm_path = normalize_pin_glob(rel_path);
+        if norm_path.is_empty() {
+            return Ok(false);
+        }
+        let pins = self.list_layer_pins(Some(layer))?;
+        for pin in &pins {
+            let pat = normalize_pin_glob(&pin.path_glob);
+            if pat.is_empty() {
+                continue;
+            }
+            if norm_path == pat {
+                return Ok(true);
+            }
+            if let Some(rest) = norm_path.strip_prefix(&pat) {
+                if rest.starts_with('/') {
+                    return Ok(true);
+                }
+            }
+            if let Ok(glob) = globset::Glob::new(&pat) {
+                if glob.compile_matcher().is_match(&norm_path) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     // -------------------------------------------------------------------------
@@ -1212,7 +1384,7 @@ impl Repo {
             if layer.name == "main" {
                 continue;
             }
-            if layer.visibility == LayerVisibility::Private && (!include_private || !keys.contains_key(&layer.name)) {
+            if layer.visibility.is_encrypted() && (!include_private || !keys.contains_key(&layer.name)) {
                 continue;
             }
             if let Some(r) =
@@ -3230,6 +3402,115 @@ impl Repo {
         Ok(tip)
     }
 
+    /// Import an existing local Git repository (`git_dir`, either a working tree or bare `.git`
+    /// directory) as a `visibility = "git"` stacked access layer (ADR-0009).
+    ///
+    /// Detects `origin` via `git -C <git_dir> remote get-url origin` when `remote_url` is `None`,
+    /// creates the Git layer, imports all objects reachable from `HEAD` into `self.pool`, indexes
+    /// its commits under `layer = name`, and sets `refs/layers/<name>/heads/main` to `HEAD`.
+    pub fn import_git_layer(
+        &self,
+        name: &str,
+        patterns: Vec<String>,
+        git_dir: &Path,
+        remote_url: Option<String>,
+    ) -> Result<(LayerRecord, String)> {
+        if name == "main" || name.is_empty() {
+            bail!("invalid git layer name '{name}'");
+        }
+        if !git_dir.exists() {
+            bail!("git repository path does not exist: {}", git_dir.display());
+        }
+
+        // Resolve canonical `.git` dir (handles both working trees and bare repositories).
+        let gd_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(git_dir)
+            .args(["rev-parse", "--absolute-git-dir"])
+            .output()
+            .with_context(|| format!("git rev-parse --absolute-git-dir in {}", git_dir.display()))?;
+        if !gd_out.status.success() {
+            bail!(
+                "not a valid git repository at {}: {}",
+                git_dir.display(),
+                String::from_utf8_lossy(&gd_out.stderr).trim()
+            );
+        }
+        let resolved_git_dir = PathBuf::from(String::from_utf8_lossy(&gd_out.stdout).trim());
+
+        // Resolve HEAD commit OID before creating layer metadata.
+        let head_out = std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(&resolved_git_dir)
+            .args(["rev-parse", "--verify", "HEAD"])
+            .output()
+            .with_context(|| format!("git rev-parse HEAD in {}", git_dir.display()))?;
+        if !head_out.status.success() {
+            bail!(
+                "git rev-parse HEAD failed in {}: {}",
+                git_dir.display(),
+                String::from_utf8_lossy(&head_out.stderr).trim()
+            );
+        }
+        let tip = GitOid::from_hex(std::str::from_utf8(&head_out.stdout)?)?;
+
+        // Detect `origin` remote URL when not explicitly supplied.
+        let resolved_remote = match remote_url {
+            Some(url) if !url.trim().is_empty() => Some(url),
+            _ => {
+                let rem_out = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(git_dir)
+                    .args(["remote", "get-url", "origin"])
+                    .output()
+                    .ok();
+                rem_out.and_then(|o| {
+                    if o.status.success() {
+                        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        if s.is_empty() { None } else { Some(s) }
+                    } else {
+                        None
+                    }
+                })
+            }
+        };
+
+        let layer = self.create_git_layer(name, patterns, resolved_remote)?;
+
+        // Import all reachable canonical Git objects (commits, trees, blobs) into `self.pool`.
+        let _imported = import_git_dir_objects(&resolved_git_dir, &self.pool, &tip)?;
+
+        // Index all commits reachable from HEAD under `layer = name` (including any already in pool).
+        let rev_list = std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(&resolved_git_dir)
+            .args(["rev-list", &tip.to_hex()])
+            .output()
+            .with_context(|| format!("git rev-list in {}", git_dir.display()))?;
+        if !rev_list.status.success() {
+            bail!(
+                "git rev-list failed in {}: {}",
+                git_dir.display(),
+                String::from_utf8_lossy(&rev_list.stderr).trim()
+            );
+        }
+        let mut commit_oids = Vec::new();
+        for line in String::from_utf8_lossy(&rev_list.stdout).lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                commit_oids.push(GitOid::from_hex(trimmed)?);
+            }
+        }
+        if !commit_oids.contains(&tip) {
+            commit_oids.push(tip);
+        }
+        self.index_git_commits_for_layer(name, &commit_oids)?;
+
+        let tip_hex = tip.to_hex();
+        self.set_ref(name, &format!("refs/layers/{name}/heads/main"), &tip_hex, false)?;
+        Ok((layer, tip_hex))
+    }
+
     /// Push a canonical Git-backed layer (`main` or `visibility = "git"`) to its dedicated Git
     /// remote (ADR-0009). Each Git-backed layer owns an isolated commit DAG containing ONLY files
     /// routed to that layer, guaranteeing zero cross-layer leakage.
@@ -3537,6 +3818,20 @@ fn extract_layr_base_trailer(message: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn normalize_pin_glob(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    while let Some(rest) = s.strip_prefix('/') {
+        s = rest.to_string();
+    }
+    while s.ends_with('/') {
+        s.pop();
+    }
+    s
 }
 
 pub fn short_oid(s: &str) -> String {

@@ -103,8 +103,15 @@ struct MachinesView: View {
                                 Text(r.config.url).font(.system(.body, design: .monospaced)).textSelection(.enabled)
                                 let layers = (r.config.layers ?? []).joined(separator: ", ")
                                 let caches = r.config.caches ?? "default"
-                                Text("layers: \(layers.isEmpty ? "main" : layers) · caches: \(caches)")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                HStack(spacing: 4) {
+                                    Text("layers: \(layers.isEmpty ? "main" : layers) · caches: \(caches)")
+                                        .foregroundStyle(.secondary)
+                                    if r.config.sync == "continuous" {
+                                        Text("· sync: continuous")
+                                            .foregroundStyle(.green)
+                                    }
+                                }
+                                .font(.caption)
                             }
                             Spacer()
                             Button("Pull") {

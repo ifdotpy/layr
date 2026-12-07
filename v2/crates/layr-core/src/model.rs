@@ -7,6 +7,7 @@ pub enum LayerVisibility {
     Public,
     Git,
     Private,
+    Asset,
 }
 
 impl LayerVisibility {
@@ -15,15 +16,22 @@ impl LayerVisibility {
             Self::Public => "public",
             Self::Git => "git",
             Self::Private => "private",
+            Self::Asset => "asset",
         }
     }
 
     pub fn from_str(s: &str) -> Self {
         match s {
             "private" => Self::Private,
+            "asset" => Self::Asset,
             "git" => Self::Git,
             _ => Self::Public,
         }
+    }
+
+    /// True if this layer is client-side E2EE encrypted (`Private` or `Asset`).
+    pub fn is_encrypted(&self) -> bool {
+        matches!(self, Self::Private | Self::Asset)
     }
 
     /// True if this layer stores canonical Git SHA-1 commits/trees/blobs in `~/.layr/objects/git/`
@@ -165,6 +173,13 @@ pub struct PeerRecord {
     pub pub_box: String,
     pub caps: Vec<String>,
     pub added_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LayerPinRecord {
+    pub layer: String,
+    pub path_glob: String,
+    pub pinned_at: i64,
 }
 
 pub fn now_unix() -> i64 {

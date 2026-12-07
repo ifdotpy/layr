@@ -141,6 +141,13 @@ CREATE TABLE IF NOT EXISTS peers (
     caps_json TEXT NOT NULL DEFAULT '[]',
     added_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS layer_pins (
+    layer TEXT NOT NULL,
+    path_glob TEXT NOT NULL,
+    pinned_at INTEGER NOT NULL,
+    PRIMARY KEY(layer, path_glob)
+);
 "#;
 
 impl ProjectDb {
