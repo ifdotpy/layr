@@ -31,7 +31,88 @@ Because every layer uses a different storage model, every handoff copies gigabyt
 
 ---
 
-## Architecture at a Glance
+## Verified Performance
+
+Measured on real workloads in Layr v2.2–v2.6:
+
+| Workload | Baseline | Layr |
+|---|---|---|
+| **Mount ~23 GiB build tree** (warm / cold autoscaled node) | `40–90 s` tarball unpack | **`6 ms` warm / `350–500 ms` cold** |
+| **In-cluster CI cache API cost** (same-AZ `peer://` hub) | Per-request S3 PUT/GET | **`$0`** (optional S3 cold tier) |
+| **Freeze failing CI workspace** (`crash:<id>`, ~11 GiB / 8k files) | Lost on pod exit | **`~23 s`** reproducible snapshot |
+| **`layr-cc` Direct Mode hit** (C++20 STL TU via `cc.sock`) | `128.7 ms` | **`9.2 ms`** (`14×` faster) |
+| **Stat-indexed snapshot** (`layr snap --artifact`, 1,000 files) | `180.4 ms` | **`42.2 ms`** (`4.3×` faster) |
+| **Workspace rollback / OCI manifest** | Rebuild / 100+ MB tar | **`~1 ms`** CoW / **`~2 KiB`** manifest |
+
+---
+
+## Install & 3-Minute Quickstart
+
+```sh
+curl -fsSL https://cloud.layr.ws/p/layr/install.sh | sh
+```
+
+The installer places `layr` alongside `layr-cc` and `layr-rustc` on your `PATH`. Keep binaries up to date with `layr sys update`, download signed release tarballs from [GitHub Releases](https://github.com/ifdotpy/layr/releases), or build from source:
+
+```sh
+git clone https://github.com/ifdotpy/layr.git
+cd layr/v2 && cargo build --release -p layr-cli
+```
+
+- **Linux (`x86_64` / `arm64`):** `LayrFS` over FUSE3 + `io_uring`; `ublk` (`io_uring`) or NBD for EROFS/ext4 on CI nodes. Works unprivileged out of the box (`user_allow_other` in `/etc/fuse.conf` for multi-user mounts).
+- **macOS (Apple Silicon):** `LayrFS` (FSKit on macOS 27+) / APFS `clonefile` CoW. Zero root required; optional `layr-<version>.pkg` bundles the signed FSKit extension.
+
+### First 3 Minutes
+
+```sh
+# 1. Start the unified local daemon (LayrFS + PeerServer :7420 + ~/.layr/cc.sock)
+layr daemon start --role local
+
+# 2. Import an existing Git repository or lazily open a remote (peer://, git://, s3://)
+layr new my-app --from-git ~/src/my-app
+
+# 3. Fork an instant CoW workspace with warm build caches
+layr fork fix-parser --mount target
+cd ~/.layr/projects/my-app/lines/fix-parser
+
+# 4. Edit, inspect stacked status + live overlap radar, snapshot, and run checks
+$EDITOR src/parser.rs
+layr status
+layr snap -m "Fix parser edge case"
+layr run --check test
+
+# 5. Land atomically with compare-and-swap, push zero-leak to Git, and close
+layr land --expect "$(layr git rev-parse main)"
+layr push origin
+layr close fix-parser
+```
+
+---
+
+## How Layr Compares
+
+Reaching millisecond, isolated multi-gigabyte state (build trees, dependencies, datasets, `PGDATA`) across local dev and ephemeral CI without rewriting your build system:
+
+| Approach | Speed | Scale-to-Zero | Main Catch |
+|---|---|---|---|
+| **`actions/cache` / `sccache` + S3** | 40–90 s unpack | Yes | Slow archive I/O, S3 API bills |
+| **Bazel / Buck2 + RBE** (`NativeLink`, `BuildBuddy`) | Sub-second | Yes | Full build-system rewrite |
+| **ZFS / Btrfs** on stateful NVMe nodes | `<10 ms` CoW | **No** | 24/7 idle nodes, manual sync |
+| **Nydus (Dragonfly)** + OCI registry | Sub-second EROFS | Yes | Image-focused, no per-job freeze/GC |
+| **Network FS / Snapshots** (`FSx`, `EFS`, `JuiceFS`, `EBS FSR`) | Seconds / slow | Partial | High idle cost or small-file latency |
+| **Managed CoW CI SaaS** (`Namespace`, `Depot`, `Blacksmith`) | Fast CoW | Managed | Minute markup, leaves your VPC |
+| **Layr v2.6** (`PeerServer` + `layr-node` + `LayrFS`) | **`6 ms` / `350–500 ms`** | **Yes** | Self-hosted; keeps existing tools, `$0` S3 API |
+
+---
+
+## Four Primitives & Architecture
+
+Instead of six disconnected tools, Layr models the engineering lifecycle with four primitives — plus **stacked `layer`s**, **Ed25519 `trust`**, a **unified `daemon`** (`local` / `peer` / `node`), and **native `mcp`**:
+
+- **`layr fork`** — materialize any immutable state into an instant CoW workspace (branches, dirty lines, warm `--mount` caches, cross-pod `--from-state`, or `crash:<id>`).
+- **`layr snap`** — freeze mutable state into CAS (`HEAD` commits, 1 ms `--checkpoint`, or `--artifact` as `tree`, `erofs`, `ext4`, `crash`, or `--push-oci`).
+- **`layr run`** — execute and sign computation (`--check`, VFS-native `--memo` with `ENOENT` tracking, `--on <peer>`, `--sandbox`, `--bisect`, `--freeze-on-fail`).
+- **`layr land` / `pull` / `push`** — integrate and sync with directional safety (CAS `land --expect`, `--speculative` queue, read-only `pull`, zero-leak `push` to `git://`, `peer://`, `s3://`, `oci://`).
 
 ```mermaid
 flowchart TB
@@ -67,115 +148,6 @@ flowchart TB
     CORE --> COMPILE
     CORE --> CLUSTER
     CORE <--> BRIDGES
-```
-
----
-
-## Four Primitives. Every Engineering State.
-
-Instead of learning six different tools, Layr models the entire engineering lifecycle with four orthogonal primitives:
-
-| Primitive | What It Does | Works Across |
-|---|---|---|
-| **`layr fork`** | Materialize any immutable state into an instant CoW workspace | Branches & commits, dirty workspaces (`--from-line`), warm caches (`--mount target,pgdata`), cross-pod PR builds (`--from-state`), frozen CI crashes (`--from crash:<id>`) |
-| **`layr snap`** | Freeze mutable state into an immutable CAS snapshot | Code commits advancing `HEAD`, 1 ms working-copy `--checkpoint`, binary `--artifact` (`tree`, `erofs`, `ext4`/`block-cow`, `crash`, `--push-oci`) without touching `HEAD` |
-| **`layr run`** | Execute and cryptographically attest computation over state | `layr.toml` checks (`--check`), VFS-native `--memo` with `ENOENT` tracking, remote peer offload (`--on <peer>`), OS sandboxing (`--sandbox`), `--bisect`, `--freeze-on-fail` |
-| **`layr land` / `pull` / `push`** | Integrate & distribute with strict directional safety | Compare-and-swap `land --expect`, parallel `--speculative` merge queue, read-only `pull`, explicit zero-leak `push` to `git://`, `peer://`, `s3://`, `oci://` |
-
-Everything else — **stacked `layer`s**, **Ed25519 `trust`**, **unified `daemon`** (`local`, `peer`, `node`), and **native `mcp`** — plugs directly into those four primitives.
-
----
-
-## How Layr Compares
-
-### As a Unified State Engine
-
-| Capability | Git / Jujutsu | Bazel / Buck2 / Nix | `sccache` / `actions/cache` | Docker / BuildKit | E2B / Neon | **Layr v2.6** |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|
-| Zero build-system rewrite (Cargo, Ninja, CMake, npm, Python, Go) | Yes | No | Yes | Partial | Yes | **Yes** |
-| Instant CoW workspaces + deterministic `mtime` + 1 ms `undo` | Partial | No | No | No | Cloud-only | **Yes (Local + CI)** |
-| Stacked public + private Git + E2EE layers with zero-leak push | No | No | No | No | No | **Yes** |
-| C/C++ & Rust action cache (`cc.sock` + P2P mesh + S3) | No | Yes | Partial | No | No | **Yes** |
-| Shared-RO EROFS (`ublk`/NBD) + cross-pod `build-once` + `PGDATA` CoW | No | No | No | Partial | DB-only | **Yes** |
-| VFS-native sound `ENOENT` memoization + Ed25519 attestations | No | Yes | No | No | No | **Yes** |
-| Zero-Docker 2 KiB OCI v1.1 images + `containerd` v2 snapshotter | No | Partial | No | Yes | No | **Yes** |
-| Signed `crash:<id>` CI-to-laptop state teleport | No | No | No | No | Partial | **Yes** |
-| Native AI agent guardrails (`--allow-write`, overlap radar, MCP) | No | No | No | No | Partial | **Yes** |
-
-### Reaching Millisecond Multi-GB Build State in Ephemeral CI
-
-What it takes to deliver sub-second, isolated multi-gigabyte workspace/cache mounts on autoscaled CI runners without Layr:
-
-| Approach | Mount / Restore Speed | Ephemeral Scale-to-Zero | Keeps Existing Build Tools | Trade-off |
-|---|---|---|---|---|
-| **Tarball caches (`actions/cache`, S3) + `sccache`** | 40–90 s unpack (20+ GiB) | Yes | Yes | Slow archive I/O; object-store PUT/GET fees; per-unit caches miss link & workspace state |
-| **Bazel / Buck2 + Remote Execution** (`NativeLink`, `BuildBuddy`, `Buildbarn`) | Sub-second cache hits | Yes | **No** | Best hermetic model, but requires rewriting build graphs, macros, and native C/C++ deps |
-| **ZFS / Btrfs clones on stateful NVMe nodes** | `<10 ms` local CoW | **No** | Yes | Must pay for warm NVMe nodes 24/7 and manage cross-node snapshot replication yourself |
-| **Nydus (Dragonfly) + OCI registry** | Sub-second lazy EROFS | Yes | Partial | Closest storage mechanic, but built for container images rather than per-job dynamic freeze/GC |
-| **Network FS / Block Snapshots** (`FSx`, `EFS`, `JuiceFS`, `EBS FSR`) | Seconds to slow small-file I/O | Partial | Yes | High idle fixed cost (`FSx`/`EBS FSR`) or small-file latency (`EFS`); no built-in per-pod CoW |
-| **Managed CoW CI SaaS** (`Namespace`, `Depot`, `Blacksmith`) | Fast CoW volumes | Yes (managed) | Yes | Per-minute SaaS markup; code & build state leave your VPC |
-| **Layr v2.6 (`PeerServer` + `layr-node` + `LayrFS`)** | **`6 ms` warm / `350–500 ms` cold** | **Yes** | **Yes** | Single self-hosted engine inside your VPC: scale-to-zero runners, `$0` object-store API cost, works across any language or dataset |
-
----
-
-## Verified Performance Highlights
-
-Measured on real production and benchmark workloads in Layr v2.2–v2.6:
-
-| Operation | Baseline / Alternative | With Layr | Gain |
-|---|---|---|---|
-| **Mount ~23 GiB build tree on warm CI node** (`node-erofs`, `shared_ro_hit=true`) | `40–90 s` tarball restore | **`6 ms`** (`~1 s` full step) | **Instant CoW** |
-| **Mount ~23 GiB build tree on cold autoscaled node** (`node-erofs`, lazy metadata) | `40–90 s` tarball restore | **`350–500 ms`** (`~1 s` full step) | **~100× faster mount** |
-| **In-cluster CI cache API & transfer cost** (same-AZ `peer://` hub vs. S3) | Per-request PUT/GET + storage churn | **`$0` object-store API cost** | **Eliminates S3 churn** |
-| **Freeze failing CI workspace (`crash:<id>`)** (~11 GiB / ~8,000 files to peer hub) | Lost on pod termination | **`~23 s`** reproducible snapshot | **Zero-repro debugging** |
-| **`layr-cc` Direct Mode hit** (C++20 STL TU via `cc.sock` UDS daemon) | `128.7 ms` | **`9.2 ms`** | **14× faster** |
-| **Stat-indexed artifact snapshot** (`layr snap --artifact`, 1,000-file tree) | `180.4 ms` | **`42.2 ms`** | **4.3× faster** |
-| **Workspace rollback** (`layr snap --checkpoint` / `layr undo --checkpoint`) | Full checkout / rebuild | **`~1 ms`** | **Instant CoW** |
-| **Zero-Docker OCI image manifest** (`--format erofs --push-oci`) | Multi-100 MB tar push/pull | **`~2 KiB` manifest + lazy chunks** | **On-demand streaming** |
-
----
-
-## Install & 3-Minute Quickstart
-
-```sh
-curl -fsSL https://cloud.layr.ws/p/layr/install.sh | sh
-```
-
-The installer places `layr` alongside the multicall symlinks `layr-cc` and `layr-rustc` on your `PATH`. Keep binaries up to date with `layr sys update`, download signed release tarballs from [GitHub Releases](https://github.com/ifdotpy/layr/releases), or build from source:
-
-```sh
-git clone https://github.com/ifdotpy/layr.git
-cd layr/v2 && cargo build --release -p layr-cli
-```
-
-| Platform | VFS / Block Backend | Notes |
-|---|---|---|
-| **Linux** (`x86_64` / `arm64`) | `LayrFS` over FUSE3 + `io_uring` (auto `allow_other` fallback); `ublk` (`io_uring`) or NBD for EROFS/ext4 on EKS/CI nodes | Works unprivileged out of the box; enable `user_allow_other` in `/etc/fuse.conf` (or `LAYR_FUSE_ALLOW_OTHER=0\|1`) for multi-user mounts |
-| **macOS** (Apple Silicon) | `LayrFS` (FSKit on macOS 27+) / APFS `clonefile` CoW | Zero root required; optional `layr-<version>.pkg` bundles the signed FSKit extension |
-
-### First 3 Minutes
-
-```sh
-# 1. Start the unified local daemon (LayrFS + PeerServer :7420 + ~/.layr/cc.sock)
-layr daemon start --role local
-
-# 2. Import an existing Git repository or lazily open a remote (peer://, git://, s3://)
-layr new my-app --from-git ~/src/my-app
-
-# 3. Fork an instant CoW workspace with warm build caches
-layr fork fix-parser --mount target
-cd ~/.layr/projects/my-app/lines/fix-parser
-
-# 4. Edit, inspect stacked status + live overlap radar, snapshot, and run checks
-$EDITOR src/parser.rs
-layr status
-layr snap -m "Fix parser edge case"
-layr run --check test
-
-# 5. Land atomically with compare-and-swap, push zero-leak to Git, and close
-layr land --expect "$(layr git rev-parse main)"
-layr push origin
-layr close fix-parser
 ```
 
 ---
