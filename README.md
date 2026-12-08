@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://github.com/ifdotpy/layr/blob/main/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
-  <a href="https://github.com/ifdotpy/layr/releases/tag/v2.5.1"><img alt="Version: v2.5.1" src="https://img.shields.io/badge/version-v2.5.1-brightgreen"></a>
+  <a href="https://github.com/ifdotpy/layr/releases/tag/v2.6.2"><img alt="Version: v2.6.2" src="https://img.shields.io/badge/version-v2.6.2-brightgreen"></a>
   <img alt="Platforms: Linux and macOS" src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-lightgrey">
   <img alt="Compatible with Git and OCI" src="https://img.shields.io/badge/compatible-Git%20%7C%20OCI%20v1.1%20%7C%20MCP-orange">
 </p>
@@ -50,8 +50,9 @@ flowchart TB
         MEMO["VFS-Native / seccomp Memoization - Read + ENOENT + readdir Tracing + Ed25519 Attestations"]
     end
 
-    subgraph CLUSTER["Kubernetes / EKS CI Node Daemon"]
-        NODE["layr daemon --role node (ublk io_uring / NBD Fallback) - Shared-RO EROFS + OverlayFS + Self-Learning Hot-Set Prefetch"]
+    subgraph CLUSTER["Kubernetes & Ephemeral CI Node Daemon"]
+        NODE["layr daemon --role node (ublk io_uring / NBD Fallback) - Shared-RO EROFS + OverlayFS + Cross-Tree LHS2 Hot-Set Prefetch"]
+        HUB["In-Cluster PeerServer Hub (peer://) - OS Page-Cache Prewarm + Background GC + Zero Object-Store API Cost"]
         PODS["Cross-Pod build-once (--from-state) · Block-CoW PGDATA · containerd v2 Snapshotter · crash replay · Prometheus /metrics"]
     end
 
@@ -87,9 +88,11 @@ Everything else — **stacked `layer`s**, **Ed25519 `trust`**, **unified `daemon
 
 ## How Layr Compares
 
-| Capability | Git / Jujutsu | Bazel / Buck2 / Nix | `sccache` / `actions/cache` | Docker / BuildKit | E2B / Neon | **Layr v2.5** |
+### As a Unified State Engine
+
+| Capability | Git / Jujutsu | Bazel / Buck2 / Nix | `sccache` / `actions/cache` | Docker / BuildKit | E2B / Neon | **Layr v2.6** |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|
-| Zero build-system rewrite (plain Cargo, Ninja, CMake, npm) | Yes | No | Yes | Partial | Yes | **Yes** |
+| Zero build-system rewrite (Cargo, Ninja, CMake, npm, Python, Go) | Yes | No | Yes | Partial | Yes | **Yes** |
 | Instant CoW workspaces + deterministic `mtime` + 1 ms `undo` | Partial | No | No | No | Cloud-only | **Yes (Local + CI)** |
 | Stacked public + private Git + E2EE layers with zero-leak push | No | No | No | No | No | **Yes** |
 | C/C++ & Rust action cache (`cc.sock` + P2P mesh + S3) | No | Yes | Partial | No | No | **Yes** |
@@ -98,6 +101,37 @@ Everything else — **stacked `layer`s**, **Ed25519 `trust`**, **unified `daemon
 | Zero-Docker 2 KiB OCI v1.1 images + `containerd` v2 snapshotter | No | Partial | No | Yes | No | **Yes** |
 | Signed `crash:<id>` CI-to-laptop state teleport | No | No | No | No | Partial | **Yes** |
 | Native AI agent guardrails (`--allow-write`, overlap radar, MCP) | No | No | No | No | Partial | **Yes** |
+
+### Reaching Millisecond Multi-GB Build State in Ephemeral CI
+
+What it takes to deliver sub-second, isolated multi-gigabyte workspace/cache mounts on autoscaled CI runners without Layr:
+
+| Approach | Mount / Restore Speed | Ephemeral Scale-to-Zero | Keeps Existing Build Tools | Trade-off |
+|---|---|---|---|---|
+| **Tarball caches (`actions/cache`, S3) + `sccache`** | 40–90 s unpack (20+ GiB) | Yes | Yes | Slow archive I/O; object-store PUT/GET fees; per-unit caches miss link & workspace state |
+| **Bazel / Buck2 + Remote Execution** (`NativeLink`, `BuildBuddy`, `Buildbarn`) | Sub-second cache hits | Yes | **No** | Best hermetic model, but requires rewriting build graphs, macros, and native C/C++ deps |
+| **ZFS / Btrfs clones on stateful NVMe nodes** | `<10 ms` local CoW | **No** | Yes | Must pay for warm NVMe nodes 24/7 and manage cross-node snapshot replication yourself |
+| **Nydus (Dragonfly) + OCI registry** | Sub-second lazy EROFS | Yes | Partial | Closest storage mechanic, but built for container images rather than per-job dynamic freeze/GC |
+| **Network FS / Block Snapshots** (`FSx`, `EFS`, `JuiceFS`, `EBS FSR`) | Seconds to slow small-file I/O | Partial | Yes | High idle fixed cost (`FSx`/`EBS FSR`) or small-file latency (`EFS`); no built-in per-pod CoW |
+| **Managed CoW CI SaaS** (`Namespace`, `Depot`, `Blacksmith`) | Fast CoW volumes | Yes (managed) | Yes | Per-minute SaaS markup; code & build state leave your VPC |
+| **Layr v2.6 (`PeerServer` + `layr-node` + `LayrFS`)** | **`6 ms` warm / `350–500 ms` cold** | **Yes** | **Yes** | Single self-hosted engine inside your VPC: scale-to-zero runners, `$0` object-store API cost, works across any language or dataset |
+
+---
+
+## Verified Performance Highlights
+
+Measured on real production and benchmark workloads in Layr v2.2–v2.6:
+
+| Operation | Baseline / Alternative | With Layr | Gain |
+|---|---|---|---|
+| **Mount ~23 GiB build tree on warm CI node** (`node-erofs`, `shared_ro_hit=true`) | `40–90 s` tarball restore | **`6 ms`** (`~1 s` full step) | **Instant CoW** |
+| **Mount ~23 GiB build tree on cold autoscaled node** (`node-erofs`, lazy metadata) | `40–90 s` tarball restore | **`350–500 ms`** (`~1 s` full step) | **~100× faster mount** |
+| **In-cluster CI cache API & transfer cost** (same-AZ `peer://` hub vs. S3) | Per-request PUT/GET + storage churn | **`$0` object-store API cost** | **Eliminates S3 churn** |
+| **Freeze failing CI workspace (`crash:<id>`)** (~11 GiB / ~8,000 files to peer hub) | Lost on pod termination | **`~23 s`** reproducible snapshot | **Zero-repro debugging** |
+| **`layr-cc` Direct Mode hit** (C++20 STL TU via `cc.sock` UDS daemon) | `128.7 ms` | **`9.2 ms`** | **14× faster** |
+| **Stat-indexed artifact snapshot** (`layr snap --artifact`, 1,000-file tree) | `180.4 ms` | **`42.2 ms`** | **4.3× faster** |
+| **Workspace rollback** (`layr snap --checkpoint` / `layr undo --checkpoint`) | Full checkout / rebuild | **`~1 ms`** | **Instant CoW** |
+| **Zero-Docker OCI image manifest** (`--format erofs --push-oci`) | Multi-100 MB tar push/pull | **`~2 KiB` manifest + lazy chunks** | **On-demand streaming** |
 
 ---
 
@@ -245,35 +279,45 @@ layr trust revoke <PEER_ID> --all --rotate-layer secrets
 
 ---
 
-### 4. EKS / Kubernetes CI Node: `ublk`, Self-Learning Prefetch, Cross-Pod `build-once` & `crash:<id>` Teleport
+### 4. Ephemeral Kubernetes CI: In-Cluster `PeerServer`, `ublk` EROFS, Cross-Tree `LHS2` Prefetch & `crash:<id>`
 
-Run `layr daemon --role node` as a DaemonSet on Kubernetes / EKS workers to replace slow tarball caches and full container pulls with on-demand CoW streaming:
+Run one stateful `PeerServer` hub (`peer://`) in your cluster plus `layr daemon --role node` as a DaemonSet on ephemeral autoscaled worker nodes. You get local ZFS-class copy-on-write speed on scale-to-zero nodes, across any language or artifact tree (`target/`, `build/`, `node_modules/`, `.venv/`, ML weights, `PGDATA`), without paying per-request object-store fees on PR traffic:
 
 ```sh
+# 1. In-cluster peer hub (persistent volume + background OS page-cache prewarm + automatic GC)
+layr daemon start \
+  --role peer \
+  --listen 0.0.0.0:7420 \
+  --prewarm-pool \
+  --gc-interval-secs 120 \
+  --keep-cache-entries 3 \
+  --gc-grace-secs 1800
+
+# 2. Ephemeral CI worker node daemon (streams chunks over in-cluster peer://, optional S3 cold tier)
 layr daemon start \
   --role node \
   --block-backend auto \
   --snapshotter \
-  --peer peer://builder-1:7420 \
-  --s3 s3://acme-layr-cache/prod \
+  --peer peer://layr-cache.layr-system.svc.cluster.local:7420 \
   --mem-cache-mb 2048 \
   --metrics-listen 0.0.0.0:9108
 ```
 
-- **`ublk` (`io_uring`) + NBD fallback (`--block-backend auto`):** Mounts shared read-only EROFS build caches and block-CoW `ext4` (`PGDATA`) volumes directly into pods with an isolated per-pod writable `overlayfs` upperdir.
-- **Self-learning hot-set prefetch:** Records the exact chunk bitmap read during the first 10 seconds of a real build (`LHS1` format) and prefetches it into RAM/NVMe on future pods — stack-agnostic across Cargo, PyTorch, `node_modules`, CMake, and Go.
-- **Cross-pod `build-once` (`--from-state`):** Compile a PR once, freeze its `target/` into a `state_id`, and stack it as the top read-only lowerdir across 6+ parallel test pods in milliseconds instead of recompiling the PR in every pod:
+- **`ublk` (`io_uring`) + NBD fallback (`--block-backend auto`):** Mounts shared read-only EROFS caches and block-CoW `ext4` (`PGDATA`) volumes into pods in single-digit milliseconds (`6 ms` warm / `350–500 ms` cold node for ~23 GiB trees), with an isolated writable `overlayfs` upperdir per job.
+- **Cross-tree `LHS2` hot-set prefetch (v2.6.2):** Records accessed file paths during real builds and prefetches hot chunks across different commits and branches on first-wave PR runs — stack-agnostic across Cargo, CMake/Ninja, Node, Python/PyTorch, and Go.
+- **Untouched copy-up filtering & cached NVMe health (v2.6.0):** Skips unmodified overlayfs metadata copy-ups during `freeze` and keeps node readiness checks O(1) under heavy I/O.
+- **Cross-pod `build-once` (`--from-state`):** Compile or prepare state once, freeze it into a `state_id`, and stack it as the top read-only lowerdir across parallel test pods in milliseconds instead of repeating work in every pod:
 
 ```sh
-# Builder pod: freeze PR target/ into an immutable state_id
+# Builder pod: freeze build output into an immutable state_id
 layr snap --artifact target --format erofs --workspace "$GITHUB_WORKSPACE"
 
-# Fan-out test pods: mount main's shared-RO target-erofs + PR state_id as top lowerdir
+# Fan-out test pods: mount base shared-RO EROFS + PR state_id as top lowerdir
 layr fork --pod-id "$POD_ID" --cache-name target-erofs \
   --from-state "$PR_STATE_ID" --workspace "$GITHUB_WORKSPACE"
 ```
 
-- **Instant `crash:<id>` teleport:** Freeze any failing CI run (code + dirty files + build state) into a signed snapshot and fork the exact failing filesystem onto your laptop in seconds:
+- **Instant `crash:<id>` teleport:** Freeze any failing CI run (code + dirty files + build state — e.g. ~11 GiB / 8,000 files in ~23 s) into a signed snapshot and fork the exact failing filesystem onto your laptop:
 
 ```sh
 # In CI: freeze the exact workspace state automatically on non-zero exit
@@ -316,45 +360,36 @@ Stop maintaining hundreds of lines of ad-hoc cache shell scripts. Use the offici
 **GitHub Actions** ([`integrations/github-action/`](integrations/github-action/README.md)):
 
 ```yaml
-- uses: ifdotpy/layr/integrations/github-action@v2.5.1
+- uses: ifdotpy/layr/integrations/github-action@v2.6.2
   with:
     project: my-app
-    remote: s3://acme-layr-cache/prod
+    # Prefer in-cluster same-AZ peer:// to avoid per-request object-store PUT/GET fees.
+    # Add `s3: s3://...` only if you want an optional cold-tier backup.
+    remote: peer://layr-cache.layr-system.svc.cluster.local:7420
     mount: target-erofs
     from-state: ${{ needs.build.outputs.state-id }}
     enable-cc: "true"
     enable-rustc: "true"
 ```
 
-**Kubernetes / EKS Helm Chart** ([`integrations/helm/layr-node/`](integrations/helm/layr-node/README.md)):
+**Kubernetes Helm Chart** ([`integrations/helm/layr-node/`](integrations/helm/layr-node/README.md)):
 
 ```sh
 helm install layr-node ./integrations/helm/layr-node \
   --namespace layr-system --create-namespace \
+  --set peerHub.enabled=true \
+  --set peerHub.prewarmPool=true \
+  --set peerHub.keepCacheEntries=3 \
   --set node.blockBackend=auto \
   --set node.snapshotter.enabled=true \
-  --set node.metrics.enabled=true \
-  --set node.s3=s3://acme-layr-cache/prod
+  --set node.metrics.enabled=true
 ```
 
 Scrape ready-to-use Prometheus metrics from `PeerServer` (`:7420/metrics`) and `layr-node` (`:9108/metrics`) for cache hit ratios, `layr-cc`/`layr-rustc` latency, hot-set prefetch efficiency, active pod mounts, and NVMe pool occupancy.
 
 ---
 
-## Verified Performance Highlights
-
-Measured on real workloads in Layr v2.2–v2.5:
-
-| Operation | Before / Baseline | With Layr | Gain |
-|---|---:|---:|---:|
-| **`layr-cc` Direct Mode hit** (C++20 STL TU via `cc.sock` UDS daemon) | `128.7 ms` | **`9.2 ms`** | **14× faster** |
-| **Stat-indexed artifact snapshot** (`layr snap --artifact`, 1,000-file tree) | `180.4 ms` | **`42.2 ms`** | **4.3× faster** |
-| **Workspace rollback** (`layr snap --checkpoint` / `layr undo --checkpoint`) | Full checkout / rebuild | **`~1 ms`** | Instant CoW |
-| **Zero-Docker OCI image manifest** (`--format erofs --push-oci`) | Multi-100 MB tar push/pull | **`~2 KiB` manifest + lazy chunks** | On-demand streaming |
-
----
-
-## Unified CLI Surface (v2.5)
+## Unified CLI Surface (v2.6)
 
 16 focused core verbs plus the `git` bridge and `mcp` server:
 
