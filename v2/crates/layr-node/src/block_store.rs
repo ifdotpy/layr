@@ -9,7 +9,7 @@
 //! For writable `PGDATA` disks, `CowBlockDevice` overlays a per-pod sparse NVMe block file
 //! at 64 KiB granularity — eliminating 500 MB `overlayfs` file copy-up on Postgres table writes.
 
-use crate::erofs::BlockImageManifest;
+use crate::erofs::{erofs_file_chunk_ranges, BlockImageManifest};
 use anyhow::{anyhow, bail, Context, Result};
 use layr_core::GlobalConfig;
 use layr_net::{PeerClient, RemoteTransport, S3Store};
@@ -330,6 +330,9 @@ pub const HOTSET_MAX_CHUNKS: usize = 4096;
 /// self-learning hot-set prefetching (lazy start avoids expiring during pre-build CI setup).
 pub const HOTSET_RECORD_WINDOW: Duration = Duration::from_secs(600);
 const HOTSET_MAGIC: &[u8; 4] = b"LHS1";
+const HOTSET_PATHS_MAGIC: &[u8; 4] = b"LHS2";
+/// Maximum number of unique relative file paths recorded in cross-tree `LHS2` hot-set manifests.
+pub const HOTSET_MAX_PATHS: usize = 2048;
 
 /// Return the canonical persisted hot-set path `<data_root>/hotsets/<tree_id_hex>.bin`.
 pub fn hotset_file_path(data_root: &Path, tree_id_hex: &str) -> PathBuf {
@@ -341,6 +344,180 @@ pub fn hotset_file_path(data_root: &Path, tree_id_hex: &str) -> PathBuf {
 /// Action-cache key used to share compact `LHS1` hot-set manifests cluster-wide via a Layr peer.
 pub fn hotset_action_key(tree_id_hex: &str) -> String {
     format!("lhs:{tree_id_hex}")
+}
+
+/// Action-cache key used to share cross-tree path-based `LHS2` hot-set manifests for a named
+/// cache (e.g. `target-erofs`) so the very first PR after a new `main` warm-cache still hits!
+pub fn hotset_paths_action_key(cache_name: &str) -> String {
+    format!("lhs-paths:{cache_name}")
+}
+
+/// Encode a path-based hot-set list into the compact `LHS2` binary format.
+pub fn encode_hotset_paths(paths: &[String]) -> Vec<u8> {
+    let mut kept: Vec<&[u8]> = Vec::with_capacity(paths.len().min(HOTSET_MAX_PATHS));
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut bytes_len = 8usize;
+    for p in paths {
+        if kept.len() >= HOTSET_MAX_PATHS {
+            break;
+        }
+        let b = p.as_bytes();
+        if b.is_empty() || b.len() > u16::MAX as usize {
+            continue;
+        }
+        if seen.insert(p.as_str()) {
+            kept.push(b);
+            bytes_len += 2 + b.len();
+        }
+    }
+    let mut buf = Vec::with_capacity(bytes_len);
+    buf.extend_from_slice(HOTSET_PATHS_MAGIC);
+    buf.extend_from_slice(&(kept.len() as u32).to_le_bytes());
+    for b in kept {
+        buf.extend_from_slice(&(b.len() as u16).to_le_bytes());
+        buf.extend_from_slice(b);
+    }
+    buf
+}
+
+/// Decode a compact `LHS2` binary path-based hot-set payload.
+pub fn decode_hotset_paths(bytes: &[u8]) -> Result<Vec<String>> {
+    if bytes.len() < 8 || &bytes[0..4] != HOTSET_PATHS_MAGIC {
+        bail!("corrupt LHS2 hotset payload: invalid magic header");
+    }
+    let count = (u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize).min(HOTSET_MAX_PATHS);
+    let mut pos = 8usize;
+    let mut out = Vec::with_capacity(count);
+    let mut seen = HashSet::with_capacity(count);
+    for _ in 0..count {
+        if pos + 2 > bytes.len() {
+            bail!("corrupt LHS2 hotset payload: truncated path length");
+        }
+        let len = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        pos += 2;
+        if pos + len > bytes.len() {
+            bail!("corrupt LHS2 hotset payload: truncated path bytes");
+        }
+        let s = std::str::from_utf8(&bytes[pos..pos + len])
+            .context("corrupt LHS2 hotset payload: invalid UTF-8 path")?
+            .to_string();
+        pos += len;
+        if seen.insert(s.clone()) {
+            out.push(s);
+        }
+    }
+    Ok(out)
+}
+
+/// Canonicalize Cargo hashed artifact filenames (`<dir>/<stem>-<16hex>.<ext>`) into
+/// `<dir>/<stem>.*.<ext>` so cross-tree hot-set resolution still matches rebuilt workspace crates
+/// whose 16-hex metadata hash changed between two `main` commits.
+fn canonical_artifact_stem(rel_path: &str) -> Option<String> {
+    let (dir, file) = match rel_path.rsplit_once('/') {
+        Some((d, f)) => (d, f),
+        None => ("", rel_path),
+    };
+    let (base, ext) = match file.split_once('.') {
+        Some((b, e)) => (b, Some(e)),
+        None => (file, None),
+    };
+    let (stem, hash) = base.rsplit_once('-')?;
+    if stem.is_empty() || hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(match (dir.is_empty(), ext) {
+        (true, Some(e)) => format!("{stem}.*.{e}"),
+        (true, None) => format!("{stem}.*"),
+        (false, Some(e)) => format!("{dir}/{stem}.*.{e}"),
+        (false, None) => format!("{dir}/{stem}.*"),
+    })
+}
+
+/// Map recorded hot chunk indices back to unique relative EROFS file paths ordered by first
+/// recorded access (capped at [`HOTSET_MAX_PATHS`]).
+pub fn map_chunks_to_hotset_paths(
+    indices: &[u32],
+    ranges: &[(String, u32, u32)],
+) -> Vec<String> {
+    if indices.is_empty() || ranges.is_empty() {
+        return Vec::new();
+    }
+    let mut rank_by_chunk: HashMap<u32, usize> = HashMap::with_capacity(indices.len());
+    for (pos, &idx) in indices.iter().enumerate() {
+        rank_by_chunk.entry(idx).or_insert(pos);
+    }
+    let mut matched: Vec<(usize, &str)> = Vec::new();
+    for (path, first, last) in ranges {
+        let mut best: Option<usize> = None;
+        for c in *first..=*last {
+            if let Some(&r) = rank_by_chunk.get(&c) {
+                best = Some(best.map_or(r, |cur| cur.min(r)));
+            }
+        }
+        if let Some(rank) = best {
+            matched.push((rank, path.as_str()));
+        }
+    }
+    matched.sort_by_key(|(rank, _)| *rank);
+    let mut out = Vec::with_capacity(matched.len().min(HOTSET_MAX_PATHS));
+    let mut seen = HashSet::new();
+    for (_, p) in matched {
+        if out.len() >= HOTSET_MAX_PATHS {
+            break;
+        }
+        if seen.insert(p) {
+            out.push(p.to_string());
+        }
+    }
+    out
+}
+
+/// Resolve cross-tree `LHS2` hot relative paths into chunk indices for a new EROFS tree (exact
+/// path match first, falling back to canonical Cargo artifact stem when a crate hash changed).
+pub fn resolve_hotset_paths_to_chunks(
+    paths: &[String],
+    ranges: &[(String, u32, u32)],
+) -> Vec<u32> {
+    if paths.is_empty() || ranges.is_empty() {
+        return Vec::new();
+    }
+    let mut exact: HashMap<&str, (u32, u32)> = HashMap::with_capacity(ranges.len());
+    let mut by_stem: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+    for (p, first, last) in ranges {
+        exact.insert(p.as_str(), (*first, *last));
+        if let Some(stem) = canonical_artifact_stem(p) {
+            by_stem.entry(stem).or_default().push((*first, *last));
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_range = |first: u32, last: u32| -> bool {
+        for c in first..=last {
+            if out.len() >= HOTSET_MAX_CHUNKS {
+                return true;
+            }
+            if seen.insert(c) {
+                out.push(c);
+            }
+        }
+        out.len() >= HOTSET_MAX_CHUNKS
+    };
+    'outer: for p in paths {
+        if let Some(&(first, last)) = exact.get(p.as_str()) {
+            if push_range(first, last) {
+                break 'outer;
+            }
+        } else if let Some(stem) = canonical_artifact_stem(p) {
+            if let Some(cands) = by_stem.get(&stem) {
+                for &(first, last) in cands {
+                    if push_range(first, last) {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Encode a learned hot-set chunk index list into the compact `LHS1` binary format.
@@ -451,6 +628,8 @@ struct HotsetRecorderState {
 struct HotsetPeerSync {
     peer: Arc<PeerClient>,
     project: String,
+    cache_name: Option<String>,
+    file_chunks: Arc<Mutex<Option<Arc<Vec<(String, u32, u32)>>>>>,
     rt: tokio::runtime::Handle,
 }
 
@@ -517,11 +696,24 @@ impl HotsetRecorder {
         let peer = sync.peer.clone();
         let project = sync.project.clone();
         let key = hotset_action_key(&self.tree_id_hex);
+        let cache_name = sync.cache_name.clone();
+        let file_chunks = sync.file_chunks.lock().unwrap().clone();
         sync.rt.spawn_blocking(move || {
             let bytes = encode_hotset_indices(&snapshot);
             let oid = ObjectId::hash_tagged(b"RAW1", &bytes);
             if let Err(err) = peer.put_action_blocking(&project, &key, &oid, &bytes) {
                 eprintln!("layr-node: failed to upload LHS1 hotset {key} to peer: {err}");
+            }
+            if let (Some(cname), Some(ranges)) = (cache_name, file_chunks) {
+                let paths = map_chunks_to_hotset_paths(&snapshot, &ranges);
+                if !paths.is_empty() {
+                    let pkey = hotset_paths_action_key(&cname);
+                    let pbytes = encode_hotset_paths(&paths);
+                    let poid = ObjectId::hash_tagged(b"RAW1", &pbytes);
+                    if let Err(err) = peer.put_action_blocking(&project, &pkey, &poid, &pbytes) {
+                        eprintln!("layr-node: failed to upload LHS2 hotset {pkey} to peer: {err}");
+                    }
+                }
             }
         });
     }
@@ -760,7 +952,26 @@ impl ChunkedBlockDevice {
         data_root: impl Into<PathBuf>,
         project: Option<&str>,
     ) -> Self {
-        self.with_hotset_window_and_peer(tree_id_hex, data_root, HOTSET_RECORD_WINDOW, project)
+        self.with_hotset_peer_and_cache(tree_id_hex, data_root, project, None)
+    }
+
+    /// Same as [`with_hotset_peer`], plus an optional named cache (`cache_name`, e.g.
+    /// `"target-erofs"`) enabling cross-tree `LHS2` path-based hot-set fallback so the very first
+    /// PR pod after a new warm-cache push on `main` still gets peer-shared hot-set prefetching.
+    pub fn with_hotset_peer_and_cache(
+        self,
+        tree_id_hex: impl Into<String>,
+        data_root: impl Into<PathBuf>,
+        project: Option<&str>,
+        cache_name: Option<&str>,
+    ) -> Self {
+        self.with_hotset_window_and_peer(
+            tree_id_hex,
+            data_root,
+            HOTSET_RECORD_WINDOW,
+            project,
+            cache_name,
+        )
     }
 
     /// Attach a self-learning hot-set recorder (`<data_root>/hotsets/<tree_id_hex>.bin`) with the
@@ -770,7 +981,7 @@ impl ChunkedBlockDevice {
         tree_id_hex: impl Into<String>,
         data_root: impl Into<PathBuf>,
     ) -> Self {
-        self.with_hotset_window_and_peer(tree_id_hex, data_root, HOTSET_RECORD_WINDOW, None)
+        self.with_hotset_window_and_peer(tree_id_hex, data_root, HOTSET_RECORD_WINDOW, None, None)
     }
 
     /// Attach a self-learning hot-set recorder with a custom recording window duration (useful for
@@ -781,7 +992,7 @@ impl ChunkedBlockDevice {
         data_root: impl Into<PathBuf>,
         window: Duration,
     ) -> Self {
-        self.with_hotset_window_and_peer(tree_id_hex, data_root, window, None)
+        self.with_hotset_window_and_peer(tree_id_hex, data_root, window, None, None)
     }
 
     fn with_hotset_window_and_peer(
@@ -790,20 +1001,60 @@ impl ChunkedBlockDevice {
         data_root: impl Into<PathBuf>,
         window: Duration,
         project: Option<&str>,
+        cache_name: Option<&str>,
     ) -> Self {
         let mut recorder = HotsetRecorder::with_window(tree_id_hex, data_root, window);
         if let (Some(peer), Some(proj)) = (
             self.fetcher.peer_client(),
             project.map(str::trim).filter(|s| !s.is_empty()),
         ) {
+            let cname = cache_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
             recorder.peer_sync = Some(HotsetPeerSync {
                 peer,
                 project: proj.to_string(),
+                cache_name: cname,
+                file_chunks: Arc::new(Mutex::new(None)),
                 rt: self.rt.clone(),
             });
         }
         self.hotset = Some(Arc::new(recorder));
         self
+    }
+
+    /// Parse the already-prefetched EROFS metadata prefix (`0..metadata_chunks`) in RAM and attach
+    /// the `(rel_path, first_chunk, last_chunk)` index for cross-tree `LHS2` hot-set translation.
+    pub fn attach_erofs_metadata_index(&self) {
+        let Some(ref rec) = self.hotset else {
+            return;
+        };
+        let Some(ref sync) = rec.peer_sync else {
+            return;
+        };
+        if sync.cache_name.is_none() || self.manifest.metadata_chunks == 0 {
+            return;
+        }
+        let count = self.manifest.metadata_chunks.min(self.chunks.len());
+        let mut meta_bytes = Vec::with_capacity(count * self.manifest.chunk_size);
+        let lru_g = self.lru.lock().unwrap();
+        for idx in 0..count {
+            let oid = self.chunks[idx];
+            if let Some(buf) = lru_g.get(&oid) {
+                meta_bytes.extend_from_slice(&buf);
+            } else if let Ok(buf) = self.pool.get_blob(&oid) {
+                meta_bytes.extend_from_slice(&buf);
+            } else {
+                return;
+            }
+        }
+        drop(lru_g);
+        if let Ok(ranges) = erofs_file_chunk_ranges(&meta_bytes, self.manifest.chunk_size) {
+            if !ranges.is_empty() {
+                *sync.file_chunks.lock().unwrap() = Some(Arc::new(ranges));
+            }
+        }
     }
 
     /// Record a chunk index access in the attached hot-set recorder (if within the learning window).
@@ -928,6 +1179,8 @@ impl ChunkedBlockDevice {
                         sync.peer.clone(),
                         sync.project.clone(),
                         hotset_action_key(&rec.tree_id_hex),
+                        sync.cache_name.clone(),
+                        sync.file_chunks.lock().unwrap().clone(),
                         rec.path(),
                         self.chunks.clone(),
                     )
@@ -951,18 +1204,31 @@ impl ChunkedBlockDevice {
         self.rt.spawn(async move {
             let mut effective_learned = learned_count;
             let mut all_ids = ordered_ids;
-            if let Some((peer, project, key, local_path, all_chunks)) = remote_hotset_fetch {
+            if let Some((peer, project, key, cache_name, file_chunks, local_path, all_chunks)) =
+                remote_hotset_fetch
+            {
                 let fetched = tokio::task::spawn_blocking(move || {
-                    match peer.get_action_blocking(&project, &key) {
-                        Ok(Some((_oid, bytes))) => {
-                            if let Ok(indices) = decode_hotset_indices(&bytes) {
-                                let _ = save_hotset_indices(&local_path, &indices);
-                                return Some(indices);
-                            }
-                            None
+                    if let Ok(Some((_oid, bytes))) = peer.get_action_blocking(&project, &key) {
+                        if let Ok(indices) = decode_hotset_indices(&bytes) {
+                            let _ = save_hotset_indices(&local_path, &indices);
+                            return Some(indices);
                         }
-                        _ => None,
                     }
+                    // Cross-tree LHS2 fallback: resolve previously learned hot file paths against
+                    // the newly mounted EROFS tree so the first PR after a `main` push still hits!
+                    if let (Some(cname), Some(ranges)) = (cache_name, file_chunks) {
+                        let pkey = hotset_paths_action_key(&cname);
+                        if let Ok(Some((_oid, bytes))) = peer.get_action_blocking(&project, &pkey) {
+                            if let Ok(paths) = decode_hotset_paths(&bytes) {
+                                let indices = resolve_hotset_paths_to_chunks(&paths, &ranges);
+                                if !indices.is_empty() {
+                                    let _ = save_hotset_indices(&local_path, &indices);
+                                    return Some(indices);
+                                }
+                            }
+                        }
+                    }
+                    None
                 })
                 .await
                 .ok()

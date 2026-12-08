@@ -431,6 +431,7 @@ impl DaemonState {
         peer_url: Option<&str>,
         s3_url: Option<&str>,
         project: Option<&str>,
+        cache_name: Option<&str>,
     ) -> Result<(BlockImageManifest, Arc<ChunkedBlockDevice>, usize)> {
         let fetcher = RemoteChunkFetcher::from_urls(&self.cfg.layr_home, peer_url, s3_url)?;
 
@@ -469,9 +470,17 @@ impl DaemonState {
                 self.shared_lru.clone(),
                 self.stats.clone(),
             )
-            .with_hotset_peer(tree_id.to_hex(), self.cfg.data_root.clone(), project),
+            .with_hotset_peer_and_cache(
+                tree_id.to_hex(),
+                self.cfg.data_root.clone(),
+                project,
+                cache_name,
+            ),
         );
         let prefetched = dev.prefetch_metadata()?;
+        if manifest.kind == BlockImageKind::Erofs {
+            dev.attach_erofs_metadata_index();
+        }
         Ok((manifest, dev, prefetched))
     }
 
@@ -807,6 +816,7 @@ impl DaemonState {
         peer_url: Option<&str>,
         s3_url: Option<&str>,
         project: Option<&str>,
+        cache_name: Option<&str>,
     ) -> Result<(Arc<SharedRoMount>, bool, usize)> {
         let key = tree_id.to_hex();
         if let Some(existing) = self.ro_mounts.lock().unwrap().get(&key).cloned() {
@@ -828,7 +838,7 @@ impl DaemonState {
         self.evict_idle_ro_mounts(MAX_IDLE_RO_MOUNTS);
 
         let (manifest, dev, prefetched) =
-            self.load_block_device(tree_id, peer_url, s3_url, project)?;
+            self.load_block_device(tree_id, peer_url, s3_url, project, cache_name)?;
         if manifest.kind != BlockImageKind::Erofs {
             bail!("expected EROFS image for shared RO mount, got {:?}", manifest.kind);
         }
@@ -870,8 +880,13 @@ impl DaemonState {
 
         if req.mode == "cow-block" {
             // Writable 64 KiB block-CoW ext4 mount (ideal for PGDATA — zero 500 MB file copy-up!)
-            let (manifest, base_dev, prefetched) =
-                self.load_block_device(tree_id, peer_url, s3_url, Some(&req.project))?;
+            let (manifest, base_dev, prefetched) = self.load_block_device(
+                tree_id,
+                peer_url,
+                s3_url,
+                Some(&req.project),
+                req.cache_name.as_deref(),
+            )?;
             let _ = base_dev.prefetch_hot_chunks();
             let cow_path = pod_dir.join("cow.blk");
             let cow_dev = Arc::new(CowBlockDevice::create(base_dev.clone(), cow_path)?);
@@ -912,8 +927,14 @@ impl DaemonState {
 
         // Default: shared read-only EROFS (+ optional frozen `from_state` & stacked delta layers)
         // + per-pod NVMe overlayfs!
-        let (base_ro, ro_hit, mut prefetched) =
-            self.ensure_shared_ro_erofs(tree_id, peer_url, s3_url, Some(&req.project))?;
+        let base_cache_name = req.cache_name.as_deref().or(Some("target-erofs"));
+        let (base_ro, ro_hit, mut prefetched) = self.ensure_shared_ro_erofs(
+            tree_id,
+            peer_url,
+            s3_url,
+            Some(&req.project),
+            base_cache_name,
+        )?;
         let mut devices: Vec<Arc<ChunkedBlockDevice>> = Vec::new();
         let mut ro_keys: Vec<String> = vec![tree_id.to_hex()];
 
@@ -926,6 +947,7 @@ impl DaemonState {
                             peer_url,
                             s3_url,
                             Some(&req.project),
+                            None,
                         )?;
                         prefetched += state_pf;
                         devices.push(state_ro.device.clone());
@@ -940,8 +962,13 @@ impl DaemonState {
         let mut extra_lower_paths: Vec<PathBuf> = Vec::new();
         for extra_hex in req.extra_lower_trees.iter().rev() {
             let extra_id = ObjectId::from_hex(extra_hex)?;
-            let (extra_ro, _, extra_pf) =
-                self.ensure_shared_ro_erofs(extra_id, peer_url, s3_url, Some(&req.project))?;
+            let (extra_ro, _, extra_pf) = self.ensure_shared_ro_erofs(
+                extra_id,
+                peer_url,
+                s3_url,
+                Some(&req.project),
+                None,
+            )?;
             prefetched += extra_pf;
             devices.push(extra_ro.device.clone());
             ro_keys.push(extra_id.to_hex());

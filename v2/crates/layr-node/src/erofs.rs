@@ -1151,3 +1151,132 @@ pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
     walk_extract(img, meta_blkaddr, root_nid, dst, &mut extracted)?;
     Ok(extracted)
 }
+
+/// Walk ONLY the leading EROFS metadata prefix (`metadata_chunks * chunk_size` bytes — superblock,
+/// packed inode table, and directory blocks) and return `(rel_path, first_chunk, last_chunk)` for
+/// every non-empty regular file without reading any file data blocks.
+pub fn erofs_file_chunk_ranges(
+    meta_bytes: &[u8],
+    chunk_size: usize,
+) -> Result<Vec<(String, u32, u32)>> {
+    if chunk_size == 0 || meta_bytes.len() < EROFS_BLOCK_SIZE * 2 {
+        bail!("EROFS metadata buffer too small: {} bytes", meta_bytes.len());
+    }
+    let sb = &meta_bytes[EROFS_SUPER_OFFSET..EROFS_SUPER_OFFSET + 128];
+    let magic = u32::from_le_bytes(sb[0..4].try_into()?);
+    if magic != EROFS_SUPER_MAGIC_V1 {
+        bail!("invalid EROFS magic: {magic:#x}");
+    }
+    let root_nid = u16::from_le_bytes(sb[14..16].try_into()?) as u64;
+    let meta_blkaddr = u32::from_le_bytes(sb[40..44].try_into()?) as u64;
+
+    fn read_inode_checked(img: &[u8], meta_blkaddr: u64, nid: u64) -> Option<(u16, u64, u32)> {
+        let off = (meta_blkaddr as usize)
+            .checked_mul(EROFS_BLOCK_SIZE)?
+            .checked_add((nid as usize).checked_mul(EROFS_INODE_SLOT_SIZE)?)?;
+        if off + 20 > img.len() {
+            return None;
+        }
+        let fmt = u16::from_le_bytes(img[off..off + 2].try_into().ok()?);
+        let mode = u16::from_le_bytes(img[off + 4..off + 6].try_into().ok()?);
+        if (fmt & 1) == 0 {
+            let sz = u32::from_le_bytes(img[off + 8..off + 12].try_into().ok()?) as u64;
+            let blk = u32::from_le_bytes(img[off + 16..off + 20].try_into().ok()?);
+            Some((mode, sz, blk))
+        } else {
+            let sz = u64::from_le_bytes(img[off + 8..off + 16].try_into().ok()?);
+            let blk = u32::from_le_bytes(img[off + 16..off + 20].try_into().ok()?);
+            Some((mode, sz, blk))
+        }
+    }
+
+    fn walk_meta(
+        img: &[u8],
+        meta_blkaddr: u64,
+        nid: u64,
+        prefix: &str,
+        chunk_size: u64,
+        out: &mut Vec<(String, u32, u32)>,
+    ) {
+        let Some((mode, size, blk)) = read_inode_checked(img, meta_blkaddr, nid) else {
+            return;
+        };
+        if (mode & 0o170000) != S_IFDIR || size == 0 || blk == EROFS_NULL_ADDR {
+            return;
+        }
+        let nblks = size.div_ceil(EROFS_BLOCK_SIZE as u64) as usize;
+        for b in 0..nblks {
+            let Some(boff) = (blk as usize).checked_add(b).and_then(|x| x.checked_mul(EROFS_BLOCK_SIZE)) else {
+                continue;
+            };
+            let maxsize = if b + 1 == nblks {
+                let rem = (size as usize) % EROFS_BLOCK_SIZE;
+                if rem == 0 { EROFS_BLOCK_SIZE } else { rem }
+            } else {
+                EROFS_BLOCK_SIZE
+            };
+            if boff + maxsize > img.len() || maxsize < EROFS_DIRENT_SIZE {
+                continue;
+            }
+            let bslice = &img[boff..boff + maxsize];
+            let nameoff0 = u16::from_le_bytes([bslice[8], bslice[9]]) as usize;
+            let count = nameoff0 / EROFS_DIRENT_SIZE;
+            for i in 0..count {
+                let eoff = i * EROFS_DIRENT_SIZE;
+                if eoff + EROFS_DIRENT_SIZE > maxsize {
+                    break;
+                }
+                let enid = u64::from_le_bytes(bslice[eoff..eoff + 8].try_into().unwrap());
+                let noff = u16::from_le_bytes([bslice[eoff + 8], bslice[eoff + 9]]) as usize;
+                let nend = if i + 1 < count {
+                    let next_off = (i + 1) * EROFS_DIRENT_SIZE;
+                    if next_off + 10 > maxsize {
+                        maxsize
+                    } else {
+                        u16::from_le_bytes([bslice[next_off + 8], bslice[next_off + 9]]) as usize
+                    }
+                } else {
+                    maxsize
+                };
+                if noff >= nend || nend > maxsize {
+                    continue;
+                }
+                let raw_name = &bslice[noff..nend];
+                let trimmed = raw_name
+                    .iter()
+                    .position(|&c| c == 0)
+                    .map(|p| &raw_name[..p])
+                    .unwrap_or(raw_name);
+                let name = String::from_utf8_lossy(trimmed);
+                if name == "." || name == ".." || name.is_empty() {
+                    continue;
+                }
+                let rel = if prefix.is_empty() {
+                    name.into_owned()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                let Some((cmode, csize, cblk)) = read_inode_checked(img, meta_blkaddr, enid) else {
+                    continue;
+                };
+                match cmode & 0o170000 {
+                    S_IFDIR => {
+                        walk_meta(img, meta_blkaddr, enid, &rel, chunk_size, out);
+                    }
+                    S_IFREG if csize > 0 && cblk != EROFS_NULL_ADDR => {
+                        let start_byte = (cblk as u64) * (EROFS_BLOCK_SIZE as u64);
+                        let end_byte = start_byte.saturating_add(csize - 1);
+                        let first = (start_byte / chunk_size) as u32;
+                        let last = (end_byte / chunk_size) as u32;
+                        out.push((rel, first, last));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    walk_meta(meta_bytes, meta_blkaddr, root_nid, "", chunk_size as u64, &mut out);
+    Ok(out)
+}

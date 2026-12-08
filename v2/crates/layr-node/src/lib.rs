@@ -1176,4 +1176,72 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn lhs2_cross_tree_hotset_resolves_shifted_offsets_and_rehashed_rlibs() {
+        let dir = tmp_dir("lhs2-cross-tree");
+        let pool = ObjectPool::open(dir.join("pool")).unwrap();
+        let chunk_size = 64 * 1024;
+
+        // Tree A (previous main commit)
+        let src_a = dir.join("tree-a");
+        fs::create_dir_all(src_a.join("debug/deps")).unwrap();
+        fs::write(src_a.join("debug/deps/libserde-1111222233334444.rlib"), vec![1u8; 96 * 1024]).unwrap();
+        fs::write(
+            src_a.join("debug/deps/libfieldview_backend-0123456789abcdef.rlib"),
+            vec![2u8; 96 * 1024],
+        )
+        .unwrap();
+        let rep_a = build_erofs_tree_to_pool(&src_a, 1_700_000_000, 1000, 1000, chunk_size, None, &pool).unwrap();
+        let tree_a = Tree::decode(&pool.get_blob(&rep_a.tree_id).unwrap()).unwrap();
+        let cm_a = pool.get_chunk_manifest(&tree_a.entries[IMAGE_ENTRY_EROFS].object_id.unwrap()).unwrap();
+        let mut meta_a = Vec::new();
+        for oid in cm_a.chunks.iter().take(rep_a.manifest.metadata_chunks) {
+            meta_a.extend_from_slice(&pool.get_blob(oid).unwrap());
+        }
+        let ranges_a = crate::erofs::erofs_file_chunk_ranges(&meta_a, chunk_size).unwrap();
+        assert_eq!(ranges_a.len(), 2);
+
+        // Simulate recording chunk indices from Tree A for both files
+        let recorded_a: Vec<u32> = ranges_a.iter().map(|(_, first, _)| *first).collect();
+        let hot_paths = crate::block_store::map_chunks_to_hotset_paths(&recorded_a, &ranges_a);
+        assert_eq!(hot_paths.len(), 2);
+        let wire = crate::block_store::encode_hotset_paths(&hot_paths);
+        let decoded = crate::block_store::decode_hotset_paths(&wire).unwrap();
+        assert_eq!(decoded, hot_paths);
+
+        // Tree B (new main commit): adds a 200 KiB padding file shifting offsets AND changes
+        // libfieldview_backend's 16-hex Cargo metadata hash!
+        let src_b = dir.join("tree-b");
+        fs::create_dir_all(src_b.join("debug/deps")).unwrap();
+        fs::write(src_b.join("debug/deps/libaaa_new_dep-9999888877776666.rlib"), vec![9u8; 200 * 1024]).unwrap();
+        fs::write(src_b.join("debug/deps/libserde-1111222233334444.rlib"), vec![1u8; 96 * 1024]).unwrap();
+        fs::write(
+            src_b.join("debug/deps/libfieldview_backend-fedcba9876543210.rlib"),
+            vec![3u8; 96 * 1024],
+        )
+        .unwrap();
+        let rep_b = build_erofs_tree_to_pool(&src_b, 1_700_000_100, 1000, 1000, chunk_size, None, &pool).unwrap();
+        let tree_b = Tree::decode(&pool.get_blob(&rep_b.tree_id).unwrap()).unwrap();
+        let cm_b = pool.get_chunk_manifest(&tree_b.entries[IMAGE_ENTRY_EROFS].object_id.unwrap()).unwrap();
+        let mut meta_b = Vec::new();
+        for oid in cm_b.chunks.iter().take(rep_b.manifest.metadata_chunks) {
+            meta_b.extend_from_slice(&pool.get_blob(oid).unwrap());
+        }
+        let ranges_b = crate::erofs::erofs_file_chunk_ranges(&meta_b, chunk_size).unwrap();
+        assert_eq!(ranges_b.len(), 3);
+
+        let resolved_b = crate::block_store::resolve_hotset_paths_to_chunks(&decoded, &ranges_b);
+        let serde_b = ranges_b.iter().find(|(p, _, _)| p.contains("libserde")).unwrap();
+        let backend_b = ranges_b.iter().find(|(p, _, _)| p.contains("libfieldview_backend")).unwrap();
+        let padding_b = ranges_b.iter().find(|(p, _, _)| p.contains("libaaa_new_dep")).unwrap();
+        assert!(resolved_b.contains(&serde_b.1), "exact path must resolve to new chunk index");
+        assert!(resolved_b.contains(&backend_b.1), "rehashed workspace rlib must resolve via canonical stem");
+        assert!(
+            !resolved_b.contains(&padding_b.1) || padding_b.1 == serde_b.1 || padding_b.1 == backend_b.1,
+            "unrelated new crate chunks should not be selected unless sharing a chunk boundary"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
