@@ -864,6 +864,73 @@ impl CacheManager {
         Ok(report)
     }
 
+    /// Sweep orphaned materialized cache directories under `<project_dir>/caches/` that do not
+    /// belong to any active line and are not referenced by any surviving line's symlinks (e.g.
+    /// from lines closed before automatic cleanup or crashed `layr run` invocations).
+    ///
+    /// Strictly validates that `<project_dir>/caches` is a real non-symlink directory contained
+    /// in `project_dir`, never deletes `_unpacked` staging directories without a lease, and
+    /// respects `grace` based on directory modification time so concurrent `layr fork` or
+    /// `layr run` operations are never disturbed.
+    pub fn clean_orphaned_cache_dirs(repo: &Repo, grace: Duration) -> Result<CleanReport> {
+        let mut report = CleanReport::default();
+        let Some(canon_caches) = repo.validated_caches_root() else {
+            return Ok(report);
+        };
+
+        let referenced = repo.referenced_cache_scopes()?;
+        let runs_root = repo.project_dir.join("runs");
+        let now = SystemTime::now();
+
+        let is_older_than_grace = |meta: &fs::Metadata| -> bool {
+            if grace.is_zero() {
+                return true;
+            }
+            match meta.modified().ok().and_then(|m| now.duration_since(m).ok()) {
+                Some(age) => age >= grace,
+                None => false,
+            }
+        };
+
+        let Ok(entries) = fs::read_dir(&canon_caches) else {
+            return Ok(report);
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == "_unpacked" || name.starts_with('.') {
+                continue;
+            }
+            if referenced.contains(&name) {
+                continue;
+            }
+            if name.starts_with("run-") && runs_root.join(&name).exists() {
+                continue;
+            }
+            if !is_older_than_grace(&meta) {
+                continue;
+            }
+            let Ok(canon_target) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if canon_target.parent() != Some(canon_caches.as_path()) {
+                continue;
+            }
+            let (_, bytes) = dir_disk_usage(&canon_target);
+            if fs::remove_dir_all(&canon_target).is_ok() {
+                report.removed_dirs += 1;
+                report.freed_bytes += bytes;
+            }
+        }
+        Ok(report)
+    }
+
     /// Collect unified project cache statistics across `cache_entries`, `action_cache`, and disk dirs.
     pub fn stats(repo: &Repo) -> Result<CacheStats> {
         let mut st = repo.db.read(|conn| {

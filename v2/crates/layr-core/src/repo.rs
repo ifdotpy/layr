@@ -1535,9 +1535,141 @@ impl Repo {
         if p.exists() && p.starts_with(self.project_dir.join("lines")) {
             let _ = fs::remove_dir_all(p);
         }
+        // Remove the closed line's materialized native caches (`<project_dir>/caches/<name>`)
+        // only when `caches/` is strictly contained within `project_dir` (never following a
+        // symlinked caches root) and no surviving line (e.g. a fork whose symlinks still point
+        // into this line's cache directory) references it.
+        let mut name_components = Path::new(name).components();
+        if name != "_unpacked"
+            && !name.starts_with('.')
+            && matches!(name_components.next(), Some(std::path::Component::Normal(_)))
+            && name_components.next().is_none()
+        {
+            if let Some(canon_caches) = self.validated_caches_root() {
+                if let Ok(referenced) = self.referenced_cache_scopes() {
+                    if !referenced.contains(name) {
+                        let cache_dir = canon_caches.join(name);
+                        if let Ok(meta) = fs::symlink_metadata(&cache_dir) {
+                            if !meta.file_type().is_symlink() && meta.is_dir() {
+                                if let Ok(canon_target) = fs::canonicalize(&cache_dir) {
+                                    if canon_target.parent() == Some(canon_caches.as_path()) {
+                                        let _ = fs::remove_dir_all(&canon_target);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let after = self.snapshot_state_json()?;
         self.record_op("line_delete", &format!("delete line {name}"), &before, &after)?;
         Ok(())
+    }
+
+    /// Return the canonicalized `<project_dir>/caches` directory only if both `project_dir` and
+    /// `caches` exist as real non-symlink directories and `caches` is a direct child of
+    /// `project_dir`. Returns `None` if `caches` is absent, is a symlink, or escapes `project_dir`.
+    pub fn validated_caches_root(&self) -> Option<PathBuf> {
+        let proj_meta = fs::symlink_metadata(&self.project_dir).ok()?;
+        if proj_meta.file_type().is_symlink() || !proj_meta.is_dir() {
+            return None;
+        }
+        let caches_root = self.project_dir.join("caches");
+        let caches_meta = fs::symlink_metadata(&caches_root).ok()?;
+        if caches_meta.file_type().is_symlink() || !caches_meta.is_dir() {
+            return None;
+        }
+        let canon_proj = fs::canonicalize(&self.project_dir).ok()?;
+        let canon_caches = fs::canonicalize(&caches_root).ok()?;
+        if canon_caches.parent() != Some(canon_proj.as_path()) {
+            return None;
+        }
+        Some(canon_caches)
+    }
+
+    /// Collect all `<project_dir>/caches/<scope>` directory names that are currently in use by any
+    /// surviving line (either by matching an active line name / `lines/<name>` directory, or by
+    /// being targeted by a symlink inside any surviving line workspace, e.g. from `line_fork`).
+    pub fn referenced_cache_scopes(&self) -> Result<HashSet<String>> {
+        let mut referenced = HashSet::new();
+        let mut workspaces: Vec<PathBuf> = Vec::new();
+        let mut seen_ws: HashSet<PathBuf> = HashSet::new();
+
+        for line in self.list_lines()? {
+            referenced.insert(line.name);
+            let p = PathBuf::from(&line.path);
+            match fs::symlink_metadata(&p) {
+                Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {
+                    if seen_ws.insert(p.clone()) {
+                        workspaces.push(p);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("stat line workspace {}", p.display()));
+                }
+            }
+        }
+
+        let lines_root = self.project_dir.join("lines");
+        match fs::symlink_metadata(&lines_root) {
+            Ok(lmeta) if lmeta.file_type().is_symlink() => {
+                bail!(
+                    "lines root {} is a symlink; refusing cache reference discovery",
+                    lines_root.display()
+                );
+            }
+            Ok(lmeta) if lmeta.is_dir() => {
+                let entries = fs::read_dir(&lines_root)
+                    .with_context(|| format!("read lines root {}", lines_root.display()))?;
+                for e in entries {
+                    let e = e.with_context(|| {
+                        format!("read entry in lines root {}", lines_root.display())
+                    })?;
+                    let p = e.path();
+                    match fs::symlink_metadata(&p) {
+                        Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {
+                            referenced.insert(e.file_name().to_string_lossy().to_string());
+                            if seen_ws.insert(p.clone()) {
+                                workspaces.push(p);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            return Err(err)
+                                .with_context(|| format!("stat line dir {}", p.display()));
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("stat lines root {}", lines_root.display()));
+            }
+        }
+
+        let Some(canon_caches) = self.validated_caches_root() else {
+            return Ok(referenced);
+        };
+        let raw_caches = self.project_dir.join("caches");
+        let project_cfg = RepoConfig::load(&self.project_dir).unwrap_or_default();
+
+        for ws in workspaces {
+            let ws_cfg = RepoConfig::load(&ws).unwrap_or_default();
+            for decl in ws_cfg.caches.values().chain(project_cfg.caches.values()) {
+                let candidate = ws.join(&decl.path);
+                record_symlink_cache_scope(&candidate, &raw_caches, &canon_caches, &mut referenced)?;
+            }
+            scan_workspace_cache_symlinks(&ws, &raw_caches, &canon_caches, &mut referenced)?;
+        }
+
+        Ok(referenced)
     }
 
     /// Collect the stacked tracked file map (`main` first, then upper layers) for `layer_heads`.
@@ -3857,4 +3989,98 @@ fn normalize_pin_glob(raw: &str) -> String {
 
 pub fn short_oid(s: &str) -> String {
     s.chars().take(10).collect()
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn record_symlink_cache_scope(
+    link_path: &Path,
+    raw_caches: &Path,
+    canon_caches: &Path,
+    out: &mut HashSet<String>,
+) -> Result<()> {
+    let meta = match fs::symlink_metadata(link_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("stat {}", link_path.display())),
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let raw_target = match fs::read_link(link_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("read_link {}", link_path.display())),
+    };
+    let resolved = if raw_target.is_absolute() {
+        raw_target
+    } else {
+        link_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(raw_target)
+    };
+    let lexical = normalize_lexical_path(&resolved);
+    let canon = fs::canonicalize(&resolved).ok();
+
+    let extract_scope = |p: &Path, base: &Path| -> Option<String> {
+        let rel = p.strip_prefix(base).ok()?;
+        match rel.components().next() {
+            Some(std::path::Component::Normal(seg)) => Some(seg.to_string_lossy().to_string()),
+            _ => None,
+        }
+    };
+
+    if let Some(scope) = extract_scope(&lexical, raw_caches)
+        .or_else(|| extract_scope(&lexical, canon_caches))
+        .or_else(|| canon.as_deref().and_then(|c| extract_scope(c, canon_caches)))
+    {
+        out.insert(scope);
+    }
+    Ok(())
+}
+
+fn scan_workspace_cache_symlinks(
+    dir: &Path,
+    raw_caches: &Path,
+    canon_caches: &Path,
+    out: &mut HashSet<String>,
+) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("scan workspace {}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read entry in {}", dir.display()))?;
+        let fname = entry.file_name();
+        if fname.to_string_lossy() == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+        };
+        if meta.file_type().is_symlink() {
+            record_symlink_cache_scope(&path, raw_caches, canon_caches, out)?;
+        } else if meta.is_dir() {
+            scan_workspace_cache_symlinks(&path, raw_caches, canon_caches, out)?;
+        }
+    }
+    Ok(())
 }

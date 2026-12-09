@@ -1752,4 +1752,371 @@ cat "$src" >> "$out"
         let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&work);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn action_cache_pgo_profile_use_caches_normalizes_path_and_invalidates() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tmp_dir("pgo-action-cache");
+        let work = tmp_dir("pgo-action-work");
+        let repo = Repo::init(&home, "pgoproj").unwrap();
+
+        let bin_dir = work.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_clang = bin_dir.join("clang");
+        let spy_log = work.join("spy.log");
+
+        // Fake clang that checks `-E` never sees `-fprofile-*`, writes `.d` on `-E`,
+        // and embeds the profile file's content into `.o` on `-c`.
+        let script = format!(
+            "#!/bin/sh\n\
+             echo \"$*\" >> \"{}\"\n\
+             mode=\"\"\n\
+             out=\"\"\n\
+             mf=\"\"\n\
+             prof=\"\"\n\
+             src=\"\"\n\
+             prev=\"\"\n\
+             for a in \"$@\"; do\n\
+               if [ \"$a\" = \"--version\" ]; then echo \"clang version 23.0.0-pgo-test\"; exit 0; fi\n\
+               if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; prev=\"\"; continue; fi\n\
+               if [ \"$prev\" = \"-MF\" ]; then mf=\"$a\"; prev=\"\"; continue; fi\n\
+               if [ \"$prev\" = \"-MQ\" ] || [ \"$prev\" = \"-MT\" ]; then prev=\"\"; continue; fi\n\
+               case \"$a\" in\n\
+                 -E) mode=E ;;\n\
+                 -c) mode=C ;;\n\
+                 -o|-MF|-MQ|-MT) prev=\"$a\" ;;\n\
+                 -fprofile-use=*|-fprofile-instr-use=*|-fprofile-sample-use=*)\n\
+                   prof=\"${{a#*=}}\"\n\
+                   if [ \"$mode\" = \"E\" ]; then echo \"unexpected profile flag in -E\" >&2; exit 9; fi\n\
+                   ;;\n\
+                 -*) ;;\n\
+                 *) src=\"$a\" ;;\n\
+               esac\n\
+             done\n\
+             if [ \"$mode\" = \"E\" ]; then\n\
+               if [ -n \"$mf\" ]; then printf 'out.o: %s\\n' \"$src\" > \"$mf\"; fi\n\
+               cat \"$src\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$mode\" = \"C\" ]; then\n\
+               prof_data=\"\"\n\
+               if [ -n \"$prof\" ] && [ -f \"$prof\" ]; then prof_data=$(cat \"$prof\"); fi\n\
+               printf 'OBJ:%s:%s' \"$(cat \"$src\")\" \"$prof_data\" > \"$out\"\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            spy_log.display()
+        );
+        fs::write(&fake_clang, script).unwrap();
+        let mut perms = fs::metadata(&fake_clang).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_clang, perms).unwrap();
+
+        let src = work.join("unit.cc");
+        write_file_all(&src, b"int f() { return 42; }\n");
+        let prof_a = work.join("pgo-a/chrome.profdata");
+        let prof_b = work.join("pgo-b/nested/other.profdata");
+        write_file_all(&prof_a, b"PROFDATA-V1");
+        write_file_all(&prof_b, b"PROFDATA-V1");
+        let out = work.join("unit.o");
+        let dep = work.join("unit.d");
+
+        let make_args = |flag: String| -> Vec<String> {
+            vec![
+                fake_clang.to_string_lossy().to_string(),
+                flag,
+                "-MMD".into(),
+                "-MF".into(),
+                dep.to_string_lossy().to_string(),
+                "-c".into(),
+                src.to_string_lossy().to_string(),
+                "-o".into(),
+                out.to_string_lossy().to_string(),
+            ]
+        };
+
+        // 1. First compile with -fprofile-use=<prof_a>: Miss -> caches .o + DirectManifest
+        let args_a = make_args(format!("-fprofile-use={}", prof_a.display()));
+        let r1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_a).unwrap();
+        assert!(matches!(r1, ActionExecOutcome::Miss { exit_code: 0, .. }), "got {r1:?}");
+        let obj_v1 = fs::read(&out).unwrap();
+        assert!(String::from_utf8_lossy(&obj_v1).contains("PROFDATA-V1"));
+
+        // 2. Repeat with same -fprofile-use=<prof_a>: Direct Mode Hit (zero -E / -c)
+        let _ = fs::remove_file(&spy_log);
+        let _ = fs::remove_file(&out);
+        let r2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_a).unwrap();
+        assert!(matches!(r2, ActionExecOutcome::Hit { .. }), "got {r2:?}");
+        assert_eq!(fs::read(&out).unwrap(), obj_v1);
+        assert_eq!(ActionCache::stats(&repo.db).unwrap().direct_hits, 1);
+
+        // 3. Different path `prof_b` with IDENTICAL content -> normalized by BLAKE3 -> Hit!
+        let _ = fs::remove_file(&out);
+        let args_b = make_args(format!("-fprofile-use={}", prof_b.display()));
+        let r3 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_b).unwrap();
+        assert!(
+            matches!(r3, ActionExecOutcome::Hit { .. }),
+            "identical profdata at another path must hit cache, got {r3:?}"
+        );
+        assert_eq!(fs::read(&out).unwrap(), obj_v1);
+
+        // 3b. With `-grecord-command-line`, identical profdata at a DIFFERENT path must NOT share
+        //     a cache key because Clang embeds the raw flag spelling into `DICompileUnit.flags`.
+        let mut rec_a = make_args(format!("-fprofile-use={}", prof_a.display()));
+        rec_a.insert(1, "-grecord-command-line".into());
+        let mut rec_b = make_args(format!("-fprofile-use={}", prof_b.display()));
+        rec_b.insert(1, "-grecord-command-line".into());
+        let rr1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &rec_a).unwrap();
+        assert!(matches!(rr1, ActionExecOutcome::Miss { exit_code: 0, .. }));
+        let rr2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &rec_a).unwrap();
+        assert!(matches!(rr2, ActionExecOutcome::Hit { .. }));
+        let rr3 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &rec_b).unwrap();
+        assert!(
+            matches!(rr3, ActionExecOutcome::Miss { exit_code: 0, .. }),
+            "-grecord-command-line with different profile path must miss, got {rr3:?}"
+        );
+
+        // `-frecord-gcc-switches` (even paired with `-gno-record-command-line`) must also
+        // preserve profile path spelling.
+        let mut frec_a = make_args(format!("-fprofile-use={}", prof_a.display()));
+        frec_a.insert(1, "-frecord-gcc-switches".into());
+        frec_a.insert(2, "-gno-record-command-line".into());
+        let mut frec_b = make_args(format!("-fprofile-use={}", prof_b.display()));
+        frec_b.insert(1, "-frecord-gcc-switches".into());
+        frec_b.insert(2, "-gno-record-command-line".into());
+        let fr1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &frec_a).unwrap();
+        assert!(matches!(fr1, ActionExecOutcome::Miss { exit_code: 0, .. }));
+        let fr2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &frec_b).unwrap();
+        assert!(
+            matches!(fr2, ActionExecOutcome::Miss { exit_code: 0, .. }),
+            "-frecord-gcc-switches with different profile path must miss, got {fr2:?}"
+        );
+
+        // 4. Edit `prof_a` content (even inside 1s racy window) -> MUST Miss & recompile!
+        write_file_all(&prof_a, b"PROFDATA-V2");
+        let r4 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_a).unwrap();
+        assert!(
+            matches!(r4, ActionExecOutcome::Miss { exit_code: 0, .. }),
+            "edited profdata must invalidate cache, got {r4:?}"
+        );
+        let obj_v2 = fs::read(&out).unwrap();
+        assert!(String::from_utf8_lossy(&obj_v2).contains("PROFDATA-V2"));
+        assert_ne!(obj_v1, obj_v2);
+
+        // 4b. Aged profile memo (`profile_digests.json`) + preserved-mtime equal-length in-place
+        //     overwrite: wait past the 1s racy window so the disk memo is populated, then overwrite
+        //     in-place with same byte length and restore the old mtime; ctime change MUST invalidate!
+        let prof_aged = work.join("pgo-aged/aged.profdata");
+        write_file_all(&prof_aged, b"AGED-PROF-1");
+        let old_mtime = fs::metadata(&prof_aged).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let args_aged = make_args(format!("-fprofile-use={}", prof_aged.display()));
+        let ra1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_aged).unwrap();
+        assert!(matches!(ra1, ActionExecOutcome::Miss { exit_code: 0, .. }));
+        assert!(
+            repo.db.path().with_file_name("profile_digests.json").is_file(),
+            "aged profdata must populate profile_digests.json memo"
+        );
+        let ra2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_aged).unwrap();
+        assert!(matches!(ra2, ActionExecOutcome::Hit { .. }));
+        // Equal-length in-place overwrite preserving dev/ino/size/mtime (kernel updates ctime).
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().write(true).open(&prof_aged).unwrap();
+            f.write_all(b"AGED-PROF-9").unwrap();
+            f.sync_all().unwrap();
+            f.set_modified(old_mtime).unwrap();
+        }
+        let ra3 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_aged).unwrap();
+        assert!(
+            matches!(ra3, ActionExecOutcome::Miss { exit_code: 0, .. }),
+            "equal-length in-place profdata edit with restored mtime must invalidate via ctime, got {ra3:?}"
+        );
+        assert!(String::from_utf8_lossy(&fs::read(&out).unwrap()).contains("AGED-PROF-9"));
+
+        // 5. `-fprofile-instr-use=` and `-fprofile-sample-use=` are also cacheable
+        let args_instr = make_args(format!("-fprofile-instr-use={}", prof_a.display()));
+        let ri1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_instr).unwrap();
+        assert!(matches!(ri1, ActionExecOutcome::Miss { exit_code: 0, .. }));
+        let ri2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_instr).unwrap();
+        assert!(matches!(ri2, ActionExecOutcome::Hit { .. }));
+
+        let args_sample = make_args(format!("-fprofile-sample-use={}", prof_a.display()));
+        let rs1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_sample).unwrap();
+        assert!(matches!(rs1, ActionExecOutcome::Miss { exit_code: 0, .. }));
+        let rs2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_sample).unwrap();
+        assert!(matches!(rs2, ActionExecOutcome::Hit { .. }));
+
+        // 6. Non-cacheable profile flags MUST stay Passthrough:
+        //    - directory (GCC .gcda dir)
+        //    - missing file
+        //    - bare `-fprofile-use`
+        //    - `-fprofile-generate`, `-fprofile-instr-generate`, `-fprofile-arcs`
+        let gcda_dir = work.join("gcda-dir");
+        fs::create_dir_all(&gcda_dir).unwrap();
+        for pt_flag in [
+            format!("-fprofile-use={}", gcda_dir.display()),
+            format!("-fprofile-use={}", work.join("missing.profdata").display()),
+            "-fprofile-use".to_string(),
+            "-fprofile-generate".to_string(),
+            "-fprofile-instr-generate".to_string(),
+            "-fprofile-arcs".to_string(),
+        ] {
+            let pt_args = make_args(pt_flag.clone());
+            let r_pt = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &pt_args).unwrap();
+            assert!(
+                matches!(r_pt, ActionExecOutcome::Passthrough { .. }),
+                "flag '{pt_flag}' must passthrough, got {r_pt:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn line_delete_and_gc_clean_orphaned_cache_dirs() {
+        let home = tmp_dir("orphan-cache-gc");
+        let repo = Repo::init(&home, "gcproj").unwrap();
+
+        // Create an ephemeral line with a materialized cache dir, then delete the line.
+        repo.line_new("ephemeral", None, None).unwrap();
+        let eph_cache = repo.project_dir.join("caches/ephemeral/target");
+        write_file_all(&eph_cache.join("artifact.bin"), b"1234567890");
+        assert!(repo.project_dir.join("caches/ephemeral").is_dir());
+
+        repo.line_delete("ephemeral", false).unwrap();
+        assert!(
+            !repo.project_dir.join("caches/ephemeral").exists(),
+            "line_delete must remove caches/<line> immediately"
+        );
+
+        // Keep one active line + create orphaned dirs: stale closed line, crashed run, active run,
+        // live _unpacked tree, and stale _unpacked/.tmp-* staging dir.
+        repo.line_new("keep-me", None, None).unwrap();
+        write_file_all(
+            &repo.project_dir.join("caches/keep-me/target/live.o"),
+            b"live",
+        );
+        write_file_all(
+            &repo.project_dir.join("caches/stale-closed/target/old.o"),
+            b"old-closed-bytes",
+        );
+        write_file_all(
+            &repo.project_dir.join("caches/run-crashed/target/crash.o"),
+            b"crashed-run-bytes",
+        );
+        fs::create_dir_all(repo.project_dir.join("runs/run-active")).unwrap();
+        write_file_all(
+            &repo.project_dir.join("caches/run-active/target/active.o"),
+            b"active-run-bytes",
+        );
+        write_file_all(
+            &repo.project_dir.join("caches/_unpacked/deadbeef/file.o"),
+            b"unpacked-live",
+        );
+        write_file_all(
+            &repo.project_dir.join("caches/_unpacked/.tmp-abandoned/file.o"),
+            b"tmp-abandoned",
+        );
+
+        // With a large grace window, freshly created orphans are preserved.
+        let rep_grace =
+            CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::from_secs(3600))
+                .unwrap();
+        assert_eq!(rep_grace.removed_dirs, 0);
+        assert!(repo.project_dir.join("caches/stale-closed").is_dir());
+        assert!(repo.project_dir.join("caches/run-crashed").is_dir());
+
+        // With Duration::ZERO, orphaned dirs are swept while active ones AND _unpacked/.tmp-*
+        // staging dirs survive (staging dirs have no shared GC lease).
+        let rep =
+            CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
+        assert_eq!(rep.removed_dirs, 2);
+        assert!(rep.freed_bytes > 0);
+        assert!(!repo.project_dir.join("caches/stale-closed").exists());
+        assert!(!repo.project_dir.join("caches/run-crashed").exists());
+        assert!(repo.project_dir.join("caches/_unpacked/.tmp-abandoned/file.o").is_file());
+        assert!(repo.project_dir.join("caches/keep-me/target/live.o").is_file());
+        assert!(repo.project_dir.join("caches/run-active/target/active.o").is_file());
+        assert!(repo.project_dir.join("caches/_unpacked/deadbeef/file.o").is_file());
+
+        // Fork reference safety: if `child-fork` was forked from `parent-src` and still holds a
+        // deeply nested (depth > 4, inside a real `target/` dir, undeclared in layr.toml) symlink
+        // into `caches/parent-src/target`, deleting `parent-src` AND running GC must keep
+        // `caches/parent-src` intact until `child-fork` is also deleted.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let parent = repo.line_new("parent-src", None, None).unwrap();
+            let parent_cache = repo.project_dir.join("caches/parent-src/target");
+            write_file_all(&parent_cache.join("shared.o"), b"shared-artifact");
+            let deep_dir = Path::new(&parent.path).join("target/a/b/c/d/e");
+            fs::create_dir_all(&deep_dir).unwrap();
+            symlink(&parent_cache, deep_dir.join("nested-cache")).unwrap();
+
+            let _child = repo.line_fork("parent-src", "child-fork").unwrap();
+            repo.line_delete("parent-src", true).unwrap();
+            assert!(
+                parent_cache.join("shared.o").is_file(),
+                "closing parent-src must NOT delete caches/parent-src while child-fork symlinks into it"
+            );
+            let rep_ref =
+                CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
+            assert_eq!(rep_ref.removed_dirs, 0);
+            assert!(parent_cache.join("shared.o").is_file());
+
+            // Once child-fork is also closed, GC cleans up the now-unreferenced caches/parent-src.
+            repo.line_delete("child-fork", true).unwrap();
+            let rep_after =
+                CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
+            assert_eq!(rep_after.removed_dirs, 1);
+            assert!(!repo.project_dir.join("caches/parent-src").exists());
+
+            // Discovery failure must fail closed: if `lines/` cannot be read, GC returns Err and
+            // does not delete any cache directory.
+            use std::os::unix::fs::PermissionsExt;
+            let unref_cache = repo.project_dir.join("caches/should-survive-on-err/a.o");
+            write_file_all(&unref_cache, b"keep-on-discovery-error");
+            let lines_dir = repo.project_dir.join("lines");
+            let orig_mode = fs::metadata(&lines_dir).unwrap().permissions().mode();
+            fs::set_permissions(&lines_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let gc_err = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO);
+            fs::set_permissions(&lines_dir, fs::Permissions::from_mode(orig_mode)).unwrap();
+            assert!(gc_err.is_err(), "unreadable lines/ must fail closed, got {gc_err:?}");
+            assert!(unref_cache.is_file());
+            let rep_recover =
+                CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
+            assert_eq!(rep_recover.removed_dirs, 1);
+        }
+
+        // Symlinked `caches` root containment: must NEVER delete directories outside project_dir.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let home_esc = tmp_dir("orphan-cache-escape");
+            let outside = tmp_dir("orphan-cache-outside");
+            let repo_esc = Repo::init(&home_esc, "escproj").unwrap();
+            write_file_all(&outside.join("victim/precious.txt"), b"do-not-delete");
+            write_file_all(&outside.join("ephemeral/precious.txt"), b"do-not-delete");
+            fs::remove_dir_all(repo_esc.project_dir.join("caches")).unwrap();
+            symlink(&outside, repo_esc.project_dir.join("caches")).unwrap();
+
+            repo_esc.line_new("ephemeral", None, None).unwrap();
+            repo_esc.line_delete("ephemeral", false).unwrap();
+            let rep_esc =
+                CacheManager::clean_orphaned_cache_dirs(&repo_esc, std::time::Duration::ZERO)
+                    .unwrap();
+            assert_eq!(rep_esc.removed_dirs, 0);
+            assert!(outside.join("victim/precious.txt").is_file());
+            assert!(outside.join("ephemeral/precious.txt").is_file());
+
+            let _ = fs::remove_dir_all(&home_esc);
+            let _ = fs::remove_dir_all(&outside);
+        }
+
+        let _ = fs::remove_dir_all(&home);
+    }
 }

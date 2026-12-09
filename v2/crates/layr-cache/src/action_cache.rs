@@ -32,7 +32,9 @@ use std::time::UNIX_EPOCH;
 const ARTIFACT_MAGIC: &[u8; 4] = b"LCC2";
 const STATS_FILE_NAME: &str = "action_cache_stats.json";
 const COMPILER_DIGESTS_FILE_NAME: &str = "compiler_digests.json";
+const PROFILE_DIGESTS_FILE_NAME: &str = "profile_digests.json";
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static PROFILE_DIGESTS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// Outcome of a remote peer action-cache lookup.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,7 +256,7 @@ impl ActionCache {
         let compiler = &args[0];
         let compiler_args = &args[1..];
 
-        let Some(parsed) = parse_cacheable_compile(compiler, compiler_args, &ctx.cwd) else {
+        let Some(parsed) = parse_cacheable_compile(db, compiler, compiler_args, &ctx.cwd) else {
             let _ = bump_counter(db, CounterKind::Passthrough);
             return Ok(ActionLookupOutcome::Passthrough);
         };
@@ -589,11 +591,47 @@ fn flag_takes_separate_arg(flag: &str) -> bool {
     )
 }
 
-fn parse_cacheable_compile(compiler: &str, args: &[String], cwd: &Path) -> Option<ParsedCompile> {
+fn profile_use_flag_prefix(flag: &str) -> Option<(&'static str, &str)> {
+    for prefix in [
+        "-fprofile-use=",
+        "-fprofile-instr-use=",
+        "-fprofile-sample-use=",
+    ] {
+        if let Some(rest) = flag.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                return Some((prefix, rest));
+            }
+        }
+    }
+    None
+}
+
+fn records_command_line(args: &[String]) -> bool {
+    let mut g_record = false;
+    let mut f_record = false;
+    for a in args {
+        match a.as_str() {
+            "-grecord-command-line" | "-grecord-gcc-switches" => g_record = true,
+            "-gno-record-command-line" | "-gno-record-gcc-switches" => g_record = false,
+            "-frecord-command-line" | "-frecord-gcc-switches" => f_record = true,
+            "-fno-record-command-line" | "-fno-record-gcc-switches" => f_record = false,
+            _ => {}
+        }
+    }
+    g_record || f_record
+}
+
+fn parse_cacheable_compile(
+    db: &ProjectDb,
+    compiler: &str,
+    args: &[String],
+    cwd: &Path,
+) -> Option<ParsedCompile> {
     if !is_supported_cc_binary(compiler) {
         return None;
     }
 
+    let preserve_profile_spelling = records_command_line(args);
     let mut has_c = false;
     let mut output_file: Option<PathBuf> = None;
     let mut output_spelling: Option<String> = None;
@@ -608,6 +646,23 @@ fn parse_cacheable_compile(compiler: &str, args: &[String], cwd: &Path) -> Optio
     let mut i = 0usize;
     while i < args.len() {
         let a = &args[i];
+        // Read-only PGO profile inputs (`-fprofile-use=<file>`, `-fprofile-instr-use=<file>`,
+        // `-fprofile-sample-use=<file>`): hash the profile file contents into `canonical_args`
+        // (normalized by BLAKE3 digest unless `-grecord-command-line` / `-grecord-gcc-switches`
+        // embeds the raw flag spelling in debug info) and omit from `-E` preprocessing. Missing
+        // files, directories (e.g. GCC `.gcda` dirs), and all generating/other `-fprofile-*`
+        // flags remain passthrough.
+        if let Some((prefix, raw_path)) = profile_use_flag_prefix(a) {
+            let abs = resolve_under(cwd, Path::new(raw_path));
+            let digest = profile_input_digest(db, &abs)?;
+            if preserve_profile_spelling {
+                canonical_args.push(format!("{prefix}{raw_path}#blake3:{digest}"));
+            } else {
+                canonical_args.push(format!("{prefix}blake3:{digest}"));
+            }
+            i += 1;
+            continue;
+        }
         // Non-cacheable flags -> passthrough
         if matches!(
             a.as_str(),
@@ -1284,6 +1339,129 @@ struct CachedCompilerDigest {
     version_output: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedProfileDigest {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    #[serde(default)]
+    ctime_secs: i64,
+    #[serde(default)]
+    ctime_nanos: i64,
+    blake3: String,
+}
+
+/// Racy-safe BLAKE3 digest for large read-only PGO profile files (`.profdata`, `.afdo`, etc.).
+/// Uses a two-tier memo on Unix: process-local memory cache (instant in `cc.sock` daemon mode)
+/// and `profile_digests.json` alongside `meta.sqlite` (avoids re-hashing 300+ MiB `.profdata`
+/// across daemonless `layr-cc` invocations). Keys include kernel `ctime` (`ctime_secs`,
+/// `ctime_nanos`) in addition to `(dev, ino, size, mtime)` so even equal-length in-place
+/// edits with a restored mtime invalidate immediately, and always re-hashes inside the 1-second
+/// racy window for both `mtime` and `ctime`. On non-Unix platforms without reliable `ctime`,
+/// always re-hashes conservatively. Returns `None` for non-files (e.g. directories).
+fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
+    static MEM_CACHE: OnceLock<
+        std::sync::RwLock<std::collections::HashMap<PathBuf, (FileStatKey, String)>>,
+    > = OnceLock::new();
+
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let meta = fs::metadata(&canon).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let stat_key = file_stat_key(&meta);
+    let now = now_unix();
+    #[cfg(unix)]
+    let safe_to_cache = stat_key.mtime_secs > 0
+        && stat_key.mtime_secs.saturating_add(1) < now
+        && stat_key.ctime_secs > 0
+        && stat_key.ctime_secs.saturating_add(1) < now;
+    #[cfg(not(unix))]
+    let safe_to_cache = false;
+
+    let mem = MEM_CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    if safe_to_cache {
+        if let Ok(guard) = mem.read() {
+            if let Some((cached_key, cached_hex)) = guard.get(&canon) {
+                if *cached_key == stat_key {
+                    return Some(cached_hex.clone());
+                }
+            }
+        }
+    }
+
+    let cache_path = db.path().with_file_name(PROFILE_DIGESTS_FILE_NAME);
+    let path_key = canon.to_string_lossy().to_string();
+    if safe_to_cache {
+        let map: BTreeMap<String, CachedProfileDigest> = fs::read_to_string(&cache_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if let Some(entry) = map.get(&path_key) {
+            if entry.dev == stat_key.dev
+                && entry.ino == stat_key.ino
+                && entry.size == stat_key.size
+                && entry.mtime_secs == stat_key.mtime_secs
+                && entry.mtime_nanos == stat_key.mtime_nanos
+                && entry.ctime_secs == stat_key.ctime_secs
+                && entry.ctime_nanos == stat_key.ctime_nanos
+            {
+                if let Ok(mut guard) = mem.write() {
+                    if guard.len() >= 1024 {
+                        guard.clear();
+                    }
+                    guard.insert(canon, (stat_key, entry.blake3.clone()));
+                }
+                return Some(entry.blake3.clone());
+            }
+        }
+    }
+
+    let digest = hash_file_blake3(&canon).ok()?;
+    if safe_to_cache {
+        if let Ok(mut guard) = mem.write() {
+            if guard.len() >= 1024 {
+                guard.clear();
+            }
+            guard.insert(canon, (stat_key.clone(), digest.clone()));
+        }
+        let lock = PROFILE_DIGESTS_LOCK.get_or_init(|| Mutex::new(()));
+        if let Ok(_guard) = lock.lock() {
+            let mut map: BTreeMap<String, CachedProfileDigest> = fs::read_to_string(&cache_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            map.insert(
+                path_key,
+                CachedProfileDigest {
+                    dev: stat_key.dev,
+                    ino: stat_key.ino,
+                    size: stat_key.size,
+                    mtime_secs: stat_key.mtime_secs,
+                    mtime_nanos: stat_key.mtime_nanos,
+                    ctime_secs: stat_key.ctime_secs,
+                    ctime_nanos: stat_key.ctime_nanos,
+                    blake3: digest.clone(),
+                },
+            );
+            if let Ok(bytes) = serde_json::to_vec(&map) {
+                let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp = cache_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+                if fs::write(&tmp, bytes).is_ok() {
+                    if fs::rename(&tmp, &cache_path).is_err() {
+                        let _ = fs::remove_file(&tmp);
+                    }
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+    Some(digest)
+}
+
 fn is_native_executable_binary(path: &Path) -> bool {
     use std::io::Read;
     let Ok(mut f) = fs::File::open(path) else {
@@ -1328,6 +1506,8 @@ struct FileStatKey {
     size: u64,
     mtime_secs: i64,
     mtime_nanos: u32,
+    ctime_secs: i64,
+    ctime_nanos: i64,
 }
 
 fn file_stat_key(meta: &fs::Metadata) -> FileStatKey {
@@ -1338,18 +1518,20 @@ fn file_stat_key(meta: &fs::Metadata) -> FileStatKey {
         .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
         .unwrap_or((0, 0));
     #[cfg(unix)]
-    let (dev, ino) = {
+    let (dev, ino, ctime_secs, ctime_nanos) = {
         use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
     };
     #[cfg(not(unix))]
-    let (dev, ino) = (0u64, 0u64);
+    let (dev, ino, ctime_secs, ctime_nanos) = (0u64, 0u64, 0i64, 0i64);
     FileStatKey {
         dev,
         ino,
         size: meta.len(),
         mtime_secs,
         mtime_nanos,
+        ctime_secs,
+        ctime_nanos,
     }
 }
 

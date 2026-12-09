@@ -1219,20 +1219,31 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
         return Ok(());
     }
 
-    if let Some(gb) = max_cache_gb {
-        for proj in Repo::list_projects(&ctx.home)? {
-            if let Ok(repo) = Repo::open(&ctx.home, &proj) {
+    let grace = Duration::from_secs(grace_secs);
+    for proj in Repo::list_projects(&ctx.home)? {
+        if let Ok(repo) = Repo::open(&ctx.home, &proj) {
+            if let Some(gb) = max_cache_gb {
                 let rep = CacheManager::evict_lru(&repo, 3usize, gb * 1024 * 1024 * 1024)?;
+                if !ctx.json {
+                    println!(
+                        "Cache LRU [{proj}]: evicted {} entries, freed {:.2} MiB",
+                        rep.evicted_cache_entries,
+                        rep.freed_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                }
+            }
+            let orphan = CacheManager::clean_orphaned_cache_dirs(&repo, grace)?;
+            if !ctx.json && orphan.removed_dirs > 0 {
                 println!(
-                    "Cache LRU [{proj}]: evicted {} entries, freed {:.2} MiB",
-                    rep.evicted_cache_entries,
-                    rep.freed_bytes as f64 / (1024.0 * 1024.0)
+                    "Orphaned cache dirs [{proj}]: removed {} dirs, freed {:.2} MiB",
+                    orphan.removed_dirs,
+                    orphan.freed_bytes as f64 / (1024.0 * 1024.0)
                 );
             }
         }
     }
 
-    let rep = Repo::gc_all_projects(&ctx.home, Duration::from_secs(grace_secs))?;
+    let rep = Repo::gc_all_projects(&ctx.home, grace)?;
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&rep)?);
     } else {
