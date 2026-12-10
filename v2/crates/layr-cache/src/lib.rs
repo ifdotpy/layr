@@ -1305,6 +1305,122 @@ cat "$src" >> "$out"
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn cargo_sweep_prunes_incremental_sessions_working_dirs_locks_and_stale_crate_hashes() {
+        let dir = tmp_dir("cargo-sweep-incremental");
+        let target = dir.join("target");
+        fs::create_dir_all(&target).unwrap();
+
+        let now = std::time::SystemTime::now();
+        let baseline_secs = now
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(8 * 86_400);
+        let baseline_time = UNIX_EPOCH + Duration::from_secs(baseline_secs);
+        let ten_days_ago = now - Duration::from_secs(10 * 86_400);
+        let two_hours_ago = now - Duration::from_secs(2 * 3600);
+
+        CacheOriginMeta {
+            origin_root: Some("/old/ci/warm".to_string()),
+            adapter: "cargo".to_string(),
+            baseline_mtime: baseline_secs as i64,
+            lockfile_hash: None,
+        }
+        .save(&target)
+        .unwrap();
+
+        // Profile dir requires `.fingerprint` to be recognized by `find_cargo_profile_dirs`.
+        let fp_live = target.join("debug/.fingerprint/my_crate-1111111111111111/lib-my_crate.json");
+        write_file_all(&fp_live, b"{}");
+
+        // 1. Live crate dir with 2 finalized sessions + 1 aborted `-working` dir + locks.
+        let crate_live = target.join("debug/incremental/my_crate-2abcde1234567");
+        let sess_old = crate_live.join("s-1700000001-oldhash-aaaa");
+        let sess_new = crate_live.join("s-1700000002-newhash-bbbb");
+        let sess_working = crate_live.join("s-1700000003-workhash-working");
+        write_file_all(&sess_old.join("dep-graph.bin"), b"old-dep-graph-bytes");
+        write_file_all(&sess_new.join("dep-graph.bin"), b"new-dep-graph-bytes");
+        write_file_all(&sess_working.join("dep-graph.bin"), b"aborted-working");
+        let lock_old = crate_live.join("s-1700000001-oldhash.lock");
+        let lock_new_short = crate_live.join("s-1700000002-newhash.lock");
+        let lock_new_full = crate_live.join("s-1700000002-newhash-bbbb.lock");
+        let lock_orphan = crate_live.join("s-1600000000-orphan.lock");
+        write_file_all(&lock_old, b"");
+        write_file_all(&lock_new_short, b"");
+        write_file_all(&lock_new_full, b"");
+        write_file_all(&lock_orphan, b"");
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .open(sess_old.join("dep-graph.bin"))
+            .unwrap()
+            .set_modified(two_hours_ago);
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .open(sess_new.join("dep-graph.bin"))
+            .unwrap()
+            .set_modified(now);
+
+        // 2. Sibling crate hash within 7 days (e.g. test target) -> kept.
+        let crate_sibling = target.join("debug/incremental/my_crate-3bcdef2345678");
+        let sib_sess = crate_sibling.join("s-1700000001-sibhash");
+        write_file_all(&sib_sess.join("dep-graph.bin"), b"sibling-session");
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .open(sib_sess.join("dep-graph.bin"))
+            .unwrap()
+            .set_modified(two_hours_ago);
+
+        // 3. Sibling crate hash pinned at origin_baseline (older than 7d, cached hit) -> kept.
+        let crate_baseline = target.join("debug/incremental/my_crate-4cdef03456789");
+        let base_sess = crate_baseline.join("s-1700000000-basehash");
+        write_file_all(&base_sess.join("dep-graph.bin"), b"baseline-session");
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .open(base_sess.join("dep-graph.bin"))
+            .unwrap()
+            .set_modified(baseline_time);
+        let _ = fs::File::open(&base_sess).and_then(|f| f.set_modified(baseline_time));
+
+        // 4. Stale crate hash older than 7 days and not at origin_baseline -> evicted.
+        let crate_stale = target.join("debug/incremental/my_crate-5def01456789a");
+        let stale_sess = crate_stale.join("s-1600000000-stalehash");
+        write_file_all(&stale_sess.join("dep-graph.bin"), b"stale-session");
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .open(stale_sess.join("dep-graph.bin"))
+            .unwrap()
+            .set_modified(ten_days_ago);
+        let _ = fs::File::open(&stale_sess).and_then(|f| f.set_modified(ten_days_ago));
+
+        // 5. Orphaned crate dir with only a `-working` dir and stray lock -> removed completely.
+        let crate_aborted = target.join("debug/incremental/aborted_crate-6ef01256789ab");
+        write_file_all(
+            &crate_aborted.join("s-1700000004-crash-working/query-cache.bin"),
+            b"crash",
+        );
+        write_file_all(&crate_aborted.join("s-1700000004-crash.lock"), b"");
+
+        let sweep = CargoAdapter.sweep(&target).unwrap();
+        assert!(sweep.removed_files >= 5);
+        assert!(sweep.freed_bytes > 0);
+
+        assert!(sess_new.is_dir(), "newest finalized session must be kept");
+        assert!(!sess_old.exists(), "older finalized session must be removed");
+        assert!(!sess_working.exists(), "-working session dir must be removed");
+        assert!(lock_new_short.is_file(), "short lock for newest session must be kept");
+        assert!(lock_new_full.is_file(), "full lock for newest session must be kept");
+        assert!(!lock_old.exists(), "old session lock must be removed");
+        assert!(!lock_orphan.exists(), "orphan lock must be removed");
+
+        assert!(sib_sess.is_dir(), "live sibling crate hash dir must be kept");
+        assert!(base_sess.is_dir(), "origin_baseline sibling crate hash dir must be kept");
+        assert!(!crate_stale.exists(), "10-day-old stale crate hash dir must be evicted");
+        assert!(!crate_aborted.exists(), "empty aborted crate dir must be removed");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn direct_mode_skips_preprocessor_on_repeat_hit_and_invalidates_on_header_edit() {

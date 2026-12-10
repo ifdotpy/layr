@@ -674,7 +674,186 @@ fn sweep_cargo_profile_dir(
             }
         }
     }
+
+    sweep_cargo_incremental_dir(profile_dir, origin_baseline, report)?;
     Ok(())
+}
+
+struct IncrementalCrateDir {
+    dir_path: PathBuf,
+    dir_name: String,
+    mtime: SystemTime,
+}
+
+/// Sweep `target/<profile>/incremental/`:
+/// - Remove interrupted `s-*-working` session directories unconditionally.
+/// - Keep only the single newest finalized `s-*` session directory (and its matching
+///   `.lock` file(s)) inside each `<crate>-<hash>/` directory; `rustc` otherwise retains
+///   previous sessions alongside the newest one, nearly doubling `incremental/`.
+/// - Remove orphaned `<crate>-<hash>/` directories left with no finalized sessions.
+/// - Evict stale `<crate>-<hash>/` directories per crate stem older than
+///   `CARGO_SWEEP_LIVE_WINDOW` relative to that crate's newest directory (preserving any
+///   sibling still at `origin_baseline` within 2s).
+fn sweep_cargo_incremental_dir(
+    profile_dir: &Path,
+    origin_baseline: Option<SystemTime>,
+    report: &mut SweepReport,
+) -> Result<()> {
+    let inc_root = profile_dir.join("incremental");
+    if !inc_root.is_dir() {
+        return Ok(());
+    }
+
+    let mut by_crate: BTreeMap<String, Vec<IncrementalCrateDir>> = BTreeMap::new();
+
+    for entry in fs::read_dir(&inc_root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let crate_dir = entry.path();
+        let dir_name = entry.file_name().to_string_lossy().to_string();
+
+        let mut sessions: Vec<(PathBuf, String, SystemTime)> = Vec::new();
+        let mut locks: Vec<(PathBuf, String, u64)> = Vec::new();
+        let mut has_other_entries = false;
+
+        for child in fs::read_dir(&crate_dir)? {
+            let child = child?;
+            let child_path = child.path();
+            let ft = child.file_type()?;
+            let cname = child.file_name().to_string_lossy().to_string();
+
+            if ft.is_dir() && cname.starts_with("s-") {
+                if cname.ends_with("-working") {
+                    let (files, bytes) = dir_disk_usage(&child_path);
+                    if fs::remove_dir_all(&child_path).is_ok() {
+                        report.removed_files += files.max(1);
+                        report.freed_bytes += bytes;
+                    }
+                    continue;
+                }
+                let mtime = max_dir_entry_mtime(&child_path);
+                sessions.push((child_path, cname, mtime));
+            } else if ft.is_file() && cname.ends_with(".lock") {
+                let len = child.metadata().map(|m| m.len()).unwrap_or(0);
+                locks.push((child_path, cname, len));
+            } else {
+                has_other_entries = true;
+            }
+        }
+
+        if sessions.is_empty() {
+            for (lock_path, _, len) in locks {
+                if fs::remove_file(&lock_path).is_ok() {
+                    report.removed_files += 1;
+                    report.freed_bytes += len;
+                }
+            }
+            if !has_other_entries {
+                let _ = fs::remove_dir(&crate_dir);
+            }
+            continue;
+        }
+
+        sessions.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+        let newest_name = sessions[0].1.clone();
+        let newest_mtime = sessions[0].2;
+
+        for (stale_path, _, _) in sessions.into_iter().skip(1) {
+            let (files, bytes) = dir_disk_usage(&stale_path);
+            if fs::remove_dir_all(&stale_path).is_ok() {
+                report.removed_files += files.max(1);
+                report.freed_bytes += bytes;
+            }
+        }
+
+        let mut keep_locks: HashSet<String> = HashSet::new();
+        keep_locks.insert(format!("{newest_name}.lock"));
+        if newest_name.matches('-').count() >= 3 {
+            if let Some((prefix, _)) = newest_name.rsplit_once('-') {
+                keep_locks.insert(format!("{prefix}.lock"));
+            }
+        }
+
+        for (lock_path, lock_name, len) in locks {
+            if !keep_locks.contains(&lock_name) && fs::remove_file(&lock_path).is_ok() {
+                report.removed_files += 1;
+                report.freed_bytes += len;
+            }
+        }
+
+        if let Some(crate_name) = split_rustc_incremental_crate(&dir_name) {
+            by_crate
+                .entry(crate_name.to_string())
+                .or_default()
+                .push(IncrementalCrateDir {
+                    dir_path: crate_dir,
+                    dir_name,
+                    mtime: newest_mtime,
+                });
+        }
+    }
+
+    for (_crate_name, mut dirs) in by_crate {
+        dirs.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| b.dir_name.cmp(&a.dir_name)));
+        let Some(newest) = dirs.first() else {
+            continue;
+        };
+        let group_cutoff = newest.mtime.checked_sub(CARGO_SWEEP_LIVE_WINDOW);
+        for (idx, dir) in dirs.into_iter().enumerate() {
+            let matches_origin_baseline = origin_baseline
+                .map(|base| {
+                    let delta = dir
+                        .mtime
+                        .duration_since(base)
+                        .or_else(|_| base.duration_since(dir.mtime))
+                        .unwrap_or(Duration::MAX);
+                    delta <= Duration::from_secs(2)
+                })
+                .unwrap_or(false);
+            let keep = idx == 0
+                || matches_origin_baseline
+                || group_cutoff
+                    .map(|cutoff| dir.mtime >= cutoff)
+                    .unwrap_or(true);
+            if !keep {
+                let (files, bytes) = dir_disk_usage(&dir.dir_path);
+                if fs::remove_dir_all(&dir.dir_path).is_ok() {
+                    report.removed_files += files.max(1);
+                    report.freed_bytes += bytes;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn max_dir_entry_mtime(dir: &Path) -> SystemTime {
+    let mut best = fs::metadata(dir).and_then(|m| m.modified()).ok();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(m) = entry.metadata().and_then(|m| m.modified()) {
+                best = Some(best.map_or(m, |cur| cur.max(m)));
+            }
+        }
+    }
+    best.unwrap_or(UNIX_EPOCH)
+}
+
+fn split_rustc_incremental_crate(name: &str) -> Option<&str> {
+    let (crate_name, hash) = name.rsplit_once('-')?;
+    if !crate_name.is_empty()
+        && (8..=20).contains(&hash.len())
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        Some(crate_name)
+    } else {
+        None
+    }
 }
 
 fn split_cargo_unit_hash(name: &str) -> Option<(&str, &str)> {

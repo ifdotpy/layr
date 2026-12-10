@@ -60,6 +60,9 @@ inputs:
   keep-cache-entries:
     description: Number of cache entries retained on S3 during save (mode=save).
     default: "1"
+  sweep:
+    description: Run the cache adapter's sweep before snapshotting (mode=save, prunes stale Cargo fingerprints, deps, and incremental sessions).
+    default: "false"
   command:
     description: Failing command label for mode=debug-freeze.
     default: ""
@@ -183,6 +186,7 @@ runs:
         INPUT_POD_ID: ${{ inputs.pod-id }}
         INPUT_PEER_PUSH_RETRIES: ${{ inputs.peer-push-retries }}
         INPUT_KEEP_CACHE_ENTRIES: ${{ inputs.keep-cache-entries }}
+        INPUT_SWEEP: ${{ inputs.sweep }}
         INPUT_COMMAND: ${{ inputs.command }}
         INPUT_EXIT_CODE: ${{ inputs.exit-code }}
         INPUT_NOTES: ${{ inputs.notes }}
@@ -295,7 +299,9 @@ runs:
             if [ ! -d "${LAYR_HOME}/projects/${INPUT_PROJECT}" ]; then
               "${LAYR_BIN}" new "${INPUT_PROJECT}" --from-git "${INPUT_WORKSPACE}"
             fi
-            "${LAYR_BIN}" -p "${INPUT_PROJECT}" snap --artifact "${ARTIFACT}" --format erofs --workspace "${INPUT_WORKSPACE}"
+            SNAP_ARGS=(-p "${INPUT_PROJECT}" snap --artifact "${ARTIFACT}" --format erofs --workspace "${INPUT_WORKSPACE}")
+            if [ "${INPUT_SWEEP}" = "true" ]; then SNAP_ARGS+=(--sweep); fi
+            "${LAYR_BIN}" "${SNAP_ARGS[@]}"
             if [ -n "${PEER_URL}" ]; then
               "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote list 2>/dev/null | grep -Eq '^peer[[:space:]]' || \
                 "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote add peer "${PEER_URL}" --caches auto
