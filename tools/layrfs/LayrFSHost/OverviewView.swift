@@ -195,24 +195,15 @@ struct OverviewView: View {
                 if model.updateAvailable {
                     Text("layr \(release.version) is available (you have \(model.binaryVersion ?? "?")).")
                     HStack {
-                        if release.pkg != nil {
-                            Button(installing ? "Downloading…" : "Download .pkg") {
-                                installing = true
-                                Task {
-                                    do {
-                                        let path = try await Updates.install(release)
-                                        installMessage = "Installer opened \(path)."
-                                    } catch {
-                                        installMessage = error.localizedDescription
-                                    }
-                                    installing = false
-                                }
+                        Button(installing ? "Updating…" : "Update and Restart") {
+                            installing = true
+                            installMessage = nil
+                            Task {
+                                await update(release)
+                                installing = false
                             }
-                            .disabled(installing)
                         }
-                        Button("Update CLI") {
-                            model.perform("layr sys update", ["sys", "update"])
-                        }
+                        .disabled(installing)
                         Link("Release Notes", destination: URL(string: release.html_url)!)
                     }
                 } else {
@@ -226,6 +217,25 @@ struct OverviewView: View {
             }
             if let installMessage { Text(installMessage).font(.caption).foregroundStyle(.secondary) }
             Button("Check Now") { Task { await model.checkUpdates() } }
+        }
+    }
+
+    /// One update of everything: the pkg (layr in /usr/local/bin and ~/.local/bin, the daemon, this app), then a
+    /// restart of this app. A release without a pkg: `layr sys update`, then a restart of the daemon job.
+    private func update(_ release: Release) async {
+        guard release.pkg != nil else {
+            let r = await Layr.run(["sys", "update"], timeout: 600)
+            guard r.ok else { installMessage = r.combined; return }
+            if let d = model.daemonJob { _ = await Launchd.run(["kickstart", "-k", "\(Launchd.domain)/\(d.label)"]) }
+            installMessage = "layr is updated and the daemon restarted."
+            await model.refresh()
+            return
+        }
+        do {
+            try await Updates.install(release)
+            Updates.relaunch()
+        } catch {
+            installMessage = error.localizedDescription
         }
     }
 
