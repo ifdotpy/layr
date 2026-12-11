@@ -23,7 +23,7 @@ pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-        extern "C" {
+        unsafe extern "C" {
             fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
         }
         if let (Ok(csrc), Ok(cdst)) = (
@@ -89,7 +89,7 @@ pub fn reflink_dir(src: &Path, dst: &Path) -> Result<()> {
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-        extern "C" {
+        unsafe extern "C" {
             fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
         }
         if let (Ok(csrc), Ok(cdst)) = (
