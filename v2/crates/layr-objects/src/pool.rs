@@ -19,6 +19,16 @@ use std::os::unix::fs::PermissionsExt;
 const CHUNK_THRESHOLD: usize = 1024 * 1024;
 const CHUNK_SIZE: usize = 1024 * 1024;
 const ZSTD_LEVEL: i32 = 3;
+/// Minimum byte length of a valid blob frame (`4-byte magic + 8-byte u64 len + >=4-byte zstd magic`).
+const MIN_BLOB_FRAME_LEN: u64 = 16;
+/// Minimum byte length of a valid zlib-compressed loose Git object (2-byte header + payload + 4-byte adler32).
+const MIN_GIT_OBJECT_LEN: u64 = 8;
+
+/// True only when `path` is a regular file with at least `min_len` bytes, so truncated or
+/// zero-byte leftovers from a crash / read-only remount are never silently deduplicated against.
+fn is_valid_existing_file(path: &Path, min_len: u64) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() >= min_len)
+}
 
 /// Optional read-through callback for transparently fetching missing objects from
 /// LAN peers or S3/cloud remotes (ADR-0005, ADR-0008).
@@ -156,16 +166,19 @@ impl ObjectPool {
     }
 
     pub fn has_blob(&self, id: &ObjectId) -> bool {
-        self.blob_path(id).is_file()
+        is_valid_existing_file(&self.blob_path(id), MIN_BLOB_FRAME_LEN)
     }
 
     pub fn has_git(&self, oid: &GitOid) -> bool {
-        self.git_path(oid).is_file()
+        is_valid_existing_file(&self.git_path(oid), MIN_GIT_OBJECT_LEN)
     }
 
     /// Lock-free atomic write (temp file + rename, optional mode 0600 for private blobs).
-    fn atomic_write(&self, dst: &Path, bytes: &[u8], private: bool) -> Result<()> {
-        if dst.is_file() {
+    /// Treats truncated / zero-byte pre-existing files (smaller than `min_len`, e.g. left
+    /// behind by a crash or read-only filesystem remount) as absent so deduplication never
+    /// silently reuses a damaged loose object.
+    fn atomic_write(&self, dst: &Path, bytes: &[u8], private: bool, min_len: u64) -> Result<()> {
+        if is_valid_existing_file(dst, min_len) {
             return Ok(());
         }
         if let Some(parent) = dst.parent() {
@@ -194,7 +207,7 @@ impl ObjectPool {
             Ok(()) => Ok(()),
             Err(e) => {
                 let _ = fs::remove_file(&tmp);
-                if dst.is_file() {
+                if is_valid_existing_file(dst, min_len) {
                     Ok(())
                 } else {
                     Err(e.into())
@@ -253,7 +266,7 @@ impl ObjectPool {
     fn put_raw_frame(&self, magic: &[u8; 4], payload: &[u8], private: bool) -> Result<ObjectId> {
         let id = ObjectId::hash_tagged(magic, payload);
         let path = self.blob_path(&id);
-        if path.is_file() {
+        if is_valid_existing_file(&path, MIN_BLOB_FRAME_LEN) {
             return Ok(id);
         }
         let compressed = zstd_compress(payload)?;
@@ -261,19 +274,22 @@ impl ObjectPool {
         frame.extend_from_slice(magic);
         frame.extend_from_slice(&(payload.len() as u64).to_le_bytes());
         frame.extend_from_slice(&compressed);
-        self.atomic_write(&path, &frame, private)?;
+        self.atomic_write(&path, &frame, private, MIN_BLOB_FRAME_LEN)?;
         Ok(id)
     }
 
     /// Read raw encoded frame bytes (for zero-knowledge peer/S3 replication).
     pub fn get_blob_raw_frame(&self, id: &ObjectId) -> Result<Vec<u8>> {
         let path = self.blob_path(id);
-        if !path.is_file() {
+        if !is_valid_existing_file(&path, MIN_BLOB_FRAME_LEN) {
             if let Some(f) = &self.fetcher {
                 if let Some(bytes) = f.fetch_blob(id)? {
-                    self.atomic_write(&path, &bytes, false)?;
+                    self.atomic_write(&path, &bytes, false, MIN_BLOB_FRAME_LEN)?;
                     return Ok(bytes);
                 }
+            }
+            if path.is_file() {
+                bail!("corrupt truncated object {id}");
             }
             bail!("missing object {id}");
         }
@@ -283,7 +299,7 @@ impl ObjectPool {
     /// Store an already-encoded frame received from a remote peer/S3 (verifying hash!).
     pub fn put_blob_raw_frame(&self, expected_id: &ObjectId, frame: &[u8], private: bool) -> Result<()> {
         let dst = self.blob_path(expected_id);
-        if dst.is_file() {
+        if is_valid_existing_file(&dst, MIN_BLOB_FRAME_LEN) {
             return Ok(());
         }
         if frame.len() < 12 {
@@ -296,7 +312,7 @@ impl ObjectPool {
         if actual != *expected_id {
             bail!("object hash mismatch: expected {expected_id}, got {actual}");
         }
-        self.atomic_write(&dst, frame, private)
+        self.atomic_write(&dst, frame, private, MIN_BLOB_FRAME_LEN)
     }
 
     /// Read and reassemble a blob (transparently invoking `ReadThroughFetcher` on local miss).
@@ -362,7 +378,7 @@ impl ObjectPool {
     pub fn put_git_object(&self, kind: GitObjKind, body: &[u8]) -> Result<GitOid> {
         let (oid, compressed) = encode_loose_git(kind, body)?;
         let path = self.git_path(&oid);
-        self.atomic_write(&path, &compressed, false)?;
+        self.atomic_write(&path, &compressed, false, MIN_GIT_OBJECT_LEN)?;
         Ok(oid)
     }
 
@@ -372,17 +388,20 @@ impl ObjectPool {
         if actual != *expected_oid {
             bail!("git object SHA-1 mismatch: expected {expected_oid}, got {actual}");
         }
-        self.atomic_write(&self.git_path(expected_oid), compressed, false)
+        self.atomic_write(&self.git_path(expected_oid), compressed, false, MIN_GIT_OBJECT_LEN)
     }
 
     pub fn get_git_raw(&self, oid: &GitOid) -> Result<Vec<u8>> {
         let path = self.git_path(oid);
-        if !path.is_file() {
+        if !is_valid_existing_file(&path, MIN_GIT_OBJECT_LEN) {
             if let Some(f) = &self.fetcher {
                 if let Some(bytes) = f.fetch_git(oid)? {
                     self.put_git_raw(oid, &bytes)?;
                     return Ok(bytes);
                 }
+            }
+            if path.is_file() {
+                bail!("corrupt truncated git object {oid}");
             }
             bail!("missing git object {oid}");
         }

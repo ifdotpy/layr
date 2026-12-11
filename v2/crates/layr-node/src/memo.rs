@@ -36,6 +36,9 @@ pub struct MemoRunSpec {
     pub no_cache: bool,
     /// Optional explicit extra watch files (always included in input hash).
     pub extra_inputs: Vec<String>,
+    /// Extra environment variables injected into the spawned child command only (never mutating parent env).
+    #[serde(default)]
+    pub extra_env: Vec<(String, String)>,
 }
 
 /// The canonical signed payload of a VFS memoization attestation.
@@ -230,7 +233,7 @@ pub fn run_memoized_with_vfs_trace(
             ext_trace,
         )
     } else {
-        execute_with_vfs_trace(&workspace, &spec.command, &spec.exclude_prefixes)?
+        execute_with_vfs_trace(&workspace, &spec.command, &spec.exclude_prefixes, &spec.extra_env)?
     };
     let exec_ms = exec_start.elapsed().as_millis() as u64;
 
@@ -472,10 +475,7 @@ fn truncate_output(s: &str) -> String {
     if s.len() <= MAX_STORED_OUTPUT_BYTES {
         return s.to_string();
     }
-    let mut end = MAX_STORED_OUTPUT_BYTES;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = s.floor_char_boundary(MAX_STORED_OUTPUT_BYTES);
     format!("{}\n...[truncated]", &s[..end])
 }
 
@@ -704,11 +704,12 @@ fn execute_with_vfs_trace(
     workspace: &Path,
     command: &[String],
     exclude_prefixes: &[String],
+    extra_env: &[(String, String)],
 ) -> Result<TraceResult> {
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         if std::env::var("LAYR_MEMO_DISABLE_SECCOMP").ok().as_deref() != Some("1") {
-            match linux_tracer::run_with_seccomp_ptrace(workspace, command, exclude_prefixes) {
+            match linux_tracer::run_with_seccomp_ptrace(workspace, command, exclude_prefixes, extra_env) {
                 Ok(res) => return Ok(res),
                 Err(e) => {
                     eprintln!("layr memo: seccomp-ptrace unavailable ({e}), falling back to workspace manifest");
@@ -716,7 +717,7 @@ fn execute_with_vfs_trace(
             }
         }
     }
-    run_with_workspace_manifest_fallback(workspace, command, exclude_prefixes)
+    run_with_workspace_manifest_fallback(workspace, command, exclude_prefixes, extra_env)
 }
 
 /// Fallback when kernel `seccomp-ptrace` is unavailable (e.g., macOS dev / restricted sandbox):
@@ -725,6 +726,7 @@ fn run_with_workspace_manifest_fallback(
     workspace: &Path,
     command: &[String],
     exclude_prefixes: &[String],
+    extra_env: &[(String, String)],
 ) -> Result<TraceResult> {
     let mut before_files = BTreeSet::new();
     let mut before_dirs = BTreeSet::new();
@@ -732,6 +734,7 @@ fn run_with_workspace_manifest_fallback(
 
     let out = Command::new(&command[0])
         .args(&command[1..])
+        .envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .current_dir(workspace)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -972,6 +975,7 @@ mod linux_tracer {
         workspace: &Path,
         command: &[String],
         exclude_prefixes: &[String],
+        extra_env: &[(String, String)],
     ) -> Result<TraceResult> {
         // Prepare CStrings before fork so the child does zero heap allocation after fork!
         let c_prog = CString::new(command[0].as_str())?;
@@ -981,6 +985,33 @@ mod linux_tracer {
             .collect::<std::result::Result<_, _>>()?;
         let mut c_argv: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
         c_argv.push(std::ptr::null());
+        let c_env_owned: Vec<CString> = if extra_env.is_empty() {
+            Vec::new()
+        } else {
+            use std::os::unix::ffi::OsStrExt;
+            let overrides: BTreeSet<&str> = extra_env.iter().map(|(k, _)| k.as_str()).collect();
+            let mut entries = Vec::new();
+            for (k, v) in std::env::vars_os() {
+                if k.to_str().is_some_and(|ks| overrides.contains(ks)) {
+                    continue;
+                }
+                let mut raw = Vec::with_capacity(k.len() + 1 + v.len());
+                raw.extend_from_slice(k.as_bytes());
+                raw.push(b'=');
+                raw.extend_from_slice(v.as_bytes());
+                if let Ok(cs) = CString::new(raw) {
+                    entries.push(cs);
+                }
+            }
+            for (k, v) in extra_env {
+                entries.push(CString::new(format!("{k}={v}"))?);
+            }
+            entries
+        };
+        let mut c_envp: Vec<*const libc::c_char> = c_env_owned.iter().map(|s| s.as_ptr()).collect();
+        if !c_envp.is_empty() {
+            c_envp.push(std::ptr::null());
+        }
         let c_cwd = CString::new(workspace.to_string_lossy().as_bytes())?;
         let bpf = build_seccomp_bpf();
 
@@ -1039,7 +1070,11 @@ mod linux_tracer {
                 {
                     libc::_exit(123);
                 }
-                libc::execvp(c_prog.as_ptr(), c_argv.as_ptr());
+                if c_envp.is_empty() {
+                    libc::execvp(c_prog.as_ptr(), c_argv.as_ptr());
+                } else {
+                    libc::execvpe(c_prog.as_ptr(), c_argv.as_ptr(), c_envp.as_ptr());
+                }
                 libc::_exit(127);
             }
         }

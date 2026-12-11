@@ -1,0 +1,7 @@
+id: v2-no-cross-layer-tree-op-block
+valid:
+  - |
+    fn ensure_line_clean_for_tree_op(&self) { let _ = st.changes_by_layer.get("main"); }
+invalid:
+  - |
+    fn ensure_line_clean_for_tree_op(&self) { let _ = st.changes_by_layer.values(); }

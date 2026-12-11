@@ -162,11 +162,128 @@ pub fn cmd_fork(ctx: &CliCtx, opts: ForkOptions) -> Result<()> {
     if !opts.mount.is_empty() {
         let mut line_ctx = ctx.clone();
         line_ctx.line = Some(name);
-        for cache_name in opts.mount {
-            let filter = if cache_name == "all" { None } else { Some(cache_name) };
-            cmd_collab::cmd_cache_warm(&line_ctx, filter)?;
+        // When parent `fork` already emitted a single JSON object on stdout, do not append a
+        // second stream of human cache-warm lines to stdout.
+        if !ctx.json {
+            for cache_name in opts.mount {
+                let filter = if cache_name == "all" { None } else { Some(cache_name) };
+                cmd_collab::cmd_cache_warm(&line_ctx, filter)?;
+            }
+        } else {
+            let repo = line_ctx.open_repo()?;
+            let lname = line_ctx.active_line();
+            if let Ok(Some(line)) = repo.get_line(&lname) {
+                if let Some(head_oid) = line.layer_heads.get("main") {
+                    let rcfg = layr_core::RepoConfig::load(std::path::Path::new(&line.path)).unwrap_or_default();
+                    for cache_name in opts.mount {
+                        for (cname, decl) in &rcfg.caches {
+                            if cache_name == "all" || cname == &cache_name {
+                                let _ = layr_cache::CacheManager::materialize_into_line(&repo, &lname, decl, head_oid);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
+    Ok(())
+}
+
+/// Collect public (`main`-layer) repo-relative paths touched by a line: uncommitted main-layer
+/// working-tree edits plus committed changes between `merge_base(main, line_head)` and `line_head`.
+/// Private/encrypted layers are intentionally excluded so plaintext note attachments never leak
+/// private filenames during peer sync.
+pub(crate) fn collect_line_touched_paths(repo: &layr_core::Repo, line_name: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Ok(st) = repo.status(line_name) {
+        if let Some(items) = st.changes_by_layer.get("main") {
+            for e in items {
+                paths.push(e.path.clone());
+            }
+        }
+    }
+    if let Ok(Some(line)) = repo.get_line(line_name) {
+        if let Some(line_head) = line.layer_heads.get("main") {
+            let main_head = repo
+                .get_ref("main", "refs/heads/main")
+                .ok()
+                .flatten()
+                .map(|r| r.target_oid);
+            if let Some(main_oid) = main_head {
+                if main_oid != *line_head {
+                    // Compare against merge-base so advancing `main` never tags unrelated commits
+                    // from other lines on a stale fork.
+                    let compare_base = repo
+                        .merge_base(&main_oid, line_head)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(main_oid);
+                    if compare_base != *line_head {
+                        if let Ok(Some(diff_paths)) = repo.changed_paths_between(&compare_base, line_head) {
+                            paths.extend(diff_paths);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Snapshot `main`-layer head OIDs across all lines before an undo operation.
+pub(crate) fn snapshot_all_line_main_heads(repo: &layr_core::Repo) -> std::collections::BTreeMap<String, String> {
+    repo.list_lines()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|l| l.layer_heads.get("main").cloned().map(|h| (l.name, h)))
+        .collect()
+}
+
+/// After `repo.undo()`, compute which lines' `main` heads moved and collect their changed paths
+/// + target OID so project-wide undos always attribute `--reason` to the actual undone workspace.
+pub(crate) fn diff_undone_line_heads(
+    repo: &layr_core::Repo,
+    pre_heads: &std::collections::BTreeMap<String, String>,
+) -> (Option<String>, Vec<String>) {
+    let post_heads = snapshot_all_line_main_heads(repo);
+    let mut paths = Vec::new();
+    let mut target_oid = None;
+    for (line_name, pre_oid) in pre_heads {
+        if let Some(post_oid) = post_heads.get(line_name) {
+            if pre_oid != post_oid {
+                if target_oid.is_none() {
+                    target_oid = Some(post_oid.clone());
+                }
+                if let Ok(Some(diff_paths)) = repo.changed_paths_between(post_oid, pre_oid) {
+                    paths.extend(diff_paths);
+                }
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    (target_oid, paths)
+}
+
+/// Record a signed `rejected` note for an abandoned workspace or undone attempt so future
+/// `layr why <path>` calls warn agents before repeating the same dead end.
+pub(crate) fn record_rejected_note(
+    repo: &layr_core::Repo,
+    target_oid: Option<&str>,
+    reason: &str,
+    paths: &[String],
+) -> Result<()> {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let (target_kind, target_id) = match target_oid {
+        Some(oid) if !oid.is_empty() => ("commit", oid),
+        _ => ("ref", "refs/heads/main"),
+    };
+    let _ = layr_collab::add_note(repo, target_kind, target_id, "rejected", trimmed, paths)?;
     Ok(())
 }
 
@@ -175,6 +292,7 @@ pub fn cmd_close(
     ctx: &CliCtx,
     name: Option<String>,
     force: bool,
+    reason: Option<String>,
     pod_id: Option<String>,
     socket: PathBuf,
 ) -> Result<()> {
@@ -182,7 +300,34 @@ pub fn cmd_close(
         return cmd_node::cmd_node_unmount(ctx, socket, pid);
     }
     let line_name = name.ok_or_else(|| anyhow!("specify a workspace name: `layr close <name>`"))?;
-    cmd_vcs::cmd_line_delete(ctx, line_name, force)
+    let note_ctx = if let Some(ref r) = reason {
+        if !r.trim().is_empty() {
+            let repo = ctx.open_repo()?;
+            let paths = collect_line_touched_paths(&repo, &line_name);
+            let target_oid = repo
+                .get_line(&line_name)?
+                .and_then(|l| l.layer_heads.get("main").cloned());
+            Some((target_oid, paths, r.clone()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    cmd_vcs::cmd_line_delete(ctx, line_name, force)?;
+    // Line deletion already succeeded; recording the secondary `--reason` note is best-effort so
+    // a note failure never reports close as failed. Skip attaching an unscoped empty-paths note
+    // (e.g. closing an untouched stale fork) so unrelated files on a shared base commit are never polluted.
+    if let Some((target_oid, paths, r)) = note_ctx {
+        if !paths.is_empty() {
+            if let Ok(repo) = ctx.open_repo() {
+                if let Err(e) = record_rejected_note(&repo, target_oid.as_deref(), &r, &paths) {
+                    eprintln!("warning: line closed, but failed to record --reason note: {e}");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub struct SnapOptions {
@@ -302,18 +447,34 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
         }
     }
 
-    let effective_msg = opts.message_flag.or(opts.message);
+    // Fix positional arg ambiguity: when `-m <msg>` is passed alongside positional path(s)
+    // (`layr snap -m "msg" src/a.rs`), clap puts the first path into `opts.message`.
+    let mut paths = opts.paths;
+    let effective_msg = match (opts.message_flag, opts.message) {
+        (Some(m), Some(first_path)) => {
+            paths.insert(0, first_path);
+            Some(m)
+        }
+        (Some(m), None) => Some(m),
+        (None, Some(m)) => Some(m),
+        (None, None) => None,
+    };
 
-    // 2. Ephemeral 1ms working-copy checkpoint (`--checkpoint`)
-    if opts.checkpoint {
+    // 2. Lightweight working-copy checkpoint (`--checkpoint`, or bare `layr snap` with no message)
+    if opts.checkpoint
+        || (effective_msg.is_none()
+            && !opts.amend
+            && opts.layer.is_none()
+            && paths.is_empty())
+    {
         return cmd_vcs::cmd_checkpoint_save(ctx, effective_msg);
     }
 
     // 3. Standard code snapshot (moves HEAD with layer routing + leak guard)
     let message = effective_msg.ok_or_else(|| {
-        anyhow!("provide a snapshot message: `layr snap \"fix planner\"` (or `--artifact <name>` for a build artifact)")
+        anyhow!("provide a snapshot message: `layr snap \"fix planner\"` (or omit flags for a checkpoint)")
     })?;
-    cmd_vcs::cmd_commit(ctx, message, opts.layer, opts.amend, opts.allow_mixed, opts.paths)
+    cmd_vcs::cmd_commit(ctx, message, opts.layer, opts.amend, opts.allow_mixed, paths)
 }
 
 /// `layr undo` — undo last op, view op-log (`--log`), or rollback a checkpoint (`--checkpoint`).
@@ -323,6 +484,8 @@ pub fn cmd_undo_surface(
     limit: usize,
     checkpoint: Option<u32>,
     list_checkpoints: bool,
+    reason: Option<String>,
+    expected_op_id: Option<String>,
 ) -> Result<()> {
     if list_checkpoints {
         return cmd_vcs::cmd_checkpoint_list(ctx);
@@ -330,10 +493,61 @@ pub fn cmd_undo_surface(
     if show_log {
         return cmd_vcs::cmd_op_log(ctx, limit);
     }
+    let pre_state = if let Some(ref r) = reason {
+        if !r.trim().is_empty() {
+            let repo = ctx.open_repo()?;
+            let line_name = ctx.active_line();
+            let pre_dirty = if checkpoint.is_some() {
+                collect_line_touched_paths(&repo, &line_name)
+            } else {
+                Vec::new()
+            };
+            let pre_all_heads = snapshot_all_line_main_heads(&repo);
+            Some((line_name, pre_all_heads, pre_dirty, r.clone()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     if let Some(epoch) = checkpoint {
-        return cmd_vcs::cmd_checkpoint_rollback(ctx, Some(epoch));
+        cmd_vcs::cmd_checkpoint_rollback(ctx, Some(epoch))?;
+    } else {
+        cmd_vcs::cmd_undo(ctx, expected_op_id)?;
     }
-    cmd_vcs::cmd_undo(ctx)
+
+    // Undo/rollback already succeeded; recording the `--reason` note is best-effort so a note
+    // write error never causes a caller retry to undo a second operation.
+    if let Some((line_name, pre_all_heads, mut paths, r)) = pre_state {
+        let note_res: Result<()> = (|| {
+            let repo = ctx.open_repo()?;
+            let target_oid = if checkpoint.is_some() {
+                let post_dirty = collect_line_touched_paths(&repo, &line_name);
+                paths.extend(post_dirty);
+                paths.sort();
+                paths.dedup();
+                repo.get_line(&line_name)?
+                    .and_then(|l| l.layer_heads.get("main").cloned())
+            } else {
+                let (moved_target, moved_paths) = diff_undone_line_heads(&repo, &pre_all_heads);
+                paths.extend(moved_paths);
+                paths.sort();
+                paths.dedup();
+                moved_target.or_else(|| {
+                    repo.get_line(&line_name)
+                        .ok()
+                        .flatten()
+                        .and_then(|l| l.layer_heads.get("main").cloned())
+                })
+            };
+            record_rejected_note(&repo, target_oid.as_deref(), &r, &paths)
+        })();
+        if let Err(e) = note_res {
+            eprintln!("warning: undo succeeded, but failed to record --reason note: {e}");
+        }
+    }
+    Ok(())
 }
 
 pub struct UnifiedRunOptions {
@@ -348,6 +562,9 @@ pub struct UnifiedRunOptions {
     pub sandbox: bool,
     pub no_private: bool,
     pub no_net: bool,
+    pub exclusive: bool,
+    pub slots: Option<usize>,
+    pub no_lease: bool,
     pub workspace: PathBuf,
     pub remote: Option<String>,
     pub env_keys: Vec<String>,
@@ -357,6 +574,77 @@ pub struct UnifiedRunOptions {
     pub no_cache: bool,
     pub socket: PathBuf,
     pub command: Vec<String>,
+}
+
+/// Build a token-compact [`layr_api::RunDigest`] from raw command output, storing the full
+/// combined log in `repo.pool` under `log_ref` so agents can inspect full details on demand
+/// via `layr_show(log_ref=...)` without flooding context windows.
+pub(crate) fn build_run_digest(
+    repo: &layr_core::Repo,
+    commit_oid: Option<String>,
+    exit_code: i32,
+    duration_ms: u64,
+    skipped: bool,
+    reused_from_commit: Option<String>,
+    stdout: &str,
+    stderr: &str,
+) -> layr_api::RunDigest {
+    let mut combined = String::with_capacity(stdout.len() + stderr.len() + 2);
+    combined.push_str(stdout);
+    if !stderr.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(stderr);
+    }
+    let log_ref = if combined.is_empty() {
+        None
+    } else {
+        repo.pool.put_blob(combined.as_bytes()).ok().map(|id| id.to_hex())
+    };
+    let cap_line = |s: &str| -> String {
+        if s.chars().count() <= 400 {
+            s.to_string()
+        } else {
+            let head: String = s.chars().take(400).collect();
+            format!("{head}…")
+        }
+    };
+    let all_lines: Vec<&str> = combined.lines().collect();
+    let total_lines = all_lines.len();
+    let mut signal_lines = Vec::new();
+    for line in &all_lines {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("error")
+            || lower.contains("failed")
+            || lower.contains("panicked")
+            || lower.contains("fatal:")
+            || lower.contains("assertion")
+            || lower.contains("traceback")
+            || lower.starts_with("warning:")
+        {
+            signal_lines.push(cap_line(line));
+            if signal_lines.len() >= 30 {
+                break;
+            }
+        }
+    }
+    let tail_start = total_lines.saturating_sub(40);
+    let tail: Vec<String> = all_lines[tail_start..]
+        .iter()
+        .map(|s| cap_line(s))
+        .collect();
+    layr_api::RunDigest {
+        exit_code,
+        duration_ms,
+        commit_oid,
+        skipped,
+        reused_from_commit,
+        log_ref,
+        total_lines,
+        signal_lines,
+        tail,
+    }
 }
 
 /// Unified `layr run` supporting checks (`check:<name>` or `--check`), `--memo`, `--bisect`,
@@ -387,7 +675,15 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
 
     // 2. Sound VFS memoization mode: `layr run --memo <name> -- <cmd...>`
     if let Some(memo_name) = opts.memo {
-        let code = cmd_node::cmd_memo_run(
+        let lease_mode = layr_run::resolve_lease_mode(opts.exclusive, opts.slots, opts.no_lease)?;
+        let lease = layr_run::MachineLease::acquire(&ctx.home, lease_mode)?;
+        // Propagate active lease ticket directly to the memoized child command without mutating process env.
+        let extra_env: Vec<(String, String)> = lease
+            .ticket_id()
+            .map(|tid| (layr_run::LEASE_TICKET_ENV.to_string(), tid.to_string()))
+            .into_iter()
+            .collect();
+        let res = cmd_node::cmd_memo_run(
             ctx,
             memo_name.clone(),
             opts.workspace.clone(),
@@ -397,8 +693,11 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
             opts.remote.clone(),
             opts.cache_failures,
             opts.no_cache,
+            extra_env,
             opts.command.clone(),
-        )?;
+        );
+        drop(lease);
+        let code = res?;
         if code != 0 && opts.freeze_on_fail {
             let cmd_str = opts.command.join(" ");
             let _ = cmd_node::cmd_debug_freeze(
@@ -427,6 +726,9 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
         opts.sandbox,
         opts.no_private,
         opts.no_net,
+        opts.exclusive,
+        opts.slots,
+        opts.no_lease,
         opts.command.clone(),
     )?;
     if code != 0 && opts.freeze_on_fail {
@@ -453,7 +755,7 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
 pub fn cmd_land(
     ctx: &CliCtx,
     rev: Option<String>,
-    target: String,
+    target: Option<String>,
     expect: Option<String>,
     queue: bool,
     title: Option<String>,
@@ -469,15 +771,15 @@ pub fn cmd_land(
     if drain || (rev.is_none() && (speculative || !peers.is_empty())) {
         return cmd_collab::cmd_queue_run(ctx, speculative, max_parallel, peers);
     }
-    let target_rev = rev.unwrap_or_else(|| "@".to_string());
     if queue {
-        cmd_vcs::cmd_merge(ctx, target_rev, true, target, title, expect)?;
+        let q_target = target.unwrap_or_else(|| "refs/heads/main".to_string());
+        cmd_vcs::cmd_merge(ctx, rev, true, Some(q_target), title, expect)?;
         if speculative || !peers.is_empty() {
             cmd_collab::cmd_queue_run(ctx, speculative, max_parallel, peers)?;
         }
         return Ok(());
     }
-    cmd_vcs::cmd_merge(ctx, target_rev, false, target, title, expect)
+    cmd_vcs::cmd_merge(ctx, rev, false, target, title, expect)
 }
 
 /// `layr push` extended with explicit `oci://` image publishing (`layr push oci://... --from <dir>`).

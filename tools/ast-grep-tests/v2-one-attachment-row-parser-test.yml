@@ -1,0 +1,7 @@
+id: v2-one-attachment-row-parser
+valid:
+  - |
+    fn read_it(stmt: &mut Statement) { let _ = stmt.query_map([], crate::parse_attachment_row); }
+invalid:
+  - |
+    fn read_it() -> AttachmentRecord { AttachmentRecord { id: "x".into() } }

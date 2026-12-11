@@ -439,7 +439,7 @@ pub fn cmd_release_publish(
     if ctx.json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
+            serde_json::to_string(&serde_json::json!({
                 "version": list_result.version,
                 "url": format!("{origin}/p/{project}/release/{}", list_result.version),
                 "files": list_result.files.len(),
@@ -504,7 +504,7 @@ pub fn cmd_self_update(
         if ctx.json {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
+                serde_json::to_string(&serde_json::json!({
                     "updated": false,
                     "current": current,
                     "latest": list.version,
@@ -521,7 +521,7 @@ pub fn cmd_self_update(
         if ctx.json {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
+                serde_json::to_string(&serde_json::json!({
                     "update_available": true,
                     "current": current,
                     "latest": list.version,
@@ -636,7 +636,7 @@ pub fn cmd_self_update(
     if ctx.json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
+            serde_json::to_string(&serde_json::json!({
                 "updated": true,
                 "previous": current,
                 "version": list.version,

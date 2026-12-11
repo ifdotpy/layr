@@ -141,7 +141,7 @@ pub fn cmd_node_mount(
         // Sync Git source mtimes against the EROFS superblock's uniform `baseline_mtime` (~100 ms)
         // so Cargo gets 100% incremental hits without touching a single file inside the RO EROFS!
         if !skip_git_mtime_sync && rep.baseline_mtime > 0 {
-            if let (Some(ref head), Some(ref warm_commit)) = (&head_oid, &rep.commit_oid) {
+            if let (Some(head), Some(warm_commit)) = (&head_oid, &rep.commit_oid) {
                 let _ = sync_workspace_source_mtimes_from_git(
                     ws,
                     warm_commit,
@@ -153,7 +153,7 @@ pub fn cmd_node_mount(
     }
 
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&rep)?);
+        println!("{}", serde_json::to_string(&rep)?);
     } else {
         println!(
             "Mounted '{cache_name}' at {} (tree={}, bytes={}, shared_ro_hit={}, meta_chunks={}, mount_ms={})",
@@ -199,7 +199,7 @@ pub fn cmd_node_freeze(
         },
     )?;
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&rep)?);
+        println!("{}", serde_json::to_string(&rep)?);
     } else {
         println!(
             "Froze state {} ({} files, {} bytes, pushed_chunks={}, freeze_ms={})",
@@ -212,7 +212,7 @@ pub fn cmd_node_freeze(
 pub fn cmd_node_status(ctx: &CliCtx, socket: PathBuf) -> Result<()> {
     let rep = node_health(&socket)?;
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&rep)?);
+        println!("{}", serde_json::to_string(&rep)?);
     } else {
         println!(
             "Layr NodeDaemon v{} ({}): ro_trees={} pod_mounts={} mem_hits={} nvme_hits={} remote_fetches={} fetched_mb={:.1} nvme_pool_mb={:.1}",
@@ -401,7 +401,7 @@ pub fn cmd_image_compose(
     };
     let rep = compose_and_publish_image(&ctx.home, &pool, &spec)?;
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&rep)?);
+        println!("{}", serde_json::to_string(&rep)?);
     } else {
         println!(
             "Composed EROFS image tree={} ({} files, {} bytes, {} chunks, {} pushed) in {} ms (push {} ms)",
@@ -453,6 +453,7 @@ pub fn cmd_memo_run(
     remote: Option<String>,
     cache_failures: bool,
     no_cache: bool,
+    extra_env: Vec<(String, String)>,
     command: Vec<String>,
 ) -> Result<i32> {
     let project = ctx
@@ -482,11 +483,12 @@ pub fn cmd_memo_run(
             cache_failures,
             no_cache,
             extra_inputs,
+            extra_env,
         },
     )?;
 
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&rep)?);
+        println!("{}", serde_json::to_string(&rep)?);
     } else {
         if !rep.stdout.is_empty() {
             print!("{}", rep.stdout);
@@ -552,7 +554,7 @@ pub fn cmd_debug_freeze(
         },
     )?;
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&rep)?);
+        println!("{}", serde_json::to_string(&rep)?);
     } else {
         println!(
             "Frozen crash snapshot state_id={} ({} files, {} bytes, {} ms)",
@@ -583,7 +585,7 @@ pub fn cmd_debug_restore(
         mount,
     )?;
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&rep)?);
+        println!("{}", serde_json::to_string(&rep)?);
     } else {
         println!(
             "Restored crash snapshot {} -> {} (Ed25519: PASS, {} files, mounted={:?}, {} ms)",

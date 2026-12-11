@@ -1,0 +1,7 @@
+id: v2-no-per-commit-db-open-in-blame
+valid:
+  - |
+    fn blame_at(&self, oid: &str) { let _ = self.get_commit(oid); while false {} }
+invalid:
+  - |
+    fn blame_at(&self, oid: &str) { while true { let _ = self.get_commit(oid); } }

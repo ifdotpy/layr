@@ -263,6 +263,10 @@ pub struct ChangeRecord {
     pub change_id: String,
     pub target_ref: String,
     pub head_oid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_head_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
     pub title: String,
     pub description: String,
     pub status: String,
@@ -472,21 +476,24 @@ pub fn read_project_meta_snapshot(
         let mut changes = Vec::new();
         {
             let mut stmt = conn.prepare(
-                "SELECT id, change_id, target_ref, head_oid, title, description, status, author_peer, created_at, updated_at
+                "SELECT id, change_id, target_ref, head_oid, source_head_oid, paths_json, title, description, status, author_peer, created_at, updated_at
                  FROM changes ORDER BY updated_at DESC",
             )?;
             let rows = stmt.query_map([], |r| {
+                let paths_s: String = r.get(5)?;
                 Ok(ChangeRecord {
                     id: r.get(0)?,
                     change_id: r.get(1)?,
                     target_ref: r.get(2)?,
                     head_oid: r.get(3)?,
-                    title: r.get(4)?,
-                    description: r.get(5)?,
-                    status: r.get(6)?,
-                    author_peer: r.get(7)?,
-                    created_at: r.get(8)?,
-                    updated_at: r.get(9)?,
+                    source_head_oid: r.get(4)?,
+                    paths: serde_json::from_str(&paths_s).unwrap_or_default(),
+                    title: r.get(6)?,
+                    description: r.get(7)?,
+                    status: r.get(8)?,
+                    author_peer: r.get(9)?,
+                    created_at: r.get(10)?,
+                    updated_at: r.get(11)?,
                 })
             })?;
             for r in rows {
@@ -913,20 +920,37 @@ pub(crate) fn apply_project_meta_checked(
 
         // Changes
         for ch in &req.changes {
-            tx.execute(
-                "INSERT INTO changes(id, change_id, target_ref, head_oid, title, description, status, author_peer, created_at, updated_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            // Deterministic convergence at equal timestamps: prefer higher lifecycle rank
+            // (`merged` > `closed` > `queued` > `open`), then lexicographically larger `head_oid`.
+            let incoming_wins_sql = "
+                excluded.updated_at > changes.updated_at
+                OR (excluded.updated_at = changes.updated_at AND (
+                    (CASE excluded.status WHEN 'merged' THEN 4 WHEN 'closed' THEN 3 WHEN 'queued' THEN 2 ELSE 1 END)
+                    > (CASE changes.status WHEN 'merged' THEN 4 WHEN 'closed' THEN 3 WHEN 'queued' THEN 2 ELSE 1 END)
+                    OR (excluded.status = changes.status AND excluded.head_oid > changes.head_oid)
+                ))";
+            let sql = format!(
+                "INSERT INTO changes(id, change_id, target_ref, head_oid, source_head_oid, paths_json, title, description, status, author_peer, created_at, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(id) DO UPDATE SET
-                   head_oid = CASE WHEN excluded.updated_at >= changes.updated_at THEN excluded.head_oid ELSE changes.head_oid END,
-                   title = CASE WHEN excluded.updated_at >= changes.updated_at THEN excluded.title ELSE changes.title END,
-                   description = CASE WHEN excluded.updated_at >= changes.updated_at THEN excluded.description ELSE changes.description END,
-                   status = CASE WHEN excluded.updated_at >= changes.updated_at THEN excluded.status ELSE changes.status END,
-                   updated_at = MAX(changes.updated_at, excluded.updated_at)",
+                   head_oid = CASE WHEN {incoming_wins_sql} THEN excluded.head_oid ELSE changes.head_oid END,
+                   source_head_oid = CASE WHEN {incoming_wins_sql} THEN COALESCE(excluded.source_head_oid, changes.source_head_oid) ELSE COALESCE(changes.source_head_oid, excluded.source_head_oid) END,
+                   paths_json = CASE WHEN {incoming_wins_sql} AND excluded.paths_json != '[]' THEN excluded.paths_json WHEN changes.paths_json = '[]' THEN excluded.paths_json ELSE changes.paths_json END,
+                   title = CASE WHEN {incoming_wins_sql} THEN excluded.title ELSE changes.title END,
+                   description = CASE WHEN {incoming_wins_sql} THEN excluded.description ELSE changes.description END,
+                   status = CASE WHEN {incoming_wins_sql} THEN excluded.status ELSE changes.status END,
+                   updated_at = MAX(changes.updated_at, excluded.updated_at)"
+            );
+            let paths_json = serde_json::to_string(&ch.paths)?;
+            tx.execute(
+                &sql,
                 params![
                     ch.id,
                     ch.change_id,
                     ch.target_ref,
                     ch.head_oid,
+                    ch.source_head_oid,
+                    paths_json,
                     ch.title,
                     ch.description,
                     ch.status,

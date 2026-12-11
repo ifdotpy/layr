@@ -9,7 +9,7 @@
 //! - Compact revsets + cross-project GC + native `.git` sync.
 
 use crate::config::{GlobalConfig, LayerDecl, RepoConfig};
-use crate::conflict::{contains_conflict_markers, merge_3way, unified_diff};
+use crate::conflict::{contains_conflict_markers, extract_conflict_hunks, merge_3way, unified_diff};
 use crate::db::ProjectDb;
 use crate::git::{
     git_fetch_public, git_push_public, git_push_public_with_lease, import_git_dir_objects,
@@ -25,7 +25,7 @@ use layr_objects::{
     LayerKey, ObjectId, ObjectPool, Tree, TreeEntry,
 };
 use rayon::prelude::*;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -61,6 +61,8 @@ pub struct PreparedMerge {
     pub is_fast_forward: bool,
     pub has_conflicts: bool,
     pub conflicted_paths: Vec<String>,
+    pub conflict_hunks: Vec<layr_api::ConflictHunk>,
+    pub auto_resolved_paths: Vec<String>,
     pub op_summary: String,
 }
 
@@ -1192,6 +1194,13 @@ impl Repo {
         })
     }
 
+    pub fn unprotect_ref(&self, ref_name: &str) -> Result<()> {
+        self.db.write(|tx| {
+            tx.execute("DELETE FROM protections WHERE ref_name = ?1", params![ref_name])?;
+            Ok(())
+        })
+    }
+
     pub fn get_protection(&self, ref_name: &str) -> Result<Option<ProtectionRecord>> {
         self.db.read(|conn| {
             let mut stmt = conn.prepare("SELECT ref_name, checks_json, require_approval FROM protections WHERE ref_name = ?1")?;
@@ -1242,8 +1251,11 @@ impl Repo {
         Ok(())
     }
 
-    /// Return the list of required check names from `protections` that do NOT yet have a recorded
-    /// passing `check` attachment on `commit_oid`.
+    /// Return the list of required check names from `protections` that do NOT have a latest
+    /// authoritative passing `check` attachment on `commit_oid`.
+    ///
+    /// - Rejects partial glob-only skips (`reused_from_commit` without `exact_tree_reuse: true`).
+    /// - On same-second ties between a pass and a fail, fails closed (fail wins deterministically).
     pub fn missing_required_checks(&self, ref_name: &str, commit_oid: &str) -> Result<Vec<String>> {
         let Some(prot) = self.get_protection(ref_name)? else {
             return Ok(Vec::new());
@@ -1253,27 +1265,51 @@ impl Repo {
         }
         let passed: HashSet<String> = self.db.read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT payload_json FROM attachments
+                "SELECT payload_json, created_at FROM attachments
                  WHERE target_kind = 'commit' AND target_id = ?1 AND kind = 'check'",
             )?;
-            let rows = stmt.query_map(params![commit_oid], |r| r.get::<_, String>(0))?;
-            let mut set = HashSet::new();
+            let rows = stmt.query_map(params![commit_oid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            // Per check name: (max_created_at, any_fail_at_max, any_pass_at_max)
+            let mut state: std::collections::HashMap<String, (i64, bool, bool)> =
+                std::collections::HashMap::new();
             for row in rows {
-                let raw = row?;
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    let ok = v.get("exit_code").and_then(|x| x.as_i64()) == Some(0)
-                        || v.get("status").and_then(|s| s.as_str()) == Some("pass");
-                    if ok {
-                        if let Some(name) = v
-                            .get("check")
-                            .or_else(|| v.get("name"))
-                            .and_then(|s| s.as_str())
-                        {
-                            set.insert(name.to_string());
-                        }
-                    }
+                let (raw, ts) = row?;
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    continue;
+                };
+                let is_reused = v.get("reused_from_commit").is_some();
+                let exact_tree = v
+                    .get("exact_tree_reuse")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                if is_reused && !exact_tree {
+                    continue;
+                }
+                let Some(name) = v
+                    .get("check")
+                    .or_else(|| v.get("name"))
+                    .and_then(|s| s.as_str())
+                else {
+                    continue;
+                };
+                let is_pass = v.get("exit_code").and_then(|x| x.as_i64()) == Some(0)
+                    || (v.get("exit_code").is_none()
+                        && v.get("status").and_then(|s| s.as_str()) == Some("pass"));
+                let entry = state.entry(name.to_string()).or_insert((i64::MIN, false, false));
+                if ts > entry.0 {
+                    *entry = (ts, !is_pass, is_pass);
+                } else if ts == entry.0 {
+                    entry.1 |= !is_pass;
+                    entry.2 |= is_pass;
                 }
             }
+            let set = state
+                .into_iter()
+                .filter(|(_, (_, any_fail, any_pass))| *any_pass && !*any_fail)
+                .map(|(k, _)| k)
+                .collect();
             Ok(set)
         })?;
         Ok(prot
@@ -1312,13 +1348,14 @@ impl Repo {
     pub fn get_line(&self, name: &str) -> Result<Option<LineRecord>> {
         self.db.read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, created_at
+                "SELECT name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, unlanded_paths_json, created_at
                  FROM lines WHERE name = ?1",
             )?;
             let mut rows = stmt.query(params![name])?;
             if let Some(r) = rows.next()? {
                 let heads_s: String = r.get(3)?;
                 let dirty_s: String = r.get(7)?;
+                let unlanded_s: String = r.get(8)?;
                 let epoch: i64 = r.get(4)?;
                 Ok(Some(LineRecord {
                     name: r.get(0)?,
@@ -1329,7 +1366,8 @@ impl Repo {
                     attached_ref: r.get(5)?,
                     change_id: r.get(6)?,
                     dirty_paths: serde_json::from_str(&dirty_s).unwrap_or_default(),
-                    created_at: r.get(8)?,
+                    unlanded_paths: serde_json::from_str(&unlanded_s).unwrap_or_default(),
+                    created_at: r.get(9)?,
                 }))
             } else {
                 Ok(None)
@@ -1340,12 +1378,13 @@ impl Repo {
     pub fn list_lines(&self) -> Result<Vec<LineRecord>> {
         self.db.read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, created_at
+                "SELECT name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, unlanded_paths_json, created_at
                  FROM lines ORDER BY CASE WHEN name='main' THEN 0 ELSE 1 END, name",
             )?;
             let rows = stmt.query_map([], |r| {
                 let heads_s: String = r.get(3)?;
                 let dirty_s: String = r.get(7)?;
+                let unlanded_s: String = r.get(8)?;
                 let epoch: i64 = r.get(4)?;
                 Ok(LineRecord {
                     name: r.get(0)?,
@@ -1356,7 +1395,8 @@ impl Repo {
                     attached_ref: r.get(5)?,
                     change_id: r.get(6)?,
                     dirty_paths: serde_json::from_str(&dirty_s).unwrap_or_default(),
-                    created_at: r.get(8)?,
+                    unlanded_paths: serde_json::from_str(&unlanded_s).unwrap_or_default(),
+                    created_at: r.get(9)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -1416,6 +1456,14 @@ impl Repo {
         }
 
         let now = now_unix();
+        let unlanded_paths = if name == "main" {
+            Vec::new()
+        } else {
+            layer_heads
+                .get("main")
+                .map(|h| self.unlanded_paths_against_ref("refs/heads/main", h))
+                .unwrap_or_default()
+        };
         let rec = LineRecord {
             name: name.to_string(),
             path: line_path.to_string_lossy().to_string(),
@@ -1425,12 +1473,13 @@ impl Repo {
             attached_ref: Some(format!("refs/heads/{name}")),
             change_id: new_change_id(),
             dirty_paths: Vec::new(),
+            unlanded_paths,
             created_at: now,
         };
         self.db.write(|tx| {
             tx.execute(
-                "INSERT INTO lines(name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, created_at)
-                 VALUES(?1, ?2, ?3, ?4, 0, ?5, ?6, '[]', ?7)",
+                "INSERT INTO lines(name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, unlanded_paths_json, created_at)
+                 VALUES(?1, ?2, ?3, ?4, 0, ?5, ?6, '[]', ?7, ?8)",
                 params![
                     rec.name,
                     rec.path,
@@ -1438,6 +1487,7 @@ impl Repo {
                     serde_json::to_string(&rec.layer_heads)?,
                     rec.attached_ref,
                     rec.change_id,
+                    serde_json::to_string(&rec.unlanded_paths)?,
                     now
                 ],
             )?;
@@ -1481,12 +1531,13 @@ impl Repo {
             attached_ref: Some(format!("refs/heads/{dst_name}")),
             change_id: new_change_id(),
             dirty_paths: src.dirty_paths.clone(),
+            unlanded_paths: src.unlanded_paths.clone(),
             created_at: now,
         };
         self.db.write(|tx| {
             tx.execute(
-                "INSERT INTO lines(name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, created_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO lines(name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, unlanded_paths_json, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     rec.name,
                     rec.path,
@@ -1496,6 +1547,7 @@ impl Repo {
                     rec.attached_ref,
                     rec.change_id,
                     serde_json::to_string(&rec.dirty_paths)?,
+                    serde_json::to_string(&rec.unlanded_paths)?,
                     now
                 ],
             )?;
@@ -1747,6 +1799,29 @@ impl Repo {
         Ok(())
     }
 
+    /// Refuse writing through any symlinked ancestor directory inside `root` (prevents a
+    /// main-layer merge from following an uncommitted private-layer directory symlink outside
+    /// the workspace).
+    fn ensure_no_symlink_ancestors(root: &Path, rel: &str) -> Result<()> {
+        let mut cur = root.to_path_buf();
+        let parts: Vec<&str> = rel.split('/').collect();
+        if parts.len() <= 1 {
+            return Ok(());
+        }
+        for comp in &parts[..parts.len() - 1] {
+            cur.push(comp);
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing to write '{rel}' through symlinked directory '{}'",
+                        cur.display()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn write_flat_file(dst: &Path, f: &FlatFile) -> Result<()> {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
@@ -1833,9 +1908,15 @@ impl Repo {
         line: &LineRecord,
         old_files: &BTreeMap<String, FlatFile>,
         new_files: &BTreeMap<String, FlatFile>,
+        skip_non_main_router: Option<&LayerRouter>,
     ) -> Result<()> {
         let root = Path::new(&line.path);
         for (rel, of) in old_files {
+            if let Some(r) = skip_non_main_router {
+                if r.layer_for_path(rel) != "main" {
+                    continue;
+                }
+            }
             let changed_or_deleted = match new_files.get(rel) {
                 None => true,
                 Some(nf) => !Self::flat_file_same_content(of, nf),
@@ -1880,8 +1961,17 @@ impl Repo {
     ) -> Result<()> {
         let old_files = self.collect_heads_files(old_heads)?;
         let new_files = self.collect_heads_files(new_heads)?;
+        let only_main_changed = old_heads
+            .iter()
+            .filter(|(k, _)| k.as_str() != "main")
+            .eq(new_heads.iter().filter(|(k, _)| k.as_str() != "main"));
+        let router = if only_main_changed {
+            self.list_layers().ok().and_then(|ls| LayerRouter::from_layers(&ls).ok())
+        } else {
+            None
+        };
         self.check_untracked_collisions(line, &old_files, &new_files)?;
-        self.check_dirty_tracked_collisions(line, &old_files, &new_files)?;
+        self.check_dirty_tracked_collisions(line, &old_files, &new_files, router.as_ref())?;
         Ok(())
     }
 
@@ -1898,13 +1988,41 @@ impl Repo {
         fs::create_dir_all(root)?;
         let old_files = self.collect_heads_files(old_heads)?;
         let new_files = self.collect_heads_files(&line.layer_heads)?;
+        // When only the `main` head changed, preserve any path owned by another layer (e.g.
+        // `.env` retroactively moved into `private` via `layer create`) across collision checks,
+        // deletions, and writes.
+        let only_main_changed = old_heads
+            .iter()
+            .filter(|(k, _)| k.as_str() != "main")
+            .eq(line.layer_heads.iter().filter(|(k, _)| k.as_str() != "main"));
+        let router = if only_main_changed {
+            self.list_layers().ok().and_then(|ls| LayerRouter::from_layers(&ls).ok())
+        } else {
+            None
+        };
         self.check_untracked_collisions(line, &old_files, &new_files)?;
-        self.check_dirty_tracked_collisions(line, &old_files, &new_files)?;
+        self.check_dirty_tracked_collisions(line, &old_files, &new_files, router.as_ref())?;
+
+        // Pre-flight symlink-ancestor check before mutating any file on disk.
+        for (rel, f) in &new_files {
+            if router.as_ref().is_some_and(|r| r.layer_for_path(rel) != "main") {
+                continue;
+            }
+            if old_files.get(rel).is_some_and(|of| Self::flat_file_same_content(of, f)) {
+                continue;
+            }
+            Self::ensure_no_symlink_ancestors(root, rel)?;
+        }
 
         // 1. Remove files that were tracked in `old_files` and removed in `new_files`.
         for rel in old_files.keys() {
             if new_files.contains_key(rel) {
                 continue;
+            }
+            if let Some(ref r) = router {
+                if r.layer_for_path(rel) != "main" {
+                    continue;
+                }
             }
             let p = root.join(rel);
             if p.symlink_metadata().is_ok() && !self.is_managed_cache_symlink(&p) {
@@ -1932,6 +2050,11 @@ impl Repo {
         // 2. Write ONLY added or changed tracked files; leave unchanged tracked files untouched
         //    so unrelated local edits or local deletions in the working copy are NEVER overwritten!
         for (rel, f) in &new_files {
+            if let Some(ref r) = router {
+                if r.layer_for_path(rel) != "main" {
+                    continue;
+                }
+            }
             let dst = root.join(rel);
             if let Some(of) = old_files.get(rel) {
                 if Self::flat_file_same_content(of, f) {
@@ -1966,15 +2089,25 @@ impl Repo {
         Ok(())
     }
 
-    /// Refuse destructive tree operations (`merge`, `rebase`, `cherry-pick`, `revert`) when the
-    /// target line has uncommitted changes in its working tree.
+    /// Refuse destructive `main`-layer tree operations (`merge`, `rebase`, `cherry-pick`, `revert`)
+    /// when the target line has uncommitted `main`-layer changes. Uncommitted files in non-`main`
+    /// layers (e.g. E2EE `private`) and paths retroactively re-routed out of `main` by `layer create`
+    /// do not block `main` tree operations.
     pub fn ensure_line_clean_for_tree_op(&self, line_name: &str, op: &str) -> Result<()> {
         let st = self.status(line_name)?;
+        let layers = self.list_layers().unwrap_or_default();
+        let router = LayerRouter::from_layers(&layers).ok();
         let dirty: Vec<String> = st
             .changes_by_layer
-            .values()
+            .get("main")
+            .into_iter()
             .flat_map(|v| v.iter())
             .filter(|fs| fs.kind != FileChangeKind::Conflicted)
+            .filter(|fs| {
+                // Ignore `Deleted [main]` caused solely by a path moving to a non-main layer.
+                !(fs.kind == FileChangeKind::Deleted
+                    && router.as_ref().is_some_and(|r| r.layer_for_path(&fs.path) != "main"))
+            })
             .map(|fs| fs.path.clone())
             .collect();
         if !dirty.is_empty() {
@@ -2249,7 +2382,7 @@ impl Repo {
             Ok(())
         })?;
 
-        // O(dirty) overlap radar across other local lines
+        // O(dirty + unlanded) overlap radar across other local lines
         let my_dirty: HashSet<&str> = all_dirty.iter().map(|s| s.as_str()).collect();
         let mut overlaps: BTreeMap<String, Vec<String>> = BTreeMap::new();
         if !my_dirty.is_empty() {
@@ -2257,18 +2390,42 @@ impl Repo {
                 if other.name == line_name {
                     continue;
                 }
-                for dp in &other.dirty_paths {
+                for dp in other.dirty_paths.iter().chain(other.unlanded_paths.iter()) {
                     if my_dirty.contains(dp.as_str()) {
-                        overlaps.entry(dp.clone()).or_default().push(other.name.clone());
+                        let entry = overlaps.entry(dp.clone()).or_default();
+                        if !entry.contains(&other.name) {
+                            entry.push(other.name.clone());
+                        }
                     }
                 }
             }
         }
 
-        Ok(StatusReport { line: line.name, layer_heads: line.layer_heads, changes_by_layer, overlaps })
+        Ok(StatusReport {
+            line: line.name,
+            layer_heads: line.layer_heads,
+            changes_by_layer,
+            overlaps,
+            unlanded_paths: line.unlanded_paths,
+            base_ahead: 0,
+            ahead_commits: Vec::new(),
+            base_behind: 0,
+            latest_checkpoint: None,
+            checks_at_head: Vec::new(),
+            next: Vec::new(),
+        })
     }
 
     pub fn diff(&self, line_name: &str, layer_filter: Option<&str>) -> Result<String> {
+        self.diff_paths(line_name, layer_filter, &[])
+    }
+
+    pub fn diff_paths(
+        &self,
+        line_name: &str,
+        layer_filter: Option<&str>,
+        path_filters: &[String],
+    ) -> Result<String> {
         let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         let current = self.scan_line_workspace(&line)?;
         let mut out = String::new();
@@ -2287,6 +2444,13 @@ impl Repo {
             };
             let all_paths: BTreeSet<&String> = cur_files.keys().chain(base_files.keys()).collect();
             for p in all_paths {
+                if !path_filters.is_empty()
+                    && !path_filters
+                        .iter()
+                        .any(|f| p == f || p.starts_with(&format!("{f}/")))
+                {
+                    continue;
+                }
                 let old = base_files.get(p).map(|f| f.bytes.as_slice()).unwrap_or(&[]);
                 let new = cur_files.get(p).map(|f| f.bytes.as_slice()).unwrap_or(&[]);
                 if old != new {
@@ -2308,18 +2472,61 @@ impl Repo {
         let st = self.status(line_name)?;
         let mut line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
 
-        let dirty_layers: Vec<String> = match &opts.layer {
+        // Apply `opts.paths` BEFORE checking dirty layers so committing a single `main` path
+        // never trips the ADR-0003 leak guard over an unrelated dirty file in `private`.
+        let path_filter: Option<Vec<String>> = if opts.paths.is_empty() {
+            None
+        } else {
+            Some(
+                opts.paths
+                    .iter()
+                    .map(|p| p.trim_start_matches("./").trim_end_matches('/').to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect(),
+            )
+        };
+        let path_matches = |p: &str| -> bool {
+            match &path_filter {
+                None => true,
+                Some(filters) => filters
+                    .iter()
+                    .any(|f| p == f || p.starts_with(&format!("{f}/"))),
+            }
+        };
+        let layer_has_matching_changes = |l: &str| -> bool {
+            st.changes_by_layer
+                .get(l)
+                .is_some_and(|items| items.iter().any(|it| path_matches(&it.path)))
+        };
+
+        let mut dirty_layers: Vec<String> = match &opts.layer {
             Some(l) => {
-                if st.changes_by_layer.contains_key(l) || opts.amend {
+                if layer_has_matching_changes(l) || opts.amend {
                     vec![l.clone()]
                 } else {
                     bail!("nothing to commit in layer '{l}'");
                 }
             }
-            None => st.changes_by_layer.keys().cloned().collect(),
+            None => st
+                .changes_by_layer
+                .keys()
+                .filter(|l| layer_has_matching_changes(l))
+                .cloned()
+                .collect(),
         };
 
-        if dirty_layers.is_empty() && !opts.amend {
+        if dirty_layers.is_empty() && opts.amend {
+            if line.layer_heads.contains_key("main") {
+                dirty_layers.push("main".to_string());
+            } else {
+                bail!("nothing to amend on line '{line_name}'");
+            }
+        }
+
+        if dirty_layers.is_empty() {
+            if path_filter.is_some() {
+                bail!("nothing to commit for specified path(s) on line '{line_name}'");
+            }
             bail!("nothing to commit on line '{line_name}'");
         }
 
@@ -2332,11 +2539,6 @@ impl Repo {
 
         let before = self.snapshot_state_json()?;
         let scanned = self.scan_line_workspace(&line)?;
-        let path_filter: Option<HashSet<String>> = if opts.paths.is_empty() {
-            None
-        } else {
-            Some(opts.paths.iter().map(|p| p.trim_start_matches("./").to_string()).collect())
-        };
 
         let mut created = Vec::new();
         let author_name = opts.author.clone().unwrap_or_else(|| self.global_cfg.peer.name.clone());
@@ -2351,19 +2553,24 @@ impl Repo {
                 None => BTreeMap::new(),
             };
             let cur_files = scanned.get(layer_name).cloned().unwrap_or_default();
-            let target_files = match &path_filter {
-                None => cur_files,
-                Some(filter) => {
-                    let mut merged = base_files.clone();
-                    for p in filter {
-                        if let Some(cf) = cur_files.get(p) {
-                            merged.insert(p.clone(), cf.clone());
-                        } else {
-                            merged.remove(p);
-                        }
+            let target_files = if path_filter.is_none() {
+                cur_files
+            } else {
+                let mut merged = base_files.clone();
+                let candidate_paths: BTreeSet<String> = base_files
+                    .keys()
+                    .chain(cur_files.keys())
+                    .filter(|p| path_matches(p))
+                    .cloned()
+                    .collect();
+                for p in candidate_paths {
+                    if let Some(cf) = cur_files.get(&p) {
+                        merged.insert(p, cf.clone());
+                    } else {
+                        merged.remove(&p);
                     }
-                    merged
                 }
+                merged
             };
 
             let rec = if layer_name == "main" {
@@ -2467,12 +2674,26 @@ impl Repo {
             created.push(rec);
         }
 
-        // Open a fresh Change-ID for the next working copy commit
+        // Open a fresh Change-ID for the next working copy commit and refresh unlanded paths
+        // so sibling lines' overlap radar stays accurate immediately after `snap`.
         line.change_id = new_change_id();
+        let unlanded = if line_name == "main" {
+            Vec::new()
+        } else {
+            line.layer_heads
+                .get("main")
+                .map(|h| self.unlanded_paths_against_ref("refs/heads/main", h))
+                .unwrap_or_default()
+        };
         self.db.write(|tx| {
             tx.execute(
-                "UPDATE lines SET layer_heads_json = ?1, change_id = ?2, dirty_paths_json = '[]' WHERE name = ?3",
-                params![serde_json::to_string(&line.layer_heads)?, line.change_id, line_name],
+                "UPDATE lines SET layer_heads_json = ?1, change_id = ?2, dirty_paths_json = '[]', unlanded_paths_json = ?3 WHERE name = ?4",
+                params![
+                    serde_json::to_string(&line.layer_heads)?,
+                    line.change_id,
+                    serde_json::to_string(&unlanded)?,
+                    line_name
+                ],
             )?;
             Ok(())
         })?;
@@ -2487,35 +2708,40 @@ impl Repo {
     // -------------------------------------------------------------------------
 
     pub fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>> {
-        let mut anc_a = HashSet::new();
-        let mut stack = vec![a.to_string()];
-        while let Some(cur) = stack.pop() {
-            if !anc_a.insert(cur.clone()) {
-                continue;
-            }
-            if let Some(c) = self.get_commit(&cur)? {
-                for p in c.parents {
+        self.db.read(|conn| {
+            let mut stmt = conn.prepare("SELECT parents_json FROM commits WHERE oid = ?1")?;
+            let mut parents_of = |oid: &str| -> Result<Vec<String>> {
+                let raw: Option<String> = stmt.query_row(params![oid], |r| r.get(0)).optional()?;
+                Ok(raw
+                    .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+                    .unwrap_or_default())
+            };
+            let mut anc_a = HashSet::new();
+            let mut stack = vec![a.to_string()];
+            while let Some(cur) = stack.pop() {
+                if !anc_a.insert(cur.clone()) {
+                    continue;
+                }
+                for p in parents_of(&cur)? {
                     stack.push(p);
                 }
             }
-        }
-        let mut q = std::collections::VecDeque::new();
-        let mut seen = HashSet::new();
-        q.push_back(b.to_string());
-        while let Some(cur) = q.pop_front() {
-            if !seen.insert(cur.clone()) {
-                continue;
-            }
-            if anc_a.contains(&cur) {
-                return Ok(Some(cur));
-            }
-            if let Some(c) = self.get_commit(&cur)? {
-                for p in c.parents {
+            let mut q = std::collections::VecDeque::new();
+            let mut seen = HashSet::new();
+            q.push_back(b.to_string());
+            while let Some(cur) = q.pop_front() {
+                if !seen.insert(cur.clone()) {
+                    continue;
+                }
+                if anc_a.contains(&cur) {
+                    return Ok(Some(cur));
+                }
+                for p in parents_of(&cur)? {
                     q.push_back(p);
                 }
             }
-        }
-        Ok(None)
+            Ok(None)
+        })
     }
 
     /// Return true iff `ancestor_oid` is reachable from `descendant_oid` following all parents.
@@ -2523,40 +2749,48 @@ impl Repo {
         if ancestor_oid == descendant_oid {
             return Ok(true);
         }
-        let mut q = std::collections::VecDeque::new();
-        let mut seen = HashSet::new();
-        q.push_back(descendant_oid.to_string());
-        while let Some(cur) = q.pop_front() {
-            if cur == ancestor_oid {
-                return Ok(true);
-            }
-            if !seen.insert(cur.clone()) {
-                continue;
-            }
-            if let Some(c) = self.get_commit(&cur)? {
-                for p in c.parents {
-                    q.push_back(p);
+        self.db.read(|conn| {
+            let mut stmt = conn.prepare("SELECT parents_json FROM commits WHERE oid = ?1")?;
+            let mut q = std::collections::VecDeque::new();
+            let mut seen = HashSet::new();
+            q.push_back(descendant_oid.to_string());
+            while let Some(cur) = q.pop_front() {
+                if cur == ancestor_oid {
+                    return Ok(true);
+                }
+                if !seen.insert(cur.clone()) {
+                    continue;
+                }
+                let raw: Option<String> = stmt.query_row(params![&cur], |r| r.get(0)).optional()?;
+                if let Some(ps) = raw.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()) {
+                    for p in ps {
+                        q.push_back(p);
+                    }
                 }
             }
-        }
-        Ok(false)
+            Ok(false)
+        })
     }
 
     fn ancestors_of(&self, start_oid: &str) -> Result<HashSet<String>> {
-        let mut anc = HashSet::new();
-        let mut q = std::collections::VecDeque::new();
-        q.push_back(start_oid.to_string());
-        while let Some(cur) = q.pop_front() {
-            if !anc.insert(cur.clone()) {
-                continue;
-            }
-            if let Some(c) = self.get_commit(&cur)? {
-                for p in c.parents {
-                    q.push_back(p);
+        self.db.read(|conn| {
+            let mut stmt = conn.prepare("SELECT parents_json FROM commits WHERE oid = ?1")?;
+            let mut anc = HashSet::new();
+            let mut q = std::collections::VecDeque::new();
+            q.push_back(start_oid.to_string());
+            while let Some(cur) = q.pop_front() {
+                if !anc.insert(cur.clone()) {
+                    continue;
+                }
+                let raw: Option<String> = stmt.query_row(params![&cur], |r| r.get(0)).optional()?;
+                if let Some(ps) = raw.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()) {
+                    for p in ps {
+                        q.push_back(p);
+                    }
                 }
             }
-        }
-        Ok(anc)
+            Ok(anc)
+        })
     }
 
     fn merge_file_maps(
@@ -2564,34 +2798,59 @@ impl Repo {
         base: &BTreeMap<String, FlatFile>,
         ours: &BTreeMap<String, FlatFile>,
         theirs: &BTreeMap<String, FlatFile>,
-    ) -> (BTreeMap<String, FlatFile>, Vec<String>) {
+    ) -> (BTreeMap<String, FlatFile>, Vec<String>, Vec<layr_api::ConflictHunk>, Vec<String>) {
         let mut out = BTreeMap::new();
         let mut conflicted = Vec::new();
+        let mut hunks = Vec::new();
+        let mut auto_resolved = Vec::new();
         let paths: BTreeSet<&String> = base.keys().chain(ours.keys()).chain(theirs.keys()).collect();
         for p in paths {
             match (base.get(p), ours.get(p), theirs.get(p)) {
-                (_, Some(o), Some(t)) if o.bytes == t.bytes && o.symlink == t.symlink => {
+                (Some(b), Some(o), Some(t)) if Self::flat_file_same_content(b, o) => {
+                    out.insert(p.clone(), t.clone());
+                }
+                (Some(b), Some(o), Some(t)) if Self::flat_file_same_content(b, t) => {
+                    out.insert(p.clone(), o.clone());
+                }
+                (_, Some(o), Some(t)) if Self::flat_file_same_content(o, t) => {
                     out.insert(p.clone(), o.clone());
                 }
                 (Some(b), Some(o), Some(t)) => {
-                    let res = merge_3way(&b.bytes, &o.bytes, &t.bytes);
-                    if res.has_conflicts {
+                    if o.symlink != t.symlink {
                         conflicted.push(p.clone());
+                        out.insert(p.clone(), o.clone());
+                    } else {
+                        let res = merge_3way(&b.bytes, &o.bytes, &t.bytes);
+                        if res.has_conflicts {
+                            conflicted.push(p.clone());
+                            hunks.extend(extract_conflict_hunks(p, &res.content));
+                        } else if res.auto_resolved {
+                            auto_resolved.push(p.clone());
+                        }
+                        let mode = if o.mode == b.mode { t.mode } else { o.mode };
+                        out.insert(
+                            p.clone(),
+                            FlatFile { mode, bytes: res.content, symlink: o.symlink, mtime: now_unix() },
+                        );
                     }
-                    out.insert(
-                        p.clone(),
-                        FlatFile { mode: o.mode, bytes: res.content, symlink: o.symlink, mtime: now_unix() },
-                    );
                 }
                 (None, Some(o), Some(t)) => {
-                    let res = merge_3way(&[], &o.bytes, &t.bytes);
-                    if res.has_conflicts {
+                    if o.symlink != t.symlink {
                         conflicted.push(p.clone());
+                        out.insert(p.clone(), o.clone());
+                    } else {
+                        let res = merge_3way(&[], &o.bytes, &t.bytes);
+                        if res.has_conflicts {
+                            conflicted.push(p.clone());
+                            hunks.extend(extract_conflict_hunks(p, &res.content));
+                        } else if res.auto_resolved {
+                            auto_resolved.push(p.clone());
+                        }
+                        out.insert(
+                            p.clone(),
+                            FlatFile { mode: o.mode, bytes: res.content, symlink: o.symlink, mtime: now_unix() },
+                        );
                     }
-                    out.insert(
-                        p.clone(),
-                        FlatFile { mode: o.mode, bytes: res.content, symlink: o.symlink, mtime: now_unix() },
-                    );
                 }
                 (None, Some(o), None) => {
                     out.insert(p.clone(), o.clone());
@@ -2601,9 +2860,10 @@ impl Repo {
                 }
                 (Some(b), Some(o), None) => {
                     // Deleted on theirs: keep if modified on ours (conflict), else delete
-                    if o.bytes != b.bytes {
+                    if !Self::flat_file_same_content(o, b) {
                         conflicted.push(p.clone());
                         let res = merge_3way(&b.bytes, &o.bytes, &[]);
+                        hunks.extend(extract_conflict_hunks(p, &res.content));
                         out.insert(
                             p.clone(),
                             FlatFile { mode: o.mode, bytes: res.content, symlink: o.symlink, mtime: now_unix() },
@@ -2611,9 +2871,10 @@ impl Repo {
                     }
                 }
                 (Some(b), None, Some(t)) => {
-                    if t.bytes != b.bytes {
+                    if !Self::flat_file_same_content(t, b) {
                         conflicted.push(p.clone());
                         let res = merge_3way(&b.bytes, &[], &t.bytes);
+                        hunks.extend(extract_conflict_hunks(p, &res.content));
                         out.insert(
                             p.clone(),
                             FlatFile { mode: t.mode, bytes: res.content, symlink: t.symlink, mtime: now_unix() },
@@ -2623,7 +2884,7 @@ impl Repo {
                 (Some(_), None, None) | (None, None, None) => {}
             }
         }
-        (out, conflicted)
+        (out, conflicted, hunks, auto_resolved)
     }
 
     /// Compute the merge candidate for merging `source_rev` into `line_name` on `Layer("main")`
@@ -2711,6 +2972,8 @@ impl Repo {
                 is_fast_forward: true,
                 has_conflicts,
                 conflicted_paths: Vec::new(),
+                conflict_hunks: Vec::new(),
+                auto_resolved_paths: Vec::new(),
                 op_summary: format!("ff-merge {source_rev} into {line_name}"),
             });
         }
@@ -2722,7 +2985,8 @@ impl Repo {
         let ours_files = self.read_commit_files(&self.get_commit(&ours_oid)?.unwrap())?;
         let theirs_files = self.read_commit_files(&self.get_commit(&theirs_oid)?.unwrap())?;
 
-        let (merged, conflicted) = self.merge_file_maps(&base_files, &ours_files, &theirs_files);
+        let (merged, conflicted, conflict_hunks, auto_resolved_paths) =
+            self.merge_file_maps(&base_files, &ours_files, &theirs_files);
         let msg = format!("Merge {} into {line_name}", short_oid(&theirs_oid));
         let commit = self.create_main_commit(
             &merged,
@@ -2750,8 +3014,10 @@ impl Repo {
             old_heads,
             candidate_oid: commit.oid,
             is_fast_forward: false,
-            has_conflicts: !conflicted.is_empty(),
+            has_conflicts: !conflicted.is_empty() || commit.has_conflicts,
             conflicted_paths: conflicted,
+            conflict_hunks,
+            auto_resolved_paths,
             op_summary: msg,
         })
     }
@@ -2829,6 +3095,8 @@ impl Repo {
             base_oid: Some(expected_old.to_string()),
             has_conflicts: prep.has_conflicts,
             conflicted_paths: prep.conflicted_paths,
+            conflict_hunks: prep.conflict_hunks,
+            auto_resolved_paths: prep.auto_resolved_paths,
         })
     }
 
@@ -2868,6 +3136,8 @@ impl Repo {
                 base_oid: None,
                 has_conflicts,
                 conflicted_paths: Vec::new(),
+                conflict_hunks: Vec::new(),
+                auto_resolved_paths: Vec::new(),
             });
         }
 
@@ -2913,6 +3183,8 @@ impl Repo {
 
         let mut new_tip = onto_oid;
         let mut all_conflicts = Vec::new();
+        let mut all_auto = Vec::new();
+        let mut final_merged: Option<BTreeMap<String, FlatFile>> = None;
         for c in chain {
             let parent_files = match c.parents.first() {
                 Some(p) => self.read_commit_files(&self.get_commit(p)?.unwrap())?,
@@ -2920,8 +3192,18 @@ impl Repo {
             };
             let c_files = self.read_commit_files(&c)?;
             let onto_files = self.read_commit_files(&self.get_commit(&new_tip)?.unwrap())?;
-            let (merged, conflicted) = self.merge_file_maps(&parent_files, &onto_files, &c_files);
-            all_conflicts.extend(conflicted);
+            let (merged, conflicted, _hunks, auto_res) =
+                self.merge_file_maps(&parent_files, &onto_files, &c_files);
+            for p in conflicted {
+                if !all_conflicts.contains(&p) {
+                    all_conflicts.push(p);
+                }
+            }
+            for p in auto_res {
+                if !all_auto.contains(&p) {
+                    all_auto.push(p);
+                }
+            }
             let (author_name, author_email) = parse_author_name_email(
                 &c.author,
                 &self.global_cfg.peer.name,
@@ -2937,6 +3219,17 @@ impl Repo {
                 None,
             )?;
             new_tip = rebased.oid;
+            final_merged = Some(merged);
+        }
+
+        // Extract conflict hunks from the final rebased tree so line coordinates match `new_tip`.
+        let mut final_hunks = Vec::new();
+        if let Some(ref fm) = final_merged {
+            for p in &all_conflicts {
+                if let Some(f) = fm.get(p) {
+                    final_hunks.extend(extract_conflict_hunks(p, &f.bytes));
+                }
+            }
         }
 
         if let Some(ref_name) = &line.attached_ref {
@@ -2953,6 +3246,8 @@ impl Repo {
             base_oid: Some(head_oid),
             has_conflicts: !all_conflicts.is_empty(),
             conflicted_paths: all_conflicts,
+            conflict_hunks: final_hunks,
+            auto_resolved_paths: all_auto,
         })
     }
 
@@ -2976,7 +3271,8 @@ impl Repo {
         };
         let pick_files = self.read_commit_files(&pick_c)?;
         let head_files = self.read_commit_files(&self.get_commit(&head_oid)?.unwrap())?;
-        let (merged, conflicted) = self.merge_file_maps(&parent_files, &head_files, &pick_files);
+        let (merged, conflicted, conflict_hunks, auto_resolved_paths) =
+            self.merge_file_maps(&parent_files, &head_files, &pick_files);
         let (author_name, author_email) = parse_author_name_email(
             &pick_c.author,
             &self.global_cfg.peer.name,
@@ -3005,6 +3301,8 @@ impl Repo {
             base_oid: Some(head_oid),
             has_conflicts: !conflicted.is_empty(),
             conflicted_paths: conflicted,
+            conflict_hunks,
+            auto_resolved_paths,
         })
     }
 
@@ -3029,7 +3327,8 @@ impl Repo {
         let rev_files = self.read_commit_files(&rev_c)?;
         let head_files = self.read_commit_files(&self.get_commit(&head_oid)?.unwrap())?;
         // Revert = 3-way merge with base=rev_files, ours=head_files, theirs=parent_files
-        let (merged, conflicted) = self.merge_file_maps(&rev_files, &head_files, &parent_files);
+        let (merged, conflicted, conflict_hunks, auto_resolved_paths) =
+            self.merge_file_maps(&rev_files, &head_files, &parent_files);
         let msg = format!("Revert \"{}\"", rev_c.message.lines().next().unwrap_or(&rev_oid));
         let rec = self.create_main_commit(
             &merged,
@@ -3054,16 +3353,27 @@ impl Repo {
             base_oid: Some(head_oid),
             has_conflicts: !conflicted.is_empty(),
             conflicted_paths: conflicted,
+            conflict_hunks,
+            auto_resolved_paths,
         })
     }
 
     fn update_line_main_head(&self, line: &LineRecord, new_oid: &str) -> Result<()> {
         let now = now_unix();
         let ref_name = line.attached_ref.clone().unwrap_or_else(|| format!("refs/heads/{}", line.name));
+        let unlanded = if line.name == "main" {
+            Vec::new()
+        } else {
+            self.unlanded_paths_against_ref("refs/heads/main", new_oid)
+        };
         self.db.write(|tx| {
             tx.execute(
-                "UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]' WHERE name = ?2",
-                params![serde_json::to_string(&line.layer_heads)?, line.name],
+                "UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]', unlanded_paths_json = ?2 WHERE name = ?3",
+                params![
+                    serde_json::to_string(&line.layer_heads)?,
+                    serde_json::to_string(&unlanded)?,
+                    line.name
+                ],
             )?;
             tx.execute(
                 "INSERT INTO refs(layer, name, target_oid, immutable, updated_at) VALUES('main', ?1, ?2, 0, ?3)
@@ -3188,15 +3498,209 @@ impl Repo {
     }
 
     pub fn stash_pop(&self, line_name: &str, stash_ref: Option<&str>) -> Result<MergeResult> {
+        let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         let stashes = self.list_refs(Some("main"), Some("refs/stash/"))?;
         let chosen = match stash_ref {
             Some(r) => stashes.into_iter().find(|s| s.name == r || s.name.ends_with(r)),
-            None => stashes.into_iter().max_by_key(|s| s.updated_at),
+            None => stashes.into_iter().max_by(|a, b| {
+                a.updated_at.cmp(&b.updated_at).then_with(|| a.name.cmp(&b.name))
+            }),
         }
         .ok_or_else(|| anyhow!("no stash found"))?;
-        let res = self.cherry_pick(line_name, &chosen.target_oid)?;
-        self.delete_ref("main", &chosen.name)?;
-        Ok(res)
+
+        let stash_c = self
+            .get_commit(&chosen.target_oid)?
+            .ok_or_else(|| anyhow!("stash commit '{}' not found", chosen.target_oid))?;
+        let base_files = match stash_c.parents.first() {
+            Some(p) => match self.get_commit(p)? {
+                Some(pc) => self.read_commit_files(&pc)?,
+                None => BTreeMap::new(),
+            },
+            None => BTreeMap::new(),
+        };
+        let stash_files = self.read_commit_files(&stash_c)?;
+        let head_oid = line.layer_heads.get("main").cloned();
+        let head_files = match &head_oid {
+            Some(h) => match self.get_commit(h)? {
+                Some(hc) => self.read_commit_files(&hc)?,
+                None => BTreeMap::new(),
+            },
+            None => BTreeMap::new(),
+        };
+
+        // Determine the exact paths touched by the stashed diff so unrelated working-tree edits
+        // are never clobbered or scanned.
+        let mut stash_changed: BTreeSet<String> = BTreeSet::new();
+        for rel in base_files.keys().chain(stash_files.keys()) {
+            let same = match (base_files.get(rel), stash_files.get(rel)) {
+                (Some(a), Some(b)) => Self::flat_file_same_content(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                stash_changed.insert(rel.clone());
+            }
+        }
+
+        let (merged, conflicted, conflict_hunks, auto_resolved_paths) =
+            self.merge_file_maps(&base_files, &head_files, &stash_files);
+
+        let root = Path::new(&line.path);
+        fs::create_dir_all(root)?;
+        let router = self.list_layers().ok().and_then(|ls| LayerRouter::from_layers(&ls).ok());
+
+        let deleted_paths: BTreeSet<&str> = stash_changed
+            .iter()
+            .filter(|rel| !merged.contains_key(rel.as_str()))
+            .map(String::as_str)
+            .collect();
+
+        // Pre-flight checks before mutating any file on disk.
+        for rel in &stash_changed {
+            if let Some(ref r) = router {
+                let layer = r.layer_for_path(rel);
+                if layer != "main" {
+                    bail!(
+                        "stashed path '{rel}' is now routed to layer '{layer}', not 'main'; restore it manually or drop the stash"
+                    );
+                }
+            }
+            // Check symlink ancestors for BOTH writes and deletions so remove_file can never escape the workspace.
+            Self::ensure_no_symlink_ancestors(root, rel)?;
+
+            let dst = root.join(rel);
+            let meta_opt = match dst.symlink_metadata() {
+                Ok(m) => Some(m),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    // ENOTDIR is allowed ONLY when an ancestor path is itself being deleted in phase 1
+                    // (e.g. stash replaces regular file `d` with `d/file`).
+                    let ancestor_deleted = Path::new(rel)
+                        .ancestors()
+                        .skip(1)
+                        .filter_map(|a| a.to_str())
+                        .any(|a| !a.is_empty() && deleted_paths.contains(a));
+                    if ancestor_deleted {
+                        None
+                    } else {
+                        bail!("cannot apply stashed path '{rel}' in line '{line_name}': {e}");
+                    }
+                }
+            };
+
+            if let Some(hf) = head_files.get(rel) {
+                let already_matches_target = merged
+                    .get(rel)
+                    .is_some_and(|mf| Self::disk_matches_flat_file(&dst, mf));
+                let both_deleted = meta_opt.is_none() && !merged.contains_key(rel);
+                if !both_deleted && !Self::disk_matches_flat_file(&dst, hf) && !already_matches_target {
+                    bail!(
+                        "local uncommitted changes to '{rel}' in line '{line_name}' would be overwritten by stash pop; commit or stash them first"
+                    );
+                }
+            } else if let Some(ref md) = meta_opt {
+                if md.is_dir() && merged.contains_key(rel) {
+                    // Replacing a directory with a regular file is safe only if every file currently
+                    // inside that directory is scheduled for deletion in phase 1.
+                    if !Self::dir_entries_all_in(root, &dst, &deleted_paths)? {
+                        bail!(
+                            "directory '{rel}' in line '{line_name}' contains files that would be overwritten by stash pop"
+                        );
+                    }
+                } else {
+                    let already_matches_target = merged
+                        .get(rel)
+                        .is_some_and(|mf| Self::disk_matches_flat_file(&dst, mf));
+                    if !already_matches_target {
+                        bail!(
+                            "untracked file '{rel}' in line '{line_name}' would be overwritten by stash pop"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Apply the merged stash diff directly into the working tree without creating a commit
+        // or moving the line head.
+        // Phase 1: remove deleted paths FIRST (handles case-only renames on case-insensitive APFS
+        // and directory-to-file swaps cleanly).
+        for rel in &stash_changed {
+            if merged.contains_key(rel) {
+                continue;
+            }
+            let dst = root.join(rel);
+            if dst.symlink_metadata().is_ok() && !self.is_managed_cache_symlink(&dst) {
+                if let Err(e) = fs::remove_file(&dst) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(e).with_context(|| {
+                            format!("remove stashed deleted file {}", dst.display())
+                        });
+                    }
+                }
+                let mut cur = dst.parent();
+                while let Some(dir) = cur {
+                    if dir == root || !dir.starts_with(root) {
+                        break;
+                    }
+                    if fs::remove_dir(dir).is_err() {
+                        break;
+                    }
+                    cur = dir.parent();
+                }
+            }
+        }
+        // Phase 2: write added/modified files (including conflict-marked files).
+        for rel in &stash_changed {
+            if let Some(f) = merged.get(rel) {
+                Self::write_flat_file(&root.join(rel), f)?;
+            }
+        }
+
+        // Only drop the stash ref when the working-tree restore completed without conflicts,
+        // matching Git so conflicted stashes are never silently lost. Delete directly without
+        // appending a misleading `ref_delete` op_log entry (undo cannot revert uncommitted disk edits).
+        if conflicted.is_empty() {
+            self.db.write(|tx| {
+                tx.execute(
+                    "DELETE FROM refs WHERE layer = 'main' AND name = ?1",
+                    params![chosen.name],
+                )?;
+                Ok(())
+            })?;
+        }
+
+        Ok(MergeResult {
+            commit_oid: head_oid.unwrap_or_default(),
+            base_oid: Some(chosen.target_oid),
+            has_conflicts: !conflicted.is_empty(),
+            conflicted_paths: conflicted,
+            conflict_hunks,
+            auto_resolved_paths,
+        })
+    }
+
+    fn dir_entries_all_in(root: &Path, dir: &Path, allowed: &BTreeSet<&str>) -> Result<bool> {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            for entry in fs::read_dir(&cur)? {
+                let entry = entry?;
+                let p = entry.path();
+                let md = fs::symlink_metadata(&p)?;
+                if md.is_dir() {
+                    stack.push(p);
+                } else {
+                    let rel = p
+                        .strip_prefix(root)
+                        .ok()
+                        .and_then(|r| r.to_str())
+                        .map(|s| s.replace('\\', "/"));
+                    if !rel.as_deref().is_some_and(|r| allowed.contains(r)) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     // -------------------------------------------------------------------------
@@ -3244,56 +3748,140 @@ impl Repo {
                 })
             }
             fn mine_commits(&self) -> Result<Vec<String>> {
-                let me = &self.repo.global_cfg.peer.name;
+                let expected = format!(
+                    "{} <{}>",
+                    self.repo.global_cfg.peer.name, self.repo.global_cfg.peer.email
+                );
+                let name_prefix = format!("{} <", self.repo.global_cfg.peer.name);
                 self.repo.db.read(|conn| {
                     let mut stmt = conn.prepare(
-                        "SELECT oid FROM commits WHERE layer = ?1 AND author LIKE ?2 ORDER BY timestamp DESC",
+                        "SELECT oid, author FROM commits WHERE layer = ?1 ORDER BY timestamp DESC",
                     )?;
-                    let pat = format!("{me}%");
-                    let rows = stmt.query_map(params![self.layer, pat], |r| r.get(0))?;
+                    let rows = stmt.query_map(params![self.layer], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?;
                     let mut out = Vec::new();
                     for r in rows {
-                        out.push(r?);
+                        let (oid, author) = r?;
+                        if author == expected || author.starts_with(&name_prefix) || author == self.repo.global_cfg.peer.name {
+                            out.push(oid);
+                        }
                     }
                     Ok(out)
                 })
+            }
+            fn author_commits(&self, pattern: &str) -> Result<Vec<String>> {
+                let needle = pattern.to_lowercase();
+                self.repo.db.read(|conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT oid, author FROM commits WHERE layer = ?1 ORDER BY timestamp DESC",
+                    )?;
+                    let rows = stmt.query_map(params![self.layer], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    let mut out = Vec::new();
+                    for r in rows {
+                        let (oid, author) = r?;
+                        if author.to_lowercase().contains(&needle) {
+                            out.push(oid);
+                        }
+                    }
+                    Ok(out)
+                })
+            }
+            fn grep_commits(&self, pattern: &str) -> Result<Vec<String>> {
+                let needle = pattern.to_lowercase();
+                let mut out = Vec::new();
+                for oid in self.all_commits()? {
+                    if let Some(c) = self.repo.get_commit(&oid)? {
+                        if c.message.to_lowercase().contains(&needle) {
+                            out.push(oid);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            fn file_commits(&self, prefix: &str) -> Result<Vec<String>> {
+                let norm = crate::history::normalize_repo_path(prefix)?;
+                let mut out = Vec::new();
+                for oid in self.all_commits()? {
+                    if let Some(c) = self.repo.get_commit(&oid)? {
+                        if self.repo.commit_touches_path_prefix(&c, &norm)? {
+                            out.push(oid);
+                        }
+                    }
+                }
+                Ok(out)
             }
         }
         eval_revset(&Ctx { repo: self, line: line_name, layer }, expr)
     }
 
+    /// Return true iff `commit` modified, added, or deleted any path equal to or under `norm_prefix`.
+    /// Fast path for Git layers: walks only the target directory/file tree entry OIDs vs first parent!
+    pub fn commit_touches_path_prefix(&self, commit: &CommitRecord, norm_prefix: &str) -> Result<bool> {
+        let dir_prefix = format!("{norm_prefix}/");
+        if self.layer_uses_git_objects(&commit.layer) {
+            let cur_oid = self.resolve_git_path_oid(&commit.tree_id, norm_prefix)?;
+            let parent_oid = match commit.parents.first() {
+                Some(p) => match self.get_commit(p)? {
+                    Some(pc) if self.layer_uses_git_objects(&pc.layer) => {
+                        self.resolve_git_path_oid(&pc.tree_id, norm_prefix)?
+                    }
+                    _ => None,
+                },
+                None => None,
+            };
+            return Ok(cur_oid != parent_oid);
+        }
+        if let Some(paths) = self.commit_changed_paths(commit)? {
+            return Ok(paths.iter().any(|p| p == norm_prefix || p.starts_with(&dir_prefix)));
+        }
+        Ok(false)
+    }
+
+    fn resolve_git_path_oid(&self, root_tree_hex: &str, norm: &str) -> Result<Option<(GitOid, u32)>> {
+        let mut cur_tree = GitOid::from_hex(root_tree_hex)?;
+        let segments: Vec<&str> = norm.split('/').collect();
+        for (idx, seg) in segments.iter().enumerate() {
+            let (kind, body) = self.pool.get_git_object(&cur_tree)?;
+            if kind != GitObjKind::Tree {
+                return Ok(None);
+            }
+            let entries = decode_git_tree(&body)?;
+            let Some(entry) = entries.into_iter().find(|e| e.name == *seg) else {
+                return Ok(None);
+            };
+            if idx + 1 == segments.len() {
+                return Ok(Some((entry.oid, entry.mode)));
+            }
+            if entry.mode != 0o040000 {
+                return Ok(None);
+            }
+            cur_tree = entry.oid;
+        }
+        Ok(None)
+    }
+
+    /// Unified revision resolver: delegates directly to `resolve_exact_rev` (supporting `@`, `HEAD`,
+    /// line names, refs, OID prefixes, Change-IDs, and `^`/`~N` parent suffixes everywhere).
+    /// Returns `Ok(None)` only for missing revisions; propagates storage and ambiguity errors.
     pub fn resolve_single_rev(&self, line_name: Option<&str>, layer: &str, rev: &str) -> Result<Option<String>> {
-        if rev == "@" || rev == "HEAD" || rev == "head" {
-            let ln = line_name.unwrap_or("main");
-            if let Some(line) = self.get_line(ln)? {
-                return Ok(line.layer_heads.get(layer).cloned());
-            }
-            return Ok(None);
-        }
-        // Check exact ref or short branch/tag name
-        for candidate in [
-            rev.to_string(),
-            format!("refs/heads/{rev}"),
-            format!("refs/tags/{rev}"),
-            format!("refs/keep/{rev}"),
-            format!("refs/layers/{layer}/heads/{rev}"),
-        ] {
-            if let Some(r) = self.get_ref(layer, &candidate)? {
-                return Ok(Some(r.target_oid));
+        match self.resolve_exact_rev(line_name, layer, rev) {
+            Ok(oid) => Ok(Some(oid)),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("cannot resolve revision")
+                    || msg.contains("has no head commit")
+                    || msg.contains("has no parent #")
+                    || msg.contains("not found")
+                {
+                    Ok(None)
+                } else {
+                    Err(e)
+                }
             }
         }
-        // Check Change-ID or OID prefix
-        self.db.read(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT oid FROM commits WHERE layer = ?1 AND (oid LIKE ?2 OR change_id = ?3) ORDER BY timestamp DESC LIMIT 1",
-            )?;
-            let pref = format!("{rev}%");
-            let mut rows = stmt.query(params![layer, pref, rev])?;
-            if let Some(r) = rows.next()? {
-                return Ok(Some(r.get(0)?));
-            }
-            Ok(None)
-        })
     }
 
     pub fn log(&self, line_name: Option<&str>, layer: &str, revset_expr: Option<&str>, limit: usize) -> Result<Vec<CommitRecord>> {
@@ -3328,33 +3916,15 @@ impl Repo {
     }
 
     pub fn blame(&self, line_name: &str, rel_path: &str) -> Result<Vec<(String, String, usize, String)>> {
-        let _line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
-        let layers = self.list_layers()?;
-        let router = LayerRouter::from_layers(&layers)?;
-        let layer = router.layer_for_path(rel_path).to_string();
-        let commits = self.log(Some(line_name), &layer, None, 200)?;
-        let Some(head) = commits.first() else { bail!("no commits in layer '{layer}'") };
-        let head_files = self.read_commit_files(head)?;
-        let f = head_files.get(rel_path).ok_or_else(|| anyhow!("file '{rel_path}' not found at head"))?;
-        let text = String::from_utf8_lossy(&f.bytes);
-        let mut out = Vec::new();
-        for (idx, ltext) in text.lines().enumerate() {
-            // Find earliest commit in first-parent chain where this line existed identically
-            let mut blamed = head;
-            for c in &commits {
-                if let Ok(cf) = self.read_commit_files(c) {
-                    if let Some(file) = cf.get(rel_path) {
-                        if String::from_utf8_lossy(&file.bytes).lines().any(|x| x == ltext) {
-                            blamed = c;
-                            continue;
-                        }
-                    }
-                }
-                break;
-            }
-            out.push((short_oid(&blamed.oid), blamed.author.clone(), idx + 1, ltext.to_string()));
-        }
-        Ok(out)
+        let norm = crate::history::normalize_repo_path(rel_path)?;
+        let layer = self.resolve_layer_for_path(&norm, None)?;
+        let head_oid = self.resolve_exact_rev(Some(line_name), &layer, "@")?;
+        let res = self.blame_at(&head_oid, &norm, None)?;
+        Ok(res
+            .rows
+            .into_iter()
+            .map(|r| (short_oid(&r.oid), r.author, r.line, r.text))
+            .collect())
     }
 
     // -------------------------------------------------------------------------
@@ -3404,20 +3974,12 @@ impl Repo {
 
     /// Atomically undo the latest operation from `op_log` (restoring refs + lines + workspaces).
     pub fn undo(&self) -> Result<OpLogEntry> {
-        let last: Option<(i64, String, String, String, String, i64)> = self.db.read(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT seq, op_id, kind, summary, before_json, created_at FROM op_log ORDER BY seq DESC LIMIT 1",
-            )?;
-            let mut rows = stmt.query([])?;
-            if let Some(r) = rows.next()? {
-                Ok(Some((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
-            } else {
-                Ok(None)
-            }
-        })?;
-        let (seq, op_id, kind, summary, before_json, created_at) =
-            last.ok_or_else(|| anyhow!("nothing to undo (op_log is empty)"))?;
+        self.undo_expected(None)
+    }
 
+    /// Atomically undo the latest `op_log` entry, optionally asserting `expected_op_id` inside
+    /// the write transaction so parallel agents never accidentally undo a sibling's operation.
+    pub fn undo_expected(&self, expected_op_id: Option<&str>) -> Result<OpLogEntry> {
         let current_heads_by_line: BTreeMap<String, BTreeMap<String, String>> = self
             .list_lines()
             .unwrap_or_default()
@@ -3425,11 +3987,65 @@ impl Repo {
             .map(|l| (l.name, l.layer_heads))
             .collect();
 
-        let snap: serde_json::Value = serde_json::from_str(&before_json)?;
-        let refs: Vec<RefRecord> = serde_json::from_value(snap["refs"].clone())?;
-        let lines: Vec<LineRecord> = serde_json::from_value(snap["lines"].clone())?;
+        let (entry, lines) = self.db.write(|tx| {
+            let last: Option<(i64, String, String, String, String, String, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT seq, op_id, kind, summary, before_json, after_json, created_at FROM op_log ORDER BY seq DESC LIMIT 1",
+                )?;
+                let mut rows = stmt.query([])?;
+                if let Some(r) = rows.next()? {
+                    Some((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                } else {
+                    None
+                }
+            };
+            let (seq, op_id, kind, summary, before_json, after_json, created_at) =
+                last.ok_or_else(|| anyhow!("nothing to undo (op_log is empty)"))?;
 
-        self.db.write(|tx| {
+            if let Some(exp) = expected_op_id {
+                if op_id != exp {
+                    bail!(
+                        "refused undo: latest op_id is '{op_id}' ({summary}), expected '{exp}' (another workspace operated concurrently; check `layr undo --log`)"
+                    );
+                }
+                // Guard against an in-flight concurrent `set_ref` whose ref write committed
+                // before its `op_log` entry was inserted.
+                if let Ok(after_snap) = serde_json::from_str::<serde_json::Value>(&after_json) {
+                    if let Ok(expected_refs) = serde_json::from_value::<Vec<RefRecord>>(after_snap["refs"].clone()) {
+                        let expected_map: BTreeMap<(String, String), String> = expected_refs
+                            .into_iter()
+                            .map(|r| ((r.layer, r.name), r.target_oid))
+                            .collect();
+                        let mut cur_map: BTreeMap<(String, String), String> = BTreeMap::new();
+                        let mut rstmt = tx.prepare("SELECT layer, name, target_oid FROM refs")?;
+                        let rrows = rstmt.query_map([], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                        })?;
+                        for rr in rrows {
+                            let (l, n, o) = rr?;
+                            cur_map.insert((l, n), o);
+                        }
+                        if cur_map != expected_map {
+                            bail!(
+                                "refused undo: refs diverged since op '{op_id}' (concurrent ref update in progress)"
+                            );
+                        }
+                    }
+                }
+            }
+
+            let snap: serde_json::Value = serde_json::from_str(&before_json)?;
+            let refs: Vec<RefRecord> = serde_json::from_value(snap["refs"].clone())?;
+            let lines: Vec<LineRecord> = serde_json::from_value(snap["lines"].clone())?;
+
             tx.execute("DELETE FROM refs", [])?;
             for r in &refs {
                 tx.execute(
@@ -3440,8 +4056,8 @@ impl Repo {
             tx.execute("DELETE FROM lines", [])?;
             for l in &lines {
                 tx.execute(
-                    "INSERT INTO lines(name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, created_at)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT INTO lines(name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, unlanded_paths_json, created_at)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                     params![
                         l.name,
                         l.path,
@@ -3451,12 +4067,13 @@ impl Repo {
                         l.attached_ref,
                         l.change_id,
                         serde_json::to_string(&l.dirty_paths)?,
+                        serde_json::to_string(&l.unlanded_paths)?,
                         l.created_at
                     ],
                 )?;
             }
             tx.execute("DELETE FROM op_log WHERE seq = ?1", params![seq])?;
-            Ok(())
+            Ok((OpLogEntry { seq, op_id, kind, summary, created_at }, lines))
         })?;
 
         for l in &lines {
@@ -3467,7 +4084,7 @@ impl Repo {
             }
             self.refresh_line_git(&l.name)?;
         }
-        Ok(OpLogEntry { seq, op_id, kind, summary, created_at })
+        Ok(entry)
     }
 
     // -------------------------------------------------------------------------

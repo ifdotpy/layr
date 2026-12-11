@@ -1,16 +1,20 @@
 //! Unified ephemeral `Workspace::run`, `bisect`, `--on <peer>` LAN offload,
 //! and automated `drain_merge_queue` with Atomic Merge-with-Warm-Cache (ADR-0006, ADR-0007).
 
+pub mod lease;
 pub mod sandbox;
+pub use lease::{resolve_lease_mode, LeaseMode, MachineLease, LEASE_TICKET_ENV, RUN_SLOTS_ENV};
 pub use sandbox::{build_sandboxed_command, SandboxPolicy};
 
 use anyhow::{anyhow, bail, Context, Result};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use layr_cache::{CacheEntryRecord, CacheManager, PlatformKey};
 use layr_collab::{
-    atomic_merge_with_warm_cache_cas, attach_with_blobs, check_merge_gate, list_changes,
-    set_change_status, AttachmentKind, ChangeStatus, QueueDrainOutcome, WarmCacheAttach,
+    atomic_merge_with_warm_cache_cas, attach_with_blobs, check_merge_gate, check_non_check_gate,
+    list_attachments, list_changes, set_change_status, verify_attachment, AttachmentKind,
+    ChangeStatus, QueueDrainOutcome, WarmCacheAttach,
 };
-use layr_core::{now_unix, Repo, RepoConfig};
+use layr_core::{now_unix, CheckDecl, Repo, RepoConfig};
 use layr_net::{
     sync_push, PeerClient, RemoteRunHandler, RemoteRunRequest, RemoteRunResponse, RemoteTransport,
 };
@@ -34,6 +38,7 @@ pub struct RunSpec {
     pub keep_workspace: bool,
     pub env: BTreeMap<String, String>,
     pub sandbox: SandboxPolicy,
+    pub lease: LeaseMode,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,6 +52,10 @@ pub struct RunResult {
     pub workspace_path: Option<String>,
     pub check_attachment_id: Option<String>,
     pub saved_caches: Vec<CacheEntryRecord>,
+    #[serde(default)]
+    pub skipped_unchanged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_from_commit: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -56,6 +65,201 @@ pub struct BisectResult {
     pub tested: Vec<(String, i32)>,
 }
 
+/// Collect visible encrypted/stacked layer heads overlaid into a local run workspace.
+pub fn collect_visible_private_heads(
+    repo: &Repo,
+    no_private: bool,
+) -> BTreeMap<String, String> {
+    let mut heads = BTreeMap::new();
+    if !no_private {
+        if let Ok(keys) = repo.layer_keys() {
+            for lname in keys.keys() {
+                if let Ok(Some(r)) = repo.get_ref(lname, &format!("refs/layers/{lname}/heads/main")) {
+                    heads.insert(lname.clone(), r.target_oid);
+                }
+            }
+        }
+    }
+    heads
+}
+
+fn host_toolchain_key() -> &'static str {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| PlatformKey::for_adapter("cargo").toolchain)
+        .as_str()
+}
+
+/// Compute a deterministic versioned fingerprint for a declared named check so input-based
+/// ancestor reuse only reuses attestations produced under matching command, globs, platform,
+/// host toolchain, sandbox policy (including RW/RO/deny paths), visible private-layer heads, and explicit env.
+pub fn compute_check_fingerprint(
+    check_name: &str,
+    command: &[String],
+    inputs: &[String],
+    sandbox: &SandboxPolicy,
+    private_heads: &BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"layr-check-fp-v3\0");
+    hasher.update(check_name.as_bytes());
+    hasher.update(b"\0os=");
+    hasher.update(std::env::consts::OS.as_bytes());
+    hasher.update(b"\0arch=");
+    hasher.update(std::env::consts::ARCH.as_bytes());
+    hasher.update(b"\0tc=");
+    hasher.update(host_toolchain_key().as_bytes());
+    for arg in command {
+        hasher.update(b"\0arg=");
+        hasher.update(arg.as_bytes());
+    }
+    let mut sorted_inputs = inputs.to_vec();
+    sorted_inputs.sort();
+    for pat in &sorted_inputs {
+        hasher.update(b"\0in=");
+        hasher.update(pat.as_bytes());
+    }
+    hasher.update(b"\0sb=");
+    hasher.update(if sandbox.enabled { b"1" } else { b"0" });
+    hasher.update(if sandbox.no_private { b"1" } else { b"0" });
+    hasher.update(if sandbox.no_network { b"1" } else { b"0" });
+    for p in &sandbox.extra_ro_paths {
+        hasher.update(b"\0ro=");
+        hasher.update(p.to_string_lossy().as_bytes());
+    }
+    for p in &sandbox.extra_rw_paths {
+        hasher.update(b"\0rw=");
+        hasher.update(p.to_string_lossy().as_bytes());
+    }
+    for p in &sandbox.deny_read_paths {
+        hasher.update(b"\0deny=");
+        hasher.update(p.to_string_lossy().as_bytes());
+    }
+    for (lname, head_oid) in private_heads {
+        hasher.update(b"\0priv=");
+        hasher.update(lname.as_bytes());
+        hasher.update(b"@");
+        hasher.update(head_oid.as_bytes());
+    }
+    for (k, v) in env {
+        hasher.update(b"\0env=");
+        hasher.update(k.as_bytes());
+        hasher.update(b"=");
+        hasher.update(v.as_bytes());
+    }
+    hex::encode(hasher.finalize().as_bytes())
+}
+
+fn compile_input_globs(patterns: &[String]) -> Result<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for pat in patterns {
+        let g = GlobBuilder::new(pat)
+            .literal_separator(true)
+            .build()
+            .with_context(|| format!("invalid check input glob '{pat}'"))?;
+        builder.add(g);
+    }
+    Ok(builder.build()?)
+}
+
+/// Preflight check: if a declared named check has non-empty `inputs` globs, walk first-parent
+/// ancestors of `commit_oid` to find the nearest verified executed check attestation with the
+/// same fingerprint where no matching input path changed. If the latest executed result on an
+/// ancestor failed, refuses reuse immediately. On hit, records a signed check attachment on
+/// `commit_oid` (`reused_from_commit`) so exact-commit merge gates accept it.
+pub fn try_reuse_unchanged_check(
+    repo: &Repo,
+    commit_oid: &str,
+    check_name: &str,
+    decl: &CheckDecl,
+    command: &[String],
+    sandbox: &SandboxPolicy,
+    private_heads: &BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
+) -> Result<Option<RunResult>> {
+    if decl.inputs.is_empty() {
+        return Ok(None);
+    }
+    let glob_set = compile_input_globs(&decl.inputs)?;
+    let expected_fp =
+        compute_check_fingerprint(check_name, command, &decl.inputs, sandbox, private_heads, env);
+
+    // Walk first-parent chain up to 100 commits (including `commit_oid` itself for identical rerun).
+    let mut cur = Some(commit_oid.to_string());
+    let mut seen = std::collections::HashSet::new();
+    let mut steps = 0usize;
+
+    while let Some(cand_oid) = cur {
+        if !seen.insert(cand_oid.clone()) || steps >= 100 {
+            break;
+        }
+        steps += 1;
+
+        let atts = list_attachments(repo, Some("commit"), Some(&cand_oid), Some(AttachmentKind::Check))?;
+        // Find the LATEST verified actual execution matching this check & fingerprint (regardless of pass/fail).
+        let latest_exec = atts.into_iter().rev().find(|att| {
+            let name_ok = att.payload.get("check").and_then(|v| v.as_str()) == Some(check_name);
+            let fp_ok = att.payload.get("check_fingerprint").and_then(|v| v.as_str())
+                == Some(expected_fp.as_str());
+            let is_executed = att.payload.get("reused_from_commit").is_none();
+            name_ok && fp_ok && is_executed && verify_attachment(repo, att).unwrap_or(false)
+        });
+
+        if let Some(anc_att) = latest_exec {
+            // If the latest execution failed, never mask it with an older pass!
+            if anc_att.payload.get("exit_code").and_then(|v| v.as_i64()) != Some(0) {
+                break;
+            }
+            let changed_paths = repo
+                .changed_paths_between(&cand_oid, commit_oid)?
+                .ok_or_else(|| anyhow!("unable to diff '{cand_oid}'..'{commit_oid}'"))?;
+            let touches_input = changed_paths.iter().any(|p| glob_set.is_match(p));
+            if !touches_input {
+                let exact_tree_reuse = changed_paths.is_empty();
+                let new_att = attach_with_blobs(
+                    repo,
+                    "commit",
+                    commit_oid,
+                    AttachmentKind::Check,
+                    serde_json::json!({
+                        "check": check_name,
+                        "exit_code": 0,
+                        "duration_ms": 0,
+                        "command": command,
+                        "os": std::env::consts::OS,
+                        "arch": std::env::consts::ARCH,
+                        "check_fingerprint": expected_fp,
+                        "reused_from_commit": cand_oid,
+                        "reused_attachment_id": anc_att.id,
+                        "exact_tree_reuse": exact_tree_reuse,
+                    }),
+                    Vec::new(),
+                )?;
+                return Ok(Some(RunResult {
+                    commit_oid: commit_oid.to_string(),
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: 0,
+                    runner_peer: repo.global_cfg.peer.id.clone(),
+                    workspace_path: None,
+                    check_attachment_id: Some(new_att.id),
+                    saved_caches: Vec::new(),
+                    skipped_unchanged: true,
+                    reused_from_commit: Some(cand_oid),
+                }));
+            }
+            // Nearest passing ancestor had matching inputs modified -> must run fresh.
+            break;
+        }
+
+        cur = repo
+            .get_commit(&cand_oid)?
+            .and_then(|c| c.parents.into_iter().next());
+    }
+    Ok(None)
+}
+
 /// Single unified ephemeral execution entrypoint (`ADR-0007`).
 /// Handles local ad-hoc runs, named `--check` runs, and `--on <peer>` LAN offload.
 pub fn run_workspace(repo: &Repo, mut spec: RunSpec) -> Result<RunResult> {
@@ -63,10 +267,12 @@ pub fn run_workspace(repo: &Repo, mut spec: RunSpec) -> Result<RunResult> {
         .resolve_single_rev(spec.line_context.as_deref(), "main", &spec.rev)?
         .ok_or_else(|| anyhow!("cannot resolve revision '{}'", spec.rev))?;
 
-    // If `--check <name>` is passed without explicit command, load command & save_caches from
-    // effective config (tracked `layr.toml` merged with project-level `<project_dir>/layr.toml`).
+    // If `--check <name>` is passed without explicit command, load command, save_caches, peer,
+    // and input globs from effective config (tracked `layr.toml` merged with project config).
+    let mut declared_check: Option<CheckDecl> = None;
+    let explicit_cmd_override = !spec.command.is_empty();
     if let Some(ref check_name) = spec.check_name {
-        if spec.command.is_empty() {
+        if !explicit_cmd_override {
             let line_rec = repo.get_line(spec.line_context.as_deref().unwrap_or("main"))?;
             let line_path = line_rec.as_ref().map(|l| PathBuf::from(&l.path));
             let rcfg = repo
@@ -75,7 +281,8 @@ pub fn run_workspace(repo: &Repo, mut spec: RunSpec) -> Result<RunResult> {
             let decl = rcfg
                 .checks
                 .get(check_name)
-                .ok_or_else(|| anyhow!("check '{check_name}' not defined in layr.toml or project config"))?;
+                .ok_or_else(|| anyhow!("check '{check_name}' not defined in layr.toml or project config"))?
+                .clone();
             spec.command = vec!["sh".into(), "-c".into(), decl.command.clone()];
             if decl.save_caches {
                 spec.save_caches = true;
@@ -83,6 +290,7 @@ pub fn run_workspace(repo: &Repo, mut spec: RunSpec) -> Result<RunResult> {
             if spec.on_peer.is_none() && decl.peer.is_some() {
                 spec.on_peer = decl.peer.clone();
             }
+            declared_check = Some(decl);
         }
     }
 
@@ -90,14 +298,53 @@ pub fn run_workspace(repo: &Repo, mut spec: RunSpec) -> Result<RunResult> {
         bail!("no command provided (pass -- <cmd...> or --check <name>)");
     }
 
+    let private_heads = collect_visible_private_heads(repo, spec.sandbox.no_private);
+
+    // Preflight input-based check skip BEFORE acquiring any machine lease or materializing workspace.
+    // Never skip when `--keep` or `--save-caches` / `CheckDecl.save_caches` requires fresh artifacts.
+    if let (Some(check_name), Some(decl)) = (&spec.check_name, &declared_check)
+        && !spec.keep_workspace
+        && !spec.save_caches
+        && spec.on_peer.is_none()
+        && let Some(skipped) = try_reuse_unchanged_check(
+            repo,
+            &commit_oid,
+            check_name,
+            decl,
+            &spec.command,
+            &spec.sandbox,
+            &private_heads,
+            &spec.env,
+        )?
+    {
+        return Ok(skipped);
+    }
+
     if let Some(ref remote_name) = spec.on_peer {
         return run_on_remote_peer(repo, &commit_oid, remote_name, &spec);
     }
 
-    run_local(repo, &commit_oid, &spec)
+    let check_fp = spec.check_name.as_deref().map(|cname| {
+        let inputs = declared_check
+            .as_ref()
+            .map(|d| d.inputs.as_slice())
+            .unwrap_or(&[]);
+        compute_check_fingerprint(cname, &spec.command, inputs, &spec.sandbox, &private_heads, &spec.env)
+    });
+
+    run_local(repo, &commit_oid, &spec, check_fp.as_deref())
 }
 
-fn run_local(repo: &Repo, commit_oid: &str, spec: &RunSpec) -> Result<RunResult> {
+fn run_local(
+    repo: &Repo,
+    commit_oid: &str,
+    spec: &RunSpec,
+    check_fingerprint: Option<&str>,
+) -> Result<RunResult> {
+    // Acquire host-local FIFO machine lease BEFORE materializing workspace/caches and hold through
+    // execution, cache publication, and cleanup (#456).
+    let lease = MachineLease::acquire(&repo.home, spec.lease)?;
+
     let run_id = format!("run-{}", uuid::Uuid::now_v7().simple());
     let run_root = repo.project_dir.join("runs").join(&run_id);
     fs::create_dir_all(&run_root)?;
@@ -125,6 +372,7 @@ fn run_local(repo: &Repo, commit_oid: &str, spec: &RunSpec) -> Result<RunResult>
         attached_ref: None,
         change_id: layr_core::new_change_id(),
         dirty_paths: Vec::new(),
+        unlanded_paths: Vec::new(),
         created_at: now_unix(),
     };
     repo.materialize_line_layers(&ephemeral_line)?;
@@ -251,6 +499,9 @@ fn run_local(repo: &Repo, commit_oid: &str, spec: &RunSpec) -> Result<RunResult>
     cmd.current_dir(&run_root);
     cmd.env("LAYR_COMMIT", commit_oid);
     cmd.env("LAYR_RUN_ID", &run_id);
+    if let Some(tid) = lease.ticket_id() {
+        cmd.env(LEASE_TICKET_ENV, tid);
+    }
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
@@ -277,19 +528,23 @@ fn run_local(repo: &Repo, commit_oid: &str, spec: &RunSpec) -> Result<RunResult>
     let mut check_attachment_id = None;
     if let Some(ref check_name) = spec.check_name {
         let log_blob = repo.pool.put_blob(format!("{stdout}\n{stderr}").as_bytes())?;
+        let mut payload = serde_json::json!({
+            "check": check_name,
+            "exit_code": exit_code,
+            "duration_ms": duration_ms,
+            "command": spec.command,
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+        });
+        if let Some(fp) = check_fingerprint {
+            payload["check_fingerprint"] = serde_json::Value::String(fp.to_string());
+        }
         let att = attach_with_blobs(
             repo,
             "commit",
             commit_oid,
             AttachmentKind::Check,
-            serde_json::json!({
-                "check": check_name,
-                "exit_code": exit_code,
-                "duration_ms": duration_ms,
-                "command": spec.command,
-                "os": std::env::consts::OS,
-                "arch": std::env::consts::ARCH,
-            }),
+            payload,
             vec![log_blob],
         )?;
         check_attachment_id = Some(att.id);
@@ -303,6 +558,8 @@ fn run_local(repo: &Repo, commit_oid: &str, spec: &RunSpec) -> Result<RunResult>
         None
     };
 
+    drop(lease);
+
     Ok(RunResult {
         commit_oid: commit_oid.to_string(),
         exit_code,
@@ -313,6 +570,8 @@ fn run_local(repo: &Repo, commit_oid: &str, spec: &RunSpec) -> Result<RunResult>
         workspace_path,
         check_attachment_id,
         saved_caches,
+        skipped_unchanged: false,
+        reused_from_commit: None,
     })
 }
 
@@ -422,6 +681,8 @@ fn run_on_remote_peer(
         workspace_path: None,
         check_attachment_id,
         saved_caches,
+        skipped_unchanged: false,
+        reused_from_commit: None,
     })
 }
 
@@ -431,6 +692,8 @@ pub fn build_remote_run_handler(home: PathBuf) -> RemoteRunHandler {
     Arc::new(move |req: RemoteRunRequest| -> Result<RemoteRunResponse> {
         let repo = Repo::open(&home, &req.project)
             .or_else(|_| Repo::init(&home, &req.project))?;
+        let mut clean_env = req.env.clone();
+        clean_env.remove(LEASE_TICKET_ENV);
         let spec = RunSpec {
             rev: req.commit_oid.clone(),
             line_context: None,
@@ -439,10 +702,11 @@ pub fn build_remote_run_handler(home: PathBuf) -> RemoteRunHandler {
             on_peer: None,
             save_caches: req.save_caches,
             keep_workspace: false,
-            env: req.env.clone(),
+            env: clean_env,
             sandbox: SandboxPolicy::default(),
+            lease: LeaseMode::default(),
         };
-        let res = run_local(&repo, &req.commit_oid, &spec)?;
+        let res = run_local(&repo, &req.commit_oid, &spec, None)?;
         let check_attachment = if let Some(ref att_id) = res.check_attachment_id {
             repo.db.read(|conn| {
                 let mut stmt = conn.prepare(
@@ -561,6 +825,18 @@ pub fn drain_merge_queue(repo: &Repo) -> Result<Vec<QueueDrainOutcome>> {
     let mut outcomes = Vec::new();
 
     for ch in queued {
+        // Verify non-check protection gates (e.g. review approval) BEFORE spawning check runs.
+        let non_check_missing = check_non_check_gate(repo, &ch.target_ref, Some(&ch.id))?;
+        if !non_check_missing.is_empty() {
+            outcomes.push(QueueDrainOutcome {
+                change_id: ch.id,
+                merged: false,
+                result_oid: None,
+                warm_caches_attached: 0,
+                reason: format!("gate unsatisfied: {}", non_check_missing.join(", ")),
+            });
+            continue;
+        }
         let tmp_line_name = format!("_queue-{}", uuid::Uuid::now_v7().simple());
         let target_head = repo.get_ref("main", &ch.target_ref)?.map(|r| r.target_oid);
 
@@ -739,6 +1015,17 @@ pub fn drain_merge_queue_speculative(
                 skipped_for_later.push(ch);
                 continue;
             }
+            let non_check_missing = check_non_check_gate(repo, &ch.target_ref, Some(&ch.id))?;
+            if !non_check_missing.is_empty() {
+                all_outcomes.push(QueueDrainOutcome {
+                    change_id: ch.id,
+                    merged: false,
+                    result_oid: None,
+                    warm_caches_attached: 0,
+                    reason: format!("gate unsatisfied: {}", non_check_missing.join(", ")),
+                });
+                continue;
+            }
             if let Some(ref exp) = ch.expected_target_oid {
                 if cur_base.as_deref() != Some(exp.as_str()) {
                     set_change_status(repo, &ch.id, ChangeStatus::Open, None)?;
@@ -822,6 +1109,9 @@ pub fn drain_merge_queue_speculative(
                                         check_name: Some(chk.clone()),
                                         on_peer: peer.clone(),
                                         save_caches: true,
+                                        lease: LeaseMode::Shared {
+                                            slots: Some(opts.max_parallel.max(1)),
+                                        },
                                         ..Default::default()
                                     },
                                 )?;
@@ -961,6 +1251,7 @@ mod tests {
                 command: "mkdir -p target && grep -q 'OK' val.txt && echo built > target/artifact.o".into(),
                 save_caches: true,
                 peer: None,
+                inputs: Vec::new(),
             },
         );
         rcfg.save(&main_dir).unwrap();
@@ -1145,6 +1436,7 @@ mod tests {
                 command: "sleep 0.15 && test ! -f bad.txt".into(),
                 save_caches: false,
                 peer: None,
+                inputs: Vec::new(),
             },
         );
         rcfg.save(&main_dir).unwrap();
@@ -1190,6 +1482,101 @@ mod tests {
         assert!(files.contains_key("f1.txt"));
         assert!(files.contains_key("f3.txt"));
         assert!(!files.contains_key("bad.txt"));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn check_inputs_globs_skip_unchanged_and_rerun_when_matching_file_changes() {
+        let home = std::env::temp_dir().join(format!(
+            "layr2-inputs-skip-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let repo = Repo::init(&home, "inputsproj").unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        let counter_file = home.join("run_count.txt");
+
+        let mut rcfg = RepoConfig::default();
+        rcfg.checks.insert(
+            "rust-unit".into(),
+            CheckDecl {
+                command: format!("echo run >> '{}'", counter_file.display()),
+                save_caches: false,
+                peer: None,
+                inputs: vec!["src/**/*.rs".into(), "Cargo.toml".into()],
+            },
+        );
+        rcfg.save(&main_dir).unwrap();
+        fs::create_dir_all(main_dir.join("src")).unwrap();
+        fs::write(main_dir.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(main_dir.join("README.md"), "v1\n").unwrap();
+        let c1 = repo
+            .commit("main", CommitOptions { message: "c1".into(), ..Default::default() })
+            .unwrap();
+        let c1_oid = c1[0].oid.clone();
+
+        // 1. First run executes the command
+        let r1 = run_workspace(
+            &repo,
+            RunSpec {
+                rev: c1_oid.clone(),
+                check_name: Some("rust-unit".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r1.exit_code, 0);
+        assert!(!r1.skipped_unchanged);
+        assert_eq!(fs::read_to_string(&counter_file).unwrap().lines().count(), 1);
+
+        // 2. Docs-only commit on feature line (does NOT match `src/**/*.rs` or `Cargo.toml`) -> skipped!
+        repo.protect_ref("refs/heads/main", vec!["rust-unit".into()], false).unwrap();
+        let feat = repo.line_new("feat-docs", Some(&c1_oid), None).unwrap();
+        let feat_dir = PathBuf::from(&feat.path);
+        fs::write(feat_dir.join("README.md"), "v2 docs only\n").unwrap();
+        let c2 = repo
+            .commit("feat-docs", CommitOptions { message: "docs".into(), ..Default::default() })
+            .unwrap();
+        let c2_oid = c2[0].oid.clone();
+        let r2 = run_workspace(
+            &repo,
+            RunSpec {
+                rev: c2_oid.clone(),
+                line_context: Some("feat-docs".into()),
+                check_name: Some("rust-unit".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r2.exit_code, 0);
+        assert!(r2.skipped_unchanged, "docs-only commit must skip rust-unit check");
+        assert_eq!(r2.reused_from_commit.as_deref(), Some(c1_oid.as_str()));
+        assert_eq!(fs::read_to_string(&counter_file).unwrap().lines().count(), 1);
+        // Protected merge gate intentionally refuses a partial glob-only skip (requires an
+        // authoritative execution or exact tree match), while local run still skipped fast!
+        assert_eq!(
+            check_merge_gate(&repo, "refs/heads/main", &c2_oid, None).unwrap(),
+            vec!["check:rust-unit".to_string()]
+        );
+
+        // 3. Edit `src/lib.rs` (matches `src/**/*.rs`) -> MUST execute fresh!
+        fs::write(feat_dir.join("src/lib.rs"), "pub fn a() { 1; }\n").unwrap();
+        let c3 = repo
+            .commit("feat-docs", CommitOptions { message: "edit rs".into(), ..Default::default() })
+            .unwrap();
+        let r3 = run_workspace(
+            &repo,
+            RunSpec {
+                rev: c3[0].oid.clone(),
+                line_context: Some("feat-docs".into()),
+                check_name: Some("rust-unit".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r3.exit_code, 0);
+        assert!(!r3.skipped_unchanged, "editing src/lib.rs must rerun rust-unit");
+        assert_eq!(fs::read_to_string(&counter_file).unwrap().lines().count(), 2);
 
         let _ = fs::remove_dir_all(&home);
     }

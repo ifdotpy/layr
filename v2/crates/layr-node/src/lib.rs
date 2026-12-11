@@ -259,6 +259,7 @@ mod tests {
             cache_failures: false,
             no_cache: false,
             extra_inputs: vec!["input.txt".into()],
+            extra_env: vec![],
         };
 
         // 1. Cold run -> MISS + signs Ed25519 attestation
@@ -914,6 +915,7 @@ mod tests {
             cache_failures: false,
             no_cache: false,
             extra_inputs: vec![],
+            extra_env: vec![],
         };
 
         let invocations = Arc::new(AtomicUsize::new(0));

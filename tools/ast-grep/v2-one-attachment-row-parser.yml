@@ -1,0 +1,8 @@
+id: v2-one-attachment-row-parser
+language: Rust
+severity: error
+message: Parse SQLite `attachments` rows through `crate::parse_attachment_row` in `layr-collab/src/lib.rs` instead of duplicating `AttachmentRecord { ... }` construction.
+files:
+  - v2/crates/layr-collab/src/why.rs
+rule:
+  pattern: AttachmentRecord { $$$ }

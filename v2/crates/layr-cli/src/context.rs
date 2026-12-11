@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use layr_core::{layr_home, Repo};
 use std::env;
 use std::fs;
@@ -10,6 +10,10 @@ pub struct CliCtx {
     pub home: PathBuf,
     pub project: Option<String>,
     pub line: Option<String>,
+    /// Explicitly supplied `--project` flag or `LAYR_PROJECT` env (not cwd-inferred).
+    pub explicit_project: Option<String>,
+    /// Explicitly supplied `--line` flag or `LAYR_LINE` env (not cwd-inferred).
+    pub explicit_line: Option<String>,
     pub json: bool,
     pub cwd: PathBuf,
 }
@@ -21,24 +25,46 @@ impl CliCtx {
         line_flag: Option<String>,
         json: bool,
     ) -> Result<Self> {
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::resolve_at(home_flag, project_flag, line_flag, json, cwd)
+    }
+
+    pub fn resolve_at(
+        home_flag: Option<PathBuf>,
+        project_flag: Option<String>,
+        line_flag: Option<String>,
+        json: bool,
+        cwd: PathBuf,
+    ) -> Result<Self> {
         let home = match home_flag {
             Some(p) => p,
             None => layr_home(),
         };
-        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
-        // Try env vars first if flags are unset
-        let mut project = project_flag.or_else(|| env::var("LAYR_PROJECT").ok());
-        let mut line = line_flag.or_else(|| env::var("LAYR_LINE").ok());
+        // Keep explicit flags/env separate from cwd-inferred selections so long-lived servers
+        // (e.g. `layr mcp serve`) can resolve per-request `cwd` overrides accurately.
+        let explicit_project = project_flag.or_else(|| env::var("LAYR_PROJECT").ok());
+        let explicit_line = line_flag.or_else(|| env::var("LAYR_LINE").ok());
 
-        // Auto-detect `<home>/projects/<project>/lines/<line>` (or `/runs/<run>`) from cwd!
+        let mut project = explicit_project.clone();
+        let mut line = explicit_line.clone();
+
+        // Auto-detect `<home>/projects/<project>/lines/<line>` (or registered line path) from cwd
         if project.is_none() || line.is_none() {
             if let Some((det_p, det_l)) = detect_from_cwd(&home, &cwd) {
-                if project.is_none() {
-                    project = Some(det_p);
-                }
-                if line.is_none() {
-                    line = det_l;
+                match (&project, &det_p) {
+                    (None, _) => {
+                        project = Some(det_p);
+                        if line.is_none() {
+                            line = det_l;
+                        }
+                    }
+                    (Some(cur_p), dp) if cur_p == dp => {
+                        if line.is_none() {
+                            line = det_l;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -53,7 +79,38 @@ impl CliCtx {
             }
         }
 
-        Ok(Self { home, project, line, json, cwd })
+        Ok(Self {
+            home,
+            project,
+            line,
+            explicit_project,
+            explicit_line,
+            json,
+            cwd,
+        })
+    }
+
+    /// Resolve a request-scoped context for an optional `cwd` override (used by `layr mcp serve`).
+    /// Relative paths resolve against `self.cwd`; non-directory paths fail fast.
+    pub fn for_cwd(&self, cwd_override: Option<&str>, json: bool) -> Result<Self> {
+        let target_cwd = match cwd_override {
+            Some(raw) if !raw.trim().is_empty() => {
+                let p = PathBuf::from(raw);
+                let resolved = if p.is_absolute() { p } else { self.cwd.join(p) };
+                if !resolved.is_dir() {
+                    bail!("requested cwd '{}' is not an existing directory", resolved.display());
+                }
+                resolved
+            }
+            _ => self.cwd.clone(),
+        };
+        Self::resolve_at(
+            Some(self.home.clone()),
+            self.explicit_project.clone(),
+            self.explicit_line.clone(),
+            json,
+            target_cwd,
+        )
     }
 
     pub fn require_project(&self) -> Result<String> {
@@ -91,6 +148,12 @@ impl CliCtx {
 
     pub fn active_line(&self) -> String {
         self.line.clone().unwrap_or_else(|| "main".to_string())
+    }
+
+    /// Emit compact single-line JSON for `--json` output across all CLI commands.
+    pub fn emit_json<T: serde::Serialize>(&self, value: &T) -> Result<()> {
+        println!("{}", serde_json::to_string(value)?);
+        Ok(())
     }
 }
 

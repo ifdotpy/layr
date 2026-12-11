@@ -2320,7 +2320,7 @@ impl LineVfs {
                 FileType::Regular => {
                     let st = node.state.lock().unwrap();
                     if in_upper {
-                        if let (Some(ref rel), Some(ep)) = (&st.upper_rel_path, st.upper_epoch) {
+                        if let (Some(rel), Some(ep)) = (&st.upper_rel_path, st.upper_epoch) {
                             out.push(SnapshotEntry {
                                 rel_path,
                                 kind: SnapshotEntryKind::UpperFile {

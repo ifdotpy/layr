@@ -1,0 +1,15 @@
+id: v2-no-cross-layer-tree-op-block
+language: Rust
+severity: error
+message: "`ensure_line_clean_for_tree_op` guards `main`-layer tree operations only; inspect `changes_by_layer.get(\"main\")`, never `.values()` across private/stacked layers."
+files:
+  - v2/crates/layr-core/src/repo.rs
+rule:
+  all:
+    - pattern: $MAP.values()
+    - inside:
+        kind: function_item
+        stopBy: end
+        has:
+          field: name
+          regex: ^ensure_line_clean_for_tree_op$

@@ -116,6 +116,14 @@ pub struct OverlapsResponse {
     pub overlaps: BTreeMap<String, Vec<String>>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WhoElseHostResponse {
+    /// Mounted lines of this project covered by the live VFS host.
+    pub covered_lines: Vec<String>,
+    /// Subset of `covered_lines` currently holding dirty edits on the queried path.
+    pub dirty_lines: Vec<String>,
+}
+
 fn hub_key(project: &str, line_name: &str) -> String {
     format!("{project}/{line_name}")
 }
@@ -391,6 +399,32 @@ async fn handle_control_req(
             }
             json_resp(StatusCode::OK, &OverlapsResponse { overlaps })
         }
+        (Method::GET, "/_host/who-else") => {
+            let params = parse_query(&query);
+            let project = params.get("project").cloned().unwrap_or_default();
+            let rel_path = percent_decode(params.get("path").map(String::as_str).unwrap_or(""));
+            let prefix = format!("{project}/");
+            let covered_lines: Vec<String> = state
+                .hub
+                .list_mounted()
+                .into_iter()
+                .filter_map(|k| k.strip_prefix(&prefix).map(ToOwned::to_owned))
+                .collect();
+            let dirty_lines: Vec<String> = state
+                .hub
+                .overlap_registry()
+                .lines_for_path(&rel_path, None)
+                .into_iter()
+                .filter_map(|k| k.strip_prefix(&prefix).map(ToOwned::to_owned))
+                .collect();
+            json_resp(
+                StatusCode::OK,
+                &WhoElseHostResponse {
+                    covered_lines,
+                    dirty_lines,
+                },
+            )
+        }
         (Method::GET, "/_host/fsmonitor") => {
             let params = parse_query(&query);
             let project = params.get("project").cloned().unwrap_or_default();
@@ -416,6 +450,38 @@ fn parse_query(q: &str) -> BTreeMap<String, String> {
         }
     }
     map
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex_str, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn mount_line_blocking(state: &VfsHostState, req: MountLineRequest) -> Result<()> {
@@ -845,6 +911,57 @@ pub fn host_try_overlaps(
     }
     let out: OverlapsResponse = resp.json().ok()?;
     Some(out.overlaps)
+}
+
+/// Query a running LayrFS host for live pre-edit overlap on `rel_path`.
+/// Returns a map of `mounted_line_name -> is_dirty_on_rel_path` for lines covered by the host.
+pub fn host_try_who_else(
+    home: &Path,
+    project: &str,
+    rel_path: &str,
+) -> Option<std::collections::HashMap<String, bool>> {
+    #[cfg(unix)]
+    {
+        let sock = fskit_sock_path(home, project);
+        if sock.exists() || sock.with_file_name("layrfs2.ctl").exists() {
+            if let Some(out) = unix_http_json::<(), WhoElseHostResponse>(
+                &sock,
+                "GET",
+                &format!("/_host/who-else?path={}", percent_encode(rel_path)),
+                None,
+            ) {
+                let dirty_set: std::collections::HashSet<String> =
+                    out.dirty_lines.into_iter().collect();
+                let mut map = std::collections::HashMap::new();
+                for line in out.covered_lines {
+                    let is_dirty = dirty_set.contains(&line);
+                    map.insert(line, is_dirty);
+                }
+                return Some(map);
+            }
+        }
+    }
+
+    let st = load_host_state(home)?;
+    let cli = blocking_client().ok()?;
+    let url = format!(
+        "http://{}/_host/who-else?project={}&path={}",
+        st.control_addr,
+        percent_encode(project),
+        percent_encode(rel_path)
+    );
+    let resp = cli.get(url).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let out: WhoElseHostResponse = resp.json().ok()?;
+    let dirty_set: std::collections::HashSet<String> = out.dirty_lines.into_iter().collect();
+    let mut map = std::collections::HashMap::new();
+    for line in out.covered_lines {
+        let is_dirty = dirty_set.contains(&line);
+        map.insert(line, is_dirty);
+    }
+    Some(map)
 }
 
 pub fn host_try_fsmonitor(

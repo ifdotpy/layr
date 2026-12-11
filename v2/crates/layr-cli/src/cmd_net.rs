@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 pub fn cmd_peer_id(ctx: &CliCtx) -> Result<()> {
     let cfg = GlobalConfig::load_or_init(&ctx.home)?;
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&cfg.peer)?);
+        println!("{}", serde_json::to_string(&cfg.peer)?);
     } else {
         println!("Peer ID:   {}", cfg.peer.id);
         println!("Name:      {}", cfg.peer.name);
@@ -388,7 +388,7 @@ pub fn cmd_peer_list(ctx: &CliCtx) -> Result<()> {
     let db = open_home_peers_db(&ctx.home)?;
     let peers = list_peers(&db)?;
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&peers)?);
+        println!("{}", serde_json::to_string(&peers)?);
         return Ok(());
     }
     if peers.is_empty() {
@@ -474,7 +474,7 @@ pub fn cmd_trust_revoke(
         for lname in layers_to_rotate {
             let rep = rotate_private_layer_key(&repo, &lname)?;
             if ctx.json {
-                println!("{}", serde_json::to_string_pretty(&rep)?);
+                println!("{}", serde_json::to_string(&rep)?);
             } else {
                 println!(
                     "Rotated E2EE key for private layer '{}': {} -> {} (authorized_peers={}, history={})",
@@ -542,6 +542,16 @@ pub fn cmd_remote_add(
         let mut rcfg = repo.load_repo_config()?;
         rcfg.remotes.insert(name.clone(), remote_cfg);
         repo.save_repo_config(&rcfg)?;
+        if ctx.json {
+            return ctx.emit_json(&serde_json::json!({
+                "name": name,
+                "url": url,
+                "priority": priority,
+                "sync": sync_str,
+                "scope": "project",
+                "project": repo.project,
+            }));
+        }
         println!(
             "Added project-local remote '{name}' -> {url} (priority={priority}, sync={sync_str}) in project '{}'",
             repo.project
@@ -551,6 +561,15 @@ pub fn cmd_remote_add(
     let mut cfg = GlobalConfig::load_or_init(&ctx.home)?;
     cfg.remotes.insert(name.clone(), remote_cfg);
     cfg.save(&ctx.home)?;
+    if ctx.json {
+        return ctx.emit_json(&serde_json::json!({
+            "name": name,
+            "url": url,
+            "priority": priority,
+            "sync": sync_str,
+            "scope": "global",
+        }));
+    }
     println!("Added remote '{name}' -> {url} (priority={priority}, sync={sync_str})");
     Ok(())
 }
@@ -572,7 +591,7 @@ pub fn cmd_remote_list(ctx: &CliCtx) -> Result<()> {
     if ctx.json {
         let map: std::collections::BTreeMap<String, RemotePolicyConfig> =
             merged.into_iter().map(|(k, (v, _))| (k, v)).collect();
-        println!("{}", serde_json::to_string_pretty(&map)?);
+        println!("{}", serde_json::to_string(&map)?);
         return Ok(());
     }
     if merged.is_empty() {
@@ -602,6 +621,9 @@ pub fn cmd_remote_remove(ctx: &CliCtx, name: String, local: bool) -> Result<()> 
             bail!("project-local remote '{name}' not found");
         }
         repo.save_repo_config(&rcfg)?;
+        if ctx.json {
+            return ctx.emit_json(&serde_json::json!({ "removed": name, "scope": "project" }));
+        }
         println!("Removed project-local remote '{name}'");
         return Ok(());
     }
@@ -610,6 +632,9 @@ pub fn cmd_remote_remove(ctx: &CliCtx, name: String, local: bool) -> Result<()> 
         bail!("remote '{name}' not found");
     }
     cfg.save(&ctx.home)?;
+    if ctx.json {
+        return ctx.emit_json(&serde_json::json!({ "removed": name, "scope": "global" }));
+    }
     println!("Removed remote '{name}'");
     Ok(())
 }
@@ -668,7 +693,7 @@ pub fn cmd_push(
     {
         let gl_rep = sync_push_git_layers(&repo, Some(&layers), "main")?;
         if ctx.json {
-            println!("{}", serde_json::to_string_pretty(&gl_rep)?);
+            println!("{}", serde_json::to_string(&gl_rep)?);
         } else {
             for (lname, oid) in &gl_rep.synced {
                 println!("Pushed git layer '{lname}' -> {}", layr_core::short_oid(oid));
@@ -738,9 +763,9 @@ pub fn cmd_push(
     }
     if ctx.json {
         if reports.len() == 1 {
-            println!("{}", serde_json::to_string_pretty(&reports[0])?);
+            println!("{}", serde_json::to_string(&reports[0])?);
         } else {
-            println!("{}", serde_json::to_string_pretty(&reports)?);
+            println!("{}", serde_json::to_string(&reports)?);
         }
     }
     Ok(())
@@ -752,7 +777,7 @@ pub fn cmd_fetch(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> 
     let cache_opt = if include_caches { Some(true) } else { None };
     let report = sync_pull(&repo, &rname, cache_opt)?;
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", serde_json::to_string(&report)?);
     } else {
         println!(
             "Fetched from '{rname}': {} blobs, {} git objects, {} commits, {} refs",
@@ -808,7 +833,7 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
     report.synced_git_layers = gl_rep.synced.iter().map(|(l, _)| l.clone()).collect();
     report.skipped_unauthorized_layers = gl_rep.skipped_unauthorized;
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", serde_json::to_string(&report)?);
     } else {
         println!(
             "Pulled from '{rname}': {} blobs, {} git objects, {} commits, {} refs",
@@ -852,7 +877,7 @@ pub fn cmd_clone(
     if lazy {
         let rep = lazy_clone_project(&ctx.home, &project, &rname, url_opt, priority)?;
         if ctx.json {
-            println!("{}", serde_json::to_string_pretty(&rep)?);
+            println!("{}", serde_json::to_string(&rep)?);
         } else {
             println!(
                 "Lazy-cloned '{}' from '{}' ({}): {} commits, {} refs, {} layers, 0 blobs downloaded (read-through ready!)",
@@ -918,7 +943,7 @@ pub fn cmd_clone(
     rep.synced_git_layers = gl_rep.synced.iter().map(|(l, _)| l.clone()).collect();
     rep.skipped_unauthorized_layers = gl_rep.skipped_unauthorized;
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&rep)?);
+        println!("{}", serde_json::to_string(&rep)?);
     } else {
         println!(
             "Cloned '{}' from '{}': {} blobs, {} git objects, {} commits, {} refs",
@@ -987,6 +1012,8 @@ pub fn cmd_host_start(
                             home: h,
                             project: None,
                             line: None,
+                            explicit_project: None,
+                            explicit_line: None,
                             cwd: PathBuf::from("."),
                             json: false,
                         };
@@ -1245,7 +1272,7 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
 
     let rep = Repo::gc_all_projects(&ctx.home, grace)?;
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&rep)?);
+        println!("{}", serde_json::to_string(&rep)?);
     } else {
         println!(
             "Cross-project GC: scanned {} objects, deleted {}, freed {:.2} MiB (kept {:.2} MiB)",

@@ -454,6 +454,62 @@ mod imp {
             .unwrap_or(1)
     }
 
+    /// Connect to the local `cc.sock` ONLY after verifying the socket is owned by the current
+    /// effective UID (and on Linux/macOS verifying the connected peer UID matches), so a foreign
+    /// user squatting a predictable `/tmp/layr-cc-*.sock` fallback path can never capture client
+    /// environment variables.
+    fn connect_verified_cc_socket(sock: &Path) -> Option<UnixStream> {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid` has no preconditions and always succeeds.
+        let my_uid = unsafe { libc::geteuid() };
+        let meta = fs::symlink_metadata(sock).ok()?;
+        if meta.uid() != my_uid {
+            return None;
+        }
+        let stream = UnixStream::connect(sock).ok()?;
+        if !peer_uid_matches(&stream, my_uid) {
+            return None;
+        }
+        Some(stream)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn peer_uid_matches(stream: &UnixStream, expected_uid: libc::uid_t) -> bool {
+        use std::os::unix::io::AsRawFd;
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `stream` is a live Unix domain socket fd and `cred` is properly sized.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        rc == 0 && cred.uid == expected_uid
+    }
+
+    #[cfg(target_os = "macos")]
+    fn peer_uid_matches(stream: &UnixStream, expected_uid: libc::uid_t) -> bool {
+        use std::os::unix::io::AsRawFd;
+        let mut euid: libc::uid_t = u32::MAX;
+        let mut egid: libc::gid_t = u32::MAX;
+        // SAFETY: `stream` is a live Unix domain socket fd.
+        let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+        rc == 0 && euid == expected_uid
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn peer_uid_matches(_stream: &UnixStream, _expected_uid: libc::uid_t) -> bool {
+        true
+    }
+
     /// Zero-Tokio, zero-SQLite client fast path for `layr-cc`.
     /// Returns `Some(exit_code)` when handled by the live daemon, or `None` if no daemon is
     /// listening (or `LAYR_CC_NO_DAEMON=1`) so the caller falls back cleanly to in-process mode.
@@ -468,7 +524,7 @@ mod imp {
             return None;
         }
         let sock = cc_socket_path(home);
-        let mut stream = UnixStream::connect(&sock).ok()?;
+        let mut stream = connect_verified_cc_socket(&sock)?;
         let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
         let read_clone = stream.try_clone().ok()?;
@@ -543,7 +599,7 @@ mod imp {
             return None;
         }
         let sock = cc_socket_path(home);
-        let mut stream = UnixStream::connect(&sock).ok()?;
+        let mut stream = connect_verified_cc_socket(&sock)?;
         let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
         let read_clone = stream.try_clone().ok()?;

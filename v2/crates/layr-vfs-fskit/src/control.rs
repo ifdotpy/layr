@@ -990,6 +990,22 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             }
             HttpResponse::json(200, &OverlapsResponse { overlaps })
         }
+        ("GET", "/_host/who-else") => {
+            let params = parse_query(&req.query);
+            let rel_path = params.get("path").cloned().unwrap_or_default();
+            let covered_lines = state.project.list_lines();
+            let dirty_lines = state
+                .project
+                .overlap_registry()
+                .lines_for_path(&rel_path, None);
+            HttpResponse::json(
+                200,
+                &serde_json::json!({
+                    "covered_lines": covered_lines,
+                    "dirty_lines": dirty_lines,
+                }),
+            )
+        }
         ("GET", "/_host/fsmonitor") => {
             let params = parse_query(&req.query);
             let line = params.get("line").cloned().unwrap_or_default();

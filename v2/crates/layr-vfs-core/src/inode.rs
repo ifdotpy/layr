@@ -309,12 +309,12 @@ impl InodeSlab {
             (free_idx, slot.generation)
         } else {
             let idx = g.slots.len();
-            let gen = min_gen.max(1);
+            let generation = min_gen.max(1);
             g.slots.push(Slot {
-                generation: gen,
+                generation,
                 node: None,
             });
-            (idx, gen)
+            (idx, generation)
         };
 
         let dir = if init.kind == FileType::Directory {

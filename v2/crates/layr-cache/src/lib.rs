@@ -10,6 +10,7 @@
 
 pub mod action_cache;
 pub mod adapters;
+mod digest_cache;
 pub mod retest;
 pub mod rustc_cache;
 pub mod store;
@@ -2234,5 +2235,130 @@ cat "$src" >> "$out"
         }
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rustc_action_cache_issue_461_v2_soundness_regressions() {
+        // Verifies all three v2.5+ regressions caught against #461:
+        // 1. Custom `option_env!()` / `env!()` via `# env-dep:` (unset vs empty vs value)
+        // 2. Same-size in-place edit with restored old mtime (Case 5)
+        // 3. Rustup-like proxy binary (sibling `rustup` present) is probed live on cwd/env change
+        if std::process::Command::new("rustc").arg("-vV").output().is_err() {
+            return;
+        }
+        let home = tmp_dir("rustc-461-soundness");
+        let work = tmp_dir("rustc-461-work");
+        let repo = Repo::init(&home, "r461").unwrap();
+
+        let src_dir = work.join("src");
+        let out_dir = work.join("out");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let lib_rs = src_dir.join("lib.rs");
+        let nested_rs = src_dir.join("nested.rs");
+        fs::write(
+            &lib_rs,
+            "mod nested;\npub fn val() -> (&'static str, Option<&'static str>) { (nested::VAL, option_env!(\"LAYR_TEST_CUSTOM_ENV\")) }\n",
+        )
+        .unwrap();
+        fs::write(&nested_rs, "pub const VAL: &str = \"11\";\n").unwrap();
+
+        // Age source files well past the 1s racy window so the stat cache engages on trusted FS.
+        let past = std::time::SystemTime::now() - Duration::from_secs(60);
+        fs::OpenOptions::new().write(true).open(&lib_rs).unwrap().set_modified(past).unwrap();
+        fs::OpenOptions::new().write(true).open(&nested_rs).unwrap().set_modified(past).unwrap();
+
+        let args = vec![
+            "rustc".to_string(),
+            "--crate-name".to_string(),
+            "r461sample".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--emit=dep-info,link".to_string(),
+            "--out-dir".to_string(),
+            out_dir.to_string_lossy().to_string(),
+            lib_rs.to_string_lossy().to_string(),
+        ];
+
+        // (A) First compile with LAYR_TEST_CUSTOM_ENV unset -> Miss, then repeat -> Hit
+        let mut ctx_unset = RustcExecCtx::from_current_process();
+        ctx_unset.cwd = work.clone();
+        ctx_unset.env.remove("LAYR_TEST_CUSTOM_ENV");
+
+        let miss1 = match RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx_unset, None).unwrap() {
+            RustcLookupOutcome::Miss(p) => p,
+            other => panic!("expected Miss for first compile, got {other:?}"),
+        };
+        let status = std::process::Command::new("rustc")
+            .args(&args[1..])
+            .current_dir(&work)
+            .env_remove("LAYR_TEST_CUSTOM_ENV")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(RustcActionCache::store_prepared(&repo.pool, &repo.db, &miss1).unwrap().is_some());
+
+        // Repeat with identical env -> Hit
+        assert!(matches!(
+            RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx_unset, None).unwrap(),
+            RustcLookupOutcome::Hit { .. }
+        ));
+
+        // (B) Change custom env var to empty "" -> MUST Miss (unset != empty!)
+        let mut ctx_empty = ctx_unset.clone();
+        ctx_empty.env.insert("LAYR_TEST_CUSTOM_ENV".to_string(), String::new());
+        let miss_empty = match RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx_empty, None).unwrap() {
+            RustcLookupOutcome::Miss(p) => p,
+            other => panic!("expected Miss when custom env-dep changes unset->empty, got {other:?}"),
+        };
+        assert!(std::process::Command::new("rustc")
+            .args(&args[1..])
+            .current_dir(&work)
+            .env("LAYR_TEST_CUSTOM_ENV", "")
+            .status()
+            .unwrap()
+            .success());
+        assert!(RustcActionCache::store_prepared(&repo.pool, &repo.db, &miss_empty).unwrap().is_some());
+
+        // (C) Change custom env var to "alpha" -> MUST Miss (empty != "alpha")
+        let mut ctx_alpha = ctx_unset.clone();
+        ctx_alpha.env.insert("LAYR_TEST_CUSTOM_ENV".to_string(), "alpha".to_string());
+        assert!(matches!(
+            RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx_alpha, None).unwrap(),
+            RustcLookupOutcome::Miss(_)
+        ));
+
+        // (D) Case 5: Same-size in-place edit of nested.rs with restored old mtime -> MUST Miss!
+        fs::write(&nested_rs, "pub const VAL: &str = \"22\";\n").unwrap();
+        fs::OpenOptions::new().write(true).open(&nested_rs).unwrap().set_modified(past).unwrap();
+        assert!(
+            matches!(
+                RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx_unset, None).unwrap(),
+                RustcLookupOutcome::Miss(_)
+            ),
+            "same-size edit with restored mtime must invalidate rustc cache (#461 Case 5)"
+        );
+
+        // (E) Leading `+toolchain` selector must pass through cleanly
+        let plus_args = vec![
+            "rustc".to_string(),
+            "+stable".to_string(),
+            "--crate-name".to_string(),
+            "r461sample".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--emit=dep-info,link".to_string(),
+            "--out-dir".to_string(),
+            out_dir.to_string_lossy().to_string(),
+            lib_rs.to_string_lossy().to_string(),
+        ];
+        assert!(matches!(
+            RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &plus_args, &ctx_unset, None).unwrap(),
+            RustcLookupOutcome::Passthrough
+        ));
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&work);
     }
 }

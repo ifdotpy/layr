@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS lines (
     attached_ref TEXT,
     change_id TEXT NOT NULL,
     dirty_paths_json TEXT NOT NULL DEFAULT '[]',
+    unlanded_paths_json TEXT NOT NULL DEFAULT '[]',
     pending_from_heads_json TEXT,
     created_at INTEGER NOT NULL
 );
@@ -94,7 +95,9 @@ CREATE TABLE IF NOT EXISTS changes (
     change_id TEXT NOT NULL,
     target_ref TEXT NOT NULL,
     head_oid TEXT NOT NULL,
+    source_head_oid TEXT,
     expected_target_oid TEXT,
+    paths_json TEXT NOT NULL DEFAULT '[]',
     title TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
@@ -116,6 +119,7 @@ CREATE TABLE IF NOT EXISTS attachments (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_attachments_target ON attachments(target_kind, target_id);
+CREATE INDEX IF NOT EXISTS idx_attachments_kind_created ON attachments(kind, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS protections (
     ref_name TEXT PRIMARY KEY,
@@ -150,13 +154,26 @@ CREATE TABLE IF NOT EXISTS layer_pins (
 );
 "#;
 
+const CURRENT_SCHEMA_VERSION: i32 = 6;
+
 impl ProjectDb {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
+        let existed = path.is_file();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let db = Self { path };
+        if existed {
+            if let Ok(conn) = db.connect() {
+                let ver: i32 = conn
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .unwrap_or(0);
+                if ver >= CURRENT_SCHEMA_VERSION {
+                    return Ok(db);
+                }
+            }
+        }
         db.init_schema()?;
         Ok(db)
     }
@@ -169,7 +186,6 @@ impl ProjectDb {
         let conn = Connection::open(&self.path)
             .with_context(|| format!("open sqlite {}", self.path.display()))?;
         conn.busy_timeout(Duration::from_millis(5000))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(conn)
@@ -177,33 +193,41 @@ impl ProjectDb {
 
     fn init_schema(&self) -> Result<()> {
         let conn = self.connect()?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
-        // Non-destructive forward migration for existing meta.sqlite databases (ADR-0009).
-        let has_remote_url: bool = conn
-            .prepare("PRAGMA table_info(layers)")?
-            .query_map([], |r| r.get::<_, String>(1))?
-            .filter_map(|r| r.ok())
-            .any(|col| col == "remote_url");
-        if !has_remote_url {
-            conn.execute("ALTER TABLE layers ADD COLUMN remote_url TEXT", [])?;
-        }
-        let has_expected_target_oid: bool = conn
-            .prepare("PRAGMA table_info(changes)")?
-            .query_map([], |r| r.get::<_, String>(1))?
-            .filter_map(|r| r.ok())
-            .any(|col| col == "expected_target_oid");
-        if !has_expected_target_oid {
-            conn.execute("ALTER TABLE changes ADD COLUMN expected_target_oid TEXT", [])?;
-        }
-        let has_pending_from_heads: bool = conn
-            .prepare("PRAGMA table_info(lines)")?
-            .query_map([], |r| r.get::<_, String>(1))?
-            .filter_map(|r| r.ok())
-            .any(|col| col == "pending_from_heads_json");
-        if !has_pending_from_heads {
-            conn.execute("ALTER TABLE lines ADD COLUMN pending_from_heads_json TEXT", [])?;
-        }
-        Ok(())
+        drop(conn);
+        // Non-destructive forward migration for existing meta.sqlite databases (ADR-0009),
+        // serialized inside an IMMEDIATE write transaction so concurrent first opens never race.
+        self.write(|tx| {
+            let has_col = |table: &str, col_name: &str| -> Result<bool> {
+                let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+                let found = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .filter_map(|r| r.ok())
+                    .any(|col| col == col_name);
+                Ok(found)
+            };
+            if !has_col("layers", "remote_url")? {
+                tx.execute("ALTER TABLE layers ADD COLUMN remote_url TEXT", [])?;
+            }
+            if !has_col("changes", "expected_target_oid")? {
+                tx.execute("ALTER TABLE changes ADD COLUMN expected_target_oid TEXT", [])?;
+            }
+            if !has_col("changes", "source_head_oid")? {
+                tx.execute("ALTER TABLE changes ADD COLUMN source_head_oid TEXT", [])?;
+            }
+            if !has_col("changes", "paths_json")? {
+                tx.execute("ALTER TABLE changes ADD COLUMN paths_json TEXT NOT NULL DEFAULT '[]'", [])?;
+            }
+            if !has_col("lines", "unlanded_paths_json")? {
+                tx.execute("ALTER TABLE lines ADD COLUMN unlanded_paths_json TEXT NOT NULL DEFAULT '[]'", [])?;
+            }
+            if !has_col("lines", "pending_from_heads_json")? {
+                tx.execute("ALTER TABLE lines ADD COLUMN pending_from_heads_json TEXT", [])?;
+            }
+            tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+            Ok(())
+        })
     }
 
     /// Execute a short read-only metadata query.

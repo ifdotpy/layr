@@ -103,6 +103,8 @@ pub struct LineRecord {
     pub attached_ref: Option<String>,
     pub change_id: String,
     pub dirty_paths: Vec<String>,
+    #[serde(default)]
+    pub unlanded_paths: Vec<String>,
     pub created_at: i64,
 }
 
@@ -122,29 +124,7 @@ pub struct OpLogEntry {
     pub created_at: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum FileChangeKind {
-    Added,
-    Modified,
-    Deleted,
-    Conflicted,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct FileStatus {
-    pub path: String,
-    pub layer: String,
-    pub kind: FileChangeKind,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct StatusReport {
-    pub line: String,
-    pub layer_heads: BTreeMap<String, String>,
-    pub changes_by_layer: BTreeMap<String, Vec<FileStatus>>,
-    /// Other local lines currently modifying the same file paths (`O(dirty)` overlap radar).
-    pub overlaps: BTreeMap<String, Vec<String>>,
-}
+pub use layr_api::{FileChangeKind, FileStatus, StatusReport};
 
 #[derive(Clone, Debug, Default)]
 pub struct CommitOptions {
@@ -163,6 +143,12 @@ pub struct MergeResult {
     pub base_oid: Option<String>,
     pub has_conflicts: bool,
     pub conflicted_paths: Vec<String>,
+    /// Compact diff3 conflict hunks (±2 context lines) for conflicted paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_hunks: Vec<layr_api::ConflictHunk>,
+    /// Paths whose pure insert/insert collisions were deterministically auto-resolved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_resolved_paths: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -183,7 +169,10 @@ pub struct LayerPinRecord {
 }
 
 pub fn now_unix() -> i64 {
-    chrono::Utc::now().timestamp()
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 pub fn new_change_id() -> String {

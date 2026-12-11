@@ -2,6 +2,7 @@ pub mod config;
 pub mod conflict;
 pub mod db;
 pub mod git;
+pub mod history;
 pub mod layer;
 pub mod model;
 pub mod repo;
@@ -11,13 +12,16 @@ pub use config::{
     CacheDecl, CacheSyncPolicy, CheckDecl, GlobalConfig, LayerDecl, LocalPeerConfig, ProtectDecl,
     RemotePolicyConfig, RepoConfig, SyncMode, layr_home, verify_peer_signature,
 };
-pub use conflict::{contains_conflict_markers, merge_3way, unified_diff, MergeOutcome};
+pub use conflict::{
+    contains_conflict_markers, extract_conflict_hunks, merge_3way, unified_diff, MergeOutcome,
+};
 pub use db::ProjectDb;
 pub use git::{
     collect_commit_history, collect_snapshot_objects, git_fetch_public, git_ls_remote_oid,
     git_push_public, git_push_public_with_lease, import_git_dir_objects, import_git_objects_batch,
     sync_line_dot_git, sync_line_dot_git_with_alternates,
 };
+pub use history::{normalize_repo_path, RawFileAtRev};
 pub use layer::{unlock_peer_layers, LayerRouter};
 pub use model::*;
 pub use repo::{short_oid, FlatFile, PreparedMerge, Repo};
@@ -282,7 +286,7 @@ mod tests {
         let mut rcfg = RepoConfig::default();
         rcfg.checks.insert(
             "fast".to_string(),
-            CheckDecl { command: "cargo test".to_string(), save_caches: true, peer: None },
+            CheckDecl { command: "cargo test".to_string(), save_caches: true, peer: None, inputs: Vec::new() },
         );
         rcfg.caches.insert(
             "cargo-target".to_string(),

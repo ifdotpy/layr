@@ -1,0 +1,18 @@
+id: v2-no-per-commit-db-open-in-blame
+language: Rust
+severity: error
+message: Reuse the single prepared SQLite statement inside `blame_at`; calling `self.get_commit(...)` inside the parent-walk loop reopens SQLite per commit (13x slowdown).
+files:
+  - v2/crates/layr-core/src/history.rs
+rule:
+  all:
+    - pattern: self.get_commit($$$)
+    - inside:
+        kind: while_expression
+        stopBy: end
+        inside:
+          kind: function_item
+          stopBy: end
+          has:
+            field: name
+            regex: ^blame_at$

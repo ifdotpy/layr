@@ -9,12 +9,17 @@ layr-objects.workspace = true
 layr-core.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
-chrono.workspace = true
 hex.workspace = true
 rayon.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 rand.workspace = true

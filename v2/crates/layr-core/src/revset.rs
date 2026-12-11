@@ -1,6 +1,7 @@
 //! Compact revset evaluator (ADR-0004):
 //! Supports `@`, `head`, `root()`, `<ref>`, `<change_id>`, `<oid_prefix>`,
-//! `x~N`, `x^`, `a..b`, `ancestors(x, n)`, `conflicts()`, `mine()`, `a | b`, `a & b`, `~a`.
+//! `x~N`, `x^`, `a..b`, `ancestors(x, n)`, `conflicts()`, `mine()`,
+//! `author(pat)`, `grep(pat)`, `file(prefix)`, `a | b`, `a & b`, `~a`.
 
 use anyhow::{anyhow, bail, Result};
 use std::collections::{HashSet, VecDeque};
@@ -11,6 +12,15 @@ pub trait RevsetContext {
     fn all_commits(&self) -> Result<Vec<String>>;
     fn conflict_commits(&self) -> Result<Vec<String>>;
     fn mine_commits(&self) -> Result<Vec<String>>;
+    fn author_commits(&self, _pattern: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    fn grep_commits(&self, _pattern: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    fn file_commits(&self, _prefix: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 }
 
 pub fn eval_revset(ctx: &dyn RevsetContext, expr: &str) -> Result<Vec<String>> {
@@ -65,6 +75,18 @@ pub fn eval_revset(ctx: &dyn RevsetContext, expr: &str) -> Result<Vec<String>> {
     }
     if s == "mine()" {
         return ctx.mine_commits();
+    }
+    if let Some(inner) = s.strip_prefix("author(").and_then(|x| x.strip_suffix(')')) {
+        let pat = inner.trim().trim_matches('"').trim_matches('\'');
+        return ctx.author_commits(pat);
+    }
+    if let Some(inner) = s.strip_prefix("grep(").and_then(|x| x.strip_suffix(')')) {
+        let pat = inner.trim().trim_matches('"').trim_matches('\'');
+        return ctx.grep_commits(pat);
+    }
+    if let Some(inner) = s.strip_prefix("file(").and_then(|x| x.strip_suffix(')')) {
+        let pat = inner.trim().trim_matches('"').trim_matches('\'');
+        return ctx.file_commits(pat);
     }
     if s == "root()" {
         let mut roots = Vec::new();

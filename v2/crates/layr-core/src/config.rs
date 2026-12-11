@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand::RngCore;
+use rand::{rngs::SysRng, TryRng};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -152,6 +152,11 @@ pub struct CheckDecl {
     pub save_caches: bool,
     #[serde(default)]
     pub peer: Option<String>,
+    /// Optional repo-relative glob patterns declaring all tracked inputs this check depends on.
+    /// When non-empty and none of these paths changed since a passing ancestor check, `layr run`
+    /// skips execution and records a reused check attestation (#455/#456).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -166,8 +171,8 @@ impl LocalPeerConfig {
     pub fn generate(name: &str) -> Self {
         let mut sign_bytes = [0u8; 32];
         let mut box_bytes = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut sign_bytes);
-        rand::rngs::OsRng.fill_bytes(&mut box_bytes);
+        SysRng.try_fill_bytes(&mut sign_bytes).expect("OS CSPRNG");
+        SysRng.try_fill_bytes(&mut box_bytes).expect("OS CSPRNG");
         let sign_key = SigningKey::from_bytes(&sign_bytes);
         let sign_pub = sign_key.verifying_key();
         let box_sec = X25519Secret::from(box_bytes);

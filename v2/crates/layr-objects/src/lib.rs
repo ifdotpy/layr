@@ -148,4 +148,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&out_dir);
     }
+
+    #[test]
+    fn zero_byte_corrupt_loose_objects_are_not_deduplicated_and_recover_cleanly() {
+        let dir = tmp_dir("zero-byte-guard");
+        let pool = ObjectPool::open(&dir).unwrap();
+
+        // Valid empty payload still has a >12-byte RAW1+zstd frame
+        let empty_id = pool.put_blob(b"").unwrap();
+        assert_eq!(pool.get_blob(&empty_id).unwrap(), b"");
+
+        // Pre-plant a 0-byte blob file (simulating crash / RO-fs leftover, #452)
+        let payload = b"important source bytes";
+        let expected_id = ObjectId::hash_tagged(b"RAW1", payload);
+        let blob_path = pool.blob_path(&expected_id);
+        std::fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+        std::fs::write(&blob_path, b"").unwrap();
+
+        assert!(!pool.has_blob(&expected_id), "0-byte loose blob must not report present");
+        assert!(pool.get_blob(&expected_id).is_err(), "reading 0-byte loose blob must error");
+
+        // Re-putting identical content must overwrite the 0-byte file instead of deduping against it
+        let stored_id = pool.put_blob(payload).unwrap();
+        assert_eq!(stored_id, expected_id);
+        assert!(pool.has_blob(&expected_id));
+        assert_eq!(pool.get_blob(&expected_id).unwrap(), payload);
+
+        // Same for a 0-byte loose Git object
+        let git_body = b"hello git\n";
+        let git_oid = git_hash(GitObjKind::Blob, git_body);
+        let git_path = pool.git_path(&git_oid);
+        std::fs::create_dir_all(git_path.parent().unwrap()).unwrap();
+        std::fs::write(&git_path, b"").unwrap();
+
+        assert!(!pool.has_git(&git_oid));
+        let stored_git = pool.put_git_object(GitObjKind::Blob, git_body).unwrap();
+        assert_eq!(stored_git, git_oid);
+        assert!(pool.has_git(&git_oid));
+        assert_eq!(pool.get_git_object(&git_oid).unwrap().1, git_body);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

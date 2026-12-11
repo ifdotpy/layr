@@ -11,8 +11,10 @@ use layr_collab::{
 };
 use layr_core::{now_unix, short_oid, RepoConfig};
 use layr_run::{
-    bisect, build_sandboxed_command, drain_merge_queue, drain_merge_queue_speculative,
-    run_workspace, RunSpec, SandboxPolicy, SpeculativeQueueOptions,
+    bisect, build_sandboxed_command, collect_visible_private_heads, compute_check_fingerprint,
+    drain_merge_queue, drain_merge_queue_speculative, resolve_lease_mode, run_workspace,
+    try_reuse_unchanged_check, MachineLease, RunSpec, SandboxPolicy, SpeculativeQueueOptions,
+    LEASE_TICKET_ENV,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -29,13 +31,37 @@ pub fn cmd_run(
     sandbox: bool,
     no_private: bool,
     no_net: bool,
+    exclusive: bool,
+    slots: Option<usize>,
+    no_lease: bool,
     mut command: Vec<String>,
 ) -> Result<i32> {
+    let lease_mode = resolve_lease_mode(exclusive, slots, no_lease)?;
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
 
+    // Resolve declared check peer BEFORE choosing local live-FUSE vs remote peer.
+    let mut effective_on_peer = on_peer;
+    let mut declared_check: Option<layr_core::CheckDecl> = None;
+    let explicit_cmd_override = !command.is_empty();
+    if let Some(ref check_name) = check {
+        if !explicit_cmd_override {
+            let line_rec = repo.get_line(&line)?;
+            let line_path = line_rec.as_ref().map(|l| PathBuf::from(&l.path));
+            let rcfg = repo
+                .load_effective_config(line_path.as_deref())
+                .unwrap_or_default();
+            if let Some(decl) = rcfg.checks.get(check_name) {
+                if effective_on_peer.is_none() && decl.peer.is_some() {
+                    effective_on_peer = decl.peer.clone();
+                }
+                declared_check = Some(decl.clone());
+            }
+        }
+    }
+
     // Instant zero-copy FUSE3 ephemeral `/runs/<run_id>` mount when running locally with live `layr2 host`!
-    let live_fuse = on_peer.is_none()
+    let live_fuse = effective_on_peer.is_none()
         && host_health(&ctx.home)
             .map(|h| h.vfs_backend.starts_with("linux-fuse3"))
             .unwrap_or(false);
@@ -47,15 +73,9 @@ pub fn cmd_run(
         let mut save_caches_eff = save_caches;
         if let Some(ref check_name) = check {
             if command.is_empty() {
-                let line_rec = repo.get_line(&line)?;
-                let line_path = line_rec.as_ref().map(|l| PathBuf::from(&l.path));
-                let rcfg = repo
-                    .load_effective_config(line_path.as_deref())
-                    .unwrap_or_default();
-                let decl = rcfg
-                    .checks
-                    .get(check_name)
-                    .ok_or_else(|| anyhow!("check '{check_name}' not defined in layr.toml or project config"))?;
+                let decl = declared_check.as_ref().ok_or_else(|| {
+                    anyhow!("check '{check_name}' not defined in layr.toml or project config")
+                })?;
                 command = vec!["sh".into(), "-c".into(), decl.command.clone()];
                 if decl.save_caches {
                     save_caches_eff = true;
@@ -65,6 +85,66 @@ pub fn cmd_run(
         if command.is_empty() {
             bail!("no command provided (pass -- <cmd...> or --check <name>)");
         }
+
+        let sb_policy_preflight = SandboxPolicy {
+            enabled: sandbox,
+            no_private,
+            no_network: no_net,
+            ..Default::default()
+        };
+        let private_heads = collect_visible_private_heads(&repo, no_private);
+        if let (Some(check_name), Some(decl)) = (&check, &declared_check) {
+            if !keep && !save_caches_eff {
+                if let Some(skipped) = try_reuse_unchanged_check(
+                    &repo,
+                    &commit_oid,
+                    check_name,
+                    decl,
+                    &command,
+                    &sb_policy_preflight,
+                    &private_heads,
+                    &BTreeMap::new(),
+                )? {
+                    if ctx.json {
+                        let digest = crate::cmd_surface::build_run_digest(
+                            &repo,
+                            Some(commit_oid.clone()),
+                            0,
+                            0,
+                            true,
+                            skipped.reused_from_commit.clone(),
+                            "",
+                            "",
+                        );
+                        ctx.emit_json(&digest)?;
+                    } else {
+                        eprintln!(
+                            "[layr run/fuse3] commit={} check={} SKIPPED_UNCHANGED (reused from {})",
+                            short_oid(&commit_oid),
+                            check_name,
+                            short_oid(skipped.reused_from_commit.as_deref().unwrap_or("")),
+                        );
+                    }
+                    return Ok(0);
+                }
+            }
+        }
+
+        let lease = MachineLease::acquire(&ctx.home, lease_mode)?;
+        let check_fp = check.as_deref().map(|cname| {
+            let inputs = declared_check
+                .as_ref()
+                .map(|d| d.inputs.as_slice())
+                .unwrap_or(&[]);
+            compute_check_fingerprint(
+                cname,
+                &command,
+                inputs,
+                &sb_policy_preflight,
+                &private_heads,
+                &BTreeMap::new(),
+            )
+        });
 
         let run_id = format!("run-{}", uuid::Uuid::now_v7().simple());
         let run_mount = repo.project_dir.join("runs").join(&run_id);
@@ -258,11 +338,13 @@ pub fn cmd_run(
             &repo.home,
             &sb_policy,
         )?;
-        let output = cmd
-            .current_dir(&run_mount)
+        cmd.current_dir(&run_mount)
             .env("LAYR_COMMIT", &commit_oid)
-            .env("LAYR_RUN_ID", &run_id)
-            .output();
+            .env("LAYR_RUN_ID", &run_id);
+        if let Some(tid) = lease.ticket_id() {
+            cmd.env(LEASE_TICKET_ENV, tid);
+        }
+        let output = cmd.output();
         let duration_ms = started.elapsed().as_millis() as u64;
 
         let output = match output {
@@ -295,7 +377,7 @@ pub fn cmd_run(
 
         let mut check_att = None;
         if let Some(ref cname) = check {
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "check": cname,
                 "command": command,
                 "exit_code": exit_code,
@@ -304,6 +386,9 @@ pub fn cmd_run(
                 "arch": std::env::consts::ARCH,
                 "vfs": "linux-fuse3",
             });
+            if let Some(ref fp) = check_fp {
+                payload["check_fingerprint"] = serde_json::Value::String(fp.clone());
+            }
             if let Ok(att) = attach(&repo, "commit", &commit_oid, AttachmentKind::Check, payload, &[]) {
                 check_att = Some(att.id);
             }
@@ -317,20 +402,20 @@ pub fn cmd_run(
             let _ = fs::remove_dir_all(repo.project_dir.join("caches").join(&run_id));
         }
 
+        drop(lease);
+
         if ctx.json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "commit_oid": commit_oid,
-                    "exit_code": exit_code,
-                    "stdout": stdout,
-                    "stderr": stderr,
-                    "duration_ms": duration_ms,
-                    "vfs": "linux-fuse3",
-                    "caches_saved": saved_count,
-                    "check_attachment_id": check_att,
-                })
+            let digest = crate::cmd_surface::build_run_digest(
+                &repo,
+                Some(commit_oid.clone()),
+                exit_code,
+                duration_ms,
+                false,
+                None,
+                &stdout,
+                &stderr,
             );
+            ctx.emit_json(&digest)?;
         } else {
             if !stdout.is_empty() {
                 print!("{stdout}");
@@ -359,7 +444,7 @@ pub fn cmd_run(
             line_context: Some(line),
             command,
             check_name: check,
-            on_peer,
+            on_peer: effective_on_peer,
             save_caches,
             keep_workspace: keep,
             env: Default::default(),
@@ -369,10 +454,30 @@ pub fn cmd_run(
                 no_network: no_net,
                 ..Default::default()
             },
+            lease: lease_mode,
         },
     )?;
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&res)?);
+        let digest = crate::cmd_surface::build_run_digest(
+            &repo,
+            Some(res.commit_oid.clone()),
+            res.exit_code,
+            res.duration_ms,
+            res.skipped_unchanged,
+            res.reused_from_commit.clone(),
+            &res.stdout,
+            &res.stderr,
+        );
+        ctx.emit_json(&digest)?;
+    } else if res.skipped_unchanged {
+        eprintln!(
+            "[layr run] commit={} exit=0 SKIPPED_UNCHANGED (reused from {})",
+            short_oid(&res.commit_oid),
+            short_oid(res.reused_from_commit.as_deref().unwrap_or("")),
+        );
+        if let Some(ref att) = res.check_attachment_id {
+            eprintln!("[layr run] signed check attachment: {att}");
+        }
     } else {
         if !res.stdout.is_empty() {
             print!("{}", res.stdout);
@@ -411,7 +516,7 @@ pub fn cmd_bisect(
     }
     let res = bisect(&repo, &good, &bad, command, on_peer)?;
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&res)?);
+        println!("{}", serde_json::to_string(&res)?);
     } else {
         println!(
             "First bad commit: {} (found in {} steps)",
@@ -439,7 +544,7 @@ pub fn cmd_change_open(
         .ok_or_else(|| anyhow!("cannot resolve '{rev}'"))?;
     let ch = open_change_with_expect(&repo, &oid, &target_ref, expect.as_deref(), &title, &body)?;
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&ch)?);
+        println!("{}", serde_json::to_string(&ch)?);
     } else {
         println!("Opened change {} ({}) -> {}: {}", ch.id, short_oid(&ch.head_oid), ch.target_ref, ch.title);
     }
@@ -451,7 +556,7 @@ pub fn cmd_change_list(ctx: &CliCtx, status: Option<String>) -> Result<()> {
     let st = status.as_deref().map(ChangeStatus::from_str);
     let list = list_changes(&repo, st)?;
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&list)?);
+        println!("{}", serde_json::to_string(&list)?);
         return Ok(());
     }
     for c in list {
@@ -496,6 +601,9 @@ pub fn cmd_change_show(ctx: &CliCtx, id: String) -> Result<()> {
 pub fn cmd_change_close(ctx: &CliCtx, id: String) -> Result<()> {
     let repo = ctx.open_repo()?;
     set_change_status(&repo, &id, ChangeStatus::Closed, None)?;
+    if ctx.json {
+        return ctx.emit_json(&serde_json::json!({ "id": id, "status": "closed" }));
+    }
     println!("Closed change {id}");
     Ok(())
 }
@@ -503,6 +611,9 @@ pub fn cmd_change_close(ctx: &CliCtx, id: String) -> Result<()> {
 pub fn cmd_queue_add(ctx: &CliCtx, change_id: String, expect: Option<String>) -> Result<()> {
     let repo = ctx.open_repo()?;
     let ch = queue_change_with_expect(&repo, &change_id, expect.as_deref())?;
+    if ctx.json {
+        return ctx.emit_json(&ch);
+    }
     println!("Queued change {} -> {}", ch.id, ch.target_ref);
     Ok(())
 }
@@ -530,7 +641,7 @@ pub fn cmd_queue_run(
         drain_merge_queue(&repo)?
     };
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&outcomes)?);
+        println!("{}", serde_json::to_string(&outcomes)?);
         return Ok(());
     }
     if outcomes.is_empty() {
@@ -553,6 +664,13 @@ pub fn cmd_queue_run(
 pub fn cmd_review(ctx: &CliCtx, change_id: String, verdict: String, body: String) -> Result<()> {
     let repo = ctx.open_repo()?;
     let att = add_review(&repo, &change_id, &verdict, &body)?;
+    if ctx.json {
+        return ctx.emit_json(&serde_json::json!({
+            "attachment_id": att.id,
+            "change_id": change_id,
+            "verdict": verdict,
+        }));
+    }
     println!("Recorded signed review {} (verdict={verdict}) on {change_id}", att.id);
     Ok(())
 }
@@ -560,6 +678,12 @@ pub fn cmd_review(ctx: &CliCtx, change_id: String, verdict: String, body: String
 pub fn cmd_comment(ctx: &CliCtx, _target_kind: String, target_id: String, body: String) -> Result<()> {
     let repo = ctx.open_repo()?;
     let att = add_comment(&repo, &target_id, &body, None, None)?;
+    if ctx.json {
+        return ctx.emit_json(&serde_json::json!({
+            "attachment_id": att.id,
+            "target_id": target_id,
+        }));
+    }
     println!("Recorded signed comment {} on {target_id}", att.id);
     Ok(())
 }
@@ -580,6 +704,13 @@ pub fn cmd_release(ctx: &CliCtx, tag: String, rev: Option<String>, files: Vec<Pa
     }
     let refs_paths: Vec<&Path> = files.iter().map(|p| p.as_path()).collect();
     let att = attach_release_files(&repo, &tag_ref, &refs_paths)?;
+    if ctx.json {
+        return ctx.emit_json(&serde_json::json!({
+            "attachment_id": att.id,
+            "tag_ref": tag_ref,
+            "blobs": att.blobs.len(),
+        }));
+    }
     println!("Published signed release attachment {} for {tag_ref} ({} blobs)", att.id, att.blobs.len());
     Ok(())
 }
@@ -593,6 +724,13 @@ pub fn cmd_screenshot(
 ) -> Result<()> {
     let repo = ctx.open_repo()?;
     let att = attach_screenshot(&repo, &target_kind, &target_id, &file, &caption)?;
+    if ctx.json {
+        return ctx.emit_json(&serde_json::json!({
+            "attachment_id": att.id,
+            "target_kind": target_kind,
+            "target_id": target_id,
+        }));
+    }
     println!("Attached signed screenshot {} to {target_kind}:{target_id}", att.id);
     Ok(())
 }
@@ -602,24 +740,58 @@ pub fn cmd_protect(
     ref_name: Option<String>,
     checks: Vec<String>,
     require_review: bool,
+    clear: bool,
 ) -> Result<()> {
     let repo = ctx.open_repo()?;
     if let Some(rn) = ref_name {
         let full = if rn.starts_with("refs/") { rn } else { format!("refs/heads/{rn}") };
-        repo.protect_ref(&full, checks.clone(), require_review)?;
+        // Read-only inspect when no mutating flag is passed (prevents accidental wipe).
+        if checks.is_empty() && !require_review && !clear {
+            let cur = repo.get_protection(&full)?;
+            let (cur_checks, cur_rev) = cur
+                .map(|p| (p.checks, p.require_approval))
+                .unwrap_or_default();
+            if ctx.json {
+                return ctx.emit_json(&serde_json::json!({
+                    "ref_name": full,
+                    "checks": cur_checks,
+                    "require_review": cur_rev,
+                }));
+            }
+            println!("{full:<28} checks={cur_checks:?}  require_review={cur_rev}");
+            return Ok(());
+        }
+        let next_checks = if clear { Vec::new() } else { checks };
+        let next_review = if clear { false } else { require_review };
+        if clear {
+            repo.unprotect_ref(&full)?;
+        } else {
+            repo.protect_ref(&full, next_checks.clone(), next_review)?;
+        }
         let short_branch = full.strip_prefix("refs/heads/").unwrap_or(&full).to_string();
         let mut rcfg = repo.load_repo_config().unwrap_or_default();
-        rcfg.protect.insert(
-            short_branch,
-            layr_core::ProtectDecl {
-                checks: checks.clone(),
-                require_approval: require_review,
-            },
-        );
+        if clear {
+            rcfg.protect.remove(&short_branch);
+        } else {
+            rcfg.protect.insert(
+                short_branch,
+                layr_core::ProtectDecl {
+                    checks: next_checks.clone(),
+                    require_approval: next_review,
+                },
+            );
+        }
         let _ = repo.save_repo_config(&rcfg);
+        if ctx.json {
+            return ctx.emit_json(&serde_json::json!({
+                "ref_name": full,
+                "checks": next_checks,
+                "require_review": next_review,
+            }));
+        }
         println!(
-            "Protected {full} (checks={:?}, require_review={require_review})",
-            checks
+            "Protected {full} (checks={:?}, require_review={next_review})",
+            next_checks
         );
     } else {
         let rows: Vec<(String, String, bool)> = repo.db.read(|conn| {
@@ -636,6 +808,19 @@ pub fn cmd_protect(
             }
             Ok(out)
         })?;
+        if ctx.json {
+            let items: Vec<serde_json::Value> = rows
+                .into_iter()
+                .map(|(r, c, rev)| {
+                    serde_json::json!({
+                        "ref_name": r,
+                        "checks": serde_json::from_str::<Vec<String>>(&c).unwrap_or_default(),
+                        "require_review": rev,
+                    })
+                })
+                .collect();
+            return ctx.emit_json(&items);
+        }
         for (r, c, rev) in rows {
             println!("{r:<28} checks={c}  require_review={rev}");
         }
@@ -830,7 +1015,7 @@ pub fn cmd_cache_fetch_warm(
     )?;
 
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&rep)?);
+        println!("{}", serde_json::to_string(&rep)?);
     } else {
         println!(
             "Cache '{cname}': warm_hit={} exact={} cold_fallback={} native={} blobs={} bytes={} fetch_ms={} reloc_ms={} total_ms={}",

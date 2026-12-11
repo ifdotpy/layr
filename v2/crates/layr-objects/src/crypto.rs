@@ -2,9 +2,9 @@ use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
-    ChaCha20Poly1305, Key, Nonce,
+    ChaCha20Poly1305, Nonce,
 };
-use rand::RngCore;
+use rand::{rngs::SysRng, TryRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
@@ -22,7 +22,7 @@ impl std::fmt::Debug for LayerKey {
 impl LayerKey {
     pub fn generate() -> Self {
         let mut bytes = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        SysRng.try_fill_bytes(&mut bytes).expect("OS CSPRNG");
         Self(bytes)
     }
 
@@ -53,10 +53,10 @@ impl LayerKey {
     /// AEAD encrypt plaintext bound to `(layer_name, object_kind)` via AAD.
     /// Output format: `b"LYRE1" (5) || nonce (12) || ciphertext_with_tag`.
     pub fn encrypt(&self, layer_name: &str, object_kind: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.0));
+        let cipher = ChaCha20Poly1305::new((&self.0).into());
         let mut nonce_bytes = [0u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        SysRng.try_fill_bytes(&mut nonce_bytes).expect("OS CSPRNG");
+        let nonce: &Nonce = (&nonce_bytes).into();
         let aad = format!("layr:v2:{layer_name}:{object_kind}");
         let ct = cipher
             .encrypt(nonce, Payload { msg: plaintext, aad: aad.as_bytes() })
@@ -73,10 +73,11 @@ impl LayerKey {
         if envelope.len() < 5 + 12 + 16 || &envelope[..5] != b"LYRE1" {
             bail!("invalid encrypted layer object header");
         }
-        let nonce = Nonce::from_slice(&envelope[5..17]);
+        let nonce_arr: [u8; 12] = envelope[5..17].try_into().unwrap();
+        let nonce: &Nonce = (&nonce_arr).into();
         let ct = &envelope[17..];
         let aad = format!("layr:v2:{layer_name}:{object_kind}");
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.0));
+        let cipher = ChaCha20Poly1305::new((&self.0).into());
         cipher
             .decrypt(nonce, Payload { msg: ct, aad: aad.as_bytes() })
             .map_err(|_| anyhow!("AEAD decryption failed for layer '{layer_name}' (wrong key or tampered data)"))
@@ -113,7 +114,7 @@ pub fn wrap_layer_key(
     peer_x25519_pub: &[u8; 32],
 ) -> Result<WrappedLayerKey> {
     let mut eph_bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut eph_bytes);
+    SysRng.try_fill_bytes(&mut eph_bytes).expect("OS CSPRNG");
     let eph_secret = X25519Secret::from(eph_bytes);
     let eph_pub = X25519Public::from(&eph_secret);
     let peer_pub = X25519Public::from(*peer_x25519_pub);
@@ -121,12 +122,12 @@ pub fn wrap_layer_key(
     let kek = derive_wrap_key(shared.as_bytes(), layer_name, peer_id);
 
     let mut nonce_bytes = [0u8; 12];
-    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&kek));
+    SysRng.try_fill_bytes(&mut nonce_bytes).expect("OS CSPRNG");
+    let cipher = ChaCha20Poly1305::new((&kek).into());
     let aad = format!("layr:v2:wrap:{layer_name}:{peer_id}");
     let ct = cipher
         .encrypt(
-            Nonce::from_slice(&nonce_bytes),
+            (&nonce_bytes).into(),
             Payload { msg: &layer_key.0, aad: aad.as_bytes() },
         )
         .map_err(|_| anyhow!("layer key wrap failed"))?;
@@ -155,11 +156,12 @@ pub fn unwrap_layer_key(
     let shared = secret.diffie_hellman(&X25519Public::from(eph_arr));
     let kek = derive_wrap_key(shared.as_bytes(), layer_name, &wrapped.peer_id);
 
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&kek));
+    let cipher = ChaCha20Poly1305::new((&kek).into());
     let aad = format!("layr:v2:wrap:{layer_name}:{}", wrapped.peer_id);
+    let nonce_arr: [u8; 12] = nonce_raw.try_into().unwrap();
     let pt = cipher
         .decrypt(
-            Nonce::from_slice(&nonce_raw),
+            (&nonce_arr).into(),
             Payload { msg: &ct_raw, aad: aad.as_bytes() },
         )
         .map_err(|_| anyhow!("failed to unwrap layer key for '{layer_name}'"))?;

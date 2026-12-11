@@ -9,7 +9,7 @@
 //! over a single pooled HTTP/2 `reqwest::Client`.
 
 use anyhow::{bail, Result};
-use chrono::Utc;
+use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use std::process::Command;
 use std::sync::{Arc, RwLock};
@@ -118,9 +118,9 @@ impl SigV4S3Client {
         region: &str,
     ) -> Result<reqwest::Response> {
         let (url, host, canonical_uri) = self.build_url_and_host(key, region);
-        let now = Utc::now();
-        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-        let date_stamp = now.format("%Y%m%d").to_string();
+        let now = Timestamp::now();
+        let amz_date = now.strftime("%Y%m%dT%H%M%SZ").to_string();
+        let date_stamp = now.strftime("%Y%m%d").to_string();
         let payload_hash = sha256_hex(body);
 
         let mut canonical_headers = format!(

@@ -1,0 +1,16 @@
+id: v2-one-tree-diff
+language: Rust
+severity: error
+message: Diff committed Git trees through `Repo::changed_paths_between` or `Repo::commit_changed_paths` in `layr-core/src/history.rs`; do not reimplement `decode_git_tree` walks in sibling crates.
+files:
+  - v2/crates/**/*.rs
+ignores:
+  - v2/crates/layr-core/src/**/*.rs
+  - v2/crates/layr-objects/src/**/*.rs
+  - v2/crates/layr-vfs-core/src/**/*.rs
+  - v2/crates/layr-net/src/**/*.rs
+  - v2/crates/layr-cache/src/store.rs
+rule:
+  any:
+    - pattern: decode_git_tree($$$)
+    - pattern: layr_objects::decode_git_tree($$$)

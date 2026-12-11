@@ -12,11 +12,130 @@ mod mcp;
 mod sync_loop;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use context::CliCtx;
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+#[derive(Args, Debug)]
+struct ShowArgs {
+    #[arg(default_value = "@")]
+    rev: String,
+    #[arg(long)]
+    layer: Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct BlameArgs {
+    path: String,
+    #[arg(long)]
+    rev: Option<String>,
+    #[arg(long)]
+    layer: Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct RevParseArgs {
+    #[arg(default_value = "@")]
+    rev: String,
+    #[arg(long, default_value = "main")]
+    layer: String,
+    #[arg(long)]
+    short: bool,
+}
+
+#[derive(Args, Debug)]
+struct ImportV1Args {
+    path: PathBuf,
+    #[arg(long = "project-name")]
+    project_name: Option<String>,
+    #[arg(long, value_delimiter = ',')]
+    lines: Vec<String>,
+    #[arg(long)]
+    all_lines: bool,
+    #[arg(long, default_value_t = 50_000)]
+    history_depth: usize,
+    #[arg(long)]
+    skip_caches: bool,
+    #[arg(long)]
+    skip_packs: bool,
+    #[arg(long)]
+    no_materialize: bool,
+    #[arg(long)]
+    verify: bool,
+}
+
+#[derive(Args, Debug)]
+struct ProtectArgs {
+    ref_name: Option<String>,
+    #[arg(long = "require", value_delimiter = ',')]
+    checks: Vec<String>,
+    #[arg(long)]
+    require_review: bool,
+    /// Clear required checks and review gate on `<ref_name>`
+    #[arg(long)]
+    clear: bool,
+}
+
+#[derive(Args, Debug)]
+struct UpdateArgs {
+    #[arg(long, default_value = "https://cloud.layr.ws/p/layr")]
+    source: String,
+    #[arg(long)]
+    version: Option<String>,
+    #[arg(long)]
+    check: bool,
+    #[arg(long)]
+    force: bool,
+    #[arg(long)]
+    target: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct GcArgs {
+    #[arg(long)]
+    stats: bool,
+    #[arg(long, default_value_t = 3600)]
+    grace_secs: u64,
+    #[arg(long)]
+    max_cache_gb: Option<u64>,
+}
+
+#[derive(Args, Debug)]
+struct WatchArgs {
+    #[arg(long)]
+    once: bool,
+    #[arg(long, default_value_t = 1000)]
+    interval_ms: u64,
+}
+
+#[derive(Args, Debug)]
+struct ImageSpecArgs {
+    #[arg(long, hide_short_help = true)]
+    remote: Option<String>,
+    #[arg(long, hide_short_help = true)]
+    s3: Option<String>,
+    /// Publish composed EROFS image directly as a 2 KiB OCI v1.1 manifest
+    #[arg(long, hide_short_help = true)]
+    push_oci: Option<String>,
+    #[arg(long, hide_short_help = true)]
+    oci_token: Option<String>,
+    #[arg(long, default_value = "arm64", hide_short_help = true)]
+    arch: String,
+    #[arg(long, default_value = "linux", hide_short_help = true)]
+    os: String,
+    #[arg(long = "entrypoint", hide_short_help = true)]
+    entrypoint: Vec<String>,
+    #[arg(long = "cmd", hide_short_help = true)]
+    cmd: Vec<String>,
+    #[arg(long = "env", hide_short_help = true)]
+    env: Vec<String>,
+    #[arg(long, default_value = "/", hide_short_help = true)]
+    workdir: String,
+    #[arg(long, default_value = "0:0", hide_short_help = true)]
+    user: String,
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -25,19 +144,19 @@ use std::process::ExitCode;
     about = "Layr — Unified copy-on-write state system for code, stacked layers, build caches, databases, and crash snapshots"
 )]
 struct Cli {
-    /// Override Layr v2 home directory (default: $LAYR_HOME or ~/.layr)
-    #[arg(long, global = true)]
+    /// Layr home dir ($LAYR_HOME)
+    #[arg(long, global = true, hide_short_help = true)]
     home: Option<PathBuf>,
 
-    /// Target project name (auto-detected from cwd or $LAYR_PROJECT)
+    /// Project name (auto-detected)
     #[arg(long, short = 'p', global = true)]
     project: Option<String>,
 
-    /// Target local workspace/line name (auto-detected from cwd or $LAYR_LINE)
+    /// Workspace/line name (auto-detected)
     #[arg(long, short = 'l', global = true)]
     line: Option<String>,
 
-    /// Emit machine-readable JSON output
+    /// JSON output
     #[arg(long, global = true)]
     json: bool,
 
@@ -101,53 +220,56 @@ enum Cmd {
         #[arg(long, alias = "ls")]
         list: bool,
         /// Remote peer URL/alias when restoring `crash:<id>` or mounting on a cluster node
-        #[arg(long)]
+        #[arg(long, hide_short_help = true)]
         remote: Option<String>,
         /// Cluster node daemon Unix socket path
-        #[arg(long, default_value = "/run/layr/api.sock")]
+        #[arg(long, default_value = "/run/layr/api.sock", hide_short_help = true)]
         socket: PathBuf,
         /// Mount into a cluster pod via `layr daemon --role node`
-        #[arg(long)]
+        #[arg(long, hide_short_help = true)]
         pod_id: Option<String>,
-        #[arg(long, default_value = "target-erofs")]
+        #[arg(long, default_value = "target-erofs", hide_short_help = true)]
         cache_name: String,
-        #[arg(long, default_value = "target")]
+        #[arg(long, default_value = "target", hide_short_help = true)]
         target_path: String,
-        #[arg(long)]
+        #[arg(long, hide_short_help = true)]
         workspace: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, hide_short_help = true)]
         s3: Option<String>,
-        #[arg(long)]
+        #[arg(long, hide_short_help = true)]
         tree_id: Option<String>,
         /// Frozen PR state_id to stack as top read-only overlay lowerdir (cross-pod build-once)
-        #[arg(long = "from-state")]
+        #[arg(long = "from-state", hide_short_help = true)]
         from_state: Option<String>,
-        #[arg(long = "extra-lower")]
+        #[arg(long = "extra-lower", hide_short_help = true)]
         extra_lower: Vec<String>,
-        #[arg(long, default_value = "erofs-overlay")]
+        #[arg(long, default_value = "erofs-overlay", hide_short_help = true)]
         mode: String,
-        #[arg(long)]
+        #[arg(long, hide_short_help = true)]
         skip_git_mtime_sync: bool,
         /// Mount restored crash snapshot via node daemon instead of extracting files
-        #[arg(long)]
+        #[arg(long, hide_short_help = true)]
         mount_crash: bool,
     },
-    /// Close and remove a local workspace (or unmount a node pod with `--pod-id`)
+    /// Close and remove a local workspace
     Close {
         /// Workspace name to close
         name: Option<String>,
         /// Force close even with uncommitted changes
         #[arg(long)]
         force: bool,
-        /// Unmount a cluster pod mount instead of deleting a local workspace
+        /// Optional reason why this workspace/approach is being abandoned (recorded as a rejected note for `layr why`)
         #[arg(long)]
+        reason: Option<String>,
+        /// Unmount a cluster pod mount instead of deleting a local workspace
+        #[arg(long, hide_short_help = true)]
         pod_id: Option<String>,
-        #[arg(long, default_value = "/run/layr/api.sock")]
+        #[arg(long, default_value = "/run/layr/api.sock", hide_short_help = true)]
         socket: PathBuf,
     },
-    /// Snapshot code (advances HEAD) or an immutable binary artifact (`--artifact`, leaves HEAD intact)
+    /// Snapshot code (advances HEAD), save a lightweight working-copy checkpoint (omit message), or snapshot `--artifact`
     Snap {
-        /// Snapshot message for a code snapshot (or omit when using `-m` or `--artifact`)
+        /// Snapshot message for a code snapshot (or omit for a working-copy checkpoint)
         message: Option<String>,
         /// Snapshot message (alternative to positional message)
         #[arg(short = 'm', long = "message")]
@@ -161,73 +283,79 @@ enum Cmd {
         /// Allow committing changes spanning multiple layers in one command
         #[arg(long)]
         allow_mixed: bool,
-        /// Save an instant 1ms working-copy checkpoint without advancing HEAD
+        /// Save a lightweight working-copy checkpoint without advancing HEAD (~1ms on LayrFS VFS; reflink dirty files natively)
         #[arg(long)]
         checkpoint: bool,
         /// Snapshot a binary artifact (`target`, `pgdata`, `./rootfs`, or crash dir) WITHOUT advancing HEAD
         #[arg(long)]
         artifact: Option<String>,
         /// Artifact format when `--artifact` is set: `tree`, `erofs`, `ext4`/`block-cow`, or `crash`
-        #[arg(long, default_value = "tree")]
+        #[arg(long, default_value = "tree", hide_short_help = true)]
         format: String,
         /// Sweep stale adapter artifacts before snapshotting a build cache
-        #[arg(long)]
+        #[arg(long, hide_short_help = true)]
         sweep: bool,
         /// Workspace directory for `--artifact` snapshots
-        #[arg(long)]
+        #[arg(long, hide_short_help = true)]
         workspace: Option<PathBuf>,
         /// Raw ext4 image path for `--format ext4` / `block-cow`
-        #[arg(long)]
+        #[arg(long, hide_short_help = true)]
         image_path: Option<PathBuf>,
         /// Pod ID when freezing a pod crash snapshot (`--format crash`)
-        #[arg(long)]
+        #[arg(long, hide_short_help = true)]
         pod_id: Option<String>,
-        #[arg(long, default_value = "/run/layr/api.sock")]
+        #[arg(long, default_value = "/run/layr/api.sock", hide_short_help = true)]
         socket: PathBuf,
-        #[arg(long)]
-        remote: Option<String>,
-        #[arg(long)]
-        s3: Option<String>,
-        /// Publish composed EROFS image directly as a 2 KiB OCI v1.1 manifest
-        #[arg(long)]
-        push_oci: Option<String>,
-        #[arg(long)]
-        oci_token: Option<String>,
-        #[arg(long, default_value = "arm64")]
-        arch: String,
-        #[arg(long, default_value = "linux")]
-        os: String,
-        #[arg(long = "entrypoint")]
-        entrypoint: Vec<String>,
-        #[arg(long = "cmd")]
-        cmd: Vec<String>,
-        #[arg(long = "env")]
-        env: Vec<String>,
-        #[arg(long, default_value = "/")]
-        workdir: String,
-        #[arg(long, default_value = "0:0")]
-        user: String,
-        #[arg(long)]
+        #[command(flatten)]
+        img: ImageSpecArgs,
+        #[arg(long, hide_short_help = true)]
         notes: Option<String>,
         /// Optional path filters for a code snapshot
         paths: Vec<String>,
     },
-    /// Show working copy status, stacked layers, and live overlap radar
-    Status,
-    /// Show unified diff of working copy or between two revisions
+    /// Show working copy status, stacked layers, and live overlap radar (pass `<path>` to check sibling overlap before editing)
+    Status {
+        /// Optional repository-relative path to check which other active lines are modifying it
+        path: Option<String>,
+    },
+    /// Show unified diff of working copy or between two revisions (supports `--path` or `-- <paths>`)
     Diff {
         rev1: Option<String>,
         rev2: Option<String>,
         #[arg(long)]
         layer: Option<String>,
+        /// Filter diff to a repo-relative file or folder prefix
+        #[arg(long = "path", alias = "dir")]
+        path: Option<String>,
+        /// Optional path filters after `--` (e.g. `layr diff @~2 @ -- src/lib.rs`)
+        #[arg(last = true)]
+        paths: Vec<String>,
     },
-    /// Show commit history (supports revsets like `@`, `main..@`, `conflicts()`, `author(x)`)
+    /// Show commit history (supports revsets `main..@`, `author(x)`, `grep(x)`, `file(p)`, and `--author`/`--since`/`--until`/`--grep`/`--path`)
     Log {
         revset: Option<String>,
         #[arg(long, default_value = "main")]
         layer: String,
         #[arg(short = 'n', long, default_value_t = 25)]
         limit: usize,
+        /// Filter by author name or email substring
+        #[arg(long)]
+        author: Option<String>,
+        /// Filter commits on/after date (`YYYY-MM-DD`, RFC3339, unix seconds, or `24h`/`7d`)
+        #[arg(long)]
+        since: Option<String>,
+        /// Filter commits on/before date (`YYYY-MM-DD`, RFC3339, unix seconds, or `24h`/`7d`)
+        #[arg(long)]
+        until: Option<String>,
+        /// Filter commits whose message contains this substring
+        #[arg(long)]
+        grep: Option<String>,
+        /// Filter commits touching a file or folder prefix
+        #[arg(long = "path", alias = "dir")]
+        path: Option<String>,
+        /// Optional path filters after `--` (e.g. `layr log -n 10 -- src/`)
+        #[arg(last = true)]
+        paths: Vec<String>,
     },
     /// Atomically undo the last operation (`--log` for op-log, `--checkpoint <epoch>` to rollback)
     Undo {
@@ -243,6 +371,12 @@ enum Cmd {
         /// List saved working-copy checkpoints
         #[arg(long)]
         checkpoints: bool,
+        /// Optional reason why this change/attempt is being undone (recorded as a rejected note for `layr why`)
+        #[arg(long)]
+        reason: Option<String>,
+        /// Assert that the latest op_log entry matches this op_id before undoing (prevents undoing a sibling workspace's op)
+        #[arg(long = "op")]
+        expected_op_id: Option<String>,
     },
 
     // =========================================================================
@@ -281,6 +415,15 @@ enum Cmd {
         /// Block network access inside `--sandbox`
         #[arg(long)]
         no_net: bool,
+        /// Acquire an exclusive machine lease (waits for active runs and blocks new shared runs in FIFO order)
+        #[arg(long)]
+        exclusive: bool,
+        /// Shared machine lease slot capacity (overrides `LAYR_RUN_SLOTS`; default 1)
+        #[arg(long)]
+        slots: Option<usize>,
+        /// Bypass the machine lease scheduler
+        #[arg(long)]
+        no_lease: bool,
         /// Workspace root for `--memo` / `--freeze-on-fail`
         #[arg(long, default_value = ".")]
         workspace: PathBuf,
@@ -327,13 +470,13 @@ enum Cmd {
         #[arg(long, default_value = "", hide = true)]
         body: String,
     },
-    /// Land a workspace/change into a target branch (`--expect`, `--queue`, `--speculative`, `--peers`)
+    /// Land current line into `main`, or merge `<rev>` into the current line (override with `--target`)
     Land {
-        /// Revision or workspace to land (defaults to `@` when merging)
+        /// Revision or workspace to land (omit to land `@` into `main`; pass `<rev>` to merge into current line)
         rev: Option<String>,
-        /// Target branch ref (default: `refs/heads/main`)
-        #[arg(long, default_value = "refs/heads/main")]
-        target: String,
+        /// Explicit target branch/line (e.g. `main`, `refs/heads/main`, or an integration line)
+        #[arg(long)]
+        target: Option<String>,
         /// Expected current target OID (atomic CAS; refuses land if target head moved)
         #[arg(long = "expect", alias = "expect-head")]
         expect: Option<String>,
@@ -344,13 +487,13 @@ enum Cmd {
         #[arg(long)]
         title: Option<String>,
         /// Speculatively test cumulative queue waves in parallel and land longest green prefix
-        #[arg(long)]
+        #[arg(long, hide_short_help = true)]
         speculative: bool,
         /// Max concurrent speculative waves (default 4)
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 4, hide_short_help = true)]
         max_parallel: usize,
         /// LAN peers to distribute speculative check runs across
-        #[arg(long = "peers", value_delimiter = ',')]
+        #[arg(long = "peers", value_delimiter = ',', hide_short_help = true)]
         peers: Vec<String>,
         /// Drain queued changes now
         #[arg(long)]
@@ -462,6 +605,20 @@ enum Cmd {
         #[command(subcommand)]
         sub: McpCmd,
     },
+    /// Explain who changed lines of a file, under which change/review, and with what check evidence
+    Why {
+        /// Repository-relative path to explain
+        path: String,
+        /// Target revision to inspect (default: `@`)
+        #[arg(long, default_value = "@")]
+        rev: String,
+        /// Optional 1-based inclusive line range (`A,B`, `A-B`, or single line `A`)
+        #[arg(short = 'L', long = "lines")]
+        lines: Option<String>,
+        /// Optional explicit layer name
+        #[arg(long)]
+        layer: Option<String>,
+    },
 
     // =========================================================================
     // Hidden Legacy v2 Aliases (100% backwards-compatible, hidden from `--help`)
@@ -485,14 +642,9 @@ enum Cmd {
         paths: Vec<String>,
     },
     #[command(hide = true)]
-    Show {
-        #[arg(default_value = "@")]
-        rev: String,
-        #[arg(long, default_value = "main")]
-        layer: String,
-    },
+    Show(ShowArgs),
     #[command(hide = true)]
-    Blame { path: String },
+    Blame(BlameArgs),
     #[command(hide = true)]
     Merge {
         rev: String,
@@ -574,18 +726,7 @@ enum Cmd {
         body: String,
     },
     #[command(hide = true, alias = "self-update", alias = "upgrade")]
-    Update {
-        #[arg(long, default_value = "https://cloud.layr.ws/p/layr")]
-        source: String,
-        #[arg(long)]
-        version: Option<String>,
-        #[arg(long)]
-        check: bool,
-        #[arg(long)]
-        force: bool,
-        #[arg(long)]
-        target: Option<PathBuf>,
-    },
+    Update(UpdateArgs),
     #[command(hide = true)]
     Screenshot {
         target_id: String,
@@ -597,13 +738,7 @@ enum Cmd {
         caption: String,
     },
     #[command(hide = true)]
-    Protect {
-        ref_name: Option<String>,
-        #[arg(long = "require", value_delimiter = ',')]
-        checks: Vec<String>,
-        #[arg(long)]
-        require_review: bool,
-    },
+    Protect(ProtectArgs),
     #[command(hide = true)]
     Peer {
         #[command(subcommand)]
@@ -657,12 +792,7 @@ enum Cmd {
         priority: u32,
     },
     #[command(hide = true)]
-    Watch {
-        #[arg(long)]
-        once: bool,
-        #[arg(long, default_value_t = 1000)]
-        interval_ms: u64,
-    },
+    Watch(WatchArgs),
     #[command(hide = true)]
     Version,
     #[command(hide = true)]
@@ -675,48 +805,16 @@ enum Cmd {
     #[command(hide = true)]
     Doctor,
     #[command(hide = true)]
-    Gc {
-        #[arg(long)]
-        stats: bool,
-        #[arg(long, default_value_t = 3600)]
-        grace_secs: u64,
-        #[arg(long)]
-        max_cache_gb: Option<u64>,
-    },
+    Gc(GcArgs),
     #[command(hide = true)]
-    RevParse {
-        #[arg(default_value = "@")]
-        rev: String,
-        #[arg(long, default_value = "main")]
-        layer: String,
-        #[arg(long)]
-        short: bool,
-    },
+    RevParse(RevParseArgs),
     #[command(hide = true)]
     Config {
         #[command(subcommand)]
         sub: ConfigCmd,
     },
     #[command(hide = true, alias = "import-v1")]
-    MigrateV1 {
-        path: PathBuf,
-        #[arg(long = "project-name")]
-        project_name: Option<String>,
-        #[arg(long, value_delimiter = ',')]
-        lines: Vec<String>,
-        #[arg(long)]
-        all_lines: bool,
-        #[arg(long, default_value_t = 50_000)]
-        history_depth: usize,
-        #[arg(long)]
-        skip_caches: bool,
-        #[arg(long)]
-        skip_packs: bool,
-        #[arg(long)]
-        no_materialize: bool,
-        #[arg(long)]
-        verify: bool,
-    },
+    MigrateV1(ImportV1Args),
 }
 
 // =============================================================================
@@ -844,14 +942,8 @@ enum TrustCmd {
         #[arg(long = "rotate-layer", value_delimiter = ',')]
         rotate_layers: Vec<String>,
     },
-    /// Configure branch protection gates (required checks + review approval)
-    Gate {
-        ref_name: Option<String>,
-        #[arg(long = "require", value_delimiter = ',')]
-        checks: Vec<String>,
-        #[arg(long)]
-        require_review: bool,
-    },
+    /// Inspect or configure branch protection gates (omit flags to inspect; pass `--require` / `--require-review` / `--clear` to update)
+    Gate(ProtectArgs),
     /// Manage remotes and their layer/cache sync policies
     Remote {
         #[command(subcommand)]
@@ -936,14 +1028,7 @@ enum DaemonCmd {
 #[derive(Subcommand, Debug)]
 enum SysCmd {
     /// Cross-project mark-and-sweep GC and cache LRU eviction
-    Gc {
-        #[arg(long)]
-        stats: bool,
-        #[arg(long, default_value_t = 3600)]
-        grace_secs: u64,
-        #[arg(long)]
-        max_cache_gb: Option<u64>,
-    },
+    Gc(GcArgs),
     /// Sweep stale build-cache artifacts in the active workspace
     Sweep { name: Option<String> },
     /// Show build-cache and `layr-cc` action-cache statistics
@@ -956,27 +1041,11 @@ enum SysCmd {
         sub: ConfigCmd,
     },
     /// Self-update `layr` from Layr Cloud with SHA-256 verification
-    Update {
-        #[arg(long, default_value = "https://cloud.layr.ws/p/layr")]
-        source: String,
-        #[arg(long)]
-        version: Option<String>,
-        #[arg(long)]
-        check: bool,
-        #[arg(long)]
-        force: bool,
-        #[arg(long)]
-        target: Option<PathBuf>,
-    },
+    Update(UpdateArgs),
     /// Print layr version and build identity
     Version,
     /// Watch live file overlaps across all local workspaces
-    Watch {
-        #[arg(long)]
-        once: bool,
-        #[arg(long, default_value_t = 1000)]
-        interval_ms: u64,
-    },
+    Watch(WatchArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -984,44 +1053,14 @@ enum GitBridgeCmd {
     /// Git `core.fsmonitor` v2 hook
     Fsmonitor { version: u32, token: String },
     /// Resolve a revset (`@`, `main`, OID prefix) to its canonical Git commit OID
-    RevParse {
-        #[arg(default_value = "@")]
-        rev: String,
-        #[arg(long, default_value = "main")]
-        layer: String,
-        #[arg(long)]
-        short: bool,
-    },
+    RevParse(RevParseArgs),
     /// Migrate a Layr v1 store (`LAYR_ROOT`) or Git repo into Layr v2
     #[command(alias = "migrate-v1")]
-    ImportV1 {
-        path: PathBuf,
-        #[arg(long = "project-name")]
-        project_name: Option<String>,
-        #[arg(long, value_delimiter = ',')]
-        lines: Vec<String>,
-        #[arg(long)]
-        all_lines: bool,
-        #[arg(long, default_value_t = 50_000)]
-        history_depth: usize,
-        #[arg(long)]
-        skip_caches: bool,
-        #[arg(long)]
-        skip_packs: bool,
-        #[arg(long)]
-        no_materialize: bool,
-        #[arg(long)]
-        verify: bool,
-    },
-    /// Show commit details, files, and signed attachments
-    Show {
-        #[arg(default_value = "@")]
-        rev: String,
-        #[arg(long, default_value = "main")]
-        layer: String,
-    },
-    /// Line-by-line commit attribution
-    Blame { path: String },
+    ImportV1(ImportV1Args),
+    /// Show commit details, files, signed attachments, or exact file bytes (`<rev>:<path>`)
+    Show(ShowArgs),
+    /// Line-by-line commit attribution (optionally at an exact `--rev`)
+    Blame(BlameArgs),
     /// Manage Git-compatible refs (`refs/heads/*`, `refs/tags/*`, `refs/stash/*`)
     Ref {
         #[command(subcommand)]
@@ -1337,28 +1376,8 @@ enum ImageCmd {
     Compose {
         #[arg(long = "layer", required = true)]
         layers: Vec<PathBuf>,
-        #[arg(long, default_value = "arm64")]
-        arch: String,
-        #[arg(long, default_value = "linux")]
-        os: String,
-        #[arg(long = "entrypoint")]
-        entrypoint: Vec<String>,
-        #[arg(long = "cmd")]
-        cmd: Vec<String>,
-        #[arg(long = "env")]
-        env: Vec<String>,
-        #[arg(long, default_value = "/")]
-        workdir: String,
-        #[arg(long, default_value = "0:0")]
-        user: String,
-        #[arg(long)]
-        remote: Option<String>,
-        #[arg(long)]
-        s3: Option<String>,
-        #[arg(long)]
-        push_oci: Option<String>,
-        #[arg(long)]
-        oci_token: Option<String>,
+        #[command(flatten)]
+        img: ImageSpecArgs,
     },
 }
 
@@ -1631,6 +1650,47 @@ fn dispatch_remote_cmd(ctx: &CliCtx, sub: RemoteCmd) -> Result<()> {
     }
 }
 
+fn dispatch_ref_cmd(ctx: &CliCtx, sub: RefCmd) -> Result<()> {
+    match sub {
+        RefCmd::Set { name, rev, layer, immutable } => cmd_vcs::cmd_ref_set(ctx, name, rev, layer, immutable),
+        RefCmd::List { layer, prefix } => cmd_vcs::cmd_ref_list(ctx, layer, prefix),
+        RefCmd::Delete { name, layer } => cmd_vcs::cmd_ref_delete(ctx, name, layer),
+    }
+}
+
+fn dispatch_stash_cmd(ctx: &CliCtx, sub: StashCmd) -> Result<()> {
+    match sub {
+        StashCmd::Push { message } => cmd_vcs::cmd_stash_push(ctx, message),
+        StashCmd::Pop { stash_ref } => cmd_vcs::cmd_stash_pop(ctx, stash_ref),
+        StashCmd::List => cmd_vcs::cmd_stash_list(ctx),
+    }
+}
+
+fn dispatch_config_cmd(ctx: &CliCtx, sub: ConfigCmd) -> Result<()> {
+    match sub {
+        ConfigCmd::Get { key } => cmd_vcs::cmd_config_get(ctx, key),
+        ConfigCmd::Set { key, value } => cmd_vcs::cmd_config_set(ctx, key, value),
+        ConfigCmd::List => cmd_vcs::cmd_config_list(ctx),
+    }
+}
+
+fn dispatch_import_v1(ctx: &CliCtx, a: ImportV1Args) -> Result<()> {
+    import_v1::cmd_migrate_v1(
+        ctx,
+        import_v1::MigrateV1Options {
+            path: a.path,
+            project_name: a.project_name,
+            lines: a.lines,
+            all_lines: a.all_lines,
+            history_depth: a.history_depth,
+            skip_caches: a.skip_caches,
+            skip_packs: a.skip_packs,
+            no_materialize: a.no_materialize,
+            verify: a.verify,
+        },
+    )
+}
+
 fn run_cli(cli: Cli) -> Result<i32> {
     let ctx = CliCtx::resolve(cli.home, cli.project, cli.line, cli.json)?;
     match cli.cmd {
@@ -1700,9 +1760,10 @@ fn run_cli(cli: Cli) -> Result<i32> {
         Cmd::Close {
             name,
             force,
+            reason,
             pod_id,
             socket,
-        } => cmd_surface::cmd_close(&ctx, name, force, pod_id, socket)?,
+        } => cmd_surface::cmd_close(&ctx, name, force, reason, pod_id, socket)?,
         Cmd::Snap {
             message,
             message_flag,
@@ -1717,17 +1778,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             image_path,
             pod_id,
             socket,
-            remote,
-            s3,
-            push_oci,
-            oci_token,
-            arch,
-            os,
-            entrypoint,
-            cmd,
-            env,
-            workdir,
-            user,
+            img,
             notes,
             paths,
         } => cmd_surface::cmd_snap(
@@ -1746,30 +1797,78 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 image_path,
                 pod_id,
                 socket,
-                remote,
-                s3,
-                push_oci,
-                oci_token,
-                arch,
-                os,
-                entrypoint,
-                cmd,
-                env,
-                workdir,
-                user,
+                remote: img.remote,
+                s3: img.s3,
+                push_oci: img.push_oci,
+                oci_token: img.oci_token,
+                arch: img.arch,
+                os: img.os,
+                entrypoint: img.entrypoint,
+                cmd: img.cmd,
+                env: img.env,
+                workdir: img.workdir,
+                user: img.user,
                 notes,
                 paths,
             },
         )?,
-        Cmd::Status => cmd_vcs::cmd_status(&ctx)?,
-        Cmd::Diff { rev1, rev2, layer } => cmd_vcs::cmd_diff(&ctx, rev1, rev2, layer)?,
-        Cmd::Log { revset, layer, limit } => cmd_vcs::cmd_log(&ctx, revset, layer, limit)?,
+        Cmd::Status { path } => cmd_vcs::cmd_status(&ctx, path)?,
+        Cmd::Diff {
+            rev1,
+            rev2,
+            layer,
+            path,
+            mut paths,
+        } => {
+            if let Some(p) = path {
+                paths.insert(0, p);
+            }
+            cmd_vcs::cmd_diff(&ctx, rev1, rev2, layer, paths)?
+        }
+        Cmd::Log {
+            revset,
+            layer,
+            limit,
+            author,
+            since,
+            until,
+            grep,
+            path,
+            mut paths,
+        } => {
+            if let Some(p) = path {
+                paths.insert(0, p);
+            }
+            cmd_vcs::cmd_log(
+                &ctx,
+                revset,
+                layer,
+                limit,
+                cmd_vcs::LogFilter {
+                    author,
+                    since,
+                    until,
+                    grep,
+                    paths,
+                },
+            )?
+        }
         Cmd::Undo {
             log,
             limit,
             checkpoint,
             checkpoints,
-        } => cmd_surface::cmd_undo_surface(&ctx, log, limit, checkpoint, checkpoints)?,
+            reason,
+            expected_op_id,
+        } => cmd_surface::cmd_undo_surface(
+            &ctx,
+            log,
+            limit,
+            checkpoint,
+            checkpoints,
+            reason,
+            expected_op_id,
+        )?,
         Cmd::Run {
             rev,
             check,
@@ -1782,6 +1881,9 @@ fn run_cli(cli: Cli) -> Result<i32> {
             sandbox,
             no_private,
             no_net,
+            exclusive,
+            slots,
+            no_lease,
             workspace,
             remote,
             env_keys,
@@ -1806,6 +1908,9 @@ fn run_cli(cli: Cli) -> Result<i32> {
                     sandbox,
                     no_private,
                     no_net,
+                    exclusive,
+                    slots,
+                    no_lease,
                     workspace,
                     remote,
                     env_keys,
@@ -2011,11 +2116,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 all,
                 rotate_layers,
             } => cmd_net::cmd_trust_revoke(&ctx, peer_id, caps, all, rotate_layers)?,
-            TrustCmd::Gate {
-                ref_name,
-                checks,
-                require_review,
-            } => cmd_collab::cmd_protect(&ctx, ref_name, checks, require_review)?,
+            TrustCmd::Gate(a) => cmd_collab::cmd_protect(&ctx, a.ref_name, a.checks, a.require_review, a.clear)?,
             TrustCmd::Remote { sub } => dispatch_remote_cmd(&ctx, sub)?,
         },
         Cmd::Mcp { sub } => match sub {
@@ -2084,76 +2185,24 @@ fn run_cli(cli: Cli) -> Result<i32> {
             }
         },
         Cmd::Sys { sub } => match sub {
-            SysCmd::Gc {
-                stats,
-                grace_secs,
-                max_cache_gb,
-            } => cmd_net::cmd_gc(&ctx, stats, grace_secs, max_cache_gb)?,
+            SysCmd::Gc(a) => cmd_net::cmd_gc(&ctx, a.stats, a.grace_secs, a.max_cache_gb)?,
             SysCmd::Sweep { name } => cmd_collab::cmd_cache_sweep(&ctx, name)?,
             SysCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
             SysCmd::Doctor => cmd_net::cmd_doctor(&ctx)?,
-            SysCmd::Config { sub } => match sub {
-                ConfigCmd::Get { key } => cmd_vcs::cmd_config_get(&ctx, key)?,
-                ConfigCmd::Set { key, value } => cmd_vcs::cmd_config_set(&ctx, key, value)?,
-                ConfigCmd::List => cmd_vcs::cmd_config_list(&ctx)?,
-            },
-            SysCmd::Update {
-                source,
-                version,
-                check,
-                force,
-                target,
-            } => cmd_surface::cmd_sys_update(&ctx, source, version, check, force, target)?,
+            SysCmd::Config { sub } => dispatch_config_cmd(&ctx, sub)?,
+            SysCmd::Update(a) => cmd_surface::cmd_sys_update(&ctx, a.source, a.version, a.check, a.force, a.target)?,
             SysCmd::Version => cmd_surface::print_version(),
-            SysCmd::Watch { once, interval_ms } => cmd_vcs::cmd_watch(&ctx, once, interval_ms)?,
+            SysCmd::Watch(a) => cmd_vcs::cmd_watch(&ctx, a.once, a.interval_ms)?,
         },
         Cmd::Git { sub } => match sub {
             GitBridgeCmd::Fsmonitor { version, token } => cmd_vcs::cmd_fsmonitor(&ctx, version, token)?,
-            GitBridgeCmd::RevParse { rev, layer, short } => {
-                cmd_vcs::cmd_rev_parse(&ctx, rev, layer, short)?
-            }
-            GitBridgeCmd::ImportV1 {
-                path,
-                project_name,
-                lines,
-                all_lines,
-                history_depth,
-                skip_caches,
-                skip_packs,
-                no_materialize,
-                verify,
-            } => import_v1::cmd_migrate_v1(
-                &ctx,
-                import_v1::MigrateV1Options {
-                    path,
-                    project_name,
-                    lines,
-                    all_lines,
-                    history_depth,
-                    skip_caches,
-                    skip_packs,
-                    no_materialize,
-                    verify,
-                },
-            )?,
-            GitBridgeCmd::Show { rev, layer } => cmd_vcs::cmd_show(&ctx, rev, layer)?,
-            GitBridgeCmd::Blame { path } => cmd_vcs::cmd_blame(&ctx, path)?,
-            GitBridgeCmd::Ref { sub } => match sub {
-                RefCmd::Set {
-                    name,
-                    rev,
-                    layer,
-                    immutable,
-                } => cmd_vcs::cmd_ref_set(&ctx, name, rev, layer, immutable)?,
-                RefCmd::List { layer, prefix } => cmd_vcs::cmd_ref_list(&ctx, layer, prefix)?,
-                RefCmd::Delete { name, layer } => cmd_vcs::cmd_ref_delete(&ctx, name, layer)?,
-            },
+            GitBridgeCmd::RevParse(a) => cmd_vcs::cmd_rev_parse(&ctx, a.rev, a.layer, a.short)?,
+            GitBridgeCmd::ImportV1(a) => dispatch_import_v1(&ctx, a)?,
+            GitBridgeCmd::Show(a) => cmd_vcs::cmd_show(&ctx, a.rev, a.layer)?,
+            GitBridgeCmd::Blame(a) => cmd_vcs::cmd_blame(&ctx, a.path, a.rev, a.layer)?,
+            GitBridgeCmd::Ref { sub } => dispatch_ref_cmd(&ctx, sub)?,
             GitBridgeCmd::Tag { name, rev } => cmd_vcs::cmd_tag(&ctx, name, rev)?,
-            GitBridgeCmd::Stash { sub } => match sub {
-                StashCmd::Push { message } => cmd_vcs::cmd_stash_push(&ctx, message)?,
-                StashCmd::Pop { stash_ref } => cmd_vcs::cmd_stash_pop(&ctx, stash_ref)?,
-                StashCmd::List => cmd_vcs::cmd_stash_list(&ctx)?,
-            },
+            GitBridgeCmd::Stash { sub } => dispatch_stash_cmd(&ctx, sub)?,
             GitBridgeCmd::Rebase { onto } => cmd_vcs::cmd_rebase(&ctx, onto)?,
             GitBridgeCmd::CherryPick { rev } => cmd_vcs::cmd_cherry_pick(&ctx, rev)?,
             GitBridgeCmd::Revert { rev } => cmd_vcs::cmd_revert(&ctx, rev)?,
@@ -2170,21 +2219,30 @@ fn run_cli(cli: Cli) -> Result<i32> {
             allow_mixed,
             paths,
         } => cmd_vcs::cmd_commit(&ctx, message, layer, amend, allow_mixed, paths)?,
-        Cmd::Show { rev, layer } => cmd_vcs::cmd_show(&ctx, rev, layer)?,
-        Cmd::Blame { path } => cmd_vcs::cmd_blame(&ctx, path)?,
+        Cmd::Show(a) => cmd_vcs::cmd_show(&ctx, a.rev, a.layer)?,
+        Cmd::Blame(a) => cmd_vcs::cmd_blame(&ctx, a.path, a.rev, a.layer)?,
+        Cmd::Why {
+            path,
+            rev,
+            lines,
+            layer,
+        } => cmd_vcs::cmd_why(&ctx, path, rev, lines, layer)?,
         Cmd::Merge {
             rev,
             queue,
             target,
             title,
             expect,
-        } => cmd_vcs::cmd_merge(&ctx, rev, queue, target, title, expect)?,
+        } => cmd_vcs::cmd_merge(
+            &ctx,
+            Some(rev),
+            queue,
+            if queue { Some(target) } else { None },
+            title,
+            expect,
+        )?,
         Cmd::Rebase { onto } => cmd_vcs::cmd_rebase(&ctx, onto)?,
-        Cmd::Stash { sub } => match sub {
-            StashCmd::Push { message } => cmd_vcs::cmd_stash_push(&ctx, message)?,
-            StashCmd::Pop { stash_ref } => cmd_vcs::cmd_stash_pop(&ctx, stash_ref)?,
-            StashCmd::List => cmd_vcs::cmd_stash_list(&ctx)?,
-        },
+        Cmd::Stash { sub } => dispatch_stash_cmd(&ctx, sub)?,
         Cmd::CherryPick { rev } => cmd_vcs::cmd_cherry_pick(&ctx, rev)?,
         Cmd::Revert { rev } => cmd_vcs::cmd_revert(&ctx, rev)?,
         Cmd::Op { sub } => match sub {
@@ -2218,16 +2276,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             CheckpointCmd::Rollback { epoch } => cmd_vcs::cmd_checkpoint_rollback(&ctx, epoch)?,
             CheckpointCmd::List => cmd_vcs::cmd_checkpoint_list(&ctx)?,
         },
-        Cmd::Ref { sub } => match sub {
-            RefCmd::Set {
-                name,
-                rev,
-                layer,
-                immutable,
-            } => cmd_vcs::cmd_ref_set(&ctx, name, rev, layer, immutable)?,
-            RefCmd::List { layer, prefix } => cmd_vcs::cmd_ref_list(&ctx, layer, prefix)?,
-            RefCmd::Delete { name, layer } => cmd_vcs::cmd_ref_delete(&ctx, name, layer)?,
-        },
+        Cmd::Ref { sub } => dispatch_ref_cmd(&ctx, sub)?,
         Cmd::Tag { name, rev } => cmd_vcs::cmd_tag(&ctx, name, rev)?,
         Cmd::Cache { sub } => match sub {
             CacheCmd::Save {
@@ -2302,24 +2351,14 @@ fn run_cli(cli: Cli) -> Result<i32> {
             target_kind,
             body,
         } => cmd_collab::cmd_comment(&ctx, target_kind, target_id, body)?,
-        Cmd::Update {
-            source,
-            version,
-            check,
-            force,
-            target,
-        } => cmd_release::cmd_self_update(&ctx, source, version, check, force, target)?,
+        Cmd::Update(a) => cmd_release::cmd_self_update(&ctx, a.source, a.version, a.check, a.force, a.target)?,
         Cmd::Screenshot {
             target_id,
             target_kind,
             file,
             caption,
         } => cmd_collab::cmd_screenshot(&ctx, target_kind, target_id, file, caption)?,
-        Cmd::Protect {
-            ref_name,
-            checks,
-            require_review,
-        } => cmd_collab::cmd_protect(&ctx, ref_name, checks, require_review)?,
+        Cmd::Protect(a) => cmd_collab::cmd_protect(&ctx, a.ref_name, a.checks, a.require_review, a.clear)?,
         Cmd::Node { sub } => match sub {
             NodeCmd::Serve {
                 socket,
@@ -2383,22 +2422,9 @@ fn run_cli(cli: Cli) -> Result<i32> {
             NodeCmd::Status { socket } => cmd_node::cmd_node_status(&ctx, socket)?,
         },
         Cmd::Image { sub } => match sub {
-            ImageCmd::Compose {
-                layers,
-                arch,
-                os,
-                entrypoint,
-                cmd,
-                env,
-                workdir,
-                user,
-                remote,
-                s3,
-                push_oci,
-                oci_token,
-            } => cmd_node::cmd_image_compose(
-                &ctx, layers, arch, os, entrypoint, cmd, env, workdir, user, remote, s3, push_oci,
-                oci_token,
+            ImageCmd::Compose { layers, img } => cmd_node::cmd_image_compose(
+                &ctx, layers, img.arch, img.os, img.entrypoint, img.cmd, img.env, img.workdir,
+                img.user, img.remote, img.s3, img.push_oci, img.oci_token,
             )?,
         },
         Cmd::Snapshotter { sub } => match sub {
@@ -2431,6 +2457,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                     remote,
                     cache_failures,
                     no_cache,
+                    Vec::new(),
                     command,
                 )?;
                 return Ok(code);
@@ -2497,7 +2524,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             remote_name,
             priority,
         } => cmd_net::cmd_clone(&ctx, source, project, lazy, remote_name, priority)?,
-        Cmd::Watch { once, interval_ms } => cmd_vcs::cmd_watch(&ctx, once, interval_ms)?,
+        Cmd::Watch(a) => cmd_vcs::cmd_watch(&ctx, a.once, a.interval_ms)?,
         Cmd::Version => cmd_surface::print_version(),
         Cmd::Fsmonitor { version, token } => cmd_vcs::cmd_fsmonitor(&ctx, version, token)?,
         Cmd::Host { sub } => match sub {
@@ -2510,41 +2537,10 @@ fn run_cli(cli: Cli) -> Result<i32> {
             HostCmd::Stop => cmd_net::cmd_host_stop(&ctx)?,
         },
         Cmd::Doctor => cmd_net::cmd_doctor(&ctx)?,
-        Cmd::Gc {
-            stats,
-            grace_secs,
-            max_cache_gb,
-        } => cmd_net::cmd_gc(&ctx, stats, grace_secs, max_cache_gb)?,
-        Cmd::RevParse { rev, layer, short } => cmd_vcs::cmd_rev_parse(&ctx, rev, layer, short)?,
-        Cmd::Config { sub } => match sub {
-            ConfigCmd::Get { key } => cmd_vcs::cmd_config_get(&ctx, key)?,
-            ConfigCmd::Set { key, value } => cmd_vcs::cmd_config_set(&ctx, key, value)?,
-            ConfigCmd::List => cmd_vcs::cmd_config_list(&ctx)?,
-        },
-        Cmd::MigrateV1 {
-            path,
-            project_name,
-            lines,
-            all_lines,
-            history_depth,
-            skip_caches,
-            skip_packs,
-            no_materialize,
-            verify,
-        } => import_v1::cmd_migrate_v1(
-            &ctx,
-            import_v1::MigrateV1Options {
-                path,
-                project_name,
-                lines,
-                all_lines,
-                history_depth,
-                skip_caches,
-                skip_packs,
-                no_materialize,
-                verify,
-            },
-        )?,
+        Cmd::Gc(a) => cmd_net::cmd_gc(&ctx, a.stats, a.grace_secs, a.max_cache_gb)?,
+        Cmd::RevParse(a) => cmd_vcs::cmd_rev_parse(&ctx, a.rev, a.layer, a.short)?,
+        Cmd::Config { sub } => dispatch_config_cmd(&ctx, sub)?,
+        Cmd::MigrateV1(a) => dispatch_import_v1(&ctx, a)?,
     }
     Ok(0)
 }
@@ -2554,10 +2550,18 @@ fn main() -> ExitCode {
         return code;
     }
     let cli = Cli::parse();
+    let json_mode = cli.json;
     match run_cli(cli) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(err) => {
-            eprintln!("error: {err:#}");
+            if json_mode {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({ "ok": false, "error": format!("{err:#}") })
+                );
+            } else {
+                eprintln!("error: {err:#}");
+            }
             ExitCode::from(1)
         }
     }

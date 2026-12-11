@@ -112,7 +112,7 @@ pub fn cmd_migrate_v1(ctx: &CliCtx, opts: MigrateV1Options) -> Result<()> {
     }
 
     if ctx.json {
-        println!("{}", serde_json::to_string_pretty(&reports)?);
+        println!("{}", serde_json::to_string(&reports)?);
     } else {
         for r in &reports {
             println!(
@@ -367,7 +367,7 @@ fn migrate_one_target(
             fs::create_dir_all(&path)?;
             let mut heads = BTreeMap::new();
             heads.insert("main".to_string(), hex.clone());
-            let now = chrono::Utc::now().timestamp();
+            let now = layr_core::now_unix();
             let change_id = format!("chg-{}", uuid::Uuid::now_v7().simple());
             let attached_ref = format!("refs/heads/{name}");
             repo.db.write(|tx| {
@@ -430,6 +430,7 @@ fn migrate_one_target(
                             command: normalized_cmd,
                             save_caches: false,
                             peer: None,
+                            inputs: Vec::new(),
                         },
                     );
                     checks_migrated.push(check_name.to_string());
@@ -591,7 +592,7 @@ fn migrate_one_target(
 
     // 8. Optionally migrate warm cache directories from v1 `lines/main/`.
     if !opts.skip_caches {
-        if let (Some(ref v1_lines_root), Some(oid)) = (&target.lines_dir, main_oid) {
+        if let (Some(v1_lines_root), Some(oid)) = (&target.lines_dir, main_oid) {
             let v1_main = v1_lines_root.join("main");
             let main_hex = oid.to_hex();
             for (cname, rel_path, adapter) in [

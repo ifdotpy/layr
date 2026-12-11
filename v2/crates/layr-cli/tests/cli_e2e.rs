@@ -1404,13 +1404,13 @@ fn e2e_v23_unified_cli_surface_and_legacy_aliases() {
         let mut stdin = mcp_child.stdin.take().unwrap();
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#).unwrap();
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#).unwrap();
-        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"layr_sys_stats","arguments":{{}}}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"layr_status","arguments":{{}}}}}}"#).unwrap();
     }
     let mcp_out = mcp_child.wait_with_output().unwrap();
     assert!(mcp_out.status.success(), "layr mcp serve failed: {}", String::from_utf8_lossy(&mcp_out.stderr));
     let mcp_stdout = String::from_utf8_lossy(&mcp_out.stdout);
     assert!(mcp_stdout.contains("layr_status") && mcp_stdout.contains("layr_fork"), "mcp tools/list: {mcp_stdout}");
-    assert!(mcp_stdout.contains("action_cache"), "mcp layr_sys_stats call: {mcp_stdout}");
+    assert!(mcp_stdout.contains("layer_heads"), "mcp layr_status call: {mcp_stdout}");
 
     let _ = fs::remove_dir_all(&home);
 }
@@ -1547,10 +1547,307 @@ fn cli_v2_6_asset_layer_pins_from_git_and_continuous_remote() {
         "remote list should display sync=continuous: {list_remotes}"
     );
 
-    // Verify workspace version is 2.6.0
+    // Verify workspace version matches compiled package version
     let ver = assert_ok(&run_layr(&home, Some(&main_dir), &["sys", "version"]), "layr sys version");
-    assert!(ver.contains("2.6.0"), "expected version 2.6.0, got: {ver}");
+    assert!(
+        ver.contains(env!("CARGO_PKG_VERSION")),
+        "expected version {}, got: {ver}",
+        env!("CARGO_PKG_VERSION")
+    );
 
     let _ = fs::remove_dir_all(&src_git);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cli_agentic_wave1_exact_reads_who_else_why_and_machine_lease() {
+    let home = tmp_dir("agentic-wave1");
+    assert_ok(&run_layr(&home, None, &["new", "w1"]), "layr new");
+    let main_dir = home.join("projects/w1/lines/main");
+
+    fs::write(main_dir.join("app.rs"), "fn one() {}\nfn two() {}\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "initial app"]), "snap 1");
+    let c1 = assert_ok(&run_layr(&home, Some(&main_dir), &["git", "rev-parse", "@"]), "rev-parse 1")
+        .trim()
+        .to_string();
+
+    fs::write(main_dir.join("app.rs"), "fn one() {}\nfn two() {}\nfn three() {}\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "add three"]), "snap 2");
+    let c2 = assert_ok(&run_layr(&home, Some(&main_dir), &["git", "rev-parse", "@"]), "rev-parse 2")
+        .trim()
+        .to_string();
+
+    // 1. Exact-state file read via `layr show <rev>:<path>` (raw and --json)
+    let raw_c1 = assert_ok(
+        &run_layr(&home, Some(&main_dir), &["git", "show", &format!("{c1}:app.rs")]),
+        "show c1:app.rs",
+    );
+    assert_eq!(raw_c1, "fn one() {}\nfn two() {}\n");
+
+    let json_c1 = assert_ok(
+        &run_layr(&home, Some(&main_dir), &["--json", "git", "show", &format!("{c1}:app.rs")]),
+        "show --json c1:app.rs",
+    );
+    let file_dto: layr_api::FileAtRev = serde_json::from_str(&json_c1).unwrap();
+    assert_eq!(file_dto.oid, c1);
+    assert_eq!(file_dto.content, "fn one() {}\nfn two() {}\n");
+
+    // 2. Exact-state blame via `layr git blame --rev <c2> app.rs --json`
+    let blame_json = assert_ok(
+        &run_layr(&home, Some(&main_dir), &["--json", "git", "blame", "--rev", &c2, "app.rs"]),
+        "blame --rev",
+    );
+    let blame_dto: layr_api::BlameAtRev = serde_json::from_str(&blame_json).unwrap();
+    assert_eq!(blame_dto.rows.len(), 3);
+    assert_eq!(blame_dto.rows[0].oid, c1);
+    assert_eq!(blame_dto.rows[2].oid, c2);
+
+    // 3. Pre-edit overlap awareness via `layr status app.rs --json` (folded into status, 0 new verbs)
+    assert_ok(&run_layr(&home, Some(&main_dir), &["fork", "agent-b"]), "fork agent-b");
+    let sib_dir = home.join("projects/w1/lines/agent-b");
+    fs::write(sib_dir.join("app.rs"), "fn one() {}\nfn two() {}\nfn three_wip() {}\n").unwrap();
+    let who_json = assert_ok(
+        &run_layr(&home, Some(&main_dir), &["--json", "status", "app.rs"]),
+        "status app.rs",
+    );
+    let who_dto: layr_api::WhoElseReport = serde_json::from_str(&who_json).unwrap();
+    assert_eq!(who_dto.matches.len(), 1);
+    assert_eq!(who_dto.matches[0].line, "agent-b");
+    assert_eq!(who_dto.matches[0].source, layr_api::WhoElseSource::WorkingTree);
+
+    // 3a. After agent-b SNAPS its change (unlanded), `status app.rs` must STILL see it (P0.1)!
+    assert_ok(
+        &run_layr(&home, Some(&sib_dir), &["snap", "-m", "wip three"]),
+        "snap agent-b",
+    );
+    let who_after_snap = assert_ok(
+        &run_layr(&home, Some(&main_dir), &["--json", "status", "app.rs"]),
+        "status app.rs after snap",
+    );
+    let who_after_dto: layr_api::WhoElseReport = serde_json::from_str(&who_after_snap).unwrap();
+    assert_eq!(who_after_dto.matches.len(), 1);
+    assert_eq!(who_after_dto.matches[0].line, "agent-b");
+    assert_eq!(who_after_dto.matches[0].source, layr_api::WhoElseSource::Unlanded);
+
+    // 3b. Abandon agent-b with `--reason` and ensure `layr why` surfaces the rejected attempt
+    let close_json = assert_ok(
+        &run_layr(
+            &home,
+            Some(&main_dir),
+            &["--json", "close", "agent-b", "--force", "--reason", "three_wip failed borrowck"],
+        ),
+        "close agent-b --reason",
+    );
+    let close_val: serde_json::Value = serde_json::from_str(&close_json).unwrap();
+    assert_eq!(close_val["closed"], "agent-b");
+
+    // 3c. Universal --json on `diff`, `git show @` (changed_files only), and `undo --op` CAS guard
+    let show_commit_json = assert_ok(
+        &run_layr(&home, Some(&main_dir), &["--json", "git", "show", "@"]),
+        "git show @ --json",
+    );
+    let show_commit_val: serde_json::Value = serde_json::from_str(&show_commit_json).unwrap();
+    assert_eq!(show_commit_val["changed_files"], serde_json::json!(["app.rs"]));
+
+    let bad_undo = run_layr(&home, Some(&main_dir), &["--json", "undo", "--op", "op-nonexistent"]);
+    assert!(!bad_undo.status.success(), "undo --op with wrong id must fail");
+    let bad_undo_err: serde_json::Value = serde_json::from_str(
+        &String::from_utf8_lossy(&bad_undo.stderr),
+    )
+    .expect("json error on stderr");
+    assert_eq!(bad_undo_err["ok"], false);
+
+    // 4. `layr --json run --exclusive` returns RunDigest + `layr why` has check evidence & rejected note
+    assert_ok(
+        &run_layr(&home, Some(&main_dir), &["sys", "config", "set", "check.smoke", "true"]),
+        "config check.smoke",
+    );
+    let run_json = assert_ok(
+        &run_layr(&home, Some(&main_dir), &["--json", "run", "--exclusive", "--check", "smoke"]),
+        "run --exclusive --check smoke",
+    );
+    let run_digest: layr_api::RunDigest = serde_json::from_str(&run_json).unwrap();
+    assert_eq!(run_digest.exit_code, 0);
+    let why_json = assert_ok(
+        &run_layr(&home, Some(&main_dir), &["--json", "why", "-L", "3,3", "app.rs"]),
+        "why --json",
+    );
+    let why_dto: layr_api::WhyReport = serde_json::from_str(&why_json).unwrap();
+    assert_eq!(why_dto.origins.len(), 1);
+    assert_eq!(why_dto.origins[0].oid, c2);
+    assert_eq!(why_dto.origins[0].checks.len(), 1);
+    assert_eq!(why_dto.origins[0].checks[0].name, "smoke");
+    assert_eq!(why_dto.origins[0].checks[0].exit_code, Some(0));
+    let notes: Vec<_> = why_dto
+        .origins
+        .iter()
+        .flat_map(|o| o.notes.iter())
+        .chain(why_dto.path_notes.iter())
+        .collect();
+    assert!(
+        notes.iter().any(|n| n.tag == "rejected" && n.body.contains("three_wip")),
+        "expected rejected note from close --reason in why output: {why_dto:?}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn e2e_p2_path_snap_private_layer_rebase_and_readonly_gate_inspect() {
+    let home = tmp_dir("p2-guards");
+    assert_ok(&run_layr(&home, None, &["init", "app"]), "init");
+    let main_dir = home.join("projects/app/lines/main");
+    fs::write(main_dir.join("app.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    fs::write(main_dir.join(".env"), "TOKEN=dev\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "init"]), "init snap");
+
+    // Pre-existing feature line created BEFORE `private` layer exists
+    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "new", "feat-old", "--from", "main"]), "fork feat-old");
+    let feat_dir = home.join("projects/app/lines/feat-old");
+
+    // Retroactively add E2EE private layer matching `.env*`
+    assert_ok(
+        &run_layr(&home, Some(&main_dir), &["layer", "create", "private", "--paths", ".env*"]),
+        "layer create private",
+    );
+    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "--layer", "private", "-m", "init env"]), "snap priv");
+    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "--layer", "main", "-m", "drop env from main"]), "snap main");
+
+    // 1. Path-filtered `snap` on `main` file succeeds WITHOUT `--layer main` even with dirty `.env.local` in `private`
+    fs::write(feat_dir.join(".env.local"), "SECRET=xyz\n").unwrap();
+    fs::write(feat_dir.join("app.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+    assert_ok(
+        &run_layr(&home, Some(&feat_dir), &["snap", "-m", "feat: update app", "app.rs"]),
+        "path-filtered snap without --layer",
+    );
+
+    // 2. Pre-existing line with `.env` re-routed + dirty `.env.local` in `private` can rebase & land cleanly,
+    //    and `.env` / `.env.local` remain intact on disk without leaking into `main`.
+    assert_ok(&run_layr(&home, Some(&feat_dir), &["git", "rebase", "main"]), "rebase with private dirty");
+    assert_eq!(fs::read_to_string(feat_dir.join(".env")).unwrap(), "TOKEN=dev\n");
+    assert_eq!(fs::read_to_string(feat_dir.join(".env.local")).unwrap(), "SECRET=xyz\n");
+    assert_ok(&run_layr(&home, Some(&feat_dir), &["land"]), "land feat-old");
+    assert!(!main_dir.join(".env.local").exists(), ".env.local must not leak to main");
+
+    // 3. `trust gate <ref>` without mutating flags is read-only inspect (never wipes required checks!)
+    assert_ok(
+        &run_layr(&home, Some(&main_dir), &["trust", "gate", "refs/heads/main", "--require", "smoke"]),
+        "set gate",
+    );
+    let shown = assert_ok(
+        &run_layr(&home, Some(&main_dir), &["--json", "trust", "gate", "refs/heads/main"]),
+        "inspect gate",
+    );
+    let shown_v: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(shown_v["checks"], serde_json::json!(["smoke"]), "bare trust gate must inspect, not wipe");
+    let cleared = assert_ok(
+        &run_layr(&home, Some(&main_dir), &["--json", "trust", "gate", "refs/heads/main", "--clear"]),
+        "clear gate",
+    );
+    let cleared_v: serde_json::Value = serde_json::from_str(&cleared).unwrap();
+    assert_eq!(cleared_v["checks"], serde_json::json!([]));
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn e2e_p3_stash_pop_restores_working_tree_without_commit() {
+    let home = tmp_dir("p3-stash-pop");
+    assert_ok(&run_layr(&home, None, &["init", "app"]), "init");
+    let main_dir = home.join("projects/app/lines/main");
+    fs::write(main_dir.join("a.txt"), "base-a\n").unwrap();
+    fs::write(main_dir.join("b.txt"), "base-b\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "init"]), "init snap");
+
+    // 1. Stash uncommitted edits to `a.txt` + a new file `wip.txt`, land an unrelated commit on `b.txt`,
+    //    then `stash pop` must restore `a.txt` & `wip.txt` as uncommitted working-tree edits WITHOUT moving HEAD.
+    fs::write(main_dir.join("a.txt"), "stashed-a\n").unwrap();
+    fs::write(main_dir.join("wip.txt"), "draft\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&main_dir), &["git", "stash", "push", "-m", "wip"]), "stash push");
+    assert_eq!(fs::read_to_string(main_dir.join("a.txt")).unwrap(), "base-a\n");
+    assert!(!main_dir.join("wip.txt").exists());
+
+    fs::write(main_dir.join("b.txt"), "committed-b\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "update b"]), "commit b");
+    let head_before = assert_ok(&run_layr(&home, Some(&main_dir), &["git", "rev-parse", "@"]), "rev-parse before")
+        .trim()
+        .to_string();
+
+    // Unrelated dirty edit in `other.txt` must be preserved alongside stash pop
+    fs::write(main_dir.join("other.txt"), "keep-me\n").unwrap();
+    let pop_out = assert_ok(&run_layr(&home, Some(&main_dir), &["--json", "git", "stash", "pop"]), "stash pop");
+    let pop_v: serde_json::Value = serde_json::from_str(&pop_out).unwrap();
+    assert_eq!(pop_v["has_conflicts"], false);
+    assert_eq!(pop_v["commit_oid"].as_str().unwrap(), head_before);
+
+    let head_after = assert_ok(&run_layr(&home, Some(&main_dir), &["git", "rev-parse", "@"]), "rev-parse after")
+        .trim()
+        .to_string();
+    assert_eq!(head_after, head_before, "stash pop must NOT create a commit or move HEAD");
+    assert_eq!(fs::read_to_string(main_dir.join("a.txt")).unwrap(), "stashed-a\n");
+    assert_eq!(fs::read_to_string(main_dir.join("wip.txt")).unwrap(), "draft\n");
+    assert_eq!(fs::read_to_string(main_dir.join("other.txt")).unwrap(), "keep-me\n");
+    let stashes_after = assert_ok(&run_layr(&home, Some(&main_dir), &["--json", "git", "stash", "list"]), "stash list");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&stashes_after).unwrap().as_array().unwrap().len(), 0);
+
+    // Clean up working tree for conflict & collision tests
+    fs::remove_file(main_dir.join("wip.txt")).unwrap();
+    fs::remove_file(main_dir.join("other.txt")).unwrap();
+    fs::write(main_dir.join("a.txt"), "base-a\n").unwrap();
+
+    // 2. Conflicting stash pop writes conflict markers to working tree, keeps HEAD unchanged, AND keeps stash ref.
+    fs::write(main_dir.join("a.txt"), "stash-side\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&main_dir), &["git", "stash", "push", "-m", "conflict-wip"]), "stash push 2");
+    fs::write(main_dir.join("a.txt"), "head-side\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "head edit a"]), "commit a");
+    let head_conflict = assert_ok(&run_layr(&home, Some(&main_dir), &["git", "rev-parse", "@"]), "rev-parse conflict")
+        .trim()
+        .to_string();
+
+    // Local dirty edit on the same path must refuse cleanly without mutating disk or dropping stash
+    fs::write(main_dir.join("a.txt"), "dirty-local\n").unwrap();
+    let refused = run_layr(&home, Some(&main_dir), &["git", "stash", "pop"]);
+    assert!(!refused.status.success(), "stash pop must refuse when local dirty edit collides");
+    assert_eq!(fs::read_to_string(main_dir.join("a.txt")).unwrap(), "dirty-local\n");
+
+    // Reset local edit to HEAD, then pop conflicting stash
+    fs::write(main_dir.join("a.txt"), "head-side\n").unwrap();
+    let cpop_out = assert_ok(&run_layr(&home, Some(&main_dir), &["--json", "git", "stash", "pop"]), "conflict stash pop");
+    let cpop_v: serde_json::Value = serde_json::from_str(&cpop_out).unwrap();
+    assert_eq!(cpop_v["has_conflicts"], true);
+    assert_eq!(cpop_v["commit_oid"].as_str().unwrap(), head_conflict);
+    let head_after_conflict = assert_ok(&run_layr(&home, Some(&main_dir), &["git", "rev-parse", "@"]), "rev-parse after conflict")
+        .trim()
+        .to_string();
+    assert_eq!(head_after_conflict, head_conflict, "conflicting stash pop must NOT move HEAD");
+    let conflicted_body = fs::read_to_string(main_dir.join("a.txt")).unwrap();
+    assert!(conflicted_body.contains("<<<<<<<"), "expected conflict markers in working tree: {conflicted_body}");
+    let stashes_kept = assert_ok(&run_layr(&home, Some(&main_dir), &["--json", "git", "stash", "list"]), "stash list kept");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&stashes_kept).unwrap().as_array().unwrap().len(), 1, "conflicting stash must be preserved");
+
+    // 3. Stashed executable bit (`chmod +x`) survives stash push + pop on clean HEAD.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(main_dir.join("a.txt"), "head-side\n").unwrap();
+        let script = main_dir.join("run.sh");
+        fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "add script"]), "add script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_ok(&run_layr(&home, Some(&main_dir), &["git", "stash", "push", "-m", "chmod-x"]), "stash chmod");
+        assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o111, 0);
+        assert_ok(&run_layr(&home, Some(&main_dir), &["git", "stash", "pop"]), "pop chmod");
+        assert_ne!(
+            fs::metadata(&script).unwrap().permissions().mode() & 0o111,
+            0,
+            "executable bit must survive stash pop"
+        );
+    }
+
+    // 4. `--since` rejects naive datetime without timezone instead of silently dropping the time-of-day.
+    let bad_since = run_layr(&home, Some(&main_dir), &["log", "--since", "2026-12-11T15:30:00"]);
+    assert!(!bad_since.status.success(), "naive datetime without timezone offset must be rejected");
+
     let _ = fs::remove_dir_all(&home);
 }

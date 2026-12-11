@@ -13,7 +13,7 @@ use layr_core::{
     SyncMode,
 };
 use layr_objects::{unwrap_layer_key, WrappedLayerKey};
-use rand::RngCore;
+use rand::{rngs::SysRng, TryRng};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -44,7 +44,7 @@ pub fn caps_for_role(role: &str) -> Result<Vec<String>> {
 /// Generate a human-friendly 8-character single-use Crockford Base32 code (`XXXX-XXXX`).
 pub fn generate_pair_code() -> String {
     let mut rnd = [0u8; 8];
-    rand::rngs::OsRng.fill_bytes(&mut rnd);
+    SysRng.try_fill_bytes(&mut rnd).expect("OS CSPRNG");
     let mut chars = Vec::with_capacity(9);
     for (i, b) in rnd.iter().enumerate() {
         if i == 4 {

@@ -178,6 +178,32 @@ impl OverlapRegistry {
         out
     }
 
+    /// Return sorted line names currently holding dirty edits on `rel_path` (excluding `exclude_line`).
+    pub fn lines_for_path(&self, rel_path: &str, exclude_line: Option<&str>) -> Vec<String> {
+        let g = self.inner.read().unwrap();
+        let mut out: Vec<String> = g
+            .path_to_lines
+            .get(rel_path)
+            .map(|lines| {
+                lines
+                    .iter()
+                    .filter(|l| Some(l.as_str()) != exclude_line)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+
+    /// Return all line names currently tracked in this overlap registry.
+    pub fn tracked_lines(&self) -> Vec<String> {
+        let g = self.inner.read().unwrap();
+        let mut out: Vec<String> = g.line_to_paths.keys().cloned().collect();
+        out.sort();
+        out
+    }
+
     /// Compute overlapping dirty files between `line_name` and all other active lines
     /// strictly in `O(dirty_files_in_this_line)`.
     ///

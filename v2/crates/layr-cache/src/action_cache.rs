@@ -16,6 +16,7 @@
 //! - Passes through transparently on any preprocessor failure, empty/failed `--version`,
 //!   or non-deterministic `__DATE__`/`__TIME__`/`__TIMESTAMP__` macro usage.
 
+use crate::digest_cache::{file_stat_key, hash_file_blake3, hash_file_blake3_cached, FileStatKey};
 use anyhow::{anyhow, bail, Context, Result};
 use layr_core::{now_unix, ProjectDb};
 use layr_objects::{ObjectId, ObjectPool};
@@ -1499,92 +1500,9 @@ fn resolve_compiler_on_path(compiler: &str, cwd: &Path) -> Option<PathBuf> {
     None
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileStatKey {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime_secs: i64,
-    mtime_nanos: u32,
-    ctime_secs: i64,
-    ctime_nanos: i64,
-}
-
-fn file_stat_key(meta: &fs::Metadata) -> FileStatKey {
-    let (mtime_secs, mtime_nanos) = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
-        .unwrap_or((0, 0));
-    #[cfg(unix)]
-    let (dev, ino, ctime_secs, ctime_nanos) = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
-    };
-    #[cfg(not(unix))]
-    let (dev, ino, ctime_secs, ctime_nanos) = (0u64, 0u64, 0i64, 0i64);
-    FileStatKey {
-        dev,
-        ino,
-        size: meta.len(),
-        mtime_secs,
-        mtime_nanos,
-        ctime_secs,
-        ctime_nanos,
-    }
-}
-
-/// Racy-safe process-local `(dev, ino, size, mtime)` -> BLAKE3 cache for header files.
-/// In long-lived `layr` daemons (`cc.sock`), this avoids re-reading and hashing hundreds of
-/// unchanged SDK/project headers on every `layr-cc` hit while always re-hashing any file whose
-/// mtime is within the 1-second racy window (`mtime + 1 >= now`).
-fn hash_file_blake3_cached(path: &Path) -> Result<String> {
-    static CACHE: OnceLock<std::sync::RwLock<std::collections::HashMap<PathBuf, (FileStatKey, String)>>> =
-        OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
-
-    let meta = fs::metadata(path)?;
-    let key = file_stat_key(&meta);
-    let now = now_unix();
-    let safe_to_cache = key.mtime_secs > 0 && key.mtime_secs.saturating_add(1) < now;
-
-    if safe_to_cache {
-        if let Ok(guard) = cache.read() {
-            if let Some((cached_key, cached_hex)) = guard.get(path) {
-                if *cached_key == key {
-                    return Ok(cached_hex.clone());
-                }
-            }
-        }
-    }
-
-    let hex_digest = hash_file_blake3(path)?;
-    if safe_to_cache {
-        if let Ok(mut guard) = cache.write() {
-            if guard.len() >= 65_536 {
-                guard.clear();
-            }
-            guard.insert(path.to_path_buf(), (key, hex_digest.clone()));
-        }
-    }
-    Ok(hex_digest)
-}
-
-fn hash_file_blake3(path: &Path) -> Result<String> {
-    use std::io::Read;
-    let mut f = fs::File::open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 256 * 1024];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize().as_bytes()))
-}
+// Compiler version probing & live preprocessor execution
+// (File BLAKE3 stat-cached hashing lives in `crate::digest_cache` so both
+// `layr-cc` and `layr-rustc` share identical ctime + FUSE-safe soundness rules.)
 
 fn probe_compiler_version_live(
     compiler: &str,

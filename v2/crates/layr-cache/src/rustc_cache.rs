@@ -21,6 +21,10 @@
 //!   ZERO `rustc` subprocess spawns.
 
 use crate::action_cache::{ActionCacheRemote, ActionExecOutcome, RemoteActionGet};
+use crate::digest_cache::{
+    dev_has_trusted_ctime, file_stat_key, hash_file_blake3, hash_file_blake3_cached,
+    stat_is_outside_racy_window,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use layr_core::{now_unix, ProjectDb};
 use layr_objects::{ObjectId, ObjectPool};
@@ -32,7 +36,6 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
-use std::time::UNIX_EPOCH;
 
 const BUNDLE_MAGIC: &[u8; 4] = b"LRC1";
 const STATS_FILE_NAME: &str = "rustc_cache_stats.json";
@@ -104,21 +107,42 @@ pub struct RustcCacheStats {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RustcExecCtx {
     pub cwd: PathBuf,
+    /// Full UTF-8 client environment (needed for live `rustc -vV` under rustup proxies and
+    /// `# env-dep:` validation discovered after compilation).
     pub env: BTreeMap<String, String>,
+    /// True if any client environment key/value was non-UTF-8 and could not be represented
+    /// losslessly in `env`; lookup passes through conservatively when set.
+    #[serde(default)]
+    pub has_non_utf8_env: bool,
+    /// Must be `true` to confirm the client captured the full process environment (prevents
+    /// older clients that sent only a partial codegen subset from falsely matching `# env-dep:`
+    /// entries as unset).
+    #[serde(default)]
+    pub full_env_captured: bool,
 }
 
 impl RustcExecCtx {
-    /// Capture the current process working directory plus all `CARGO_CFG_*` and
-    /// `RUSTC_CODEGEN_ENV_VARS` environment variables.
+    /// Capture the current process working directory and full environment.
     pub fn from_current_process() -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let mut env = BTreeMap::new();
-        for (k, v) in std::env::vars() {
-            if is_rustc_codegen_env_var(&k) {
-                env.insert(k, v);
+        let mut has_non_utf8_env = false;
+        for (k, v) in std::env::vars_os() {
+            match (k.into_string(), v.into_string()) {
+                (Ok(ks), Ok(vs)) => {
+                    env.insert(ks, vs);
+                }
+                _ => {
+                    has_non_utf8_env = true;
+                }
             }
         }
-        Self { cwd, env }
+        Self {
+            cwd,
+            env,
+            has_non_utf8_env,
+            full_env_captured: true,
+        }
     }
 }
 
@@ -154,6 +178,10 @@ struct RustcDirectEntry {
     action_key: String,
     /// `(resolved_dep_path, content_blake3_hex)` for every transitive input from `.d`.
     deps: Vec<(String, String)>,
+    /// `(env_key, hashed_observation)` for every `# env-dep:` recorded by `rustc` in `.d`.
+    /// Values are stored as `"unset"` or `"set:<blake3>"` so secrets never leak into manifests.
+    #[serde(default)]
+    env_deps: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -222,6 +250,10 @@ impl RustcActionCache {
     ) -> Result<RustcLookupOutcome> {
         if args.is_empty() {
             bail!("empty rustc invocation");
+        }
+        if ctx.has_non_utf8_env || !ctx.full_env_captured {
+            let _ = bump_counter(db, CounterKind::Passthrough);
+            return Ok(RustcLookupOutcome::Passthrough);
         }
         let compiler = &args[0];
         let compiler_args = &args[1..];
@@ -322,25 +354,27 @@ impl RustcActionCache {
             return Ok(None);
         };
 
-        let raw_deps = parse_rustc_dep_info(&dep_text);
+        let Some(parsed_dep_info) = parse_rustc_dep_info(&dep_text) else {
+            // Malformed or conflicting `# env-dep:` in `.d` -> decline caching soundly.
+            return Ok(None);
+        };
         let mut dep_map: BTreeMap<String, String> = BTreeMap::new();
 
         // Always include the root input file as well as every transitive dep reported in `.d`.
+        // Keep the resolved (non-canonicalized) path so a retargeted symlink invalidates on lookup.
         let abs_root = resolve_under(&prepared.cwd, &prepared.input_file);
-        let canon_root = fs::canonicalize(&abs_root).unwrap_or(abs_root);
-        let Ok(root_hex) = hash_file_blake3_cached(&canon_root) else {
+        let Ok(root_hex) = hash_file_blake3_cached(&abs_root) else {
             return Ok(None);
         };
-        dep_map.insert(canon_root.to_string_lossy().to_string(), root_hex);
+        dep_map.insert(abs_root.to_string_lossy().to_string(), root_hex);
 
-        for dep in &raw_deps {
+        for dep in &parsed_dep_info.files {
             let abs_dep = resolve_under(&prepared.cwd, Path::new(dep));
-            let canon_dep = fs::canonicalize(&abs_dep).unwrap_or(abs_dep);
-            let key_str = canon_dep.to_string_lossy().to_string();
+            let key_str = abs_dep.to_string_lossy().to_string();
             if dep_map.contains_key(&key_str) {
                 continue;
             }
-            let Ok(digest) = hash_file_blake3_cached(&canon_dep) else {
+            let Ok(digest) = hash_file_blake3_cached(&abs_dep) else {
                 // Missing or unreadable dep listed by rustc -> refuse to store an unsound entry.
                 return Ok(None);
             };
@@ -348,7 +382,12 @@ impl RustcActionCache {
         }
 
         let deps: Vec<(String, String)> = dep_map.into_iter().collect();
-        let action_key = compute_action_key(&prepared.direct_key, &deps);
+        let env_deps: Vec<(String, String)> = parsed_dep_info
+            .env_deps
+            .into_iter()
+            .map(|(k, v)| (k, env_dep_digest(v.as_deref())))
+            .collect();
+        let action_key = compute_action_key(&prepared.direct_key, &deps, &env_deps);
 
         // Collect all produced output files matching the crate stem / explicit targets.
         let bundle_files = collect_output_bundle_files(prepared, &abs_base, &stem)?;
@@ -361,7 +400,7 @@ impl RustcActionCache {
         upsert_action_row(db, &action_key, &oid, payload.len() as i64)?;
 
         let (manifest_oid, manifest_payload) =
-            store_direct_manifest(pool, db, &prepared.direct_key, &action_key, deps)?;
+            store_direct_manifest(pool, db, &prepared.direct_key, &action_key, deps, env_deps)?;
 
         Ok(Some(StoredRustcArtifacts {
             action_key,
@@ -610,6 +649,10 @@ fn parse_emit_value(
 
 fn parse_cacheable_rustc(compiler: &str, args: &[String], cwd: &Path) -> Option<ParsedRustc> {
     if !is_supported_rustc_binary(compiler) {
+        return None;
+    }
+    // Leading `+toolchain` selector is handled by rustup proxies -> pass through cleanly.
+    if args.first().is_some_and(|a| a.starts_with('+')) {
         return None;
     }
 
@@ -948,7 +991,7 @@ fn compute_direct_key(
     ctx: &RustcExecCtx,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"layr-rustc-direct-v1\0");
+    hasher.update(b"layr-rustc-direct-v2\0");
     hasher.update(version.as_bytes());
     hasher.update(b"\0cwd=");
     hasher.update(ctx.cwd.to_string_lossy().as_bytes());
@@ -990,14 +1033,32 @@ fn compute_direct_key(
     format!("rdm:{}", hex::encode(hasher.finalize().as_bytes()))
 }
 
-fn compute_action_key(direct_key: &str, deps: &[(String, String)]) -> String {
+fn env_dep_digest(val: Option<&str>) -> String {
+    match val {
+        None => "unset".to_string(),
+        Some(v) => format!("set:{}", hex::encode(blake3::hash(v.as_bytes()).as_bytes())),
+    }
+}
+
+fn compute_action_key(
+    direct_key: &str,
+    deps: &[(String, String)],
+    env_deps: &[(String, String)],
+) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"layr-rustc-action-v1\0");
+    hasher.update(b"layr-rustc-action-v2\0");
     hasher.update(direct_key.as_bytes());
     hasher.update(b"\0");
     for (path, digest) in deps {
         hasher.update(b"dep:");
         hasher.update(path.as_bytes());
+        hasher.update(b"=");
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\0");
+    }
+    for (key, digest) in env_deps {
+        hasher.update(b"env-dep:");
+        hasher.update(key.as_bytes());
         hasher.update(b"=");
         hasher.update(digest.as_bytes());
         hasher.update(b"\0");
@@ -1009,10 +1070,69 @@ fn compute_action_key(direct_key: &str, deps: &[(String, String)]) -> String {
 // Direct Mode manifest & `.d` dep-info parsing
 // =============================================================================
 
-/// Parse a `rustc` Makefile `.d` dep-info file into the deduplicated list of transitive input
-/// dependency paths across all rules (skipping comments, target LHS, and empty phony rules).
-fn parse_rustc_dep_info(text: &str) -> Vec<String> {
-    let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
+struct ParsedDepInfo {
+    files: Vec<String>,
+    env_deps: BTreeMap<String, Option<String>>,
+}
+
+/// Unescape `rustc`'s `# env-dep:` escape sequences (`\\`, `\n`, `\r`).
+/// Returns `None` on a trailing/unknown escape so malformed records decline caching.
+fn unescape_rustc_env_dep(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                _ => return None,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+/// Parse a `rustc` Makefile `.d` dep-info file into:
+/// - deduplicated transitive input file paths (after joining `\` continuations), and
+/// - `# env-dep:KEY` / `# env-dep:KEY=VAL` environment dependencies (parsed on physical lines
+///   BEFORE joining Makefile continuations so trailing `\` in env values is preserved accurately).
+/// Returns `None` if an `# env-dep:` record is malformed or conflicting.
+fn parse_rustc_dep_info(text: &str) -> Option<ParsedDepInfo> {
+    let mut env_deps: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut makefile_body = String::with_capacity(text.len());
+
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(rest) = line.strip_prefix("# env-dep:") {
+            let (raw_key, raw_val) = match rest.find('=') {
+                Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+                None => (rest, None),
+            };
+            let key = unescape_rustc_env_dep(raw_key)?;
+            if key.is_empty() {
+                return None;
+            }
+            let val = match raw_val {
+                Some(v) => Some(unescape_rustc_env_dep(v)?),
+                None => None,
+            };
+            if let Some(prev) = env_deps.get(&key) {
+                if prev != &val {
+                    return None;
+                }
+            } else {
+                env_deps.insert(key, val);
+            }
+            continue;
+        }
+        makefile_body.push_str(line);
+        makefile_body.push('\n');
+    }
+
+    let joined = makefile_body.replace("\\\n", " ");
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
 
@@ -1071,7 +1191,10 @@ fn parse_rustc_dep_info(text: &str) -> Vec<String> {
         }
     }
 
-    out
+    Some(ParsedDepInfo {
+        files: out,
+        env_deps,
+    })
 }
 
 fn find_emitted_dep_file(
@@ -1250,6 +1373,7 @@ fn store_direct_manifest(
     direct_key: &str,
     action_key: &str,
     deps: Vec<(String, String)>,
+    env_deps: Vec<(String, String)>,
 ) -> Result<(ObjectId, Vec<u8>)> {
     let mut manifest = lookup_action_oid(db, direct_key)?
         .and_then(|oid| pool.get_blob(&oid).ok())
@@ -1262,6 +1386,7 @@ fn store_direct_manifest(
         RustcDirectEntry {
             action_key: action_key.to_string(),
             deps,
+            env_deps,
         },
     );
     manifest.entries.truncate(MAX_MANIFEST_ENTRIES);
@@ -1278,10 +1403,21 @@ fn try_match_manifest(
     abs_base: &Path,
     direct_key: &str,
     manifest: &RustcDirectManifest,
+    ctx: &RustcExecCtx,
     remote: Option<&dyn ActionCacheRemote>,
 ) -> Result<Option<(String, ObjectId)>> {
     for entry in &manifest.entries {
         let mut all_match = true;
+        for (env_key, expected_digest) in &entry.env_deps {
+            let actual_digest = env_dep_digest(lookup_client_env(&ctx.env, env_key));
+            if &actual_digest != expected_digest {
+                all_match = false;
+                break;
+            }
+        }
+        if !all_match {
+            continue;
+        }
         for (dep_path, expected_hex) in &entry.deps {
             let Ok(actual_hex) = hash_file_blake3_cached(Path::new(dep_path)) else {
                 all_match = false;
@@ -1367,7 +1503,7 @@ fn try_direct_mode_hit(
         if let Ok(manifest_raw) = pool.get_blob(&manifest_oid) {
             if let Ok(manifest) = serde_json::from_slice::<RustcDirectManifest>(&manifest_raw) {
                 if let Some(hit) =
-                    try_match_manifest(pool, db, &abs_base, direct_key, &manifest, remote)?
+                    try_match_manifest(pool, db, &abs_base, direct_key, &manifest, ctx, remote)?
                 {
                     return Ok(Some(hit));
                 }
@@ -1396,6 +1532,7 @@ fn try_direct_mode_hit(
                                     &abs_base,
                                     direct_key,
                                     &manifest,
+                                    ctx,
                                     remote,
                                 );
                             }
@@ -1597,95 +1734,18 @@ fn write_output_file_atomic(path: &Path, bytes: &[u8], executable: bool) -> Resu
 }
 
 // =============================================================================
-// Compiler fingerprinting & racy-safe file BLAKE3 cache
+// Compiler fingerprinting (proxy-safe rustc -vV probing)
 // =============================================================================
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileStatKey {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime_secs: i64,
-    mtime_nanos: u32,
-}
-
-fn file_stat_key(meta: &fs::Metadata) -> FileStatKey {
-    let (mtime_secs, mtime_nanos) = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
-        .unwrap_or((0, 0));
-    #[cfg(unix)]
-    let (dev, ino) = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
-    };
-    #[cfg(not(unix))]
-    let (dev, ino) = (0u64, 0u64);
-    FileStatKey {
-        dev,
-        ino,
-        size: meta.len(),
-        mtime_secs,
-        mtime_nanos,
-    }
-}
-
-/// Racy-safe process-local `(dev, ino, size, mtime)` -> BLAKE3 cache for Rust source files
-/// and upstream `--extern` `.rlib`/`.rmeta`/`.so`/`.dylib` artifacts.
-/// Always re-hashes files whose mtime falls within the 1-second racy window (`mtime + 1 >= now`).
-fn hash_file_blake3_cached(path: &Path) -> Result<String> {
-    static CACHE: OnceLock<RwLock<HashMap<PathBuf, (FileStatKey, String)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-
-    let meta = fs::metadata(path)?;
-    let key = file_stat_key(&meta);
-    let now = now_unix();
-    let safe_to_cache = key.mtime_secs > 0 && key.mtime_secs.saturating_add(1) < now;
-
-    if safe_to_cache {
-        if let Ok(guard) = cache.read() {
-            if let Some((cached_key, cached_hex)) = guard.get(path) {
-                if *cached_key == key {
-                    return Ok(cached_hex.clone());
-                }
-            }
-        }
-    }
-
-    let hex_digest = hash_file_blake3(path)?;
-    if safe_to_cache {
-        if let Ok(mut guard) = cache.write() {
-            if guard.len() >= 65_536 {
-                guard.clear();
-            }
-            guard.insert(path.to_path_buf(), (key, hex_digest.clone()));
-        }
-    }
-    Ok(hex_digest)
-}
-
-fn hash_file_blake3(path: &Path) -> Result<String> {
-    use std::io::Read;
-    let mut f = fs::File::open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 256 * 1024];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize().as_bytes()))
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedRustcDigest {
     len: u64,
-    mtime_secs: u64,
+    mtime_secs: i64,
     mtime_nanos: u32,
+    #[serde(default)]
+    ctime_secs: i64,
+    #[serde(default)]
+    ctime_nanos: i64,
     blake3: String,
     #[serde(default)]
     version_output: Option<String>,
@@ -1712,34 +1772,96 @@ fn is_native_executable_binary(path: &Path) -> bool {
     ) || &magic[..2] == b"MZ"
 }
 
-fn resolve_rustc_on_path(compiler: &str, cwd: &Path) -> Option<PathBuf> {
+/// Positively identify a direct `rustc` toolchain binary eligible for `-vV` memoization.
+/// Only returns `true` for native executables inside a positively known direct toolchain layout
+/// (e.g. `.../toolchains/<toolchain>/bin/rustc`) with no sibling `rustup` binary. Proxies (even
+/// copied without a sibling `rustup`) and wrapper scripts are ALWAYS probed live.
+fn is_direct_rustc_binary(original_resolved: &Path, canon: &Path) -> bool {
+    if !is_native_executable_binary(canon) {
+        return false;
+    }
+    let name = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name != "rustc" && name != "rustc.exe" {
+        return false;
+    }
+    for candidate in [original_resolved, canon] {
+        if let Some(dir) = candidate.parent() {
+            if dir.join("rustup").is_file() || dir.join("rustup.exe").is_file() {
+                return false;
+            }
+        }
+    }
+    // Positive match: `<...>/toolchains/<tc>/bin/rustc` with a real sibling `../lib/rustlib`
+    // directory (a copied rustup proxy placed into a fake `toolchains/*/bin/rustc` has no rustlib).
+    let comps: Vec<String> = canon
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    if comps.len() >= 4
+        && comps[comps.len() - 2] == "bin"
+        && comps[comps.len() - 4] == "toolchains"
+        && canon
+            .parent()
+            .and_then(|bin| bin.parent())
+            .is_some_and(|tc_root| tc_root.join("lib").join("rustlib").is_dir())
+    {
+        return true;
+    }
+    false
+}
+
+fn lookup_client_env<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    #[cfg(windows)]
+    {
+        env.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    }
+    #[cfg(not(windows))]
+    {
+        env.get(key).map(String::as_str)
+    }
+}
+
+/// Resolve `compiler` against the client's `cwd` and `PATH`, returning `(resolved_path, canonical_path)`.
+/// Never falls back to the daemon's own `PATH` when `PATH` is absent from `env`.
+fn resolve_rustc_on_client_path(
+    compiler: &str,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Option<(PathBuf, PathBuf)> {
     let p = Path::new(compiler);
     if p.components().count() > 1 || p.is_absolute() {
         let abs = resolve_under(cwd, p);
-        return abs.is_file().then(|| fs::canonicalize(&abs).unwrap_or(abs));
+        if abs.is_file() {
+            let canon = fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+            return Some((abs, canon));
+        }
+        return None;
     }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(compiler);
+    let path_val = lookup_client_env(env, "PATH")?;
+    for dir in std::env::split_paths(path_val) {
+        let abs_dir = resolve_under(cwd, &dir);
+        let cand = abs_dir.join(compiler);
         if cand.is_file() {
-            return Some(fs::canonicalize(&cand).unwrap_or(cand));
+            let canon = fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+            return Some((cand, canon));
         }
     }
     None
 }
 
 fn probe_rustc_version_live(
-    compiler: &str,
+    resolved_exe: &Path,
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> Option<String> {
-    let mut cmd = Command::new(compiler);
-    cmd.current_dir(cwd);
-    for (k, v) in env {
-        if is_rustc_codegen_env_var(k) {
-            cmd.env(k, v);
-        }
-    }
+    let mut cmd = Command::new(resolved_exe);
+    cmd.current_dir(cwd).env_clear().envs(env);
     let out = cmd.arg("-vV").output().ok()?;
     if !out.status.success() {
         return None;
@@ -1756,8 +1878,11 @@ fn probe_rustc_version_live(
 }
 
 /// Content-addressed `rustc` fingerprint (`blake3:<hex>\n<rustc -vV>`).
-/// Memoized by `(canon_path, len, mtime_secs, mtime_nanos)` both in-memory and in
-/// `rustc_digests.json` for native binaries so repeat hits spawn ZERO `rustc -vV` subprocesses.
+/// Positively identified direct toolchain binaries memoize their digest and `-vV` by
+/// `(canon_path, size, mtime, ctime)` on trusted local filesystems outside the 1s racy window.
+/// Rustup proxies and wrapper scripts are ALWAYS probed live with the client's exact `cwd` and
+/// `env`, AND still include the executable's BLAKE3 digest so editing a wrapper script invalidates
+/// cached outputs (#461 Case 1).
 fn rustc_version_fingerprint(
     db: &ProjectDb,
     compiler: &str,
@@ -1767,43 +1892,43 @@ fn rustc_version_fingerprint(
     static MEM_CACHE: OnceLock<RwLock<HashMap<String, CachedRustcDigest>>> = OnceLock::new();
     let mem_cache = MEM_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
 
-    let Some(resolved) = resolve_rustc_on_path(compiler, cwd) else {
-        let combined = probe_rustc_version_live(compiler, cwd, env)?;
-        return Some(format!("{compiler}\n{combined}"));
-    };
-    let Ok(meta) = fs::metadata(&resolved) else {
-        let combined = probe_rustc_version_live(compiler, cwd, env)?;
-        return Some(format!("{compiler}\n{combined}"));
-    };
-    let len = meta.len();
-    let (mtime_secs, mtime_nanos) = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| (d.as_secs(), d.subsec_nanos()))
-        .unwrap_or((0, 0));
-    let is_native = is_native_executable_binary(&resolved);
+    let (resolved_exe, canon) = resolve_rustc_on_client_path(compiler, cwd, env)?;
+    let exe_file = fs::File::open(&canon).ok()?;
+    let meta = exe_file.metadata().ok()?;
+    let st = file_stat_key(&meta);
+    let now = now_unix();
+    let is_direct = is_direct_rustc_binary(&resolved_exe, &canon);
+    let safe_to_memo = is_direct
+        && stat_is_outside_racy_window(&st, now)
+        && dev_has_trusted_ctime(st.dev, &exe_file);
 
-    // Include `RUSTUP_TOOLCHAIN` in memo key when present so a rustup proxy never collides
-    // across toolchains.
-    let rustup_tc = env
-        .get("RUSTUP_TOOLCHAIN")
-        .cloned()
-        .or_else(|| std::env::var("RUSTUP_TOOLCHAIN").ok())
-        .unwrap_or_default();
-    let path_key = if rustup_tc.is_empty() {
-        resolved.to_string_lossy().to_string()
-    } else {
-        format!("{}|toolchain={rustup_tc}", resolved.display())
+    // Non-direct executables (rustup proxy, shell wrappers, symlinks): always probe live with
+    // the client's exact cwd + env, and include BOTH the resolved path and content digest so
+    // editing a wrapper script OR having two byte-identical wrappers in different directories
+    // with adjacent configs never collide.
+    if !is_direct {
+        let combined = probe_rustc_version_live(&resolved_exe, cwd, env)?;
+        let digest = hash_file_blake3_cached(&canon).ok()?;
+        return Some(format!(
+            "path:{}\ncanon:{}\nblake3:{digest}\n{combined}",
+            resolved_exe.display(),
+            canon.display()
+        ));
+    }
+
+    let path_key = canon.to_string_lossy().to_string();
+    let stat_matches = |entry: &CachedRustcDigest| {
+        entry.len == st.size
+            && entry.mtime_secs == st.mtime_secs
+            && entry.mtime_nanos == st.mtime_nanos
+            && entry.ctime_secs == st.ctime_secs
+            && entry.ctime_nanos == st.ctime_nanos
     };
 
-    if is_native {
+    if safe_to_memo {
         if let Ok(guard) = mem_cache.read() {
             if let Some(entry) = guard.get(&path_key) {
-                if entry.len == len
-                    && entry.mtime_secs == mtime_secs
-                    && entry.mtime_nanos == mtime_nanos
-                {
+                if stat_matches(entry) {
                     if let Some(ref ver) = entry.version_output {
                         return Some(format!("blake3:{}\n{ver}", entry.blake3));
                     }
@@ -1818,12 +1943,9 @@ fn rustc_version_fingerprint(
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
 
-    if let Some(entry) = map.get(&path_key).cloned() {
-        if entry.len == len
-            && entry.mtime_secs == mtime_secs
-            && entry.mtime_nanos == mtime_nanos
-        {
-            if is_native {
+    if safe_to_memo {
+        if let Some(entry) = map.get(&path_key).cloned() {
+            if stat_matches(&entry) {
                 if let Some(ref cached_ver) = entry.version_output {
                     if let Ok(mut guard) = mem_cache.write() {
                         guard.insert(path_key, entry.clone());
@@ -1831,44 +1953,31 @@ fn rustc_version_fingerprint(
                     return Some(format!("blake3:{}\n{cached_ver}", entry.blake3));
                 }
             }
-            let combined = probe_rustc_version_live(compiler, cwd, env)?;
-            if is_native {
-                let mut updated = entry.clone();
-                updated.version_output = Some(combined.clone());
-                map.insert(path_key.clone(), updated.clone());
-                persist_digest_map(&cache_path, &map);
-                if let Ok(mut guard) = mem_cache.write() {
-                    guard.insert(path_key, updated);
-                }
-            }
-            return Some(format!("blake3:{}\n{combined}", entry.blake3));
         }
     }
 
-    let combined = probe_rustc_version_live(compiler, cwd, env)?;
-    let identity = match hash_file_blake3(&resolved) {
+    let combined = probe_rustc_version_live(&resolved_exe, cwd, env)?;
+    let identity = match hash_file_blake3(&canon) {
         Ok(digest) => {
-            let entry = CachedRustcDigest {
-                len,
-                mtime_secs,
-                mtime_nanos,
-                blake3: digest.clone(),
-                version_output: if is_native {
-                    Some(combined.clone())
-                } else {
-                    None
-                },
-            };
-            map.insert(path_key.clone(), entry.clone());
-            persist_digest_map(&cache_path, &map);
-            if is_native {
+            if safe_to_memo {
+                let entry = CachedRustcDigest {
+                    len: st.size,
+                    mtime_secs: st.mtime_secs,
+                    mtime_nanos: st.mtime_nanos,
+                    ctime_secs: st.ctime_secs,
+                    ctime_nanos: st.ctime_nanos,
+                    blake3: digest.clone(),
+                    version_output: Some(combined.clone()),
+                };
+                map.insert(path_key.clone(), entry.clone());
+                persist_digest_map(&cache_path, &map);
                 if let Ok(mut guard) = mem_cache.write() {
                     guard.insert(path_key, entry);
                 }
             }
             format!("blake3:{digest}")
         }
-        Err(_) => format!("{}|{}|{}", resolved.display(), len, mtime_secs),
+        Err(_) => format!("{}|{}|{}", canon.display(), st.size, st.mtime_secs),
     };
     Some(format!("{identity}\n{combined}"))
 }
