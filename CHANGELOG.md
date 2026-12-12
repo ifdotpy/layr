@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.1](https://github.com/ifdotpy/layr/compare/v2.9.0...v2.9.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **v2:** Preserve work inputs and verify checks before landing ([6d89283](https://github.com/ifdotpy/layr/commit/6d89283c861010a76cdc881d91626014e9c72ed7))
+
 ## [2.9.0](https://github.com/ifdotpy/layr/compare/v2.8.0...v2.9.0) (2026-12-12)
 
 
