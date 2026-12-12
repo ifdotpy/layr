@@ -84,6 +84,8 @@ impl LayerKey {
     }
 }
 
+fn is_zero_u64(v: &u64) -> bool { *v == 0 }
+
 /// Layer symmetric key wrapped for a specific Peer's X25519 public key.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WrappedLayerKey {
@@ -91,6 +93,25 @@ pub struct WrappedLayerKey {
     pub ephemeral_pub: String, // base64 32-byte X25519 public key
     pub nonce: String,         // base64 12-byte nonce
     pub ciphertext: String,    // base64 ChaCha20-Poly1305(32-byte layer key)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub key_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_paths: Option<Vec<String>>,
+}
+
+impl WrappedLayerKey {
+    /// Canonical byte payload signed by a trusted peer's Ed25519 key when creating/granting/rotating a layer key.
+    /// Binds `project`, `layer_name`, `key_id`, monotonic `key_epoch`, `paths`, and the wrapped ciphertext.
+    pub fn rotation_signature_payload(&self, project: &str, layer_name: &str, key_id: &str, paths: &[String]) -> String {
+        format!(
+            "layr:v2:keywrap-sig:{project}:{layer_name}:{key_id}:{}:{}:{}:{}:{}:{}",
+            self.key_epoch, paths.join("\0"), self.peer_id, self.ephemeral_pub, self.nonce, self.ciphertext
+        )
+    }
 }
 
 fn derive_wrap_key(shared: &[u8; 32], layer_name: &str, peer_id: &str) -> [u8; 32] {
@@ -136,6 +157,10 @@ pub fn wrap_layer_key(
         ephemeral_pub: B64.encode(eph_pub.as_bytes()),
         nonce: B64.encode(nonce_bytes),
         ciphertext: B64.encode(ct),
+        signer_peer_id: None,
+        signature_b64: None,
+        key_epoch: 0,
+        signed_paths: None,
     })
 }
 

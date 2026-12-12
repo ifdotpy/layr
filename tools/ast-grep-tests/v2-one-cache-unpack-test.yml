@@ -1,0 +1,7 @@
+id: v2-one-cache-unpack
+valid:
+  - |
+    fn unpack(repo: &Repo, id: &ObjectId) { let _ = layr_cache::ensure_unpacked_tree(repo, id); }
+invalid:
+  - |
+    fn unpack(repo: &Repo, id: &ObjectId, dst: &Path) { let _ = repo.pool.checkout_cache_tree(id, dst); }

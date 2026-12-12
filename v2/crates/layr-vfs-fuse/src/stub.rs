@@ -102,6 +102,7 @@ impl FuseHub {
         _layers: Vec<LayerSpec>,
         _baseline_mtime: Option<i64>,
         _reset_upper: bool,
+        _clear_paths: &[String],
     ) -> Result<usize> {
         Err(anyhow!(UNSUPPORTED_MSG))
     }

@@ -14,25 +14,88 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+pub(crate) fn clean_git_cmd() -> Command {
+    let mut cmd = Command::new("git");
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("GIT_") { cmd.env_remove(k); }
+    }
+    cmd
+}
+
+pub(crate) fn resolve_git_ref_oid(dot_git_dir: &Path, ref_name: &str) -> Option<String> {
+    let out = clean_git_cmd().current_dir(dot_git_dir).arg("--no-replace-objects").arg("--git-dir").arg(dot_git_dir)
+        .args(["rev-parse", "--verify", "-q", ref_name]).output().ok()?;
+    if !out.status.success() { return None; }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Path-safety validation for Layr ref names stored in SQLite or synced over the wire.
+/// Forbids traversal (`.`/`..` segments, `\`, `//`, leading/trailing `/`, control chars) while
+/// staying compatible with v2.6.4 names (`env/prod`, `release-candidate`, `fix:login`, `wip...`).
+pub fn validate_git_ref_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.starts_with('/') || name.ends_with('/') || name.contains("//")
+        || name.contains('\\') || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || name.split('/').any(|s| s.is_empty() || s == "." || s == "..")
+    {
+        bail!("invalid Git ref name '{name}'");
+    }
+    Ok(())
+}
+
+/// Strict `git check-ref-format` validation for refspecs passed to `git push` (blocks `:` refspec
+/// injection, `..`, and Git metachars) and refs mirrored into `.git/refs/`.
+pub fn validate_strict_git_ref_name(name: &str) -> Result<()> {
+    let Some(rest) = name.strip_prefix("refs/") else { bail!("invalid Git ref name '{name}': must start with 'refs/'"); };
+    validate_git_ref_name(name)?;
+    if name.ends_with('.') || name.contains("..") || name.contains("@{")
+        || name.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'['))
+        || rest.split('/').any(|s| s.starts_with('.') || s.ends_with(".lock"))
+    {
+        bail!("invalid Git ref name '{name}'");
+    }
+    Ok(())
+}
+
+pub fn write_git_ref_checked(dot_git_dir: &Path, ref_name: &str, oid_hex: &str) -> Result<()> {
+    if !ref_name.starts_with("refs/") { bail!("invalid Git ref name '{ref_name}': must start with 'refs/'"); }
+    validate_git_ref_name(ref_name)?;
+    let mut cur = dot_git_dir.to_path_buf();
+    let parts: Vec<&str> = ref_name.split('/').collect();
+    for seg in &parts[..parts.len() - 1] {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => bail!("refusing to write ref '{ref_name}' through '{}'", cur.display()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&cur)?,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    cur.push(parts[parts.len() - 1]);
+    if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("refusing to write ref '{ref_name}' through symlink '{}'", cur.display());
+    }
+    fs::write(&cur, format!("{oid_hex}\n"))?;
+    Ok(())
+}
+
+pub(crate) fn write_alternates_atomic(alt_path: &Path, body: &str) -> Result<()> {
+    if fs::symlink_metadata(alt_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("refusing to write through symlinked Git alternates '{}'", alt_path.display());
+    }
+    let tmp = alt_path.with_extension(format!("tmp-{}", uuid::Uuid::now_v7().simple()));
+    fs::write(&tmp, body)?;
+    if let Err(e) = fs::rename(&tmp, alt_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 /// Ensure a line's native `.git/` control directory exists (either directly or linked via
 /// `.layr-git/`), pointing `objects/info/alternates` to `pool.git_objects_dir()`.
-pub fn sync_line_dot_git(
-    line_dir: &Path,
-    dot_git_dir: &Path,
-    pool: &ObjectPool,
-    branch_name: &str,
-    head_oid: Option<&GitOid>,
-    all_main_refs: &BTreeMap<String, GitOid>,
-) -> Result<()> {
-    sync_line_dot_git_with_alternates(
-        line_dir,
-        dot_git_dir,
-        pool,
-        branch_name,
-        head_oid,
-        all_main_refs,
-        &[],
-    )
+pub fn sync_line_dot_git(line_dir: &Path, dot_git_dir: &Path, pool: &ObjectPool, branch_name: &str, head_oid: Option<&GitOid>, all_main_refs: &BTreeMap<String, GitOid>) -> Result<()> {
+    sync_line_dot_git_with_alternates(line_dir, dot_git_dir, pool, branch_name, head_oid, all_main_refs, &[])
 }
 
 /// Ensure a line's native `.git/` control directory exists (either directly or linked via
@@ -65,7 +128,7 @@ pub fn sync_line_dot_git_with_alternates(
         }
     }
     let alt_content = format!("{}\n", alt_lines.join("\n"));
-    fs::write(&alt_path, alt_content)?;
+    write_alternates_atomic(&alt_path, &alt_content)?;
 
     // Fast git config per ADR-0005 / benchmarks (`core.splitIndex`, `core.checkStat=minimal`).
     let cfg_path = dot_git_dir.join("config");
@@ -79,32 +142,50 @@ pub fn sync_line_dot_git_with_alternates(
     // guarantees that even if `.git/index` was missing and `read-tree` created it before `refresh`
     // failed, a same-OID retry will still re-run full index synchronization.
     let branch_ref = format!("refs/heads/{branch_name}");
+    validate_git_ref_name(&branch_ref)?;
     let synced_marker = dot_git_dir.join("layr-index-synced");
     let prev_synced_oid = fs::read_to_string(&synced_marker)
         .ok()
         .map(|s| s.trim().to_string());
-    let prev_oid = fs::read_to_string(dot_git_dir.join(&branch_ref))
-        .ok()
-        .map(|s| s.trim().to_string());
+    let prev_oid = resolve_git_ref_oid(dot_git_dir, &branch_ref);
 
     // Write refs for `Layer("main")` ONLY, deferring `branch_ref` until after `.git/index`
     // sync succeeds so a failed `read-tree --reset` never advances `branch_ref` and a same-OID
     // retry always re-runs index synchronization.
     for (ref_name, oid) in all_main_refs {
-        if head_oid.is_some() && ref_name == &branch_ref {
-            continue;
-        }
-        if let Some(rel) = ref_name.strip_prefix("refs/") {
-            let rp = dot_git_dir.join("refs").join(rel);
-            if let Some(p) = rp.parent() {
-                fs::create_dir_all(p)?;
+        if (head_oid.is_some() && ref_name == &branch_ref) || ref_name.starts_with("refs/stash/") || validate_strict_git_ref_name(ref_name).is_err() { continue; }
+        write_git_ref_checked(dot_git_dir, ref_name, &oid.to_string())?;
+    }
+    // Remove any obsolete v2.6.4 Layr-materialized `.git/refs/stash/*` mirrors (never following
+    // symlinks and never touching a native `.git/refs/stash` file) so native `git stash` works
+    // cleanly after upgrade.
+    let stash_dir = dot_git_dir.join("refs/stash");
+    if fs::symlink_metadata(&stash_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+        let mut stack = vec![stash_dir.clone()];
+        let mut dirs = vec![stash_dir];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else { continue; };
+            for e in rd.flatten() {
+                let p = e.path();
+                let Ok(md) = fs::symlink_metadata(&p) else { continue; };
+                if md.file_type().is_symlink() { continue; }
+                if md.is_dir() { dirs.push(p.clone()); stack.push(p); continue; }
+                let _ = fs::remove_file(&p);
             }
-            fs::write(&rp, format!("{oid}\n"))?;
+        }
+        for d in dirs.into_iter().rev() { let _ = fs::remove_dir(&d); }
+    }
+    if let Ok(raw) = fs::read_to_string(dot_git_dir.join("packed-refs"))
+        && raw.contains(" refs/stash/")
+    {
+        for line in raw.lines() {
+            if let Some((oid, rname)) = line.split_once(' ') && rname.starts_with("refs/stash/") {
+                let _ = clean_git_cmd().arg("--git-dir").arg(dot_git_dir).args(["update-ref", "--no-deref", "-d", rname, oid]).output();
+            }
         }
     }
 
     if let Some(oid) = head_oid {
-        let rp = dot_git_dir.join(&branch_ref);
         let oid_hex = oid.to_string();
         let index_path = dot_git_dir.join("index");
         let index_exists = index_path.is_file();
@@ -122,34 +203,13 @@ pub fn sync_line_dot_git_with_alternates(
         let mut preserve_staged_index = false;
         let mut skip_read_tree = false;
         if upgrade_same_head {
-            let diff_out = Command::new("git")
-                .arg("--git-dir")
-                .arg(dot_git_dir)
-                .args(["diff-index", "--cached", "--quiet", &oid_hex])
-                .output()
-                .with_context(|| {
-                    format!(
-                        "spawn git diff-index --cached --quiet {oid_hex} in {}",
-                        dot_git_dir.display()
-                    )
-                })?;
+            let diff_out = clean_git_cmd().current_dir(dot_git_dir).arg("--no-replace-objects").arg("--git-dir").arg(dot_git_dir)
+                .args(["diff-index", "--cached", "--quiet", &oid_hex]).output()
+                .with_context(|| format!("spawn git diff-index --cached --quiet {oid_hex} in {}", dot_git_dir.display()))?;
             match diff_out.status.code() {
-                Some(0) => {
-                    // Index already matches HEAD with zero staged edits; only stat refresh is needed.
-                    skip_read_tree = true;
-                }
-                Some(1) => {
-                    // User has staged changes at unchanged HEAD: preserve `.git/index` intact.
-                    preserve_staged_index = true;
-                }
-                code => {
-                    bail!(
-                        "git diff-index --cached --quiet {oid_hex} failed in {} (exit {:?}): {}",
-                        dot_git_dir.display(),
-                        code,
-                        String::from_utf8_lossy(&diff_out.stderr).trim()
-                    );
-                }
+                Some(0) => skip_read_tree = true,
+                Some(1) => preserve_staged_index = true,
+                code => bail!("git diff-index --cached --quiet {oid_hex} failed in {} (exit {:?}): {}", dot_git_dir.display(), code, String::from_utf8_lossy(&diff_out.stderr).trim()),
             }
         }
 
@@ -158,38 +218,17 @@ pub fn sync_line_dot_git_with_alternates(
                 || prev_synced_oid.as_deref() != Some(oid_hex.as_str())
                 || !index_exists);
         if needs_index_sync {
-            if let Err(e) = fs::remove_file(&synced_marker) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    return Err(e).with_context(|| {
-                        format!("remove stale sync marker {}", synced_marker.display())
-                    });
-                }
-            }
             if !skip_read_tree {
-                // Reset `.git/index` to the commit tree BEFORE advancing `refs/heads/<branch>`
-                // and writing `layr-index-synced`. Fail closed if Git cannot update `.git/index`.
-                let rt_out = Command::new("git")
-                    .arg("--git-dir")
-                    .arg(dot_git_dir)
-                    .args(["read-tree", "--reset", &oid_hex])
-                    .output()
-                    .with_context(|| {
-                        format!(
-                            "spawn git read-tree --reset {oid_hex} in {}",
-                            dot_git_dir.display()
-                        )
-                    })?;
+                let rt_out = clean_git_cmd().current_dir(dot_git_dir).arg("--no-replace-objects").arg("--git-dir").arg(dot_git_dir)
+                    .args(["read-tree", "--reset", &oid_hex]).output()
+                    .with_context(|| format!("spawn git read-tree --reset {oid_hex} in {}", dot_git_dir.display()))?;
                 if !rt_out.status.success() {
-                    bail!(
-                        "git read-tree --reset {oid_hex} failed in {} (exit {:?}): {}",
-                        dot_git_dir.display(),
-                        rt_out.status.code(),
-                        String::from_utf8_lossy(&rt_out.stderr).trim()
-                    );
+                    bail!("git read-tree --reset {oid_hex} failed in {} (exit {:?}): {}", dot_git_dir.display(), rt_out.status.code(), String::from_utf8_lossy(&rt_out.stderr).trim());
                 }
             }
             if line_dir != dot_git_dir {
-                let ui_out = Command::new("git")
+                let ui_out = clean_git_cmd().current_dir(if line_dir.is_dir() { line_dir } else { dot_git_dir })
+                    .arg("--no-replace-objects")
                     .arg("--git-dir")
                     .arg(dot_git_dir)
                     .arg("--work-tree")
@@ -232,12 +271,13 @@ pub fn sync_line_dot_git_with_alternates(
             }
             fs::write(&synced_marker, format!("{oid_hex}\n"))?;
         }
-        if let Some(p) = rp.parent() {
-            fs::create_dir_all(p)?;
-        }
-        fs::write(&rp, format!("{oid_hex}\n"))?;
+        write_git_ref_checked(dot_git_dir, &branch_ref, &oid_hex)?;
         fs::write(dot_git_dir.join("HEAD"), format!("ref: {branch_ref}\n"))?;
     } else {
+        if prev_oid.is_some() || prev_synced_oid.is_some() {
+            let _ = fs::remove_file(dot_git_dir.join("index"));
+            let _ = fs::remove_file(&synced_marker);
+        }
         fs::write(dot_git_dir.join("HEAD"), format!("ref: refs/heads/{branch_name}\n"))?;
     }
 
@@ -319,6 +359,15 @@ pub fn git_push_public(
 /// server-side expected-target-OID lease (`--force-with-lease=<remote_ref>:<expected_old_oid>`),
 /// a strict fast-forward ancestry check (`git merge-base --is-ancestor`), and a post-push
 /// `git ls-remote --exit-code` readback confirming `remote_ref == local_oid`.
+/// Outcome of pushing a ref to a Git remote, parsed from `git push --porcelain`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitPushOutcome {
+    /// Remote ref already pointed at `local_oid` (0 new commits pushed).
+    UpToDate,
+    /// Remote ref was created or updated with the exact commit count computed in the bridge.
+    Updated { pushed_commits: usize },
+}
+
 pub fn git_push_public_with_lease(
     pool: &ObjectPool,
     remote_url: &str,
@@ -326,6 +375,17 @@ pub fn git_push_public_with_lease(
     remote_ref: &str,
     expected_old_oid: Option<&GitOid>,
 ) -> Result<()> {
+    let _ = git_push_public_with_lease_outcome(pool, remote_url, local_oid, remote_ref, expected_old_oid)?;
+    Ok(())
+}
+
+pub fn git_push_public_with_lease_outcome(
+    pool: &ObjectPool,
+    remote_url: &str,
+    local_oid: &GitOid,
+    remote_ref: &str,
+    expected_old_oid: Option<&GitOid>,
+) -> Result<GitPushOutcome> {
     git_push_public_with_lease_impl(pool, remote_url, local_oid, remote_ref, expected_old_oid, None)
 }
 
@@ -336,15 +396,12 @@ pub(crate) fn git_push_public_with_lease_impl(
     remote_ref: &str,
     expected_old_oid: Option<&GitOid>,
     after_precheck: Option<&std::sync::Barrier>,
-) -> Result<()> {
+) -> Result<GitPushOutcome> {
     let tmp = make_temp_git_bridge(pool)?;
     let _guard = TempDirGuard(tmp.clone());
 
-    let ref_path = tmp.join(remote_ref);
-    if let Some(p) = ref_path.parent() {
-        fs::create_dir_all(p)?;
-    }
-    fs::write(&ref_path, format!("{local_oid}\n"))?;
+    validate_strict_git_ref_name(remote_ref)?;
+    write_git_ref_checked(&tmp, remote_ref, &local_oid.to_hex())?;
 
     let mut cmd = Command::new("git");
     cmd.arg("--git-dir").arg(&tmp).arg("push");
@@ -352,7 +409,8 @@ pub(crate) fn git_push_public_with_lease_impl(
     if let Some(expected_old) = expected_old_oid {
         // 1. Refuse history rewrites: `expected_old` MUST be an ancestor of `local_oid` before
         //    we ever invoke `--force-with-lease`.
-        let anc = Command::new("git")
+        let anc = clean_git_cmd()
+            .arg("--no-replace-objects")
             .arg("--git-dir")
             .arg(&tmp)
             .args([
@@ -396,13 +454,11 @@ pub(crate) fn git_push_public_with_lease_impl(
             barrier.wait();
         }
 
-        // 3. Enforce the atomic server-side compare-and-swap inside `receive-pack`'s ref transaction,
-        //    and pass `--porcelain` so we can distinguish an actual update installed by this push
-        //    from `=` ("up to date" — already installed concurrently after pre-check!).
-        cmd.arg("--porcelain");
+        // 3. Enforce the atomic server-side compare-and-swap inside `receive-pack`'s ref transaction.
         cmd.arg(format!("--force-with-lease={remote_ref}:{expected_old}"));
     }
 
+    cmd.arg("--porcelain");
     let status = cmd
         .args([remote_url, &format!("{local_oid}:{remote_ref}")])
         .output()
@@ -422,19 +478,55 @@ pub(crate) fn git_push_public_with_lease_impl(
         bail!("git push to {remote_url} failed: {stderr}");
     }
 
+    let porcelain = String::from_utf8_lossy(&status.stdout);
+    let rev_count = |spec: &str| -> Option<usize> {
+        let out = Command::new("git")
+            .arg("--git-dir")
+            .arg(&tmp)
+            .args(["rev-list", "--count", spec])
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().parse::<usize>().ok())
+            .flatten()
+    };
+    let mut outcome = GitPushOutcome::Updated { pushed_commits: 1 };
+    for line in porcelain.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() >= 3 && cols[1].ends_with(remote_ref) {
+            match cols[0] {
+                "=" => outcome = GitPushOutcome::UpToDate,
+                "*" => {
+                    let pushed_commits = rev_count(&local_oid.to_hex()).unwrap_or(1);
+                    outcome = GitPushOutcome::Updated { pushed_commits };
+                }
+                _ => {
+                    let summary = cols[2].trim();
+                    let old_short = summary
+                        .split_once("...")
+                        .or_else(|| summary.split_once(".."))
+                        .map(|(old, _)| old.trim())
+                        .filter(|s| !s.is_empty());
+                    // Resolve the old OID strictly as a commit object in the bridge (never a tag/branch name).
+                    let pushed_commits = old_short
+                        .and_then(|old| rev_count(&format!("{old}^{{commit}}..{local_oid}")))
+                        .unwrap_or(1);
+                    outcome = GitPushOutcome::Updated { pushed_commits };
+                }
+            }
+            break;
+        }
+    }
+
     if let Some(expected_old) = expected_old_oid {
         // 4. Inspect `--porcelain` ref status when `expected_old != local_oid`: if `git push`
         //    reported `=` (up-to-date), another pusher installed `local_oid` between our
         //    `ls-remote` pre-check and `receive-pack`, so this push did NOT install it.
-        if expected_old != local_oid {
-            let porcelain = String::from_utf8_lossy(&status.stdout);
-            for line in porcelain.lines() {
-                if line.starts_with('=') && line.contains(remote_ref) {
-                    bail!(
-                        "git push lease mismatch on {remote_ref}: expected {expected_old}, actual {local_oid} (candidate already installed concurrently; remote was up-to-date)"
-                    );
-                }
-            }
+        if expected_old != local_oid && outcome == GitPushOutcome::UpToDate {
+            bail!(
+                "git push lease mismatch on {remote_ref}: expected {expected_old}, actual {local_oid} (candidate already installed concurrently; remote was up-to-date)"
+            );
         }
         // 5. Read back the remote ref and verify the installed OID equals `local_oid`.
         let installed = git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref)?;
@@ -447,7 +539,7 @@ pub(crate) fn git_push_public_with_lease_impl(
             );
         }
     }
-    Ok(())
+    Ok(outcome)
 }
 
 /// Replace `remote_ref` on a Git remote with `local_oid`, also when it is not a fast-forward.
@@ -460,13 +552,10 @@ pub fn git_push_public_replace(
     remote_ref: &str,
     expected_old_oid: Option<&GitOid>,
 ) -> Result<()> {
+    validate_strict_git_ref_name(remote_ref)?;
     let tmp = make_temp_git_bridge(pool)?;
     let _guard = TempDirGuard(tmp.clone());
-    let ref_path = tmp.join(remote_ref);
-    if let Some(p) = ref_path.parent() {
-        fs::create_dir_all(p)?;
-    }
-    fs::write(&ref_path, format!("{local_oid}\n"))?;
+    write_git_ref_checked(&tmp, remote_ref, &format!("{local_oid}\n"))?;
     let lease = match expected_old_oid {
         Some(old) => format!("--force-with-lease={remote_ref}:{old}"),
         None => format!("--force-with-lease={remote_ref}:"),
@@ -820,7 +909,7 @@ pub fn collect_commit_history(
     if tips.is_empty() || max_commits == 0 {
         return Ok(Vec::new());
     }
-    let mut cmd = Command::new("git");
+    let mut cmd = clean_git_cmd();
     cmd.arg("--git-dir")
         .arg(git_dir)
         .arg("rev-list")
@@ -865,6 +954,17 @@ fn make_temp_git_bridge(pool: &ObjectPool) -> Result<PathBuf> {
     fs::write(tmp.join("config"), "[core]\n\trepositoryformatversion = 0\n\tbare = true\n")?;
     fs::write(tmp.join("objects/info/alternates"), format!("{}\n", pool.git_objects_dir().display()))?;
     Ok(tmp)
+}
+
+/// Remove specific undone/deleted refs from a line's `.git` (loose + packed-refs) ONLY when the
+/// line's ref still points to `expected_oid`, preserving independently retargeted native refs.
+pub fn prune_git_refs(dot_git_dir: &Path, refs: &[(String, String)]) {
+    if refs.is_empty() || !dot_git_dir.is_dir() { return; }
+    for (rname, exp_oid) in refs {
+        if validate_strict_git_ref_name(rname).is_err() || GitOid::from_hex(exp_oid).is_err() { continue; }
+        let _ = clean_git_cmd().current_dir(dot_git_dir).arg("--git-dir").arg(dot_git_dir)
+            .args(["update-ref", "--no-deref", "-d", rname, exp_oid]).output();
+    }
 }
 
 struct TempDirGuard(PathBuf);

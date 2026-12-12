@@ -1,0 +1,7 @@
+id: v2-no-manual-mcp-arg-helpers
+valid:
+  - |
+    fn de_args<T: DeserializeOwned>(args: &Value) -> Result<T> { Ok(serde_json::from_value(args.clone())?) }
+invalid:
+  - |
+    fn str_opt(v: &Value, k: &str) -> Option<String> { v.get(k).and_then(|x| x.as_str()).map(String::from) }

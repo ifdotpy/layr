@@ -23,15 +23,12 @@ pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-        unsafe extern "C" {
-            fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
-        }
         if let (Ok(csrc), Ok(cdst)) = (
             CString::new(src.as_os_str().as_bytes()),
             CString::new(dst.as_os_str().as_bytes()),
         ) {
             // SAFETY: null-terminated C paths, flags=0.
-            let rc = unsafe { clonefile(csrc.as_ptr(), cdst.as_ptr(), 0) };
+            let rc = unsafe { libc::clonefile(csrc.as_ptr(), cdst.as_ptr(), 0) };
             if rc == 0 {
                 return Ok(());
             }
@@ -74,10 +71,22 @@ pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {
 /// Clone a whole directory tree using OS reflink when possible (macOS `clonefile` supports
 /// whole directories atomically; Linux clones files with `FICLONE`).
 pub fn reflink_dir(src: &Path, dst: &Path) -> Result<()> {
+    reflink_dir_inner(src, dst, true)
+}
+
+/// Clone a whole directory tree into a fresh destination, refusing to overwrite if `dst` exists.
+pub fn reflink_dir_no_replace(src: &Path, dst: &Path) -> Result<()> {
+    reflink_dir_inner(src, dst, false)
+}
+
+fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
     if dst.symlink_metadata().is_ok() {
+        if !replace_existing {
+            anyhow::bail!("destination '{}' already exists", dst.display());
+        }
         if dst.is_dir() && !dst.symlink_metadata()?.file_type().is_symlink() {
             fs::remove_dir_all(dst)?;
         } else {
@@ -89,17 +98,17 @@ pub fn reflink_dir(src: &Path, dst: &Path) -> Result<()> {
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-        unsafe extern "C" {
-            fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
-        }
         if let (Ok(csrc), Ok(cdst)) = (
             CString::new(src.as_os_str().as_bytes()),
             CString::new(dst.as_os_str().as_bytes()),
         ) {
             // SAFETY: null-terminated C paths; APFS clonefile clones whole directory trees CoW.
-            let rc = unsafe { clonefile(csrc.as_ptr(), cdst.as_ptr(), 0) };
+            let rc = unsafe { libc::clonefile(csrc.as_ptr(), cdst.as_ptr(), 0) };
             if rc == 0 {
                 return Ok(());
+            }
+            if !replace_existing && std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+                anyhow::bail!("destination '{}' already exists", dst.display());
             }
         }
     }
@@ -108,26 +117,26 @@ pub fn reflink_dir(src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut dirs_to_chmod: Vec<(PathBuf, fs::Permissions)> = Vec::new();
-    collect_dir_copy_plan(src, dst, &mut files, &mut dirs_to_chmod)?;
-    files
-        .par_iter()
-        .try_for_each(|(sp, dp)| reflink_file(sp, dp))?;
-    #[cfg(unix)]
-    for (dp, perms) in dirs_to_chmod {
-        let _ = fs::set_permissions(&dp, fs::Permissions::from_mode(perms.mode()));
-    }
-    Ok(())
+    // Atomically claim `dst` first: if `create_dir` fails (e.g. concurrent EEXIST), never touch `dst`.
+    fs::create_dir(dst)?;
+    let res: Result<()> = (|| {
+        let (mut files, mut dirs_to_chmod) = (Vec::new(), Vec::new());
+        collect_dir_copy_plan_inner(src, dst, false, &mut files, &mut dirs_to_chmod)?;
+        files.par_iter().try_for_each(|(sp, dp)| reflink_file(sp, dp))?;
+        #[cfg(unix)]
+        for (dp, perms) in dirs_to_chmod { let _ = fs::set_permissions(&dp, fs::Permissions::from_mode(perms.mode())); }
+        Ok(())
+    })();
+    if res.is_err() { let _ = fs::remove_dir_all(dst); }
+    res
 }
 
-fn collect_dir_copy_plan(
-    src: &Path,
-    dst: &Path,
-    files: &mut Vec<(PathBuf, PathBuf)>,
-    dirs_to_chmod: &mut Vec<(PathBuf, fs::Permissions)>,
-) -> Result<()> {
-    fs::create_dir_all(dst)?;
+fn collect_dir_copy_plan(src: &Path, dst: &Path, files: &mut Vec<(PathBuf, PathBuf)>, dirs_to_chmod: &mut Vec<(PathBuf, fs::Permissions)>) -> Result<()> {
+    collect_dir_copy_plan_inner(src, dst, true, files, dirs_to_chmod)
+}
+
+fn collect_dir_copy_plan_inner(src: &Path, dst: &Path, create_root: bool, files: &mut Vec<(PathBuf, PathBuf)>, dirs_to_chmod: &mut Vec<(PathBuf, fs::Permissions)>) -> Result<()> {
+    if create_root { fs::create_dir(dst)?; }
     let src_meta = fs::symlink_metadata(src)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;

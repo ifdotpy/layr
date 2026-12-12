@@ -2,13 +2,14 @@
 //! and automated `MergeQueue` with Atomic Merge-with-Warm-Cache (ADR-0006, ADR-0007).
 
 pub mod why;
-pub use why::explain_why;
+pub use why::{explain_why, notes_for_path};
 
 use anyhow::{anyhow, bail, Result};
-use layr_core::{now_unix, verify_peer_signature, CommitRecord, Repo};
+use layr_core::{now_unix, CommitRecord, Repo};
 use layr_objects::ObjectId;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -54,6 +55,8 @@ pub struct ChangeRecord {
     pub description: String,
     pub status: ChangeStatus,
     pub author_peer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_seq: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -114,16 +117,16 @@ fn canonical_sign_bytes(
     blobs: &[ObjectId],
     created_at: i64,
 ) -> Result<Vec<u8>> {
-    Ok(serde_json::to_vec(&serde_json::json!({
-        "v": 2,
-        "target_kind": target_kind,
-        "target_id": target_id,
-        "kind": kind.as_str(),
-        "author_peer": author_peer,
-        "payload": payload,
-        "blobs": blobs,
-        "created_at": created_at,
-    }))?)
+    let hex_blobs: Vec<String> = blobs.iter().map(ObjectId::to_hex).collect();
+    Repo::canonical_attachment_sign_bytes(
+        target_kind,
+        target_id,
+        kind.as_str(),
+        author_peer,
+        payload,
+        &hex_blobs,
+        created_at,
+    )
 }
 
 /// Create and cryptographically sign an immutable `Attachment` with the local Peer's Ed25519 key.
@@ -190,24 +193,17 @@ pub fn attach_with_blobs(
 }
 
 pub fn verify_attachment(repo: &Repo, att: &AttachmentRecord) -> Result<bool> {
-    let pub_sign: Option<String> = repo.db.read(|conn| {
-        Ok(conn
-            .query_row("SELECT pub_sign FROM peers WHERE peer_id = ?1", params![att.author_peer], |r| r.get(0))
-            .ok())
-    })?;
-    let Some(pub_sign) = pub_sign else {
-        return Ok(false);
-    };
-    let sign_msg = canonical_sign_bytes(
+    let hex_blobs: Vec<String> = att.blobs.iter().map(ObjectId::to_hex).collect();
+    repo.verify_attachment_sig(
         &att.target_kind,
         &att.target_id,
-        &att.kind,
+        att.kind.as_str(),
         &att.author_peer,
+        &att.signature,
         &att.payload,
-        &att.blobs,
+        &hex_blobs,
         att.created_at,
-    )?;
-    verify_peer_signature(&pub_sign, &sign_msg, &att.signature)
+    )
 }
 
 pub(crate) fn parse_attachment_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentRecord> {
@@ -291,17 +287,20 @@ pub fn open_change_with_expect(
     title: &str,
     description: &str,
 ) -> Result<ChangeRecord> {
+    layr_core::git::validate_git_ref_name(target_ref)?;
     let commit = repo
         .get_commit(head_oid)?
         .ok_or_else(|| anyhow!("commit '{head_oid}' not found"))?;
     let expected_resolved = match expected_target_oid {
         Some(exp) => Some(
-            repo.resolve_single_rev(None, "main", exp)?
+            repo.resolve_single_rev(None, layr_core::MAIN_LAYER, exp)?
                 .ok_or_else(|| anyhow!("cannot resolve expected target '{exp}'"))?,
         ),
         None => None,
     };
     let now = now_unix();
+    let now_ms = now_unix_ms(now);
+    let exp_ms = if expected_resolved.is_some() { now_ms } else { 0 };
     let id = format!("ch-{}", uuid::Uuid::now_v7().simple());
     let rec = ChangeRecord {
         id: id.clone(),
@@ -314,6 +313,7 @@ pub fn open_change_with_expect(
         description: description.to_string(),
         status: ChangeStatus::Open,
         author_peer: repo.global_cfg.peer.id.clone(),
+        queue_seq: None,
         created_at: now,
         updated_at: now,
     };
@@ -321,110 +321,106 @@ pub fn open_change_with_expect(
     let paths_json = serde_json::to_string(&touched_paths)?;
     repo.db.write(|tx| {
         tx.execute(
-            "INSERT INTO changes(id, change_id, target_ref, head_oid, source_head_oid, expected_target_oid, paths_json, title, description, status, author_peer, created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                rec.id,
-                rec.change_id,
-                rec.target_ref,
-                rec.head_oid,
-                rec.source_head_oid,
-                rec.expected_target_oid,
-                paths_json,
-                rec.title,
-                rec.description,
-                rec.status.as_str(),
-                rec.author_peer,
-                rec.created_at,
-                rec.updated_at
-            ],
+            "INSERT INTO changes(id, change_id, target_ref, head_oid, source_head_oid, expected_target_oid, paths_json, title, description, status, author_peer, created_at, updated_at, updated_ms, expect_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![rec.id, rec.change_id, rec.target_ref, rec.head_oid, rec.source_head_oid, rec.expected_target_oid, paths_json, rec.title, rec.description, rec.status.as_str(), rec.author_peer, rec.created_at, rec.updated_at, now_ms, exp_ms],
         )?;
         Ok(())
     })?;
     Ok(rec)
 }
 
-pub fn get_change(repo: &Repo, id: &str) -> Result<Option<ChangeRecord>> {
-    repo.db.read(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id, change_id, target_ref, head_oid, source_head_oid, expected_target_oid, title, description, status, author_peer, created_at, updated_at
-             FROM changes WHERE id = ?1 OR change_id = ?1 LIMIT 1",
-        )?;
-        let mut rows = stmt.query(params![id])?;
-        if let Some(r) = rows.next()? {
-            let st: String = r.get(8)?;
-            Ok(Some(ChangeRecord {
-                id: r.get(0)?,
-                change_id: r.get(1)?,
-                target_ref: r.get(2)?,
-                head_oid: r.get(3)?,
-                source_head_oid: r.get(4)?,
-                expected_target_oid: r.get(5)?,
-                title: r.get(6)?,
-                description: r.get(7)?,
-                status: ChangeStatus::from_str(&st),
-                author_peer: r.get(9)?,
-                created_at: r.get(10)?,
-                updated_at: r.get(11)?,
-            }))
-        } else {
-            Ok(None)
-        }
+const CHANGE_COLS: &str = "id, change_id, target_ref, head_oid, source_head_oid, expected_target_oid, title, description, status, author_peer, queue_seq, created_at, updated_at";
+
+fn change_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeRecord> {
+    let st: String = r.get(8)?;
+    Ok(ChangeRecord {
+        id: r.get(0)?,
+        change_id: r.get(1)?,
+        target_ref: r.get(2)?,
+        head_oid: r.get(3)?,
+        source_head_oid: r.get(4)?,
+        expected_target_oid: r.get(5)?,
+        title: r.get(6)?,
+        description: r.get(7)?,
+        status: ChangeStatus::from_str(&st),
+        author_peer: r.get(9)?,
+        queue_seq: r.get(10)?,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
     })
 }
 
+pub fn get_change(repo: &Repo, id: &str) -> Result<Option<ChangeRecord>> {
+    repo.db.query_opt(
+        &format!("SELECT {CHANGE_COLS} FROM changes WHERE id = ?1 OR change_id = ?1 LIMIT 1"),
+        params![id],
+        change_from_row,
+    )
+}
+
 pub fn list_changes(repo: &Repo, status_filter: Option<ChangeStatus>) -> Result<Vec<ChangeRecord>> {
-    repo.db.read(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id, change_id, target_ref, head_oid, source_head_oid, expected_target_oid, title, description, status, author_peer, created_at, updated_at
-             FROM changes ORDER BY created_at ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let st: String = r.get(8)?;
-            Ok(ChangeRecord {
-                id: r.get(0)?,
-                change_id: r.get(1)?,
-                target_ref: r.get(2)?,
-                head_oid: r.get(3)?,
-                source_head_oid: r.get(4)?,
-                expected_target_oid: r.get(5)?,
-                title: r.get(6)?,
-                description: r.get(7)?,
-                status: ChangeStatus::from_str(&st),
-                author_peer: r.get(9)?,
-                created_at: r.get(10)?,
-                updated_at: r.get(11)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            let rec = r?;
-            if let Some(ref sf) = status_filter {
-                if &rec.status != sf {
-                    continue;
-                }
-            }
-            out.push(rec);
-        }
-        Ok(out)
+    let order = if status_filter == Some(ChangeStatus::Queued) {
+        "CASE WHEN COALESCE(queued_at, updated_at, created_at) < 1000000000000 THEN COALESCE(queued_at, updated_at, created_at) * 1000 ELSE COALESCE(queued_at, updated_at, created_at) END ASC, created_at ASC, id ASC"
+    } else {
+        "created_at ASC"
+    };
+    let all = repo.db.query_vec(
+        &format!("SELECT {CHANGE_COLS} FROM changes ORDER BY {order}"),
+        [],
+        change_from_row,
+    )?;
+    Ok(match status_filter {
+        Some(sf) => all.into_iter().filter(|rec| rec.status == sf).collect(),
+        None => all,
     })
+}
+
+fn now_unix_ms(fallback_s: i64) -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(fallback_s.saturating_mul(1000))
 }
 
 pub fn set_change_status(repo: &Repo, id: &str, status: ChangeStatus, new_head: Option<&str>) -> Result<()> {
     let now = now_unix();
+    let now_ms = now_unix_ms(now);
     repo.db.write(|tx| {
+        let (cur_max, cur_eff, merged_n, active_n): (i64, i64, i64, i64) = tx.query_row(
+            "SELECT COALESCE(MAX(CASE WHEN status != 'merged' THEN updated_at END), 0), COALESCE(MAX(CASE WHEN status = 'merged' THEN NULL WHEN updated_ms > 0 THEN updated_ms WHEN status = 'closed' THEN updated_at * 1000 + 999 ELSE updated_at * 1000 END), 0), COALESCE(SUM(CASE WHEN status = 'merged' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN status != 'merged' THEN 1 ELSE 0 END), 0) FROM changes WHERE id = ?1 OR change_id = ?1",
+            params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).unwrap_or((0, 0, 0, 0));
+        if status != ChangeStatus::Merged && merged_n > 0 && active_n == 0 {
+            bail!("change '{id}' is already merged");
+        }
+        let (next_ts, next_ms) = (now.max(cur_max), now_ms.max(cur_eff.saturating_add(1)));
         if let Some(h) = new_head {
-            tx.execute(
-                "UPDATE changes SET status = ?1, head_oid = ?2, updated_at = ?3 WHERE id = ?4 OR change_id = ?4",
-                params![status.as_str(), h, now, id],
-            )?;
+            tx.execute("UPDATE changes SET status = ?1, head_oid = ?2, updated_at = ?3, updated_ms = ?4 WHERE (id = ?5 OR change_id = ?5) AND status != 'merged'", params![status.as_str(), h, next_ts, next_ms, id])?;
         } else {
-            tx.execute(
-                "UPDATE changes SET status = ?1, updated_at = ?2 WHERE id = ?3 OR change_id = ?3",
-                params![status.as_str(), now, id],
-            )?;
+            tx.execute("UPDATE changes SET status = ?1, updated_at = ?2, updated_ms = ?3 WHERE (id = ?4 OR change_id = ?4) AND status != 'merged'", params![status.as_str(), next_ts, next_ms, id])?;
         }
         Ok(())
+    })
+}
+
+pub fn reopen_if_queued(repo: &Repo, change: &ChangeRecord) -> Result<bool> {
+    let now = now_unix();
+    let now_ms = now_unix_ms(now);
+    repo.db.write(|tx| {
+        let (cur_upd, cur_eff): (i64, i64) = tx.query_row(
+            "SELECT updated_at, CASE WHEN updated_ms > 0 THEN updated_ms WHEN status = 'closed' THEN updated_at * 1000 + 999 ELSE updated_at * 1000 END FROM changes WHERE id = ?1",
+            params![change.id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap_or((change.updated_at, change.updated_at.saturating_mul(1000)));
+        let (next_ts, next_ms) = (now.max(cur_upd), now_ms.max(cur_eff.saturating_add(1)));
+        let n = tx.execute(
+            "UPDATE changes SET status = 'open', updated_at = ?1, updated_ms = ?2
+             WHERE id = ?3 AND status = 'queued' AND head_oid = ?4
+               AND COALESCE(expected_target_oid, '') = COALESCE(?5, '')
+               AND COALESCE(queue_seq, -1) = COALESCE(?6, -1)",
+            params![next_ts, next_ms, change.id, change.head_oid, change.expected_target_oid, change.queue_seq],
+        )?;
+        Ok(n > 0)
     })
 }
 
@@ -441,21 +437,40 @@ pub fn queue_change_with_expect(
     if ch.status == ChangeStatus::Merged {
         bail!("change '{}' is already merged", ch.id);
     }
-    if let Some(exp) = expected_target_oid {
-        let exp_oid = repo
-            .resolve_single_rev(None, "main", exp)?
-            .ok_or_else(|| anyhow!("cannot resolve expected target '{exp}'"))?;
-        let now = now_unix();
-        repo.db.write(|tx| {
-            tx.execute(
-                "UPDATE changes SET status = ?1, expected_target_oid = ?2, updated_at = ?3 WHERE id = ?4",
-                params![ChangeStatus::Queued.as_str(), exp_oid, now, ch.id],
-            )?;
-            Ok(())
-        })?;
-    } else {
-        set_change_status(repo, &ch.id, ChangeStatus::Queued, None)?;
-    }
+    let exp_oid = expected_target_oid
+        .map(|exp| {
+            repo.resolve_single_rev(None, layr_core::MAIN_LAYER, exp)?
+                .ok_or_else(|| anyhow!("cannot resolve expected target '{exp}'"))
+        })
+        .transpose()?;
+    let now_s = now_unix();
+    let now_ms = now_unix_ms(now_s);
+    repo.db.write(|tx| {
+        let (cur_st, cur_upd, cur_exp, cur_seq, cur_qat, cur_ms, cur_ems): (String, i64, Option<String>, Option<i64>, Option<i64>, i64, i64) = tx.query_row(
+            "SELECT status, updated_at, expected_target_oid, queue_seq, queued_at, updated_ms, expect_ms FROM changes WHERE id = ?1",
+            params![ch.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )?;
+        if cur_st == ChangeStatus::Merged.as_str() {
+            bail!("change '{}' is already merged", ch.id);
+        }
+        let already_q = cur_st == ChangeStatus::Queued.as_str();
+        let cur_eff = if cur_ms > 0 { cur_ms } else if cur_st == ChangeStatus::Closed.as_str() { cur_upd.saturating_mul(1000).saturating_add(999) } else { cur_upd.saturating_mul(1000) };
+        let next_exp = exp_oid.clone().or(cur_exp);
+        let next_upd = now_s.max(cur_upd);
+        let next_ms = if already_q { cur_eff } else { now_ms.max(cur_eff.saturating_add(1)) };
+        let next_ems = if exp_oid.is_some() { now_ms.max(cur_ems.saturating_add(1)) } else { cur_ems };
+        let next_seq = if already_q && cur_seq.is_some() { cur_seq.unwrap() }
+            else { tx.query_row("SELECT COALESCE(MAX(queue_seq), 0) FROM changes", [], |r| r.get::<_, i64>(0))?.saturating_add(1) };
+        let next_qat = if already_q && cur_qat.is_some() { cur_qat.unwrap() } else {
+            let max_q: i64 = tx.query_row("SELECT COALESCE(MAX(CASE WHEN queued_at < 1000000000000 THEN queued_at * 1000 ELSE queued_at END), 0) FROM changes WHERE status = 'queued'", [], |r| r.get(0))?;
+            now_ms.max(max_q.saturating_add(1))
+        };
+        tx.execute(
+            "UPDATE changes SET status = ?1, expected_target_oid = ?2, queue_seq = ?3, queued_at = ?4, updated_at = ?5, updated_ms = ?6, expect_ms = ?7 WHERE id = ?8",
+            params![ChangeStatus::Queued.as_str(), next_exp, next_seq, next_qat, next_upd, next_ms, next_ems, ch.id],
+        )?;
+        Ok(())
+    })?;
     Ok(get_change(repo, &ch.id)?.unwrap())
 }
 
@@ -489,15 +504,21 @@ pub fn add_review(repo: &Repo, change_id: &str, verdict: &str, body: &str) -> Re
     if !matches!(verdict, "approve" | "request-changes" | "comment") {
         bail!("invalid review verdict '{verdict}' (expected approve | request-changes | comment)");
     }
+    let ch = get_change(repo, change_id)?;
+    let target_id = ch.as_ref().map(|c| c.id.as_str()).unwrap_or(change_id);
+    let mut payload = serde_json::json!({
+        "action": verdict,
+        "body": body,
+    });
+    if let Some(ref c) = ch {
+        payload["reviewed_head_oid"] = serde_json::Value::String(c.head_oid.clone());
+    }
     attach_with_blobs(
         repo,
         "change",
-        change_id,
+        target_id,
         AttachmentKind::Review,
-        serde_json::json!({
-            "action": verdict,
-            "body": body,
-        }),
+        payload,
         Vec::new(),
     )
 }
@@ -587,31 +608,37 @@ pub fn check_non_check_gate(repo: &Repo, target_ref: &str, change_id: Option<&st
     let Some(prot) = repo.get_protection(target_ref)? else {
         return Ok(Vec::new());
     };
-    let mut missing = Vec::new();
-    if prot.require_approval {
-        let mut approved = false;
-        if let Some(cid) = change_id {
-            for a in list_attachments(repo, Some("change"), Some(cid), Some(AttachmentKind::Review))? {
-                if a.payload.get("action").and_then(|v| v.as_str()) == Some("approve") {
-                    approved = true;
-                    break;
-                }
-            }
-        }
-        if !approved {
-            missing.push("review:approve".to_string());
-        }
+    if !prot.require_approval {
+        return Ok(Vec::new());
     }
-    Ok(missing)
+    let approved = if let Some(cid) = change_id {
+        let ch = get_change(repo, cid)?;
+        let mut reviews = match ch {
+            Some(ref c) => {
+                let mut r = list_attachments(repo, Some("change"), Some(&c.id), Some(AttachmentKind::Review))?;
+                if c.change_id != c.id {
+                    r.extend(list_attachments(repo, Some("change"), Some(&c.change_id), Some(AttachmentKind::Review))?);
+                }
+                r
+            }
+            None => list_attachments(repo, Some("change"), Some(cid), Some(AttachmentKind::Review))?,
+        };
+        reviews.retain(|a| verify_attachment(repo, a).unwrap_or(false));
+        reviews.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        Repo::evaluate_review_verdicts(
+            reviews.iter().map(|a| {
+                let mismatch = ch.as_ref().is_some_and(|c| a.target_id != c.id);
+                (a.author_peer.as_str(), a.created_at, &a.payload, mismatch)
+            }),
+            ch.as_ref().map(|c| c.head_oid.as_str()),
+        )
+    } else {
+        false
+    };
+    Ok(if approved { Vec::new() } else { vec!["review:approve".to_string()] })
 }
 
 /// Evaluate whether `commit_oid` (and optional `change_id`) satisfies all `protect` rules on `target_ref`.
-///
-/// For protected checks:
-/// - Evaluates the **latest** authoritative execution per check name (so a newer failure after an
-///   older pass blocks landing).
-/// - Refuses partial glob-only skipped attestations (`reused_from_commit` without `exact_tree_reuse: true`)
-///   so a protected branch never accepts an unverified skip as a green gate.
 pub fn check_merge_gate(repo: &Repo, target_ref: &str, commit_oid: &str, change_id: Option<&str>) -> Result<Vec<String>> {
     let Some(commit) = repo.get_commit(commit_oid)? else {
         bail!("commit '{commit_oid}' not found");
@@ -627,48 +654,13 @@ pub fn check_merge_gate(repo: &Repo, target_ref: &str, commit_oid: &str, change_
     }
     let mut missing = Vec::new();
     if !prot.checks.is_empty() {
-        let check_atts = list_attachments(repo, Some("commit"), Some(commit_oid), Some(AttachmentKind::Check))?;
-        // Track (max_created_at, any_fail_at_max, any_pass_at_max) per check name so same-second
-        // pass+fail ties fail closed deterministically regardless of import/row order.
-        let mut latest: std::collections::HashMap<String, (i64, bool, bool)> = std::collections::HashMap::new();
-        for a in check_atts {
-            let Some(name) = a
-                .payload
-                .get("check")
-                .or_else(|| a.payload.get("name"))
-                .and_then(|v| v.as_str())
-            else {
-                continue;
-            };
-            let is_reused = a.payload.get("reused_from_commit").is_some();
-            let exact_tree = a
-                .payload
-                .get("exact_tree_reuse")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if is_reused && !exact_tree {
-                continue;
-            }
-            if !verify_attachment(repo, &a).unwrap_or(false) {
-                continue;
-            }
-            let is_pass = a.payload.get("exit_code").and_then(|v| v.as_i64()) == Some(0);
-            let entry = latest.entry(name.to_string()).or_insert((i64::MIN, false, false));
-            if a.created_at > entry.0 {
-                *entry = (a.created_at, !is_pass, is_pass);
-            } else if a.created_at == entry.0 {
-                entry.1 |= !is_pass;
-                entry.2 |= is_pass;
-            }
-        }
-        for req in &prot.checks {
-            let ok = latest
-                .get(req)
-                .map(|(_, any_fail, any_pass)| *any_pass && !*any_fail)
-                .unwrap_or(false);
-            if !ok {
-                missing.push(format!("check:{req}"));
-            }
+        let trusted_cfg = repo.load_trusted_gate_config(target_ref)?;
+        let verified = list_attachments(repo, Some("commit"), Some(commit_oid), Some(AttachmentKind::Check))?
+            .into_iter()
+            .filter(|a| verify_attachment(repo, a).unwrap_or(false))
+            .map(|a| (a.payload, a.created_at));
+        for req in Repo::evaluate_required_checks(&prot.checks, &trusted_cfg, verified, false) {
+            missing.push(format!("check:{req}"));
         }
     }
     missing.extend(check_non_check_gate(repo, target_ref, change_id)?);
@@ -758,18 +750,24 @@ pub fn atomic_merge_with_warm_cache_cas(
     // Pre-flight check ALL local lines attached to `change.target_ref` BEFORE advancing refs or
     // marking the change merged: unrelated dirty files are preserved, while colliding dirty edits
     // or untracked files refuse cleanly without mutating state.
+    layr_core::git::validate_git_ref_name(&change.target_ref)?;
     let all_lines = repo.list_lines()?;
     let mut attached_updates = Vec::new();
     for line in &all_lines {
         if line.attached_ref.as_deref() == Some(change.target_ref.as_str()) {
-            let old_heads = line.layer_heads.clone();
-            let mut new_line = line.clone();
-            new_line
-                .layer_heads
-                .insert("main".to_string(), merged_commit.oid.clone());
+            repo.repair_pending_workspace(&line.name)?;
+            let live = repo.get_line(&line.name)?.unwrap_or_else(|| line.clone());
+            repo.verify_main_commit_routing_safe(&live, live.layer_heads.get(layr_core::MAIN_LAYER).map(String::as_str), &merged_commit.oid)?;
+            let old_heads = live.layer_heads.clone();
+            let mut new_line = live;
+            new_line.layer_heads.insert(layr_core::MAIN_LAYER.to_string(), merged_commit.oid.clone());
             repo.check_tree_transition_safe(&new_line, &old_heads, &new_line.layer_heads)?;
             attached_updates.push((new_line, old_heads));
         }
+    }
+    if attached_updates.is_empty() && let Some(main_line) = repo.get_line(layr_core::MAIN_LAYER)? {
+        let cur_target = repo.get_ref(layr_core::MAIN_LAYER, &change.target_ref)?.map(|r| r.target_oid);
+        repo.verify_main_commit_routing_safe(&main_line, expected_old.flatten().or(cur_target.as_deref()), &merged_commit.oid)?;
     }
 
     // Atomically commit `refs`, `cache_entries`, `changes`, `lines.layer_heads_json`, AND
@@ -778,69 +776,37 @@ pub fn atomic_merge_with_warm_cache_cas(
     // state visible atomically in the same transaction as the new head, eliminating any torn
     // marker file or status-vs-CAS race.
     let now = now_unix();
-    repo.db.write(|tx| {
+    let synced_updates = repo.db.write(|tx| {
+        let cur_row: Option<(String, i64)> = {
+            let mut stmt = tx.prepare("SELECT target_oid, immutable FROM refs WHERE layer = 'main' AND name = ?1")?;
+            let mut rows = stmt.query(params![change.target_ref])?;
+            if let Some(r) = rows.next()? { Some((r.get(0)?, r.get(1)?)) } else { None }
+        };
+        if let Some((ref cur_oid, 1)) = cur_row && cur_oid != &merged_commit.oid {
+            bail!("ref '{}' in layer 'main' is immutable", change.target_ref);
+        }
+        let cur_oid = cur_row.map(|(o, _)| o);
         match expected_old {
             Some(Some(exp)) => {
-                let cur_oid: Option<String> = {
-                    let mut stmt = tx.prepare(
-                        "SELECT target_oid FROM refs WHERE layer = 'main' AND name = ?1",
-                    )?;
-                    let mut rows = stmt.query(params![change.target_ref])?;
-                    if let Some(r) = rows.next()? {
-                        Some(r.get(0)?)
-                    } else {
-                        None
-                    }
-                };
                 if cur_oid.as_deref() != Some(exp) {
-                    bail!(
-                        "target ref '{}' changed concurrently: expected {exp}, actual {}; target untouched",
-                        change.target_ref,
-                        cur_oid.as_deref().unwrap_or("<missing>")
-                    );
+                    bail!("target ref '{}' changed concurrently: expected {exp}, actual {}; target untouched",
+                        change.target_ref, cur_oid.as_deref().unwrap_or("<missing>"));
                 }
                 let changed = tx.execute(
-                    "UPDATE refs SET target_oid = ?1, updated_at = ?2
-                     WHERE layer = 'main' AND name = ?3 AND target_oid = ?4",
+                    "UPDATE refs SET target_oid = ?1, updated_at = ?2 WHERE layer = 'main' AND name = ?3 AND target_oid = ?4 AND immutable = 0",
                     params![merged_commit.oid, now, change.target_ref, exp],
                 )?;
                 if changed != 1 {
-                    bail!(
-                        "atomic CAS failed for target ref '{}' (expected {exp}); target untouched",
-                        change.target_ref
-                    );
+                    bail!("atomic CAS failed for target ref '{}' (expected {exp}); target untouched", change.target_ref);
                 }
             }
             Some(None) => {
-                let cur_oid: Option<String> = {
-                    let mut stmt = tx.prepare(
-                        "SELECT target_oid FROM refs WHERE layer = 'main' AND name = ?1",
-                    )?;
-                    let mut rows = stmt.query(params![change.target_ref])?;
-                    if let Some(r) = rows.next()? {
-                        Some(r.get(0)?)
-                    } else {
-                        None
-                    }
-                };
                 if let Some(actual) = cur_oid {
-                    bail!(
-                        "target ref '{}' changed concurrently: expected <missing>, actual {actual}; target untouched",
-                        change.target_ref
-                    );
+                    bail!("target ref '{}' changed concurrently: expected <missing>, actual {actual}; target untouched", change.target_ref);
                 }
-                tx.execute(
-                    "INSERT INTO refs(layer, name, target_oid, immutable, updated_at) VALUES('main', ?1, ?2, 0, ?3)",
-                    params![change.target_ref, merged_commit.oid, now],
-                )?;
+                Repo::upsert_ref_tx(tx, layr_core::MAIN_LAYER, &change.target_ref, &merged_commit.oid, false, now)?;
             }
-            None => {
-                tx.execute(
-                    "INSERT INTO refs(layer, name, target_oid, immutable, updated_at) VALUES('main', ?1, ?2, 0, ?3)
-                     ON CONFLICT(layer, name) DO UPDATE SET target_oid=excluded.target_oid, updated_at=excluded.updated_at",
-                    params![change.target_ref, merged_commit.oid, now],
-                )?;
-            }
+            None => Repo::upsert_ref_tx(tx, layr_core::MAIN_LAYER, &change.target_ref, &merged_commit.oid, false, now)?,
         }
         for wc in warm_caches {
             tx.execute(
@@ -861,27 +827,64 @@ pub fn atomic_merge_with_warm_cache_cas(
                 ],
             )?;
         }
-        tx.execute(
+        let (cur_upd, cur_eff): (i64, i64) = tx.query_row(
+            "SELECT updated_at, CASE WHEN updated_ms > 0 THEN updated_ms WHEN status = 'closed' THEN updated_at * 1000 + 999 ELSE updated_at * 1000 END FROM changes WHERE id = ?1",
+            params![change.id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap_or((change.updated_at, change.updated_at.saturating_mul(1000)));
+        let next_merged_ts = now.max(cur_upd);
+        let next_merged_ms = now_unix_ms(now).max(cur_eff.saturating_add(1));
+        let updated = tx.execute(
             "UPDATE changes
              SET status = 'merged',
                  source_head_oid = COALESCE(source_head_oid, head_oid),
                  head_oid = ?1,
-                 updated_at = ?2
-             WHERE id = ?3",
-            params![merged_commit.oid, now, change.id],
+                 updated_at = ?2,
+                 updated_ms = ?3
+             WHERE id = ?4 AND status = 'queued'
+               AND head_oid = ?5
+               AND COALESCE(expected_target_oid, '') = COALESCE(?6, '')
+               AND COALESCE(queue_seq, -1) = COALESCE(?7, -1)",
+            params![merged_commit.oid, next_merged_ts, next_merged_ms, change.id, change.head_oid, change.expected_target_oid, change.queue_seq],
         )?;
-        for (new_line, old_heads) in &attached_updates {
-            let heads_json = serde_json::to_string(&new_line.layer_heads)?;
-            let old_heads_json = serde_json::to_string(old_heads)?;
+        if updated != 1 {
+            bail!("change '{}' is no longer queued with matching head/expect; target untouched", change.id);
+        }
+        let mut synced_updates: Vec<(layr_core::LineRecord, BTreeMap<String, String>)> = Vec::with_capacity(attached_updates.len());
+        for (new_line, _) in &attached_updates {
+            let Some((cur_heads_json, prev_pending_json)) = tx.query_row(
+                "SELECT layer_heads_json, pending_from_heads_json FROM lines WHERE name = ?1",
+                params![new_line.name],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            ).optional()? else { continue; };
+            let cur_heads: BTreeMap<String, String> = serde_json::from_str(&cur_heads_json).unwrap_or_default();
+            if let Some(cm) = cur_heads.get("main")
+                && cm != &merged_commit.oid
+                && !Repo::is_ancestor_conn(tx, cm, &merged_commit.oid)?
+            {
+                bail!(
+                    "attached line '{}' is at non-ancestor {}; refusing to rewind during queue land",
+                    new_line.name, cm
+                );
+            }
+            let sync_from_heads: BTreeMap<String, String> = prev_pending_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_else(|| cur_heads.clone());
+            let mut merged_heads = cur_heads.clone();
+            merged_heads.insert("main".into(), merged_commit.oid.clone());
+            let heads_json = serde_json::to_string(&merged_heads)?;
             let unlanded_json = if new_line.name == "main" || change.target_ref == "refs/heads/main" {
                 "[]".to_string()
             } else {
                 serde_json::to_string(&repo.unlanded_paths_against_ref("refs/heads/main", &merged_commit.oid))?
             };
             tx.execute(
-                "UPDATE lines SET layer_heads_json = ?1, pending_from_heads_json = ?2, unlanded_paths_json = ?3 WHERE name = ?4",
-                params![heads_json, old_heads_json, unlanded_json, new_line.name],
+                "UPDATE lines SET layer_heads_json = ?1, pending_from_heads_json = COALESCE(pending_from_heads_json, ?2), unlanded_paths_json = ?3 WHERE name = ?4",
+                params![heads_json, cur_heads_json, unlanded_json, new_line.name],
             )?;
+            let mut updated_line = new_line.clone();
+            updated_line.layer_heads = merged_heads;
+            synced_updates.push((updated_line, sync_from_heads));
         }
         // Clear stale `unlanded_paths` on any line whose head was just fast-forwarded into `main`.
         if change.target_ref == "refs/heads/main" {
@@ -898,12 +901,12 @@ pub fn atomic_merge_with_warm_cache_cas(
                 }
             }
         }
-        Ok(())
+        Ok(synced_updates)
     })?;
 
     // Sync attached working trees and refresh native `.git` (fail-closed) after CAS commit,
     // clearing each line's pending flag via CAS only after both succeed.
-    for (new_line, old_heads) in &attached_updates {
+    for (new_line, old_heads) in &synced_updates {
         repo.sync_line_workspace_from_trees(new_line, old_heads)?;
         repo.refresh_line_git(&new_line.name)?;
         repo.clear_workspace_sync_pending(&new_line.name, &new_line.layer_heads)?;
@@ -1217,6 +1220,115 @@ mod tests {
             vec!["check:strict".to_string()],
             "newer failing check must block protected gate even after earlier pass"
         );
+
+        // Round 6: landing a change closed during checks MUST be refused atomically!
+        let c_closed = open_change(&repo, &landed.oid, "refs/heads/main", "closed-mid-check", "desc").unwrap();
+        let c_queued = queue_change(&repo, &c_closed.id).unwrap();
+        set_change_status(&repo, &c_queued.id, ChangeStatus::Closed, None).unwrap();
+        assert!(
+            atomic_merge_with_warm_cache_cas(&repo, &c_queued, &landed, None, &[]).is_err(),
+            "atomic landing must refuse a change closed during checks"
+        );
+        assert_eq!(get_change(&repo, &c_queued.id).unwrap().unwrap().status, ChangeStatus::Closed);
+        // Round 7 & 8: `reopen_if_queued` leaves Closed changes Closed and ignores stale re-queued snapshots!
+        assert!(!reopen_if_queued(&repo, &c_queued).unwrap());
+        assert_eq!(get_change(&repo, &c_queued.id).unwrap().unwrap().status, ChangeStatus::Closed);
+        let c_req = open_change(&repo, &landed.oid, "refs/heads/main", "requeue-expect", "desc").unwrap();
+        let c_q1 = queue_change(&repo, &c_req.id).unwrap();
+        let c_q2 = queue_change_with_expect(&repo, &c_req.id, Some(&landed.oid)).unwrap();
+        assert!(!reopen_if_queued(&repo, &c_q1).unwrap(), "stale ChangeRecord must not dequeue newer re-queued request");
+        assert_eq!(get_change(&repo, &c_q2.id).unwrap().unwrap().status, ChangeStatus::Queued);
+        assert!(
+            atomic_merge_with_warm_cache_cas(&repo, &c_q1, &landed, None, &[]).is_err(),
+            "stale ChangeRecord without updated expected_target_oid must not land"
+        );
+        // Round 36: merge queue strictly preserves enqueue order (`queue_seq`), not `created_at`!
+        let c_first_created = open_change(&repo, &landed.oid, "refs/heads/main", "fifo-first-created", "d").unwrap();
+        let c_second_created = open_change(&repo, &landed.oid, "refs/heads/main", "fifo-second-created", "d").unwrap();
+        let q_b = queue_change(&repo, &c_second_created.id).unwrap();
+        let q_a = queue_change(&repo, &c_first_created.id).unwrap();
+        let queued_ids: Vec<String> = list_changes(&repo, Some(ChangeStatus::Queued)).unwrap().into_iter().map(|c| c.id).collect();
+        assert!(queued_ids.iter().position(|id| id == &q_b.id).unwrap() < queued_ids.iter().position(|id| id == &q_a.id).unwrap(), "enqueue order must win over created_at: {queued_ids:?}");
+        assert!(reopen_if_queued(&repo, &q_b).unwrap());
+        let q_b2 = queue_change(&repo, &q_b.id).unwrap();
+        let queued_ids2: Vec<String> = list_changes(&repo, Some(ChangeStatus::Queued)).unwrap().into_iter().map(|c| c.id).collect();
+        assert!(queued_ids2.iter().position(|id| id == &q_a.id).unwrap() < queued_ids2.iter().position(|id| id == &q_b2.id).unwrap(), "reopened and re-queued change must move to queue tail: {queued_ids2:?}");
+        // Round 37 & 38: stale ChangeRecord from before close+requeue (different `queue_seq`) must NOT land or reopen,
+        // even when closing and requeueing the ONLY queued review (`queue_seq` is strictly monotonic, never reused)!
+        assert!(
+            atomic_merge_with_warm_cache_cas(&repo, &q_b, &landed, None, &[]).is_err(),
+            "stale ChangeRecord with outdated queue_seq must be rejected by CAS"
+        );
+        set_change_status(&repo, &q_a.id, ChangeStatus::Closed, None).unwrap();
+        set_change_status(&repo, &q_b2.id, ChangeStatus::Closed, None).unwrap();
+        let q_b3 = queue_change(&repo, &q_b2.id).unwrap();
+        assert!(q_b3.queue_seq.unwrap() > q_b2.queue_seq.unwrap(), "queue_seq must strictly increase across close+requeue: {:?} vs {:?}", q_b2.queue_seq, q_b3.queue_seq);
+        assert!(!reopen_if_queued(&repo, &q_b2).unwrap(), "stale ChangeRecord must not reopen requeued change");
+        // Round 45 & 47:
+        // (1) Same-second open -> queue does NOT outrun wall clock (so v2.6.4 close at T beats queued by status rank),
+        //     and closing by shared `change_id` uses MAX(updated_at) across all matching rows!
+        let c45_close = open_change(&repo, &landed.oid, "refs/heads/main", "r45-close", "d").unwrap();
+        let c47_dup = open_change(&repo, &landed.oid, "refs/heads/other", "r47-dup", "d").unwrap();
+        let q45_close = queue_change(&repo, &c45_close.id).unwrap();
+        assert_eq!(q45_close.updated_at, c45_close.updated_at.max(now_unix()).min(q45_close.updated_at), "open->queue must not jump into future");
+        let q47_dup = queue_change(&repo, &c47_dup.id).unwrap();
+        let q47_dup2 = queue_change_with_expect(&repo, &q47_dup.id, Some(&landed.oid)).unwrap();
+        set_change_status(&repo, &c47_dup.change_id, ChangeStatus::Closed, None).unwrap();
+        let closed47 = get_change(&repo, &q47_dup2.id).unwrap().unwrap();
+        assert!(closed47.updated_at >= q47_dup2.updated_at, "closing by shared change_id must preserve MAX(updated_at)");
+        // (2) Local FIFO: older open B, newer open A, queue A then queue B => [A, B]!
+        let c45_b = open_change(&repo, &landed.oid, "refs/heads/main", "r45-b", "d").unwrap();
+        repo.db.write(|tx| { tx.execute("UPDATE changes SET created_at = created_at - 10, updated_at = updated_at - 10 WHERE id = ?1", params![c45_b.id])?; Ok(()) }).unwrap();
+        let c45_a = open_change(&repo, &landed.oid, "refs/heads/main", "r45-a", "d").unwrap();
+        let qa45 = queue_change(&repo, &c45_a.id).unwrap();
+        let qb45 = queue_change(&repo, &c45_b.id).unwrap();
+        let ord45: Vec<String> = list_changes(&repo, Some(ChangeStatus::Queued)).unwrap().into_iter().map(|c| c.id).collect();
+        assert!(ord45.iter().position(|id| id == &qa45.id).unwrap() < ord45.iter().position(|id| id == &qb45.id).unwrap(), "local FIFO must preserve A before older-opened B: {ord45:?}");
+        // (3) Updating `--expect` advances `expect_ms` independently of `updated_ms`,
+        //     rank-lowering transitions (`closed -> queued`, `queued -> open`) advance `updated_ms`
+        //     without pushing wall-clock `updated_at` into the future, and short `main` works!
+        let ems_before: i64 = repo.db.query_opt("SELECT expect_ms FROM changes WHERE id = ?1", params![qb45.id], |r| r.get(0)).unwrap().unwrap();
+        let qb45_exp = queue_change_with_expect(&repo, &qb45.id, Some(&landed.oid)).unwrap();
+        let ems_after: i64 = repo.db.query_opt("SELECT expect_ms FROM changes WHERE id = ?1", params![qb45_exp.id], |r| r.get(0)).unwrap().unwrap();
+        assert!(ems_after > ems_before, "updating --expect on queued change must advance expect_ms");
+        set_change_status(&repo, &qb45_exp.id, ChangeStatus::Closed, None).unwrap();
+        let closed50_ms: i64 = repo.db.query_opt("SELECT updated_ms FROM changes WHERE id = ?1", params![qb45_exp.id], |r| r.get(0)).unwrap().unwrap();
+        let requeued50 = queue_change(&repo, &qb45_exp.id).unwrap();
+        let requeued50_ms: i64 = repo.db.query_opt("SELECT updated_ms FROM changes WHERE id = ?1", params![requeued50.id], |r| r.get(0)).unwrap().unwrap();
+        assert!(requeued50_ms > closed50_ms, "requeue after close must advance updated_ms");
+        assert!(reopen_if_queued(&repo, &requeued50).unwrap());
+        let reopened50_ms: i64 = repo.db.query_opt("SELECT updated_ms FROM changes WHERE id = ?1", params![requeued50.id], |r| r.get(0)).unwrap().unwrap();
+        assert!(reopened50_ms > requeued50_ms, "reopen_if_queued must advance updated_ms");
+        assert!(open_change(&repo, &landed.oid, "main", "legacy-short", "d").is_ok(), "legacy short target_ref 'main' must remain supported");
+        assert!(open_change(&repo, &landed.oid, "refs/tags/../../victim", "bad", "d").is_err(), "open_change must reject traversal target_ref");
+
+        // Round 52:
+        // (1) Bare requeue preserves legacy `expect_ms == 0`, while explicit `--expect` with the SAME OID advances `expect_ms`.
+        let c52 = open_change_with_expect(&repo, &landed.oid, "refs/heads/main", Some(&landed.oid), "r52-expect", "d").unwrap();
+        repo.db.write(|tx| { tx.execute("UPDATE changes SET expect_ms = 0, updated_ms = 0 WHERE id = ?1", params![c52.id])?; Ok(()) }).unwrap();
+        let _ = queue_change(&repo, &c52.id).unwrap();
+        let ems_bare: i64 = repo.db.query_opt("SELECT expect_ms FROM changes WHERE id = ?1", params![c52.id], |r| r.get(0)).unwrap().unwrap();
+        assert_eq!(ems_bare, 0, "bare requeue must not invent fresh expect_ms on inherited legacy --expect");
+        let _ = queue_change_with_expect(&repo, &c52.id, Some(&landed.oid)).unwrap();
+        let ems_explicit1: i64 = repo.db.query_opt("SELECT expect_ms FROM changes WHERE id = ?1", params![c52.id], |r| r.get(0)).unwrap().unwrap();
+        let _ = queue_change_with_expect(&repo, &c52.id, Some(&landed.oid)).unwrap();
+        let ems_explicit2: i64 = repo.db.query_opt("SELECT expect_ms FROM changes WHERE id = ?1", params![c52.id], |r| r.get(0)).unwrap().unwrap();
+        assert!(ems_explicit1 > 0 && ems_explicit2 > ems_explicit1, "explicit --expect retry with same OID must advance expect_ms: {ems_explicit1} -> {ems_explicit2}");
+        // (2) Observed legacy v2.6.4 `closed` row (`updated_ms == 0`, including future clock skew) advances strictly past `updated_at*1000+999`.
+        let skew_ts = now_unix() + 30;
+        repo.db.write(|tx| { tx.execute("UPDATE changes SET status = 'closed', updated_at = ?1, updated_ms = 0 WHERE id = ?2", params![skew_ts, c52.id])?; Ok(()) }).unwrap();
+        let _ = queue_change(&repo, &c52.id).unwrap();
+        let req52_ms: i64 = repo.db.query_opt("SELECT updated_ms FROM changes WHERE id = ?1", params![c52.id], |r| r.get(0)).unwrap().unwrap();
+        assert!(req52_ms > skew_ts * 1000 + 999, "requeue after observed legacy closed must exceed eff_ms: {req52_ms}");
+        repo.db.write(|tx| { tx.execute("UPDATE changes SET status = 'closed', updated_at = ?1, updated_ms = 0 WHERE id = ?2", params![skew_ts, c52.id])?; Ok(()) }).unwrap();
+        set_change_status(&repo, &c52.id, ChangeStatus::Open, None).unwrap();
+        let open52_ms: i64 = repo.db.query_opt("SELECT updated_ms FROM changes WHERE id = ?1", params![c52.id], |r| r.get(0)).unwrap().unwrap();
+        assert!(open52_ms > skew_ts * 1000 + 999, "set_change_status after observed legacy closed must exceed eff_ms: {open52_ms}");
+        // (3) Merged change is strictly terminal locally (refuses both `set_change_status` and `queue_change`).
+        repo.db.write(|tx| { tx.execute("UPDATE changes SET status = 'merged' WHERE id = ?1", params![c52.id])?; Ok(()) }).unwrap();
+        assert!(set_change_status(&repo, &c52.id, ChangeStatus::Closed, None).is_err(), "close must reject already-merged change");
+        assert!(set_change_status(&repo, &c52.id, ChangeStatus::Open, None).is_err(), "reopen must reject already-merged change");
+        assert!(queue_change(&repo, &c52.id).is_err(), "queue_change must reject already-merged change");
 
         let _ = fs::remove_dir_all(&home);
     }

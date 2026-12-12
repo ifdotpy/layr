@@ -3,7 +3,6 @@
 use layr_api::ConflictHunk;
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
-use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeOutcome {
@@ -25,20 +24,32 @@ pub const CONFLICT_BASE: &str = "||||||| base";
 pub const CONFLICT_MID: &str = "=======";
 pub const CONFLICT_END: &str = ">>>>>>> theirs";
 
-/// Detect whether file content still carries unresolved Layr/Git conflict markers.
+/// Detect whether file content (UTF-8 or binary) still carries unresolved Layr/Git conflict markers.
 pub fn contains_conflict_markers(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    let has_start = text.lines().any(|l| l.starts_with("<<<<<<< "));
-    let has_mid = text.lines().any(|l| l == "=======");
-    let has_end = text.lines().any(|l| l.starts_with(">>>>>>> "));
-    has_start && has_mid && has_end
+    let (mut has_start, mut has_mid, mut has_end) = (false, false, false);
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.starts_with(b"<<<<<<< ") {
+            has_start = true;
+        } else if line == b"=======" {
+            has_mid = true;
+        } else if line.starts_with(b">>>>>>> ") {
+            has_end = true;
+        }
+        if has_start && has_mid && has_end {
+            return true;
+        }
+    }
+    false
 }
 
 /// Three-way merge of UTF-8 text (or binary fallback). Never aborts: unresolved
 /// conflicts are materialized cleanly with diff3 markers and `has_conflicts = true`.
 pub fn merge_3way(base: &[u8], ours: &[u8], theirs: &[u8]) -> MergeOutcome {
+    merge_3way_for_path(None, base, ours, theirs)
+}
+
+pub fn merge_3way_for_path(_path: Option<&str>, base: &[u8], ours: &[u8], theirs: &[u8]) -> MergeOutcome {
     if ours == theirs {
         return MergeOutcome { content: ours.to_vec(), has_conflicts: false, auto_resolved: false };
     }
@@ -73,7 +84,6 @@ pub fn merge_3way(base: &[u8], ours: &[u8], theirs: &[u8]) -> MergeOutcome {
 
     let mut out: Vec<String> = Vec::new();
     let mut has_conflicts = false;
-    let mut auto_resolved = false;
     let mut base_pos = 0usize;
     let mut oi = 0usize;
     let mut ti = 0usize;
@@ -131,10 +141,6 @@ pub fn merge_3way(base: &[u8], ours: &[u8], theirs: &[u8]) -> MergeOutcome {
                     let theirs_span = apply_hunks_in_span(&base_lines, span_start, span_end, &theirs_hunks[t_start_idx..ti]);
                     if ours_span == theirs_span {
                         out.extend(ours_span);
-                    } else if span_start == span_end && can_union_insert_spans(&ours_span, &theirs_span) {
-                        auto_resolved = true;
-                        out.extend(ours_span);
-                        out.extend(theirs_span);
                     } else {
                         has_conflicts = true;
                         out.push(CONFLICT_START.to_string());
@@ -171,204 +177,7 @@ pub fn merge_3way(base: &[u8], ours: &[u8], theirs: &[u8]) -> MergeOutcome {
     if !joined.is_empty() && (o_str.ends_with('\n') || t_str.ends_with('\n')) {
         joined.push('\n');
     }
-    MergeOutcome { content: joined.into_bytes(), has_conflicts, auto_resolved }
-}
-
-/// Conservative deterministic union rule for pure insert/insert collisions at the same anchor
-/// (`span_start == span_end`). Auto-resolves ONLY strictly self-contained, disjoint additions:
-/// 1. Pure comment-only blocks (`//`, `/*`, `*`, `*/`, or `#` non-attribute comments)
-/// 2. Pure Markdown bullet lists (`- ` / `* `)
-/// 3. Single-line Rust `use ...;` imports with distinct bound symbol names (no `*` / `{...}`)
-/// 4. Complete, balanced Rust item declarations (`pub fn`/`fn`/`struct`/`enum`/`trait`/`type`/`const`/`static`/`mod`)
-///    with known distinct declared names and no trailing dangling attributes (`#[...]`).
-///
-/// Anything ambiguous (imperative statements, bare `#[cfg(...)]` attributes, duplicate symbol names,
-/// Python/JS imports, TOML/JSON assignments) preserves the diff3 conflict + `ConflictHunk`.
-fn can_union_insert_spans(ours: &[String], theirs: &[String]) -> bool {
-    let (Some(ok), Some(tk)) = (classify_union_block(ours), classify_union_block(theirs)) else {
-        return false;
-    };
-    let ours_lines: HashSet<&str> = ours.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-    if ours_lines.is_empty() || theirs.iter().all(|s| s.trim().is_empty()) {
-        return false;
-    }
-    let lines_disjoint = || {
-        !theirs
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .any(|l| ours_lines.contains(l))
-    };
-    match (ok, tk) {
-        (UnionBlock::Comments, UnionBlock::Comments)
-        | (UnionBlock::MarkdownList, UnionBlock::MarkdownList) => lines_disjoint(),
-        (UnionBlock::RustUses(o), UnionBlock::RustUses(t)) => {
-            lines_disjoint() && !o.is_empty() && !t.is_empty() && o.is_disjoint(&t)
-        }
-        (UnionBlock::RustItems(o), UnionBlock::RustItems(t)) => {
-            ours != theirs && !o.is_empty() && !t.is_empty() && o.is_disjoint(&t)
-        }
-        _ => false,
-    }
-}
-
-enum UnionBlock {
-    Comments,
-    MarkdownList,
-    RustUses(HashSet<String>),
-    RustItems(HashSet<String>),
-}
-
-fn is_comment_line(t: &str) -> bool {
-    t.starts_with("//")
-        || t.starts_with("/*")
-        || t.starts_with("*/")
-        || (t.starts_with('*') && (t.len() == 1 || t.as_bytes()[1].is_ascii_whitespace()))
-        || (t.starts_with('#') && !t.starts_with("#[") && !t.starts_with("#!["))
-}
-
-fn classify_union_block(lines: &[String]) -> Option<UnionBlock> {
-    let non_empty: Vec<&str> = lines.iter().map(String::as_str).filter(|l| !l.trim().is_empty()).collect();
-    if non_empty.is_empty() {
-        return None;
-    }
-    if non_empty.iter().all(|l| is_comment_line(l.trim())) {
-        return Some(UnionBlock::Comments);
-    }
-    if non_empty.iter().all(|l| {
-        let t = l.trim();
-        t.starts_with("- ") || t.starts_with("* ")
-    }) {
-        return Some(UnionBlock::MarkdownList);
-    }
-    if non_empty.iter().all(|l| {
-        let t = l.trim();
-        is_comment_line(t) || ((t.starts_with("use ") || t.starts_with("pub use ")) && t.ends_with(';'))
-    }) && non_empty.iter().any(|l| {
-        let t = l.trim();
-        t.starts_with("use ") || t.starts_with("pub use ")
-    }) {
-        return extract_rust_use_bindings(&non_empty).map(UnionBlock::RustUses);
-    }
-    parse_complete_rust_item_names(&non_empty).map(UnionBlock::RustItems)
-}
-
-fn extract_rust_use_bindings(non_empty: &[&str]) -> Option<HashSet<String>> {
-    let mut names = HashSet::new();
-    for raw in non_empty {
-        let t = raw.trim();
-        if is_comment_line(t) {
-            continue;
-        }
-        let body = t.strip_prefix("pub use ").or_else(|| t.strip_prefix("use "))?.strip_suffix(';')?.trim();
-        if body.contains('{') || body.contains('*') || body.contains(',') {
-            return None;
-        }
-        let bound = body.rsplit_once(" as ").map(|(_, a)| a.trim()).unwrap_or_else(|| body.rsplit("::").next().unwrap_or("").trim());
-        if bound.is_empty() || !bound.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return None;
-        }
-        names.insert(bound.to_string());
-    }
-    Some(names)
-}
-
-fn is_safe_rust_attr(t: &str) -> bool {
-    matches!(t, "#[test]" | "#[ignore]" | "#[must_use]" | "#[cfg(test)]")
-        || [
-            "#[ignore ", "#[ignore=", "#[must_use(", "#[must_use ",
-            "#[doc", "#[allow(", "#[inline", "#[derive(", "#[should_panic",
-        ]
-        .iter()
-        .any(|p| t.starts_with(p))
-}
-
-fn scan_delimiters(line: &str, braces: &mut i32, parens: &mut i32, brackets: &mut i32) -> bool {
-    let (mut in_str, mut escaped) = (false, false);
-    for ch in line.chars() {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_str = true,
-            '{' => *braces += 1,
-            '}' => { *braces -= 1; if *braces < 0 { return false; } }
-            '(' => *parens += 1,
-            ')' => { *parens -= 1; if *parens < 0 { return false; } }
-            '[' => *brackets += 1,
-            ']' => { *brackets -= 1; if *brackets < 0 { return false; } }
-            _ => {}
-        }
-    }
-    true
-}
-
-/// Single-pass validator & declared-name extractor for complete, balanced Rust items.
-fn parse_complete_rust_item_names(non_empty: &[&str]) -> Option<HashSet<String>> {
-    let last_t = non_empty.last()?.trim();
-    if last_t.starts_with("#[") || last_t.starts_with("#![") {
-        return None;
-    }
-    let (mut braces, mut parens, mut brackets) = (0i32, 0i32, 0i32);
-    let mut names = HashSet::new();
-    let mut pending_attr = false;
-    for raw in non_empty {
-        let t = raw.trim();
-        if is_comment_line(t) {
-            continue;
-        }
-        if braces == 0 && parens == 0 && brackets == 0 {
-            if t.starts_with("#[") || t.starts_with("#![") {
-                if !is_safe_rust_attr(t) || !scan_delimiters(t, &mut braces, &mut parens, &mut brackets) {
-                    return None;
-                }
-                pending_attr = true;
-                continue;
-            }
-            names.insert(extract_rust_item_decl_name(t)?);
-            pending_attr = false;
-        }
-        if !scan_delimiters(t, &mut braces, &mut parens, &mut brackets) {
-            return None;
-        }
-    }
-    (!names.is_empty() && !pending_attr && braces == 0 && parens == 0 && brackets == 0).then_some(names)
-}
-
-fn extract_rust_item_decl_name(trimmed: &str) -> Option<String> {
-    let mut s = trimmed;
-    if let Some(rest) = s.strip_prefix("pub(") {
-        s = rest.split_once(')')?.1.trim_start();
-    } else if let Some(rest) = s.strip_prefix("pub ") {
-        s = rest.trim_start();
-    }
-    for qual in ["const ", "async "] {
-        if let Some(rest) = s.strip_prefix(qual) {
-            // Keep `const NAME` as a `const` item when not followed by `fn `.
-            if qual == "const " && !rest.trim_start().starts_with("fn ") {
-                break;
-            }
-            s = rest.trim_start();
-        }
-    }
-    if s.starts_with("static mut ") {
-        return None;
-    }
-    let rest = ["fn ", "struct ", "enum ", "trait ", "type ", "const ", "static ", "mod "]
-        .iter()
-        .find_map(|kw| s.strip_prefix(kw))?;
-    let ident: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
-    (!ident.is_empty()).then_some(ident)
+    MergeOutcome { content: joined.into_bytes(), has_conflicts, auto_resolved: false }
 }
 
 /// Extract compact structured conflict hunks (±2 context lines) from a merged file containing
@@ -531,18 +340,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn union_auto_resolves_disjoint_top_comments_and_helper_fns() {
+    fn same_anchor_inserts_produce_explicit_diff3_conflicts() {
         let base = b"pub fn existing() -> i32 {\n    1\n}\n";
         let ours = b"// invariant A\npub fn existing() -> i32 {\n    1\n}\n\n#[must_use]\npub const fn allows_hedge() -> bool {\n    true\n}\n";
         let theirs = b"// invariant B\npub fn existing() -> i32 {\n    1\n}\n\n#[must_use]\npub const fn allows_one_way() -> bool {\n    false\n}\n";
         let res = merge_3way(base, ours, theirs);
-        assert!(!res.has_conflicts, "disjoint item/comment inserts with shared #[must_use] and `}}` must auto-resolve");
-        assert!(res.auto_resolved);
-        let text = String::from_utf8(res.content).unwrap();
-        assert!(text.contains("// invariant A"));
-        assert!(text.contains("// invariant B"));
-        assert!(text.contains("pub const fn allows_hedge()"));
-        assert!(text.contains("pub const fn allows_one_way()"));
+        assert!(res.has_conflicts, "pure 3-way merge must surface same-anchor inserts as conflicts");
+        assert!(!res.auto_resolved);
+        assert_eq!(extract_conflict_hunks("src/lib.rs", &res.content).len(), 2);
     }
 
     #[test]
@@ -585,10 +390,10 @@ mod tests {
         let utheirs = b"use b::Client;\nfn main() {}\n";
         assert!(merge_3way(ubase, uours, utheirs).has_conflicts);
 
-        // Distinct Rust `use` imports -> auto-resolve cleanly!
+        // Distinct Rust `use` imports at the same anchor also conflict under pure 3-way merge.
         let uours2 = b"use a::Alpha;\nfn main() {}\n";
         let utheirs2 = b"use b::Beta;\nfn main() {}\n";
-        assert!(!merge_3way(ubase, uours2, utheirs2).has_conflicts);
+        assert!(merge_3way(ubase, uours2, utheirs2).has_conflicts);
 
         // TOML/JSON duplicate-key hazards -> must conflict!
         let tbase = b"[net]\n";
@@ -599,5 +404,58 @@ mod tests {
         let jours = b"{\n\"mode\": \"a=b\",\n}\n";
         let jtheirs = b"{\n\"mode\": \"c=d\",\n}\n";
         assert!(merge_3way(jbase, jours, jtheirs).has_conflicts);
+
+        // C preprocessor directives (#define / #include) and inline `/* ... */ code` must conflict!
+        let pbase = b"int x = 0;\n";
+        let pours = b"#define LIMIT 10\nint x = 0;\n";
+        let ptheirs = b"#define LIMIT 20\nint x = 0;\n";
+        assert!(merge_3way(pbase, pours, ptheirs).has_conflicts);
+        let c_inline_ours = b"/* a */ int level = 1;\nint x = 0;\n";
+        let c_inline_theirs = b"/* b */ int level = 2;\nint x = 0;\n";
+        assert!(merge_3way(pbase, c_inline_ours, c_inline_theirs).has_conflicts);
+
+        // Binary conflict markers with invalid UTF-8 bytes must still be detected!
+        let bin_out = merge_3way(b"\x00\xff", b"\x00\xfe\x80", b"\x00\xfd\x90");
+        assert!(bin_out.has_conflicts);
+        assert!(contains_conflict_markers(&bin_out.content));
+
+        // Round 15: Rust multiline raw string / normal string / block comment must NEVER union-merge `//...`!
+        let rbase = b"const URLS: &str = r#\"\nhttps://example.com\n\"#;\n";
+        let rours = b"const URLS: &str = r#\"\n//prod.example/a\nhttps://example.com\n\"#;\n";
+        let rtheirs = b"const URLS: &str = r#\"\n//staging.example/b\nhttps://example.com\n\"#;\n";
+        assert!(merge_3way_for_path(Some("src/urls.rs"), rbase, rours, rtheirs).has_conflicts);
+        let sbase = b"const S: &str = \"\nhead\n\";\n";
+        let sours = b"const S: &str = \"\n//a\nhead\n\";\n";
+        let stheirs = b"const S: &str = \"\n//b\nhead\n\";\n";
+        assert!(merge_3way_for_path(Some("src/s.rs"), sbase, sours, stheirs).has_conflicts);
+
+        // Round 16: inserting competing items right after an outer attribute (`#[cfg(any())]`) must conflict!
+        let cfg_base = b"#[cfg(any())]\nfn anchor() {}\n";
+        let cfg_ours = b"#[cfg(any())]\nfn a() { missing_a(); }\nfn anchor() {}\n";
+        let cfg_theirs = b"#[cfg(any())]\nfn b() { missing_b(); }\nfn anchor() {}\n";
+        assert!(merge_3way_for_path(Some("src/cfg.rs"), cfg_base, cfg_ours, cfg_theirs).has_conflicts);
+
+        // Round 17 & 18: plain block comment + trailing line comment between outer attribute and insertion must still conflict!
+        let cfg_blk_base = b"#[cfg(any())]\n/* describe why */\nfn anchor() {}\n";
+        let cfg_blk_ours = b"#[cfg(any())]\n/* describe why */\nfn a() { missing_a(); }\nfn anchor() {}\n";
+        let cfg_blk_theirs = b"#[cfg(any())]\n/* describe why */\nfn b() { missing_b(); }\nfn anchor() {}\n";
+        assert!(merge_3way_for_path(Some("src/cfg_blk.rs"), cfg_blk_base, cfg_blk_ours, cfg_blk_theirs).has_conflicts);
+
+        let cfg_mix_base = b"#[cfg(any())]\n/* rationale */ // end of note\nfn anchor() {}\n";
+        let cfg_mix_ours = b"#[cfg(any())]\n/* rationale */ // end of note\nfn a() { missing_a(); }\nfn anchor() {}\n";
+        let cfg_mix_theirs = b"#[cfg(any())]\n/* rationale */ // end of note\nfn b() { missing_b(); }\nfn anchor() {}\n";
+        assert!(merge_3way_for_path(Some("src/cfg_mix.rs"), cfg_mix_base, cfg_mix_ours, cfg_mix_theirs).has_conflicts);
+
+        // Round 19: spaced `# [cfg(any())]` must also conflict!
+        let cfg_sp_base = b"# [cfg(any())]\nfn anchor() {}\n";
+        let cfg_sp_ours = b"# [cfg(any())]\nfn a() { missing_a(); }\nfn anchor() {}\n";
+        let cfg_sp_theirs = b"# [cfg(any())]\nfn b() { missing_b(); }\nfn anchor() {}\n";
+        assert!(merge_3way_for_path(Some("src/cfg_sp.rs"), cfg_sp_base, cfg_sp_ours, cfg_sp_theirs).has_conflicts);
+
+        // Round 20: insertions inside brace-delimited macro invocation `single! { }` must conflict!
+        let mac_base = b"single! {\n}\n";
+        let mac_ours = b"single! {\n    fn a() {}\n}\n";
+        let mac_theirs = b"single! {\n    fn b() {}\n}\n";
+        assert!(merge_3way_for_path(Some("src/mac.rs"), mac_base, mac_ours, mac_theirs).has_conflicts);
     }
 }

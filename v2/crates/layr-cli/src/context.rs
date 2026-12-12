@@ -36,10 +36,8 @@ impl CliCtx {
         json: bool,
         cwd: PathBuf,
     ) -> Result<Self> {
-        let home = match home_flag {
-            Some(p) => p,
-            None => layr_home(),
-        };
+        let raw_home = home_flag.unwrap_or_else(layr_home);
+        let home = Repo::abs_path_at(&cwd, &raw_home)?;
 
         // Keep explicit flags/env separate from cwd-inferred selections so long-lived servers
         // (e.g. `layr mcp serve`) can resolve per-request `cwd` overrides accurately.
@@ -117,17 +115,18 @@ impl CliCtx {
         if let Some(ref p) = self.project {
             return Ok(p.clone());
         }
-        // If there is exactly one project under `<home>/projects`, select it automatically!
+        // Single-project fallback only outside `<home>/projects`, symlinked stores, and nested project DBs.
         let projects_dir = self.home.join("projects");
-        if let Ok(rd) = fs::read_dir(&projects_dir) {
-            let names: Vec<String> = rd
-                .flatten()
-                .filter(|e| e.path().join("meta.sqlite").is_file())
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .collect();
-            if names.len() == 1 {
-                return Ok(names[0].clone());
-            }
+        let canon_projects = fs::canonicalize(&projects_dir).unwrap_or_else(|_| projects_dir.clone());
+        let canon_cwd = fs::canonicalize(&self.cwd).unwrap_or_else(|_| self.cwd.clone());
+        let names = Repo::list_projects(&self.home).unwrap_or_default();
+        let inside_projects = canon_cwd.starts_with(&canon_projects)
+            || has_nested_project_db(Path::new(""), &canon_cwd)
+            || names.iter().any(|p| canon_cwd.starts_with(fs::canonicalize(projects_dir.join(p)).unwrap_or_else(|_| projects_dir.join(p))));
+        if !inside_projects && names.len() == 1 {
+            let has_rel = Repo::open(&self.home, &names[0]).ok().and_then(|r| r.list_lines().ok())
+                .is_some_and(|ls| ls.iter().any(|l| !Path::new(&l.path).is_absolute()));
+            if !has_rel { return Ok(names[0].clone()); }
         }
         Err(anyhow!(
             "cannot detect Layr project from current directory {}; pass --project <name> or cd into a line folder",
@@ -157,48 +156,42 @@ impl CliCtx {
     }
 }
 
+fn has_nested_project_db(base: &Path, target: &Path) -> bool {
+    let mut cur = target;
+    while cur != base {
+        if layr_core::ProjectDb::is_layr_project_db(&cur.join("meta.sqlite")) { return true; }
+        let Some(par) = cur.parent() else { break; };
+        cur = par;
+    }
+    false
+}
+
 fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option<String>)> {
-    let projects_dir = home.join("projects");
-    let canon_projects = fs::canonicalize(&projects_dir).unwrap_or(projects_dir);
     let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-
-    if let Ok(rel) = canon_cwd.strip_prefix(&canon_projects) {
-        let comps: Vec<String> = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().to_string())
-            .collect();
-        if !comps.is_empty() {
-            let proj = comps[0].clone();
-            let line = if comps.len() >= 3 && comps[1] == "lines" {
-                Some(comps[2].clone())
-            } else {
-                None
+    if let Ok((repo, line)) = Repo::discover(home, cwd) {
+        if let Ok(Some(lr)) = repo.get_line(&line) {
+            let lp = fs::canonicalize(&lr.path).unwrap_or_else(|_| PathBuf::from(&lr.path));
+            if has_nested_project_db(&lp, &canon_cwd) { return None; }
+        }
+        return Some((repo.project, Some(line)));
+    }
+    let projects_dir = home.join("projects");
+    for proj in Repo::list_projects(home).unwrap_or_default() {
+        let proj_dir = projects_dir.join(&proj);
+        let canon_proj = fs::canonicalize(&proj_dir).unwrap_or(proj_dir);
+        if let Ok(rel) = canon_cwd.strip_prefix(&canon_proj) {
+            if has_nested_project_db(&canon_proj, &canon_cwd) { return None; }
+            let comps: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+            return match comps.first().map(String::as_str) {
+                None | Some("runs") | Some("caches") => Some((proj, None)),
+                Some("lines") => match comps.get(1) {
+                    Some(ln) if Repo::open(home, &proj).ok().and_then(|r| r.get_line(ln).ok().flatten()).is_some() => None,
+                    other => Some((proj, other.cloned())),
+                },
+                _ => None,
             };
-            return Some((proj, line));
         }
     }
-
-    // Fallback: match any registered line path in `<home>/projects/*/meta.sqlite`
-    if let Ok(rd) = fs::read_dir(&canon_projects) {
-        for entry in rd.flatten() {
-            let pdir = entry.path();
-            if !pdir.join("meta.sqlite").is_file() {
-                continue;
-            }
-            let pname = entry.file_name().to_string_lossy().to_string();
-            if let Ok(repo) = Repo::open(home, &pname) {
-                if let Ok(lines) = repo.list_lines() {
-                    for l in lines {
-                        let lp = fs::canonicalize(&l.path).unwrap_or_else(|_| PathBuf::from(&l.path));
-                        if canon_cwd.starts_with(&lp) {
-                            return Some((pname, Some(l.name)));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     None
 }
 
@@ -220,4 +213,67 @@ fn detect_from_marker(cwd: &Path) -> Option<(String, Option<String>)> {
         cur = dir.parent();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn cwd_detection_supports_runs_and_blocks_nested_or_internal_fallback() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("layr-ctx-r40-{}-{nanos}", std::process::id()));
+        let home = base.join("home");
+        let org = Repo::init(&home, "org").unwrap();
+        let nested_git = org.project_dir.join("git/lines/main");
+        fs::create_dir_all(&nested_git).unwrap();
+        // Single registered project: internal `git/` dir must NOT fall back to `org`!
+        let ctx_git = CliCtx::resolve_at(Some(home.clone()), None, None, false, nested_git).unwrap();
+        assert!(ctx_git.require_project().is_err(), "single-project fallback must not match inside projects/org/git/");
+        // Nested legacy project under `caches/app` must NOT fall back to `org`!
+        let nested_leg = org.project_dir.join("caches/app");
+        fs::create_dir_all(nested_leg.join("lines/main")).unwrap();
+        fs::copy(org.project_dir.join("meta.sqlite"), nested_leg.join("meta.sqlite")).unwrap();
+        let ctx_leg = CliCtx::resolve_at(Some(home.clone()), None, None, false, nested_leg.join("lines/main")).unwrap();
+        assert!(ctx_leg.require_project().is_err(), "nested legacy project must not fall back to parent org");
+        // Two projects: `projects/org/runs/run-1` and `projects/org/lines` MUST detect `org`!
+        let _other = Repo::init(&home, "other").unwrap();
+        let run_dir = org.project_dir.join("runs/run-1");
+        fs::create_dir_all(&run_dir).unwrap();
+        let ctx_run = CliCtx::resolve_at(Some(home.clone()), None, None, false, run_dir).unwrap();
+        assert_eq!(ctx_run.project.as_deref(), Some("org"), "layr run cwd must detect owning project with 2+ projects");
+        let ctx_lines = CliCtx::resolve_at(Some(home.clone()), None, None, false, org.project_dir.join("lines")).unwrap();
+        assert_eq!(ctx_lines.project.as_deref(), Some("org"));
+        // Round 41: `projects/org/caches/feat/build` detects `org` for layr-cc, while nested DB inside a
+        // line workspace AND orphaned managed dir whose line name is now `--attach`ed elsewhere are refused!
+        let cache_build = org.project_dir.join("caches/feat/build");
+        fs::create_dir_all(&cache_build).unwrap();
+        let ctx_cache = CliCtx::resolve_at(Some(home.clone()), None, None, false, cache_build).unwrap();
+        assert_eq!(ctx_cache.project.as_deref(), Some("org"), "caches subdir without nested DB must detect project");
+        let ws_nested = org.project_dir.join("lines/main/.layr-cache/app/lines/main");
+        fs::create_dir_all(&ws_nested).unwrap();
+        fs::copy(org.project_dir.join("meta.sqlite"), org.project_dir.join("lines/main/.layr-cache/app/meta.sqlite")).unwrap();
+        let ctx_ws_nested = CliCtx::resolve_at(Some(home.clone()), None, None, false, ws_nested).unwrap();
+        assert!(ctx_ws_nested.project.is_none(), "nested legacy project inside line workspace must not resolve to parent");
+        let ext_topic = base.join("ext/lines/topic");
+        fs::create_dir_all(&ext_topic).unwrap();
+        let orphan_topic = org.project_dir.join("lines/topic");
+        fs::create_dir_all(&orphan_topic).unwrap();
+        org.line_new("topic", None, Some(&ext_topic)).unwrap();
+        let ctx_orphan = CliCtx::resolve_at(Some(home.clone()), None, None, false, orphan_topic).unwrap();
+        assert!(ctx_orphan.project.is_none(), "orphaned managed dir must not select an --attach line at another path");
+        // Round 42: single-project fallback must NOT fire inside a nested project under an external `--attach`!
+        let home_one = base.join("home_one");
+        let p_one = Repo::init(&home_one, "sole").unwrap();
+        let ext_ws = base.join("ext_ws_one");
+        fs::create_dir_all(&ext_ws).unwrap();
+        p_one.line_new("ws", None, Some(&ext_ws)).unwrap();
+        let nested_in_ext = ext_ws.join(".layr-cache/child/lines/main");
+        fs::create_dir_all(&nested_in_ext).unwrap();
+        fs::copy(p_one.project_dir.join("meta.sqlite"), ext_ws.join(".layr-cache/child/meta.sqlite")).unwrap();
+        let ctx_ext_nested = CliCtx::resolve_at(Some(home_one), None, None, false, nested_in_ext).unwrap();
+        assert!(ctx_ext_nested.require_project().is_err(), "single-project fallback must refuse nested project inside external --attach");
+        let _ = fs::remove_dir_all(&base);
+    }
 }

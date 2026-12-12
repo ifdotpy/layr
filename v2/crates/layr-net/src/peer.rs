@@ -13,11 +13,7 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::fs;
 use std::path::{Path, PathBuf};
-
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 
 pub const HEADER_PEER: &str = "x-layr-peer";
 pub const HEADER_SIG: &str = "x-layr-sig";
@@ -161,24 +157,35 @@ pub fn remove_peer(db: &ProjectDb, peer_id: &str) -> Result<bool> {
     Ok(n > 0)
 }
 
+fn for_each_project_db(home: &Path, mut f: impl FnMut(&str, ProjectDb) -> Result<()>) -> Result<()> {
+    for proj in Repo::list_projects(home)? {
+        let db_path = home.join("projects").join(&proj).join("meta.sqlite");
+        if db_path.is_file() {
+            f(&proj, ProjectDb::open_existing(db_path)?)?;
+        }
+    }
+    Ok(())
+}
+
+fn update_peer_caps_in_db(db: &ProjectDb, peer_id: &str, caps: &[String]) -> Result<()> {
+    let caps_json = serde_json::to_string(caps)?;
+    db.write(|tx| {
+        tx.execute("UPDATE peers SET caps_json = ?1 WHERE peer_id = ?2", params![caps_json, peer_id])?;
+        Ok(())
+    })
+}
+
 /// Remove a peer from the `peers` table completely. Returns `true` if a row was deleted.
-/// When called on the home-wide `peers.sqlite`, also removes the peer from all
-/// `<home>/projects/*/meta.sqlite` registries so `PeerServer` immediately rejects it.
+/// When called on the home-wide `peers.sqlite`, also removes the peer from all project DBs.
 pub fn revoke_peer(db: &ProjectDb, peer_id: &str) -> Result<bool> {
     let mut removed = remove_peer(db, peer_id)?;
-    if db.path().file_name() == Some(OsStr::new("peers.sqlite")) {
-        if let Some(home) = db.path().parent() {
-            for proj in Repo::list_projects(home).unwrap_or_default() {
-                let proj_db_path = home.join("projects").join(&proj).join("meta.sqlite");
-                if proj_db_path.is_file() {
-                    if let Ok(pdb) = ProjectDb::open(&proj_db_path) {
-                        if let Ok(true) = remove_peer(&pdb, peer_id) {
-                            removed = true;
-                        }
-                    }
-                }
-            }
-        }
+    if db.path().file_name() == Some(OsStr::new("peers.sqlite"))
+        && let Some(home) = db.path().parent()
+    {
+        for_each_project_db(home, |_, pdb| {
+            if remove_peer(&pdb, peer_id)? { removed = true; }
+            Ok(())
+        })?;
     }
     Ok(removed)
 }
@@ -187,74 +194,50 @@ pub fn revoke_peer(db: &ProjectDb, peer_id: &str) -> Result<bool> {
 pub fn grant_caps(db: &ProjectDb, peer_id: &str, caps: &[String]) -> Result<PeerRecord> {
     let mut peer = get_peer(db, peer_id)?
         .ok_or_else(|| anyhow!("peer '{peer_id}' not found in registry"))?;
+    let add: Vec<&str> = caps.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
     let mut set: BTreeSet<String> = peer.caps.into_iter().collect();
-    for c in caps {
-        if !c.trim().is_empty() {
-            set.insert(c.trim().to_string());
-        }
-    }
+    for c in &add { set.insert((*c).to_string()); }
     peer.caps = set.into_iter().collect();
-    let caps_json = serde_json::to_string(&peer.caps)?;
-    db.write(|tx| {
-        tx.execute(
-            "UPDATE peers SET caps_json = ?1 WHERE peer_id = ?2",
-            params![caps_json, peer_id],
-        )?;
-        Ok(())
-    })?;
+    update_peer_caps_in_db(db, peer_id, &peer.caps)?;
+    if db.path().file_name() == Some(OsStr::new("peers.sqlite"))
+        && let Some(home) = db.path().parent()
+    {
+        for_each_project_db(home, |_, pdb| {
+            if let Some(mut proj_peer) = get_peer(&pdb, peer_id)? {
+                let mut pset: BTreeSet<String> = proj_peer.caps.into_iter().collect();
+                for c in &add { pset.insert((*c).to_string()); }
+                proj_peer.caps = pset.into_iter().collect();
+                update_peer_caps_in_db(&pdb, peer_id, &proj_peer.caps)?;
+            }
+            Ok(())
+        })?;
+    }
     Ok(peer)
 }
 
 /// Revoke capabilities from a peer. Returns the peer's remaining capabilities.
-/// Fails if the peer is not found in `db`.
-/// When called on the home-wide `peers.sqlite`, also propagates the revocation
-/// to matching peer rows in `<home>/projects/*/meta.sqlite`.
-pub fn revoke_caps(
-    db: &ProjectDb,
-    peer_id: &str,
-    caps_to_remove: &[String],
-) -> Result<Vec<String>> {
+/// Fails if the peer is not found in `db`. When called on `peers.sqlite`, propagates to all projects.
+pub fn revoke_caps(db: &ProjectDb, peer_id: &str, caps_to_remove: &[String]) -> Result<Vec<String>> {
     let mut peer = get_peer(db, peer_id)?
         .ok_or_else(|| anyhow!("peer '{peer_id}' not found in registry"))?;
-    let revoke: BTreeSet<&str> = caps_to_remove
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    peer.caps.retain(|c| !revoke.contains(c.as_str()));
-    let caps_json = serde_json::to_string(&peer.caps)?;
-    db.write(|tx| {
-        tx.execute(
-            "UPDATE peers SET caps_json = ?1 WHERE peer_id = ?2",
-            params![caps_json, peer_id],
-        )?;
-        Ok(())
-    })?;
-
-    if db.path().file_name() == Some(OsStr::new("peers.sqlite")) {
-        if let Some(home) = db.path().parent() {
-            for proj in Repo::list_projects(home).unwrap_or_default() {
-                let proj_db_path = home.join("projects").join(&proj).join("meta.sqlite");
-                if proj_db_path.is_file() {
-                    if let Ok(pdb) = ProjectDb::open(&proj_db_path) {
-                        if let Ok(Some(mut proj_peer)) = get_peer(&pdb, peer_id) {
-                            proj_peer.caps.retain(|c| !revoke.contains(c.as_str()));
-                            if let Ok(proj_caps_json) = serde_json::to_string(&proj_peer.caps) {
-                                let _ = pdb.write(|tx| {
-                                    tx.execute(
-                                        "UPDATE peers SET caps_json = ?1 WHERE peer_id = ?2",
-                                        params![proj_caps_json, peer_id],
-                                    )?;
-                                    Ok(())
-                                });
-                            }
-                        }
-                    }
-                }
+    let revoke: BTreeSet<&str> = caps_to_remove.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let should_remove = |c: &str| {
+        revoke.contains(c)
+            || c.strip_prefix("layer:").and_then(|rest| rest.rsplit_once('/')).is_some_and(|(_, lname)| revoke.contains(format!("layer:{lname}").as_str()))
+    };
+    peer.caps.retain(|c| !should_remove(c));
+    update_peer_caps_in_db(db, peer_id, &peer.caps)?;
+    if db.path().file_name() == Some(OsStr::new("peers.sqlite"))
+        && let Some(home) = db.path().parent()
+    {
+        for_each_project_db(home, |_, pdb| {
+            if let Some(mut proj_peer) = get_peer(&pdb, peer_id)? {
+                proj_peer.caps.retain(|c| !should_remove(c));
+                update_peer_caps_in_db(&pdb, peer_id, &proj_peer.caps)?;
             }
-        }
+            Ok(())
+        })?;
     }
-
     Ok(peer.caps)
 }
 
@@ -273,136 +256,72 @@ pub struct LayerKeyRotationReport {
     pub revoked_peers: Vec<String>,
 }
 
-/// Rotate the active 32-byte symmetric key for a private layer.
+/// Load authoritative trusted peers: `<home>/peers.sqlite` is the sole authority whenever it
+/// exists (preventing stale project DB backups from resurrecting revoked peers); falls back to
+/// `repo.db` only when no home registry exists.
+pub fn load_merged_peers(repo: &Repo) -> std::collections::BTreeMap<String, PeerRecord> {
+    let mut map = std::collections::BTreeMap::new();
+    if repo.home.join("peers.sqlite").is_file() {
+        if let Ok(hdb) = open_home_peers_db(&repo.home) && let Ok(ps) = list_peers(&hdb) {
+            for p in ps { map.insert(p.peer_id.clone(), p); }
+        }
+        return map;
+    }
+    if let Ok(ps) = list_peers(&repo.db) {
+        for p in ps { map.insert(p.peer_id.clone(), p); }
+    }
+    map
+}
+
+/// Rotate the active 32-byte symmetric key for an encrypted layer.
 ///
-/// 1. Verifies `layer_name` is a private layer and the local peer holds its current key.
-/// 2. Archives the previous base64 key in append-only `<project>/keys/<layer>.history.json`.
-/// 3. Generates a brand-new random 32-byte `LayerKey`, wraps it for the local peer plus all
-///    remaining peers in `<home>/peers.sqlite` that still hold `layer:<layer_name>`, and
-///    updates `layers.key_id` and `layers.wrapped_keys_json` in `repo.db`.
-pub fn rotate_private_layer_key(
-    repo: &Repo,
-    layer_name: &str,
-) -> Result<LayerKeyRotationReport> {
+/// Wraps the new key strictly for the local peer plus registered peers holding effective
+/// authorization (`has_layer_cap`). Any prior wrapped-key holder lacking authorization is
+/// excluded and listed in `revoked_peers`.
+pub fn rotate_private_layer_key(repo: &Repo, layer_name: &str) -> Result<LayerKeyRotationReport> {
     let layer_name = layer_name.trim();
-    if layer_name.is_empty()
-        || layer_name == "main"
-        || layer_name.contains('/')
-        || layer_name.contains('\\')
-        || layer_name.contains("..")
-    {
+    if layer_name.is_empty() || layer_name == "main" || layer_name.contains('/') || layer_name.contains('\\') || layer_name.contains("..") {
         bail!("invalid private layer name '{layer_name}'");
     }
-
     let layers = repo.list_layers()?;
-    let layer_rec = layers
-        .iter()
-        .find(|l| l.name == layer_name)
+    let layer_rec = layers.iter().find(|l| l.name == layer_name)
         .ok_or_else(|| anyhow!("private layer '{layer_name}' not found"))?;
-    if !layer_rec.visibility.is_encrypted() {
-        bail!("layer '{layer_name}' is not an encrypted layer");
-    }
-
+    if !layer_rec.visibility.is_encrypted() { bail!("layer '{layer_name}' is not an encrypted layer"); }
     let current_keys = repo.layer_keys()?;
-    let old_key = current_keys.get(layer_name).ok_or_else(|| {
-        anyhow!("local peer does not hold active key for private layer '{layer_name}'")
-    })?;
-    let old_key_id = old_key.key_id();
-    let old_key_b64 = old_key.to_base64();
-
-    let new_key = LayerKey::generate();
+    let old_key = current_keys.get(layer_name)
+        .ok_or_else(|| anyhow!("local peer does not hold active key for private layer '{layer_name}'"))?;
+    let (old_key_id, new_key) = (old_key.key_id(), LayerKey::generate());
     let new_key_id = new_key.key_id();
-    let local_peer_id = repo.global_cfg.peer.id.clone();
-    let my_box_pub = repo.global_cfg.peer.box_public_bytes()?;
-    let mut new_wrapped_keys = vec![wrap_layer_key(
-        &new_key,
-        layer_name,
-        &local_peer_id,
-        &my_box_pub,
-    )?];
-
-    // Inspect `<home>/peers.sqlite` for remaining peers that still hold `layer:<layer_name>`.
-    let mut authorized_set: BTreeSet<String> = BTreeSet::new();
-    let home_peers_path = repo.home.join("peers.sqlite");
-    if home_peers_path.is_file() {
-        let home_db = open_home_peers_db(&repo.home)?;
-        for peer in list_peers(&home_db)? {
-            if peer.peer_id == local_peer_id {
-                continue;
-            }
-            if has_layer_cap(&peer, layer_name) {
-                let peer_box_pub = decode_box_public(&peer.pub_box)?;
-                new_wrapped_keys.push(wrap_layer_key(
-                    &new_key,
-                    layer_name,
-                    &peer.peer_id,
-                    &peer_box_pub,
-                )?);
-                authorized_set.insert(peer.peer_id);
-            }
-        }
-    }
-
-    // Any peer that previously held a wrapped key and is no longer authorized lost access.
-    let mut revoked_set: BTreeSet<String> = BTreeSet::new();
-    for wk in &layer_rec.wrapped_keys {
-        if wk.peer_id != local_peer_id && !authorized_set.contains(&wk.peer_id) {
-            revoked_set.insert(wk.peer_id.clone());
-        }
-    }
-
-    // Archive the previous key under `<project>/keys/<layer>.history.json` (append-only)
-    // BEFORE overwriting the active key in `meta.sqlite`.
-    let keys_dir = repo.project_dir.join("keys");
-    fs::create_dir_all(&keys_dir)?;
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(&keys_dir, fs::Permissions::from_mode(0o700));
-    }
-    let history_path = keys_dir.join(format!("{layer_name}.history.json"));
-    let mut history: Vec<String> = if history_path.is_file() {
-        let raw = fs::read_to_string(&history_path)?;
-        serde_json::from_str(&raw).map_err(|e| {
-            anyhow!(
-                "corrupt key history file '{}': {e}",
-                history_path.display()
-            )
-        })?
-    } else {
-        Vec::new()
+    let next_epoch = layer_rec.wrapped_keys.iter()
+        .filter(|w| w.signer_peer_id.is_some() && w.signature_b64.is_some())
+        .map(|w| w.key_epoch).max().unwrap_or(0).saturating_add(1);
+    let (local_peer_id, my_box_pub) = (repo.global_cfg.peer.id.clone(), repo.global_cfg.peer.box_public_bytes()?);
+    let sign_wk = |mut wk: layr_objects::WrappedLayerKey| -> Result<layr_objects::WrappedLayerKey> {
+        wk.key_epoch = next_epoch;
+        repo.sign_layer_wrap(&mut wk, layer_name, &new_key_id, &layer_rec.paths)?;
+        Ok(wk)
     };
-    history.push(old_key_b64);
-    let history_bytes = serde_json::to_vec_pretty(&history)?;
-    let tmp_path = keys_dir.join(format!(
-        ".{layer_name}.history.tmp.{}.{}",
-        std::process::id(),
-        rand::random::<u32>()
-    ));
-    fs::write(&tmp_path, &history_bytes)?;
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    let mut new_wrapped_keys = vec![sign_wk(wrap_layer_key(&new_key, layer_name, &local_peer_id, &my_box_pub)?)?];
+    let mut authorized_set: BTreeSet<String> = BTreeSet::new();
+    for peer in load_merged_peers(repo).into_values() {
+        if peer.peer_id != local_peer_id && has_layer_cap_for_project(&peer, &repo.project, layer_name) {
+            let peer_box_pub = decode_box_public(&peer.pub_box)?;
+            new_wrapped_keys.push(sign_wk(wrap_layer_key(&new_key, layer_name, &peer.peer_id, &peer_box_pub)?)?);
+            authorized_set.insert(peer.peer_id);
+        }
     }
-    fs::rename(&tmp_path, &history_path)?;
-
-    // Persist the rotated key into the active layer keystore (`layers` table in `meta.sqlite`).
+    let revoked_peers: Vec<String> = layer_rec.wrapped_keys.iter()
+        .filter(|wk| wk.peer_id != local_peer_id && !authorized_set.contains(&wk.peer_id))
+        .map(|wk| wk.peer_id.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+    let (history_path, archived_key_count) = repo.archive_layer_key(layer_name, old_key)?;
     let wrapped_json = serde_json::to_string(&new_wrapped_keys)?;
     repo.db.write(|tx| {
-        tx.execute(
-            "UPDATE layers SET key_id = ?1, wrapped_keys_json = ?2 WHERE name = ?3",
-            params![new_key_id, wrapped_json, layer_name],
-        )?;
+        tx.execute("UPDATE layers SET key_id = ?1, wrapped_keys_json = ?2 WHERE name = ?3", params![new_key_id, wrapped_json, layer_name])?;
         Ok(())
     })?;
-
     Ok(LayerKeyRotationReport {
-        layer: layer_name.to_string(),
-        old_key_id,
-        new_key_id,
-        history_path,
-        archived_key_count: history.len(),
-        authorized_peers: authorized_set.into_iter().collect(),
-        revoked_peers: revoked_set.into_iter().collect(),
+        layer: layer_name.to_string(), old_key_id, new_key_id, history_path, archived_key_count,
+        authorized_peers: authorized_set.into_iter().collect(), revoked_peers,
     })
 }
 
@@ -415,13 +334,13 @@ pub fn has_cap(peer: &PeerRecord, required: &str) -> bool {
 /// Public layer `"main"` requires `"read"` (or `"write"`/`"admin"`); private layers require
 /// `"layer:<name>"` (or `"layer:*"` or `"admin"`).
 pub fn has_layer_cap(peer: &PeerRecord, layer_name: &str) -> bool {
-    if layer_name == "main" {
-        return true;
-    }
+    if layer_name == layr_core::MAIN_LAYER { return true; }
     let explicit = format!("layer:{layer_name}");
-    peer.caps
-        .iter()
-        .any(|c| c == "admin" || c == "layer:*" || c == &explicit)
+    peer.caps.iter().any(|c| c == "admin" || c == "layer:*" || c == &explicit)
+}
+
+pub fn has_layer_cap_for_project(peer: &PeerRecord, project: &str, layer_name: &str) -> bool {
+    has_layer_cap(peer, layer_name) || peer.caps.iter().any(|c| c == &format!("layer:{project}/{layer_name}"))
 }
 
 /// Open the home-wide peer registry (`~/.layr/peers.sqlite`) used alongside per-project
@@ -448,13 +367,7 @@ pub fn register_peer_in_home(
             }
         }
         None => {
-            for proj in Repo::list_projects(home).unwrap_or_default() {
-                let db_path = home.join("projects").join(&proj).join("meta.sqlite");
-                if db_path.is_file() {
-                    let pdb = ProjectDb::open(&db_path)?;
-                    let _ = register_peer(&pdb, peer);
-                }
-            }
+            let _ = for_each_project_db(home, |_, pdb| { let _ = register_peer(&pdb, peer); Ok(()) });
         }
     }
     Ok(())
@@ -465,79 +378,38 @@ pub fn register_peer_in_home(
 /// 2. Target project's `meta.sqlite` (when `project_opt` is provided)
 /// 3. Home-wide `peers.sqlite`
 /// 4. Any existing project's `meta.sqlite` (merging caps if found in multiple places)
-pub fn find_peer_in_home(
-    home: &Path,
-    project_opt: Option<&str>,
-    peer_id: &str,
-) -> Result<Option<PeerRecord>> {
-    if let Ok(cfg) = GlobalConfig::load_or_init(home) {
-        if cfg.peer.id == peer_id {
-            return Ok(Some(PeerRecord {
-                peer_id: cfg.peer.id,
-                name: cfg.peer.name,
-                pub_sign: cfg.peer.sign_public_b64,
-                pub_box: cfg.peer.box_public_b64,
-                caps: vec![
-                    "read".to_string(),
-                    "write".to_string(),
-                    "admin".to_string(),
-                    "run".to_string(),
-                ],
-                added_at: 0,
-            }));
-        }
+pub fn find_peer_in_home(home: &Path, project_opt: Option<&str>, peer_id: &str) -> Result<Option<PeerRecord>> {
+    if let Ok(cfg) = GlobalConfig::load_or_init(home) && cfg.peer.id == peer_id {
+        return Ok(Some(PeerRecord {
+            peer_id: cfg.peer.id, name: cfg.peer.name, pub_sign: cfg.peer.sign_public_b64, pub_box: cfg.peer.box_public_b64,
+            caps: vec!["read".into(), "write".into(), "admin".into(), "run".into()], added_at: 0,
+        }));
     }
-
-    fn merge_peer(found: &mut Option<PeerRecord>, rec: PeerRecord) {
-        match found {
-            None => *found = Some(rec),
-            Some(existing) => {
-                let mut set: BTreeSet<String> = existing.caps.iter().cloned().collect();
-                for c in rec.caps {
-                    set.insert(c);
-                }
-                existing.caps = set.into_iter().collect();
-            }
-        }
-    }
-
-    let mut found: Option<PeerRecord> = None;
-
-    if let Some(proj) = project_opt {
-        let db_path = home.join("projects").join(proj).join("meta.sqlite");
-        if db_path.is_file() {
-            if let Ok(pdb) = ProjectDb::open(&db_path) {
-                if let Ok(Some(p)) = get_peer(&pdb, peer_id) {
-                    merge_peer(&mut found, p);
-                }
-            }
-        }
-    }
-
     let home_db_path = home.join("peers.sqlite");
     if home_db_path.is_file() {
-        if let Ok(hdb) = ProjectDb::open(&home_db_path) {
-            if let Ok(Some(p)) = get_peer(&hdb, peer_id) {
-                merge_peer(&mut found, p);
+        return get_peer(&ProjectDb::open(&home_db_path)?, peer_id);
+    }
+    fn merge(found: &mut Option<PeerRecord>, rec: PeerRecord) {
+        match found {
+            None => *found = Some(rec),
+            Some(ex) => {
+                let mut set: BTreeSet<String> = ex.caps.iter().cloned().collect();
+                set.extend(rec.caps);
+                ex.caps = set.into_iter().collect();
             }
         }
     }
-
-    // If still not found (e.g. peer was registered directly in a project DB and is hitting
-    // a global `/v2/objects/*` endpoint), scan existing project DBs.
+    let mut found: Option<PeerRecord> = None;
+    if let Some(proj) = project_opt {
+        let db_path = home.join("projects").join(proj).join("meta.sqlite");
+        if db_path.is_file() && let Ok(pdb) = ProjectDb::open_existing(&db_path) && let Ok(Some(p)) = get_peer(&pdb, peer_id) { merge(&mut found, p); }
+    }
     if found.is_none() {
         for proj in Repo::list_projects(home).unwrap_or_default() {
             let db_path = home.join("projects").join(&proj).join("meta.sqlite");
-            if db_path.is_file() {
-                if let Ok(pdb) = ProjectDb::open(&db_path) {
-                    if let Ok(Some(p)) = get_peer(&pdb, peer_id) {
-                        merge_peer(&mut found, p);
-                    }
-                }
-            }
+            if db_path.is_file() && let Ok(pdb) = ProjectDb::open_existing(&db_path) && let Ok(Some(p)) = get_peer(&pdb, peer_id) { merge(&mut found, p); }
         }
     }
-
     Ok(found)
 }
 

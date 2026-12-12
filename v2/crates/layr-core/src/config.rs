@@ -127,8 +127,11 @@ pub struct LayerDecl {
     #[serde(default)]
     pub visibility: String,
     /// Glob patterns owned by this layer (e.g. `["internal/**"]` or `[".env*", "secrets/**"]`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
+    /// True when the `paths` key was explicitly written in TOML (distinguishes omitted `paths` from `paths = []`).
+    #[serde(skip)]
+    pub paths_set: bool,
     /// Dedicated Git remote URL for `visibility = "git"` layers (ADR-0009).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
@@ -157,8 +160,9 @@ fn default_adapter() -> String {
     "none".to_string()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckDecl {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
     #[serde(default)]
     pub save_caches: bool,
@@ -313,14 +317,11 @@ impl GlobalConfig {
 }
 
 impl RepoConfig {
-    pub fn load(line_root: &Path) -> Result<Self> {
-        let path = line_root.join("layr.toml");
-        if !path.is_file() {
-            return Ok(Self::default());
-        }
-        let text = fs::read_to_string(&path)?;
-        let mut cfg: Self = toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    pub fn parse(text: &str) -> Result<Self> {
+        let raw_tbl: toml::Table = toml::from_str(text)?;
+        let mut cfg: Self = toml::from_str(text)?;
         for (name, decl) in &mut cfg.layers {
+            decl.paths_set = raw_tbl.get("layers").and_then(|v| v.get(name)).and_then(|v| v.as_table()).is_some_and(|t| t.contains_key("paths"));
             if decl.visibility.trim().is_empty() {
                 decl.visibility = if name == "main" {
                     "public".to_string()
@@ -343,6 +344,15 @@ impl RepoConfig {
             }
         }
         Ok(cfg)
+    }
+
+    pub fn load(line_root: &Path) -> Result<Self> {
+        let path = line_root.join("layr.toml");
+        if !path.is_file() {
+            return Ok(Self::default());
+        }
+        let text = fs::read_to_string(&path)?;
+        Self::parse(&text).with_context(|| format!("parse {}", path.display()))
     }
 
     pub fn save(&self, line_root: &Path) -> Result<()> {

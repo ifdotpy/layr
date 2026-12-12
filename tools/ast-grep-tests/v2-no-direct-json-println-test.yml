@@ -1,0 +1,7 @@
+id: v2-no-direct-json-println
+valid:
+  - |
+    fn emit(ctx: &CliCtx, rep: &Rep) -> Result<()> { ctx.emit_json(rep) }
+invalid:
+  - |
+    fn emit(rep: &Rep) -> Result<()> { println!("{}", serde_json::to_string(rep)?); Ok(()) }

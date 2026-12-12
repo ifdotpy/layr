@@ -1,0 +1,9 @@
+id: v2-no-mcp-self-exec
+valid:
+  - |
+    fn dispatch() { let _ = crate::cmd_vcs::execute_land(); }
+invalid:
+  - |
+    fn dispatch(exe: &str) { let _ = std::process::Command::new(exe); }
+  - |
+    fn dispatch(exe: &str) { let _ = Command::new(exe); }

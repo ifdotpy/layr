@@ -88,6 +88,10 @@ pub struct SwitchBaseRequest {
     pub line_name: String,
     pub baseline_mtime: i64,
     pub layer_heads: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub reset_upper: bool,
+    #[serde(default)]
+    pub clear_paths: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -98,6 +102,16 @@ pub struct HostHealthResponse {
     pub mounted_lines: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync: Option<crate::sync_loop::SyncStatusSnapshot>,
+    #[serde(default)]
+    pub partial_switch_base: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchBaseStatus {
+    Switched,
+    NotMounted,
+    UnsupportedHost,
+    Failed,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -109,6 +123,8 @@ pub struct CheckpointResponse {
 pub struct FsMonitorResponse {
     pub token: String,
     pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_paths: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -135,7 +151,7 @@ pub fn resolve_layer_specs(
     layer_heads: &BTreeMap<String, String>,
 ) -> Result<Vec<LayerSpec>> {
     let repo = Repo::open(home, project)?;
-    let keys = repo.layer_keys().unwrap_or_default();
+    let keys = repo.all_layer_keys().unwrap_or_default();
     let mut specs = Vec::new();
 
     // 1. Canonical Git `main` layer
@@ -162,7 +178,9 @@ pub fn resolve_layer_specs(
             specs.push(LayerSpec::git(layer.name.clone(), tree_oid, commit.timestamp));
         } else {
             let tree_id = ObjectId::from_hex(&commit.tree_id)?;
-            if let Some(key) = keys.get(&layer.name) {
+            if let Some(ks) = keys.get(&layer.name)
+                && let Some(key) = ks.iter().find(|k| repo.pool.get_private_object(k, &layer.name, "tree", &tree_id).is_ok()).or_else(|| ks.first())
+            {
                 specs.push(LayerSpec::encrypted(layer.name.clone(), tree_id, key.clone()));
             } else {
                 specs.push(LayerSpec::layr(layer.name.clone(), tree_id));
@@ -274,166 +292,116 @@ async fn handle_control_req(
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
     };
 
+    let ok_json = || json_resp(StatusCode::OK, &serde_json::json!({ "ok": true }));
+    let blocking_ok = |res: Result<Result<()>, tokio::task::JoinError>| match res {
+        Ok(Ok(())) => ok_json(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
     match (method, path.as_str()) {
-        (Method::GET, "/_host/health") => {
-            let resp = HostHealthResponse {
-                pid: std::process::id(),
-                vfs_backend: state.vfs_backend.clone(),
-                uring_available: fuse_uring_available(),
-                mounted_lines: state.hub.list_mounted(),
-                sync: Some(state.sync.snapshot()),
-            };
-            json_resp(StatusCode::OK, &resp)
-        }
-        (Method::POST, "/_host/mount") => {
-            let r: MountLineRequest = match serde_json::from_slice(&body_bytes) {
-                Ok(v) => v,
-                Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
-            };
-            let res = tokio::task::spawn_blocking(move || mount_line_blocking(&state, r)).await;
-            match res {
-                Ok(Ok(())) => json_resp(StatusCode::OK, &serde_json::json!({ "ok": true })),
-                Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-                Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        (Method::GET, "/_host/health") => json_resp(
+            StatusCode::OK,
+            &HostHealthResponse {
+                pid: std::process::id(), vfs_backend: state.vfs_backend.clone(),
+                uring_available: fuse_uring_available(), mounted_lines: state.hub.list_mounted(),
+                sync: Some(state.sync.snapshot()), partial_switch_base: true,
+            },
+        ),
+        (Method::POST, "/_host/mount") => match serde_json::from_slice::<MountLineRequest>(&body_bytes) {
+            Ok(r) => blocking_ok(tokio::task::spawn_blocking(move || mount_line_blocking(&state, r)).await),
+            Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+        },
+        (Method::POST, "/_host/unmount") => match serde_json::from_slice::<UnmountLineRequest>(&body_bytes) {
+            Ok(r) => {
+                let key = hub_key(&r.project, &r.line_name);
+                blocking_ok(tokio::task::spawn_blocking(move || state.hub.unmount_line(&key)).await)
             }
-        }
-        (Method::POST, "/_host/unmount") => {
-            let r: UnmountLineRequest = match serde_json::from_slice(&body_bytes) {
-                Ok(v) => v,
-                Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
-            };
-            let key = hub_key(&r.project, &r.line_name);
-            let res = tokio::task::spawn_blocking(move || state.hub.unmount_line(&key)).await;
-            match res {
-                Ok(Ok(())) => json_resp(StatusCode::OK, &serde_json::json!({ "ok": true })),
-                Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-                Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-            }
-        }
-        (Method::POST, "/_host/checkpoint") => {
-            let r: CheckpointRequest = match serde_json::from_slice(&body_bytes) {
-                Ok(v) => v,
-                Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
-            };
-            let key = hub_key(&r.project, &r.line_name);
-            let Some(vfs) = state.hub.get_line(&key) else {
-                return err_resp(StatusCode::NOT_FOUND, format!("line '{key}' not mounted"));
-            };
-            match vfs.checkpoint(&r.label) {
-                Ok(epoch) => json_resp(StatusCode::OK, &CheckpointResponse { epoch }),
-                Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-            }
-        }
-        (Method::POST, "/_host/rollback") => {
-            let r: RollbackRequest = match serde_json::from_slice(&body_bytes) {
-                Ok(v) => v,
-                Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
-            };
-            let key = hub_key(&r.project, &r.line_name);
-            let Some(vfs) = state.hub.get_line(&key) else {
-                return err_resp(StatusCode::NOT_FOUND, format!("line '{key}' not mounted"));
-            };
-            let target = match r.epoch {
-                Some(ep) => ep,
-                None => {
-                    let eps = vfs.epochs();
-                    if let Some(last) = eps.iter().rev().find(|e| e.frozen) {
-                        last.epoch_id
-                    } else {
-                        return err_resp(StatusCode::BAD_REQUEST, "no checkpoints saved on live mount");
-                    }
+            Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+        },
+        (Method::POST, "/_host/checkpoint") => match serde_json::from_slice::<CheckpointRequest>(&body_bytes) {
+            Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+            Ok(r) => {
+                let key = hub_key(&r.project, &r.line_name);
+                match state.hub.get_line(&key) {
+                    None => err_resp(StatusCode::NOT_FOUND, format!("line '{key}' not mounted")),
+                    Some(vfs) => match vfs.checkpoint(&r.label) {
+                        Ok(epoch) => json_resp(StatusCode::OK, &CheckpointResponse { epoch }),
+                        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+                    },
                 }
-            };
-            match state.hub.rollback_line(&key, target) {
-                Ok(_invalidated) => json_resp(StatusCode::OK, &CheckpointResponse { epoch: target }),
-                Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
             }
-        }
-        (Method::POST, "/_host/fork") => {
-            let r: ForkLineRequest = match serde_json::from_slice(&body_bytes) {
-                Ok(v) => v,
-                Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
-            };
-            let res = tokio::task::spawn_blocking(move || fork_line_blocking(&state, r)).await;
-            match res {
-                Ok(Ok(())) => json_resp(StatusCode::OK, &serde_json::json!({ "ok": true })),
-                Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-                Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        },
+        (Method::POST, "/_host/rollback") => match serde_json::from_slice::<RollbackRequest>(&body_bytes) {
+            Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+            Ok(r) => {
+                let key = hub_key(&r.project, &r.line_name);
+                let Some(vfs) = state.hub.get_line(&key) else {
+                    return err_resp(StatusCode::NOT_FOUND, format!("line '{key}' not mounted"));
+                };
+                let Some(target) = r.epoch.or_else(|| vfs.epochs().iter().rev().find(|e| e.frozen).map(|e| e.epoch_id)) else {
+                    return err_resp(StatusCode::BAD_REQUEST, "no checkpoints saved on live mount");
+                };
+                match state.hub.rollback_line(&key, target) {
+                    Ok(_) => json_resp(StatusCode::OK, &CheckpointResponse { epoch: target }),
+                    Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+                }
             }
-        }
-        (Method::POST, "/_host/switch-base") => {
-            let r: SwitchBaseRequest = match serde_json::from_slice(&body_bytes) {
-                Ok(v) => v,
-                Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
-            };
-            let key = hub_key(&r.project, &r.line_name);
-            let Some(vfs) = state.hub.get_line(&key) else {
-                return err_resp(StatusCode::NOT_FOUND, format!("line '{key}' not mounted"));
-            };
-            let specs = match resolve_layer_specs(&state.home, &r.project, &r.layer_heads) {
-                Ok(s) => s,
-                Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-            };
-            let _ = vfs;
-            match state
-                .hub
-                .switch_base_line(&key, specs, Some(r.baseline_mtime), true)
-            {
-                Ok(_invalidated) => json_resp(StatusCode::OK, &serde_json::json!({ "ok": true })),
-                Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        },
+        (Method::POST, "/_host/fork") => match serde_json::from_slice::<ForkLineRequest>(&body_bytes) {
+            Ok(r) => blocking_ok(tokio::task::spawn_blocking(move || fork_line_blocking(&state, r)).await),
+            Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+        },
+        (Method::POST, "/_host/switch-base") => match serde_json::from_slice::<SwitchBaseRequest>(&body_bytes) {
+            Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+            Ok(r) => {
+                let key = hub_key(&r.project, &r.line_name);
+                if state.hub.get_line(&key).is_none() {
+                    return err_resp(StatusCode::NOT_FOUND, format!("line '{key}' not mounted"));
+                }
+                match resolve_layer_specs(&state.home, &r.project, &r.layer_heads)
+                    .and_then(|specs| state.hub.switch_base_line(&key, specs, Some(r.baseline_mtime), r.reset_upper, &r.clear_paths).map_err(Into::into))
+                {
+                    Ok(_) => ok_json(),
+                    Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+                }
             }
-        }
+        },
         (Method::GET, "/_host/overlaps") => {
             let params = parse_query(&query);
-            let project = params.get("project").cloned().unwrap_or_default();
-            let line = params.get("line").cloned().unwrap_or_default();
-            let key = hub_key(&project, &line);
-            let raw = state.hub.overlaps_for(&key);
+            let (project, line) = (params.get("project").cloned().unwrap_or_default(), params.get("line").cloned().unwrap_or_default());
             let mut overlaps: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let prefix = format!("{project}/");
-            for (sibling, paths) in raw {
+            for (sibling, paths) in state.hub.overlaps_for(&hub_key(&project, &line)) {
                 let short_sib = sibling.strip_prefix(&prefix).unwrap_or(&sibling).to_string();
-                for p in paths {
-                    overlaps.entry(p).or_default().push(short_sib.clone());
-                }
+                for p in paths { overlaps.entry(p).or_default().push(short_sib.clone()); }
             }
             json_resp(StatusCode::OK, &OverlapsResponse { overlaps })
         }
         (Method::GET, "/_host/who-else") => {
             let params = parse_query(&query);
             let project = params.get("project").cloned().unwrap_or_default();
-            let rel_path = percent_decode(params.get("path").map(String::as_str).unwrap_or(""));
+            let rel_path = params.get("path").cloned().unwrap_or_default();
             let prefix = format!("{project}/");
-            let covered_lines: Vec<String> = state
-                .hub
-                .list_mounted()
-                .into_iter()
-                .filter_map(|k| k.strip_prefix(&prefix).map(ToOwned::to_owned))
-                .collect();
-            let dirty_lines: Vec<String> = state
-                .hub
-                .overlap_registry()
-                .lines_for_path(&rel_path, None)
-                .into_iter()
-                .filter_map(|k| k.strip_prefix(&prefix).map(ToOwned::to_owned))
-                .collect();
-            json_resp(
-                StatusCode::OK,
-                &WhoElseHostResponse {
-                    covered_lines,
-                    dirty_lines,
-                },
-            )
+            let strip = |it: Vec<String>| -> Vec<String> {
+                it.into_iter().filter_map(|k| k.strip_prefix(&prefix).map(ToOwned::to_owned)).collect()
+            };
+            json_resp(StatusCode::OK, &WhoElseHostResponse {
+                covered_lines: strip(state.hub.list_mounted()),
+                dirty_lines: strip(state.hub.overlap_registry().lines_for_path(&rel_path, None)),
+            })
         }
         (Method::GET, "/_host/fsmonitor") => {
             let params = parse_query(&query);
-            let project = params.get("project").cloned().unwrap_or_default();
-            let line = params.get("line").cloned().unwrap_or_default();
-            let token = params.get("token").cloned().unwrap_or_else(|| "0".into());
-            let key = hub_key(&project, &line);
-            match state.hub.fsmonitor_query_v2(&key, &token) {
+            let key = hub_key(
+                params.get("project").map(String::as_str).unwrap_or(""),
+                params.get("line").map(String::as_str).unwrap_or(""),
+            );
+            let token = params.get("token").map(String::as_str).unwrap_or("0");
+            match state.hub.fsmonitor_query_v2(&key, token) {
                 Ok((new_tok, paths)) => {
-                    json_resp(StatusCode::OK, &FsMonitorResponse { token: new_tok, paths })
+                    let dirty_paths = state.hub.get_line(&key).map(|v| v.dirty_paths().into_iter().collect());
+                    json_resp(StatusCode::OK, &FsMonitorResponse { token: new_tok, paths, dirty_paths })
                 }
                 Err(e) => err_resp(StatusCode::NOT_FOUND, e),
             }
@@ -446,7 +414,7 @@ fn parse_query(q: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for pair in q.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
-            map.insert(k.to_string(), v.to_string());
+            map.insert(percent_decode(k), percent_decode(v));
         }
     }
     map
@@ -486,8 +454,11 @@ fn percent_decode(s: &str) -> String {
 
 fn mount_line_blocking(state: &VfsHostState, req: MountLineRequest) -> Result<()> {
     let key = hub_key(&req.project, &req.line_name);
-    if state.hub.get_line(&key).is_some() {
-        return Ok(());
+    if let Some(existing) = state.hub.get_line(&key) {
+        if existing.state_dir() == Path::new(&req.state_dir) {
+            return Ok(());
+        }
+        bail!("line '{key}' is already mounted at a different state directory");
     }
 
     let pool = ObjectPool::open(state.home.join("objects"))?;
@@ -580,9 +551,75 @@ fn fskit_sock_path(home: &Path, project: &str) -> PathBuf {
     home.join("projects").join(project).join("layrfs2.sock")
 }
 
+#[cfg(unix)]
+pub fn fskit_control_exists(sock: &Path) -> bool {
+    sock.exists() || sock.with_extension("ctl").exists()
+}
+
+pub fn has_live_vfs_control(home: &Path, project: &str) -> bool {
+    #[cfg(unix)]
+    if fskit_control_exists(&fskit_sock_path(home, project)) {
+        return true;
+    }
+    load_host_state(home).is_some_and(|st| st.vfs_backend.starts_with("linux-fuse3"))
+}
+
 /// Send an HTTP/1.1 JSON request over a local Unix domain socket (`layrfs2.sock`) or
 /// App-Sandbox loopback descriptor (`layrfs2.ctl`, mode `0600` bearer token) to control
 /// live macOS FSKit `LayrFS2Volume` instances without remounting!
+#[cfg(unix)]
+fn unix_http_raw(sock: &Path, method: &str, path_and_query: &str, payload: &[u8]) -> Option<(u16, Vec<u8>)> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::os::unix::net::UnixStream;
+    let exchange = |mut s: Box<dyn ReadWrite>, auth: Option<&str>| -> Option<Vec<u8>> {
+        let auth_hdr = auth.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+        let head = format!(
+            "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        s.write_all(head.as_bytes()).ok()?;
+        if !payload.is_empty() { s.write_all(payload).ok()?; }
+        s.flush().ok()?;
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).ok()?;
+        Some(out)
+    };
+    trait ReadWrite: Read + Write {}
+    impl<T: Read + Write> ReadWrite for T {}
+    let to = Some(std::time::Duration::from_secs(5));
+    let resp_bytes = if sock.exists() {
+        let s = UnixStream::connect(sock).ok()?;
+        let _ = (s.set_read_timeout(to), s.set_write_timeout(to));
+        exchange(Box::new(s), None)?
+    } else {
+        let info: serde_json::Value = serde_json::from_slice(&fs::read(sock.with_extension("ctl")).ok()?).ok()?;
+        let s = TcpStream::connect(info.get("addr")?.as_str()?).ok()?;
+        let _ = (s.set_read_timeout(to), s.set_write_timeout(to));
+        exchange(Box::new(s), info.get("token")?.as_str())?
+    };
+    let pos = resp_bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&resp_bytes[..pos]);
+    let status_code: u16 = head.lines().next()?.split_whitespace().nth(1)?.parse().ok()?;
+    let expected_len: usize = head.lines().skip(1).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+    })?;
+    let body = &resp_bytes[pos + 4..];
+    if body.len() != expected_len { return None; }
+    Some((status_code, body.to_vec()))
+}
+
+#[cfg(unix)]
+fn unix_http_status_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
+    sock: &Path, method: &str, path_and_query: &str, body: Option<&Req>,
+) -> Option<(u16, Option<Resp>)> {
+    let payload = match body { Some(b) => serde_json::to_vec(b).ok()?, None => Vec::new() };
+    let (status_code, raw_body) = unix_http_raw(sock, method, path_and_query, &payload)?;
+    let parsed = (200..300).contains(&status_code).then(|| serde_json::from_slice(&raw_body).ok()).flatten();
+    Some((status_code, parsed))
+}
+
 #[cfg(unix)]
 fn unix_http_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     sock: &Path,
@@ -590,66 +627,14 @@ fn unix_http_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     path_and_query: &str,
     body: Option<&Req>,
 ) -> Option<Resp> {
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
-    use std::os::unix::net::UnixStream;
-    let payload = match body {
-        Some(b) => serde_json::to_vec(b).ok()?,
-        None => Vec::new(),
-    };
-    let resp_bytes = if sock.exists() {
-        let mut stream = UnixStream::connect(sock).ok()?;
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
-        let req_head = format!(
-            "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            payload.len()
-        );
-        stream.write_all(req_head.as_bytes()).ok()?;
-        if !payload.is_empty() {
-            stream.write_all(&payload).ok()?;
-        }
-        stream.flush().ok()?;
-        let mut out = Vec::new();
-        stream.read_to_end(&mut out).ok()?;
-        out
-    } else {
-        let ctl_path = sock.with_extension("ctl");
-        let raw = fs::read(&ctl_path).ok()?;
-        let info: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-        let addr = info.get("addr")?.as_str()?;
-        let token = info.get("token")?.as_str()?;
-        let mut stream = TcpStream::connect(addr).ok()?;
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
-        let req_head = format!(
-            "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            payload.len()
-        );
-        stream.write_all(req_head.as_bytes()).ok()?;
-        if !payload.is_empty() {
-            stream.write_all(&payload).ok()?;
-        }
-        stream.flush().ok()?;
-        let mut out = Vec::new();
-        stream.read_to_end(&mut out).ok()?;
-        out
-    };
-    let resp_str = String::from_utf8_lossy(&resp_bytes);
-    let (head, body_str) = resp_str.split_once("\r\n\r\n")?;
-    let status_line = head.lines().next()?;
-    let status_code: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
-    if !(200..300).contains(&status_code) {
-        return None;
-    }
-    serde_json::from_str(body_str.trim()).ok()
+    unix_http_status_json(sock, method, path_and_query, body).and_then(|(_, v)| v)
 }
 
 pub fn host_try_mount_line(home: &Path, req: &MountLineRequest) -> Result<bool> {
     #[cfg(unix)]
     {
         let sock = fskit_sock_path(home, &req.project);
-        if sock.exists() {
+        if fskit_control_exists(&sock) {
             let layers_json = build_fskit_layers_json(home, &req.project, &req.layer_heads)?;
             let body = serde_json::json!({
                 "line_name": req.line_name,
@@ -657,6 +642,7 @@ pub fn host_try_mount_line(home: &Path, req: &MountLineRequest) -> Result<bool> 
                 "layers_json": layers_json,
                 "baseline_mtime": req.baseline_mtime,
                 "managed_links": req.managed_links,
+                "write_policy": req.write_policy,
             });
             if unix_http_json::<_, serde_json::Value>(&sock, "POST", "/_host/add-line", Some(&body))
                 .is_some()
@@ -689,7 +675,7 @@ pub fn host_try_unmount_line(home: &Path, project: &str, line_name: &str) -> Res
     #[cfg(unix)]
     {
         let sock = fskit_sock_path(home, project);
-        if sock.exists() {
+        if fskit_control_exists(&sock) {
             let body = serde_json::json!({ "line_name": line_name });
             if unix_http_json::<_, serde_json::Value>(
                 &sock,
@@ -722,370 +708,270 @@ pub fn host_try_unmount_line(home: &Path, project: &str, line_name: &str) -> Res
     Ok(resp.status().is_success())
 }
 
-pub fn host_try_checkpoint(
-    home: &Path,
-    project: &str,
-    line_name: &str,
-    label: &str,
-) -> Option<u64> {
+fn fskit_try_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
+    home: &Path, project: &str, method: &str, path_and_query: &str, body: Option<&Req>,
+) -> Option<Resp> {
     #[cfg(unix)]
     {
         let sock = fskit_sock_path(home, project);
-        if sock.exists() {
-            let body = serde_json::json!({ "line_name": line_name, "label": label });
-            if let Some(out) =
-                unix_http_json::<_, CheckpointResponse>(&sock, "POST", "/_host/checkpoint", Some(&body))
-            {
-                return Some(out.epoch);
-            }
+        if fskit_control_exists(&sock) {
+            return unix_http_json(&sock, method, path_and_query, body);
         }
     }
-
-    let st = load_host_state(home)?;
-    let cli = blocking_client().ok()?;
-    let url = format!("http://{}/_host/checkpoint", st.control_addr);
-    let resp = cli
-        .post(url)
-        .json(&CheckpointRequest {
-            project: project.to_string(),
-            line_name: line_name.to_string(),
-            label: label.to_string(),
-        })
-        .send()
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let out: CheckpointResponse = resp.json().ok()?;
-    Some(out.epoch)
+    #[cfg(not(unix))]
+    let _ = (home, project, method, path_and_query, body);
+    None
 }
 
-pub fn host_try_rollback(
-    home: &Path,
-    project: &str,
-    line_name: &str,
-    epoch: Option<u64>,
-) -> Option<u64> {
-    #[cfg(unix)]
-    {
-        let sock = fskit_sock_path(home, project);
-        if sock.exists() {
-            let body = serde_json::json!({ "line_name": line_name, "epoch": epoch });
-            if let Some(out) =
-                unix_http_json::<_, CheckpointResponse>(&sock, "POST", "/_host/rollback", Some(&body))
-            {
-                return Some(out.epoch);
-            }
-        }
-    }
-
+fn host_get_json<Resp: for<'de> Deserialize<'de>>(home: &Path, path_and_query: &str) -> Option<Resp> {
     let st = load_host_state(home)?;
-    let cli = blocking_client().ok()?;
-    let url = format!("http://{}/_host/rollback", st.control_addr);
-    let resp = cli
-        .post(url)
-        .json(&RollbackRequest {
-            project: project.to_string(),
-            line_name: line_name.to_string(),
-            epoch,
-        })
-        .send()
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+    let resp = blocking_client().ok()?.get(format!("http://{}{path_and_query}", st.control_addr)).send().ok()?;
+    resp.status().is_success().then(|| resp.json().ok()).flatten()
+}
+
+fn host_post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(home: &Path, path: &str, body: &Req) -> Option<Resp> {
+    let st = load_host_state(home)?;
+    let resp = blocking_client().ok()?.post(format!("http://{}{path}", st.control_addr)).json(body).send().ok()?;
+    resp.status().is_success().then(|| resp.json().ok()).flatten()
+}
+
+pub fn host_try_checkpoint(home: &Path, project: &str, line_name: &str, label: &str) -> Option<u64> {
+    if let Some(out) = fskit_try_json::<_, CheckpointResponse>(
+        home, project, "POST", "/_host/checkpoint",
+        Some(&serde_json::json!({ "line_name": line_name, "label": label })),
+    ) {
+        return Some(out.epoch);
     }
-    let out: CheckpointResponse = resp.json().ok()?;
-    Some(out.epoch)
+    host_post_json::<_, CheckpointResponse>(home, "/_host/checkpoint", &CheckpointRequest {
+        project: project.to_string(), line_name: line_name.to_string(), label: label.to_string(),
+    }).map(|o| o.epoch)
+}
+
+pub fn host_try_rollback(home: &Path, project: &str, line_name: &str, epoch: Option<u64>) -> Option<u64> {
+    if let Some(out) = fskit_try_json::<_, CheckpointResponse>(
+        home, project, "POST", "/_host/rollback",
+        Some(&serde_json::json!({ "line_name": line_name, "epoch": epoch })),
+    ) {
+        return Some(out.epoch);
+    }
+    host_post_json::<_, CheckpointResponse>(home, "/_host/rollback", &RollbackRequest {
+        project: project.to_string(), line_name: line_name.to_string(), epoch,
+    }).map(|o| o.epoch)
 }
 
 pub fn host_try_fork(home: &Path, req: &ForkLineRequest) -> Result<bool> {
-    #[cfg(unix)]
-    {
-        let sock = fskit_sock_path(home, &req.project);
-        if sock.exists() {
-            let body = serde_json::json!({
-                "src_line": req.src_line,
-                "dst_line": req.dst_line,
-                "dst_state_dir": req.dst_state_dir,
-            });
-            if unix_http_json::<_, serde_json::Value>(&sock, "POST", "/_host/fork-line", Some(&body))
-                .is_some()
-            {
-                return Ok(true);
-            }
-        }
+    if fskit_try_json::<_, serde_json::Value>(
+        home, &req.project, "POST", "/_host/fork-line",
+        Some(&serde_json::json!({ "src_line": req.src_line, "dst_line": req.dst_line, "dst_state_dir": req.dst_state_dir })),
+    ).is_some() {
+        return Ok(true);
     }
-
-    let Some(st) = load_host_state(home) else {
-        return Ok(false);
-    };
-    if !st.vfs_backend.starts_with("linux-fuse3") {
-        return Ok(false);
-    }
-    let cli = blocking_client()?;
-    let url = format!("http://{}/_host/fork", st.control_addr);
-    let resp = cli.post(url).json(req).send()?;
+    let Some(st) = load_host_state(home) else { return Ok(false); };
+    if !st.vfs_backend.starts_with("linux-fuse3") { return Ok(false); }
+    let resp = blocking_client()?.post(format!("http://{}/_host/fork", st.control_addr)).json(req).send()?;
     Ok(resp.status().is_success())
 }
 
-pub fn host_try_switch_base(
-    home: &Path,
-    project: &str,
-    line_name: &str,
-    baseline_mtime: i64,
-    layer_heads: BTreeMap<String, String>,
-) -> bool {
-    #[cfg(unix)]
-    {
-        let sock = fskit_sock_path(home, project);
-        if sock.exists() {
-            if let Ok(layers_json) = build_fskit_layers_json(home, project, &layer_heads) {
-                let body = serde_json::json!({
-                    "line_name": line_name,
-                    "layers_json": layers_json,
-                    "baseline_mtime": baseline_mtime,
-                    "reset_upper": true,
-                });
-                if unix_http_json::<_, serde_json::Value>(
-                    &sock,
-                    "POST",
-                    "/_host/switch-base",
-                    Some(&body),
-                )
-                .is_some()
-                {
-                    return true;
-                }
-            }
-        }
-    }
-
-    let Some(st) = load_host_state(home) else {
-        return false;
-    };
-    let Ok(cli) = blocking_client() else {
-        return false;
-    };
-    let url = format!("http://{}/_host/switch-base", st.control_addr);
-    cli.post(url)
-        .json(&SwitchBaseRequest {
-            project: project.to_string(),
-            line_name: line_name.to_string(),
-            baseline_mtime,
-            layer_heads,
-        })
-        .send()
-        .map(|r| r.status().is_success())
-        .unwrap_or(false)
+fn lock_fskit_manifest(home: &Path, project: &str) -> Result<(PathBuf, fs::File)> {
+    let proj_dir = home.join("projects").join(project);
+    fs::create_dir_all(&proj_dir)?;
+    let lock = fs::OpenOptions::new().create(true).read(true).write(true).open(proj_dir.join("layrfs2-project.json.lock"))?;
+    lock.lock()?;
+    Ok((proj_dir.join("layrfs2-project.json"), lock))
 }
 
-pub fn host_try_overlaps(
-    home: &Path,
-    project: &str,
-    line_name: &str,
-) -> Option<BTreeMap<String, Vec<String>>> {
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), uuid::Uuid::now_v7().simple()));
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true);
     #[cfg(unix)]
     {
-        let sock = fskit_sock_path(home, project);
-        if sock.exists() {
-            if let Some(out) = unix_http_json::<(), OverlapsResponse>(
-                &sock,
-                "GET",
-                &format!("/_host/overlaps?line={line_name}"),
-                None,
-            ) {
-                return Some(out.overlaps);
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    drop(f);
+    Ok(fs::rename(&tmp, path)?)
+}
+
+pub fn update_macos_fskit_manifest_heads(
+    home: &Path, project: &str, line_name: &str, baseline_mtime: i64, layer_heads: &BTreeMap<String, String>,
+) {
+    let Ok((manifest_path, _lock)) = lock_fskit_manifest(home, project) else { return; };
+    let Ok(raw) = fs::read_to_string(&manifest_path) else { return; };
+    let Ok(mut manifest) = serde_json::from_str::<serde_json::Value>(&raw) else { return; };
+    let Ok(layers_json) = build_fskit_layers_json(home, project, layer_heads) else { return; };
+    let mut updated = false;
+    if let Some(arr) = manifest.get_mut("lines").and_then(|v| v.as_array_mut()) {
+        for entry in arr.iter_mut() {
+            if entry.get("name").and_then(|n| n.as_str()) == Some(line_name) {
+                entry["layersJSON"] = serde_json::Value::String(layers_json.clone());
+                entry["baselineMtime"] = serde_json::json!(baseline_mtime);
+                updated = true;
             }
         }
     }
-
-    let st = load_host_state(home)?;
-    let cli = blocking_client().ok()?;
-    let url = format!(
-        "http://{}/_host/overlaps?project={project}&line={line_name}",
-        st.control_addr
-    );
-    let resp = cli.get(url).send().ok()?;
-    if !resp.status().is_success() {
-        return None;
+    if updated && let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
+        let _ = write_file_atomic(&manifest_path, &bytes);
     }
-    let out: OverlapsResponse = resp.json().ok()?;
-    Some(out.overlaps)
+}
+
+pub fn preflight_fskit_manifest_writable(home: &Path, project: &str) -> Result<()> {
+    let mp = home.join("projects").join(project).join("layrfs2-project.json");
+    if !mp.is_file() && fs::symlink_metadata(&mp).is_err() { return Ok(()); }
+    let (manifest_path, _lock) = lock_fskit_manifest(home, project)?;
+    let raw = fs::read_to_string(&manifest_path)?;
+    let _ = serde_json::from_str::<serde_json::Value>(&raw)?;
+    let probe = manifest_path.with_extension(format!("probe.{}.{}", std::process::id(), uuid::Uuid::now_v7().simple()));
+    fs::write(&probe, b"")?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+pub fn remove_macos_fskit_manifest_line(home: &Path, project: &str, line_name: &str) -> Result<()> {
+    if !home.join("projects").join(project).join("layrfs2-project.json").is_file() { return Ok(()); }
+    let (manifest_path, _lock) = lock_fskit_manifest(home, project)?;
+    let raw = fs::read_to_string(&manifest_path)?;
+    let mut manifest = serde_json::from_str::<serde_json::Value>(&raw)?;
+    if let Some(arr) = manifest.get_mut("lines").and_then(|v| v.as_array_mut()) {
+        let before = arr.len();
+        arr.retain(|e| e.get("name").and_then(|n| n.as_str()) != Some(line_name));
+        if arr.len() != before {
+            write_file_atomic(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn host_try_switch_base(
+    home: &Path, project: &str, line_name: &str, baseline_mtime: i64,
+    layer_heads: BTreeMap<String, String>, reset_upper: bool, clear_paths: Vec<String>,
+) -> SwitchBaseStatus {
+    #[cfg(unix)]
+    {
+        let sock = fskit_sock_path(home, project);
+        if fskit_control_exists(&sock) {
+            if !reset_upper {
+                match unix_http_status_json::<(), serde_json::Value>(&sock, "GET", "/_host/health", None) {
+                    Some((200..300, Some(v))) if v.get("partial_switch_base").and_then(|b| b.as_bool()) == Some(true) => {}
+                    Some((200..300, _)) => return SwitchBaseStatus::UnsupportedHost,
+                    _ => return SwitchBaseStatus::Failed,
+                }
+            }
+            let Ok(layers_json) = build_fskit_layers_json(home, project, &layer_heads) else {
+                return SwitchBaseStatus::Failed;
+            };
+            let body = serde_json::json!({
+                "line_name": line_name, "layers_json": layers_json, "baseline_mtime": baseline_mtime,
+                "reset_upper": reset_upper, "clear_paths": clear_paths,
+            });
+            return match unix_http_status_json::<_, serde_json::Value>(&sock, "POST", "/_host/switch-base", Some(&body)) {
+                Some((200..300, _)) => {
+                    update_macos_fskit_manifest_heads(home, project, line_name, baseline_mtime, &layer_heads);
+                    SwitchBaseStatus::Switched
+                }
+                Some((404, _)) => {
+                    update_macos_fskit_manifest_heads(home, project, line_name, baseline_mtime, &layer_heads);
+                    SwitchBaseStatus::NotMounted
+                }
+                _ => SwitchBaseStatus::Failed,
+            };
+        }
+    }
+    let Some(st) = load_host_state(home) else { return SwitchBaseStatus::NotMounted; };
+    if !reset_upper {
+        match host_health(home) {
+            Some(h) if h.partial_switch_base => {}
+            Some(_) => return SwitchBaseStatus::UnsupportedHost,
+            None => return SwitchBaseStatus::Failed,
+        }
+    }
+    let Ok(cli) = blocking_client() else { return SwitchBaseStatus::Failed; };
+    match cli.post(format!("http://{}/_host/switch-base", st.control_addr))
+        .json(&SwitchBaseRequest {
+            project: project.to_string(), line_name: line_name.to_string(),
+            baseline_mtime, layer_heads, reset_upper, clear_paths,
+        })
+        .send()
+    {
+        Ok(r) if r.status().is_success() => SwitchBaseStatus::Switched,
+        Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => SwitchBaseStatus::NotMounted,
+        _ => SwitchBaseStatus::Failed,
+    }
+}
+
+pub fn host_try_overlaps(home: &Path, project: &str, line_name: &str) -> Option<BTreeMap<String, Vec<String>>> {
+    let (ep, el) = (percent_encode(project), percent_encode(line_name));
+    fskit_try_json::<(), OverlapsResponse>(home, project, "GET", &format!("/_host/overlaps?line={el}"), None)
+        .or_else(|| host_get_json(home, &format!("/_host/overlaps?project={ep}&line={el}")))
+        .map(|o| o.overlaps)
 }
 
 /// Query a running LayrFS host for live pre-edit overlap on `rel_path`.
 /// Returns a map of `mounted_line_name -> is_dirty_on_rel_path` for lines covered by the host.
-pub fn host_try_who_else(
-    home: &Path,
-    project: &str,
-    rel_path: &str,
-) -> Option<std::collections::HashMap<String, bool>> {
-    #[cfg(unix)]
-    {
-        let sock = fskit_sock_path(home, project);
-        if sock.exists() || sock.with_file_name("layrfs2.ctl").exists() {
-            if let Some(out) = unix_http_json::<(), WhoElseHostResponse>(
-                &sock,
-                "GET",
-                &format!("/_host/who-else?path={}", percent_encode(rel_path)),
-                None,
-            ) {
-                let dirty_set: std::collections::HashSet<String> =
-                    out.dirty_lines.into_iter().collect();
-                let mut map = std::collections::HashMap::new();
-                for line in out.covered_lines {
-                    let is_dirty = dirty_set.contains(&line);
-                    map.insert(line, is_dirty);
-                }
-                return Some(map);
-            }
-        }
-    }
-
-    let st = load_host_state(home)?;
-    let cli = blocking_client().ok()?;
-    let url = format!(
-        "http://{}/_host/who-else?project={}&path={}",
-        st.control_addr,
-        percent_encode(project),
-        percent_encode(rel_path)
-    );
-    let resp = cli.get(url).send().ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let out: WhoElseHostResponse = resp.json().ok()?;
+pub fn host_try_who_else(home: &Path, project: &str, rel_path: &str) -> Option<std::collections::HashMap<String, bool>> {
+    let ep = percent_encode(rel_path);
+    let out: WhoElseHostResponse = fskit_try_json::<(), _>(home, project, "GET", &format!("/_host/who-else?path={ep}"), None)
+        .or_else(|| host_get_json(home, &format!("/_host/who-else?project={}&path={ep}", percent_encode(project))))?;
     let dirty_set: std::collections::HashSet<String> = out.dirty_lines.into_iter().collect();
-    let mut map = std::collections::HashMap::new();
-    for line in out.covered_lines {
-        let is_dirty = dirty_set.contains(&line);
-        map.insert(line, is_dirty);
-    }
-    Some(map)
+    Some(out.covered_lines.into_iter().map(|line| { let d = dirty_set.contains(&line); (line, d) }).collect())
 }
 
-pub fn host_try_fsmonitor(
-    home: &Path,
-    project: &str,
-    line_name: &str,
-    token: &str,
-) -> Option<FsMonitorResponse> {
-    #[cfg(unix)]
-    {
-        let sock = fskit_sock_path(home, project);
-        if sock.exists() {
-            if let Some(out) = unix_http_json::<(), FsMonitorResponse>(
-                &sock,
-                "GET",
-                &format!("/_host/fsmonitor?line={line_name}&token={token}"),
-                None,
-            ) {
-                return Some(out);
-            }
-        }
-    }
-
-    let st = load_host_state(home)?;
-    let cli = blocking_client().ok()?;
-    let url = format!(
-        "http://{}/_host/fsmonitor?project={project}&line={line_name}&token={token}",
-        st.control_addr
-    );
-    let resp = cli.get(url).send().ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    resp.json().ok()
+pub fn host_try_fsmonitor(home: &Path, project: &str, line_name: &str, token: &str) -> Option<FsMonitorResponse> {
+    let (ep, el, et) = (percent_encode(project), percent_encode(line_name), percent_encode(token));
+    fskit_try_json::<(), _>(home, project, "GET", &format!("/_host/fsmonitor?line={el}&token={et}"), None)
+        .or_else(|| host_get_json(home, &format!("/_host/fsmonitor?project={ep}&line={el}&token={et}")))
 }
 
 /// Write/update `<home>/projects/<project>/layrfs2-project.json` consumed by `LayrFS2Shim.swift`
 /// on macOS 27 when mounting the single per-project FSKit volume (`mount -F -t layrfs2`).
 pub fn write_macos_fskit_manifest(home: &Path, req: &MountLineRequest) -> Result<()> {
-    let proj_dir = home.join("projects").join(&req.project);
-    fs::create_dir_all(&proj_dir)?;
-    let manifest_path = proj_dir.join("layrfs2-project.json");
+    let (manifest_path, _lock) = lock_fskit_manifest(home, &req.project)?;
     let mut manifest: serde_json::Value = if manifest_path.is_file() {
         serde_json::from_str(&fs::read_to_string(&manifest_path)?).unwrap_or_else(|_| {
-            serde_json::json!({
-                "objectsRoot": home.join("objects").to_string_lossy(),
-                "baselineMtime": now_unix(),
-                "lines": [],
-                "runs": [],
-            })
+            serde_json::json!({ "objectsRoot": home.join("objects").to_string_lossy(), "baselineMtime": now_unix(), "lines": [], "runs": [] })
         })
     } else {
-        serde_json::json!({
-            "objectsRoot": home.join("objects").to_string_lossy(),
-            "baselineMtime": req.baseline_mtime,
-            "lines": [],
-            "runs": [],
-        })
+        serde_json::json!({ "objectsRoot": home.join("objects").to_string_lossy(), "baselineMtime": req.baseline_mtime, "lines": [], "runs": [] })
     };
-
     let layers_json = build_fskit_layers_json(home, &req.project, &req.layer_heads)?;
     let entry = serde_json::json!({
-        "name": req.line_name,
-        "dir": req.state_dir,
-        "layersJSON": layers_json,
-        "baselineMtime": req.baseline_mtime,
+        "name": req.line_name, "dir": req.state_dir, "layersJSON": layers_json,
+        "baselineMtime": req.baseline_mtime, "writePolicy": req.write_policy,
     });
-
     if let Some(arr) = manifest.get_mut("lines").and_then(|v| v.as_array_mut()) {
         arr.retain(|e| e.get("name").and_then(|n| n.as_str()) != Some(req.line_name.as_str()));
         arr.push(entry);
     }
-    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
-    Ok(())
+    write_file_atomic(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)
 }
 
-fn build_fskit_layers_json(
-    home: &Path,
-    project: &str,
-    layer_heads: &BTreeMap<String, String>,
-) -> Result<String> {
+fn build_fskit_layers_json(home: &Path, project: &str, layer_heads: &BTreeMap<String, String>) -> Result<String> {
     let repo = Repo::open(home, project)?;
-    let keys = repo.layer_keys().unwrap_or_default();
+    let keys = repo.all_layer_keys().unwrap_or_default();
     let mut specs = Vec::new();
-    if let Some(main_oid) = layer_heads.get("main") {
-        if let Some(commit) = repo.get_commit(main_oid)? {
-            specs.push(serde_json::json!({
-                "kind": "git",
-                "name": "main",
-                "root_tree": commit.tree_id,
-                "default_mtime": commit.timestamp,
-            }));
-        }
+    if let Some(oid) = layer_heads.get("main") && let Some(c) = repo.get_commit(oid)? {
+        specs.push(serde_json::json!({ "kind": "git", "name": "main", "root_tree": c.tree_id, "default_mtime": c.timestamp }));
     }
     for layer in repo.list_layers()? {
-        if layer.name == "main" {
-            continue;
-        }
-        let Some(oid) = layer_heads.get(&layer.name) else {
-            continue;
-        };
-        let Some(commit) = repo.get_commit(oid)? else {
-            continue;
-        };
-        if layer.visibility.is_git_backed() || commit.tree_id.len() == 40 {
-            specs.push(serde_json::json!({
-                "kind": "git",
-                "name": layer.name,
-                "root_tree": commit.tree_id,
-                "default_mtime": commit.timestamp,
-            }));
-        } else if let Some(key) = keys.get(&layer.name) {
-            specs.push(serde_json::json!({
-                "kind": "encrypted",
-                "name": layer.name,
-                "root_tree": commit.tree_id,
-                "key_base64": key.to_base64(),
-            }));
+        if layer.name == "main" { continue; }
+        let Some(oid) = layer_heads.get(&layer.name) else { continue; };
+        let Some(c) = repo.get_commit(oid)? else { continue; };
+        if layer.visibility.is_git_backed() || c.tree_id.len() == 40 {
+            specs.push(serde_json::json!({ "kind": "git", "name": layer.name, "root_tree": c.tree_id, "default_mtime": c.timestamp }));
+        } else if let Some(ks) = keys.get(&layer.name)
+            && let Some(key) = ObjectId::from_hex(&c.tree_id).ok()
+                .and_then(|tid| ks.iter().find(|k| repo.pool.get_private_object(k, &layer.name, "tree", &tid).is_ok()))
+                .or_else(|| ks.first())
+        {
+            specs.push(serde_json::json!({ "kind": "encrypted", "name": layer.name, "root_tree": c.tree_id, "key_base64": key.to_base64() }));
         } else {
-            specs.push(serde_json::json!({
-                "kind": "layr",
-                "name": layer.name,
-                "root_tree": commit.tree_id,
-            }));
+            specs.push(serde_json::json!({ "kind": "layr", "name": layer.name, "root_tree": c.tree_id }));
         }
     }
     Ok(serde_json::to_string(&specs)?)

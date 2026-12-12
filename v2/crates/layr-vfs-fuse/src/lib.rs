@@ -223,7 +223,7 @@ mod tests {
         );
 
         let err = hub
-            .switch_base_line("stub-line", Vec::new(), None, true)
+            .switch_base_line("stub-line", Vec::new(), None, true, &[])
             .unwrap_err();
         assert!(
             err.to_string().contains("Unsupported on this OS"),

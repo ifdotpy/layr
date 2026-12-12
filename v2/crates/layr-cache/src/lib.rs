@@ -10,6 +10,7 @@
 
 pub mod action_cache;
 pub mod adapters;
+mod cache_common;
 mod digest_cache;
 pub mod retest;
 pub mod rustc_cache;
@@ -30,9 +31,10 @@ pub use rustc_cache::{
     RUSTC_CODEGEN_ENV_VARS,
 };
 pub use store::{
-    cache_native_dir, diff_commit_changed_paths, sync_workspace_source_mtimes,
+    adapter_is_mtime_based, cache_native_dir, diff_commit_changed_paths, ensure_unpacked_tree,
+    prepare_fuse_warm_caches, relocate_warm_native_dir, sync_workspace_source_mtimes,
     sync_workspace_source_mtimes_from_git, CacheEntryRecord, CacheManager, CacheStats, CleanReport,
-    EvictReport, MaterializeReport, PlatformKey, SourceMtimeSyncReport,
+    EvictReport, FuseWarmCaches, MaterializeReport, PlatformKey, SourceMtimeSyncReport,
 };
 
 #[cfg(test)]

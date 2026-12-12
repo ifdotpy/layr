@@ -479,6 +479,24 @@ fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
     fs::write(dir_g.join("src/allowed.rs"), "pub fn ok() {}\n").unwrap();
     assert_eq!(fs::read_to_string(dir_g.join("src/allowed.rs")).unwrap(), "pub fn ok() {}\n");
 
+    // 7c. Round 45 & 48: live FUSE3 commit + `layr undo` must succeed, and lines with spaces/special chars (`feature one`) snap cleanly!
+    fs::write(dir_b.join("fuse-undo.txt"), "undo-me\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&dir_b), &["snap", "-m", "fuse undo commit"]), "snap on live-b");
+    assert_ok(&run_layr(&home, Some(&dir_b), &["undo"]), "undo on live-b FUSE3 line");
+    assert!(!dir_b.join("fuse-undo.txt").exists(), "undo on live FUSE3 line must revert committed file");
+    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "new", "feature one"]), "line new 'feature one'");
+    let dir_sp = home.join("projects/vfstest/lines/feature one");
+    fs::write(dir_sp.join("sp.txt"), "ok\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&dir_sp), &["snap", "-m", "snap on spaced fuse line"]), "snap on live FUSE3 'feature one'");
+    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "delete", "feature one", "--force"]), "del feature one");
+    // Round 48: `layr undo` invoked from inside a subdirectory deleted by undo must succeed!
+    let undo_sub = main_dir.join("ephemeral_sub");
+    fs::create_dir_all(&undo_sub).unwrap();
+    fs::write(undo_sub.join("f.txt"), "hello\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&undo_sub), &["snap", "-m", "add ephemeral_sub"]), "snap inside sub");
+    assert_ok(&run_layr(&home, Some(&undo_sub), &["undo"]), "undo inside deleted sub");
+    assert!(!undo_sub.exists(), "undo must remove ephemeral_sub cleanly");
+
     // 8. Clean unmount via `line delete` + `host stop` (zero EBUSY!)
     assert_ok(&run_layr(&home, Some(&main_dir), &["line", "delete", "agent-guarded", "--force"]), "del guarded");
     assert_ok(&run_layr(&home, Some(&main_dir), &["line", "delete", "live-a-fork", "--force"]), "del fork");
@@ -1848,6 +1866,68 @@ fn e2e_p3_stash_pop_restores_working_tree_without_commit() {
     // 4. `--since` rejects naive datetime without timezone instead of silently dropping the time-of-day.
     let bad_since = run_layr(&home, Some(&main_dir), &["log", "--since", "2026-12-11T15:30:00"]);
     assert!(!bad_since.status.success(), "naive datetime without timezone offset must be rejected");
+
+    // 5. Repeatable `-m` on `snap`, `land <current-line>` targeting `main`, self-land refusal, and `bisect -- true` refusal.
+    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "commit run.sh mode"]), "snap run.sh");
+    assert_ok(&run_layr(&home, Some(&main_dir), &["fork", "feat-r5"]), "fork feat-r5");
+    let feat_dir = main_dir.parent().unwrap().join("feat-r5");
+    fs::write(feat_dir.join("r5.txt"), "hello\n").unwrap();
+    assert_ok(
+        &run_layr(&home, Some(&feat_dir), &["snap", "-m", "feat(r5): title", "-m", "Body paragraph"]),
+        "snap multi -m",
+    );
+    let log_feat = assert_ok(&run_layr(&home, Some(&feat_dir), &["--json", "log", "-n", "1"]), "log feat-r5");
+    let log_v: serde_json::Value = serde_json::from_str(&log_feat).unwrap();
+    assert_eq!(log_v[0]["message"].as_str().unwrap(), "feat(r5): title\n\nBody paragraph");
+    // Landing `<current-line>` from `<current-line>` must advance `main`, NOT self-merge!
+    let main_before = assert_ok(&run_layr(&home, Some(&main_dir), &["git", "rev-parse", "@"]), "main before")
+        .trim()
+        .to_string();
+    assert_ok(&run_layr(&home, Some(&feat_dir), &["land", "feat-r5"]), "land feat-r5 from feat-r5");
+    let main_after = assert_ok(&run_layr(&home, Some(&main_dir), &["git", "rev-parse", "@"]), "main after")
+        .trim()
+        .to_string();
+    assert_ne!(main_before, main_after, "layr land <current-line> must advance main");
+    assert!(main_dir.join("r5.txt").exists(), "r5.txt must exist on main after land");
+    // Self-land on `main` must fail clearly.
+    let self_land = run_layr(&home, Some(&main_dir), &["land", "main"]);
+    assert!(!self_land.status.success(), "layr land main from main must be refused");
+    // `bisect -- true` must refuse instead of falsely blaming `bad`.
+    let bad_bisect = run_layr(
+        &home,
+        Some(&main_dir),
+        &["run", "--bisect", &format!("{main_before}..{main_after}"), "--", "true"],
+    );
+    assert!(!bad_bisect.status.success(), "bisect must fail when bad commit exits 0");
+
+    // 6. `snap --amend` reuses HEAD message when `-m` omitted, `diff A..B`, and `log <rev> --path` walks ancestors.
+    fs::write(feat_dir.join("r5.txt"), "hello amended\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&feat_dir), &["snap", "--amend"]), "snap --amend no -m");
+    let log_amended = assert_ok(&run_layr(&home, Some(&feat_dir), &["--json", "log", "-n", "1"]), "log amended");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&log_amended).unwrap()[0]["message"].as_str().unwrap(),
+        "feat(r5): title\n\nBody paragraph"
+    );
+    let diff_range = assert_ok(
+        &run_layr(&home, Some(&main_dir), &["diff", &format!("{main_before}..{main_after}"), "--stat"]),
+        "diff A..B --stat",
+    );
+    assert!(diff_range.contains("r5.txt"), "diff A..B must show r5.txt: {diff_range}");
+    let log_rev_path = assert_ok(
+        &run_layr(&home, Some(&main_dir), &["--json", "log", &main_after, "--path", "a.txt"]),
+        "log <rev> --path walks ancestors",
+    );
+    assert!(
+        !serde_json::from_str::<serde_json::Value>(&log_rev_path).unwrap().as_array().unwrap().is_empty(),
+        "log <rev> --path must walk ancestors of <rev>"
+    );
+
+    // 7. Standalone `layr layer rotate <name>` rotates and signs the private layer key cleanly.
+    assert_ok(&run_layr(&home, Some(&main_dir), &["layer", "create", "secrets", "--visibility", "private", "--paths", ".env*"]), "layer create secrets");
+    let rot_out = assert_ok(&run_layr(&home, Some(&main_dir), &["--json", "layer", "rotate", "secrets"]), "layer rotate secrets");
+    let rot_j: serde_json::Value = serde_json::from_str(&rot_out).unwrap();
+    assert_eq!(rot_j["layer"].as_str(), Some("secrets"));
+    assert_ne!(rot_j["old_key_id"], rot_j["new_key_id"]);
 
     let _ = fs::remove_dir_all(&home);
 }

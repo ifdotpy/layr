@@ -108,6 +108,165 @@ fn probe_version_cmd(bin: &str, args: &[&str]) -> Option<String> {
     Some(first.to_string())
 }
 
+pub fn adapter_is_mtime_based(adapter: &str) -> bool {
+    matches!(
+        adapter.to_ascii_lowercase().as_str(),
+        "cargo" | "rust" | "ninja" | "gn"
+    )
+}
+
+fn cache_entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CacheEntryRecord> {
+    let tid_s: String = r.get(5)?;
+    let tree_id = ObjectId::from_hex(&tid_s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, e.into_boxed_dyn_error())
+    })?;
+    Ok(CacheEntryRecord {
+        commit_oid: r.get(0)?,
+        cache_name: r.get(1)?,
+        os: r.get(2)?,
+        arch: r.get(3)?,
+        toolchain: r.get(4)?,
+        tree_id,
+        baseline_mtime: r.get(6)?,
+        bytes: r.get::<_, i64>(7)?.max(0) as u64,
+        created_at: r.get(8)?,
+        last_used_at: r.get(9)?,
+    })
+}
+
+/// Relocate a warm native cache directory into `workspace_root`, optionally reading/writing
+/// `CacheOriginMeta` and cleaning `native_dir` to an empty directory on relocation error.
+pub fn relocate_warm_native_dir(
+    native_dir: &Path,
+    workspace_root: &Path,
+    cache_rel_path: &str,
+    adapter_name: &str,
+    entry_baseline_mtime: i64,
+    load_origin: bool,
+    save_origin: bool,
+) -> Result<(RelocateReport, i64)> {
+    let adapter = adapter_for_name(adapter_name);
+    let origin = if load_origin {
+        CacheOriginMeta::load(native_dir).ok().flatten()
+    } else {
+        None
+    };
+    let rctx = RelocateContext {
+        old_root: origin
+            .as_ref()
+            .and_then(|o| o.origin_root.as_deref())
+            .map(PathBuf::from),
+        new_root: workspace_root.to_path_buf(),
+        cache_dir: native_dir.to_path_buf(),
+        cache_rel_path: cache_rel_path.to_string(),
+        baseline_mtime: origin
+            .as_ref()
+            .map(|o| o.baseline_mtime)
+            .unwrap_or(entry_baseline_mtime),
+    };
+    match adapter.relocate(&rctx) {
+        Ok(rep) => {
+            let eff_baseline = rep
+                .baseline_mtime
+                .unwrap_or_else(|| clamp_baseline_mtime(entry_baseline_mtime));
+            if save_origin {
+                let mut meta = if load_origin {
+                    origin.unwrap_or_default()
+                } else {
+                    CacheOriginMeta::load(native_dir).ok().flatten().unwrap_or_default()
+                };
+                meta.origin_root = Some(workspace_root.to_string_lossy().to_string());
+                meta.adapter = adapter_name.to_string();
+                meta.baseline_mtime = eff_baseline;
+                let _ = meta.save(native_dir);
+            }
+            Ok((rep, eff_baseline))
+        }
+        Err(err) => {
+            let _ = remove_path_any(native_dir);
+            let _ = fs::create_dir_all(native_dir);
+            Err(err)
+        }
+    }
+}
+
+/// Prepared native host warm-cache mounts + FUSE baseline mtime state.
+pub struct FuseWarmCaches {
+    pub baseline_mtime: i64,
+    pub bump_paths: Vec<String>,
+    pub fail_closed: bool,
+    pub managed_links: BTreeMap<String, String>,
+    pub cache_dirs: Vec<(String, CacheDecl, PathBuf)>,
+}
+
+/// Prepare declared warm caches natively on host for a FUSE line or ephemeral FUSE run.
+pub fn prepare_fuse_warm_caches(
+    repo: &Repo,
+    owner_id: &str,
+    mount_root: &Path,
+    commit_oid: Option<&str>,
+    initial_baseline: i64,
+) -> Result<FuseWarmCaches> {
+    let mut baseline_mtime = initial_baseline;
+    let mut bump_paths = Vec::new();
+    let mut fail_closed = false;
+    let mut managed_links = BTreeMap::new();
+    let mut cache_dirs = Vec::new();
+
+    if let Some(cid) = commit_oid {
+        if let Ok(Some(commit)) = repo.get_commit(cid) {
+            baseline_mtime = commit.timestamp.min(now_unix().saturating_sub(3));
+            if let Ok(files) = repo.read_commit_files(&commit) {
+                if let Some(rcfg) = files
+                    .get("layr.toml")
+                    .and_then(|f| std::str::from_utf8(&f.bytes).ok())
+                    .and_then(|s| RepoConfig::parse(s).ok())
+                {
+                    for (cname, decl) in &rcfg.caches {
+                        let native_dir = cache_native_dir(&repo.project_dir, owner_id, cname, &decl.path);
+                        fs::create_dir_all(&native_dir)?;
+                        let plat = PlatformKey::for_adapter(&decl.adapter);
+                        if let Ok(Some(warm)) = CacheManager::find_warm_cache(repo, cid, cname, &plat) {
+                            if let Ok(unpacked) = ensure_unpacked_tree(repo, &warm.tree_id) {
+                                let _ = reflink_dir(&unpacked, &native_dir);
+                                if let Ok((_rep, eff)) = relocate_warm_native_dir(
+                                    &native_dir,
+                                    mount_root,
+                                    &decl.path,
+                                    &decl.adapter,
+                                    warm.baseline_mtime,
+                                    true,
+                                    false,
+                                ) {
+                                    baseline_mtime = eff.saturating_sub(1);
+                                    if warm.commit_oid != cid && adapter_is_mtime_based(&decl.adapter) {
+                                        match diff_commit_changed_paths(repo, &warm.commit_oid, cid) {
+                                            Ok(Some((_unchanged, changed))) => bump_paths.extend(changed),
+                                            _ => fail_closed = true,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        managed_links.insert(decl.path.clone(), native_dir.to_string_lossy().to_string());
+                        cache_dirs.push((cname.to_string(), decl.clone(), native_dir));
+                    }
+                }
+            }
+        }
+    }
+    if fail_closed {
+        baseline_mtime = now_unix();
+    }
+    Ok(FuseWarmCaches {
+        baseline_mtime,
+        bump_paths,
+        fail_closed,
+        managed_links,
+        cache_dirs,
+    })
+}
+
 /// Row in `meta.sqlite` `cache_entries`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CacheEntryRecord {
@@ -280,6 +439,12 @@ impl CacheManager {
             last_used_at: now,
         };
 
+        Self::record_entry(repo, &rec)?;
+        Ok(rec)
+    }
+
+    /// Upsert a cache entry metadata record into `meta.sqlite`.
+    pub fn record_entry(repo: &Repo, rec: &CacheEntryRecord) -> Result<()> {
         repo.db.write(|tx| {
             tx.execute(
                 "INSERT INTO cache_entries(
@@ -305,9 +470,7 @@ impl CacheManager {
                 ],
             )?;
             Ok(())
-        })?;
-
-        Ok(rec)
+        })
     }
 
     /// Find a warm cache for `(commit_oid, cache_name, platform)`.
@@ -353,20 +516,7 @@ impl CacheManager {
                     platform.toolchain,
                 ])?;
                 if let Some(r) = rows.next()? {
-                    let tid_s: String = r.get(5)?;
-                    let bytes_i: i64 = r.get(7)?;
-                    return Ok(Some(CacheEntryRecord {
-                        commit_oid: r.get(0)?,
-                        cache_name: r.get(1)?,
-                        os: r.get(2)?,
-                        arch: r.get(3)?,
-                        toolchain: r.get(4)?,
-                        tree_id: ObjectId::from_hex(&tid_s)?,
-                        baseline_mtime: r.get(6)?,
-                        bytes: bytes_i.max(0) as u64,
-                        created_at: r.get(8)?,
-                        last_used_at: r.get(9)?,
-                    }));
+                    return Ok(Some(cache_entry_from_row(r)?));
                 }
 
                 let mut prows = parents_stmt.query(params![oid])?;
@@ -461,6 +611,7 @@ impl CacheManager {
             .ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         let line_root = PathBuf::from(&line.path);
         fs::create_dir_all(&line_root)?;
+        Repo::validate_workspace_rel_path(&line_root, &cache_decl.path)?;
 
         let native_dir = cache_native_dir(&repo.project_dir, line_name, cache_name, &cache_decl.path);
         let symlink_path = line_root.join(&cache_decl.path);
@@ -505,45 +656,26 @@ impl CacheManager {
             }
 
             // 3. Run build-system relocation adapter on the native host directory
-            let adapter = adapter_for_name(&cache_decl.adapter);
-            let ctx = RelocateContext {
-                old_root: None,
-                new_root: line_root.clone(),
-                cache_dir: native_dir.clone(),
-                cache_rel_path: cache_decl.path.clone(),
-                baseline_mtime: entry.baseline_mtime,
-            };
-
-            match adapter.relocate(&ctx) {
-                Ok(rep) => {
+            match relocate_warm_native_dir(
+                &native_dir,
+                &line_root,
+                &cache_decl.path,
+                &cache_decl.adapter,
+                entry.baseline_mtime,
+                false,
+                true,
+            ) {
+                Ok((rep, eff_baseline)) => {
                     warm_hit = true;
                     exact_hit = entry.commit_oid == commit_oid;
                     inherited_from = Some(entry.commit_oid.clone());
                     tree_id = Some(entry.tree_id);
-                    let eff_baseline = rep
-                        .baseline_mtime
-                        .unwrap_or_else(|| clamp_baseline_mtime(entry.baseline_mtime));
                     baseline_mtime = Some(eff_baseline);
                     relocate_report = Some(rep);
 
-                    // Update sidecar origin metadata to point to this line root
-                    let mut meta = CacheOriginMeta::load(&native_dir)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
-                    meta.origin_root = Some(line_root.to_string_lossy().to_string());
-                    meta.adapter = cache_decl.adapter.clone();
-                    meta.baseline_mtime = eff_baseline;
-                    let _ = meta.save(&native_dir);
-
                     // Soundness invariant for mtime-based build systems (Cargo, Ninja):
-                    // Ensure unchanged source files have `mtime < eff_baseline` while every
-                    // file changed between `entry.commit_oid` and `commit_oid` (or edited on
-                    // disk) has `mtime > eff_baseline` (strictly newer than `invoked.timestamp`).
-                    if matches!(
-                        cache_decl.adapter.to_ascii_lowercase().as_str(),
-                        "cargo" | "rust" | "ninja" | "gn"
-                    ) {
+                    // unchanged files < eff_baseline; changed/dirty files > eff_baseline.
+                    if adapter_is_mtime_based(&cache_decl.adapter) {
                         let _ = sync_workspace_source_mtimes(
                             repo,
                             &line_root,
@@ -555,9 +687,6 @@ impl CacheManager {
                     }
                 }
                 Err(err) => {
-                    // Clean cold fallback: never corrupt a build!
-                    let _ = remove_path_any(&native_dir);
-                    fs::create_dir_all(&native_dir)?;
                     cold_fallback = true;
                     diagnostic = Some(format!(
                         "cache '{}' relocation failed ({}); degraded cleanly to cold empty directory",
@@ -919,7 +1048,9 @@ impl CacheManager {
             let Ok(canon_target) = fs::canonicalize(&path) else {
                 continue;
             };
-            if canon_target.parent() != Some(canon_caches.as_path()) {
+            if canon_target.parent() != Some(canon_caches.as_path())
+                || layr_core::dir_contains_project_db(&canon_target)
+            {
                 continue;
             }
             let (_, bytes) = dir_disk_usage(&canon_target);
@@ -942,50 +1073,12 @@ impl CacheManager {
                      FROM cache_entries
                      ORDER BY last_used_at DESC, created_at DESC",
                 )?;
-                let rows = stmt.query_map([], |r| {
-                    let tid_s: String = r.get(5)?;
-                    let bytes_i: i64 = r.get(7)?;
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        tid_s,
-                        r.get::<_, i64>(6)?,
-                        bytes_i.max(0) as u64,
-                        r.get::<_, i64>(8)?,
-                        r.get::<_, i64>(9)?,
-                    ))
-                })?;
+                let rows = stmt.query_map([], cache_entry_from_row)?;
                 for r in rows {
-                    let (
-                        commit_oid,
-                        cache_name,
-                        os,
-                        arch,
-                        toolchain,
-                        tid_s,
-                        baseline_mtime,
-                        bytes,
-                        created_at,
-                        last_used_at,
-                    ) = r?;
-                    let tree_id = ObjectId::from_hex(&tid_s)?;
+                    let rec = r?;
                     st.cache_entry_count += 1;
-                    st.cache_entry_bytes += bytes;
-                    st.entries.push(CacheEntryRecord {
-                        commit_oid,
-                        cache_name,
-                        os,
-                        arch,
-                        toolchain,
-                        tree_id,
-                        baseline_mtime,
-                        bytes,
-                        created_at,
-                        last_used_at,
-                    });
+                    st.cache_entry_bytes += rec.bytes;
+                    st.entries.push(rec);
                 }
             }
             {
@@ -1110,7 +1203,7 @@ fn unpack_tree_directly(repo: &Repo, tree_id: &ObjectId, native_dir: &Path) -> R
     Ok(())
 }
 
-fn ensure_unpacked_tree(repo: &Repo, tree_id: &ObjectId) -> Result<PathBuf> {
+pub fn ensure_unpacked_tree(repo: &Repo, tree_id: &ObjectId) -> Result<PathBuf> {
     let unpacked_root = repo.project_dir.join("caches").join("_unpacked");
     fs::create_dir_all(&unpacked_root)?;
     let final_dir = unpacked_root.join(tree_id.to_hex());

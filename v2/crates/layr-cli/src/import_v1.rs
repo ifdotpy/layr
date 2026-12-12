@@ -34,16 +34,24 @@ const SKIP_DIR_NAMES: &[&str] = &[
     "__pycache__",
 ];
 
-#[derive(Clone, Debug)]
+#[derive(clap::Args, Clone, Debug)]
 pub struct MigrateV1Options {
     pub path: PathBuf,
+    #[arg(long = "project-name")]
     pub project_name: Option<String>,
+    #[arg(long, value_delimiter = ',')]
     pub lines: Vec<String>,
+    #[arg(long)]
     pub all_lines: bool,
+    #[arg(long, default_value_t = 50_000)]
     pub history_depth: usize,
+    #[arg(long)]
     pub skip_caches: bool,
+    #[arg(long)]
     pub skip_packs: bool,
+    #[arg(long)]
     pub no_materialize: bool,
+    #[arg(long)]
     pub verify: bool,
 }
 
@@ -112,7 +120,7 @@ pub fn cmd_migrate_v1(ctx: &CliCtx, opts: MigrateV1Options) -> Result<()> {
     }
 
     if ctx.json {
-        println!("{}", serde_json::to_string(&reports)?);
+        ctx.emit_json(&reports)?;
     } else {
         for r in &reports {
             println!(
@@ -372,16 +380,9 @@ fn migrate_one_target(
             let attached_ref = format!("refs/heads/{name}");
             repo.db.write(|tx| {
                 tx.execute(
-                    "INSERT INTO lines(name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, created_at)
-                     VALUES(?1, ?2, 'native', ?3, 0, ?4, ?5, '[]', ?6)",
-                    rusqlite::params![
-                        name,
-                        path.to_string_lossy().to_string(),
-                        serde_json::to_string(&heads)?,
-                        attached_ref,
-                        change_id,
-                        now
-                    ],
+                    "INSERT INTO lines(name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, storage_id, is_attached, created_at)
+                     VALUES(?1, ?2, 'native', ?3, 0, ?4, ?5, '[]', ?6, 0, ?7)",
+                    rusqlite::params![name, path.to_string_lossy().to_string(), serde_json::to_string(&heads)?, attached_ref, change_id, layr_core::Repo::new_line_storage_id(), now],
                 )?;
                 Ok(())
             })?;
@@ -412,7 +413,7 @@ fn migrate_one_target(
     }
 
     // 7. Migrate project config (checks, protected branches, remotes, caches).
-    let mut rcfg = repo.load_repo_config().unwrap_or_default();
+    let mut rcfg = repo.load_project_local_config().unwrap_or_default();
     let mut gcfg = GlobalConfig::load_or_init(&ctx.home)?;
     let mut checks_migrated = Vec::new();
     let mut remotes_migrated = Vec::new();

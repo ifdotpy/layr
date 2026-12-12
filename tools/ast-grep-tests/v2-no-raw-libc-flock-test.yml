@@ -1,0 +1,7 @@
+id: v2-no-raw-libc-flock
+valid:
+  - |
+    fn lock(f: &std::fs::File) { let _ = f.lock(); }
+invalid:
+  - |
+    fn lock(fd: i32) { unsafe { libc::flock(fd, 2); } }

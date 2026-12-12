@@ -182,6 +182,9 @@ pub struct WhoElseReport {
     /// so callers can distinguish "confirmed clean" from "incomplete coverage".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncovered_lines: Vec<String>,
+    /// Recorded path-scoped notes (e.g. `rejected` / `decision`) attached to this path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<WhyNoteEvidence>,
 }
 
 // =============================================================================

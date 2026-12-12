@@ -52,10 +52,9 @@ pub fn eval_revset(ctx: &dyn RevsetContext, expr: &str) -> Result<Vec<String>> {
     if let Some((l, r)) = split_top_level(s, "..") {
         let lhs_roots = eval_revset(ctx, l)?;
         let rhs_roots = eval_revset(ctx, r)?;
-        let excl = collect_ancestors(ctx, &lhs_roots, None)?;
+        let excl = collect_ancestors(ctx, &lhs_roots, None, None)?;
         let excl_set: HashSet<String> = excl.into_iter().collect();
-        let incl = collect_ancestors(ctx, &rhs_roots, None)?;
-        return Ok(incl.into_iter().filter(|x| !excl_set.contains(x)).collect());
+        return collect_ancestors(ctx, &rhs_roots, None, Some(&excl_set));
     }
 
     // Negation: ~a
@@ -101,10 +100,10 @@ pub fn eval_revset(ctx: &dyn RevsetContext, expr: &str) -> Result<Vec<String>> {
         if let Some((target, depth_str)) = split_top_level(inner, ",") {
             let depth: usize = depth_str.trim().parse().map_err(|_| anyhow!("invalid ancestors depth '{depth_str}'"))?;
             let roots = eval_revset(ctx, target)?;
-            return collect_ancestors(ctx, &roots, Some(depth));
+            return collect_ancestors(ctx, &roots, Some(depth), None);
         } else {
             let roots = eval_revset(ctx, inner)?;
-            return collect_ancestors(ctx, &roots, None);
+            return collect_ancestors(ctx, &roots, None, None);
         }
     }
 
@@ -143,11 +142,15 @@ fn collect_ancestors(
     ctx: &dyn RevsetContext,
     roots: &[String],
     max_depth: Option<usize>,
+    stop_at: Option<&HashSet<String>>,
 ) -> Result<Vec<String>> {
     let mut visited = HashSet::new();
     let mut order = Vec::new();
     let mut q: VecDeque<(String, usize)> = VecDeque::new();
     for r in roots {
+        if stop_at.is_some_and(|s| s.contains(r)) {
+            continue;
+        }
         if visited.insert(r.clone()) {
             q.push_back((r.clone(), 0));
         }
@@ -158,6 +161,9 @@ fn collect_ancestors(
             continue;
         }
         for p in ctx.parents(&oid)? {
+            if stop_at.is_some_and(|s| s.contains(&p)) {
+                continue;
+            }
             if visited.insert(p.clone()) {
                 q.push_back((p, depth + 1));
             }

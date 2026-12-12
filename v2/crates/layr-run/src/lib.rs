@@ -11,7 +11,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use layr_cache::{CacheEntryRecord, CacheManager, PlatformKey};
 use layr_collab::{
     atomic_merge_with_warm_cache_cas, attach_with_blobs, check_merge_gate, check_non_check_gate,
-    list_attachments, list_changes, set_change_status, verify_attachment, AttachmentKind,
+    list_attachments, list_changes, reopen_if_queued, verify_attachment, AttachmentKind,
     ChangeStatus, QueueDrainOutcome, WarmCacheAttach,
 };
 use layr_core::{now_unix, CheckDecl, Repo, RepoConfig};
@@ -31,6 +31,9 @@ use std::time::Instant;
 pub struct RunSpec {
     pub rev: String,
     pub line_context: Option<String>,
+    /// When set (protected ref gate or merge queue), resolve `[checks.*]` definitions strictly
+    /// from this target ref's committed `layr.toml` + project config (never candidate working copy).
+    pub trusted_config_ref: Option<String>,
     pub command: Vec<String>,
     pub check_name: Option<String>,
     pub on_peer: Option<String>,
@@ -66,17 +69,14 @@ pub struct BisectResult {
 }
 
 /// Collect visible encrypted/stacked layer heads overlaid into a local run workspace.
-pub fn collect_visible_private_heads(
-    repo: &Repo,
-    no_private: bool,
-) -> BTreeMap<String, String> {
+pub fn collect_visible_private_heads(repo: &Repo, no_private: bool) -> BTreeMap<String, String> {
     let mut heads = BTreeMap::new();
-    if !no_private {
-        if let Ok(keys) = repo.layer_keys() {
-            for lname in keys.keys() {
-                if let Ok(Some(r)) = repo.get_ref(lname, &format!("refs/layers/{lname}/heads/main")) {
-                    heads.insert(lname.clone(), r.target_oid);
-                }
+    if !no_private && let Ok(keys) = repo.layer_keys() {
+        for lname in keys.keys() {
+            if let Ok(Some(r)) = repo.get_ref(lname, &format!("refs/layers/{lname}/heads/main"))
+                && repo.is_layer_head_readable(lname, &r.target_oid)
+            {
+                heads.insert(lname.clone(), r.target_oid);
             }
         }
     }
@@ -196,18 +196,32 @@ pub fn try_reuse_unchanged_check(
         steps += 1;
 
         let atts = list_attachments(repo, Some("commit"), Some(&cand_oid), Some(AttachmentKind::Check))?;
-        // Find the LATEST verified actual execution matching this check & fingerprint (regardless of pass/fail).
-        let latest_exec = atts.into_iter().rev().find(|att| {
-            let name_ok = att.payload.get("check").and_then(|v| v.as_str()) == Some(check_name);
-            let fp_ok = att.payload.get("check_fingerprint").and_then(|v| v.as_str())
-                == Some(expected_fp.as_str());
-            let is_executed = att.payload.get("reused_from_commit").is_none();
-            name_ok && fp_ok && is_executed && verify_attachment(repo, att).unwrap_or(false)
+        let verified_exec: Vec<&layr_collab::AttachmentRecord> = atts
+            .iter()
+            .filter(|att| {
+                att.payload.get("check").and_then(|v| v.as_str()) == Some(check_name)
+                    && att.payload.get("reused_from_commit").is_none()
+                    && verify_attachment(repo, att).unwrap_or(false)
+            })
+            .collect();
+        // Find the LATEST verified actual execution matching this check & fingerprint.
+        let latest_match = verified_exec.iter().enumerate().rev().find(|(_, att)| {
+            att.payload.get("check_fingerprint").and_then(|v| v.as_str())
+                == Some(expected_fp.as_str())
         });
+        let any_failure = |min_ts: Option<(i64, usize)>| -> bool {
+            verified_exec.iter().enumerate().any(|(idx, att)| {
+                att.payload.get("exit_code").and_then(|v| v.as_i64()) != Some(0)
+                    && min_ts.is_none_or(|(ts, m_idx)| att.created_at >= ts || idx > m_idx)
+            })
+        };
 
-        if let Some(anc_att) = latest_exec {
-            // If the latest execution failed, never mask it with an older pass!
-            if anc_att.payload.get("exit_code").and_then(|v| v.as_i64()) != Some(0) {
+        if let Some((match_idx, anc_att)) = latest_match {
+            // Fail-closed: never reuse a pass if it failed OR if ANY verified execution for the
+            // same check name (any fingerprint!) failed at/after `anc_att` (incl. same-second ties).
+            if anc_att.payload.get("exit_code").and_then(|v| v.as_i64()) != Some(0)
+                || any_failure(Some((anc_att.created_at, match_idx)))
+            {
                 break;
             }
             let changed_paths = repo
@@ -215,6 +229,33 @@ pub fn try_reuse_unchanged_check(
                 .ok_or_else(|| anyhow!("unable to diff '{cand_oid}'..'{commit_oid}'"))?;
             let touches_input = changed_paths.iter().any(|p| glob_set.is_match(p));
             if !touches_input {
+                // If `commit_oid` (or any intermediate commit on the walk to `cand_oid`) merges
+                // additional parent branches, verify NONE of them carry a verified failure for
+                // `check_name` (bounded BFS fail-closed).
+                if cand_oid != commit_oid {
+                    let mut q = std::collections::VecDeque::from([commit_oid.to_string()]);
+                    let mut bfs_seen = std::collections::HashSet::from([cand_oid.clone()]);
+                    let mut budget = 0usize;
+                    while let Some(oid) = q.pop_front() {
+                        if !bfs_seen.insert(oid.clone()) { continue; }
+                        budget += 1;
+                        if budget > 100 { return Ok(None); }
+                        if oid != commit_oid {
+                            let b_atts = list_attachments(repo, Some("commit"), Some(&oid), Some(AttachmentKind::Check))?;
+                            let has_fail = b_atts.iter().any(|att| {
+                                att.payload.get("check").and_then(|v| v.as_str()) == Some(check_name)
+                                    && att.payload.get("reused_from_commit").is_none()
+                                    && att.payload.get("exit_code").and_then(|v| v.as_i64()) != Some(0)
+                                    && verify_attachment(repo, att).unwrap_or(false)
+                            });
+                            if has_fail { return Ok(None); }
+                        }
+                        let Some(c) = repo.get_commit(&oid)? else { return Ok(None); };
+                        for p in c.parents {
+                            if !bfs_seen.contains(&p) { q.push_back(p); }
+                        }
+                    }
+                }
                 let exact_tree_reuse = changed_paths.is_empty();
                 let new_att = attach_with_blobs(
                     repo,
@@ -251,6 +292,10 @@ pub fn try_reuse_unchanged_check(
             }
             // Nearest passing ancestor had matching inputs modified -> must run fresh.
             break;
+        } else if any_failure(None) {
+            // A verified failure for this check exists on a newer commit (even under a different
+            // fingerprint) — never walk past it to reuse an older pass!
+            break;
         }
 
         cur = repo
@@ -273,11 +318,20 @@ pub fn run_workspace(repo: &Repo, mut spec: RunSpec) -> Result<RunResult> {
     let explicit_cmd_override = !spec.command.is_empty();
     if let Some(ref check_name) = spec.check_name {
         if !explicit_cmd_override {
-            let line_rec = repo.get_line(spec.line_context.as_deref().unwrap_or("main"))?;
-            let line_path = line_rec.as_ref().map(|l| PathBuf::from(&l.path));
-            let rcfg = repo
-                .load_effective_config(line_path.as_deref())
-                .unwrap_or_default();
+            let rcfg = if let Some(ref tref) = spec.trusted_config_ref {
+                repo.load_trusted_gate_config(tref)?
+            } else {
+                let committed = repo
+                    .load_effective_config_at_commit(Some(&commit_oid))
+                    .unwrap_or_default();
+                if committed.checks.contains_key(check_name) {
+                    committed
+                } else {
+                    let line_rec = repo.get_line(spec.line_context.as_deref().unwrap_or("main"))?;
+                    let line_path = line_rec.as_ref().map(|l| PathBuf::from(&l.path));
+                    repo.load_effective_config(line_path.as_deref()).unwrap_or_default()
+                }
+            };
             let decl = rcfg
                 .checks
                 .get(check_name)
@@ -324,44 +378,46 @@ pub fn run_workspace(repo: &Repo, mut spec: RunSpec) -> Result<RunResult> {
         return run_on_remote_peer(repo, &commit_oid, remote_name, &spec);
     }
 
-    let check_fp = spec.check_name.as_deref().map(|cname| {
-        let inputs = declared_check
-            .as_ref()
-            .map(|d| d.inputs.as_slice())
-            .unwrap_or(&[]);
-        compute_check_fingerprint(cname, &spec.command, inputs, &spec.sandbox, &private_heads, &spec.env)
-    });
-
-    run_local(repo, &commit_oid, &spec, check_fp.as_deref())
+    run_local(repo, &commit_oid, &spec, declared_check.as_ref(), explicit_cmd_override)
 }
 
 fn run_local(
     repo: &Repo,
     commit_oid: &str,
     spec: &RunSpec,
-    check_fingerprint: Option<&str>,
+    declared_check: Option<&layr_core::CheckDecl>,
+    explicit_cmd_override: bool,
 ) -> Result<RunResult> {
-    // Acquire host-local FIFO machine lease BEFORE materializing workspace/caches and hold through
-    // execution, cache publication, and cleanup (#456).
+    // Acquire host-local FIFO machine lease BEFORE snapshotting private heads, computing check
+    // fingerprint, and materializing workspace/caches (#456) so fingerprint and execution ALWAYS
+    // observe the exact same private-layer snapshot!
     let lease = MachineLease::acquire(&repo.home, spec.lease)?;
+    let private_heads = collect_visible_private_heads(repo, spec.sandbox.no_private);
+    if let (Some(check_name), Some(decl)) = (&spec.check_name, declared_check)
+        && !spec.keep_workspace && !spec.save_caches
+        && let Some(skipped) = try_reuse_unchanged_check(repo, commit_oid, check_name, decl, &spec.command, &spec.sandbox, &private_heads, &spec.env)?
+    {
+        drop(lease);
+        return Ok(skipped);
+    }
+    let check_fp_owned = spec.check_name.as_deref().map(|cname| {
+        let inputs = declared_check.map(|d| d.inputs.as_slice()).unwrap_or(&[]);
+        compute_check_fingerprint(cname, &spec.command, inputs, &spec.sandbox, &private_heads, &spec.env)
+    });
+    let check_fingerprint = check_fp_owned.as_deref();
 
     let run_id = format!("run-{}", uuid::Uuid::now_v7().simple());
-    let run_root = repo.project_dir.join("runs").join(&run_id);
+    let runs_dir = repo.project_dir.join("runs");
+    fs::create_dir_all(&runs_dir)?;
+    let run_lock_path = runs_dir.join(format!(".{run_id}.lock"));
+    let run_lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&run_lock_path)?;
+    run_lock.try_lock().with_context(|| format!("acquire per-run lock {}", run_lock_path.display()))?;
+    let run_root = runs_dir.join(&run_id);
     fs::create_dir_all(&run_root)?;
 
-    // Build an ephemeral LineRecord pointing at `commit_oid` + latest authorized private layers
-    // (unless `sandbox.no_private` explicitly hides private layers from this run!).
     let mut layer_heads = BTreeMap::new();
-    layer_heads.insert("main".to_string(), commit_oid.to_string());
-    if !spec.sandbox.no_private {
-        if let Ok(keys) = repo.layer_keys() {
-            for lname in keys.keys() {
-                if let Ok(Some(r)) = repo.get_ref(lname, &format!("refs/layers/{lname}/heads/main")) {
-                    layer_heads.insert(lname.clone(), r.target_oid);
-                }
-            }
-        }
-    }
+    layer_heads.insert(layr_core::MAIN_LAYER.to_string(), commit_oid.to_string());
+    layer_heads.extend(private_heads);
 
     let ephemeral_line = layr_core::LineRecord {
         name: run_id.clone(),
@@ -373,6 +429,8 @@ fn run_local(
         change_id: layr_core::new_change_id(),
         dirty_paths: Vec::new(),
         unlanded_paths: Vec::new(),
+        storage_id: None,
+        is_attached: false,
         created_at: now_unix(),
     };
     repo.materialize_line_layers(&ephemeral_line)?;
@@ -381,24 +439,8 @@ fn run_local(
     // inside native ephemeral run workspaces, matching the FUSE3 `layr run` contract so tools
     // invoking `git rev-parse`, `git show`, `git status`, and `git ls-files` work identically on
     // macOS and Linux. Fail closed if `.git` setup fails so a stale/missing index is never masked.
-    let head_git_oid = layr_objects::GitOid::from_hex(commit_oid)
-        .with_context(|| format!("invalid main commit OID '{commit_oid}' for run workspace"))?;
-    let mut all_main_refs = BTreeMap::new();
-    for r in repo.list_refs(Some("main"), None)? {
-        let o = layr_objects::GitOid::from_hex(&r.target_oid)
-            .with_context(|| format!("invalid main ref OID '{}' for '{}'", r.target_oid, r.name))?;
-        all_main_refs.insert(r.name, o);
-    }
-    layr_core::sync_line_dot_git_with_alternates(
-        &run_root,
-        &run_root.join(".git"),
-        &repo.pool,
-        "main",
-        Some(&head_git_oid),
-        &all_main_refs,
-        &[repo.git_packs_dir()],
-    )
-    .with_context(|| format!("sync .git for run workspace {}", run_root.display()))?;
+    repo.sync_workspace_git(&run_root, &run_root.join(".git"), layr_core::MAIN_LAYER, Some(commit_oid))
+        .with_context(|| format!("sync .git for run workspace {}", run_root.display()))?;
 
     // Materialize warm caches (native reflink + managed symlink + relocation adapter!)
     let rcfg = repo
@@ -416,55 +458,41 @@ fn run_local(
         fs::create_dir_all(&native_dir)?;
         let platform = PlatformKey::for_adapter(&decl.adapter);
         if let Some(warm) = CacheManager::find_warm_cache(repo, commit_oid, cname, &platform)? {
-            let unpacked = repo.project_dir.join("caches/_unpacked").join(warm.tree_id.to_hex());
-            if !unpacked.is_dir() {
-                let tmp = repo.project_dir.join("caches/_unpacked").join(format!(".tmp-{}", uuid::Uuid::now_v7().simple()));
-                repo.pool.checkout_cache_tree(&warm.tree_id, &tmp)?;
-                let _ = fs::rename(&tmp, &unpacked);
-            }
-            if unpacked.is_dir() {
-                let _ = layr_objects::reflink_dir(&unpacked, &native_dir);
-                let adapter = layr_cache::adapter_for_name(&decl.adapter);
-                let origin = layr_cache::CacheOriginMeta::load(&native_dir).ok().flatten();
-                let ctx = layr_cache::RelocateContext {
-                    old_root: origin.as_ref().and_then(|o| o.origin_root.as_deref()).map(PathBuf::from),
-                    new_root: run_root.clone(),
-                    cache_dir: native_dir.clone(),
-                    cache_rel_path: decl.path.clone(),
-                    baseline_mtime: origin.as_ref().map(|o| o.baseline_mtime).unwrap_or(warm.baseline_mtime),
-                };
-                match adapter.relocate(&ctx) {
-                    Ok(rep) => {
-                        let eff_baseline = rep
-                            .baseline_mtime
-                            .unwrap_or_else(|| layr_cache::clamp_baseline_mtime(warm.baseline_mtime));
-                        if matches!(
-                            decl.adapter.to_ascii_lowercase().as_str(),
-                            "cargo" | "rust" | "ninja" | "gn"
-                        ) {
-                            let _ = layr_cache::sync_workspace_source_mtimes(
-                                repo,
-                                &run_root,
-                                &warm.commit_oid,
-                                commit_oid,
-                                eff_baseline,
-                                &[],
-                            );
-                        }
-                    }
-                    Err(_) => {
-                        let _ = fs::remove_dir_all(&native_dir);
-                        fs::create_dir_all(&native_dir)?;
-                    }
+            let unpacked = layr_cache::ensure_unpacked_tree(repo, &warm.tree_id)?;
+            let _ = layr_objects::reflink_dir(&unpacked, &native_dir);
+            if let Ok((_rep, eff_baseline)) = layr_cache::relocate_warm_native_dir(
+                &native_dir,
+                &run_root,
+                &decl.path,
+                &decl.adapter,
+                warm.baseline_mtime,
+                true,
+                false,
+            ) {
+                if layr_cache::adapter_is_mtime_based(&decl.adapter) {
+                    let _ = layr_cache::sync_workspace_source_mtimes(
+                        repo,
+                        &run_root,
+                        &warm.commit_oid,
+                        commit_oid,
+                        eff_baseline,
+                        &[],
+                    );
                 }
             }
         }
+        Repo::validate_workspace_rel_path(&run_root, &decl.path)
+            .with_context(|| format!("invalid cache path for cache '{cname}'"))?;
         let link_path = run_root.join(&decl.path);
         if let Some(p) = link_path.parent() {
             fs::create_dir_all(p)?;
         }
-        if link_path.symlink_metadata().is_ok() {
-            let _ = fs::remove_dir_all(&link_path).or_else(|_| fs::remove_file(&link_path));
+        if let Ok(md) = link_path.symlink_metadata() {
+            if md.is_dir() && !md.file_type().is_symlink() {
+                fs::remove_dir_all(&link_path)?;
+            } else {
+                fs::remove_file(&link_path)?;
+            }
         }
         #[cfg(unix)]
         std::os::unix::fs::symlink(&native_dir, &link_path)?;
@@ -539,6 +567,9 @@ fn run_local(
         if let Some(fp) = check_fingerprint {
             payload["check_fingerprint"] = serde_json::Value::String(fp.to_string());
         }
+        if explicit_cmd_override {
+            payload["explicit_override"] = serde_json::Value::Bool(true);
+        }
         let att = attach_with_blobs(
             repo,
             "commit",
@@ -551,10 +582,15 @@ fn run_local(
     }
 
     let workspace_path = if spec.keep_workspace {
+        let _ = fs::write(runs_dir.join(format!(".{run_id}.keep")), b"1");
+        drop(run_lock);
+        let _ = fs::remove_file(&run_lock_path);
         Some(run_root.to_string_lossy().to_string())
     } else {
         let _ = fs::remove_dir_all(&run_root);
         let _ = fs::remove_dir_all(repo.project_dir.join("caches").join(&run_id));
+        drop(run_lock);
+        let _ = fs::remove_file(&run_lock_path);
         None
     };
 
@@ -581,6 +617,15 @@ fn run_on_remote_peer(
     remote_name: &str,
     spec: &RunSpec,
 ) -> Result<RunResult> {
+    if spec.sandbox.enabled
+        || spec.sandbox.no_private
+        || spec.sandbox.no_network
+        || spec.lease != LeaseMode::default()
+    {
+        bail!(
+            "remote execution (`--on {remote_name}`) does not support --sandbox, --no-net, --no-private, --exclusive, or --slots; run locally or omit unsupported isolation flags"
+        );
+    }
     let remote_cfg = repo
         .global_cfg
         .remotes
@@ -697,6 +742,7 @@ pub fn build_remote_run_handler(home: PathBuf) -> RemoteRunHandler {
         let spec = RunSpec {
             rev: req.commit_oid.clone(),
             line_context: None,
+            trusted_config_ref: None,
             command: req.command.clone(),
             check_name: req.check_name.clone(),
             on_peer: None,
@@ -706,7 +752,7 @@ pub fn build_remote_run_handler(home: PathBuf) -> RemoteRunHandler {
             sandbox: SandboxPolicy::default(),
             lease: LeaseMode::default(),
         };
-        let res = run_local(&repo, &req.commit_oid, &spec, None)?;
+        let res = run_local(&repo, &req.commit_oid, &spec, None, false)?;
         let check_attachment = if let Some(ref att_id) = res.check_attachment_id {
             repo.db.read(|conn| {
                 let mut stmt = conn.prepare(
@@ -794,9 +840,17 @@ pub fn bisect(
 
     let mut lo = 0usize;
     let mut hi = chain.len() - 1;
+    let mut bad_confirmed = false;
     let mut tested = Vec::new();
+    let mut skipped: std::collections::HashSet<usize> = std::collections::HashSet::new();
     while lo + 1 < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid_target = lo + (hi - lo) / 2;
+        let pick = ((lo + 1)..hi)
+            .filter(|idx| !skipped.contains(idx))
+            .min_by_key(|idx| idx.abs_diff(mid_target));
+        let Some(mid) = pick else {
+            break;
+        };
         let oid = chain[mid].clone();
         let res = run_workspace(
             repo,
@@ -808,19 +862,108 @@ pub fn bisect(
             },
         )?;
         tested.push((oid, res.exit_code));
-        if res.exit_code == 0 {
+        if res.exit_code == 125 {
+            // Standard `git bisect` protocol: exit 125 means untestable/skip.
+            skipped.insert(mid);
+        } else if res.exit_code == 0 {
             lo = mid;
         } else {
             hi = mid;
+            bad_confirmed = true;
         }
     }
+    // If no intermediate commit failed, confirm the bad endpoint actually fails instead of
+    // falsely blaming `bad_rev` when the probe command always exits 0 (e.g. `-- true`).
+    if !bad_confirmed && hi == chain.len() - 1 {
+        let oid = chain[hi].clone();
+        let res = run_workspace(
+            repo,
+            RunSpec {
+                rev: oid.clone(),
+                command: command.clone(),
+                on_peer: on_peer.clone(),
+                ..Default::default()
+            },
+        )?;
+        tested.push((oid, res.exit_code));
+        if res.exit_code == 0 {
+            bail!("bad rev '{bad_rev}' passed the check (exit 0); nothing to bisect");
+        }
+        if res.exit_code == 125 {
+            bail!("bad rev '{bad_rev}' was skipped (exit 125); cannot confirm first bad commit");
+        }
+    }
+    let remaining_skipped: Vec<usize> = ((lo + 1)..hi).filter(|i| skipped.contains(i)).collect();
+    if !remaining_skipped.is_empty() {
+        let mut candidates: Vec<String> = remaining_skipped
+            .iter()
+            .map(|&i| layr_core::short_oid(&chain[i]))
+            .collect();
+        candidates.push(layr_core::short_oid(&chain[hi]));
+        bail!(
+            "bisect inconclusive: only skipped (exit 125) commits remain; first bad commit could be any of: {}",
+            candidates.join(", ")
+        );
+    }
     Ok(BisectResult { first_bad_oid: chain[hi].clone(), steps: tested.len(), tested })
+}
+
+struct QueueTempLineGuard<'a> {
+    repo: &'a Repo,
+    name: String,
+    marker: PathBuf,
+}
+
+impl<'a> QueueTempLineGuard<'a> {
+    fn create(repo: &'a Repo, name: String, rev: &str) -> Result<Self> {
+        let locks_dir = repo.project_dir.join("locks");
+        fs::create_dir_all(&locks_dir)?;
+        let marker = locks_dir.join(format!(".owned-line-{name}"));
+        fs::write(&marker, b"")?;
+        if let Err(e) = repo.line_new(&name, Some(rev), None) {
+            let _ = fs::remove_file(&marker);
+            return Err(e);
+        }
+        Ok(Self { repo, name, marker })
+    }
+}
+
+impl Drop for QueueTempLineGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.repo.line_delete(&self.name, true);
+        let _ = fs::remove_file(&self.marker);
+    }
+}
+
+fn acquire_queue_drain_lock_and_sweep(repo: &Repo) -> Result<fs::File> {
+    let lock_dir = repo.project_dir.join("locks");
+    fs::create_dir_all(&lock_dir)?;
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_dir.join("queue-drain.lock"))?;
+    lock_file.lock()?;
+    // Sweep ONLY temporary lines explicitly marked as queue-owned by a previous crashed drain.
+    if let Ok(rd) = fs::read_dir(&lock_dir) {
+        for entry in rd.flatten() {
+            let fname = entry.file_name();
+            let s = fname.to_string_lossy();
+            if let Some(line_name) = s.strip_prefix(".owned-line-") {
+                let _ = repo.line_delete(line_name, true);
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    Ok(lock_file)
 }
 
 /// Drain the automated merge queue: for each `Queued` `Change`, rebase onto target ref,
 /// run all required `protect` checks via `Workspace::run`, verify gate, and advance
 /// `target_ref` atomically WITH newly built warm caches (ADR-0006, ADR-0007).
 pub fn drain_merge_queue(repo: &Repo) -> Result<Vec<QueueDrainOutcome>> {
+    let _drain_lock = acquire_queue_drain_lock_and_sweep(repo)?;
     let queued = list_changes(repo, Some(ChangeStatus::Queued))?;
     let mut outcomes = Vec::new();
 
@@ -842,7 +985,7 @@ pub fn drain_merge_queue(repo: &Repo) -> Result<Vec<QueueDrainOutcome>> {
 
         if let Some(ref exp) = ch.expected_target_oid {
             if target_head.as_deref() != Some(exp.as_str()) {
-                set_change_status(repo, &ch.id, ChangeStatus::Open, None)?;
+                reopen_if_queued(repo, &ch)?;
                 outcomes.push(QueueDrainOutcome {
                     change_id: ch.id,
                     merged: false,
@@ -858,23 +1001,22 @@ pub fn drain_merge_queue(repo: &Repo) -> Result<Vec<QueueDrainOutcome>> {
             }
         }
 
-        // Create ephemeral line at change head, rebase onto target head if needed
-        let _line = repo.line_new(&tmp_line_name, Some(&ch.head_oid), None)?;
+        // Create queue-owned ephemeral line at change head, rebase onto target head if needed
+        let _tmp_guard = QueueTempLineGuard::create(repo, tmp_line_name.clone(), &ch.head_oid)?;
         let candidate_oid = if let Some(ref th) = target_head {
-            let rb = repo.rebase(&tmp_line_name, th)?;
-            if rb.has_conflicts {
-                let _ = repo.line_delete(&tmp_line_name, true);
-                set_change_status(repo, &ch.id, ChangeStatus::Open, None)?;
-                outcomes.push(QueueDrainOutcome {
-                    change_id: ch.id,
-                    merged: false,
-                    result_oid: None,
-                    warm_caches_attached: 0,
-                    reason: format!("rebase conflict in {:?}", rb.conflicted_paths),
-                });
-                continue;
+            match repo.rebase(&tmp_line_name, th) {
+                Ok(rb) if !rb.has_conflicts => rb.commit_oid,
+                other => {
+                    drop(_tmp_guard);
+                    reopen_if_queued(repo, &ch)?;
+                    let reason = match other {
+                        Ok(rb) => format!("rebase conflict in {:?}", rb.conflicted_paths),
+                        Err(e) => format!("rebase failed: {e}"),
+                    };
+                    outcomes.push(QueueDrainOutcome { change_id: ch.id, merged: false, result_oid: None, warm_caches_attached: 0, reason });
+                    continue;
+                }
             }
-            rb.commit_oid
         } else {
             ch.head_oid.clone()
         };
@@ -889,6 +1031,7 @@ pub fn drain_merge_queue(repo: &Repo) -> Result<Vec<QueueDrainOutcome>> {
                     RunSpec {
                         rev: candidate_oid.clone(),
                         line_context: Some(tmp_line_name.clone()),
+                        trusted_config_ref: Some(ch.target_ref.clone()),
                         check_name: Some(req_check.clone()),
                         save_caches: true,
                         ..Default::default()
@@ -914,7 +1057,7 @@ pub fn drain_merge_queue(repo: &Repo) -> Result<Vec<QueueDrainOutcome>> {
         let _ = repo.line_delete(&tmp_line_name, true);
 
         if let Some(reason) = failed_check {
-            set_change_status(repo, &ch.id, ChangeStatus::Open, None)?;
+            reopen_if_queued(repo, &ch)?;
             outcomes.push(QueueDrainOutcome {
                 change_id: ch.id,
                 merged: false,
@@ -941,22 +1084,32 @@ pub fn drain_merge_queue(repo: &Repo) -> Result<Vec<QueueDrainOutcome>> {
             .get_commit(&candidate_oid)?
             .ok_or_else(|| anyhow!("missing candidate commit {candidate_oid}"))?;
         let count = collected_caches.len();
-        atomic_merge_with_warm_cache_cas(
-            repo,
-            &ch,
-            &merged_commit,
-            Some(target_head.as_deref()),
-            &collected_caches,
-        )?;
-        outcomes.push(QueueDrainOutcome {
-            change_id: ch.id,
-            merged: true,
-            result_oid: Some(candidate_oid),
-            warm_caches_attached: count,
-            reason: "merged atomically with warm caches".to_string(),
-        });
+        match atomic_merge_with_warm_cache_cas(repo, &ch, &merged_commit, Some(target_head.as_deref()), &collected_caches) {
+            Ok(()) => outcomes.push(QueueDrainOutcome {
+                change_id: ch.id, merged: true, result_oid: Some(candidate_oid), warm_caches_attached: count,
+                reason: "merged atomically with warm caches".to_string(),
+            }),
+            Err(e) => outcomes.push(handle_queue_cas_rejection(repo, &ch, &candidate_oid, e)?),
+        }
     }
     Ok(outcomes)
+}
+
+fn handle_queue_cas_rejection(
+    repo: &Repo,
+    ch: &layr_collab::ChangeRecord,
+    candidate_oid: &str,
+    err: anyhow::Error,
+) -> Result<QueueDrainOutcome> {
+    let msg = err.to_string();
+    if msg.contains("no longer queued") {
+        return Ok(QueueDrainOutcome { change_id: ch.id.clone(), merged: false, result_oid: None, warm_caches_attached: 0, reason: format!("land skipped: {msg}") });
+    }
+    if msg.contains("refusing ") || msg.contains("is immutable") || msg.contains("cannot change existing layer") {
+        reopen_if_queued(repo, ch)?;
+        return Ok(QueueDrainOutcome { change_id: ch.id.clone(), merged: false, result_oid: Some(candidate_oid.to_string()), warm_caches_attached: 0, reason: msg });
+    }
+    Err(err)
 }
 
 /// Configuration for speculative parallel merge queue draining.
@@ -986,6 +1139,7 @@ pub fn drain_merge_queue_speculative(
     repo: &Repo,
     opts: SpeculativeQueueOptions,
 ) -> Result<Vec<QueueDrainOutcome>> {
+    let _drain_lock = acquire_queue_drain_lock_and_sweep(repo)?;
     let max_par = opts.max_parallel.max(1);
     let mut all_outcomes = Vec::new();
     let mut pending = list_changes(repo, Some(ChangeStatus::Queued))?;
@@ -1007,63 +1161,54 @@ pub fn drain_merge_queue_speculative(
         //    exact base OID `prev_base` for atomic CAS verification on landing.
         let mut cur_base = repo.get_ref("main", &target_ref)?.map(|r| r.target_oid);
         let mut candidates: Vec<(layr_collab::ChangeRecord, Option<String>, String)> = Vec::new();
-        let mut skipped_for_later = Vec::new();
+        let mut wave_tail_deferred = Vec::new();
         let mut hit_conflict = false;
 
         for ch in wave {
             if hit_conflict {
-                skipped_for_later.push(ch);
+                wave_tail_deferred.push(ch);
                 continue;
             }
             let non_check_missing = check_non_check_gate(repo, &ch.target_ref, Some(&ch.id))?;
             if !non_check_missing.is_empty() {
-                all_outcomes.push(QueueDrainOutcome {
-                    change_id: ch.id,
-                    merged: false,
-                    result_oid: None,
-                    warm_caches_attached: 0,
-                    reason: format!("gate unsatisfied: {}", non_check_missing.join(", ")),
-                });
+                all_outcomes.push(QueueDrainOutcome { change_id: ch.id, merged: false, result_oid: None, warm_caches_attached: 0, reason: format!("gate unsatisfied: {}", non_check_missing.join(", ")) });
                 continue;
             }
-            if let Some(ref exp) = ch.expected_target_oid {
-                if cur_base.as_deref() != Some(exp.as_str()) {
-                    set_change_status(repo, &ch.id, ChangeStatus::Open, None)?;
-                    all_outcomes.push(QueueDrainOutcome {
-                        change_id: ch.id,
-                        merged: false,
-                        result_oid: None,
-                        warm_caches_attached: 0,
-                        reason: format!(
-                            "expected target OID {exp} does not match wave base ({}); target untouched",
-                            cur_base.as_deref().unwrap_or("<missing>")
-                        ),
-                    });
-                    hit_conflict = true;
-                    continue;
+            if let Some(ref exp) = ch.expected_target_oid && cur_base.as_deref() != Some(exp.as_str()) {
+                if !candidates.is_empty() {
+                    wave_tail_deferred.push(ch);
+                } else {
+                    reopen_if_queued(repo, &ch)?;
+                    all_outcomes.push(QueueDrainOutcome { change_id: ch.id, merged: false, result_oid: None, warm_caches_attached: 0, reason: format!("expected target OID {exp} does not match wave base ({}); target untouched", cur_base.as_deref().unwrap_or("<missing>")) });
                 }
+                hit_conflict = true;
+                continue;
             }
             let prev_base = cur_base.clone();
             let tmp_name = format!("_spec-{}", uuid::Uuid::now_v7().simple());
-            let _ = repo.line_new(&tmp_name, Some(&ch.head_oid), None)?;
+            let _spec_guard = QueueTempLineGuard::create(repo, tmp_name.clone(), &ch.head_oid)?;
             let cand_oid = if let Some(ref base) = cur_base {
-                let rb = repo.rebase(&tmp_name, base)?;
-                let _ = repo.line_delete(&tmp_name, true);
-                if rb.has_conflicts {
-                    set_change_status(repo, &ch.id, ChangeStatus::Open, None)?;
-                    all_outcomes.push(QueueDrainOutcome {
-                        change_id: ch.id,
-                        merged: false,
-                        result_oid: None,
-                        warm_caches_attached: 0,
-                        reason: format!("speculative rebase conflict in {:?}", rb.conflicted_paths),
-                    });
-                    hit_conflict = true;
-                    continue;
+                let res = repo.rebase(&tmp_name, base);
+                drop(_spec_guard);
+                match res {
+                    Ok(rb) if !rb.has_conflicts => rb.commit_oid,
+                    other => {
+                        if !candidates.is_empty() {
+                            wave_tail_deferred.push(ch);
+                        } else {
+                            reopen_if_queued(repo, &ch)?;
+                            let reason = match other {
+                                Ok(rb) => format!("speculative rebase conflict in {:?}", rb.conflicted_paths),
+                                Err(e) => format!("speculative rebase failed: {e}"),
+                            };
+                            all_outcomes.push(QueueDrainOutcome { change_id: ch.id, merged: false, result_oid: None, warm_caches_attached: 0, reason });
+                        }
+                        hit_conflict = true;
+                        continue;
+                    }
                 }
-                rb.commit_oid
             } else {
-                let _ = repo.line_delete(&tmp_name, true);
+                drop(_spec_guard);
                 ch.head_oid.clone()
             };
             cur_base = Some(cand_oid.clone());
@@ -1106,6 +1251,7 @@ pub fn drain_merge_queue_speculative(
                                     &r,
                                     RunSpec {
                                         rev: cand.clone(),
+                                        trusted_config_ref: Some(tref.clone()),
                                         check_name: Some(chk.clone()),
                                         on_peer: peer.clone(),
                                         save_caches: true,
@@ -1154,65 +1300,53 @@ pub fn drain_merge_queue_speculative(
             });
         results.sort_by_key(|(idx, _)| *idx);
 
-        // 3. Land the longest contiguous green prefix; reject the first failing change and re-queue the tail!
+        // 3. Land the longest contiguous green prefix; reject the first failing change and re-queue the tail in exact FIFO order!
+        let mut retry_prefix = Vec::new();
         let mut failed_idx: Option<usize> = None;
         for (idx, res) in results {
             let (ref ch, ref prev_base, ref cand_oid) = candidates[idx];
             if failed_idx.is_some() {
-                // Re-test this change cleanly on the updated `main` in the next wave!
-                skipped_for_later.push(ch.clone());
+                retry_prefix.push(ch.clone());
                 continue;
             }
             match res {
                 Ok((true, caches, _)) => {
-                    let merged_commit = repo
-                        .get_commit(cand_oid)?
-                        .ok_or_else(|| anyhow!("missing candidate commit {cand_oid}"))?;
+                    // Re-verify gate against the LIVE `target_ref` config right before landing:
+                    // if an earlier change in this wave modified `layr.toml`, re-queue cleanly!
+                    let live_missing = check_merge_gate(repo, &target_ref, cand_oid, Some(&ch.id))?;
+                    if !live_missing.is_empty() {
+                        if idx > 0 { retry_prefix.push(ch.clone()); } else {
+                            reopen_if_queued(repo, &ch)?;
+                            all_outcomes.push(QueueDrainOutcome { change_id: ch.id.clone(), merged: false, result_oid: Some(cand_oid.clone()), warm_caches_attached: 0, reason: format!("gate unsatisfied on live target: {}", live_missing.join(", ")) });
+                        }
+                        failed_idx = Some(idx);
+                        continue;
+                    }
+                    let merged_commit = repo.get_commit(cand_oid)?.ok_or_else(|| anyhow!("missing candidate commit {cand_oid}"))?;
                     let count = caches.len();
-                    atomic_merge_with_warm_cache_cas(
-                        repo,
-                        ch,
-                        &merged_commit,
-                        Some(prev_base.as_deref()),
-                        &caches,
-                    )?;
-                    all_outcomes.push(QueueDrainOutcome {
-                        change_id: ch.id.clone(),
-                        merged: true,
-                        result_oid: Some(cand_oid.clone()),
-                        warm_caches_attached: count,
-                        reason: "speculatively verified & merged atomically with warm caches"
-                            .to_string(),
-                    });
+                    match atomic_merge_with_warm_cache_cas(repo, ch, &merged_commit, Some(prev_base.as_deref()), &caches) {
+                        Ok(()) => {}
+                        Err(e) => { all_outcomes.push(handle_queue_cas_rejection(repo, ch, cand_oid, e)?); failed_idx = Some(idx); continue; }
+                    }
+                    all_outcomes.push(QueueDrainOutcome { change_id: ch.id.clone(), merged: true, result_oid: Some(cand_oid.clone()), warm_caches_attached: count, reason: "speculatively verified & merged atomically with warm caches".to_string() });
                 }
                 Ok((false, _, reason)) => {
-                    set_change_status(repo, &ch.id, ChangeStatus::Open, None)?;
-                    all_outcomes.push(QueueDrainOutcome {
-                        change_id: ch.id.clone(),
-                        merged: false,
-                        result_oid: Some(cand_oid.clone()),
-                        warm_caches_attached: 0,
-                        reason,
-                    });
+                    reopen_if_queued(repo, &ch)?;
+                    all_outcomes.push(QueueDrainOutcome { change_id: ch.id.clone(), merged: false, result_oid: Some(cand_oid.clone()), warm_caches_attached: 0, reason });
                     failed_idx = Some(idx);
                 }
                 Err(e) => {
-                    set_change_status(repo, &ch.id, ChangeStatus::Open, None)?;
-                    all_outcomes.push(QueueDrainOutcome {
-                        change_id: ch.id.clone(),
-                        merged: false,
-                        result_oid: Some(cand_oid.clone()),
-                        warm_caches_attached: 0,
-                        reason: format!("speculative runner error: {e}"),
-                    });
+                    reopen_if_queued(repo, &ch)?;
+                    all_outcomes.push(QueueDrainOutcome { change_id: ch.id.clone(), merged: false, result_oid: Some(cand_oid.clone()), warm_caches_attached: 0, reason: format!("speculative runner error: {e}") });
                     failed_idx = Some(idx);
                 }
             }
         }
 
-        // Next wave processes any changes that were behind a failed speculative change + remaining queue
-        skipped_for_later.extend(rest);
-        pending = skipped_for_later;
+        // Next wave preserves exact FIFO order: failed-wave tail -> phase-1 deferred -> remaining queue!
+        retry_prefix.extend(wave_tail_deferred);
+        retry_prefix.extend(rest);
+        pending = retry_prefix;
     }
 
     Ok(all_outcomes)
@@ -1559,6 +1693,32 @@ mod tests {
             vec!["check:rust-unit".to_string()]
         );
 
+        // 2b. Record a verified failure for the same check under a different fingerprint on c2 ->
+        //     rerunning rust-unit on c2 MUST NOT reuse c1's older pass!
+        let _ = layr_collab::attach_with_blobs(
+            &repo, "commit", &c2_oid, layr_collab::AttachmentKind::Check,
+            serde_json::json!({ "check": "rust-unit", "exit_code": 1, "check_fingerprint": "other-fp" }),
+            Vec::new(),
+        ).unwrap();
+        let r2_after_fail = run_workspace(
+            &repo,
+            RunSpec { rev: c2_oid.clone(), line_context: Some("feat-docs".into()), check_name: Some("rust-unit".into()), ..Default::default() },
+        ).unwrap();
+        assert!(!r2_after_fail.skipped_unchanged, "newer verified failure under different fp must block check reuse");
+
+        // 2c. Remote run MUST reject --no-net even when supplied alone (without --sandbox).
+        let remote_err = run_workspace(
+            &repo,
+            RunSpec {
+                rev: c2_oid.clone(),
+                on_peer: Some("fake-peer".into()),
+                command: vec!["true".into()],
+                sandbox: SandboxPolicy { no_network: true, ..Default::default() },
+                ..Default::default()
+            },
+        ).unwrap_err();
+        assert!(remote_err.to_string().contains("--no-net"), "expected --no-net refusal, got: {remote_err}");
+
         // 3. Edit `src/lib.rs` (matches `src/**/*.rs`) -> MUST execute fresh!
         fs::write(feat_dir.join("src/lib.rs"), "pub fn a() { 1; }\n").unwrap();
         let c3 = repo
@@ -1576,7 +1736,51 @@ mod tests {
         .unwrap();
         assert_eq!(r3.exit_code, 0);
         assert!(!r3.skipped_unchanged, "editing src/lib.rs must rerun rust-unit");
-        assert_eq!(fs::read_to_string(&counter_file).unwrap().lines().count(), 2);
+        assert_eq!(fs::read_to_string(&counter_file).unwrap().lines().count(), 3);
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn bisect_skip_inconclusive_and_queue_sweep_preserves_user_lines() {
+        let home = std::env::temp_dir().join(format!("layr-run-r1-{}", uuid::Uuid::now_v7().simple()));
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+
+        // Chain: good -> A (125 skip) -> B (fail)
+        fs::write(main_dir.join("step.txt"), "good\n").unwrap();
+        let c_good = repo.commit("main", CommitOptions { message: "good".into(), ..Default::default() }).unwrap()[0].oid.clone();
+        fs::write(main_dir.join("step.txt"), "skip\n").unwrap();
+        let _c_skip = repo.commit("main", CommitOptions { message: "skip".into(), ..Default::default() }).unwrap()[0].oid.clone();
+        fs::write(main_dir.join("step.txt"), "bad\n").unwrap();
+        let c_bad = repo.commit("main", CommitOptions { message: "bad".into(), ..Default::default() }).unwrap()[0].oid.clone();
+
+        let err = bisect(
+            &repo,
+            &c_good,
+            &c_bad,
+            vec!["sh".into(), "-c".into(), "v=$(cat step.txt); [ \"$v\" = good ] && exit 0; [ \"$v\" = skip ] && exit 125; exit 1".into()],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("inconclusive"), "expected inconclusive bisect error, got: {err}");
+
+        // User line named `_queue-user` MUST NOT be swept by drain_merge_queue!
+        let user_line = repo.line_new("_queue-user", None, None).unwrap();
+        fs::write(PathBuf::from(&user_line.path).join("wip.txt"), "keep-me").unwrap();
+        let _ = drain_merge_queue(&repo).unwrap();
+        assert!(repo.get_line("_queue-user").unwrap().is_some(), "drain_merge_queue deleted user line!");
+        assert!(PathBuf::from(&user_line.path).join("wip.txt").is_file());
+        // Round 43: run_workspace propagates LAYR_HOME and strips LAYR_PROJECT/LAYR_LINE so child cwd wins!
+        let child_out = build_sandboxed_command("sh", &["-c".into(), "printf %s \"$LAYR_HOME\"".into()], &main_dir, &repo.home, &SandboxPolicy::default())
+            .unwrap().output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&child_out.stdout), repo.home.to_string_lossy());
+        let env_run = run_workspace(&repo, RunSpec {
+            rev: c_good.clone(), line_context: Some("dev".into()),
+            command: vec!["sh".into(), "-c".into(), "printf '%s|%s|%s' \"$LAYR_HOME\" \"${LAYR_PROJECT:-}\" \"${LAYR_LINE:-}\"".into()],
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(env_run.stdout, format!("{}||", repo.home.display()));
 
         let _ = fs::remove_dir_all(&home);
     }

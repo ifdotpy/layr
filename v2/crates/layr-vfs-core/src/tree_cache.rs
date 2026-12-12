@@ -138,26 +138,59 @@ impl TreeCache {
 
         self.tree_misses.fetch_add(1, Ordering::Relaxed);
         // Perform all disk I/O, decompression, and decryption OUTSIDE the write lock.
-        let decoded = match tree_ref {
-            LowerTreeRef::Git(oid) => Self::decode_git_tree_from_pool(pool, oid)?,
+        let (decoded, virtual_subtrees) = match tree_ref {
+            LowerTreeRef::Git(oid) => (Self::decode_git_tree_from_pool(pool, oid)?, Vec::new()),
             LowerTreeRef::Plain(id) => {
                 let raw = pool.get_blob(id)?;
-                Tree::decode(&raw)?
+                Self::expand_flat_layr_tree(Tree::decode(&raw)?, *id, None)
             }
-            LowerTreeRef::Encrypted {
-                id,
-                layer_name,
-                key,
-            } => {
+            LowerTreeRef::Encrypted { id, layer_name, key } => {
                 let raw = pool.get_private_object(key, layer_name, "tree", id)?;
-                Tree::decode(&raw)?
+                Self::expand_flat_layr_tree(Tree::decode(&raw)?, *id, Some((layer_name, key)))
             }
         };
 
         let arc = Arc::new(decoded);
         let mut w = self.trees.write().unwrap();
+        for (sub_key, sub_tree) in virtual_subtrees {
+            w.entry(sub_key).or_insert(sub_tree);
+        }
         let entry = w.entry(key).or_insert_with(|| arc.clone());
         Ok(entry.clone())
+    }
+
+    fn expand_flat_layr_tree(
+        tree: Tree, root_id: ObjectId, enc: Option<(&String, &layr_objects::LayerKey)>,
+    ) -> (Tree, Vec<(TreeKey, Arc<Tree>)>) {
+        if !tree.entries.keys().any(|k| k.contains('/')) { return (tree, Vec::new()); }
+        let dir_id = |rel: &str| ObjectId::hash_tagged(b"layr-vdir", format!("{root_id}:{rel}").as_bytes());
+        let mut dirs: BTreeMap<String, BTreeMap<String, TreeEntry>> = BTreeMap::from([(String::new(), BTreeMap::new())]);
+        for (full, mut te) in tree.entries {
+            let parts: Vec<&str> = full.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+            let Some((&leaf, parents)) = parts.split_last() else { continue; };
+            let mut prefix = String::new();
+            for seg in parents {
+                let child_rel = if prefix.is_empty() { (*seg).to_string() } else { format!("{prefix}/{seg}") };
+                dirs.entry(prefix.clone()).or_default().entry((*seg).to_string()).or_insert_with(|| TreeEntry {
+                    name: (*seg).to_string(), kind: EntryKind::Dir, mode: 0o755, size: 0, mtime: te.mtime,
+                    git_oid: None, object_id: Some(dir_id(&child_rel)), symlink_target: None,
+                });
+                dirs.entry(child_rel.clone()).or_default();
+                prefix = child_rel;
+            }
+            te.name = leaf.to_string();
+            dirs.entry(prefix).or_default().insert(leaf.to_string(), te);
+        }
+        let root_entries = dirs.remove("").unwrap_or_default();
+        let subtrees = dirs.into_iter().map(|(rel, entries)| {
+            let id = dir_id(&rel);
+            let sub_ref = match enc {
+                Some((layer_name, key)) => LowerTreeRef::Encrypted { id, layer_name: layer_name.clone(), key: key.clone() },
+                None => LowerTreeRef::Plain(id),
+            };
+            (sub_ref.cache_key(), Arc::new(Tree { entries }))
+        }).collect();
+        (Tree { entries: root_entries }, subtrees)
     }
 
     fn decode_git_tree_from_pool(pool: &ObjectPool, oid: &GitOid) -> VfsResult<Tree> {
@@ -185,9 +218,10 @@ impl TreeCache {
                     kind: entry_kind,
                     mode,
                     // Git trees don't store blob sizes; resolved lazily via `git_blob_size`.
+                    // Submodule gitlinks (`0o160000`) point to commits, not trees: expose as empty dir.
                     size: 0,
                     mtime: 0,
-                    git_oid: Some(ge.oid),
+                    git_oid: (ge.mode != 0o160000).then_some(ge.oid),
                     object_id: None,
                     symlink_target: None,
                 },

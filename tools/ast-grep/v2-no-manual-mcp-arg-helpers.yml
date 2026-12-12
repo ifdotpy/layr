@@ -1,0 +1,11 @@
+id: v2-no-manual-mcp-arg-helpers
+language: Rust
+severity: error
+message: Decode MCP tool arguments via `#[derive(Deserialize)]` structs and `de_args` in `layr-cli/src/mcp.rs`; do not reintroduce manual JSON field extractor helpers.
+files:
+  - v2/crates/layr-cli/src/mcp.rs
+rule:
+  kind: function_item
+  has:
+    field: name
+    regex: ^(str_opt|bool_opt|bool_opt_strict)$

@@ -10,6 +10,7 @@ pub enum GitObjKind {
     Blob,
     Tree,
     Commit,
+    Tag,
 }
 
 impl GitObjKind {
@@ -18,6 +19,7 @@ impl GitObjKind {
             Self::Blob => "blob",
             Self::Tree => "tree",
             Self::Commit => "commit",
+            Self::Tag => "tag",
         }
     }
 
@@ -27,6 +29,7 @@ impl GitObjKind {
             "blob" => Ok(Self::Blob),
             "tree" => Ok(Self::Tree),
             "commit" => Ok(Self::Commit),
+            "tag" => Ok(Self::Tag),
             other => bail!("unsupported git object kind '{other}'"),
         }
     }
@@ -143,6 +146,15 @@ pub fn decode_git_tree(raw: &[u8]) -> Result<Vec<GitTreeEntry>> {
             .position(|&b| b == 0)
             .ok_or_else(|| anyhow!("malformed git tree: missing NUL"))?;
         let name = std::str::from_utf8(&raw[i..i + nul])?.to_string();
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.eq_ignore_ascii_case(".git")
+            || name.contains('/')
+            || name.contains('\0')
+        {
+            bail!("malformed git tree: unsafe entry name '{name}'");
+        }
         i += nul + 1;
         if i + 20 > raw.len() {
             bail!("truncated git tree entry oid");
@@ -153,6 +165,38 @@ pub fn decode_git_tree(raw: &[u8]) -> Result<Vec<GitTreeEntry>> {
         out.push(GitTreeEntry { mode, name, oid: GitOid(oid) });
     }
     Ok(out)
+}
+
+/// Zero-allocation lookup for a single entry name in a raw Git tree payload.
+pub fn find_git_tree_entry(raw: &[u8], target_name: &str) -> Result<Option<(GitOid, u32)>> {
+    let target = target_name.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        let sp = raw[i..]
+            .iter()
+            .position(|&b| b == b' ')
+            .ok_or_else(|| anyhow!("malformed git tree: missing space"))?;
+        let mode_end = i + sp;
+        let name_start = mode_end + 1;
+        let nul = raw[name_start..]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| anyhow!("malformed git tree: missing NUL"))?;
+        let name_end = name_start + nul;
+        let oid_start = name_end + 1;
+        if oid_start + 20 > raw.len() {
+            bail!("truncated git tree entry oid");
+        }
+        if &raw[name_start..name_end] == target {
+            let mode_str = std::str::from_utf8(&raw[i..mode_end])?;
+            let mode = u32::from_str_radix(mode_str, 8)?;
+            let mut oid = [0u8; 20];
+            oid.copy_from_slice(&raw[oid_start..oid_start + 20]);
+            return Ok(Some((GitOid(oid), mode)));
+        }
+        i = oid_start + 20;
+    }
+    Ok(None)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

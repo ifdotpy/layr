@@ -305,11 +305,9 @@ impl Repo {
             Ok(Some((bytes, mode)))
         } else {
             let keys = self.layer_keys()?;
-            let key = keys
-                .get(&commit.layer)
-                .ok_or_else(|| anyhow!("missing key for encrypted layer '{}'", commit.layer))?;
+            let key = keys.get(&commit.layer);
             let tree_id = ObjectId::from_hex(&commit.tree_id)?;
-            let plain = self.pool.get_private_object(key, &commit.layer, "tree", &tree_id)?;
+            let plain = self.get_private_object_any_key(&commit.layer, "tree", &tree_id, key)?;
             let tree: layr_objects::Tree = serde_json::from_slice(&plain)?;
             let Some(entry) = tree.entries.get(&norm) else {
                 return Ok(None);
@@ -321,9 +319,7 @@ impl Repo {
             let obj_id = entry
                 .object_id
                 .ok_or_else(|| anyhow!("encrypted tree entry '{norm}' has no object_id"))?;
-            let bytes = self
-                .pool
-                .get_private_object(key, &commit.layer, "blob", &obj_id)?;
+            let bytes = self.get_private_object_any_key(&commit.layer, "blob", &obj_id, key)?;
             let mode = if entry.kind == EntryKind::Executable || (entry.mode & 0o111) != 0 {
                 0o100755
             } else {
@@ -736,6 +732,7 @@ impl Repo {
             active_line: active_line.to_string(),
             matches,
             uncovered_lines,
+            notes: Vec::new(),
         })
     }
 
@@ -890,7 +887,39 @@ impl Repo {
             .unwrap_or_default()
     }
 
-    fn diff_git_tree_paths(
+    pub fn committed_changed_paths(
+        &self, prev_heads: &BTreeMap<String, String>, new_heads: &BTreeMap<String, String>, commits: &[CommitRecord],
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut pairs: Vec<(&str, Option<&str>, &str)> = commits.iter().flat_map(|c| [
+            (c.layer.as_str(), prev_heads.get(&c.layer).map(String::as_str), c.oid.as_str()),
+            (c.layer.as_str(), c.parents.first().map(String::as_str), c.oid.as_str()),
+        ]).collect();
+        pairs.extend(new_heads.iter().filter_map(|(l, n)| {
+            let o = prev_heads.get(l).map(String::as_str);
+            (o != Some(n.as_str())).then_some((l.as_str(), o, n.as_str()))
+        }));
+        for (layer, old_oid, new_oid) in pairs {
+            if old_oid == Some(new_oid) { continue; }
+            let old_c = old_oid.and_then(|o| self.get_commit(o).ok().flatten());
+            let Some(new_c) = self.get_commit(new_oid).ok().flatten() else { continue; };
+            if layer == "main" || self.layer_uses_git_objects(layer) {
+                let _ = self.diff_git_tree_paths("", old_c.as_ref().and_then(|p| GitOid::from_hex(&p.tree_id).ok()), GitOid::from_hex(&new_c.tree_id).ok(), &mut out);
+            } else {
+                let (old_f, new_f) = (old_c.as_ref().and_then(|p| self.read_commit_files(p).ok()).unwrap_or_default(), self.read_commit_files(&new_c).unwrap_or_default());
+                for p in old_f.keys().chain(new_f.keys()) {
+                    if !matches!((old_f.get(p), new_f.get(p)), (Some(a), Some(b)) if a.mode == b.mode && a.symlink == b.symlink && a.bytes == b.bytes) {
+                        out.push(p.clone());
+                    }
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    pub(crate) fn diff_git_tree_paths(
         &self,
         prefix: &str,
         tree_a: Option<GitOid>,

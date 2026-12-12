@@ -151,14 +151,18 @@ impl EpochManager {
         self.epochs_dir.join(rel_path)
     }
 
-    /// Allocate a brand-new unique relative upper file path inside `active_epoch`.
-    pub fn alloc_upper_rel_path(&self) -> VfsResult<(u64, String, PathBuf)> {
-        let epoch = self.active_epoch;
+    /// Allocate a brand-new unique relative upper file path inside an explicit `epoch`.
+    pub fn alloc_upper_in_epoch(&self, epoch: u64) -> VfsResult<(u64, String, PathBuf)> {
         self.ensure_epoch_dir(epoch)?;
         let seq = self.next_file_seq.fetch_add(1, Ordering::AcqRel);
         let rel = format!("e_{epoch}/files/u_{seq}");
         let abs = self.epochs_dir.join(&rel);
         Ok((epoch, rel, abs))
+    }
+
+    /// Allocate a brand-new unique relative upper file path inside `active_epoch`.
+    pub fn alloc_upper_rel_path(&self) -> VfsResult<(u64, String, PathBuf)> {
+        self.alloc_upper_in_epoch(self.active_epoch)
     }
 
     /// CoW-clone an upper file from a frozen epoch into the active writable epoch.
@@ -176,12 +180,29 @@ impl EpochManager {
         self.frozen_epochs.contains(&epoch_id)
     }
 
+    /// Return all frozen checkpoint snapshots in ascending `epoch_id` order.
+    pub fn frozen_snapshots(&self) -> Vec<(u64, OverlaySnapshot)> {
+        self.snapshots.iter().map(|(&id, s)| (id, s.clone())).collect()
+    }
+
+    /// Replace an existing frozen checkpoint snapshot (e.g. after one-time relocation copy-up).
+    pub fn replace_frozen_snapshot(&mut self, epoch_id: u64, snap: OverlaySnapshot) {
+        if self.snapshots.contains_key(&epoch_id) {
+            self.snapshots.insert(epoch_id, snap);
+        }
+    }
+
     /// Freeze the current active epoch with `snapshot` and open a fresh writable epoch on top.
     /// Returns the frozen checkpoint epoch ID.
     pub fn push_checkpoint(&mut self, mut snapshot: OverlaySnapshot) -> VfsResult<u64> {
         let frozen_id = self.active_epoch;
         snapshot.epoch_id = frozen_id;
         self.frozen_epochs.insert(frozen_id);
+        for e in &snapshot.entries {
+            if let SnapshotEntryKind::UpperFile { upper_epoch, .. } = e.kind {
+                self.frozen_epochs.insert(upper_epoch);
+            }
+        }
         self.snapshots.insert(frozen_id, snapshot);
 
         let new_active = self.next_epoch_id;
@@ -195,6 +216,11 @@ impl EpochManager {
     pub fn replay_push_checkpoint(&mut self, epoch_id: u64, mut snapshot: OverlaySnapshot) -> VfsResult<()> {
         snapshot.epoch_id = epoch_id;
         self.frozen_epochs.insert(epoch_id);
+        for e in &snapshot.entries {
+            if let SnapshotEntryKind::UpperFile { upper_epoch, .. } = e.kind {
+                self.frozen_epochs.insert(upper_epoch);
+            }
+        }
         self.snapshots.insert(epoch_id, snapshot);
         let new_active = epoch_id.saturating_add(1);
         self.active_epoch = new_active;
@@ -239,6 +265,19 @@ impl EpochManager {
         self.active_epoch = new_active;
         self.ensure_epoch_dir(new_active)?;
         Ok((snap, new_active))
+    }
+
+    /// Ensure `active_epoch` is at least `epoch` (used after journal replay when a rolled-back
+    /// active epoch wrote files in a higher epoch ID than the last surviving frozen checkpoint).
+    pub fn ensure_active_epoch_at_least(&mut self, epoch: u64) -> VfsResult<()> {
+        if epoch > self.active_epoch && !self.frozen_epochs.contains(&epoch) {
+            self.active_epoch = epoch;
+            if epoch >= self.next_epoch_id {
+                self.next_epoch_id = epoch.saturating_add(1);
+            }
+            self.ensure_epoch_dir(epoch)?;
+        }
+        Ok(())
     }
 
     /// Replay a journaled `EpochRollback` deterministically.
@@ -298,6 +337,12 @@ impl EpochManager {
         Ok(())
     }
 
+    /// Expire all rollback checkpoint snapshots on a live base switch without deleting
+    /// upper files that may still be referenced by active overlay inodes or open handles.
+    pub fn expire_checkpoints(&mut self) {
+        self.snapshots.clear();
+    }
+
     /// Clear all epochs and restart cleanly at epoch 0 (used on `switch_base(..., reset_upper = true)`).
     pub fn reset_all(&mut self) -> VfsResult<()> {
         if self.epochs_dir.is_dir() {
@@ -313,10 +358,12 @@ impl EpochManager {
         }
         self.snapshots.clear();
         self.frozen_epochs.clear();
-        self.active_epoch = 0;
-        self.next_epoch_id = 1;
-        self.next_file_seq.store(1, Ordering::Release);
-        self.ensure_epoch_dir(0)?;
+        // Keep epoch IDs and `next_file_seq` strictly monotonic so late kernel `FORGET` of a
+        // detached pre-reset inode can never collide with or unlink a post-reset upper file.
+        let fresh = self.next_epoch_id;
+        self.next_epoch_id = fresh.saturating_add(1);
+        self.active_epoch = fresh;
+        self.ensure_epoch_dir(fresh)?;
         Ok(())
     }
 

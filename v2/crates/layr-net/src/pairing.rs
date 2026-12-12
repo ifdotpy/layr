@@ -14,7 +14,6 @@ use layr_core::{
 };
 use layr_objects::{unwrap_layer_key, WrappedLayerKey};
 use rand::{rngs::SysRng, TryRng};
-use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -561,6 +560,12 @@ pub async fn pair_with_peer_async(
         added_at: now_unix(),
     };
     register_peer_in_home(home, project_opt, &server_peer)?;
+    for gl in &pair_resp.granted_layers {
+        let tp = project_opt.unwrap_or(&gl.project);
+        if !tp.is_empty() && project_opt != Some(tp) {
+            let _ = register_peer_in_home(home, Some(tp), &server_peer);
+        }
+    }
 
     Ok(PairOutcome {
         remote_name,
@@ -571,49 +576,42 @@ pub async fn pair_with_peer_async(
 }
 
 fn upsert_wrapped_layer(repo: &Repo, gl: &PairGrantedLayer) -> Result<()> {
-    let existing = repo
-        .list_layers()?
-        .into_iter()
-        .find(|l| l.name == gl.layer_name);
-    let mut wrapped_keys = existing.as_ref().map(|l| l.wrapped_keys.clone()).unwrap_or_default();
-    wrapped_keys.retain(|w| w.peer_id != gl.wrapped_key.peer_id);
-    wrapped_keys.push(gl.wrapped_key.clone());
-
-    let paths = if !gl.paths.is_empty() {
-        gl.paths.clone()
+    let vis = if gl.visibility.is_encrypted() {
+        gl.visibility.clone()
     } else {
-        existing.as_ref().map(|l| l.paths.clone()).unwrap_or_default()
+        layr_core::LayerVisibility::Private
     };
-    let key_id = gl
-        .key_id
-        .clone()
-        .or_else(|| existing.and_then(|l| l.key_id));
-    let now = now_unix();
-
-    let vis_str = if gl.visibility.is_encrypted() {
-        gl.visibility.as_str()
-    } else {
-        "private"
+    let rec = layr_core::LayerRecord {
+        name: gl.layer_name.clone(),
+        visibility: vis,
+        key_id: gl.key_id.clone(),
+        wrapped_keys: vec![gl.wrapped_key.clone()],
+        paths: gl.paths.clone(),
+        remote_url: None,
+        created_at: now_unix(),
     };
-    repo.db.write(|tx| {
-        tx.execute(
-            "INSERT INTO layers(name, visibility, key_id, wrapped_keys_json, paths_json, created_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(name) DO UPDATE SET
-               key_id = COALESCE(excluded.key_id, layers.key_id),
-               wrapped_keys_json = excluded.wrapped_keys_json,
-               paths_json = CASE WHEN excluded.paths_json != '[]' THEN excluded.paths_json ELSE layers.paths_json END",
-            params![
-                gl.layer_name,
-                vis_str,
-                key_id,
-                serde_json::to_string(&wrapped_keys)?,
-                serde_json::to_string(&paths)?,
-                now,
-            ],
-        )?;
-        Ok(())
-    })
+    let existing = repo.list_layers()?;
+    if !rec.paths.is_empty() {
+        let mut candidate = existing.clone();
+        let mut changed = false;
+        if let Some(ex) = candidate.iter_mut().find(|l| l.name == rec.name) {
+            if ex.paths.is_empty() { ex.paths = rec.paths.clone(); changed = true; }
+        } else {
+            candidate.push(rec.clone());
+            changed = true;
+        }
+        if changed {
+            repo.verify_layer_routing_preserved(&existing, &candidate)?;
+        }
+    }
+    if let Some(ex) = existing.iter().find(|l| l.name == rec.name)
+        && ex.key_id != rec.key_id
+        && let Ok(active) = repo.layer_keys()
+        && let Some(old_key) = active.get(&rec.name)
+    {
+        repo.archive_layer_key(&rec.name, old_key)?;
+    }
+    repo.db.write(|tx| Repo::merge_wire_layer_tx(tx, &rec, true, false, false))
 }
 
 fn sanitize_remote_name(name: &str, fallback_id: &str) -> String {

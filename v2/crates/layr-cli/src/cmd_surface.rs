@@ -68,29 +68,121 @@ pub fn cmd_new(
     }
 }
 
-pub struct ForkOptions {
-    pub name: Option<String>,
-    pub from: Option<String>,
-    pub from_line: Option<String>,
-    pub attach: Option<PathBuf>,
-    pub mount: Vec<String>,
-    pub no_private: bool,
-    pub read_only: bool,
-    pub allow_write: Vec<String>,
-    pub deny_write: Vec<String>,
-    pub list: bool,
+#[derive(clap::Args, Debug)]
+pub struct PushOciArgs {
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    pub oci_token: Option<String>,
+    #[arg(long, default_value = "arm64", hide_short_help = true, help_heading = "Advanced")]
+    pub arch: String,
+    #[arg(long, default_value = "linux", hide_short_help = true, help_heading = "Advanced")]
+    pub os: String,
+    #[arg(long = "entrypoint", hide_short_help = true, help_heading = "Advanced")]
+    pub entrypoint: Vec<String>,
+    #[arg(long = "cmd", hide_short_help = true, help_heading = "Advanced")]
+    pub cmd: Vec<String>,
+    #[arg(long = "env", hide_short_help = true, help_heading = "Advanced")]
+    pub env: Vec<String>,
+    #[arg(long, default_value = "/", hide_short_help = true, help_heading = "Advanced")]
+    pub workdir: String,
+    #[arg(long, default_value = "0:0", hide_short_help = true, help_heading = "Advanced")]
+    pub user: String,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct ImageSpecArgs {
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub remote: Option<String>,
-    pub socket: PathBuf,
-    pub pod_id: Option<String>,
-    pub cache_name: String,
-    pub target_path: String,
-    pub workspace: Option<PathBuf>,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub s3: Option<String>,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    pub push_oci: Option<String>,
+    #[command(flatten)]
+    pub oci: PushOciArgs,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct NodeServeArgs {
+    /// Node daemon CoW Unix socket (`node` role)
+    #[arg(long, default_value = "/run/layr/api.sock")]
+    pub socket: PathBuf,
+    #[arg(long, default_value = "/mnt/k8s-disks/0/layr")]
+    pub data_root: PathBuf,
+    #[arg(long, default_value = "/run/layr/mounts")]
+    pub mount_root: PathBuf,
+    #[arg(long)]
+    pub peer: Option<String>,
+    #[arg(long)]
+    pub s3: Option<String>,
+    #[arg(long, default_value_t = 512)]
+    pub mem_cache_mb: usize,
+    #[arg(long, default_value_t = 1001)]
+    pub uid: u16,
+    #[arg(long, default_value_t = 1001)]
+    pub gid: u16,
+    /// Optional TCP address to expose read-only Prometheus `/metrics` and `/health` (`node` role, e.g. `0.0.0.0:9108`)
+    #[arg(long)]
+    pub metrics_listen: Option<String>,
+    /// Block device backend for EROFS/ext4 mounts (`node` role): `auto` (ublk if available else nbd), `ublk`, or `nbd`
+    #[arg(long, default_value = "auto")]
+    pub block_backend: String,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct ForkOptions {
+    /// Workspace name (omit to list)
+    pub name: Option<String>,
+    /// Base rev, branch, or `crash:<id>`
+    #[arg(long)]
+    pub from: Option<String>,
+    /// Copy dirty state from another line
+    #[arg(long)]
+    pub from_line: Option<String>,
+    /// Attach existing directory
+    #[arg(long)]
+    pub attach: Option<PathBuf>,
+    /// Warm caches (comma-separated or `all`)
+    #[arg(long, value_delimiter = ',')]
+    pub mount: Vec<String>,
+    /// Omit private layers
+    #[arg(long)]
+    pub no_private: bool,
+    /// Read-only workspace (EROFS)
+    #[arg(long)]
+    pub read_only: bool,
+    /// Write allowlist globs
+    #[arg(long = "allow-write", value_delimiter = ',')]
+    pub allow_write: Vec<String>,
+    /// Write denylist globs
+    #[arg(long = "deny-write", value_delimiter = ',')]
+    pub deny_write: Vec<String>,
+    /// List workspaces
+    #[arg(long, alias = "ls")]
+    pub list: bool,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    pub remote: Option<String>,
+    #[arg(long, default_value = "/run/layr/api.sock", hide_short_help = true, help_heading = "Advanced")]
+    pub socket: PathBuf,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    pub pod_id: Option<String>,
+    #[arg(long, default_value = "target-erofs", hide_short_help = true, help_heading = "Advanced")]
+    pub cache_name: String,
+    #[arg(long, default_value = "target", hide_short_help = true, help_heading = "Advanced")]
+    pub target_path: String,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    pub workspace: Option<PathBuf>,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    pub s3: Option<String>,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub tree_id: Option<String>,
+    #[arg(long = "from-state", hide_short_help = true, help_heading = "Advanced")]
     pub from_state: Option<String>,
+    #[arg(long = "extra-lower", hide_short_help = true, help_heading = "Advanced")]
     pub extra_lower: Vec<String>,
+    #[arg(long, default_value = "erofs-overlay", hide_short_help = true, help_heading = "Advanced")]
     pub mode: String,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub skip_git_mtime_sync: bool,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub mount_crash: bool,
 }
 
@@ -143,18 +235,17 @@ pub fn cmd_fork(ctx: &CliCtx, opts: ForkOptions) -> Result<()> {
         .ok_or_else(|| anyhow!("missing workspace name (use `layr fork <name>` or `layr fork --list`)"))?;
 
     // 3. Fork dirty working copy from another live line, or create fresh CoW workspace.
-    if opts.from_line.is_some() && opts.from.is_none() && opts.attach.is_none() && !opts.no_private && !opts.read_only {
+    if opts.from_line.is_some() {
+        if opts.from.is_some() || opts.attach.is_some() || opts.no_private
+            || opts.read_only || !opts.allow_write.is_empty() || !opts.deny_write.is_empty()
+        {
+            bail!("--from-line cannot be combined with --from, --attach, --no-private, or write-policy flags");
+        }
         cmd_vcs::cmd_line_fork(ctx, name.clone(), opts.from_line)?;
     } else {
         cmd_vcs::cmd_line_new(
-            ctx,
-            name.clone(),
-            opts.from,
-            opts.attach,
-            opts.no_private,
-            opts.read_only,
-            opts.allow_write,
-            opts.deny_write,
+            ctx, name.clone(), opts.from, opts.attach, opts.no_private,
+            opts.read_only, opts.allow_write, opts.deny_write,
         )?;
     }
 
@@ -330,38 +421,52 @@ pub fn cmd_close(
     Ok(())
 }
 
+#[derive(clap::Args, Debug)]
 pub struct SnapOptions {
+    /// Message (omit for checkpoint)
     pub message: Option<String>,
-    pub message_flag: Option<String>,
+    /// Snapshot message (repeat `-m` for multiple paragraphs)
+    #[arg(short = 'm', long = "message", action = clap::ArgAction::Append)]
+    pub message_flag: Vec<String>,
+    /// Target layer (`main`, `private`, ...)
+    #[arg(long)]
     pub layer: Option<String>,
+    /// Amend previous commit
+    #[arg(long)]
     pub amend: bool,
+    /// Allow committing across layers
+    #[arg(long)]
     pub allow_mixed: bool,
+    /// Save 1ms working-copy checkpoint
+    #[arg(long)]
     pub checkpoint: bool,
+    /// Snapshot artifact/cache without moving HEAD
+    #[arg(long)]
     pub artifact: Option<String>,
+    #[arg(long, default_value = "tree", hide_short_help = true, help_heading = "Advanced")]
     pub format: String,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub sweep: bool,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub workspace: Option<PathBuf>,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub image_path: Option<PathBuf>,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub pod_id: Option<String>,
+    #[arg(long, default_value = "/run/layr/api.sock", hide_short_help = true, help_heading = "Advanced")]
     pub socket: PathBuf,
-    pub remote: Option<String>,
-    pub s3: Option<String>,
-    pub push_oci: Option<String>,
-    pub oci_token: Option<String>,
-    pub arch: String,
-    pub os: String,
-    pub entrypoint: Vec<String>,
-    pub cmd: Vec<String>,
-    pub env: Vec<String>,
-    pub workdir: String,
-    pub user: String,
+    #[command(flatten)]
+    pub img: ImageSpecArgs,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub notes: Option<String>,
+    /// Optional path filters
     pub paths: Vec<String>,
 }
 
 /// `layr snap` — commit code (`HEAD`), save a 1ms checkpoint (`--checkpoint`), or snapshot an
 /// immutable binary artifact (`--artifact <name|path>`) without moving `HEAD`.
 pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
+    let message_flag = (!opts.message_flag.is_empty()).then(|| opts.message_flag.join("\n\n"));
     // 1. Binary artifact / cache / image / crash snapshot (NEVER moves HEAD!)
     if let Some(artifact) = opts.artifact {
         let fmt = opts.format.to_ascii_lowercase();
@@ -379,8 +484,8 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
                     opts.workspace,
                     None,
                     None,
-                    opts.notes.or(opts.message).or(opts.message_flag),
-                    opts.remote,
+                    opts.notes.or(opts.message).or(message_flag),
+                    opts.img.remote,
                 );
             }
             "ext4" | "block-cow" => {
@@ -405,21 +510,21 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
             }
             "erofs" => {
                 let p = PathBuf::from(&artifact);
-                if opts.push_oci.is_some() || (p.exists() && opts.workspace.is_none()) {
+                if opts.img.push_oci.is_some() || (p.exists() && opts.workspace.is_none()) {
                     return cmd_node::cmd_image_compose(
                         ctx,
                         vec![p],
-                        opts.arch,
-                        opts.os,
-                        opts.entrypoint,
-                        opts.cmd,
-                        opts.env,
-                        opts.workdir,
-                        opts.user,
-                        opts.remote,
-                        opts.s3,
-                        opts.push_oci,
-                        opts.oci_token,
+                        opts.img.oci.arch,
+                        opts.img.oci.os,
+                        opts.img.oci.entrypoint,
+                        opts.img.oci.cmd,
+                        opts.img.oci.env,
+                        opts.img.oci.workdir,
+                        opts.img.oci.user,
+                        opts.img.remote,
+                        opts.img.s3,
+                        opts.img.push_oci,
+                        opts.img.oci.oci_token,
                     );
                 }
                 return cmd_collab::cmd_cache_save(
@@ -450,7 +555,7 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
     // Fix positional arg ambiguity: when `-m <msg>` is passed alongside positional path(s)
     // (`layr snap -m "msg" src/a.rs`), clap puts the first path into `opts.message`.
     let mut paths = opts.paths;
-    let effective_msg = match (opts.message_flag, opts.message) {
+    let effective_msg = match (message_flag, opts.message) {
         (Some(m), Some(first_path)) => {
             paths.insert(0, first_path);
             Some(m)
@@ -470,10 +575,25 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
         return cmd_vcs::cmd_checkpoint_save(ctx, effective_msg);
     }
 
-    // 3. Standard code snapshot (moves HEAD with layer routing + leak guard)
-    let message = effective_msg.ok_or_else(|| {
-        anyhow!("provide a snapshot message: `layr snap \"fix planner\"` (or omit flags for a checkpoint)")
-    })?;
+    // 3. Standard code snapshot (moves HEAD with layer routing + leak guard).
+    // `layr snap --amend` with no `-m` reuses HEAD's existing commit message.
+    let message = match effective_msg {
+        Some(m) => m,
+        None if opts.amend => {
+            let repo = ctx.open_repo()?;
+            let line = ctx.active_line();
+            let lname = opts.layer.as_deref().unwrap_or("main");
+            let head_oid = repo
+                .resolve_single_rev(Some(&line), lname, "@")?
+                .ok_or_else(|| anyhow!("cannot amend: line '{line}' has no commit on layer '{lname}'"))?;
+            repo.get_commit(&head_oid)?
+                .map(|c| c.message)
+                .ok_or_else(|| anyhow!("cannot amend: commit {head_oid} not found"))?
+        }
+        None => bail!(
+            "provide a snapshot message: `layr snap \"fix planner\"` (or omit flags for a checkpoint)"
+        ),
+    };
     cmd_vcs::cmd_commit(ctx, message, opts.layer, opts.amend, opts.allow_mixed, paths)
 }
 
@@ -550,29 +670,55 @@ pub fn cmd_undo_surface(
     Ok(())
 }
 
+#[derive(clap::Args, Debug)]
 pub struct UnifiedRunOptions {
+    #[arg(default_value = "@")]
     pub rev: String,
+    #[arg(long)]
     pub check: Option<String>,
+    #[arg(long)]
     pub memo: Option<String>,
+    #[arg(long)]
     pub bisect: Option<String>,
+    #[arg(long = "on")]
     pub on_peer: Option<String>,
+    #[arg(long)]
     pub freeze_on_fail: bool,
+    #[arg(long)]
     pub save_caches: bool,
+    #[arg(long)]
     pub keep: bool,
+    #[arg(long)]
     pub sandbox: bool,
+    #[arg(long)]
     pub no_private: bool,
+    #[arg(long)]
     pub no_net: bool,
+    /// Exclusive FIFO machine lease
+    #[arg(long)]
     pub exclusive: bool,
+    /// Shared lease slot capacity
+    #[arg(long)]
     pub slots: Option<usize>,
+    #[arg(long)]
     pub no_lease: bool,
+    #[arg(long, default_value = ".", hide_short_help = true, help_heading = "Advanced")]
     pub workspace: PathBuf,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub remote: Option<String>,
+    #[arg(long = "env-key", hide_short_help = true, help_heading = "Advanced")]
     pub env_keys: Vec<String>,
+    #[arg(long = "exclude", hide_short_help = true, help_heading = "Advanced")]
     pub exclude: Vec<String>,
+    #[arg(long = "input", hide_short_help = true, help_heading = "Advanced")]
     pub extra_inputs: Vec<String>,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub cache_failures: bool,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub no_cache: bool,
+    #[arg(long, default_value = "/run/layr/api.sock", hide_short_help = true, help_heading = "Advanced")]
     pub socket: PathBuf,
+    #[arg(last = true)]
     pub command: Vec<String>,
 }
 
@@ -660,6 +806,9 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
 
     // 1. Bisect mode: `layr run --bisect good..bad -- <cmd...>`
     if let Some(range) = opts.bisect {
+        if opts.sandbox || opts.no_private || opts.no_net || opts.exclusive || opts.slots.is_some() || opts.no_lease {
+            bail!("--bisect does not support --sandbox, --no-private, --no-net, or lease flags");
+        }
         let (good, bad) = range
             .split_once("..")
             .ok_or_else(|| anyhow!("--bisect expects `<good>..<bad>`, got '{range}'"))?;
@@ -675,42 +824,18 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
 
     // 2. Sound VFS memoization mode: `layr run --memo <name> -- <cmd...>`
     if let Some(memo_name) = opts.memo {
+        if opts.sandbox || opts.no_private || opts.no_net || opts.on_peer.is_some() || opts.check.is_some() {
+            bail!("--memo does not support --sandbox, --no-private, --no-net, --on, or --check");
+        }
         let lease_mode = layr_run::resolve_lease_mode(opts.exclusive, opts.slots, opts.no_lease)?;
         let lease = layr_run::MachineLease::acquire(&ctx.home, lease_mode)?;
-        // Propagate active lease ticket directly to the memoized child command without mutating process env.
-        let extra_env: Vec<(String, String)> = lease
-            .ticket_id()
-            .map(|tid| (layr_run::LEASE_TICKET_ENV.to_string(), tid.to_string()))
-            .into_iter()
-            .collect();
-        let res = cmd_node::cmd_memo_run(
-            ctx,
-            memo_name.clone(),
-            opts.workspace.clone(),
-            opts.env_keys,
-            opts.exclude,
-            opts.extra_inputs,
-            opts.remote.clone(),
-            opts.cache_failures,
-            opts.no_cache,
-            extra_env,
-            opts.command.clone(),
-        );
+        let extra_env: Vec<(String, String)> = lease.ticket_id().map(|tid| (layr_run::LEASE_TICKET_ENV.to_string(), tid.to_string())).into_iter().collect();
+        let res = cmd_node::cmd_memo_run(ctx, memo_name.clone(), opts.workspace.clone(), opts.env_keys, opts.exclude, opts.extra_inputs, opts.remote.clone(), opts.cache_failures, opts.no_cache, extra_env, opts.command.clone());
         drop(lease);
         let code = res?;
         if code != 0 && opts.freeze_on_fail {
             let cmd_str = opts.command.join(" ");
-            let _ = cmd_node::cmd_debug_freeze(
-                ctx,
-                opts.socket,
-                None,
-                Some(opts.workspace.clone()),
-                Some(opts.workspace),
-                Some(cmd_str),
-                Some(code),
-                Some(format!("auto-frozen on memo '{memo_name}' failure")),
-                opts.remote,
-            );
+            let _ = cmd_node::cmd_debug_freeze(ctx, opts.socket, None, Some(opts.workspace.clone()), Some(opts.workspace), Some(cmd_str), Some(code), Some(format!("auto-frozen on memo '{memo_name}' failure")), opts.remote);
         }
         return Ok(code);
     }
@@ -764,6 +889,7 @@ pub fn cmd_land(
     peers: Vec<String>,
     drain: bool,
     list_queue: bool,
+    extra: cmd_vcs::LandExtra,
 ) -> Result<()> {
     if list_queue {
         return cmd_collab::cmd_queue_list(ctx);
@@ -773,13 +899,13 @@ pub fn cmd_land(
     }
     if queue {
         let q_target = target.unwrap_or_else(|| "refs/heads/main".to_string());
-        cmd_vcs::cmd_merge(ctx, rev, true, Some(q_target), title, expect)?;
+        cmd_vcs::cmd_merge(ctx, rev, true, Some(q_target), title, expect, extra)?;
         if speculative || !peers.is_empty() {
             cmd_collab::cmd_queue_run(ctx, speculative, max_parallel, peers)?;
         }
         return Ok(());
     }
-    cmd_vcs::cmd_merge(ctx, rev, false, target, title, expect)
+    cmd_vcs::cmd_merge(ctx, rev, false, target, title, expect, extra)
 }
 
 /// `layr push` extended with explicit `oci://` image publishing (`layr push oci://... --from <dir>`).
@@ -796,14 +922,7 @@ pub fn cmd_push_unified(
     force: bool,
     keep_cache_entries: Option<usize>,
     from_dirs: Vec<PathBuf>,
-    oci_token: Option<String>,
-    arch: String,
-    os: String,
-    entrypoint: Vec<String>,
-    cmd: Vec<String>,
-    env: Vec<String>,
-    workdir: String,
-    user: String,
+    oci: PushOciArgs,
 ) -> Result<()> {
     if let Some(ref target) = remote {
         if let Some(oci_ref) = target.strip_prefix("oci://") {
@@ -813,17 +932,17 @@ pub fn cmd_push_unified(
             return cmd_node::cmd_image_compose(
                 ctx,
                 from_dirs,
-                arch,
-                os,
-                entrypoint,
-                cmd,
-                env,
-                workdir,
-                user,
+                oci.arch,
+                oci.os,
+                oci.entrypoint,
+                oci.cmd,
+                oci.env,
+                oci.workdir,
+                oci.user,
                 None,
                 None,
                 Some(oci_ref.to_string()),
-                oci_token,
+                oci.oci_token,
             );
         }
     }
@@ -836,31 +955,28 @@ pub fn cmd_push_unified(
     cmd_net::cmd_push(ctx, remote, layers, caches, tags, all, expect, keep_cache_entries)
 }
 
+#[derive(clap::Args, Debug)]
 pub struct DaemonStartOptions {
+    /// Daemon role: `local` (VFS + PeerServer + cc.sock), `peer` (PeerServer + GC + cc.sock), or `node` (EKS CoW mounts + optional containerd snapshotter)
+    #[arg(long, default_value = "local")]
     pub role: String,
+    #[arg(long, default_value = "0.0.0.0:7420")]
     pub listen: String,
+    /// Periodically check Layr Cloud for new releases and self-update (`local` role)
+    #[arg(long)]
     pub autoupdate: bool,
+    #[arg(long, default_value_t = 86400)]
     pub autoupdate_interval_secs: u64,
-    pub pair: bool,
-    pub layers: Vec<String>,
-    pub ttl: u64,
-    pub pair_project: Option<String>,
-    pub keep_cache_entries: usize,
-    pub gc_interval_secs: u64,
-    pub gc_grace_secs: u64,
-    pub prewarm_pool: bool,
-    pub socket: PathBuf,
-    pub data_root: PathBuf,
-    pub mount_root: PathBuf,
-    pub peer: Option<String>,
-    pub s3: Option<String>,
-    pub mem_cache_mb: usize,
-    pub uid: u16,
-    pub gid: u16,
-    pub metrics_listen: Option<String>,
-    pub block_backend: String,
+    #[command(flatten)]
+    pub peer_flags: cmd_net::PeerServeFlags,
+    #[command(flatten)]
+    pub node: NodeServeArgs,
+    /// Also serve the `containerd` v2 proxy snapshotter alongside the node daemon (`node` role)
+    #[arg(long)]
     pub snapshotter: bool,
+    #[arg(long, default_value = "/run/layr/snapshotter.sock")]
     pub snapshotter_socket: PathBuf,
+    #[arg(long, default_value = "/mnt/k8s-disks/0/layr-snapshotter")]
     pub snapshotter_root: PathBuf,
 }
 
@@ -877,52 +993,46 @@ pub fn cmd_daemon_start(ctx: &CliCtx, opts: DaemonStartOptions) -> Result<()> {
             ctx,
             cmd_net::PeerServeOptions {
                 listen: opts.listen,
-                enable_pair: opts.pair,
                 pair_caps: None,
-                pair_layers: opts.layers,
-                pair_ttl: opts.ttl,
-                pair_project: opts.pair_project,
-                keep_cache_entries: opts.keep_cache_entries,
-                gc_interval_secs: opts.gc_interval_secs,
-                gc_grace_secs: opts.gc_grace_secs,
-                prewarm_pool: opts.prewarm_pool,
+                flags: opts.peer_flags,
             },
         ),
         "node" => {
+            let n = opts.node;
             if !opts.snapshotter {
                 return cmd_node::cmd_node_serve(
                     ctx,
-                    opts.socket,
-                    opts.data_root,
-                    opts.mount_root,
-                    opts.peer,
-                    opts.s3,
-                    opts.mem_cache_mb,
-                    opts.uid,
-                    opts.gid,
-                    opts.metrics_listen,
-                    opts.block_backend,
+                    n.socket,
+                    n.data_root,
+                    n.mount_root,
+                    n.peer,
+                    n.s3,
+                    n.mem_cache_mb,
+                    n.uid,
+                    n.gid,
+                    n.metrics_listen,
+                    n.block_backend,
                 );
             }
-            let backend: BlockBackendMode = opts.block_backend.parse()?;
+            let backend: BlockBackendMode = n.block_backend.parse()?;
             let node_cfg = NodeDaemonConfig {
-                socket_path: opts.socket.clone(),
-                data_root: opts.data_root,
-                mount_root: opts.mount_root,
+                socket_path: n.socket.clone(),
+                data_root: n.data_root,
+                mount_root: n.mount_root,
                 layr_home: ctx.home.clone(),
-                peer_url: opts.peer.clone(),
-                s3_prefix: opts.s3,
-                mem_cache_mb: opts.mem_cache_mb,
-                default_uid: opts.uid,
-                default_gid: opts.gid,
-                metrics_listen: opts.metrics_listen,
+                peer_url: n.peer.clone(),
+                s3_prefix: n.s3,
+                mem_cache_mb: n.mem_cache_mb,
+                default_uid: n.uid,
+                default_gid: n.gid,
+                metrics_listen: n.metrics_listen,
                 block_backend: backend,
             };
             let snap_cfg = SnapshotterConfig {
                 socket_path: opts.snapshotter_socket,
                 root_dir: opts.snapshotter_root,
-                node_socket: opts.socket,
-                default_peer: opts.peer,
+                node_socket: n.socket,
+                default_peer: n.peer,
             };
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()

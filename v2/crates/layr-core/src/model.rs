@@ -105,7 +105,17 @@ pub struct LineRecord {
     pub dirty_paths: Vec<String>,
     #[serde(default)]
     pub unlanded_paths: Vec<String>,
+    #[serde(default)]
+    pub storage_id: Option<String>,
+    #[serde(default)]
+    pub is_attached: bool,
     pub created_at: i64,
+}
+
+impl LineRecord {
+    pub fn storage_key(&self) -> &str {
+        self.storage_id.as_deref().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

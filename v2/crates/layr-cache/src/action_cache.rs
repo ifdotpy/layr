@@ -16,6 +16,10 @@
 //! - Passes through transparently on any preprocessor failure, empty/failed `--version`,
 //!   or non-deterministic `__DATE__`/`__TIME__`/`__TIMESTAMP__` macro usage.
 
+use crate::cache_common::{
+    is_native_executable_binary, lookup_action_oid, read_json_counters, run_passthrough,
+    update_json_counters, upsert_action_row, write_json_counters,
+};
 use crate::digest_cache::{file_stat_key, hash_file_blake3, hash_file_blake3_cached, FileStatKey};
 use anyhow::{anyhow, bail, Context, Result};
 use layr_core::{now_unix, ProjectDb};
@@ -951,35 +955,6 @@ fn compute_action_key(
     format!("cc:{}", hex::encode(hasher.finalize().as_bytes()))
 }
 
-fn lookup_action_oid(db: &ProjectDb, key: &str) -> Result<Option<ObjectId>> {
-    db.read(|conn| {
-        let mut stmt = conn.prepare("SELECT object_id FROM action_cache WHERE key = ?1")?;
-        let mut rows = stmt.query(params![key])?;
-        if let Some(r) = rows.next()? {
-            let s: String = r.get(0)?;
-            Ok(ObjectId::from_hex(&s).ok())
-        } else {
-            Ok(None)
-        }
-    })
-}
-
-fn upsert_action_row(db: &ProjectDb, key: &str, oid: &ObjectId, stored_len: i64) -> Result<()> {
-    let now = now_unix();
-    db.write(|tx| {
-        tx.execute(
-            "INSERT INTO action_cache(key, object_id, bytes, created_at, last_used_at)
-             VALUES(?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(key) DO UPDATE SET
-                object_id = excluded.object_id,
-                bytes = excluded.bytes,
-                last_used_at = excluded.last_used_at",
-            params![key, oid.to_hex(), stored_len, now, now],
-        )?;
-        Ok(())
-    })
-}
-
 fn compute_direct_key(
     version: &str,
     parsed: &ParsedCompile,
@@ -1368,19 +1343,15 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
     > = OnceLock::new();
 
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let meta = fs::metadata(&canon).ok()?;
+    let mut file = fs::File::open(&canon).ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() {
         return None;
     }
     let stat_key = file_stat_key(&meta);
     let now = now_unix();
-    #[cfg(unix)]
-    let safe_to_cache = stat_key.mtime_secs > 0
-        && stat_key.mtime_secs.saturating_add(1) < now
-        && stat_key.ctime_secs > 0
-        && stat_key.ctime_secs.saturating_add(1) < now;
-    #[cfg(not(unix))]
-    let safe_to_cache = false;
+    let safe_to_cache = crate::digest_cache::stat_is_outside_racy_window(&stat_key, now)
+        && crate::digest_cache::dev_has_trusted_ctime(stat_key.dev, &file);
 
     let mem = MEM_CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
     if safe_to_cache {
@@ -1420,8 +1391,23 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
         }
     }
 
-    let digest = hash_file_blake3(&canon).ok()?;
-    if safe_to_cache {
+    use std::io::Read as _;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize().to_hex().to_string();
+    let stable_after = safe_to_cache
+        && file
+            .metadata()
+            .ok()
+            .is_some_and(|m2| file_stat_key(&m2) == stat_key);
+    if stable_after {
         if let Ok(mut guard) = mem.write() {
             if guard.len() >= 1024 {
                 guard.clear();
@@ -1461,27 +1447,6 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
         }
     }
     Some(digest)
-}
-
-fn is_native_executable_binary(path: &Path) -> bool {
-    use std::io::Read;
-    let Ok(mut f) = fs::File::open(path) else {
-        return false;
-    };
-    let mut magic = [0u8; 4];
-    if f.read_exact(&mut magic).is_err() {
-        return false;
-    }
-    matches!(
-        &magic,
-        b"\x7fELF"
-            | b"\xfe\xed\xfa\xcf"
-            | b"\xcf\xfa\xed\xfe"
-            | b"\xfe\xed\xfa\xce"
-            | b"\xce\xfa\xed\xfe"
-            | b"\xca\xfe\xba\xbe"
-            | b"\xbe\xba\xfe\xca"
-    ) || &magic[..2] == b"MZ"
 }
 
 fn resolve_compiler_on_path(compiler: &str, cwd: &Path) -> Option<PathBuf> {
@@ -1626,36 +1591,8 @@ fn compiler_version_fingerprint(
     Some(format!("{identity}\n{combined}"))
 }
 
-fn run_passthrough(compiler: &str, args: &[String]) -> Result<i32> {
-    let status = Command::new(compiler)
-        .args(args)
-        .status()
-        .with_context(|| format!("exec compiler '{compiler}'"))?;
-    Ok(status.code().unwrap_or(1))
-}
-
 fn write_output_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("out");
-    let tmp = parent.join(format!(
-        ".{file_name}.layr-cc.{}.{}.tmp",
-        std::process::id(),
-        seq
-    ));
-    fs::write(&tmp, bytes).with_context(|| format!("write temp {}", tmp.display()))?;
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
-    }
-    Ok(())
+    crate::cache_common::write_output_file_atomic(path, bytes, "layr-cc", false)
 }
 
 fn commit_temp_file(tmp: &Path, dest: &Path) -> Result<()> {
@@ -1708,44 +1645,16 @@ enum CounterKind {
     Passthrough,
 }
 
-static STATS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-fn stats_file_path(db: &ProjectDb) -> PathBuf {
-    db.path().with_file_name(STATS_FILE_NAME)
-}
-
 fn read_counters(db: &ProjectDb) -> PersistedCounters {
-    let path = stats_file_path(db);
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    read_json_counters(db, STATS_FILE_NAME)
 }
 
 fn write_counters(db: &ProjectDb, c: &PersistedCounters) -> Result<()> {
-    let lock = STATS_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock.lock().map_err(|_| anyhow!("stats lock poisoned"))?;
-    let path = stats_file_path(db);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    let bytes = serde_json::to_vec(c)?;
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    write_json_counters(db, STATS_FILE_NAME, c)
 }
 
 fn bump_counter(db: &ProjectDb, kind: CounterKind) -> Result<()> {
-    let lock = STATS_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock.lock().map_err(|_| anyhow!("stats lock poisoned"))?;
-    let path = stats_file_path(db);
-    let mut c: PersistedCounters = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    match kind {
+    update_json_counters(db, STATS_FILE_NAME, |c: &mut PersistedCounters| match kind {
         CounterKind::Hit => c.hits += 1,
         CounterKind::DirectHit => {
             c.hits += 1;
@@ -1763,13 +1672,5 @@ fn bump_counter(db: &ProjectDb, kind: CounterKind) -> Result<()> {
         CounterKind::RemoteError => c.remote_errors += 1,
         CounterKind::Miss => c.misses += 1,
         CounterKind::Passthrough => c.passthroughs += 1,
-    }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp, serde_json::to_vec(&c)?)?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    })
 }

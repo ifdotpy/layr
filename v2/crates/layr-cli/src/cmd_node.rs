@@ -13,7 +13,6 @@ use layr_node::{
     SnapshotterConfig, DEFAULT_CACHE_CHUNK_SIZE, DEFAULT_IMAGE_CHUNK_SIZE,
 };
 use layr_objects::ObjectPool;
-use rusqlite::params;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -153,7 +152,7 @@ pub fn cmd_node_mount(
     }
 
     if ctx.json {
-        println!("{}", serde_json::to_string(&rep)?);
+        ctx.emit_json(&rep)?;
     } else {
         println!(
             "Mounted '{cache_name}' at {} (tree={}, bytes={}, shared_ro_hit={}, meta_chunks={}, mount_ms={})",
@@ -199,7 +198,7 @@ pub fn cmd_node_freeze(
         },
     )?;
     if ctx.json {
-        println!("{}", serde_json::to_string(&rep)?);
+        ctx.emit_json(&rep)?;
     } else {
         println!(
             "Froze state {} ({} files, {} bytes, pushed_chunks={}, freeze_ms={})",
@@ -212,7 +211,7 @@ pub fn cmd_node_freeze(
 pub fn cmd_node_status(ctx: &CliCtx, socket: PathBuf) -> Result<()> {
     let rep = node_health(&socket)?;
     if ctx.json {
-        println!("{}", serde_json::to_string(&rep)?);
+        ctx.emit_json(&rep)?;
     } else {
         println!(
             "Layr NodeDaemon v{} ({}): ro_trees={} pod_mounts={} mem_hits={} nvme_hits={} remote_fetches={} fetched_mb={:.1} nvme_pool_mb={:.1}",
@@ -256,32 +255,21 @@ pub fn save_erofs_cache_entry(
     )?;
     let plat = PlatformKey::for_adapter(adapter);
     let now = now_unix();
-    repo.db.write(|tx| {
-        tx.execute(
-            "INSERT INTO cache_entries(
-                commit_oid, cache_name, os, arch, toolchain, tree_id,
-                baseline_mtime, bytes, created_at, last_used_at
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(commit_oid, cache_name, os, arch, toolchain) DO UPDATE SET
-                tree_id = excluded.tree_id,
-                baseline_mtime = excluded.baseline_mtime,
-                bytes = excluded.bytes,
-                last_used_at = excluded.last_used_at",
-            params![
-                commit_oid,
-                cache_name,
-                plat.os,
-                plat.arch,
-                plat.toolchain,
-                rep.tree_id.to_hex(),
-                baseline,
-                rep.manifest.total_bytes as i64,
-                now,
-                now,
-            ],
-        )?;
-        Ok(())
-    })?;
+    layr_cache::CacheManager::record_entry(
+        repo,
+        &layr_cache::CacheEntryRecord {
+            commit_oid: commit_oid.to_string(),
+            cache_name: cache_name.to_string(),
+            os: plat.os,
+            arch: plat.arch,
+            toolchain: plat.toolchain,
+            tree_id: rep.tree_id,
+            baseline_mtime: baseline,
+            bytes: rep.manifest.total_bytes,
+            created_at: now,
+            last_used_at: now,
+        },
+    )?;
     println!(
         "Saved EROFS cache '{cache_name}' for {} ({} bytes, {} chunks, {} meta_chunks, tree {})",
         short_oid(commit_oid),
@@ -326,32 +314,21 @@ pub fn cmd_cache_save_ext4(
     let rep = build_raw_ext4_tree_to_pool(&image_path, baseline, DEFAULT_IMAGE_CHUNK_SIZE, &repo.pool)?;
     let plat = PlatformKey::for_adapter("noop");
     let now = now_unix();
-    repo.db.write(|tx| {
-        tx.execute(
-            "INSERT INTO cache_entries(
-                commit_oid, cache_name, os, arch, toolchain, tree_id,
-                baseline_mtime, bytes, created_at, last_used_at
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(commit_oid, cache_name, os, arch, toolchain) DO UPDATE SET
-                tree_id = excluded.tree_id,
-                baseline_mtime = excluded.baseline_mtime,
-                bytes = excluded.bytes,
-                last_used_at = excluded.last_used_at",
-            params![
-                commit_oid,
-                cache_name,
-                plat.os,
-                plat.arch,
-                plat.toolchain,
-                rep.tree_id.to_hex(),
-                baseline,
-                rep.manifest.total_bytes as i64,
-                now,
-                now,
-            ],
-        )?;
-        Ok(())
-    })?;
+    layr_cache::CacheManager::record_entry(
+        &repo,
+        &layr_cache::CacheEntryRecord {
+            commit_oid: commit_oid.clone(),
+            cache_name: cache_name.clone(),
+            os: plat.os,
+            arch: plat.arch,
+            toolchain: plat.toolchain,
+            tree_id: rep.tree_id,
+            baseline_mtime: baseline,
+            bytes: rep.manifest.total_bytes,
+            created_at: now,
+            last_used_at: now,
+        },
+    )?;
     println!(
         "Saved ext4 CoW image '{cache_name}' for {} ({} bytes, {} chunks, tree {})",
         short_oid(&commit_oid),
@@ -401,7 +378,7 @@ pub fn cmd_image_compose(
     };
     let rep = compose_and_publish_image(&ctx.home, &pool, &spec)?;
     if ctx.json {
-        println!("{}", serde_json::to_string(&rep)?);
+        ctx.emit_json(&rep)?;
     } else {
         println!(
             "Composed EROFS image tree={} ({} files, {} bytes, {} chunks, {} pushed) in {} ms (push {} ms)",
@@ -488,7 +465,7 @@ pub fn cmd_memo_run(
     )?;
 
     if ctx.json {
-        println!("{}", serde_json::to_string(&rep)?);
+        ctx.emit_json(&rep)?;
     } else {
         if !rep.stdout.is_empty() {
             print!("{}", rep.stdout);
@@ -554,7 +531,7 @@ pub fn cmd_debug_freeze(
         },
     )?;
     if ctx.json {
-        println!("{}", serde_json::to_string(&rep)?);
+        ctx.emit_json(&rep)?;
     } else {
         println!(
             "Frozen crash snapshot state_id={} ({} files, {} bytes, {} ms)",
@@ -585,7 +562,7 @@ pub fn cmd_debug_restore(
         mount,
     )?;
     if ctx.json {
-        println!("{}", serde_json::to_string(&rep)?);
+        ctx.emit_json(&rep)?;
     } else {
         println!(
             "Restored crash snapshot {} -> {} (Ed25519: PASS, {} files, mounted={:?}, {} ms)",

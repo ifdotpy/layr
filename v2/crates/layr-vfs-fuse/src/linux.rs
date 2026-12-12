@@ -1543,9 +1543,10 @@ impl FuseHub {
         layers: Vec<LayerSpec>,
         baseline_mtime: Option<i64>,
         reset_upper: bool,
+        clear_paths: &[String],
     ) -> Result<usize> {
         let (vfs, notifier) = self.get_line_with_notifier(name)?;
-        let targets = vfs.switch_base_with_invalidations(layers, baseline_mtime, reset_upper)?;
+        let targets = vfs.switch_base_clearing_paths(layers, baseline_mtime, reset_upper, clear_paths)?;
         invalidate_kernel_caches(&notifier, &targets)?;
         Ok(targets.len())
     }
@@ -2274,6 +2275,7 @@ mod tests {
                 vec![LayerSpec::git("main", main_v2, 1_700_000_200)],
                 Some(1_700_000_200),
                 true,
+                &[],
             )
             .unwrap();
         assert!(sb_invalidated >= 1);

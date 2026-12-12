@@ -1,0 +1,12 @@
+id: v2-no-direct-json-println
+language: Rust
+severity: error
+message: Use `ctx.emit_json(&value)?` from `context.rs` instead of `println!("{}", serde_json::to_string(...))` in `layr-cli`.
+files:
+  - v2/crates/layr-cli/src/**/*.rs
+ignores:
+  - v2/crates/layr-cli/src/context.rs
+rule:
+  any:
+    - pattern: println!("{}", serde_json::to_string($$$))
+    - pattern: println!("{}", serde_json::to_string_pretty($$$))

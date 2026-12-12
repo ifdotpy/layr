@@ -276,6 +276,19 @@ mod tests {
         assert_eq!(r2.exit_code, 0);
         assert_eq!(r2.stdout, r1.stdout);
 
+        // 2b. Round 45: identical inputs in a DIFFERENT workspace (e.g. another line) MUST HIT
+        //     and attestation MUST NOT leak plaintext local workspace paths!
+        let ws_fork = dir.join("ws-fork");
+        fs::create_dir_all(&ws_fork).unwrap();
+        fs::write(ws_fork.join("input.txt"), b"v1").unwrap();
+        fs::write(ws_fork.join("unrelated.txt"), b"zzz").unwrap();
+        let mut fork_spec = spec.clone();
+        fork_spec.workspace = ws_fork;
+        let r2_fork = run_memoized(&home, &fork_spec).unwrap();
+        assert!(r2_fork.hit && r2_fork.stdout == r1.stdout, "identical inputs must HIT across lines/workspaces");
+        let att_raw = fs::read_to_string(home.join("memo_cache").join(format!("att-{}.json", r1.attestation_id))).unwrap();
+        assert!(!att_raw.contains("phase3-memo") && !att_raw.contains("__LAYR_MEMO_WORKSPACE"), "attestation must not leak local workspace path");
+
         // 3. Modify read input -> MUST MISS!
         fs::write(ws.join("input.txt"), b"v2").unwrap();
         let r3 = run_memoized(&home, &spec).unwrap();

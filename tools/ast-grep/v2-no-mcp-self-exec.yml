@@ -1,0 +1,10 @@
+id: v2-no-mcp-self-exec
+language: Rust
+severity: error
+message: "All MCP tools in `layr-cli/src/mcp.rs` must dispatch in-process; never spawn `std::process::Command` self-subprocesses from `mcp.rs`."
+files:
+  - v2/crates/layr-cli/src/mcp.rs
+rule:
+  any:
+    - pattern: std::process::Command::new($$$)
+    - pattern: Command::new($$$)

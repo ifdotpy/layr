@@ -197,6 +197,17 @@ pub struct InodeInit {
     pub opaque: bool,
 }
 
+impl InodeInit {
+    pub fn new(kind: FileType, parent_ino: u64, name: String, mode: u32, mtime: i64) -> Self {
+        Self {
+            kind, parent_ino, name, mode, size: 0, mtime, mtime_nsec: 0,
+            has_explicit_mtime: false, in_upper: false, initial_nlookup: 0,
+            lower_ref: None, upper_rel_path: None, upper_epoch: None,
+            symlink_target: None, is_managed_link: false, opaque: false,
+        }
+    }
+}
+
 struct Slot {
     generation: u64,
     node: Option<Arc<Inode>>,

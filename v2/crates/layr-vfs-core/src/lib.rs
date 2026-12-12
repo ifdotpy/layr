@@ -1564,4 +1564,1055 @@ mod tests {
         vfs.unmount();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn switch_base_clearing_paths_rebinds_nested_dir_to_new_lower_tree() {
+        let dir = tmp_dir("switch-base-nested");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tree_cache = Arc::new(TreeCache::new());
+
+        let old_blob = pool.put_git_object(GitObjKind::Blob, b"old\n").unwrap();
+        let keep_blob = pool.put_git_object(GitObjKind::Blob, b"keep-base\n").unwrap();
+        let src_old = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "file".into(), oid: old_blob },
+                    GitTreeEntry { mode: 0o100644, name: "keep".into(), oid: keep_blob },
+                ]),
+            )
+            .unwrap();
+        let root_old = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry { mode: 0o040000, name: "src".into(), oid: src_old }]),
+            )
+            .unwrap();
+
+        let new_blob = pool.put_git_object(GitObjKind::Blob, b"new\n").unwrap();
+        let src_new = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "file".into(), oid: new_blob },
+                    GitTreeEntry { mode: 0o100644, name: "keep".into(), oid: keep_blob },
+                ]),
+            )
+            .unwrap();
+        let root_new = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry { mode: 0o040000, name: "src".into(), oid: src_new }]),
+            )
+            .unwrap();
+
+        let vfs = LineVfs::open(LineConfig::new(
+            "nested",
+            dir.join("state"),
+            pool,
+            tree_cache,
+            vec![LayerSpec::git("main", root_old, 1_700_000_000)],
+            1_700_000_000,
+        ))
+        .unwrap();
+
+        // Dirty BOTH `src/file` and `src/keep`, then switch base clearing ONLY `src/file`.
+        let src_dir = vfs.lookup(ROOT_INO, "src").unwrap();
+        let f_ino = vfs.lookup(src_dir.ino, "file").unwrap().ino;
+        vfs.write(f_ino, 0, b"new\n").unwrap();
+        let k_ino = vfs.lookup(src_dir.ino, "keep").unwrap().ino;
+        vfs.write(k_ino, 0, b"dirty-keep\n").unwrap();
+
+        vfs.switch_base_clearing_paths(
+            vec![LayerSpec::git("main", root_new, 1_700_000_100)],
+            Some(1_700_000_100),
+            false,
+            &["src/file".to_string()],
+        )
+        .unwrap();
+
+        let src_after = vfs.lookup(ROOT_INO, "src").unwrap();
+        let file_after = vfs.lookup(src_after.ino, "file").unwrap();
+        assert_eq!(vfs.read(file_after.ino, 0, 64).unwrap(), b"new\n");
+        let keep_after = vfs.lookup(src_after.ino, "keep").unwrap();
+        assert_eq!(vfs.read(keep_after.ino, 0, 64).unwrap(), b"dirty-keep\n");
+
+        vfs.unmount();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_base_clearing_paths_preserves_chmod_renames_and_recreated_opaque_dir() {
+        let dir = std::env::temp_dir().join(format!("layr-vfs-r3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tree_cache = Arc::new(TreeCache::new());
+
+        let b_run = pool.put_git_object(GitObjKind::Blob, b"#!/bin/sh\necho hi\n").unwrap();
+        let b_a = pool.put_git_object(GitObjKind::Blob, b"a-old\n").unwrap();
+        let b_r = pool.put_git_object(GitObjKind::Blob, b"ren-file\n").unwrap();
+        let b_dc = pool.put_git_object(GitObjKind::Blob, b"dir-child\n").unwrap();
+        let b_old = pool.put_git_object(GitObjKind::Blob, b"old-in-d\n").unwrap();
+        let moved_t = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "child.txt".into(), oid: b_dc },
+        ])).unwrap();
+        let d_old_t = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "old.txt".into(), oid: b_old },
+        ])).unwrap();
+        let root_old = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "a.txt".into(), oid: b_a },
+            GitTreeEntry { mode: 0o040000, name: "d".into(), oid: d_old_t },
+            GitTreeEntry { mode: 0o040000, name: "dir1".into(), oid: moved_t },
+            GitTreeEntry { mode: 0o100644, name: "ren.txt".into(), oid: b_r },
+            GitTreeEntry { mode: 0o100644, name: "run.sh".into(), oid: b_run },
+        ])).unwrap();
+
+        let b_a_new = pool.put_git_object(GitObjKind::Blob, b"a-new\n").unwrap();
+        let b_d_new = pool.put_git_object(GitObjKind::Blob, b"new-in-d\n").unwrap();
+        let d_new_t = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "new.txt".into(), oid: b_d_new },
+        ])).unwrap();
+        let root_new = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "a.txt".into(), oid: b_a_new },
+            GitTreeEntry { mode: 0o040000, name: "d".into(), oid: d_new_t },
+            GitTreeEntry { mode: 0o040000, name: "dir1".into(), oid: moved_t },
+            GitTreeEntry { mode: 0o100644, name: "ren.txt".into(), oid: b_r },
+            GitTreeEntry { mode: 0o100644, name: "run.sh".into(), oid: b_run },
+        ])).unwrap();
+
+        let vfs = LineVfs::open(LineConfig::new(
+            "r3", dir.join("state"), pool, tree_cache,
+            vec![LayerSpec::git("main", root_old, 1_700_000_000)], 1_700_000_000,
+        )).unwrap();
+
+        // 1. chmod +x run.sh (LowerFileMeta), rename ren.txt -> ren2.txt, rename dir1 -> dir2
+        let run_ino = vfs.lookup(ROOT_INO, "run.sh").unwrap().ino;
+        vfs.setattr(run_ino, SetAttr { mode: Some(0o755), ..Default::default() }).unwrap();
+        vfs.rename(ROOT_INO, "ren.txt", ROOT_INO, "ren2.txt").unwrap();
+        vfs.rename(ROOT_INO, "dir1", ROOT_INO, "dir2").unwrap();
+        // 2. Delete & recreate dir `d` (opaque) with `d/new.txt`, and edit `a.txt`
+        let d_ino = vfs.lookup(ROOT_INO, "d").unwrap().ino;
+        vfs.unlink(d_ino, "old.txt").unwrap();
+        vfs.rmdir(ROOT_INO, "d").unwrap();
+        let d_rec = vfs.mkdir(ROOT_INO, "d", 0o755).unwrap();
+        let dn = vfs.create(d_rec.ino, "new.txt", 0o644).unwrap();
+        vfs.write(dn.ino, 0, b"new-in-d\n").unwrap();
+        let a_ino = vfs.lookup(ROOT_INO, "a.txt").unwrap().ino;
+        vfs.write(a_ino, 0, b"a-new\n").unwrap();
+
+        // Switch clearing ONLY a.txt + d/old.txt + d/new.txt (simulating partial snap of a.txt and d)
+        vfs.switch_base_clearing_paths(
+            vec![LayerSpec::git("main", root_new, 1_700_000_100)],
+            Some(1_700_000_100),
+            false,
+            &["a.txt".into(), "d/old.txt".into(), "d/new.txt".into()],
+        ).unwrap();
+
+        // All unselected changes MUST survive AND newly committed d/new.txt MUST be visible!
+        let run_after = vfs.lookup(ROOT_INO, "run.sh").unwrap();
+        assert_eq!(run_after.mode & 0o777, 0o755, "unselected chmod +x must survive");
+        let ren2 = vfs.lookup(ROOT_INO, "ren2.txt").unwrap();
+        assert_eq!(vfs.read(ren2.ino, 0, 64).unwrap(), b"ren-file\n");
+        let dir2 = vfs.lookup(ROOT_INO, "dir2").unwrap();
+        let child = vfs.lookup(dir2.ino, "child.txt").unwrap();
+        assert_eq!(vfs.read(child.ino, 0, 64).unwrap(), b"dir-child\n");
+        let d_after = vfs.lookup(ROOT_INO, "d").unwrap();
+        let dnew_after = vfs.lookup(d_after.ino, "new.txt").unwrap();
+        assert_eq!(vfs.read(dnew_after.ino, 0, 64).unwrap(), b"new-in-d\n");
+
+        vfs.unmount();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_base_round4_nested_opaque_concurrent_save_open_fd_renamed_dir_and_reclaim() {
+        let dir = std::env::temp_dir().join(format!("layr-vfs-r4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+
+        let mk_blob = |s: &[u8]| pool.put_git_object(GitObjKind::Blob, s).unwrap();
+        let mk_tree = |es: &[GitTreeEntry]| pool.put_git_object(GitObjKind::Tree, &encode_git_tree(es)).unwrap();
+
+        let b_a = mk_blob(b"sub-a\n");
+        let b_b = mk_blob(b"sub-b\n");
+        let b_f = mk_blob(b"top-f\n");
+        let b_lib = mk_blob(b"pub fn lib() {}\n");
+        let b_rep = mk_blob(b"was-file\n");
+        let b_conc = mk_blob(b"v0\n");
+        let b_sym = mk_blob(b"target-orig");
+        let sub_old = mk_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a },
+            GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_b },
+        ]);
+        let d_old = mk_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "f".into(), oid: b_f },
+            GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: sub_old },
+        ]);
+        let src_old = mk_tree(&[GitTreeEntry { mode: 0o100644, name: "lib.rs".into(), oid: b_lib }]);
+        let root_old = mk_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "conc.txt".into(), oid: b_conc },
+            GitTreeEntry { mode: 0o040000, name: "d".into(), oid: d_old },
+            GitTreeEntry { mode: 0o100644, name: "f2d".into(), oid: b_rep },
+            GitTreeEntry { mode: 0o120000, name: "link1".into(), oid: b_sym },
+            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: src_old },
+        ]);
+
+        let b_new = mk_blob(b"new-in-sub\n");
+        let b_added = mk_blob(b"added\n");
+        let b_tr = mk_blob(b"tracked\n");
+        let b_conc_v1 = mk_blob(b"v1\n");
+        let sub_new = mk_tree(&[GitTreeEntry { mode: 0o100644, name: "new".into(), oid: b_new }]);
+        let d_new = mk_tree(&[GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: sub_new }]);
+        let dest_new = mk_tree(&[GitTreeEntry { mode: 0o100644, name: "added".into(), oid: b_added }]);
+        let f2d_new = mk_tree(&[GitTreeEntry { mode: 0o100644, name: "tracked".into(), oid: b_tr }]);
+        let root_new = mk_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "conc.txt".into(), oid: b_conc_v1 },
+            GitTreeEntry { mode: 0o040000, name: "d".into(), oid: d_new },
+            GitTreeEntry { mode: 0o040000, name: "dest".into(), oid: dest_new },
+            GitTreeEntry { mode: 0o040000, name: "f2d".into(), oid: f2d_new },
+            GitTreeEntry { mode: 0o120000, name: "link1".into(), oid: b_sym },
+            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: src_old },
+        ]);
+
+        let vfs = LineVfs::open(LineConfig::new(
+            "r4", dir.join("state"), pool.clone(), tc.clone(),
+            vec![LayerSpec::git("main", root_old, 1_700_000_000)], 1_700_000_000,
+        )).unwrap();
+
+        // 1. Hold an open FD (nlookup = 1) on `conc.txt` (v0)
+        let held_ino = vfs.lookup(ROOT_INO, "conc.txt").unwrap().ino;
+        // 2. Concurrent save: write v2 on `conc.txt`, while new lower only committed v1!
+        let conc_w = vfs.lookup(ROOT_INO, "conc.txt").unwrap().ino;
+        vfs.write(conc_w, 0, b"v2\n").unwrap();
+        // 3. Delete & recreate nested opaque dir `d/sub/new`
+        let d_i = vfs.lookup(ROOT_INO, "d").unwrap().ino;
+        let sub_i = vfs.lookup(d_i, "sub").unwrap().ino;
+        vfs.unlink(sub_i, "a").unwrap();
+        vfs.unlink(sub_i, "b").unwrap();
+        vfs.rmdir(d_i, "sub").unwrap();
+        vfs.unlink(d_i, "f").unwrap();
+        vfs.rmdir(ROOT_INO, "d").unwrap();
+        let d2 = vfs.mkdir(ROOT_INO, "d", 0o755).unwrap();
+        let s2 = vfs.mkdir(d2.ino, "sub", 0o755).unwrap();
+        let nf = vfs.create(s2.ino, "new", 0o644).unwrap();
+        vfs.write(nf.ino, 0, b"new-in-sub\n").unwrap();
+        // 4. File-to-dir replacement `f2d` with tracked + ignored child
+        vfs.unlink(ROOT_INO, "f2d").unwrap();
+        let f2d_d = vfs.mkdir(ROOT_INO, "f2d", 0o755).unwrap();
+        let f2d_t = vfs.create(f2d_d.ino, "tracked", 0o644).unwrap();
+        vfs.write(f2d_t.ino, 0, b"tracked\n").unwrap();
+        let f2d_ig = vfs.create(f2d_d.ino, "ignored", 0o644).unwrap();
+        vfs.write(f2d_ig.ino, 0, b"keep-ignored\n").unwrap();
+        // 5. Rename `src` -> `dest`, add `dest/added`; rename lower symlink `link1` -> `link2`
+        vfs.rename(ROOT_INO, "src", ROOT_INO, "dest").unwrap();
+        let dest_i = vfs.lookup(ROOT_INO, "dest").unwrap().ino;
+        let da = vfs.create(dest_i, "added", 0o644).unwrap();
+        vfs.write(da.ino, 0, b"added\n").unwrap();
+        vfs.rename(ROOT_INO, "link1", ROOT_INO, "link2").unwrap();
+
+        vfs.switch_base_clearing_paths(
+            vec![LayerSpec::git("main", root_new, 1_700_000_100)],
+            Some(1_700_000_100),
+            false,
+            &[
+                "conc.txt".into(), "d/f".into(), "d/sub/a".into(), "d/sub/b".into(), "d/sub/new".into(),
+                "f2d".into(), "f2d/tracked".into(), "dest/added".into(),
+            ],
+        ).unwrap();
+
+        // Verify ALL 6 invariants!
+        assert_eq!(vfs.read(held_ino, 0, 16).unwrap(), b"v2\n", "held open FD must stay valid");
+        let conc_after = vfs.lookup(ROOT_INO, "conc.txt").unwrap();
+        assert_eq!(vfs.read(conc_after.ino, 0, 16).unwrap(), b"v2\n", "concurrent save v2 must not be reverted to v1");
+        let d_after = vfs.lookup(ROOT_INO, "d").unwrap();
+        let sub_after = vfs.lookup(d_after.ino, "sub").unwrap();
+        let new_after = vfs.lookup(sub_after.ino, "new").unwrap();
+        assert_eq!(vfs.read(new_after.ino, 0, 32).unwrap(), b"new-in-sub\n", "recreated nested d/sub/new must be visible");
+        let f2d_after = vfs.lookup(ROOT_INO, "f2d").unwrap();
+        let ig_after = vfs.lookup(f2d_after.ino, "ignored").unwrap();
+        assert_eq!(vfs.read(ig_after.ino, 0, 32).unwrap(), b"keep-ignored\n", "file->dir ignored descendant must survive");
+        let dest_after = vfs.lookup(ROOT_INO, "dest").unwrap();
+        let lib_after = vfs.lookup(dest_after.ino, "lib.rs").unwrap();
+        assert_eq!(vfs.read(lib_after.ino, 0, 32).unwrap(), b"pub fn lib() {}\n", "renamed dir sibling must survive");
+        let added_after = vfs.lookup(dest_after.ino, "added").unwrap();
+        assert_eq!(vfs.read(added_after.ino, 0, 32).unwrap(), b"added\n");
+        let link2 = vfs.lookup(ROOT_INO, "link2").unwrap();
+        assert_eq!(vfs.readlink(link2.ino).unwrap(), "target-orig", "renamed lower symlink must survive");
+        vfs.unmount();
+
+        // Remount from journal: renamed symlink AND renamed dir children MUST survive remount!
+        let vfs2 = LineVfs::open(LineConfig::new(
+            "r4", dir.join("state"), pool, tc,
+            vec![LayerSpec::git("main", root_new, 1_700_000_100)], 1_700_000_100,
+        )).unwrap();
+        let link2_re = vfs2.lookup(ROOT_INO, "link2").unwrap();
+        assert_eq!(vfs2.readlink(link2_re.ino).unwrap(), "target-orig");
+        let dest_re = vfs2.lookup(ROOT_INO, "dest").unwrap();
+        let lib_re = vfs2.lookup(dest_re.ino, "lib.rs").unwrap();
+        assert_eq!(vfs2.read(lib_re.ino, 0, 32).unwrap(), b"pub fn lib() {}\n", "renamed dir child must survive remount");
+        vfs2.unmount();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r5_inplace_switch_base_open_fd_write_ghost_free_rename_and_concurrent_unlink() {
+        let dir = tmp_dir("r5-inplace");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let b_lib = pool.put_git_object(GitObjKind::Blob, b"pub fn lib() {}\n").unwrap();
+        let b_util = pool.put_git_object(GitObjKind::Blob, b"pub fn util() {}\n").unwrap();
+        let b_v1 = pool.put_git_object(GitObjKind::Blob, b"v1\n").unwrap();
+        let b_new = pool.put_git_object(GitObjKind::Blob, b"new\n").unwrap();
+        let t_src = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "lib.rs".into(), oid: b_lib },
+            GitTreeEntry { mode: 0o100644, name: "util.rs".into(), oid: b_util },
+        ])).unwrap();
+        let t_dest_only_lib = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "lib.rs".into(), oid: b_lib },
+        ])).unwrap();
+        let root0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "open.txt".into(), oid: b_v1 },
+            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src },
+        ])).unwrap();
+        let root1 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o040000, name: "dest".into(), oid: t_src },
+            GitTreeEntry { mode: 0o100644, name: "gone.txt".into(), oid: b_new },
+            GitTreeEntry { mode: 0o100644, name: "open.txt".into(), oid: b_v1 },
+        ])).unwrap();
+        let root2 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o040000, name: "dest".into(), oid: t_dest_only_lib },
+            GitTreeEntry { mode: 0o100644, name: "gone.txt".into(), oid: b_new },
+            GitTreeEntry { mode: 0o100644, name: "open.txt".into(), oid: b_v1 },
+        ])).unwrap();
+
+        let vfs = LineVfs::open(LineConfig::new(
+            "r5", dir.join("state"), pool.clone(), tc.clone(),
+            vec![LayerSpec::git("main", root0, 1_700_000_000)], 1_700_000_000,
+        )).unwrap();
+
+        // 1. Open FD held across switch_base + write v2 through held FD -> must persist!
+        let open_ino = vfs.lookup(ROOT_INO, "open.txt").unwrap().ino;
+        vfs.write(open_ino, 0, b"v1\n").unwrap();
+        // 2. Rename `src` -> `dest`
+        vfs.rename(ROOT_INO, "src", ROOT_INO, "dest").unwrap();
+        // 3. Create `gone.txt` then concurrently unlink it before switch_base completes!
+        let g = vfs.create(ROOT_INO, "gone.txt", 0o644).unwrap();
+        vfs.write(g.ino, 0, b"new\n").unwrap();
+        vfs.unlink(ROOT_INO, "gone.txt").unwrap();
+
+        vfs.switch_base_clearing_paths(
+            vec![LayerSpec::git("main", root1, 1_700_000_010)], Some(1_700_000_010), false,
+            &["open.txt".into(), "src/lib.rs".into(), "src/util.rs".into(), "dest/lib.rs".into(), "dest/util.rs".into(), "gone.txt".into()],
+        ).unwrap();
+
+        // Write v2 through the SAME held inode after in-place demotion -> fresh lookup MUST read v2!
+        vfs.write(open_ino, 0, b"v2-via-held-fd\n").unwrap();
+        let open_re = vfs.lookup(ROOT_INO, "open.txt").unwrap();
+        assert_eq!(vfs.read(open_re.ino, 0, 32).unwrap(), b"v2-via-held-fd\n");
+        // Concurrent unlink of newly committed `gone.txt` MUST stay deleted!
+        assert!(matches!(vfs.lookup(ROOT_INO, "gone.txt"), Err(VfsError::NotFound)));
+
+        // Delete `dest/util.rs` and snap -> `dest/util.rs` MUST NOT resurrect!
+        let dest_ino = vfs.lookup(ROOT_INO, "dest").unwrap().ino;
+        vfs.unlink(dest_ino, "util.rs").unwrap();
+        vfs.switch_base_clearing_paths(
+            vec![LayerSpec::git("main", root2, 1_700_000_020)], Some(1_700_000_020), false,
+            &["dest/util.rs".into()],
+        ).unwrap();
+        let dest_ino2 = vfs.lookup(ROOT_INO, "dest").unwrap().ino;
+        assert!(matches!(vfs.lookup(dest_ino2, "util.rs"), Err(VfsError::NotFound)), "deleted renamed child must not resurrect");
+        let lib_ino = vfs.lookup(dest_ino2, "lib.rs").unwrap().ino;
+        assert_eq!(vfs.read(lib_ino, 0, 32).unwrap(), b"pub fn lib() {}\n");
+
+        vfs.unmount();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r6_rename_edit_remount_generation_two_partial_snaps_submodule_and_flat_private() {
+        let dir = tmp_dir("r6-vfs");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let b_orig = pool.put_git_object(GitObjKind::Blob, b"orig-lower\n").unwrap();
+        let b_a = pool.put_git_object(GitObjKind::Blob, b"a-v1\n").unwrap();
+        let b_b = pool.put_git_object(GitObjKind::Blob, b"b-v1\n").unwrap();
+        let b_a2 = pool.put_git_object(GitObjKind::Blob, b"a-v2\n").unwrap();
+        let b_b2 = pool.put_git_object(GitObjKind::Blob, b"b-v2\n").unwrap();
+        let sub_commit = pool.put_git_object(GitObjKind::Commit, &layr_objects::encode_git_commit(&layr_objects::GitCommitData {
+            tree: pool.put_git_object(GitObjKind::Tree, &[]).unwrap(), parents: vec![],
+            author_name: "T".into(), author_email: "t@e".into(), timestamp: 1, tz_offset: "+0000".into(), message: "sub\n".into(), change_id: None,
+        })).unwrap();
+        let t_vendor = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o160000, name: "submodule".into(), oid: sub_commit },
+        ])).unwrap();
+        let t_d0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a },
+            GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_b },
+        ])).unwrap();
+        let t_d1 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a2 },
+            GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_b },
+        ])).unwrap();
+        let t_d2 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a2 },
+            GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_b2 },
+        ])).unwrap();
+        let root0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "a.rs".into(), oid: b_orig },
+            GitTreeEntry { mode: 0o040000, name: "d".into(), oid: t_d0 },
+            GitTreeEntry { mode: 0o040000, name: "vendor".into(), oid: t_vendor },
+        ])).unwrap();
+        let root1 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "a.rs".into(), oid: b_orig },
+            GitTreeEntry { mode: 0o040000, name: "d".into(), oid: t_d1 },
+            GitTreeEntry { mode: 0o040000, name: "vendor".into(), oid: t_vendor },
+        ])).unwrap();
+        let root2 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "a.rs".into(), oid: b_orig },
+            GitTreeEntry { mode: 0o040000, name: "d".into(), oid: t_d2 },
+            GitTreeEntry { mode: 0o040000, name: "vendor".into(), oid: t_vendor },
+        ])).unwrap();
+
+        // Flat slash-key private tree `secrets/dev` (mode 0644)
+        let sec_blob = pool.put_blob(b"top-secret\n").unwrap();
+        let mut flat_entries = BTreeMap::new();
+        flat_entries.insert("secrets/dev".to_string(), TreeEntry {
+            name: "secrets/dev".into(), kind: EntryKind::File, mode: 0o644, size: 11, mtime: 1_700_000_000,
+            git_oid: None, object_id: Some(sec_blob), symlink_target: None,
+        });
+        let priv_tree = pool.put_blob(&Tree { entries: flat_entries }.encode().unwrap()).unwrap();
+
+        let layers0 = vec![LayerSpec::git("main", root0, 1_700_000_000), LayerSpec::layr("private", priv_tree)];
+        let layers1 = vec![LayerSpec::git("main", root1, 1_700_000_010), LayerSpec::layr("private", priv_tree)];
+        let layers2 = vec![LayerSpec::git("main", root2, 1_700_000_020), LayerSpec::layr("private", priv_tree)];
+
+        let vfs = LineVfs::open(LineConfig::new("r6", dir.join("state"), pool.clone(), tc.clone(), layers0.clone(), 1_700_000_000)).unwrap();
+
+        // 1. Rename lower file + edit + remount BEFORE snap -> edit MUST survive!
+        vfs.rename(ROOT_INO, "a.rs", ROOT_INO, "c.rs").unwrap();
+        let c_ino = vfs.lookup(ROOT_INO, "c.rs").unwrap().ino;
+        vfs.write(c_ino, 0, b"USER-EDIT!\n").unwrap();
+        // 2. Rename dir containing Git submodule -> must succeed!
+        vfs.rename(ROOT_INO, "vendor", ROOT_INO, "libs").unwrap();
+        // 3. Flat private tree `secrets/dev` accessible on fresh LineVfs!
+        let sec_dir = vfs.lookup(ROOT_INO, "secrets").unwrap();
+        let sec_dev = vfs.lookup(sec_dir.ino, "dev").unwrap();
+        assert_eq!(vfs.read(sec_dev.ino, 0, 32).unwrap(), b"top-secret\n");
+        vfs.unmount();
+
+        let vfs = LineVfs::open(LineConfig::new("r6", dir.join("state"), pool.clone(), tc.clone(), layers0, 1_700_000_000)).unwrap();
+        let c_re = vfs.lookup(ROOT_INO, "c.rs").unwrap();
+        assert_eq!(vfs.read(c_re.ino, 0, 32).unwrap(), b"USER-EDIT!\n", "renamed+edited file must survive remount");
+        let gen_before = c_re.generation;
+
+        // 4. Delete & recreate `d` with edited `d/a` & `d/b`, then TWO partial snaps (`d/a`, then `d/b`) + private chmod 0600!
+        let d_i = vfs.lookup(ROOT_INO, "d").unwrap().ino;
+        vfs.unlink(d_i, "a").unwrap();
+        vfs.unlink(d_i, "b").unwrap();
+        vfs.rmdir(ROOT_INO, "d").unwrap();
+        let d_new = vfs.mkdir(ROOT_INO, "d", 0o755).unwrap();
+        let fa = vfs.create(d_new.ino, "a", 0o644).unwrap();
+        vfs.write(fa.ino, 0, b"a-v2\n").unwrap();
+        let fb = vfs.create(d_new.ino, "b", 0o644).unwrap();
+        vfs.write(fb.ino, 0, b"b-v2\n").unwrap();
+        let sec_dir = vfs.lookup(ROOT_INO, "secrets").unwrap();
+        let sec_dev = vfs.lookup(sec_dir.ino, "dev").unwrap();
+        vfs.setattr(sec_dev.ino, SetAttr { mode: Some(0o600), ..Default::default() }).unwrap();
+
+        vfs.switch_base_clearing_paths(layers1, Some(1_700_000_010), false, &["d/a".into(), "secrets/dev".into()]).unwrap();
+        assert_eq!(vfs.getattr(c_re.ino).unwrap().generation, gen_before, "in-place switch_base must not bump live inode generation");
+        vfs.switch_base_clearing_paths(layers2.clone(), Some(1_700_000_020), false, &["d/b".into()]).unwrap();
+        vfs.unmount();
+
+        // Remount: BOTH `d/b` AND private mode `0600` MUST survive!
+        let vfs_final = LineVfs::open(LineConfig::new("r6", dir.join("state"), pool, tc, layers2, 1_700_000_020)).unwrap();
+        let d_fin = vfs_final.lookup(ROOT_INO, "d").unwrap();
+        let b_fin = vfs_final.lookup(d_fin.ino, "b").unwrap();
+        assert_eq!(vfs_final.read(b_fin.ino, 0, 16).unwrap(), b"b-v2\n", "d/b must survive two partial snaps and remount");
+        let sec_fin = vfs_final.lookup(vfs_final.lookup(ROOT_INO, "secrets").unwrap().ino, "dev").unwrap();
+        assert_eq!(sec_fin.mode & 0o777, 0o600, "private chmod 0600 must survive remount");
+        vfs_final.unmount();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r7_reset_late_forget_renamed_loaded_child_onto_emptied_dir_and_symlink_checkpoint() {
+        let dir = tmp_dir("r7-vfs");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let bx = pool.put_git_object(GitObjKind::Blob, b"x\n").unwrap();
+        let by = pool.put_git_object(GitObjKind::Blob, b"y\n").unwrap();
+        let bf = pool.put_git_object(GitObjKind::Blob, b"f\n").unwrap();
+        let bo = pool.put_git_object(GitObjKind::Blob, b"o1\n").unwrap();
+        let bo2 = pool.put_git_object(GitObjKind::Blob, b"o2\n").unwrap();
+        let bl = pool.put_git_object(GitObjKind::Blob, b"README.md").unwrap();
+        let t_v = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "x".into(), oid: bx },
+            GitTreeEntry { mode: 0o100644, name: "y".into(), oid: by },
+        ])).unwrap();
+        let t_a = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "f".into(), oid: bf },
+        ])).unwrap();
+        let t_b = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "old".into(), oid: bx },
+        ])).unwrap();
+        let root0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o040000, name: "a".into(), oid: t_a },
+            GitTreeEntry { mode: 0o040000, name: "b".into(), oid: t_b },
+            GitTreeEntry { mode: 0o100644, name: "other".into(), oid: bo },
+            GitTreeEntry { mode: 0o120000, name: "rlink".into(), oid: bl },
+            GitTreeEntry { mode: 0o040000, name: "vendor".into(), oid: t_v },
+        ])).unwrap();
+        let root1 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o040000, name: "a".into(), oid: t_a },
+            GitTreeEntry { mode: 0o040000, name: "b".into(), oid: t_b },
+            GitTreeEntry { mode: 0o100644, name: "other".into(), oid: bo2 },
+            GitTreeEntry { mode: 0o120000, name: "rlink".into(), oid: bl },
+            GitTreeEntry { mode: 0o040000, name: "vendor".into(), oid: t_v },
+        ])).unwrap();
+        let l0 = vec![LayerSpec::git("main", root0, 1_700_000_000)];
+        let l1 = vec![LayerSpec::git("main", root1, 1_700_000_010)];
+
+        let vfs = LineVfs::open(LineConfig::new("r7", dir.join("state"), pool.clone(), tc.clone(), l0.clone(), 1_700_000_000)).unwrap();
+
+        // 1. Late `forget` of pre-reset inode MUST NOT unlink post-reset upper file!
+        let n1 = vfs.create(ROOT_INO, "n1", 0o644).unwrap();
+        vfs.write(n1.ino, 0, b"OLD").unwrap();
+        vfs.switch_base_clearing_paths(l0.clone(), Some(1_700_000_001), true, &[]).unwrap();
+        let n2 = vfs.create(ROOT_INO, "n2", 0o644).unwrap();
+        vfs.write(n2.ino, 0, b"NEW-WORK").unwrap();
+        vfs.forget(n1.ino, 1);
+        vfs.unmount();
+        let vfs = LineVfs::open(LineConfig::new("r7", dir.join("state"), pool.clone(), tc.clone(), l0.clone(), 1_700_000_001)).unwrap();
+        let n2_re = vfs.lookup(ROOT_INO, "n2").unwrap();
+        assert_eq!(vfs.read(n2_re.ino, 0, 16).unwrap(), b"NEW-WORK", "late forget must not delete post-reset file");
+
+        // 2. Rename lower symlink + checkpoint + rollback preserves symlink!
+        vfs.rename(ROOT_INO, "rlink", ROOT_INO, "my_link").unwrap();
+        let cp = vfs.checkpoint("cp").unwrap();
+        vfs.rollback(cp).unwrap();
+        let ml = vfs.lookup(ROOT_INO, "my_link").unwrap();
+        assert_eq!(vfs.readlink(ml.ino).unwrap(), "README.md");
+
+        // 3. Rename dir + lookup child + partial snap of unrelated file preserves loaded child!
+        // 4. Rename dir onto emptied lower dir + partial snap does NOT resurrect deleted entry!
+        vfs.rename(ROOT_INO, "vendor", ROOT_INO, "libs").unwrap();
+        let libs_i = vfs.lookup(ROOT_INO, "libs").unwrap().ino;
+        let _x_loaded = vfs.lookup(libs_i, "x").unwrap();
+        let b_i = vfs.lookup(ROOT_INO, "b").unwrap().ino;
+        vfs.unlink(b_i, "old").unwrap();
+        vfs.rename(ROOT_INO, "a", ROOT_INO, "b").unwrap();
+        let other_i = vfs.lookup(ROOT_INO, "other").unwrap().ino;
+        vfs.write(other_i, 0, b"o2\n").unwrap();
+        vfs.switch_base_clearing_paths(l1.clone(), Some(1_700_000_010), false, &["other".into()]).unwrap();
+
+        let libs_after = vfs.lookup(ROOT_INO, "libs").unwrap().ino;
+        assert_eq!(vfs.read(vfs.lookup(libs_after, "x").unwrap().ino, 0, 8).unwrap(), b"x\n", "loaded child of renamed dir must survive partial snap");
+        assert_eq!(vfs.read(vfs.lookup(libs_after, "y").unwrap().ino, 0, 8).unwrap(), b"y\n");
+        let b_after = vfs.lookup(ROOT_INO, "b").unwrap().ino;
+        assert_eq!(vfs.read(vfs.lookup(b_after, "f").unwrap().ino, 0, 8).unwrap(), b"f\n");
+        assert!(matches!(vfs.lookup(b_after, "old"), Err(VfsError::NotFound)), "emptied lower dir entry must not resurrect");
+
+        vfs.unmount();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r8_neon_vfs_invariants_opaque_nested_replace_checkpoints_and_symlink_err() {
+        let dir = tmp_dir("r8-vfs");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let b_same = pool.put_git_object(GitObjKind::Blob, b"same\n").unwrap();
+        let b_k = pool.put_git_object(GitObjKind::Blob, b"k\n").unwrap();
+        let b_old = pool.put_git_object(GitObjKind::Blob, b"old\n").unwrap();
+        let b_fresh = pool.put_git_object(GitObjKind::Blob, b"fresh\n").unwrap();
+        let b_ghost = pool.put_git_object(GitObjKind::Blob, b"ghost\n").unwrap();
+        let b_keep0 = pool.put_git_object(GitObjKind::Blob, b"keep0\n").unwrap();
+        let b_keep1 = pool.put_git_object(GitObjKind::Blob, b"keep1\n").unwrap();
+        let b_other0 = pool.put_git_object(GitObjKind::Blob, b"o0\n").unwrap();
+        let b_other1 = pool.put_git_object(GitObjKind::Blob, b"o1\n").unwrap();
+        let b_mv = pool.put_git_object(GitObjKind::Blob, b"moved-file\n").unwrap();
+        let b_badlink = pool.put_git_object(GitObjKind::Blob, &[0xff, 0xfe]).unwrap();
+        let t_sub = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "k".into(), oid: b_k },
+        ])).unwrap();
+        let t_dst0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "old".into(), oid: b_old },
+            GitTreeEntry { mode: 0o100644, name: "same".into(), oid: b_same },
+            GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: t_sub },
+        ])).unwrap();
+        let t_src0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "fresh".into(), oid: b_fresh },
+            GitTreeEntry { mode: 0o100644, name: "same".into(), oid: b_same },
+            GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: t_sub },
+        ])).unwrap();
+        let t_dsub0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "ghost".into(), oid: b_ghost },
+        ])).unwrap();
+        let t_d0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "keep".into(), oid: b_keep0 },
+            GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: t_dsub0 },
+        ])).unwrap();
+        let t_d1 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "keep".into(), oid: b_keep1 },
+            GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: t_dsub0 },
+        ])).unwrap();
+        let t_s2 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_k },
+        ])).unwrap();
+        let root0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o120000, name: "badlink".into(), oid: b_badlink },
+            GitTreeEntry { mode: 0o040000, name: "d".into(), oid: t_d0 },
+            GitTreeEntry { mode: 0o040000, name: "dst".into(), oid: t_dst0 },
+            GitTreeEntry { mode: 0o100644, name: "mv_me".into(), oid: b_mv },
+            GitTreeEntry { mode: 0o100644, name: "other".into(), oid: b_other0 },
+            GitTreeEntry { mode: 0o040000, name: "s2".into(), oid: t_s2 },
+            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src0 },
+        ])).unwrap();
+        let root1 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o120000, name: "badlink".into(), oid: b_badlink },
+            GitTreeEntry { mode: 0o040000, name: "d".into(), oid: t_d1 },
+            GitTreeEntry { mode: 0o040000, name: "dst".into(), oid: t_dst0 },
+            GitTreeEntry { mode: 0o100644, name: "mv_me".into(), oid: b_mv },
+            GitTreeEntry { mode: 0o100644, name: "other".into(), oid: b_other1 },
+            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src0 },
+            GitTreeEntry { mode: 0o040000, name: "tmp".into(), oid: t_s2 },
+        ])).unwrap();
+        let l0 = vec![LayerSpec::git("main", root0, 1_700_000_000)];
+        let l1 = vec![LayerSpec::git("main", root1, 1_700_000_010)];
+        let vfs = LineVfs::open(LineConfig::new("r8", dir.join("state"), pool.clone(), tc.clone(), l0, 1_700_000_000)).unwrap();
+
+        // 1. Non-UTF-8 symlink rename fails WITHOUT mutating live namespace!
+        assert!(vfs.rename(ROOT_INO, "badlink", ROOT_INO, "badlink2").is_err());
+        assert!(vfs.lookup(ROOT_INO, "badlink").is_ok());
+        assert!(matches!(vfs.lookup(ROOT_INO, "badlink2"), Err(VfsError::NotFound)));
+
+        // 2. Rename lower file + edit + checkpoint, then mutate further
+        vfs.rename(ROOT_INO, "mv_me", ROOT_INO, "mv_dst").unwrap();
+        let ed = vfs.create(ROOT_INO, "edit.txt", 0o644).unwrap();
+        vfs.write(ed.ino, 0, b"v1\n").unwrap();
+        let cp = vfs.checkpoint("cp1").unwrap();
+        vfs.write(ed.ino, 0, b"v2\n").unwrap();
+
+        // 3. Empty `dst` (with identical `same` & `sub/k`) and replace with `src`
+        let dst_i = vfs.lookup(ROOT_INO, "dst").unwrap().ino;
+        vfs.unlink(dst_i, "old").unwrap();
+        vfs.unlink(dst_i, "same").unwrap();
+        let dst_sub_i = vfs.lookup(dst_i, "sub").unwrap().ino;
+        vfs.unlink(dst_sub_i, "k").unwrap();
+        vfs.rmdir(dst_i, "sub").unwrap();
+        vfs.rename(ROOT_INO, "src", ROOT_INO, "dst").unwrap();
+
+        // 4. Nested `rm -rf d && mkdir -p d/sub` + edit `d/keep` & `d/sub/mine`
+        let d_i = vfs.lookup(ROOT_INO, "d").unwrap().ino;
+        vfs.unlink(d_i, "keep").unwrap();
+        let dsub_i = vfs.lookup(d_i, "sub").unwrap().ino;
+        vfs.unlink(dsub_i, "ghost").unwrap();
+        vfs.rmdir(d_i, "sub").unwrap();
+        vfs.rmdir(ROOT_INO, "d").unwrap();
+        let d_new = vfs.mkdir(ROOT_INO, "d", 0o755).unwrap();
+        let d_keep = vfs.create(d_new.ino, "keep", 0o644).unwrap();
+        vfs.write(d_keep.ino, 0, b"keep1\n").unwrap();
+        let d_sub_new = vfs.mkdir(d_new.ino, "sub", 0o755).unwrap();
+        let d_mine = vfs.create(d_sub_new.ino, "mine", 0o644).unwrap();
+        vfs.write(d_mine.ino, 0, b"mine\n").unwrap();
+
+        // 5. Dirty-then-deleted `tmp/a`, then lazy `mv s2 tmp` (never looking up `tmp/a`), then snap `tmp/a`!
+        let tmp_i = vfs.mkdir(ROOT_INO, "tmp", 0o755).unwrap();
+        let _ta = vfs.create(tmp_i.ino, "a", 0o644).unwrap();
+        vfs.unlink(tmp_i.ino, "a").unwrap();
+        vfs.rmdir(ROOT_INO, "tmp").unwrap();
+        vfs.rename(ROOT_INO, "s2", ROOT_INO, "tmp").unwrap();
+
+        // Partial snap clearing `other`, `d/keep`, `tmp/a` (and `s2/a`)
+        let o_i = vfs.lookup(ROOT_INO, "other").unwrap().ino;
+        vfs.write(o_i, 0, b"o1\n").unwrap();
+        vfs.switch_base_clearing_paths(
+            l1.clone(), Some(1_700_000_010), false,
+            &["other".into(), "d/keep".into(), "tmp/a".into(), "s2/a".into()],
+        ).unwrap();
+        vfs.unmount();
+
+        // Remount and verify ALL invariants!
+        let vfs = LineVfs::open(LineConfig::new("r8", dir.join("state"), pool, tc, l1, 1_700_000_010)).unwrap();
+        let dst_r = vfs.lookup(ROOT_INO, "dst").unwrap().ino;
+        assert_eq!(vfs.read(vfs.lookup(dst_r, "same").unwrap().ino, 0, 16).unwrap(), b"same\n");
+        assert_eq!(vfs.read(vfs.lookup(dst_r, "fresh").unwrap().ino, 0, 16).unwrap(), b"fresh\n");
+        assert!(matches!(vfs.lookup(dst_r, "old"), Err(VfsError::NotFound)));
+        let dst_sub_r = vfs.lookup(dst_r, "sub").unwrap().ino;
+        assert_eq!(vfs.read(vfs.lookup(dst_sub_r, "k").unwrap().ino, 0, 16).unwrap(), b"k\n");
+
+        let d_r = vfs.lookup(ROOT_INO, "d").unwrap().ino;
+        assert_eq!(vfs.read(vfs.lookup(d_r, "keep").unwrap().ino, 0, 16).unwrap(), b"keep1\n");
+        let d_sub_r = vfs.lookup(d_r, "sub").unwrap().ino;
+        assert_eq!(vfs.read(vfs.lookup(d_sub_r, "mine").unwrap().ino, 0, 16).unwrap(), b"mine\n");
+        assert!(matches!(vfs.lookup(d_sub_r, "ghost"), Err(VfsError::NotFound)), "nested recreated dir must not resurrect ghost");
+
+        let tmp_r = vfs.lookup(ROOT_INO, "tmp").unwrap().ino;
+        assert_eq!(vfs.read(vfs.lookup(tmp_r, "a").unwrap().ino, 0, 16).unwrap(), b"k\n", "lazy renamed tmp/a must not be falsely whited out");
+
+        // Pre-snap live checkpoint expires on base switch while active overlay files (`edit.txt`, `mv_dst`) survive!
+        assert!(vfs.rollback(cp).is_err(), "pre-snap live checkpoint must expire on base switch");
+        assert_eq!(vfs.read(vfs.lookup(ROOT_INO, "mv_dst").unwrap().ino, 0, 16).unwrap(), b"moved-file\n");
+
+        vfs.unmount();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r9_checkpoint_no_recopy_leak_renamed_child_in_renamed_dir_and_missing_blob_err() {
+        let dir = tmp_dir("r9-vfs");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let mut crate_entries = Vec::new();
+        for i in 0..20 {
+            let b = pool.put_git_object(GitObjKind::Blob, format!("file-{i}\n").as_bytes()).unwrap();
+            crate_entries.push(GitTreeEntry { mode: 0o100644, name: format!("f{i:02}.rs"), oid: b });
+        }
+        let b_a = pool.put_git_object(GitObjKind::Blob, b"hello-a\n").unwrap();
+        let b_o0 = pool.put_git_object(GitObjKind::Blob, b"o0\n").unwrap();
+        let b_o1 = pool.put_git_object(GitObjKind::Blob, b"o1\n").unwrap();
+        let b_o2 = pool.put_git_object(GitObjKind::Blob, b"o2\n").unwrap();
+        let b_o3 = pool.put_git_object(GitObjKind::Blob, b"o3\n").unwrap();
+        let b_new = pool.put_git_object(GitObjKind::Blob, b"new\n").unwrap();
+        let t_crates0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&crate_entries)).unwrap();
+        let mut crate_entries1 = crate_entries.clone();
+        crate_entries1.push(GitTreeEntry { mode: 0o100644, name: "znew.rs".into(), oid: b_new });
+        let t_crates1 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&crate_entries1)).unwrap();
+        let t_src = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a },
+        ])).unwrap();
+        let mk_root = |tc_oid, other_oid| pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o040000, name: "crates".into(), oid: tc_oid },
+            GitTreeEntry { mode: 0o100644, name: "other".into(), oid: other_oid },
+            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src },
+        ])).unwrap();
+        let r0 = mk_root(t_crates0, b_o0);
+        let r1 = mk_root(t_crates1, b_o0);
+        let r2 = mk_root(t_crates1, b_o1);
+        let r3 = mk_root(t_crates1, b_o2);
+        let r4 = mk_root(t_crates1, b_o3);
+        let state = dir.join("state");
+        let count_upper_files = |ep_root: &std::path::Path| -> usize {
+            let mut n = 0;
+            if let Ok(rd) = std::fs::read_dir(ep_root) {
+                for e in rd.flatten() {
+                    if let Ok(rd2) = std::fs::read_dir(e.path().join("files")) {
+                        n += rd2.count();
+                    }
+                }
+            }
+            n
+        };
+
+        let vfs = LineVfs::open(LineConfig::new("r9", state.clone(), pool.clone(), tc.clone(), vec![LayerSpec::git("main", r0, 100)], 100)).unwrap();
+        // 1. Edit 1 file in `crates/` + `mv src/a src/b && mv src dst`, then checkpoint!
+        let crates_i = vfs.lookup(ROOT_INO, "crates").unwrap().ino;
+        let zn = vfs.create(crates_i, "znew.rs", 0o644).unwrap();
+        vfs.write(zn.ino, 0, b"new\n").unwrap();
+        let src_i = vfs.lookup(ROOT_INO, "src").unwrap().ino;
+        vfs.rename(src_i, "a", src_i, "b").unwrap();
+        vfs.rename(ROOT_INO, "src", ROOT_INO, "dst").unwrap();
+        let cp = vfs.checkpoint("cp").unwrap();
+
+        // 2. Partial snap expires pre-snap rollback checkpoints without deleting active overlay
+        //    files or copying untouched `crates/` files, and repeated snaps never allocate extra copies!
+        vfs.switch_base_clearing_paths(vec![LayerSpec::git("main", r1, 101)], Some(101), false, &["crates/znew.rs".into()]).unwrap();
+        assert!(vfs.rollback(cp).is_err(), "live checkpoints expire on base switch");
+        let after_snap1 = count_upper_files(&state.join("epochs"));
+        assert!(after_snap1 <= 4, "non-relocated crates/ must NOT be copied up (got {after_snap1} upper files)");
+        let mut after_snap2 = 0usize;
+        for (idx, (root_n, bytes)) in [(r2, b"o1\n"), (r3, b"o2\n"), (r4, b"o3\n")].into_iter().enumerate() {
+            let oi = vfs.lookup(ROOT_INO, "other").unwrap().ino;
+            vfs.write(oi, 0, bytes).unwrap();
+            vfs.switch_base_clearing_paths(vec![LayerSpec::git("main", root_n, 102)], Some(102), false, &["other".into()]).unwrap();
+            if idx == 0 { after_snap2 = count_upper_files(&state.join("epochs")); }
+        }
+        let after_snap4 = count_upper_files(&state.join("epochs"));
+        assert_eq!(after_snap4, after_snap2, "repeated snaps must NOT allocate extra copies");
+
+        // 3. Active overlay `dst/b` survives partial snaps and subsequent checkpoint/edit/remount/rollback!
+        let dst_i = vfs.lookup(ROOT_INO, "dst").unwrap().ino;
+        let b_i = vfs.lookup(dst_i, "b").unwrap().ino;
+        assert_eq!(vfs.read(b_i, 0, 16).unwrap(), b"hello-a\n");
+        vfs.unmount();
+
+        // 3b. Regression test: checkpoint -> edit A & B -> snap B -> remount -> checkpoint -> edit/unlink A -> rollback!
+        let st_remount = dir.join("state_remount");
+        let vfs_rm = LineVfs::open(LineConfig::new("rm", st_remount.clone(), pool.clone(), tc.clone(), vec![LayerSpec::git("main", r0, 100)], 100)).unwrap();
+        let cp_pre = vfs_rm.checkpoint("pre").unwrap();
+        let src_rm = vfs_rm.lookup(ROOT_INO, "src").unwrap().ino;
+        let a_rm = vfs_rm.lookup(src_rm, "a").unwrap().ino;
+        vfs_rm.write(a_rm, 0, b"edited-a1\n").unwrap();
+        let o_rm = vfs_rm.lookup(ROOT_INO, "other").unwrap().ino;
+        vfs_rm.write(o_rm, 0, b"o1\n").unwrap();
+        vfs_rm.switch_base_clearing_paths(vec![LayerSpec::git("main", r2, 101)], Some(101), false, &["other".into()]).unwrap();
+        assert!(vfs_rm.rollback(cp_pre).is_err());
+        vfs_rm.unmount();
+        let vfs_rm2 = LineVfs::open(LineConfig::new("rm", st_remount, pool.clone(), tc.clone(), vec![LayerSpec::git("main", r2, 101)], 101)).unwrap();
+        let cp_post = vfs_rm2.checkpoint("post-remount").unwrap();
+        let src_rm2 = vfs_rm2.lookup(ROOT_INO, "src").unwrap().ino;
+        let a_rm2 = vfs_rm2.lookup(src_rm2, "a").unwrap().ino;
+        vfs_rm2.write(a_rm2, 0, b"edited-a2\n").unwrap();
+        vfs_rm2.rollback(cp_post).unwrap();
+        let src_rm3 = vfs_rm2.lookup(ROOT_INO, "src").unwrap().ino;
+        let a_rm3 = vfs_rm2.lookup(src_rm3, "a").unwrap().ino;
+        assert_eq!(vfs_rm2.read(a_rm3, 0, 16).unwrap(), b"edited-a1\n");
+        assert_eq!(vfs_rm2.read(vfs_rm2.lookup(ROOT_INO, "other").unwrap().ino, 0, 16).unwrap(), b"o1\n");
+        vfs_rm2.unlink(src_rm3, "a").unwrap();
+        vfs_rm2.forget(a_rm3, 1);
+        vfs_rm2.rollback(cp_post).unwrap();
+        let src_rm4 = vfs_rm2.lookup(ROOT_INO, "src").unwrap().ino;
+        assert_eq!(vfs_rm2.read(vfs_rm2.lookup(src_rm4, "a").unwrap().ino, 0, 16).unwrap(), b"edited-a1\n");
+        vfs_rm2.unmount();
+
+        // 4. Temporarily missing child blob in renamed dir MUST fail switch_base without hiding child!
+        let missing_oid = layr_objects::GitOid::from_hex("1111111111111111111111111111111111111111").unwrap();
+        let t_miss = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "miss".into(), oid: missing_oid },
+        ])).unwrap();
+        let rm0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o040000, name: "m".into(), oid: t_miss },
+            GitTreeEntry { mode: 0o100644, name: "other".into(), oid: b_o0 },
+        ])).unwrap();
+        let rm1 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o040000, name: "m".into(), oid: t_miss },
+            GitTreeEntry { mode: 0o100644, name: "other".into(), oid: b_o1 },
+        ])).unwrap();
+        let vfs2 = LineVfs::open(LineConfig::new("r9m", dir.join("state2"), pool.clone(), tc.clone(), vec![LayerSpec::git("main", rm0, 100)], 100)).unwrap();
+        vfs2.rename(ROOT_INO, "m", ROOT_INO, "m2").unwrap();
+        let oi = vfs2.lookup(ROOT_INO, "other").unwrap().ino;
+        vfs2.write(oi, 0, b"o1\n").unwrap();
+        assert!(vfs2.switch_base_clearing_paths(vec![LayerSpec::git("main", rm1, 101)], Some(101), false, &["other".into()]).is_err());
+        // Failed partial snap MUST leave `other`'s upper edit and mount completely intact!
+        assert_eq!(vfs2.read(vfs2.lookup(ROOT_INO, "other").unwrap().ino, 0, 8).unwrap(), b"o1\n");
+        vfs2.unmount();
+
+        // 5. Round 10: `mv dst parked; mv src/a src/b; mv src dst` (where `src/a == old dst/b`) + checkpoint + rollback preserves `dst/b`!
+        let t_same_a = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a }])).unwrap();
+        let t_same_b = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_a }])).unwrap();
+        let r10 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o040000, name: "dst".into(), oid: t_same_b },
+            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_same_a },
+        ])).unwrap();
+        let vfs3 = LineVfs::open(LineConfig::new("r10", dir.join("state3"), pool, tc, vec![LayerSpec::git("main", r10, 100)], 100)).unwrap();
+        vfs3.rename(ROOT_INO, "dst", ROOT_INO, "parked").unwrap();
+        let s3 = vfs3.lookup(ROOT_INO, "src").unwrap().ino;
+        vfs3.rename(s3, "a", s3, "b").unwrap();
+        vfs3.rename(ROOT_INO, "src", ROOT_INO, "dst").unwrap();
+        let cp3 = vfs3.checkpoint("cp3").unwrap();
+        vfs3.rollback(cp3).unwrap();
+        let d3 = vfs3.lookup(ROOT_INO, "dst").unwrap().ino;
+        assert_eq!(vfs3.read(vfs3.lookup(d3, "b").unwrap().ino, 0, 16).unwrap(), b"hello-a\n");
+        vfs3.unmount();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r11_checkpoint_moved_into_new_dir_chmod_and_missing_tree_preflight() {
+        let dir = tmp_dir("r11-vfs");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let b_a = pool.put_git_object(GitObjKind::Blob, b"hello-a\n").unwrap();
+        let b_gone = pool.put_git_object(GitObjKind::Blob, b"gone\n").unwrap();
+        let b_a2 = pool.put_git_object(GitObjKind::Blob, b"hello-a2\n").unwrap();
+        let t_src = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "tool".into(), oid: b_a },
+        ])).unwrap();
+        let t_same = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "x".into(), oid: b_a },
+        ])).unwrap();
+        let root0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a },
+            GitTreeEntry { mode: 0o040000, name: "e".into(), oid: t_same },
+            GitTreeEntry { mode: 0o040000, name: "g".into(), oid: t_same },
+            GitTreeEntry { mode: 0o100644, name: "gone".into(), oid: b_gone },
+            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src },
+        ])).unwrap();
+        let vfs = LineVfs::open(LineConfig::new("r11", dir.join("st"), pool.clone(), tc.clone(), vec![LayerSpec::git("main", root0, 100)], 100)).unwrap();
+
+        // 1. `mkdir tmp; mv a tmp/a; mv tmp out` + same-tree `mv g parked; mv e/x e/y; mv e g`
+        //    + `chmod +x src/tool; mv src dst` -> checkpoint + rollback preserves ALL THREE!
+        let tmp_i = vfs.mkdir(ROOT_INO, "tmp", 0o755).unwrap().ino;
+        vfs.rename(ROOT_INO, "a", tmp_i, "a").unwrap();
+        vfs.rename(ROOT_INO, "tmp", ROOT_INO, "out").unwrap();
+
+        vfs.rename(ROOT_INO, "g", ROOT_INO, "parked").unwrap();
+        let e_i = vfs.lookup(ROOT_INO, "e").unwrap().ino;
+        vfs.rename(e_i, "x", e_i, "y").unwrap();
+        vfs.rename(ROOT_INO, "e", ROOT_INO, "g").unwrap();
+
+        let src_i = vfs.lookup(ROOT_INO, "src").unwrap().ino;
+        let tool_i = vfs.lookup(src_i, "tool").unwrap().ino;
+        vfs.setattr(tool_i, SetAttr { mode: Some(0o755), ..Default::default() }).unwrap();
+        vfs.rename(ROOT_INO, "src", ROOT_INO, "dst").unwrap();
+
+        let cp = vfs.checkpoint("cp").unwrap();
+        vfs.rollback(cp).unwrap();
+
+        let out_i = vfs.lookup(ROOT_INO, "out").unwrap().ino;
+        assert_eq!(vfs.read(vfs.lookup(out_i, "a").unwrap().ino, 0, 16).unwrap(), b"hello-a\n");
+        let g_i = vfs.lookup(ROOT_INO, "g").unwrap().ino;
+        assert_eq!(vfs.read(vfs.lookup(g_i, "y").unwrap().ino, 0, 16).unwrap(), b"hello-a\n");
+        let dst_i = vfs.lookup(ROOT_INO, "dst").unwrap().ino;
+        let tool_attr = vfs.lookup(dst_i, "tool").unwrap();
+        assert_eq!(tool_attr.mode & 0o777, 0o755, "chmod +x in renamed dir must survive checkpoint rollback");
+        vfs.unmount();
+
+        // 2. Missing incoming tree at renamed-dir destination `z` MUST fail partial snap BEFORE
+        //    clearing `gone` or dropping `a`!
+        let missing_tree = layr_objects::GitOid::from_hex("2222222222222222222222222222222222222222").unwrap();
+        let root_miss_z = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_a2 },
+            GitTreeEntry { mode: 0o100644, name: "gone".into(), oid: b_gone },
+            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src },
+            GitTreeEntry { mode: 0o040000, name: "z".into(), oid: missing_tree },
+        ])).unwrap();
+        let vfs2 = LineVfs::open(LineConfig::new("r11b", dir.join("st2"), pool.clone(), tc.clone(), vec![LayerSpec::git("main", root0, 100)], 100)).unwrap();
+        let a_i = vfs2.lookup(ROOT_INO, "a").unwrap().ino;
+        vfs2.write(a_i, 0, b"hello-a2\n").unwrap();
+        vfs2.unlink(ROOT_INO, "gone").unwrap();
+        vfs2.rename(ROOT_INO, "src", ROOT_INO, "z").unwrap();
+        assert!(vfs2.switch_base_clearing_paths(
+            vec![LayerSpec::git("main", root_miss_z, 101)], Some(101), false,
+            &["a".into(), "gone".into(), "z/tool".into()],
+        ).is_err());
+        assert!(matches!(vfs2.lookup(ROOT_INO, "gone"), Err(VfsError::NotFound)), "failed partial snap must NOT resurrect deleted file");
+        assert_eq!(vfs2.read(vfs2.lookup(ROOT_INO, "a").unwrap().ino, 0, 16).unwrap(), b"hello-a2\n");
+        vfs2.unmount();
+
+        // 3. Round 12: nested identical-tree dir inside relocated parent (`a/sub` == `b/sub`,
+        //    `mv b park; edit a/sub/edit; mv a b; checkpoint; mv b c; rollback`) preserves `b/sub/sibling`,
+        //    AND `chmod 600` in renamed dir does NOT widen to `0644`, AND withheld incoming tree does NOT drop whiteout!
+        let b_ed = pool.put_git_object(GitObjKind::Blob, b"edit0\n").unwrap();
+        let b_sib = pool.put_git_object(GitObjKind::Blob, b"sibling\n").unwrap();
+        let b_oa = pool.put_git_object(GitObjKind::Blob, b"only-a\n").unwrap();
+        let t_sub = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "edit".into(), oid: b_ed },
+            GitTreeEntry { mode: 0o100644, name: "sibling".into(), oid: b_sib },
+        ])).unwrap();
+        let t_a = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "only_a".into(), oid: b_oa },
+            GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: t_sub },
+        ])).unwrap();
+        let t_b = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: t_sub },
+        ])).unwrap();
+        let r12_0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o040000, name: "a".into(), oid: t_a },
+            GitTreeEntry { mode: 0o040000, name: "b".into(), oid: t_b },
+            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src },
+        ])).unwrap();
+        let tc4 = Arc::new(TreeCache::new());
+        let vfs4 = LineVfs::open(LineConfig::new("r12", dir.join("st4"), pool.clone(), tc4, vec![LayerSpec::git("main", r12_0, 100)], 100)).unwrap();
+        vfs4.rename(ROOT_INO, "b", ROOT_INO, "park").unwrap();
+        let a_d = vfs4.lookup(ROOT_INO, "a").unwrap().ino;
+        let asub = vfs4.lookup(a_d, "sub").unwrap().ino;
+        let aed = vfs4.lookup(asub, "edit").unwrap().ino;
+        vfs4.write(aed, 0, b"edit1\n").unwrap();
+        vfs4.rename(ROOT_INO, "a", ROOT_INO, "b").unwrap();
+        let src4 = vfs4.lookup(ROOT_INO, "src").unwrap().ino;
+        let t4 = vfs4.lookup(src4, "tool").unwrap().ino;
+        vfs4.setattr(t4, SetAttr { mode: Some(0o600), ..Default::default() }).unwrap();
+        vfs4.rename(ROOT_INO, "src", ROOT_INO, "dst").unwrap();
+        let cp4 = vfs4.checkpoint("cp4").unwrap();
+        vfs4.rename(ROOT_INO, "b", ROOT_INO, "c").unwrap();
+        vfs4.rollback(cp4).unwrap();
+        let b4 = vfs4.lookup(ROOT_INO, "b").unwrap().ino;
+        let bsub4 = vfs4.lookup(b4, "sub").unwrap().ino;
+        assert_eq!(vfs4.read(vfs4.lookup(bsub4, "sibling").unwrap().ino, 0, 16).unwrap(), b"sibling\n");
+        let dst4 = vfs4.lookup(ROOT_INO, "dst").unwrap().ino;
+        assert_eq!(vfs4.lookup(dst4, "tool").unwrap().mode & 0o777, 0o600, "0600 mode must not widen on rollback");
+        // Withheld incoming tree for whiteout path fails closed without dropping whiteout!
+        vfs4.unlink(bsub4, "sibling").unwrap();
+        let r12_miss = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o040000, name: "b".into(), oid: missing_tree },
+        ])).unwrap();
+        assert!(vfs4.switch_base_clearing_paths(vec![LayerSpec::git("main", r12_miss, 102)], Some(102), false, &["b/sub/sibling".into()]).is_err());
+        assert!(matches!(vfs4.lookup(bsub4, "sibling"), Err(VfsError::NotFound)), "whiteout must survive failed partial snap");
+        vfs4.unmount();
+
+        // 4. Round 13: `chmod 700 a/sub; mv a b; checkpoint; rollback` preserves 0700 on identical-tree dir!
+        let r13_0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o040000, name: "a".into(), oid: t_b },
+            GitTreeEntry { mode: 0o040000, name: "b".into(), oid: t_b },
+            GitTreeEntry { mode: 0o100644, name: "tracked".into(), oid: b_a },
+        ])).unwrap();
+        let tc5 = Arc::new(TreeCache::new());
+        let vfs5 = LineVfs::open(LineConfig::new("r13", dir.join("st5"), pool.clone(), tc5, vec![LayerSpec::git("main", r13_0, 100)], 100)).unwrap();
+        vfs5.rename(ROOT_INO, "b", ROOT_INO, "park").unwrap();
+        let a5 = vfs5.lookup(ROOT_INO, "a").unwrap().ino;
+        let asub5 = vfs5.lookup(a5, "sub").unwrap().ino;
+        vfs5.setattr(asub5, SetAttr { mode: Some(0o700), ..Default::default() }).unwrap();
+        vfs5.rename(ROOT_INO, "a", ROOT_INO, "b").unwrap();
+        let cp_dirmode = vfs5.checkpoint("dirmode").unwrap();
+        vfs5.rollback(cp_dirmode).unwrap();
+        let b5 = vfs5.lookup(ROOT_INO, "b").unwrap().ino;
+        assert_eq!(vfs5.lookup(b5, "sub").unwrap().mode & 0o777, 0o700, "renamed identical-tree dir mode 0700 must survive rollback");
+        vfs5.unmount();
+
+        // 5. Round 15: `dirty_paths()` must be empty after full snap while fsmonitor token 0 stays non-empty!
+        let b_da = pool.put_git_object(GitObjKind::Blob, b"alpha").unwrap();
+        let b_db = pool.put_git_object(GitObjKind::Blob, b"beta").unwrap();
+        let b_dc = pool.put_git_object(GitObjKind::Blob, b"gamma").unwrap();
+        let t_r15_d = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_da },
+            GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_db },
+            GitTreeEntry { mode: 0o100644, name: "c".into(), oid: b_dc },
+        ])).unwrap();
+        let r15_0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o040000, name: "d".into(), oid: t_r15_d },
+        ])).unwrap();
+        let r15_empty = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[])).unwrap();
+        let tc7 = Arc::new(TreeCache::new());
+        let st7 = dir.join("st7");
+        let vfs7 = LineVfs::open(LineConfig::new("r15", &st7, pool.clone(), tc7, vec![LayerSpec::git("main", r15_0, 100)], 100)).unwrap();
+        let d7 = vfs7.lookup(ROOT_INO, "d").unwrap().ino;
+        vfs7.unlink(d7, "a").unwrap();
+        vfs7.unlink(d7, "b").unwrap();
+        vfs7.unlink(d7, "c").unwrap();
+        vfs7.rmdir(ROOT_INO, "d").unwrap();
+        vfs7.switch_base_clearing_paths(
+            vec![LayerSpec::git("main", r15_empty, 101)], Some(101), false,
+            &["d/a".into(), "d/b".into(), "d/c".into()],
+        ).unwrap();
+        assert!(vfs7.dirty_paths().is_empty(), "dirty_paths must be empty after committing all changes");
+        assert!(!vfs7.fsmonitor_query_v2("0").1.is_empty(), "fsmonitor token 0 stays non-empty while dirty_paths is empty");
+        vfs7.unmount();
+
+        // 6. Round 22 (Opus #2 P2-2): moving an unmodified lower file into a directory and then
+        //    renaming that directory (`mv config.env src/util/.env && mv src lib`) MUST preserve
+        //    `lib/util/.env` across a snap that commits `lib/util/{a,b}`!
+        let b_env = pool.put_git_object(GitObjKind::Blob, b"SECRET=1\n").unwrap();
+        let t_util = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: b_da },
+            GitTreeEntry { mode: 0o100644, name: "b".into(), oid: b_db },
+        ])).unwrap();
+        let t_src_u = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o040000, name: "util".into(), oid: t_util },
+        ])).unwrap();
+        let r22_0 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o100644, name: "config.env".into(), oid: b_env },
+            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src_u },
+        ])).unwrap();
+        let r22_1 = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[
+            GitTreeEntry { mode: 0o040000, name: "lib".into(), oid: t_src_u },
+        ])).unwrap();
+        let vfs22 = LineVfs::open(LineConfig::new("r22", dir.join("st22"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::git("main", r22_0, 100)], 100)).unwrap();
+        let src22 = vfs22.lookup(ROOT_INO, "src").unwrap().ino;
+        let util22 = vfs22.lookup(src22, "util").unwrap().ino;
+        vfs22.rename(ROOT_INO, "config.env", util22, ".env").unwrap();
+        vfs22.rename(ROOT_INO, "src", ROOT_INO, "lib").unwrap();
+        vfs22.switch_base_clearing_paths(
+            vec![LayerSpec::git("main", r22_1, 101)], Some(101), false,
+            &["config.env".into(), "src/util/a".into(), "src/util/b".into(), "lib/util/a".into(), "lib/util/b".into()],
+        ).unwrap();
+        let lib22 = vfs22.lookup(ROOT_INO, "lib").unwrap().ino;
+        let lutil22 = vfs22.lookup(lib22, "util").unwrap().ino;
+        let env22 = vfs22.lookup(lutil22, ".env").unwrap().ino;
+        assert_eq!(vfs22.read(env22, 0, 32).unwrap(), b"SECRET=1\n", "uncommitted moved lower file inside renamed dir must survive snap");
+        vfs22.unmount();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

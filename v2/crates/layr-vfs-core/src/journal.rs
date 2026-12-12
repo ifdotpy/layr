@@ -30,6 +30,7 @@ const TAG_TRUNCATE: u8 = 11;
 const TAG_SET_MTIME: u8 = 12;
 const TAG_EPOCH_PUSH: u8 = 13;
 const TAG_EPOCH_ROLLBACK: u8 = 14;
+const TAG_DEMOTE: u8 = 15;
 
 /// Durable metadata mutation record appended to `journal.bin`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +104,11 @@ pub enum JournalOp {
     EpochRollback {
         target_epoch: u64,
         new_active_epoch: u64,
+    },
+    /// Clear an upper entry/whiteout back to lower-layer visibility (used when compacting
+    /// journals that retain earlier frozen checkpoints).
+    Demote {
+        path: String,
     },
 }
 
@@ -184,6 +190,19 @@ impl MetadataJournal {
             },
             ops,
         ))
+    }
+
+    /// Read and decode all CRC-valid frames from an existing `journal.bin` WITHOUT modifying or
+    /// truncating the file (fail-closed on I/O errors or corrupt headers).
+    pub fn read_ops(path: &Path) -> VfsResult<Vec<JournalOp>> {
+        let mut raw = Vec::new();
+        File::open(path)?.read_to_end(&mut raw)?;
+        if raw.is_empty() { return Ok(Vec::new()); }
+        if raw.len() < JOURNAL_MAGIC.len() || &raw[..8] != JOURNAL_MAGIC {
+            return Err(VfsError::Io(format!("corrupt journal header in {}", path.display())));
+        }
+        let (ops, _) = decode_frames(&raw[8..]);
+        Ok(ops)
     }
 
     /// Append one `JournalOp` in `O(1)` without calling `fstat`.
@@ -423,13 +442,14 @@ fn encode_op(op: &JournalOp) -> Vec<u8> {
             push_str(&mut out, label);
             push_i64(&mut out, *timestamp);
         }
-        JournalOp::EpochRollback {
-            target_epoch,
-            new_active_epoch,
-        } => {
+        JournalOp::EpochRollback { target_epoch, new_active_epoch } => {
             out.push(TAG_EPOCH_ROLLBACK);
             push_u64(&mut out, *target_epoch);
             push_u64(&mut out, *new_active_epoch);
+        }
+        JournalOp::Demote { path } => {
+            out.push(TAG_DEMOTE);
+            push_str(&mut out, path);
         }
     }
     out
@@ -551,6 +571,7 @@ fn decode_op(payload: &[u8]) -> Option<JournalOp> {
             target_epoch: c.read_u64()?,
             new_active_epoch: c.read_u64()?,
         },
+        TAG_DEMOTE => JournalOp::Demote { path: c.read_str()? },
         _ => return None,
     };
     Some(op)

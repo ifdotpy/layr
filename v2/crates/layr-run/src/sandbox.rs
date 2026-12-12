@@ -45,27 +45,22 @@ pub fn build_sandboxed_command(
     layr_home: &Path,
     policy: &SandboxPolicy,
 ) -> Result<Command> {
-    if !policy.enabled {
-        let mut cmd = Command::new(program);
-        cmd.args(args);
-        return Ok(cmd);
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        build_macos_seatbelt_command(program, args, workspace_dir, layr_home, policy)
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        build_linux_landlock_command(program, args, workspace_dir, layr_home, policy)
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (workspace_dir, layr_home);
-        bail!("OS process sandboxing is only implemented on macOS (Seatbelt) and Linux (Landlock)");
-    }
+    let mut cmd = if !policy.enabled {
+        let mut c = Command::new(program);
+        c.args(args);
+        c
+    } else {
+        #[cfg(target_os = "macos")]
+        { build_macos_seatbelt_command(program, args, workspace_dir, layr_home, policy)? }
+        #[cfg(target_os = "linux")]
+        { build_linux_landlock_command(program, args, workspace_dir, layr_home, policy)? }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        { let _ = (workspace_dir, layr_home); bail!("OS process sandboxing is only implemented on macOS (Seatbelt) and Linux (Landlock)"); }
+    };
+    cmd.env("LAYR_HOME", layr_home)
+        .env_remove("LAYR_PROJECT")
+        .env_remove("LAYR_LINE");
+    Ok(cmd)
 }
 
 /// Default host directories containing credentials/secrets that a sandboxed agent must never read.

@@ -1,6 +1,6 @@
 use crate::context::CliCtx;
 use crate::host_vfs::{
-    host_health, host_try_mount_line, host_try_unmount_line, MountLineRequest,
+    host_health, host_try_fsmonitor, host_try_mount_line, host_try_unmount_line, MountLineRequest,
 };
 use anyhow::{anyhow, bail, Result};
 use layr_cache::{ActionCache, CacheManager, PlatformKey, RustcActionCache, TestCache};
@@ -22,284 +22,133 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub fn cmd_run(
-    ctx: &CliCtx,
-    rev: String,
-    check: Option<String>,
-    on_peer: Option<String>,
-    save_caches: bool,
-    keep: bool,
-    sandbox: bool,
-    no_private: bool,
-    no_net: bool,
-    exclusive: bool,
-    slots: Option<usize>,
-    no_lease: bool,
-    mut command: Vec<String>,
+    ctx: &CliCtx, rev: String, check: Option<String>, on_peer: Option<String>, save_caches: bool,
+    keep: bool, sandbox: bool, no_private: bool, no_net: bool, exclusive: bool, slots: Option<usize>,
+    no_lease: bool, mut command: Vec<String>,
 ) -> Result<i32> {
-    let lease_mode = resolve_lease_mode(exclusive, slots, no_lease)?;
-    let repo = ctx.open_repo()?;
-    let line = ctx.active_line();
-
-    // Resolve declared check peer BEFORE choosing local live-FUSE vs remote peer.
-    let mut effective_on_peer = on_peer;
-    let mut declared_check: Option<layr_core::CheckDecl> = None;
-    let explicit_cmd_override = !command.is_empty();
-    if let Some(ref check_name) = check {
-        if !explicit_cmd_override {
-            let line_rec = repo.get_line(&line)?;
-            let line_path = line_rec.as_ref().map(|l| PathBuf::from(&l.path));
-            let rcfg = repo
-                .load_effective_config(line_path.as_deref())
-                .unwrap_or_default();
-            if let Some(decl) = rcfg.checks.get(check_name) {
-                if effective_on_peer.is_none() && decl.peer.is_some() {
-                    effective_on_peer = decl.peer.clone();
-                }
-                declared_check = Some(decl.clone());
-            }
+    let (lease_mode, repo, line) = (resolve_lease_mode(exclusive, slots, no_lease)?, ctx.open_repo()?, ctx.active_line());
+    let (mut effective_on_peer, mut declared_check, explicit_cmd_override) = (on_peer, None::<layr_core::CheckDecl>, !command.is_empty());
+    let resolved_oid = repo.resolve_single_rev(Some(&line), layr_core::MAIN_LAYER, &rev)?;
+    if let Some(ref check_name) = check && !explicit_cmd_override {
+        let line_path = repo.get_line(&line)?.map(|l| PathBuf::from(&l.path));
+        let committed = resolved_oid.as_deref().and_then(|o| repo.load_effective_config_at_commit(Some(o)).ok());
+        let decl_opt = committed.as_ref().and_then(|c| c.checks.get(check_name).cloned()).or_else(|| {
+            repo.load_effective_config(line_path.as_deref()).ok().and_then(|c| c.checks.get(check_name).cloned())
+        });
+        if let Some(decl) = decl_opt {
+            if effective_on_peer.is_none() && decl.peer.is_some() { effective_on_peer = decl.peer.clone(); }
+            declared_check = Some(decl);
         }
     }
-
-    // Instant zero-copy FUSE3 ephemeral `/runs/<run_id>` mount when running locally with live `layr2 host`!
-    let live_fuse = effective_on_peer.is_none()
-        && host_health(&ctx.home)
-            .map(|h| h.vfs_backend.starts_with("linux-fuse3"))
-            .unwrap_or(false);
-
+    let live_fuse = effective_on_peer.is_none() && host_health(&ctx.home).map(|h| h.vfs_backend.starts_with("linux-fuse3")).unwrap_or(false);
     if live_fuse {
-        let commit_oid = repo
-            .resolve_single_rev(Some(&line), "main", &rev)?
-            .ok_or_else(|| anyhow!("cannot resolve revision '{rev}'"))?;
+        let commit_oid = resolved_oid.ok_or_else(|| anyhow!("cannot resolve revision '{rev}'"))?;
         let mut save_caches_eff = save_caches;
-        if let Some(ref check_name) = check {
-            if command.is_empty() {
-                let decl = declared_check.as_ref().ok_or_else(|| {
-                    anyhow!("check '{check_name}' not defined in layr.toml or project config")
-                })?;
-                command = vec!["sh".into(), "-c".into(), decl.command.clone()];
-                if decl.save_caches {
-                    save_caches_eff = true;
-                }
+        if let Some(ref check_name) = check && command.is_empty() {
+            let decl = declared_check.as_ref().ok_or_else(|| anyhow!("check '{check_name}' not defined in layr.toml or project config"))?;
+            command = vec!["sh".into(), "-c".into(), decl.command.clone()];
+            if decl.save_caches { save_caches_eff = true; }
+        }
+        if command.is_empty() { bail!("no command provided (pass -- <cmd...> or --check <name>)"); }
+        let sb_policy_preflight = SandboxPolicy { enabled: sandbox, no_private, no_network: no_net, ..Default::default() };
+        let try_emit_reuse = |ph: &BTreeMap<String, String>| -> Result<bool> {
+            let (Some(check_name), Some(decl)) = (&check, &declared_check) else { return Ok(false); };
+            if keep || save_caches_eff { return Ok(false); }
+            let Some(skipped) = try_reuse_unchanged_check(&repo, &commit_oid, check_name, decl, &command, &sb_policy_preflight, ph, &BTreeMap::new())? else { return Ok(false); };
+            if ctx.json {
+                ctx.emit_json(&crate::cmd_surface::build_run_digest(&repo, Some(commit_oid.clone()), 0, 0, true, skipped.reused_from_commit.clone(), "", ""))?;
+            } else {
+                eprintln!("[layr run/fuse3] commit={} check={} SKIPPED_UNCHANGED (reused from {})", short_oid(&commit_oid), check_name, short_oid(skipped.reused_from_commit.as_deref().unwrap_or("")));
             }
-        }
-        if command.is_empty() {
-            bail!("no command provided (pass -- <cmd...> or --check <name>)");
-        }
-
-        let sb_policy_preflight = SandboxPolicy {
-            enabled: sandbox,
-            no_private,
-            no_network: no_net,
-            ..Default::default()
+            Ok(true)
         };
-        let private_heads = collect_visible_private_heads(&repo, no_private);
-        if let (Some(check_name), Some(decl)) = (&check, &declared_check) {
-            if !keep && !save_caches_eff {
-                if let Some(skipped) = try_reuse_unchanged_check(
-                    &repo,
-                    &commit_oid,
-                    check_name,
-                    decl,
-                    &command,
-                    &sb_policy_preflight,
-                    &private_heads,
-                    &BTreeMap::new(),
-                )? {
-                    if ctx.json {
-                        let digest = crate::cmd_surface::build_run_digest(
-                            &repo,
-                            Some(commit_oid.clone()),
-                            0,
-                            0,
-                            true,
-                            skipped.reused_from_commit.clone(),
-                            "",
-                            "",
-                        );
-                        ctx.emit_json(&digest)?;
-                    } else {
-                        eprintln!(
-                            "[layr run/fuse3] commit={} check={} SKIPPED_UNCHANGED (reused from {})",
-                            short_oid(&commit_oid),
-                            check_name,
-                            short_oid(skipped.reused_from_commit.as_deref().unwrap_or("")),
-                        );
-                    }
-                    return Ok(0);
-                }
-            }
-        }
+        if try_emit_reuse(&collect_visible_private_heads(&repo, no_private))? { return Ok(0); }
 
         let lease = MachineLease::acquire(&ctx.home, lease_mode)?;
+        // Snapshot readable private heads ONCE under the lease and use that exact map for both
+        // post-lease reuse check, fingerprint, and FUSE mount so they can never diverge!
+        let private_heads = collect_visible_private_heads(&repo, no_private);
+        if try_emit_reuse(&private_heads)? { drop(lease); return Ok(0); }
         let check_fp = check.as_deref().map(|cname| {
-            let inputs = declared_check
-                .as_ref()
-                .map(|d| d.inputs.as_slice())
-                .unwrap_or(&[]);
-            compute_check_fingerprint(
-                cname,
-                &command,
-                inputs,
-                &sb_policy_preflight,
-                &private_heads,
-                &BTreeMap::new(),
-            )
+            let inputs = declared_check.as_ref().map(|d| d.inputs.as_slice()).unwrap_or(&[]);
+            compute_check_fingerprint(cname, &command, inputs, &sb_policy_preflight, &private_heads, &BTreeMap::new())
         });
 
         let run_id = format!("run-{}", uuid::Uuid::now_v7().simple());
-        let run_mount = repo.project_dir.join("runs").join(&run_id);
+        let runs_dir = repo.project_dir.join("runs");
+        fs::create_dir_all(&runs_dir)?;
+        let run_lock_path = runs_dir.join(format!(".{run_id}.lock"));
+        let run_lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&run_lock_path)?;
+        run_lock.try_lock().map_err(|e| anyhow!("acquire per-run lock {}: {e}", run_lock_path.display()))?;
+        let run_mount = runs_dir.join(&run_id);
         let run_state = repo.project_dir.join("vfs-state").join(&run_id);
-        fs::create_dir_all(&run_mount)?;
-        fs::create_dir_all(&run_state)?;
+        let run_git = repo.project_dir.join("git").join(format!("{run_id}.git"));
+        let mut owned = crate::cmd_vcs::OwnedDirsGuard::new();
+        owned.create_fresh(&run_mount)?;
+        owned.create_fresh(&run_state)?;
+        owned.create_fresh(&run_git)?;
 
         let mut layer_heads = BTreeMap::new();
-        layer_heads.insert("main".to_string(), commit_oid.clone());
-        if !no_private {
-            if let Ok(keys) = repo.layer_keys() {
-                for lname in keys.keys() {
-                    if let Ok(Some(r)) = repo.get_ref(lname, &format!("refs/layers/{lname}/heads/main")) {
-                        layer_heads.insert(lname.clone(), r.target_oid);
-                    }
-                }
-            }
-        }
+        layer_heads.insert(layr_core::MAIN_LAYER.to_string(), commit_oid.clone());
+        layer_heads.extend(private_heads);
 
         // Prepare native host `.git` + warm caches as ManagedLinks inside the FUSE3 run mount!
         let mut managed_links = BTreeMap::new();
-        let run_git = repo.project_dir.join("git").join(format!("{run_id}.git"));
-        fs::create_dir_all(&run_git)?;
-        let head_git_oid = layr_objects::GitOid::from_hex(&commit_oid)?;
-        let mut all_main_refs = BTreeMap::new();
-        for r in repo.list_refs(Some("main"), None)? {
-            let o = layr_objects::GitOid::from_hex(&r.target_oid)
-                .map_err(|e| anyhow!("invalid main ref OID '{}' for '{}': {e}", r.target_oid, r.name))?;
-            all_main_refs.insert(r.name, o);
-        }
-        layr_core::sync_line_dot_git_with_alternates(
-            &run_git,
-            &run_git,
-            &repo.pool,
-            "main",
-            Some(&head_git_oid),
-            &all_main_refs,
-            &[repo.git_packs_dir()],
-        )?;
+        repo.sync_workspace_git(&run_git, &run_git, layr_core::MAIN_LAYER, Some(&commit_oid))?;
         managed_links.insert(".git".to_string(), run_git.to_string_lossy().to_string());
-        let mut cache_dirs: Vec<(String, layr_core::CacheDecl, PathBuf)> = Vec::new();
-        let mut baseline_mtime = now_unix();
-        let mut fuse_bump_paths: Vec<String> = Vec::new();
-        let mut fuse_fail_closed = false;
-        if let Ok(Some(commit)) = repo.get_commit(&commit_oid) {
-            baseline_mtime = commit.timestamp.min(now_unix().saturating_sub(3));
-            if let Ok(files) = repo.read_commit_files(&commit) {
-                if let Some(toml_file) = files.get("layr.toml") {
-                    if let Some(rcfg) = std::str::from_utf8(&toml_file.bytes)
-                        .ok()
-                        .and_then(|s| toml::from_str::<RepoConfig>(s).ok())
-                    {
-                        for (cname, decl) in &rcfg.caches {
-                            let native_dir = layr_cache::cache_native_dir(
-                                &repo.project_dir,
-                                &run_id,
-                                cname,
-                                &decl.path,
-                            );
-                            fs::create_dir_all(&native_dir)?;
-                            let plat = PlatformKey::for_adapter(&decl.adapter);
-                            if let Ok(Some(warm)) =
-                                CacheManager::find_warm_cache(&repo, &commit_oid, cname, &plat)
-                            {
-                                let unpacked = repo
-                                    .project_dir
-                                    .join("caches/_unpacked")
-                                    .join(warm.tree_id.to_hex());
-                                if !unpacked.is_dir() {
-                                    let tmp = repo.project_dir.join("caches/_unpacked").join(
-                                        format!(".tmp-{}", uuid::Uuid::now_v7().simple()),
-                                    );
-                                    let _ = repo.pool.checkout_cache_tree(&warm.tree_id, &tmp);
-                                    let _ = fs::rename(&tmp, &unpacked);
-                                }
-                                if unpacked.is_dir() {
-                                    let _ = layr_objects::reflink_dir(&unpacked, &native_dir);
-                                    let adapter = layr_cache::adapter_for_name(&decl.adapter);
-                                    let origin = layr_cache::CacheOriginMeta::load(&native_dir)
-                                        .ok()
-                                        .flatten();
-                                    let rctx = layr_cache::RelocateContext {
-                                        old_root: origin
-                                            .as_ref()
-                                            .and_then(|o| o.origin_root.as_deref())
-                                            .map(PathBuf::from),
-                                        new_root: run_mount.clone(),
-                                        cache_dir: native_dir.clone(),
-                                        cache_rel_path: decl.path.clone(),
-                                        baseline_mtime: origin
-                                            .as_ref()
-                                            .map(|o| o.baseline_mtime)
-                                            .unwrap_or(warm.baseline_mtime),
-                                    };
-                                    match adapter.relocate(&rctx) {
-                                        Ok(rep) => {
-                                            let eff = rep.baseline_mtime.unwrap_or_else(|| {
-                                                layr_cache::clamp_baseline_mtime(warm.baseline_mtime)
-                                            });
-                                            baseline_mtime = eff.saturating_sub(1);
-                                            if warm.commit_oid != commit_oid
-                                                && matches!(
-                                                    decl.adapter.to_ascii_lowercase().as_str(),
-                                                    "cargo" | "rust" | "ninja" | "gn"
-                                                )
-                                            {
-                                                match layr_cache::diff_commit_changed_paths(
-                                                    &repo,
-                                                    &warm.commit_oid,
-                                                    &commit_oid,
-                                                ) {
-                                                    Ok(Some((_unchanged, changed))) => {
-                                                        fuse_bump_paths.extend(changed);
-                                                    }
-                                                    _ => {
-                                                        fuse_fail_closed = true;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Err(_) => {
-                                            let _ = fs::remove_dir_all(&native_dir);
-                                            let _ = fs::create_dir_all(&native_dir);
-                                        }
-                                    }
-                                }
-                            }
-                            managed_links.insert(
-                                decl.path.clone(),
-                                native_dir.to_string_lossy().to_string(),
-                            );
-                            cache_dirs.push((cname.to_string(), decl.clone(), native_dir));
-                        }
+        let warm_fuse = layr_cache::prepare_fuse_warm_caches(&repo, &run_id, &run_mount, Some(&commit_oid), now_unix())?;
+        managed_links.extend(warm_fuse.managed_links);
+        let cache_dirs = warm_fuse.cache_dirs;
+        let baseline_mtime = warm_fuse.baseline_mtime;
+        let fuse_bump_paths = warm_fuse.bump_paths;
+        let fuse_fail_closed = warm_fuse.fail_closed;
+
+        #[cfg(unix)]
+        let parent_dev = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&runs_dir)?.dev()
+        };
+        if !host_try_mount_line(&ctx.home, &MountLineRequest {
+            project: repo.project.clone(), line_name: run_id.clone(),
+            mount_point: run_mount.to_string_lossy().to_string(),
+            state_dir: run_state.to_string_lossy().to_string(),
+            baseline_mtime, managed_links, layer_heads, use_uring: true,
+            write_policy: layr_vfs_core::WritePolicy::default(),
+        })? {
+            let _ = fs::remove_file(&run_lock_path);
+            bail!("layr host unavailable; refusing to execute run in unmounted FUSE workspace");
+        }
+        #[cfg(unix)]
+        let mount_dev = {
+            use std::os::unix::fs::MetadataExt;
+            let dev = fs::metadata(&run_mount)?.dev();
+            if dev == parent_dev {
+                let _ = host_try_unmount_line(&ctx.home, &repo.project, &run_id);
+                let _ = fs::remove_file(&run_lock_path);
+                bail!("FUSE mount '{run_id}' did not attach a distinct kernel mount; refusing to execute");
+            }
+            dev
+        };
+        // Keep cleanup armed across sandbox setup & execution; only remove `run_mount` after unmount succeeds!
+        struct MountedRunCleanup<'a> { home: &'a Path, project: &'a str, run_id: &'a str, mount: PathBuf, extra: Vec<PathBuf>, lock_file: PathBuf, keep: bool }
+        impl Drop for MountedRunCleanup<'_> {
+            fn drop(&mut self) {
+                if !self.keep {
+                    if host_try_unmount_line(self.home, self.project, self.run_id).unwrap_or(false) {
+                        let _ = fs::remove_dir_all(&self.mount);
                     }
+                    for p in &self.extra { let _ = fs::remove_dir_all(p); }
                 }
+                let _ = fs::remove_file(&self.lock_file);
             }
         }
-        if fuse_fail_closed {
-            baseline_mtime = now_unix();
-        }
-
-        host_try_mount_line(
-            &ctx.home,
-            &MountLineRequest {
-                project: repo.project.clone(),
-                line_name: run_id.clone(),
-                mount_point: run_mount.to_string_lossy().to_string(),
-                state_dir: run_state.to_string_lossy().to_string(),
-                baseline_mtime,
-                managed_links,
-                layer_heads,
-                use_uring: true,
-                write_policy: layr_vfs_core::WritePolicy::default(),
-            },
-        )?;
+        owned.disarm();
+        let mut run_cleanup = MountedRunCleanup {
+            home: &ctx.home, project: &repo.project, run_id: &run_id, mount: run_mount.clone(),
+            extra: vec![run_state.clone(), run_git.clone(), repo.project_dir.join("caches").join(&run_id)],
+            lock_file: run_lock_path.clone(),
+            keep: false,
+        };
 
         if !fuse_fail_closed && !fuse_bump_paths.is_empty() {
             let bump_ts = std::time::UNIX_EPOCH
@@ -344,18 +193,20 @@ pub fn cmd_run(
         if let Some(tid) = lease.ticket_id() {
             cmd.env(LEASE_TICKET_ENV, tid);
         }
-        let output = cmd.output();
+        let output = cmd.output()?;
         let duration_ms = started.elapsed().as_millis() as u64;
-
-        let output = match output {
-            Ok(o) => o,
-            Err(e) => {
-                let _ = host_try_unmount_line(&ctx.home, &repo.project, &run_id);
-                let _ = fs::remove_dir_all(&run_mount);
-                let _ = fs::remove_dir_all(&run_state);
-                return Err(e.into());
-            }
+        // Verify BOTH host registry AND kernel mount identity (`st_dev`) BEFORE publishing caches or
+        // signing a check attestation: catches both host shutdown and external `fusermount3 -u`!
+        #[cfg(unix)]
+        let mount_still_live = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&run_mount).ok().map(|m| m.dev()) == Some(mount_dev)
         };
+        #[cfg(not(unix))]
+        let mount_still_live = true;
+        if !mount_still_live || host_try_fsmonitor(&ctx.home, &repo.project, &run_id, "0").is_none() {
+            bail!("FUSE mount '{run_id}' detached during execution; refusing to cache or attest result");
+        }
 
         let exit_code = output.status.code().unwrap_or(1);
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -386,6 +237,7 @@ pub fn cmd_run(
                 "arch": std::env::consts::ARCH,
                 "vfs": "linux-fuse3",
             });
+            if explicit_cmd_override { payload["explicit_override"] = serde_json::Value::Bool(true); }
             if let Some(ref fp) = check_fp {
                 payload["check_fingerprint"] = serde_json::Value::String(fp.clone());
             }
@@ -394,13 +246,13 @@ pub fn cmd_run(
             }
         }
 
-        if !keep {
-            let _ = host_try_unmount_line(&ctx.home, &repo.project, &run_id);
-            let _ = fs::remove_dir_all(&run_mount);
-            let _ = fs::remove_dir_all(&run_state);
-            let _ = fs::remove_dir_all(&run_git);
-            let _ = fs::remove_dir_all(repo.project_dir.join("caches").join(&run_id));
+        if keep {
+            run_cleanup.keep = true;
+            let _ = fs::write(runs_dir.join(format!(".{run_id}.keep")), b"1");
         }
+        drop(run_cleanup);
+        drop(run_lock);
+        let _ = fs::remove_file(&run_lock_path);
 
         drop(lease);
 
@@ -442,6 +294,7 @@ pub fn cmd_run(
         RunSpec {
             rev,
             line_context: Some(line),
+            trusted_config_ref: None,
             command,
             check_name: check,
             on_peer: effective_on_peer,
@@ -516,7 +369,7 @@ pub fn cmd_bisect(
     }
     let res = bisect(&repo, &good, &bad, command, on_peer)?;
     if ctx.json {
-        println!("{}", serde_json::to_string(&res)?);
+        ctx.emit_json(&res)?;
     } else {
         println!(
             "First bad commit: {} (found in {} steps)",
@@ -544,7 +397,7 @@ pub fn cmd_change_open(
         .ok_or_else(|| anyhow!("cannot resolve '{rev}'"))?;
     let ch = open_change_with_expect(&repo, &oid, &target_ref, expect.as_deref(), &title, &body)?;
     if ctx.json {
-        println!("{}", serde_json::to_string(&ch)?);
+        ctx.emit_json(&ch)?;
     } else {
         println!("Opened change {} ({}) -> {}: {}", ch.id, short_oid(&ch.head_oid), ch.target_ref, ch.title);
     }
@@ -556,7 +409,7 @@ pub fn cmd_change_list(ctx: &CliCtx, status: Option<String>) -> Result<()> {
     let st = status.as_deref().map(ChangeStatus::from_str);
     let list = list_changes(&repo, st)?;
     if ctx.json {
-        println!("{}", serde_json::to_string(&list)?);
+        ctx.emit_json(&list)?;
         return Ok(());
     }
     for c in list {
@@ -641,7 +494,7 @@ pub fn cmd_queue_run(
         drain_merge_queue(&repo)?
     };
     if ctx.json {
-        println!("{}", serde_json::to_string(&outcomes)?);
+        ctx.emit_json(&outcomes)?;
         return Ok(());
     }
     if outcomes.is_empty() {
@@ -691,108 +544,46 @@ pub fn cmd_comment(ctx: &CliCtx, _target_kind: String, target_id: String, body: 
 pub fn cmd_release(ctx: &CliCtx, tag: String, rev: Option<String>, files: Vec<PathBuf>) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
-    let tag_ref = if tag.starts_with("refs/tags/") {
-        tag
-    } else {
-        format!("refs/tags/{tag}")
-    };
+    let tag_ref = if tag.starts_with("refs/tags/") { tag } else { format!("refs/tags/{tag}") };
     if let Some(r) = rev {
-        let oid = repo
-            .resolve_single_rev(Some(&line), "main", &r)?
-            .ok_or_else(|| anyhow!("cannot resolve '{r}'"))?;
-        repo.set_ref("main", &tag_ref, &oid, true)?;
+        let oid = repo.resolve_single_rev(Some(&line), layr_core::MAIN_LAYER, &r)?.ok_or_else(|| anyhow!("cannot resolve '{r}'"))?;
+        repo.set_ref(layr_core::MAIN_LAYER, &tag_ref, &oid, true)?;
     }
     let refs_paths: Vec<&Path> = files.iter().map(|p| p.as_path()).collect();
     let att = attach_release_files(&repo, &tag_ref, &refs_paths)?;
-    if ctx.json {
-        return ctx.emit_json(&serde_json::json!({
-            "attachment_id": att.id,
-            "tag_ref": tag_ref,
-            "blobs": att.blobs.len(),
-        }));
-    }
+    if ctx.json { return ctx.emit_json(&serde_json::json!({ "attachment_id": att.id, "tag_ref": tag_ref, "blobs": att.blobs.len() })); }
     println!("Published signed release attachment {} for {tag_ref} ({} blobs)", att.id, att.blobs.len());
     Ok(())
 }
 
-pub fn cmd_screenshot(
-    ctx: &CliCtx,
-    target_kind: String,
-    target_id: String,
-    file: PathBuf,
-    caption: String,
-) -> Result<()> {
+pub fn cmd_screenshot(ctx: &CliCtx, target_kind: String, target_id: String, file: PathBuf, caption: String) -> Result<()> {
     let repo = ctx.open_repo()?;
     let att = attach_screenshot(&repo, &target_kind, &target_id, &file, &caption)?;
-    if ctx.json {
-        return ctx.emit_json(&serde_json::json!({
-            "attachment_id": att.id,
-            "target_kind": target_kind,
-            "target_id": target_id,
-        }));
-    }
+    if ctx.json { return ctx.emit_json(&serde_json::json!({ "attachment_id": att.id, "target_kind": target_kind, "target_id": target_id })); }
     println!("Attached signed screenshot {} to {target_kind}:{target_id}", att.id);
     Ok(())
 }
 
-pub fn cmd_protect(
-    ctx: &CliCtx,
-    ref_name: Option<String>,
-    checks: Vec<String>,
-    require_review: bool,
-    clear: bool,
-) -> Result<()> {
+pub fn cmd_protect(ctx: &CliCtx, ref_name: Option<String>, checks: Vec<String>, require_review: bool, clear: bool) -> Result<()> {
     let repo = ctx.open_repo()?;
     if let Some(rn) = ref_name {
         let full = if rn.starts_with("refs/") { rn } else { format!("refs/heads/{rn}") };
-        // Read-only inspect when no mutating flag is passed (prevents accidental wipe).
         if checks.is_empty() && !require_review && !clear {
-            let cur = repo.get_protection(&full)?;
-            let (cur_checks, cur_rev) = cur
-                .map(|p| (p.checks, p.require_approval))
-                .unwrap_or_default();
-            if ctx.json {
-                return ctx.emit_json(&serde_json::json!({
-                    "ref_name": full,
-                    "checks": cur_checks,
-                    "require_review": cur_rev,
-                }));
-            }
+            let (cur_checks, cur_rev) = repo.get_protection(&full)?.map(|p| (p.checks, p.require_approval)).unwrap_or_default();
+            if ctx.json { return ctx.emit_json(&serde_json::json!({ "ref_name": full, "checks": cur_checks, "require_review": cur_rev })); }
             println!("{full:<28} checks={cur_checks:?}  require_review={cur_rev}");
             return Ok(());
         }
         let next_checks = if clear { Vec::new() } else { checks };
         let next_review = if clear { false } else { require_review };
-        if clear {
-            repo.unprotect_ref(&full)?;
-        } else {
-            repo.protect_ref(&full, next_checks.clone(), next_review)?;
-        }
+        let mut rcfg = repo.load_project_local_config()?;
+        if clear { repo.unprotect_ref(&full)?; } else { repo.protect_ref(&full, next_checks.clone(), next_review)?; }
         let short_branch = full.strip_prefix("refs/heads/").unwrap_or(&full).to_string();
-        let mut rcfg = repo.load_repo_config().unwrap_or_default();
-        if clear {
-            rcfg.protect.remove(&short_branch);
-        } else {
-            rcfg.protect.insert(
-                short_branch,
-                layr_core::ProtectDecl {
-                    checks: next_checks.clone(),
-                    require_approval: next_review,
-                },
-            );
-        }
-        let _ = repo.save_repo_config(&rcfg);
-        if ctx.json {
-            return ctx.emit_json(&serde_json::json!({
-                "ref_name": full,
-                "checks": next_checks,
-                "require_review": next_review,
-            }));
-        }
-        println!(
-            "Protected {full} (checks={:?}, require_review={next_review})",
-            next_checks
-        );
+        if clear { rcfg.protect.remove(&short_branch); }
+        else { rcfg.protect.insert(short_branch, layr_core::ProtectDecl { checks: next_checks.clone(), require_approval: next_review }); }
+        repo.save_repo_config(&rcfg)?;
+        if ctx.json { return ctx.emit_json(&serde_json::json!({ "ref_name": full, "checks": next_checks, "require_review": next_review })); }
+        println!("Protected {full} (checks={:?}, require_review={next_review})", next_checks);
     } else {
         let rows: Vec<(String, String, bool)> = repo.db.read(|conn| {
             let mut stmt = conn.prepare(
@@ -1015,7 +806,7 @@ pub fn cmd_cache_fetch_warm(
     )?;
 
     if ctx.json {
-        println!("{}", serde_json::to_string(&rep)?);
+        ctx.emit_json(&rep)?;
     } else {
         println!(
             "Cache '{cname}': warm_hit={} exact={} cold_fallback={} native={} blobs={} bytes={} fetch_ms={} reloc_ms={} total_ms={}",

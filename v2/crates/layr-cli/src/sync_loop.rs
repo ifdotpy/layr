@@ -324,7 +324,7 @@ fn fast_forward_clean_lines(repo: &Repo) -> Result<()> {
                     }
                     _ => false,
                 };
-                if can_ff {
+                if can_ff && repo.is_layer_head_readable(&layer.name, &layer_ref.target_oid) {
                     line.layer_heads
                         .insert(layer.name.clone(), layer_ref.target_oid);
                     changed = true;

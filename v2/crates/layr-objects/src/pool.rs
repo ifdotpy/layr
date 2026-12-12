@@ -798,16 +798,13 @@ impl ObjectPool {
         if !out.insert(*id) {
             return Ok(());
         }
-        if !self.has_blob(id) {
-            return Ok(());
-        }
         let frame = fs::read(self.blob_path(id))?;
-        if frame.len() >= 12 && &frame[..4] == b"CHK1" {
-            let raw_len = u64::from_le_bytes(frame[4..12].try_into()?) as usize;
-            let payload = zstd_decompress(&frame[12..], raw_len)?;
-            let manifest: ChunkManifest = serde_json::from_slice(&payload)?;
-            for c in manifest.chunks {
-                out.insert(c);
+        if let DecodedBlobFrame::Chunked(manifest) = decode_and_verify_blob_frame(id, &frame)? {
+            for cid in manifest.chunks {
+                if !self.blob_path(&cid).exists() {
+                    bail!("missing chunk {cid} referenced by manifest {id}");
+                }
+                out.insert(cid);
             }
         }
         Ok(())
@@ -820,17 +817,36 @@ impl ObjectPool {
         live_git: &HashSet<GitOid>,
         grace: Duration,
     ) -> Result<GcReport> {
+        self.sweep_unreferenced_opts(live_blobs, live_git, grace, true, true)
+    }
+
+    /// Lock-free mark-and-sweep GC with optional blob/git sweep gates (disabled when any
+    /// reachable private or Git tree could not be enumerated cleanly).
+    pub fn sweep_unreferenced_opts(
+        &self,
+        live_blobs: &HashSet<ObjectId>,
+        live_git: &HashSet<GitOid>,
+        grace: Duration,
+        sweep_blobs: bool,
+        sweep_git: bool,
+    ) -> Result<GcReport> {
         let now = SystemTime::now();
         let mut report = GcReport::default();
 
-        // Expand chunk manifests for all live blobs
+        // Expand chunk manifests for all live blobs (fail-closed: skip blob sweep if any read fails).
         let mut expanded = HashSet::with_capacity(live_blobs.len());
-        for id in live_blobs {
-            let _ = self.collect_blob_closure(id, &mut expanded);
+        let mut complete_blob_mark = sweep_blobs;
+        if sweep_blobs {
+            for id in live_blobs {
+                if self.collect_blob_closure(id, &mut expanded).is_err() {
+                    complete_blob_mark = false;
+                    break;
+                }
+            }
         }
 
         // Sweep blobs/
-        if let Ok(buckets) = fs::read_dir(self.root.join("blobs")) {
+        if complete_blob_mark && let Ok(buckets) = fs::read_dir(self.root.join("blobs")) {
             for b in buckets.flatten() {
                 if let Ok(files) = fs::read_dir(b.path()) {
                     for f in files.flatten() {
@@ -859,7 +875,7 @@ impl ObjectPool {
         }
 
         // Sweep git/
-        if let Ok(buckets) = fs::read_dir(self.root.join("git")) {
+        if sweep_git && let Ok(buckets) = fs::read_dir(self.root.join("git")) {
             for b in buckets.flatten() {
                 let prefix = b.file_name().to_string_lossy().to_string();
                 if prefix.len() != 2 {

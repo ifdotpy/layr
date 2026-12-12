@@ -1,0 +1,9 @@
+id: v2-no-unsafe-env-mutation
+valid:
+  - |
+    fn run(cmd: &mut std::process::Command) { cmd.env("FOO", "1"); }
+invalid:
+  - |
+    fn run() { unsafe { std::env::set_var("FOO", "1"); } }
+  - |
+    fn run() { unsafe { std::env::remove_var("FOO"); } }

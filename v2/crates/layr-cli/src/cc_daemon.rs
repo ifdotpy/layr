@@ -161,69 +161,38 @@ mod imp {
     }
 
     fn handle_request(state: &Arc<CcDaemonState>, req: CcReq) -> CcResp {
+        let project = match &req {
+            CcReq::Lookup { project, .. }
+            | CcReq::Store { project, .. }
+            | CcReq::RustcLookup { project, .. }
+            | CcReq::RustcStore { project, .. } => project.as_str(),
+        };
+        let entry = match state.get_or_open(project) {
+            Ok(e) => e,
+            Err(e) => return CcResp::Error { message: e.to_string() },
+        };
+        let remote_for = |local_only: bool| {
+            (!local_only).then(|| entry.remote.as_deref()).flatten()
+        };
+        let take_degraded = |local_only: bool| {
+            remote_for(local_only).and_then(|r| r.take_degraded_notice())
+        };
         match req {
-            CcReq::Lookup {
-                project,
-                args,
-                ctx,
-                local_only,
-            } => {
-                let entry = match state.get_or_open(&project) {
-                    Ok(e) => e,
-                    Err(e) => {
-                        return CcResp::Error {
-                            message: e.to_string(),
-                        };
-                    }
-                };
-                let remote_ref = if local_only {
-                    None
-                } else {
-                    entry.remote.as_deref().map(|r| r as &dyn ActionCacheRemote)
-                };
-                let outcome = ActionCache::lookup_in_ctx(
-                    &entry.repo.pool,
-                    &entry.repo.db,
-                    &args,
-                    &ctx,
-                    remote_ref,
-                );
-                let degraded = if local_only {
-                    None
-                } else {
-                    entry.remote.as_deref().and_then(|r| r.take_degraded_notice())
-                };
+            CcReq::Lookup { args, ctx, local_only, .. } => {
+                let remote_ref = remote_for(local_only).map(|r| r as &dyn ActionCacheRemote);
+                let outcome = ActionCache::lookup_in_ctx(&entry.repo.pool, &entry.repo.db, &args, &ctx, remote_ref);
+                let degraded = take_degraded(local_only);
                 match outcome {
                     Ok(ActionLookupOutcome::Hit { .. }) => CcResp::Hit { degraded },
-                    Ok(ActionLookupOutcome::Miss(prepared)) => {
-                        CcResp::Miss { prepared, degraded }
-                    }
+                    Ok(ActionLookupOutcome::Miss(prepared)) => CcResp::Miss { prepared, degraded },
                     Ok(ActionLookupOutcome::Passthrough) => CcResp::Passthrough { degraded },
-                    Err(e) => CcResp::Error {
-                        message: e.to_string(),
-                    },
+                    Err(e) => CcResp::Error { message: e.to_string() },
                 }
             }
-            CcReq::Store {
-                project,
-                prepared,
-                local_only,
-            } => {
-                let entry = match state.get_or_open(&project) {
-                    Ok(e) => e,
-                    Err(e) => {
-                        return CcResp::Error {
-                            message: e.to_string(),
-                        };
-                    }
-                };
+            CcReq::Store { prepared, local_only, .. } => {
                 match ActionCache::store_prepared(&entry.repo.pool, &entry.repo.db, &prepared) {
                     Ok(Some((key, oid, payload))) => {
-                        let degraded = if local_only {
-                            None
-                        } else {
-                            entry.remote.as_deref().and_then(|r| r.take_degraded_notice())
-                        };
+                        let degraded = take_degraded(local_only);
                         if !local_only {
                             if let Some(rem) = entry.remote.clone() {
                                 let entry_bg = entry.clone();
@@ -237,96 +206,31 @@ mod imp {
                         CcResp::Stored { degraded }
                     }
                     Ok(None) => CcResp::Stored { degraded: None },
-                    Err(e) => CcResp::Error {
-                        message: e.to_string(),
-                    },
+                    Err(e) => CcResp::Error { message: e.to_string() },
                 }
             }
-            CcReq::RustcLookup {
-                project,
-                args,
-                ctx,
-                local_only,
-            } => {
-                let entry = match state.get_or_open(&project) {
-                    Ok(e) => e,
-                    Err(e) => {
-                        return CcResp::Error {
-                            message: e.to_string(),
-                        };
-                    }
-                };
-                let remote_ref = if local_only {
-                    None
-                } else {
-                    entry.remote.as_deref().map(|r| r as &dyn ActionCacheRemote)
-                };
-                let outcome = RustcActionCache::lookup_in_ctx(
-                    &entry.repo.pool,
-                    &entry.repo.db,
-                    &args,
-                    &ctx,
-                    remote_ref,
-                );
-                let degraded = if local_only {
-                    None
-                } else {
-                    entry.remote.as_deref().and_then(|r| r.take_degraded_notice())
-                };
+            CcReq::RustcLookup { args, ctx, local_only, .. } => {
+                let remote_ref = remote_for(local_only).map(|r| r as &dyn ActionCacheRemote);
+                let outcome = RustcActionCache::lookup_in_ctx(&entry.repo.pool, &entry.repo.db, &args, &ctx, remote_ref);
+                let degraded = take_degraded(local_only);
                 match outcome {
                     Ok(RustcLookupOutcome::Hit { .. }) => CcResp::Hit { degraded },
-                    Ok(RustcLookupOutcome::Miss(prepared)) => {
-                        CcResp::RustcMiss { prepared, degraded }
-                    }
+                    Ok(RustcLookupOutcome::Miss(prepared)) => CcResp::RustcMiss { prepared, degraded },
                     Ok(RustcLookupOutcome::Passthrough) => CcResp::Passthrough { degraded },
-                    Err(e) => CcResp::Error {
-                        message: e.to_string(),
-                    },
+                    Err(e) => CcResp::Error { message: e.to_string() },
                 }
             }
-            CcReq::RustcStore {
-                project,
-                prepared,
-                local_only,
-            } => {
-                let entry = match state.get_or_open(&project) {
-                    Ok(e) => e,
-                    Err(e) => {
-                        return CcResp::Error {
-                            message: e.to_string(),
-                        };
-                    }
-                };
-                match RustcActionCache::store_prepared_with_manifest(
-                    &entry.repo.pool,
-                    &entry.repo.db,
-                    &prepared,
-                ) {
+            CcReq::RustcStore { prepared, local_only, .. } => {
+                match RustcActionCache::store_prepared_with_manifest(&entry.repo.pool, &entry.repo.db, &prepared) {
                     Ok(Some(stored)) => {
-                        let degraded = if local_only {
-                            None
-                        } else {
-                            entry.remote.as_deref().and_then(|r| r.take_degraded_notice())
-                        };
+                        let degraded = take_degraded(local_only);
                         if !local_only {
                             if let Some(rem) = entry.remote.clone() {
                                 let entry_bg = entry.clone();
                                 tokio::task::spawn_blocking(move || {
-                                    let bundle_ok = rem.put_action(
-                                        &stored.action_key,
-                                        &stored.action_oid,
-                                        &stored.action_payload,
-                                    );
-                                    let manifest_ok = if bundle_ok {
-                                        rem.put_action(
-                                            &stored.direct_key,
-                                            &stored.manifest_oid,
-                                            &stored.manifest_payload,
-                                        )
-                                    } else {
-                                        false
-                                    };
-                                    if !bundle_ok || !manifest_ok {
+                                    let ok = rem.put_action(&stored.action_key, &stored.action_oid, &stored.action_payload)
+                                        && rem.put_action(&stored.direct_key, &stored.manifest_oid, &stored.manifest_payload);
+                                    if !ok {
                                         RustcActionCache::record_remote_error(&entry_bg.repo.db);
                                     }
                                 });
@@ -335,9 +239,7 @@ mod imp {
                         CcResp::Stored { degraded }
                     }
                     Ok(None) => CcResp::Stored { degraded: None },
-                    Err(e) => CcResp::Error {
-                        message: e.to_string(),
-                    },
+                    Err(e) => CcResp::Error { message: e.to_string() },
                 }
             }
         }
@@ -510,156 +412,81 @@ mod imp {
         true
     }
 
-    /// Zero-Tokio, zero-SQLite client fast path for `layr-cc`.
-    /// Returns `Some(exit_code)` when handled by the live daemon, or `None` if no daemon is
-    /// listening (or `LAYR_CC_NO_DAEMON=1`) so the caller falls back cleanly to in-process mode.
-    pub fn try_exec_via_cc_daemon(home: &Path, project: &str, args: &[String]) -> Option<i32> {
-        if args.is_empty() {
-            return None;
-        }
-        if std::env::var("LAYR_CC_NO_DAEMON")
+    fn env_flag(name: &str) -> bool {
+        std::env::var(name)
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
-        {
+    }
+
+    fn try_exec_daemon_inner(home: &Path, project: &str, args: &[String], is_rustc: bool) -> Option<i32> {
+        if args.is_empty() || env_flag("LAYR_CC_NO_DAEMON") {
             return None;
         }
         let sock = cc_socket_path(home);
         let mut stream = connect_verified_cc_socket(&sock)?;
         let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
-        let read_clone = stream.try_clone().ok()?;
-        let mut reader = BufReader::new(read_clone);
+        let mut reader = BufReader::new(stream.try_clone().ok()?);
 
-        let local_only = std::env::var("LAYR_CC_LOCAL_ONLY")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let ctx = ActionExecCtx::from_current_process();
-
-        let resp = send_req(
-            &mut stream,
-            &mut reader,
-            &CcReq::Lookup {
+        let local_only = env_flag("LAYR_CC_LOCAL_ONLY");
+        let lookup = if is_rustc {
+            CcReq::RustcLookup {
                 project: project.to_string(),
                 args: args.to_vec(),
-                ctx,
+                ctx: RustcExecCtx::from_current_process(),
                 local_only,
-            },
-        )?;
+            }
+        } else {
+            CcReq::Lookup {
+                project: project.to_string(),
+                args: args.to_vec(),
+                ctx: ActionExecCtx::from_current_process(),
+                local_only,
+            }
+        };
+        let resp = send_req(&mut stream, &mut reader, &lookup)?;
+        let emit_deg = |deg: Option<String>| {
+            if let Some(msg) = deg {
+                eprintln!("{msg}");
+            }
+        };
 
-        match resp {
+        let store_req = match resp {
             CcResp::Hit { degraded } => {
-                if let Some(msg) = degraded {
-                    eprintln!("{msg}");
-                }
-                Some(0)
+                emit_deg(degraded);
+                return Some(0);
             }
             CcResp::Passthrough { degraded } => {
-                if let Some(msg) = degraded {
-                    eprintln!("{msg}");
-                }
-                Some(run_real_compiler(args))
+                emit_deg(degraded);
+                return Some(run_real_compiler(args));
             }
-            CcResp::Miss { prepared, degraded } => {
-                if let Some(msg) = degraded {
-                    eprintln!("{msg}");
-                }
-                let exit_code = run_real_compiler(args);
-                if exit_code == 0 {
-                    if let Some(CcResp::Stored {
-                        degraded: store_deg,
-                    }) = send_req(
-                        &mut stream,
-                        &mut reader,
-                        &CcReq::Store {
-                            project: project.to_string(),
-                            prepared,
-                            local_only,
-                        },
-                    ) {
-                        if let Some(msg) = store_deg {
-                            eprintln!("{msg}");
-                        }
-                    }
-                }
-                Some(exit_code)
+            CcResp::Miss { prepared, degraded } if !is_rustc => {
+                emit_deg(degraded);
+                CcReq::Store { project: project.to_string(), prepared, local_only }
             }
-            CcResp::Stored { .. } | CcResp::RustcMiss { .. } | CcResp::Error { .. } => None,
+            CcResp::RustcMiss { prepared, degraded } if is_rustc => {
+                emit_deg(degraded);
+                CcReq::RustcStore { project: project.to_string(), prepared, local_only }
+            }
+            _ => return None,
+        };
+        let exit_code = run_real_compiler(args);
+        if exit_code == 0 {
+            if let Some(CcResp::Stored { degraded }) = send_req(&mut stream, &mut reader, &store_req) {
+                emit_deg(degraded);
+            }
         }
+        Some(exit_code)
+    }
+
+    /// Zero-Tokio, zero-SQLite client fast path for `layr-cc`.
+    pub fn try_exec_via_cc_daemon(home: &Path, project: &str, args: &[String]) -> Option<i32> {
+        try_exec_daemon_inner(home, project, args, false)
     }
 
     /// Zero-Tokio, zero-SQLite client fast path for `layr-rustc` (`RUSTC_WRAPPER=layr-rustc`).
     pub fn try_exec_rustc_via_cc_daemon(home: &Path, project: &str, args: &[String]) -> Option<i32> {
-        if args.is_empty() {
-            return None;
-        }
-        if std::env::var("LAYR_CC_NO_DAEMON")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-        {
-            return None;
-        }
-        let sock = cc_socket_path(home);
-        let mut stream = connect_verified_cc_socket(&sock)?;
-        let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
-        let read_clone = stream.try_clone().ok()?;
-        let mut reader = BufReader::new(read_clone);
-
-        let local_only = std::env::var("LAYR_CC_LOCAL_ONLY")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let ctx = RustcExecCtx::from_current_process();
-
-        let resp = send_req(
-            &mut stream,
-            &mut reader,
-            &CcReq::RustcLookup {
-                project: project.to_string(),
-                args: args.to_vec(),
-                ctx,
-                local_only,
-            },
-        )?;
-
-        match resp {
-            CcResp::Hit { degraded } => {
-                if let Some(msg) = degraded {
-                    eprintln!("{msg}");
-                }
-                Some(0)
-            }
-            CcResp::Passthrough { degraded } => {
-                if let Some(msg) = degraded {
-                    eprintln!("{msg}");
-                }
-                Some(run_real_compiler(args))
-            }
-            CcResp::RustcMiss { prepared, degraded } => {
-                if let Some(msg) = degraded {
-                    eprintln!("{msg}");
-                }
-                let exit_code = run_real_compiler(args);
-                if exit_code == 0 {
-                    if let Some(CcResp::Stored {
-                        degraded: store_deg,
-                    }) = send_req(
-                        &mut stream,
-                        &mut reader,
-                        &CcReq::RustcStore {
-                            project: project.to_string(),
-                            prepared,
-                            local_only,
-                        },
-                    ) {
-                        if let Some(msg) = store_deg {
-                            eprintln!("{msg}");
-                        }
-                    }
-                }
-                Some(exit_code)
-            }
-            CcResp::Miss { .. } | CcResp::Stored { .. } | CcResp::Error { .. } => None,
-        }
+        try_exec_daemon_inner(home, project, args, true)
     }
 }
 

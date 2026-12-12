@@ -1,24 +1,20 @@
 //! Native Model Context Protocol (`MCP`) stdio JSON-RPC 2.0 server (`layr mcp serve`).
 //!
-//! Gives AI coding agents direct structured access to Layr's core state, provenance, overlap,
-//! and compute primitives. Read and metadata tools execute **in-process** against `layr-core`,
-//! `layr-collab`, and `layr-cache` (~1 ms, zero subprocess spawn) using typed `layr-api` DTOs,
-//! while workload-executing commands (`layr_run`, `layr_land`, workspace `layr_fork` creation,
-//! `layr_snap`) delegate cleanly to an isolated CLI subprocess so server stdout stays reserved
-//! strictly for JSON-RPC 2.0 frames.
+//! All 12 advertised tools (plus hidden backward-compat handlers) execute **100% in-process**
+//! against `layr-core`, `layr-collab`, `layr-cache`, `layr-run`, and `layr-node` (zero subprocess
+//! self-exec overhead; server stdout stays strictly reserved for JSON-RPC 2.0 frames).
 
 use crate::cmd_surface;
 use crate::cmd_vcs;
 use crate::context::CliCtx;
-use crate::host_vfs::host_try_unmount_line;
 use anyhow::{anyhow, Result};
-use layr_cache::{ActionCache, CacheManager, RustcActionCache};
+use layr_cache::{ActionCache, CacheManager, PlatformKey, RustcActionCache};
 use layr_collab::{get_change, list_attachments, list_changes, ChangeStatus};
+use layr_core::CommitOptions;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::process::Command;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -68,10 +64,10 @@ fn tool_definitions() -> Value {
             { "name": "layr_close", "description": "Remove workspace (`force` discards dirty). Pass `reason` to log why an approach failed.",
               "inputSchema": { "type": "object", "required": ["name"], "properties": {
                 "name": { "type": "string" }, "force": { "type": "boolean" }, "reason": { "type": "string" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_snap", "description": "Commit (`message`), checkpoint (omit `message`), or save artifact (`artifact`).",
+            { "name": "layr_snap", "description": "Commit (`message`, optional `paths`), checkpoint (omit `message`), or save cache (`artifact`).",
               "inputSchema": { "type": "object", "properties": {
-                "message": { "type": "string" }, "layer": { "type": "string" }, "checkpoint": { "type": "boolean" },
-                "artifact": { "type": "string" }, "format": { "type": "string" }, "cwd": { "type": "string" } } } },
+                "message": { "type": "string" }, "layer": { "type": "string" }, "paths": { "type": "array", "items": { "type": "string" } },
+                "checkpoint": { "type": "boolean" }, "artifact": { "type": "string" }, "cwd": { "type": "string" } } } },
             { "name": "layr_undo", "description": "Undo last op (`expected_op_id` for CAS), op-log (`log`), or rollback `checkpoint`. Optional `reason`.",
               "inputSchema": { "type": "object", "properties": {
                 "log": { "type": "boolean" }, "checkpoint": { "type": "integer" }, "expected_op_id": { "type": "string" },
@@ -88,196 +84,312 @@ fn tool_definitions() -> Value {
             { "name": "layr_run", "description": "Run declared check or command (returns compact RunDigest + `log_ref`), or memoized command (`memo`).",
               "inputSchema": { "type": "object", "properties": {
                 "check": { "type": "string" }, "memo": { "type": "string" }, "on_peer": { "type": "string" },
-                "freeze_on_fail": { "type": "boolean" }, "sandbox": { "type": "boolean" }, "exclusive": { "type": "boolean" },
+                "sandbox": { "type": "boolean" }, "exclusive": { "type": "boolean" },
                 "slots": { "type": "integer" }, "no_lease": { "type": "boolean" },
                 "command": { "type": "array", "items": { "type": "string" } }, "cwd": { "type": "string" } } } },
-            { "name": "layr_land", "description": "Land into target branch (auto-resolves disjoint additions; refuses to poison target with conflicts).",
+            { "name": "layr_land", "description": "Land into target (`message` auto-snaps, `rebase` auto-rebases, `close` removes feature line, `expect` CAS).",
               "inputSchema": { "type": "object", "properties": {
-                "rev": { "type": "string" }, "target": { "type": "string" }, "expect": { "type": "string" },
-                "queue": { "type": "boolean" }, "speculative": { "type": "boolean" }, "cwd": { "type": "string" } } } }
+                "rev": { "type": "string" }, "target": { "type": "string" }, "message": { "type": "string" },
+                "rebase": { "type": "boolean" }, "close": { "type": "boolean" }, "expect": { "type": "string" },
+                "queue": { "type": "boolean" }, "cwd": { "type": "string" } } } }
         ]
     })
 }
 
-fn str_opt<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+fn non_empty(s: Option<String>) -> Option<String> {
+    s.filter(|v| !v.is_empty())
 }
 
-fn bool_opt(args: &Value, key: &str) -> bool {
-    args.get(key).and_then(Value::as_bool).unwrap_or(false)
-}
-
-fn parse_positive_line_arg(args: &Value, key: &str) -> Result<Option<usize>> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| anyhow!("parameter `{key}` must be a positive integer >= 1"))?;
-            if n == 0 {
-                anyhow::bail!("parameter `{key}` must be >= 1");
-            }
-            Ok(Some(n as usize))
+fn require_explicit_cwd_in_line(cwd_override: Option<&str>, req_ctx: &CliCtx) -> Result<()> {
+    if let Some(raw) = cwd_override {
+        if !raw.trim().is_empty() && req_ctx.line.is_none() {
+            anyhow::bail!("requested cwd '{raw}' is not inside an active Layr workspace line");
         }
     }
+    Ok(())
 }
 
-fn parse_optional_range(args: &Value) -> Result<Option<(usize, usize)>> {
-    let start = parse_positive_line_arg(args, "start_line")?;
-    let end = parse_positive_line_arg(args, "end_line")?;
-    match (start, end) {
-        (None, None) => Ok(None),
-        (Some(s), Some(e)) => Ok(Some((s, e))),
-        (Some(s), None) => Ok(Some((s, s))),
-        (None, Some(e)) => Ok(Some((1, e))),
+fn parse_range(start_line: Option<usize>, end_line: Option<usize>) -> Result<Option<(usize, usize)>> {
+    if start_line == Some(0) {
+        anyhow::bail!("parameter `start_line` must be >= 1");
+    }
+    if end_line == Some(0) {
+        anyhow::bail!("parameter `end_line` must be >= 1");
+    }
+    Ok(match (start_line, end_line) {
+        (None, None) => None,
+        (Some(s), Some(e)) => Some((s, e)),
+        (Some(s), None) => Some((s, s)),
+        (None, Some(e)) => Some((1, e)),
+    })
+}
+
+#[derive(Debug)]
+struct InvalidParamsError(String);
+
+impl std::fmt::Display for InvalidParamsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
-/// Dispatch tools that run cleanly in-process (zero subprocess fork/exec, typed `layr-api` JSON).
-/// Returns `Ok(Some(text))` when handled in-process, `Ok(None)` when the tool should fall back
-/// to the isolated self-CLI subprocess runner, or `Err(...)` for invalid params / runtime errors.
+impl std::error::Error for InvalidParamsError {}
+
+fn de_opt_bool<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
+}
+
+fn de_args<T: for<'de> Deserialize<'de>>(args: &Value) -> Result<T> {
+    if !args.is_object() {
+        return Err(anyhow::Error::new(InvalidParamsError(
+            "tool arguments must be a JSON object".into(),
+        )));
+    }
+    serde_json::from_value(args.clone())
+        .map_err(|e| anyhow::Error::new(InvalidParamsError(format!("invalid parameters: {e}"))))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StatusArgs { path: Option<String> }
+
+#[derive(Deserialize)]
+struct WhyArgs {
+    path: String,
+    #[serde(default)] rev: Option<String>,
+    #[serde(default)] layer: Option<String>,
+    #[serde(default)] start_line: Option<usize>,
+    #[serde(default)] end_line: Option<usize>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ShowArgs {
+    rev: Option<String>,
+    path: Option<String>,
+    log_ref: Option<String>,
+    layer: Option<String>,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    max_bytes: Option<usize>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ReviewArgs { id: Option<String>, status: Option<String> }
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct LogArgs {
+    revset: Option<String>,
+    layer: Option<String>,
+    limit: Option<usize>,
+    author: Option<String>,
+    since: Option<String>,
+    until: Option<String>,
+    grep: Option<String>,
+    path: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct DiffArgs {
+    rev1: Option<String>,
+    rev2: Option<String>,
+    layer: Option<String>,
+    path: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ForkArgs {
+    name: Option<String>,
+    from: Option<String>,
+    mount: Option<Vec<String>>,
+    #[serde(deserialize_with = "de_opt_bool")]
+    no_private: bool,
+    #[serde(deserialize_with = "de_opt_bool")]
+    read_only: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SnapArgs {
+    artifact: Option<String>,
+    message: Option<String>,
+    layer: Option<String>,
+    paths: Option<Vec<String>>,
+    #[serde(deserialize_with = "de_opt_bool")]
+    checkpoint: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct UndoArgs {
+    reason: Option<String>,
+    checkpoint: Option<u32>,
+    #[serde(deserialize_with = "de_opt_bool")]
+    log: bool,
+    expected_op_id: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RunArgs {
+    command: Vec<String>,
+    #[serde(deserialize_with = "de_opt_bool")]
+    exclusive: bool,
+    #[serde(deserialize_with = "de_opt_bool")]
+    no_lease: bool,
+    #[serde(deserialize_with = "de_opt_bool")]
+    sandbox: bool,
+    slots: Option<usize>,
+    memo: Option<String>,
+    check: Option<String>,
+    on_peer: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct LandArgs {
+    rev: Option<String>,
+    target: Option<String>,
+    message: Option<String>,
+    expect: Option<String>,
+    #[serde(deserialize_with = "de_opt_bool")]
+    queue: bool,
+    #[serde(deserialize_with = "de_opt_bool")]
+    rebase: bool,
+    #[serde(deserialize_with = "de_opt_bool")]
+    close: bool,
+}
+
+#[derive(Deserialize)]
+struct CloseArgs {
+    name: String,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    force: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// Dispatch all MCP tools in-process (zero subprocess fork/exec, typed `layr-api` JSON).
 enum InProcessDispatch {
     Handled(Result<String>),
-    UseSubprocess,
     InvalidParams(String),
 }
 
 fn dispatch_in_process(ctx: &CliCtx, name: &str, args: &Value) -> InProcessDispatch {
-    let cwd_override = str_opt(args, "cwd");
+    if !args.is_object() {
+        return InProcessDispatch::InvalidParams("tool arguments must be a JSON object".into());
+    }
+    let cwd_override = match args.get("cwd") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => (!s.is_empty()).then_some(s.as_str()),
+        Some(_) => {
+            return InProcessDispatch::InvalidParams("parameter `cwd` must be a string".into());
+        }
+    };
     let req_ctx = match ctx.for_cwd(cwd_override, true) {
         Ok(c) => c,
         Err(e) => return InProcessDispatch::Handled(Err(e)),
     };
 
-    match name {
-        "layr_status" => InProcessDispatch::Handled((|| {
-            if let Some(path) = str_opt(args, "path") {
-                let repo = req_ctx.open_repo()?;
-                let line = req_ctx.active_line();
-                if let Some(norm) = cmd_vcs::resolve_cli_repo_path(&req_ctx, &repo, &line, path)? {
-                    let rep = cmd_vcs::query_who_else(&req_ctx, &norm)?;
-                    return Ok(serde_json::to_string(&rep)?);
+    let run = || -> Result<String> {
+        match name {
+            "layr_status" => {
+                let a: StatusArgs = de_args(args)?;
+                if let Some(path) = non_empty(a.path) {
+                    let repo = req_ctx.open_repo()?;
+                    let line = req_ctx.active_line();
+                    if let Some(norm) = cmd_vcs::resolve_cli_repo_path(&req_ctx, &repo, &line, &path)? {
+                        return Ok(serde_json::to_string(&cmd_vcs::query_who_else(&req_ctx, &norm)?)?);
+                    }
+                }
+                Ok(serde_json::to_string(&cmd_vcs::query_status(&req_ctx)?.1)?)
+            }
+            "layr_why" | "layr_blame" => {
+                let a: WhyArgs = de_args(args)?;
+                if a.path.is_empty() {
+                    anyhow::bail!("missing required parameter `path`");
+                }
+                let range = parse_range(a.start_line, a.end_line)?;
+                let rev = non_empty(a.rev);
+                let layer = non_empty(a.layer);
+                if name == "layr_why" {
+                    let rep = cmd_vcs::query_why(&req_ctx, rev.as_deref().unwrap_or("@"), &a.path, layer.as_deref(), range)?;
+                    Ok(serde_json::to_string(&rep)?)
+                } else {
+                    let rep = cmd_vcs::query_blame_at(&req_ctx, rev.as_deref(), &a.path, layer.as_deref(), range)?;
+                    Ok(serde_json::to_string(&rep)?)
                 }
             }
-            let (_project, st) = cmd_vcs::query_status(&req_ctx)?;
-            Ok(serde_json::to_string(&st)?)
-        })()),
-        "layr_why" => {
-            let Some(path) = str_opt(args, "path") else {
-                return InProcessDispatch::InvalidParams("missing required parameter `path`".into());
-            };
-            let rev = str_opt(args, "rev").unwrap_or("@");
-            let layer = str_opt(args, "layer");
-            InProcessDispatch::Handled((|| {
-                let range = parse_optional_range(args)?;
-                let rep = cmd_vcs::query_why(&req_ctx, rev, path, layer, range)?;
-                Ok(serde_json::to_string(&rep)?)
-            })())
-        }
-        "layr_show" => {
-            let rev = str_opt(args, "rev").unwrap_or("@");
-            let path = str_opt(args, "path");
-            let log_ref = str_opt(args, "log_ref");
-            let layer = str_opt(args, "layer");
-            let max_bytes = args
-                .get("max_bytes")
-                .and_then(Value::as_u64)
-                .map(|n| n as usize)
-                .unwrap_or(65_536);
-            InProcessDispatch::Handled((|| {
-                let range = parse_optional_range(args)?;
-                if let Some(blob_hex) = log_ref {
+            "layr_show" => {
+                let a: ShowArgs = de_args(args)?;
+                let rev = non_empty(a.rev).unwrap_or_else(|| "@".to_string());
+                let path = non_empty(a.path);
+                let layer = non_empty(a.layer);
+                let max_bytes = a.max_bytes.unwrap_or(65_536);
+                let range = parse_range(a.start_line, a.end_line)?;
+                if let Some(blob_hex) = non_empty(a.log_ref) {
                     let repo = req_ctx.open_repo()?;
-                    let oid = layr_objects::ObjectId::from_hex(blob_hex)?;
-                    let bytes = repo.pool.get_blob(&oid)?;
+                    let bytes = repo.pool.get_blob(&layr_objects::ObjectId::from_hex(&blob_hex)?)?;
                     let text = String::from_utf8_lossy(&bytes);
-                    let (sliced, total_lines, truncated) = slice_text_lines(&text, range, max_bytes);
+                    let (content, total_lines, truncated) = slice_text_lines(&text, range, max_bytes);
                     return Ok(serde_json::to_string(&json!({
-                        "log_ref": blob_hex,
-                        "total_lines": total_lines,
-                        "truncated": truncated,
-                        "content": sliced,
+                        "log_ref": blob_hex, "total_lines": total_lines, "truncated": truncated, "content": content,
                     }))?);
                 }
-                let file_target = if let Some(p) = path {
-                    Some((rev, p))
-                } else if let Some((r, p)) = rev.split_once(':') {
-                    Some((if r.is_empty() { "@" } else { r }, p))
-                } else {
-                    None
-                };
+                let file_target = path
+                    .as_deref()
+                    .map(|p| (rev.as_str(), p))
+                    .or_else(|| rev.split_once(':').map(|(r, p)| (if r.is_empty() { "@" } else { r }, p)));
                 if let Some((rev_expr, p)) = file_target {
-                    let f = cmd_vcs::query_show_file(&req_ctx, rev_expr, p, layer)?;
-                    let mut dto = f.into_dto();
+                    let mut dto = cmd_vcs::query_show_file(&req_ctx, rev_expr, p, layer.as_deref())?.into_dto();
                     if matches!(dto.encoding, layr_api::FileEncoding::Utf8) {
                         if range.is_some() || dto.content.len() > max_bytes {
-                            let (sliced, _total, trunc) = slice_text_lines(&dto.content, range, max_bytes);
+                            let (sliced, _, trunc) = slice_text_lines(&dto.content, range, max_bytes);
                             dto.content = sliced;
                             dto.truncated = trunc || range.is_some();
                         }
                     } else if dto.content.len() > max_bytes {
-                        // Align Base64 truncation to a 4-char quartet boundary so output stays valid Base64.
-                        let aligned = (max_bytes / 4) * 4;
-                        dto.content.truncate(aligned);
+                        dto.content.truncate((max_bytes / 4) * 4);
                         dto.truncated = true;
                     }
                     return Ok(serde_json::to_string(&dto)?);
                 }
                 let repo = req_ctx.open_repo()?;
                 let line = req_ctx.active_line();
-                let lname = layer.unwrap_or("main");
-                let oid = repo.resolve_exact_rev(Some(&line), lname, rev)?;
+                let oid = repo.resolve_exact_rev(Some(&line), layer.as_deref().unwrap_or("main"), &rev)?;
                 let c = repo.get_commit(&oid)?.ok_or_else(|| anyhow!("commit {oid} not found"))?;
                 let changed_files = match repo.commit_changed_paths(&c)? {
                     Some(paths) => paths,
-                    None => repo
-                        .read_commit_files(&c)
-                        .map(|m| m.into_keys().collect())
-                        .unwrap_or_default(),
+                    None => repo.read_commit_files(&c).map(|m| m.into_keys().collect()).unwrap_or_default(),
                 };
                 let atts = list_attachments(&repo, Some("commit"), Some(&c.oid), None).unwrap_or_default();
                 Ok(serde_json::to_string(&json!({
-                    "commit": c,
-                    "changed_files": changed_files,
-                    "attachments": cmd_vcs::compact_attachments_json(&atts),
+                    "commit": c, "changed_files": changed_files, "attachments": cmd_vcs::compact_attachments_json(&atts),
                 }))?)
-            })())
-        }
-        // Backward-compat hidden handlers (not advertised in `tools/list`; folded into `layr_why` / CLI).
-        "layr_blame" => {
-            let Some(path) = str_opt(args, "path") else {
-                return InProcessDispatch::InvalidParams("missing required parameter `path`".into());
-            };
-            InProcessDispatch::Handled((|| {
-                let range = parse_optional_range(args)?;
-                let rep = cmd_vcs::query_blame_at(&req_ctx, str_opt(args, "rev"), path, str_opt(args, "layer"), range)?;
-                Ok(serde_json::to_string(&rep)?)
-            })())
-        }
-        "layr_sys_stats" => InProcessDispatch::Handled((|| {
-            let repo = req_ctx.open_repo()?;
-            Ok(serde_json::to_string(&json!({
-                "api_major": layr_api::API_MAJOR,
-                "release": layr_api::RELEASE,
-                "caches": CacheManager::stats(&repo)?,
-                "action_cache": ActionCache::stats(&repo.db)?,
-                "rustc_cache": RustcActionCache::stats(&repo.db)?,
-            }))?)
-        })()),
-        "layr_review" => {
-            let id = str_opt(args, "id");
-            let status_filter = str_opt(args, "status");
-            InProcessDispatch::Handled((|| {
+            }
+            "layr_sys_stats" => {
                 let repo = req_ctx.open_repo()?;
-                if let Some(cid) = id {
-                    let ch = get_change(&repo, cid)?
-                        .ok_or_else(|| anyhow!("change '{cid}' not found"))?;
+                Ok(serde_json::to_string(&json!({
+                    "api_major": layr_api::API_MAJOR, "release": layr_api::RELEASE,
+                    "caches": CacheManager::stats(&repo)?,
+                    "action_cache": ActionCache::stats(&repo.db)?,
+                    "rustc_cache": RustcActionCache::stats(&repo.db)?,
+                }))?)
+            }
+            "layr_review" => {
+                let a: ReviewArgs = de_args(args)?;
+                let repo = req_ctx.open_repo()?;
+                if let Some(cid) = non_empty(a.id) {
+                    let ch = get_change(&repo, &cid)?.ok_or_else(|| anyhow!("change '{cid}' not found"))?;
                     let mut atts = list_attachments(&repo, Some("change"), Some(&ch.id), None)?;
                     if ch.change_id != ch.id {
-                        let extra = list_attachments(&repo, Some("change"), Some(&ch.change_id), None)?;
-                        for a in extra {
-                            if !atts.iter().any(|x| x.id == a.id) {
-                                atts.push(a);
+                        for extra in list_attachments(&repo, Some("change"), Some(&ch.change_id), None)? {
+                            if !atts.iter().any(|x| x.id == extra.id) {
+                                atts.push(extra);
                             }
                         }
                     }
@@ -288,144 +400,279 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, args: &Value) -> InProcessDispa
                         "head_attachments": cmd_vcs::compact_attachments_json(&commit_atts),
                     }))?);
                 }
-                let st = status_filter.map(ChangeStatus::from_str);
-                let changes = list_changes(&repo, st)?;
-                Ok(serde_json::to_string(&changes)?)
-            })())
-        }
-        "layr_log" => {
-            let revset = str_opt(args, "revset");
-            let layer = str_opt(args, "layer").unwrap_or("main");
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(15) as usize;
-            let filter = cmd_vcs::LogFilter {
-                author: str_opt(args, "author").map(ToOwned::to_owned),
-                since: str_opt(args, "since").map(ToOwned::to_owned),
-                until: str_opt(args, "until").map(ToOwned::to_owned),
-                grep: str_opt(args, "grep").map(ToOwned::to_owned),
-                paths: str_opt(args, "path").map(|p| vec![p.to_string()]).unwrap_or_default(),
-            };
-            InProcessDispatch::Handled((|| {
-                let commits = cmd_vcs::query_log(&req_ctx, revset, layer, limit, &filter)?;
+                Ok(serde_json::to_string(&list_changes(&repo, non_empty(a.status).as_deref().map(ChangeStatus::from_str))?)?)
+            }
+            "layr_log" => {
+                let a: LogArgs = de_args(args)?;
+                let filter = cmd_vcs::LogFilter {
+                    author: non_empty(a.author),
+                    since: non_empty(a.since),
+                    until: non_empty(a.until),
+                    grep: non_empty(a.grep),
+                    paths: non_empty(a.path).into_iter().collect(),
+                };
+                let commits = cmd_vcs::query_log(
+                    &req_ctx,
+                    non_empty(a.revset).as_deref(),
+                    non_empty(a.layer).as_deref().unwrap_or("main"),
+                    a.limit.unwrap_or(15),
+                    &filter,
+                )?;
                 let compact: Vec<Value> = commits
                     .into_iter()
                     .map(|c| {
                         let subj = c.message.lines().next().unwrap_or("").trim().to_string();
+                        let mut row = json!({ "oid": c.oid, "subject": subj, "author": c.author, "timestamp": c.timestamp });
                         if c.has_conflicts {
-                            json!({
-                                "oid": c.oid,
-                                "subject": subj,
-                                "author": c.author,
-                                "timestamp": c.timestamp,
-                                "has_conflicts": true,
-                            })
-                        } else {
-                            json!({
-                                "oid": c.oid,
-                                "subject": subj,
-                                "author": c.author,
-                                "timestamp": c.timestamp,
-                            })
+                            row["has_conflicts"] = Value::Bool(true);
                         }
+                        row
                     })
                     .collect();
                 Ok(serde_json::to_string(&compact)?)
-            })())
-        }
-        "layr_diff" => {
-            let rev1 = str_opt(args, "rev1");
-            let rev2 = str_opt(args, "rev2");
-            let layer = str_opt(args, "layer");
-            let paths: Vec<String> = str_opt(args, "path").map(|p| vec![p.to_string()]).unwrap_or_default();
-            InProcessDispatch::Handled(cmd_vcs::query_diff(&req_ctx, rev1, rev2, layer, &paths))
-        }
-        "layr_fork" if str_opt(args, "name").is_none() => InProcessDispatch::Handled((|| {
-            let repo = req_ctx.open_repo()?;
-            let lines: Vec<Value> = repo
-                .list_lines()?
-                .into_iter()
-                .map(|l| {
-                    json!({
-                        "name": l.name,
-                        "head": l.layer_heads.get("main").map(|h| layr_core::short_oid(h)),
-                        "mount_kind": l.mount_kind,
-                        "dirty_count": l.dirty_paths.len(),
-                        "unlanded_count": l.unlanded_paths.len(),
-                        "path": l.path,
-                    })
-                })
-                .collect();
-            Ok(serde_json::to_string(&lines)?)
-        })()),
-        "layr_undo" if args.get("checkpoint").is_none() => InProcessDispatch::Handled((|| {
-            let repo = req_ctx.open_repo()?;
-            if bool_opt(args, "log") {
-                let entries = repo.op_log(50)?;
-                Ok(serde_json::to_string(&entries)?)
-            } else {
-                let expected_op = str_opt(args, "expected_op_id");
-                let reason = str_opt(args, "reason").map(ToOwned::to_owned);
-                let pre_all_heads = if reason.is_some() {
-                    Some(cmd_surface::snapshot_all_line_main_heads(&repo))
-                } else {
-                    None
-                };
-                let undone = repo.undo_expected(expected_op)?;
-                if let (Some(r), Some(pre_heads)) = (&reason, &pre_all_heads) {
-                    let (target_oid, paths) = cmd_surface::diff_undone_line_heads(&repo, pre_heads);
-                    let fallback = if target_oid.is_none() {
-                        repo.get_line(&req_ctx.active_line())
-                            .ok()
-                            .flatten()
-                            .and_then(|l| l.layer_heads.get("main").cloned())
-                    } else {
-                        None
-                    };
-                    let target = target_oid.as_deref().or(fallback.as_deref());
-                    // Best-effort after successful undo so a note error never causes double-undo on retry.
-                    let _ = cmd_surface::record_rejected_note(&repo, target, r, &paths);
-                }
-                Ok(serde_json::to_string(&undone)?)
             }
-        })()),
-        "layr_close" => {
-            let Some(target) = str_opt(args, "name") else {
-                return InProcessDispatch::InvalidParams("missing required parameter `name`".into());
-            };
-            let force = bool_opt(args, "force");
-            let reason = str_opt(args, "reason").map(ToOwned::to_owned);
-            InProcessDispatch::Handled((|| {
+            "layr_diff" => {
+                let a: DiffArgs = de_args(args)?;
+                let paths: Vec<String> = non_empty(a.path).into_iter().collect();
+                cmd_vcs::query_diff(
+                    &req_ctx,
+                    non_empty(a.rev1).as_deref(),
+                    non_empty(a.rev2).as_deref(),
+                    non_empty(a.layer).as_deref(),
+                    &paths,
+                )
+            }
+            "layr_fork" => {
+                let a: ForkArgs = de_args(args)?;
                 let repo = req_ctx.open_repo()?;
-                let note_ctx = if let Some(ref r) = reason {
-                    let paths = cmd_surface::collect_line_touched_paths(&repo, target);
-                    let head_oid = repo
-                        .get_line(target)?
-                        .and_then(|l| l.layer_heads.get("main").cloned());
-                    Some((head_oid, paths, r.clone()))
-                } else {
-                    None
+                let Some(line_name) = non_empty(a.name) else {
+                    let lines: Vec<Value> = repo
+                        .list_lines()?
+                        .into_iter()
+                        .map(|l| json!({
+                            "name": l.name,
+                            "head": l.layer_heads.get("main").map(|h| layr_core::short_oid(h)),
+                            "mount_kind": l.mount_kind,
+                            "dirty_count": l.dirty_paths.len(),
+                            "unlanded_count": l.unlanded_paths.len(),
+                            "path": l.path,
+                        }))
+                        .collect();
+                    return Ok(serde_json::to_string(&lines)?);
                 };
-                let _ = host_try_unmount_line(&req_ctx.home, &repo.project, target);
-                repo.line_delete(target, force)?;
-                let mut note_warning: Option<String> = None;
-                if let Some((head_oid, paths, r)) = note_ctx {
-                    if !paths.is_empty() {
-                        if let Err(e) = cmd_surface::record_rejected_note(&repo, head_oid.as_deref(), &r, &paths) {
-                            note_warning = Some(format!("line closed, but failed to record reason note: {e}"));
+                let line = cmd_vcs::create_line_with_policy(
+                    &req_ctx, line_name, non_empty(a.from), None, a.no_private, a.read_only, Vec::new(), Vec::new(),
+                )?;
+                if let Some(mounts) = a.mount {
+                    let head = line.layer_heads.get("main").map(String::as_str).unwrap_or("");
+                    let cfg = layr_core::RepoConfig::load(std::path::Path::new(&line.path)).unwrap_or_default();
+                    for cname in mounts {
+                        if cname == "all" {
+                            for decl in cfg.caches.values() {
+                                let _ = CacheManager::materialize_into_line(&repo, &line.name, decl, head);
+                            }
+                        } else if let Some(decl) = cfg.caches.get(&cname) {
+                            let _ = CacheManager::materialize_into_line(&repo, &line.name, decl, head);
                         }
                     }
                 }
                 Ok(serde_json::to_string(&json!({
-                    "closed": target,
-                    "force": force,
-                    "reason": reason,
-                    "warning": note_warning,
+                    "name": line.name, "path": line.path, "mount_kind": line.mount_kind, "layer_heads": line.layer_heads,
                 }))?)
-            })())
+            }
+            "layr_snap" => {
+                require_explicit_cwd_in_line(cwd_override, &req_ctx)?;
+                let a: SnapArgs = de_args(args)?;
+                let repo = req_ctx.open_repo()?;
+                let line = req_ctx.active_line();
+                if let Some(artifact) = non_empty(a.artifact) {
+                    let line_rec = repo.get_line(&line)?.ok_or_else(|| anyhow!("line '{line}' not found"))?;
+                    let head = line_rec.layer_heads.get("main").ok_or_else(|| anyhow!("line '{line}' has no commits"))?;
+                    let cfg = layr_core::RepoConfig::load(std::path::Path::new(&line_rec.path)).unwrap_or_default();
+                    let decl = cfg.caches.get(&artifact).ok_or_else(|| anyhow!("cache '{artifact}' not declared in layr.toml"))?;
+                    let dir = PathBuf::from(&line_rec.path).join(&decl.path);
+                    let entry = CacheManager::save_cache(&repo, head, &artifact, &dir, &decl.adapter, &PlatformKey::for_adapter(&decl.adapter))?;
+                    return Ok(serde_json::to_string(&entry)?);
+                }
+                let message = non_empty(a.message);
+                let layer = non_empty(a.layer);
+                let mut paths = Vec::new();
+                if let Some(raw_paths) = a.paths {
+                    if raw_paths.is_empty() {
+                        anyhow::bail!("parameter `paths` cannot be empty (omit `paths` to snapshot all changes)");
+                    }
+                    for p in raw_paths {
+                        if p.trim().is_empty() {
+                            anyhow::bail!("parameter `paths` cannot contain blank entries");
+                        }
+                        if let Some(norm) = cmd_vcs::resolve_cli_repo_path(&req_ctx, &repo, &line, &p)? {
+                            paths.push(norm);
+                        }
+                    }
+                }
+                if a.checkpoint || (message.is_none() && layer.is_none() && paths.is_empty()) {
+                    return Ok(serde_json::to_string(&cmd_vcs::execute_checkpoint_save(&req_ctx, message)?)?);
+                }
+                let msg = message.ok_or_else(|| anyhow!("missing `message` for snapshot"))?;
+                let commits = cmd_vcs::execute_commit_and_sync(
+                    &req_ctx,
+                    &repo,
+                    &line,
+                    CommitOptions { message: msg, layer, paths, ..Default::default() },
+                )?;
+                Ok(serde_json::to_string(&commits)?)
+            }
+            "layr_undo" => {
+                require_explicit_cwd_in_line(cwd_override, &req_ctx)?;
+                let a: UndoArgs = de_args(args)?;
+                let repo = req_ctx.open_repo()?;
+                let reason = non_empty(a.reason);
+                if let Some(ep) = a.checkpoint {
+                    let active = req_ctx.active_line();
+                    let note_ctx = reason.map(|r| {
+                        let paths = cmd_surface::collect_line_touched_paths(&repo, &active);
+                        let head = repo.get_line(&active).ok().flatten().and_then(|l| l.layer_heads.get("main").cloned());
+                        (head, paths, r)
+                    });
+                    let val = cmd_vcs::execute_checkpoint_rollback(&req_ctx, Some(ep))?;
+                    if let Some((head, paths, r)) = note_ctx && !paths.is_empty() {
+                        let _ = cmd_surface::record_rejected_note(&repo, head.as_deref(), &r, &paths);
+                    }
+                    return Ok(serde_json::to_string(&val)?);
+                }
+                if a.log {
+                    return Ok(serde_json::to_string(&repo.op_log(50)?)?);
+                }
+                let expected_op = match a.expected_op_id {
+                    None => {
+                        let active = req_ctx.active_line();
+                        let Some((op_id, summary, sole_owner)) = repo.latest_op_sole_owner_line()? else {
+                            anyhow::bail!("nothing to undo (op_log is empty)");
+                        };
+                        match sole_owner {
+                            Some(owner) if owner == active => Some(op_id),
+                            Some(owner) => anyhow::bail!(
+                                "refusing unguarded undo from line '{active}': latest op '{op_id}' ({summary}) belongs to line '{owner}'; pass expected_op_id to confirm"
+                            ),
+                            None => anyhow::bail!(
+                                "refusing unguarded undo from line '{active}': latest op '{op_id}' ({summary}) affects multiple lines or shared refs; pass expected_op_id to confirm"
+                            ),
+                        }
+                    }
+                    Some(s) if s.trim().is_empty() => anyhow::bail!("parameter `expected_op_id` cannot be empty"),
+                    Some(s) => Some(s),
+                };
+                let pre_heads = reason.as_ref().map(|_| cmd_surface::snapshot_all_line_main_heads(&repo));
+                let undone = cmd_vcs::undo_with_fuse_sync(&req_ctx, &repo, expected_op.as_deref())?;
+                if let (Some(r), Some(pre)) = (&reason, &pre_heads) {
+                    let (target_oid, paths) = cmd_surface::diff_undone_line_heads(&repo, pre);
+                    let fallback = target_oid.is_none().then(|| {
+                        repo.get_line(&req_ctx.active_line()).ok().flatten().and_then(|l| l.layer_heads.get("main").cloned())
+                    }).flatten();
+                    let _ = cmd_surface::record_rejected_note(&repo, target_oid.as_deref().or(fallback.as_deref()), r, &paths);
+                }
+                Ok(serde_json::to_string(&undone)?)
+            }
+            "layr_run" => {
+                require_explicit_cwd_in_line(cwd_override, &req_ctx)?;
+                let a: RunArgs = de_args(args)?;
+                if a.slots == Some(0) {
+                    anyhow::bail!("parameter `slots` must be >= 1");
+                }
+                let lease_mode = layr_run::resolve_lease_mode(a.exclusive, a.slots, a.no_lease)?;
+                if let Some(memo_name) = non_empty(a.memo) {
+                    if a.sandbox {
+                        anyhow::bail!("`memo` cannot be combined with `sandbox: true`");
+                    }
+                    if non_empty(a.on_peer).is_some() {
+                        anyhow::bail!("`memo` cannot be combined with `on_peer`");
+                    }
+                    if non_empty(a.check).is_some() {
+                        anyhow::bail!("`memo` cannot be combined with `check`");
+                    }
+                    let lease = layr_run::MachineLease::acquire(&req_ctx.home, lease_mode)?;
+                    let extra_env = lease.ticket_id().map(|t| (layr_run::LEASE_TICKET_ENV.to_string(), t.to_string())).into_iter().collect();
+                    let rep = layr_node::run_memoized(&req_ctx.home, &layr_node::MemoRunSpec {
+                        project: req_ctx.project.clone().unwrap_or_else(|| "default".to_string()),
+                        name: memo_name, workspace: req_ctx.cwd.clone(), command: a.command,
+                        env_keys: Vec::new(), exclude_prefixes: vec![".git".to_string()],
+                        remote_url: None, cache_failures: false, no_cache: false, extra_inputs: Vec::new(), extra_env,
+                    })?;
+                    return Ok(serde_json::to_string(&rep)?);
+                }
+                let repo = req_ctx.open_repo()?;
+                let res = layr_run::run_workspace(&repo, layr_run::RunSpec {
+                    rev: "@".to_string(),
+                    line_context: Some(req_ctx.active_line()),
+                    check_name: non_empty(a.check),
+                    command: a.command,
+                    on_peer: non_empty(a.on_peer),
+                    sandbox: layr_run::SandboxPolicy { enabled: a.sandbox, ..Default::default() },
+                    lease: lease_mode,
+                    ..Default::default()
+                })?;
+                Ok(serde_json::to_string(&cmd_surface::build_run_digest(
+                    &repo, Some(res.commit_oid), res.exit_code, res.duration_ms,
+                    res.skipped_unchanged, res.reused_from_commit, &res.stdout, &res.stderr,
+                ))?)
+            }
+            "layr_land" => {
+                require_explicit_cwd_in_line(cwd_override, &req_ctx)?;
+                let a: LandArgs = de_args(args)?;
+                let extra = cmd_vcs::LandExtra { message: non_empty(a.message), rebase: a.rebase, close: a.close };
+                match cmd_vcs::execute_land(&req_ctx, non_empty(a.rev), a.queue, non_empty(a.target), None, a.expect, extra)? {
+                    cmd_vcs::LandOutcome::Queued(ch) => Ok(serde_json::to_string(&ch)?),
+                    cmd_vcs::LandOutcome::Merged { result, .. } => Ok(serde_json::to_string(&result)?),
+                }
+            }
+            "layr_close" => {
+                let a: CloseArgs = de_args(args)?;
+                if a.name.is_empty() {
+                    anyhow::bail!("missing required parameter `name`");
+                }
+                let reason = non_empty(a.reason);
+                let repo = req_ctx.open_repo()?;
+                let note_ctx = reason.as_ref().map(|r| {
+                    let paths = cmd_surface::collect_line_touched_paths(&repo, &a.name);
+                    let head = repo.get_line(&a.name).ok().flatten().and_then(|l| l.layer_heads.get("main").cloned());
+                    (head, paths, r.clone())
+                });
+                cmd_vcs::close_line_checked(&req_ctx, &repo, &a.name, a.force)?;
+                let note_warning = note_ctx
+                    .filter(|(_, paths, _)| !paths.is_empty())
+                    .and_then(|(head, paths, r)| {
+                        cmd_surface::record_rejected_note(&repo, head.as_deref(), &r, &paths)
+                            .err()
+                            .map(|e| format!("line closed, but failed to record reason note: {e}"))
+                    });
+                Ok(serde_json::to_string(&json!({
+                    "closed": a.name, "force": a.force, "reason": reason, "warning": note_warning,
+                }))?)
+            }
+            other => anyhow::bail!("unknown MCP tool '{other}'"),
         }
-        "layr_fork" | "layr_snap" | "layr_undo" | "layr_run" | "layr_land" => {
-            InProcessDispatch::UseSubprocess
-        }
-        other => InProcessDispatch::InvalidParams(format!("unknown MCP tool '{other}'")),
+    };
+
+    if matches!(name, "layr_why" | "layr_blame") && args.get("path").and_then(Value::as_str).is_none_or(str::is_empty) {
+        return InProcessDispatch::InvalidParams("missing required parameter `path`".into());
+    }
+    if name == "layr_close" && args.get("name").and_then(Value::as_str).is_none_or(str::is_empty) {
+        return InProcessDispatch::InvalidParams("missing required parameter `name`".into());
+    }
+    if !matches!(
+        name,
+        "layr_status" | "layr_why" | "layr_blame" | "layr_show" | "layr_sys_stats"
+            | "layr_review" | "layr_log" | "layr_diff" | "layr_fork" | "layr_snap"
+            | "layr_undo" | "layr_run" | "layr_land" | "layr_close"
+    ) {
+        return InProcessDispatch::InvalidParams(format!("unknown MCP tool '{name}'"));
+    }
+    match run() {
+        Ok(out) => InProcessDispatch::Handled(Ok(out)),
+        Err(e) => match e.downcast_ref::<InvalidParamsError>() {
+            Some(ip) => InProcessDispatch::InvalidParams(ip.0.clone()),
+            None => InProcessDispatch::Handled(Err(e)),
+        },
     }
 }
 
@@ -455,139 +702,6 @@ fn slice_text_lines(
     (slice[..end].to_string(), total, true)
 }
 
-/// Execute a Layr subcommand via the current `layr` executable and return `(ok, output)`.
-/// Always forwards `--json` so subprocess MCP tools return the same compact JSON format as
-/// in-process tools. Only forwards explicit startup `--project`/`--line` overrides.
-fn invoke_self_cli(ctx: &CliCtx, cwd_override: Option<&str>, args: &[String]) -> (bool, String) {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("layr"));
-    let mut cmd = Command::new(exe);
-    cmd.arg("--home").arg(&ctx.home).arg("--json");
-    if let Some(ref p) = ctx.explicit_project {
-        cmd.arg("--project").arg(p);
-    }
-    if let Some(ref l) = ctx.explicit_line {
-        cmd.arg("--line").arg(l);
-    }
-    cmd.args(args);
-    let target_cwd = match cwd_override {
-        Some(raw) if !raw.trim().is_empty() => {
-            let p = PathBuf::from(raw);
-            let resolved = if p.is_absolute() { p } else { ctx.cwd.join(p) };
-            if !resolved.is_dir() {
-                return (
-                    false,
-                    format!("requested cwd '{}' is not an existing directory", resolved.display()),
-                );
-            }
-            resolved
-        }
-        _ => ctx.cwd.clone(),
-    };
-    cmd.current_dir(target_cwd);
-    match cmd.output() {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            // Prefer structured JSON on stdout whenever present (e.g. `layr --json run` emits a
-            // valid RunDigest JSON on stdout even when the tested command exited non-zero!).
-            let payload = if !stdout.is_empty() {
-                stdout
-            } else {
-                stderr
-            };
-            (out.status.success(), payload)
-        }
-        Err(e) => (false, format!("failed executing layr {:?}: {e}", args)),
-    }
-}
-
-fn build_tool_args(name: &str, args: &Value) -> Result<Vec<String>, String> {
-    // Preserve explicitly provided empty strings (e.g. `expect: ""`) so validation rejects them.
-    let push_s = |v: &mut Vec<String>, flag: &str, key: &str| {
-        if let Some(s) = args.get(key).and_then(Value::as_str) {
-            v.extend([flag.into(), s.into()]);
-        }
-    };
-    let push_b = |v: &mut Vec<String>, flag: &str, key: &str| {
-        if bool_opt(args, key) {
-            v.push(flag.into());
-        }
-    };
-    let push_u = |v: &mut Vec<String>, flag: &str, key: &str| {
-        if let Some(n) = args.get(key).and_then(Value::as_u64) {
-            v.extend([flag.into(), n.to_string()]);
-        }
-    };
-
-    match name {
-        "layr_fork" => {
-            let mut v = vec!["fork".into()];
-            if let Some(n) = str_opt(args, "name") {
-                v.push(n.into());
-            }
-            push_s(&mut v, "--from", "from");
-            if let Some(arr) = args.get("mount").and_then(Value::as_array) {
-                let names: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
-                if !names.is_empty() {
-                    v.extend(["--mount".into(), names.join(",")]);
-                }
-            }
-            push_b(&mut v, "--no-private", "no_private");
-            push_b(&mut v, "--read-only", "read_only");
-            Ok(v)
-        }
-        "layr_snap" => {
-            let mut v = vec!["snap".into()];
-            if str_opt(args, "artifact").is_some() {
-                push_s(&mut v, "--artifact", "artifact");
-                push_s(&mut v, "--format", "format");
-            } else {
-                push_b(&mut v, "--checkpoint", "checkpoint");
-                push_s(&mut v, "-m", "message");
-                push_s(&mut v, "--layer", "layer");
-            }
-            Ok(v)
-        }
-        "layr_undo" => {
-            let mut v = vec!["undo".into()];
-            push_u(&mut v, "--checkpoint", "checkpoint");
-            push_s(&mut v, "--reason", "reason");
-            Ok(v)
-        }
-        "layr_run" => {
-            let mut v = vec!["run".into()];
-            push_s(&mut v, "--check", "check");
-            push_s(&mut v, "--memo", "memo");
-            push_s(&mut v, "--on", "on_peer");
-            push_b(&mut v, "--freeze-on-fail", "freeze_on_fail");
-            push_b(&mut v, "--sandbox", "sandbox");
-            push_b(&mut v, "--exclusive", "exclusive");
-            push_u(&mut v, "--slots", "slots");
-            push_b(&mut v, "--no-lease", "no_lease");
-            if let Some(arr) = args.get("command").and_then(Value::as_array) {
-                let parts: Vec<String> = arr.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect();
-                if !parts.is_empty() {
-                    v.push("--".into());
-                    v.extend(parts);
-                }
-            }
-            Ok(v)
-        }
-        "layr_land" => {
-            let mut v = vec!["land".into()];
-            if let Some(r) = str_opt(args, "rev") {
-                v.push(r.into());
-            }
-            push_s(&mut v, "--target", "target");
-            push_s(&mut v, "--expect", "expect");
-            push_b(&mut v, "--queue", "queue");
-            push_b(&mut v, "--speculative", "speculative");
-            Ok(v)
-        }
-        other => Err(format!("unknown MCP tool '{other}'")),
-    }
-}
-
 pub fn handle_mcp_line(ctx: &CliCtx, raw_line: &str) -> Option<String> {
     let trimmed = raw_line.trim();
     if trimmed.is_empty() {
@@ -606,8 +720,8 @@ pub fn handle_mcp_line(ctx: &CliCtx, raw_line: &str) -> Option<String> {
         }
     };
 
-    // Notifications (no `id`) receive no response per JSON-RPC 2.0.
-    if req.id.is_none() && req.method.starts_with("notifications/") {
+    // Notifications (any JSON-RPC 2.0 request with no `id`) receive no response.
+    if req.id.is_none() {
         return None;
     }
 
@@ -644,11 +758,22 @@ pub fn handle_mcp_line(ctx: &CliCtx, raw_line: &str) -> Option<String> {
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let arguments = req
-                .params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let arguments = match req.params.get("arguments") {
+                None => json!({}),
+                Some(v @ Value::Object(_)) => v.clone(),
+                Some(_) => {
+                    let resp = JsonRpcResp {
+                        jsonrpc: "2.0",
+                        id: req.id,
+                        result: None,
+                        error: Some(json!({
+                            "code": -32602,
+                            "message": "tool arguments must be a JSON object",
+                        })),
+                    };
+                    return serde_json::to_string(&resp).ok();
+                }
+            };
 
             match dispatch_in_process(ctx, name, &arguments) {
                 InProcessDispatch::Handled(Ok(output)) => JsonRpcResp {
@@ -675,37 +800,6 @@ pub fn handle_mcp_line(ctx: &CliCtx, raw_line: &str) -> Option<String> {
                     result: None,
                     error: Some(json!({ "code": -32602, "message": msg })),
                 },
-                InProcessDispatch::UseSubprocess => {
-                    let cwd_override = str_opt(&arguments, "cwd");
-                    match build_tool_args(name, &arguments) {
-                        Ok(cli_args) => {
-                            let (ok, output) = invoke_self_cli(ctx, cwd_override, &cli_args);
-                            // A non-zero test exit in `layr_run` that returned a valid structured
-                            // `RunDigest` JSON is a normal tool result (`exit_code != 0`), NOT an
-                            // MCP protocol/transport failure.
-                            let is_error = if !ok && name == "layr_run" {
-                                serde_json::from_str::<layr_api::RunDigest>(&output).is_err()
-                            } else {
-                                !ok
-                            };
-                            JsonRpcResp {
-                                jsonrpc: "2.0",
-                                id: req.id,
-                                result: Some(json!({
-                                    "content": [{ "type": "text", "text": output }],
-                                    "isError": is_error,
-                                })),
-                                error: None,
-                            }
-                        }
-                        Err(msg) => JsonRpcResp {
-                            jsonrpc: "2.0",
-                            id: req.id,
-                            result: None,
-                            error: Some(json!({ "code": -32602, "message": msg })),
-                        },
-                    }
-                }
             }
         }
         other => JsonRpcResp {
@@ -806,23 +900,60 @@ mod tests {
     }
 
     #[test]
-    fn mcp_build_tool_args_maps_v23_commands_cleanly() {
-        assert_eq!(
-            build_tool_args("layr_fork", &json!({"name": "a1", "mount": ["target"], "no_private": true})).unwrap(),
-            vec!["fork", "a1", "--mount", "target", "--no-private"]
-        );
-        assert_eq!(
-            build_tool_args("layr_snap", &json!({"artifact": "target", "format": "erofs"})).unwrap(),
-            vec!["snap", "--artifact", "target", "--format", "erofs"]
-        );
-        assert_eq!(
-            build_tool_args(
-                "layr_run",
-                &json!({"memo": "unit", "freeze_on_fail": true, "exclusive": true, "command": ["cargo", "test"]})
-            )
-            .unwrap(),
-            vec!["run", "--memo", "unit", "--freeze-on-fail", "--exclusive", "--", "cargo", "test"]
-        );
+    fn mcp_in_process_write_tools_fork_snap_run_land_and_undo() {
+        let home = std::env::temp_dir().join(format!(
+            "layr2-mcp-write-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let repo = Repo::init(&home, "wproj").unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        std::fs::write(main_dir.join("a.txt"), "v1\n").unwrap();
+        repo.commit("main", CommitOptions { message: "init".into(), ..Default::default() }).unwrap();
+
+        let ctx = CliCtx {
+            home: home.clone(),
+            project: Some("wproj".into()),
+            line: Some("main".into()),
+            explicit_project: None,
+            explicit_line: None,
+            json: true,
+            cwd: main_dir.clone(),
+        };
+
+        // 1. Fork in-process
+        let fk: Value = serde_json::from_str(
+            &handle_mcp_line(&ctx, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"layr_fork","arguments":{"name":"f1","from":"main"}}}"#).unwrap()
+        ).unwrap();
+        assert_eq!(fk["result"]["isError"], false);
+        let f1_dir = home.join("projects/wproj/lines/f1");
+        assert!(f1_dir.is_dir());
+
+        // 2. Reject empty `expect: ""` on `layr_land`
+        let bad_land: Value = serde_json::from_str(
+            &handle_mcp_line(&ctx, &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"layr_land","arguments":{"expect":"","cwd":f1_dir}}}).to_string()).unwrap()
+        ).unwrap();
+        assert_eq!(bad_land["result"]["isError"], true);
+
+        // 3. Edit + composite `layr_land` with `message` + `rebase` + `close` in 1 call!
+        std::fs::write(f1_dir.join("a.txt"), "v2\n").unwrap();
+        let landed: Value = serde_json::from_str(
+            &handle_mcp_line(&ctx, &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"layr_land","arguments":{"message":"feat: v2","rebase":true,"close":true,"cwd":f1_dir}}}).to_string()).unwrap()
+        ).unwrap();
+        assert_eq!(landed["result"]["isError"], false, "land failed: {landed}");
+        assert_eq!(std::fs::read_to_string(main_dir.join("a.txt")).unwrap(), "v2\n");
+        assert!(!f1_dir.exists(), "feature line f1 must be closed by layr_land(close=true)");
+
+        // 4. `layr_run` non-zero command returns structured RunDigest with `isError: false`
+        let run_resp: Value = serde_json::from_str(
+            &handle_mcp_line(&ctx, &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"layr_run","arguments":{"command":["sh","-c","echo fail-msg; exit 7"],"cwd":main_dir}}}).to_string()).unwrap()
+        ).unwrap();
+        assert_eq!(run_resp["result"]["isError"], false);
+        let digest: layr_api::RunDigest = serde_json::from_str(run_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(digest.exit_code, 7);
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -1013,6 +1144,43 @@ mod tests {
         let rev_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &rev_req.to_string()).unwrap()).unwrap();
         assert_eq!(rev_resp["result"]["isError"], false);
         assert!(rev_resp["result"]["content"][0]["text"].as_str().unwrap().contains("LGTM, clean helper"));
+
+        // 6. Array arguments are rejected with JSON-RPC InvalidParams (-32602) without mutating state,
+        //    and explicit `null` for optional booleans is treated as false.
+        let arr_req = json!({
+            "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+            "params": { "name": "layr_fork", "arguments": ["should-not-create"] }
+        });
+        let arr_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &arr_req.to_string()).unwrap()).unwrap();
+        assert_eq!(arr_resp["error"]["code"], -32602);
+        assert!(repo.get_line("should-not-create").unwrap().is_none());
+
+        let null_bool_req = json!({
+            "jsonrpc": "2.0", "id": 16, "method": "tools/call",
+            "params": { "name": "layr_undo", "arguments": { "log": null, "checkpoint": null } }
+        });
+        let null_bool_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &null_bool_req.to_string()).unwrap()).unwrap();
+        assert!(null_bool_resp.get("error").is_none());
+
+        // 7. Explicit `arguments: null`, non-string `cwd`, and wrong parameter types return -32602.
+        for (id, params) in [
+            (17, json!({ "name": "layr_undo", "arguments": null })),
+            (18, json!({ "name": "layr_status", "arguments": { "cwd": 123 } })),
+            (19, json!({ "name": "layr_log", "arguments": { "limit": "not-a-number" } })),
+        ] {
+            let r = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params });
+            let resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &r.to_string()).unwrap()).unwrap();
+            assert_eq!(resp["error"]["code"], -32602, "expected -32602 for {params}: {resp}");
+        }
+
+        // 8. layr_run rejects `memo` combined with `sandbox: true`.
+        let memo_sb = json!({
+            "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+            "params": { "name": "layr_run", "arguments": { "cwd": main_dir.to_string_lossy(), "memo": "build", "sandbox": true, "command": ["true"] } }
+        });
+        let memo_sb_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &memo_sb.to_string()).unwrap()).unwrap();
+        assert_eq!(memo_sb_resp["result"]["isError"], true);
+        assert!(memo_sb_resp["result"]["content"][0]["text"].as_str().unwrap().contains("sandbox"));
 
         let _ = std::fs::remove_dir_all(&home);
     }

@@ -161,9 +161,14 @@ pub fn run_memoized_with_vfs_trace(
         .with_context(|| format!("canonicalize workspace {}", spec.workspace.display()))?;
     let cfg = GlobalConfig::load_or_init(layr_home)?;
 
+    let mut env_with_home = vec![("LAYR_HOME".to_string(), layr_home.to_string_lossy().into_owned())];
+    env_with_home.extend(spec.extra_env.iter().cloned());
+    let override_map: BTreeMap<&str, &str> = env_with_home.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let mut env_map = BTreeMap::new();
     for k in &spec.env_keys {
-        if let Ok(v) = std::env::var(k) {
+        if let Some(v) = override_map.get(k.as_str()) {
+            env_map.insert(k.clone(), (*v).to_string());
+        } else if k != "LAYR_PROJECT" && k != "LAYR_LINE" && let Ok(v) = std::env::var(k) {
             env_map.insert(k.clone(), v);
         }
     }
@@ -233,7 +238,7 @@ pub fn run_memoized_with_vfs_trace(
             ext_trace,
         )
     } else {
-        execute_with_vfs_trace(&workspace, &spec.command, &spec.exclude_prefixes, &spec.extra_env)?
+        execute_with_vfs_trace(&workspace, &spec.command, &spec.exclude_prefixes, &env_with_home)?
     };
     let exec_ms = exec_start.elapsed().as_millis() as u64;
 
@@ -734,6 +739,8 @@ fn run_with_workspace_manifest_fallback(
 
     let out = Command::new(&command[0])
         .args(&command[1..])
+        .env_remove("LAYR_PROJECT")
+        .env_remove("LAYR_LINE")
         .envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .current_dir(workspace)
         .stdout(Stdio::piped())
@@ -992,7 +999,7 @@ mod linux_tracer {
             let overrides: BTreeSet<&str> = extra_env.iter().map(|(k, _)| k.as_str()).collect();
             let mut entries = Vec::new();
             for (k, v) in std::env::vars_os() {
-                if k.to_str().is_some_and(|ks| overrides.contains(ks)) {
+                if k.to_str().is_some_and(|ks| overrides.contains(ks) || ks == "LAYR_PROJECT" || ks == "LAYR_LINE") {
                     continue;
                 }
                 let mut raw = Vec::with_capacity(k.len() + 1 + v.len());

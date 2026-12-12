@@ -7,6 +7,7 @@ pub mod reflink;
 pub use crypto::{unwrap_layer_key, wrap_layer_key, LayerKey, WrappedLayerKey};
 pub use git_codec::{
     decode_git_commit, decode_git_tree, decode_loose_git, encode_git_commit, encode_git_tree,
+    find_git_tree_entry,
     encode_loose_git, git_hash, GitCommitData, GitObjKind, GitTreeEntry,
 };
 pub use id::{GitOid, ObjectId};
@@ -14,7 +15,7 @@ pub use pool::{
     decode_and_verify_blob_frame, ChunkManifest, DecodedBlobFrame, EntryKind, GcReport, ObjectPool,
     ReadThroughFetcher, Tree, TreeEntry,
 };
-pub use reflink::{reflink_dir, reflink_file};
+pub use reflink::{reflink_dir, reflink_dir_no_replace, reflink_file};
 
 #[cfg(test)]
 mod tests {
@@ -187,6 +188,62 @@ mod tests {
         assert!(pool.has_git(&git_oid));
         assert_eq!(pool.get_git_object(&git_oid).unwrap().1, git_body);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_blob_sweep_fails_closed_on_corrupt_chunk_manifest() {
+        let dir = std::env::temp_dir().join(format!("layr-obj-gc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pool = ObjectPool::open(&dir).unwrap();
+        // Write a >2 MiB payload so `put_chunked_blob` stores a chunk manifest + chunks.
+        let big = vec![0x5au8; 3 * 1024 * 1024];
+        let manifest_id = pool.put_blob(&big).unwrap();
+        let mut closure = std::collections::HashSet::new();
+        pool.collect_blob_closure(&manifest_id, &mut closure).unwrap();
+        assert!(closure.len() > 1, "expected chunked blob with chunks");
+        let chunk_id = *closure.iter().find(|id| **id != manifest_id).unwrap();
+
+        // Corrupt the manifest file so collect_blob_closure fails; GC MUST skip blob sweep!
+        let mhex = manifest_id.to_hex();
+        let mpath = dir.join("blobs").join(&mhex[..2]).join(&mhex);
+        let orig = std::fs::read(&mpath).unwrap();
+        std::fs::write(&mpath, b"truncated").unwrap();
+
+        let live: std::collections::HashSet<ObjectId> = [manifest_id].into_iter().collect();
+        let rep = pool.sweep_unreferenced(&live, &std::collections::HashSet::new(), std::time::Duration::ZERO).unwrap();
+        assert_eq!(rep.deleted_objects, 0, "corrupt manifest must disable blob sweep");
+
+        // Restore manifest, then delete manifest completely (`NotFound`): GC MUST ALSO skip blob sweep!
+        std::fs::write(&mpath, &orig).unwrap();
+        assert!(pool.has_blob(&chunk_id));
+        std::fs::remove_file(&mpath).unwrap();
+        let rep_missing = pool.sweep_unreferenced(&live, &std::collections::HashSet::new(), std::time::Duration::ZERO).unwrap();
+        assert_eq!(rep_missing.deleted_objects, 0, "missing live manifest must disable blob sweep");
+        // Mismatched hash: valid CHK1 manifest stored under another ObjectId MUST fail verification!
+        let other = vec![0x7bu8; 3 * 1024 * 1024];
+        let other_id = pool.put_blob(&other).unwrap();
+        let ohex = other_id.to_hex();
+        let opath = dir.join("blobs").join(&ohex[..2]).join(&ohex);
+        let other_raw = std::fs::read(&opath).unwrap();
+        std::fs::write(&mpath, &other_raw).unwrap();
+        let mut bad_closure = std::collections::HashSet::new();
+        assert!(pool.collect_blob_closure(&manifest_id, &mut bad_closure).is_err(), "mismatched manifest hash must fail closure");
+        let rep_bad = pool.sweep_unreferenced(&live, &std::collections::HashSet::new(), std::time::Duration::ZERO).unwrap();
+        assert_eq!(rep_bad.deleted_objects, 0, "mismatched manifest hash must disable blob sweep");
+        std::fs::write(&mpath, orig).unwrap();
+        // Missing chunk referenced by intact CHK1 manifest MUST fail collect_blob_closure & disable sweep!
+        let chex = chunk_id.to_hex();
+        let cpath = dir.join("blobs").join(&chex[..2]).join(&chex);
+        let chunk_orig = std::fs::read(&cpath).unwrap();
+        std::fs::remove_file(&cpath).unwrap();
+        let mut miss_closure = std::collections::HashSet::new();
+        assert!(pool.collect_blob_closure(&manifest_id, &mut miss_closure).is_err(), "missing chunk must fail closure");
+        let rep_miss_chunk = pool.sweep_unreferenced(&live, &std::collections::HashSet::new(), std::time::Duration::ZERO).unwrap();
+        assert_eq!(rep_miss_chunk.deleted_objects, 0, "missing chunk must disable blob sweep");
+        std::fs::write(&cpath, chunk_orig).unwrap();
+        assert!(pool.has_blob(&chunk_id));
+        assert_eq!(pool.get_blob(&manifest_id).unwrap().len(), big.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

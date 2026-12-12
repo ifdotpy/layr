@@ -601,6 +601,7 @@ struct HealthResponse {
     vfs_backend: &'static str,
     mounted_lines: Vec<String>,
     mounted_runs: Vec<String>,
+    partial_switch_base: bool,
 }
 
 #[derive(Deserialize)]
@@ -675,6 +676,8 @@ struct SwitchBaseRequest {
     baseline_mtime: Option<i64>,
     #[serde(default = "default_true")]
     reset_upper: bool,
+    #[serde(default)]
+    clear_paths: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -695,6 +698,7 @@ struct OverlapsResponse {
 struct FsMonitorResponse {
     token: String,
     paths: Vec<String>,
+    dirty_paths: Vec<String>,
 }
 
 fn parse_optional_layers(
@@ -762,6 +766,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
                 vfs_backend: "macos-fskit",
                 mounted_lines: state.project.list_lines(),
                 mounted_runs: state.project.list_runs(),
+                partial_switch_base: true,
             },
         ),
         ("POST", "/_host/add-line") => {
@@ -963,8 +968,8 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
                 Ok(l) => l,
                 Err(resp) => return resp,
             };
-            match vfs.switch_base(layers, r.baseline_mtime, r.reset_upper) {
-                Ok(()) => {
+            match vfs.switch_base_clearing_paths(layers, r.baseline_mtime, r.reset_upper, &r.clear_paths) {
+                Ok(_targets) => {
                     state.clear_eof_tails();
                     HttpResponse::json(200, &serde_json::json!({ "ok": true }))
                 }
@@ -1017,13 +1022,8 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
                 return HttpResponse::error(404, format!("line '{line}' not mounted"));
             };
             let (new_tok, paths) = vfs.fsmonitor_query_v2(&token);
-            HttpResponse::json(
-                200,
-                &FsMonitorResponse {
-                    token: new_tok,
-                    paths,
-                },
-            )
+            let dirty_paths = vfs.dirty_paths().into_iter().collect();
+            HttpResponse::json(200, &FsMonitorResponse { token: new_tok, paths, dirty_paths })
         }
         _ => HttpResponse::error(404, format!("unknown control route {} {}", req.method, req.path)),
     }

@@ -119,6 +119,11 @@ fn collapse_spans(lines: &[usize]) -> Vec<WhySpan> {
     spans
 }
 
+/// Collect recorded path-scoped notes (e.g. `rejected` / `decision`) for `norm_path` on `layer`.
+pub fn notes_for_path(repo: &Repo, norm_path: &str, layer: &str) -> Result<Vec<WhyNoteEvidence>> {
+    collect_path_notes(repo, norm_path, layer, None, &HashSet::new())
+}
+
 fn collect_path_notes(
     repo: &Repo,
     norm_path: &str,
@@ -199,6 +204,7 @@ fn build_origin_evidence(
                 description: r.get(7)?,
                 status: ChangeStatus::from_str(&st),
                 author_peer: r.get(9)?,
+                queue_seq: None,
                 created_at: r.get(10)?,
                 updated_at: r.get(11)?,
             })

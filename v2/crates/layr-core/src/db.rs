@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS commits (
     author TEXT NOT NULL,
     message_blob BLOB NOT NULL,
     has_conflicts INTEGER NOT NULL DEFAULT 0,
+    conflict_paths_json TEXT NOT NULL DEFAULT '[]',
     timestamp INTEGER NOT NULL,
     raw_git BLOB
 );
@@ -64,6 +65,8 @@ CREATE TABLE IF NOT EXISTS lines (
     dirty_paths_json TEXT NOT NULL DEFAULT '[]',
     unlanded_paths_json TEXT NOT NULL DEFAULT '[]',
     pending_from_heads_json TEXT,
+    storage_id TEXT,
+    is_attached INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 
@@ -102,6 +105,10 @@ CREATE TABLE IF NOT EXISTS changes (
     description TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
     author_peer TEXT NOT NULL,
+    queue_seq INTEGER,
+    queued_at INTEGER,
+    updated_ms INTEGER NOT NULL DEFAULT 0,
+    expect_ms INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -152,9 +159,24 @@ CREATE TABLE IF NOT EXISTS layer_pins (
     pinned_at INTEGER NOT NULL,
     PRIMARY KEY(layer, path_glob)
 );
+
+CREATE TABLE IF NOT EXISTS stat_cache (
+    line_name TEXT NOT NULL,
+    path TEXT NOT NULL,
+    dev INTEGER NOT NULL,
+    ino INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_sec INTEGER NOT NULL,
+    mtime_nsec INTEGER NOT NULL,
+    ctime_sec INTEGER NOT NULL,
+    ctime_nsec INTEGER NOT NULL,
+    mode INTEGER NOT NULL,
+    git_oid TEXT NOT NULL,
+    PRIMARY KEY(line_name, path)
+);
 "#;
 
-const CURRENT_SCHEMA_VERSION: i32 = 6;
+const CURRENT_SCHEMA_VERSION: i32 = 16;
 
 impl ProjectDb {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -175,6 +197,82 @@ impl ProjectDb {
             }
         }
         db.init_schema()?;
+        Ok(db)
+    }
+
+    /// Read-only probe of whether `path` is a Layr project SQLite database (never writes,
+    /// creates, migrates, or spawns `-wal`/`-shm` on unrelated app databases).
+    /// Returns `Some(true)` for a Layr DB (all 12 core columns across `layers`/`lines`/`commits`),
+    /// `Some(false)` for a readable non-Layr file/DB, or `None` on I/O, permission, busy, or lock
+    /// errors so fail-closed callers (GC, cleanup) halt instead of dropping live projects.
+    pub fn probe_layr_project_db(path: &Path) -> Option<bool> {
+        use std::io::Read;
+        match std::fs::metadata(path) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return Some(false),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Some(false),
+            Err(_) => return None,
+        }
+        let Ok(mut f) = std::fs::File::open(path) else { return None; };
+        let mut hdr = [0u8; 16];
+        match f.read_exact(&mut hdr) {
+            Ok(()) if &hdr == b"SQLite format 3\0" => {}
+            Ok(()) => return Some(false),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Some(false),
+            Err(_) => return None,
+        }
+        drop(f);
+        let wal_exists = path.with_file_name("meta.sqlite-wal").symlink_metadata().is_ok();
+        let conn = if !wal_exists {
+            // Open immutable when no `-wal` exists so probing an unrelated app WAL DB never creates `-wal`/`-shm`.
+            let uri = format!(
+                "file:{}?mode=ro&immutable=1",
+                path.to_string_lossy().replace('%', "%25").replace('?', "%3F").replace('#', "%23")
+            );
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            Connection::open_with_flags(&uri, flags)
+        } else {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            Connection::open_with_flags(path, flags)
+        };
+        // Once the 16-byte SQLite header matched, ANY open/query error (including NotADatabase on
+        // corrupted header bytes like byte 21, DatabaseCorrupt, Busy, or Locked) fails closed (`None`).
+        let Ok(conn) = conn else { return None; };
+        let _ = conn.busy_timeout(Duration::from_millis(50));
+        match conn.query_row(
+            "SELECT \
+             (SELECT COUNT(*) FROM pragma_table_info('layers') WHERE name IN ('name','visibility','wrapped_keys_json','paths_json')) \
+             + (SELECT COUNT(*) FROM pragma_table_info('lines') WHERE name IN ('name','path','layer_heads_json','change_id')) \
+             + (SELECT COUNT(*) FROM pragma_table_info('commits') WHERE name IN ('oid','layer','tree_id','message_blob'))",
+            [],
+            |r| r.get::<_, i64>(0),
+        ) {
+            Ok(12) => Some(true),
+            Ok(_) => Some(false),
+            Err(_) => None,
+        }
+    }
+
+    pub fn is_layr_project_db(path: &Path) -> bool {
+        Self::probe_layr_project_db(path) == Some(true)
+    }
+
+    /// Open an already-existing SQLite database without `SQLITE_OPEN_CREATE` so concurrent
+    /// clone-abort cleanup cannot be raced by an opener recreating `meta.sqlite`.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&path, flags)
+            .with_context(|| format!("open existing sqlite {}", path.display()))?;
+        conn.busy_timeout(Duration::from_millis(5000))?;
+        let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap_or(0);
+        drop(conn);
+        let db = Self { path };
+        if ver < CURRENT_SCHEMA_VERSION {
+            db.init_schema()?;
+        }
         Ok(db)
     }
 
@@ -222,8 +320,73 @@ impl ProjectDb {
             if !has_col("lines", "unlanded_paths_json")? {
                 tx.execute("ALTER TABLE lines ADD COLUMN unlanded_paths_json TEXT NOT NULL DEFAULT '[]'", [])?;
             }
+            if !has_col("commits", "conflict_paths_json")? {
+                tx.execute(
+                    "ALTER TABLE commits ADD COLUMN conflict_paths_json TEXT NOT NULL DEFAULT '[]'",
+                    [],
+                )?;
+            }
             if !has_col("lines", "pending_from_heads_json")? {
                 tx.execute("ALTER TABLE lines ADD COLUMN pending_from_heads_json TEXT", [])?;
+            }
+            if !has_col("lines", "storage_id")? {
+                tx.execute("ALTER TABLE lines ADD COLUMN storage_id TEXT", [])?;
+            }
+            if !has_col("lines", "is_attached")? {
+                tx.execute("ALTER TABLE lines ADD COLUMN is_attached INTEGER NOT NULL DEFAULT 0", [])?;
+                if let Some(proj_dir) = self.path.parent() {
+                    let rows: Vec<(String, String)> = tx.prepare("SELECT name, path FROM lines WHERE storage_id IS NOT NULL")?
+                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.filter_map(|r| r.ok()).collect();
+                    for (name, p) in rows {
+                        let managed = proj_dir.join("lines").join(&name);
+                        let same_canon = std::fs::canonicalize(&p).ok().zip(std::fs::canonicalize(&managed).ok()).is_some_and(|(a, b)| a == b);
+                        if Path::new(&p) != managed && Path::new(&p) != Path::new("lines").join(&name) && !same_canon {
+                            tx.execute("UPDATE lines SET is_attached = 1 WHERE name = ?1", rusqlite::params![name])?;
+                        }
+                    }
+                }
+            }
+            if !has_col("changes", "queue_seq")? {
+                tx.execute("ALTER TABLE changes ADD COLUMN queue_seq INTEGER", [])?;
+            }
+            if !has_col("changes", "queued_at")? {
+                tx.execute("ALTER TABLE changes ADD COLUMN queued_at INTEGER", [])?;
+                tx.execute("UPDATE changes SET queued_at = COALESCE(updated_at, created_at) * 1000 WHERE status = 'queued' AND queued_at IS NULL", [])?;
+            }
+            if !has_col("changes", "updated_ms")? { tx.execute("ALTER TABLE changes ADD COLUMN updated_ms INTEGER NOT NULL DEFAULT 0", [])?; }
+            if !has_col("changes", "expect_ms")? { tx.execute("ALTER TABLE changes ADD COLUMN expect_ms INTEGER NOT NULL DEFAULT 0", [])?; }
+            tx.execute("UPDATE changes SET queued_at = queued_at * 1000 WHERE queued_at IS NOT NULL AND queued_at < 1000000000000", [])?;
+            tx.execute_batch("DROP TRIGGER IF EXISTS trg_changes_status_queue; DROP TRIGGER IF EXISTS trg_changes_status_monotonic;")?;
+            // Backfill legacy queued changes (e.g. upgraded from v2.6.4) in creation order so new
+            // enqueues never overtake already-queued reviews.
+            let legacy_queued: Vec<String> = {
+                let mut st = tx.prepare("SELECT id FROM changes WHERE status = 'queued' AND queue_seq IS NULL ORDER BY created_at ASC, id ASC")?;
+                st.query_map([], |r| r.get(0))?.filter_map(|r| r.ok()).collect()
+            };
+            if !legacy_queued.is_empty() {
+                for (i, id) in legacy_queued.iter().enumerate() {
+                    tx.execute("UPDATE changes SET queue_seq = ?1 WHERE id = ?2", rusqlite::params![(i as i64) + 1, id])?;
+                }
+            }
+            if !has_col("stat_cache", "ctime_sec")? {
+                tx.execute("DROP TABLE IF EXISTS stat_cache", [])?;
+                tx.execute(
+                    "CREATE TABLE stat_cache (
+                        line_name TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        dev INTEGER NOT NULL,
+                        ino INTEGER NOT NULL,
+                        size INTEGER NOT NULL,
+                        mtime_sec INTEGER NOT NULL,
+                        mtime_nsec INTEGER NOT NULL,
+                        ctime_sec INTEGER NOT NULL,
+                        ctime_nsec INTEGER NOT NULL,
+                        mode INTEGER NOT NULL,
+                        git_oid TEXT NOT NULL,
+                        PRIMARY KEY(line_name, path)
+                    )",
+                    [],
+                )?;
             }
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
             Ok(())
@@ -234,6 +397,41 @@ impl ProjectDb {
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let conn = self.connect()?;
         f(&conn)
+    }
+
+    /// Query a vector of mapped rows in one short read connection.
+    pub fn query_vec<T, P: rusqlite::Params>(
+        &self,
+        sql: &str,
+        params: P,
+        map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map(params, map)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Query an optional single mapped row in one short read connection.
+    pub fn query_opt<T, P: rusqlite::Params>(
+        &self,
+        sql: &str,
+        params: P,
+        map: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Option<T>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare(sql)?;
+            let mut rows = stmt.query(params)?;
+            match rows.next()? {
+                Some(r) => Ok(Some(map(r)?)),
+                None => Ok(None),
+            }
+        })
     }
 
     /// Execute a short IMMEDIATE write transaction (millisecond-transaction invariant).

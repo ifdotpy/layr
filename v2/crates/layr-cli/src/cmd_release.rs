@@ -437,14 +437,11 @@ pub fn cmd_release_publish(
     })?;
 
     if ctx.json {
-        println!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-                "version": list_result.version,
-                "url": format!("{origin}/p/{project}/release/{}", list_result.version),
-                "files": list_result.files.len(),
-            }))?
-        );
+        ctx.emit_json(&serde_json::json!({
+            "version": list_result.version,
+            "url": format!("{origin}/p/{project}/release/{}", list_result.version),
+            "files": list_result.files.len(),
+        }))?;
     } else {
         println!(
             "Published {} ({} files) to {origin}/p/{project}/release/{}",
@@ -502,15 +499,12 @@ pub fn cmd_self_update(
 
     if !needs_update {
         if ctx.json {
-            println!(
-                "{}",
-                serde_json::to_string(&serde_json::json!({
-                    "updated": false,
-                    "current": current,
-                    "latest": list.version,
-                    "platform": platform,
-                }))?
-            );
+            ctx.emit_json(&serde_json::json!({
+                "updated": false,
+                "current": current,
+                "latest": list.version,
+                "platform": platform,
+            }))?;
         } else {
             println!("layr {current} is already up to date (latest: {})", list.version);
         }
@@ -519,15 +513,12 @@ pub fn cmd_self_update(
 
     if check_only {
         if ctx.json {
-            println!(
-                "{}",
-                serde_json::to_string(&serde_json::json!({
-                    "update_available": true,
-                    "current": current,
-                    "latest": list.version,
-                    "platform": platform,
-                }))?
-            );
+            ctx.emit_json(&serde_json::json!({
+                "update_available": true,
+                "current": current,
+                "latest": list.version,
+                "platform": platform,
+            }))?;
         } else {
             println!(
                 "Update available: layr {current} -> {} ({platform})",
@@ -634,17 +625,14 @@ pub fn cmd_self_update(
     }
 
     if ctx.json {
-        println!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-                "updated": true,
-                "previous": current,
-                "version": list.version,
-                "platform": platform,
-                "path": exe_path.display().to_string(),
-                "sha256": asset.sha256,
-            }))?
-        );
+        ctx.emit_json(&serde_json::json!({
+            "updated": true,
+            "previous": current,
+            "version": list.version,
+            "platform": platform,
+            "path": exe_path.display().to_string(),
+            "sha256": asset.sha256,
+        }))?;
     } else {
         println!(
             "Updated layr {current} -> {} at {} (verified SHA-256 {})",
