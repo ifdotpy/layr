@@ -6,6 +6,7 @@ use crate::host_vfs::{
     ForkLineRequest, MountLineRequest,
 };
 use anyhow::{anyhow, bail, Result};
+use layr_core::git_remotes::{origin_setting_ok, GIT_ORIGIN_KEY};
 use layr_core::{
     now_unix, short_oid, unified_diff, CommitOptions, FileChangeKind, Repo, RepoConfig,
 };
@@ -2521,11 +2522,14 @@ pub fn cmd_rev_parse(ctx: &CliCtx, rev: String, layer: String, short: bool) -> R
 pub fn cmd_config_list(ctx: &CliCtx) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line_path = repo.get_line(&ctx.active_line())?.map(|l| PathBuf::from(l.path));
-    let cfg = repo.load_effective_config(line_path.as_deref())?;
+    let mut cfg = repo.load_effective_config(line_path.as_deref())?;
+    // `git.origin` is a project-local setting only; a committed `[git]` table does not count.
+    cfg.git = repo.load_project_local_config()?.git;
     if ctx.json { return ctx.emit_json(&cfg); }
     for (name, c) in &cfg.checks { println!("check.{name}={}", c.command); }
     for (branch, p) in &cfg.protect { println!("protect.{branch}=checks:{:?},require_approval:{}", p.checks, p.require_approval); }
     for (name, cache) in &cfg.caches { println!("cache.{name}=path:{},adapter:{},history:{},limit_gb:{}", cache.path, cache.adapter, cache.history, cache.limit_gb); }
+    if let Some(url) = &cfg.git.origin { println!("{GIT_ORIGIN_KEY}={url}"); }
     Ok(())
 }
 
@@ -2551,6 +2555,10 @@ pub fn cmd_config_get(ctx: &CliCtx, key: String) -> Result<()> {
         return print_config_value(ctx, &key, &value);
     }
     let repo = ctx.open_repo()?;
+    if key == GIT_ORIGIN_KEY {
+        let value = repo.load_project_local_config()?.git.origin.ok_or_else(|| anyhow!("config key '{key}' not found"))?;
+        return print_config_value(ctx, &key, &value);
+    }
     let line_path = repo.get_line(&ctx.active_line())?.map(|l| PathBuf::from(l.path));
     let cfg = repo.load_effective_config(line_path.as_deref())?;
     let value = if let Some(name) = key.strip_prefix("check.") {
@@ -2560,7 +2568,7 @@ pub fn cmd_config_get(ctx: &CliCtx, key: String) -> Result<()> {
     } else if let Some(name) = key.strip_prefix("cache.") {
         serde_json::to_string(cfg.caches.get(name).ok_or_else(|| anyhow!("config key '{key}' not found"))?)?
     } else {
-        bail!("unsupported config key '{key}' (use check.<name>, protect.<ref>, cache.<name>, user.name, or user.email)");
+        bail!("unsupported config key '{key}' (use check.<name>, protect.<ref>, cache.<name>, git.origin, user.name, or user.email)");
     };
     if ctx.json { return ctx.emit_json(&serde_json::json!({ "key": key, "value": value })); }
     println!("{value}");
@@ -2589,8 +2597,11 @@ pub fn cmd_config_set(ctx: &CliCtx, key: String, value: String) -> Result<()> {
         return Ok(());
     }
     let repo = ctx.open_repo()?;
+    if key == GIT_ORIGIN_KEY {
+        return set_git_origin(ctx, &repo, &key, value.trim());
+    }
     let Some(name) = key.strip_prefix("check.") else {
-        bail!("unsupported config set key '{key}' (supports check.<name>, user.name, user.email)");
+        bail!("unsupported config set key '{key}' (supports check.<name>, git.origin, user.name, user.email)");
     };
     // Patch only `checks.<name>.command` in `<project_dir>/layr.toml` so committed check fields
     // (`save_caches`, `peer`, `inputs`) and other local settings remain untouched.
@@ -2611,6 +2622,25 @@ pub fn cmd_config_set(ctx: &CliCtx, key: String, value: String) -> Result<()> {
     fs::rename(&tmp, &local_path)?;
     if ctx.json { return ctx.emit_json(&serde_json::json!({ "ok": true, "key": key, "value": value })); }
     println!("Set {key} = {value}");
+    Ok(())
+}
+
+/// `layr sys config set git.origin <url>`: the URL of `origin` in every line's `.git/config`. An
+/// empty value removes the setting. The `.git/config` of each line changes at once.
+fn set_git_origin(ctx: &CliCtx, repo: &layr_core::Repo, key: &str, value: &str) -> Result<()> {
+    if !value.is_empty() && !origin_setting_ok(value) {
+        bail!("{key} must be an https://, ssh:// or git:// URL, or user@host:path, without a password or a character that git config quotes");
+    }
+    let mut cfg = repo.load_project_local_config()?;
+    cfg.git.origin = (!value.is_empty()).then(|| value.to_string());
+    repo.save_repo_config(&cfg)?;
+    let lines = repo.sync_all_line_git_remotes()?;
+    if ctx.json { return ctx.emit_json(&serde_json::json!({ "ok": true, "key": key, "value": cfg.git.origin, "lines_updated": lines })); }
+    match &cfg.git.origin {
+        Some(url) => println!("Set {key} = {url}"),
+        None => println!("Removed {key}"),
+    }
+    if !lines.is_empty() { println!("Updated .git/config of {} line(s): {}", lines.len(), lines.join(", ")); }
     Ok(())
 }
 

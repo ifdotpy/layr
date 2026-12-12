@@ -526,6 +526,10 @@ fn migrate_one_target(
                         remotes_migrated.push((rname.to_string(), safe_url));
                     }
                 }
+            } else if k == layr_core::git_remotes::GIT_ORIGIN_KEY {
+                if layr_core::git_remotes::origin_setting_ok(&val_str) {
+                    rcfg.git.origin = Some(val_str.clone());
+                }
             } else if k == "regenerable" {
                 if let Ok(paths) = serde_json::from_str::<Vec<String>>(raw_val) {
                     for rel in paths {
@@ -624,6 +628,8 @@ fn migrate_one_target(
 
     repo.save_repo_config(&rcfg)?;
     gcfg.save(&ctx.home)?;
+    // The lines were made before `git.origin` was saved: give their `.git/config` the remotes now.
+    let _ = repo.sync_all_line_git_remotes();
 
     // 9. Cryptographic parity verification (`--verify`): compare every file in v1 `main` Git tree
     //    against v2 `main` Git tree in `ObjectPool`.

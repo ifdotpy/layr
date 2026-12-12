@@ -2380,7 +2380,63 @@ impl Repo {
         };
         let packs_dir = self.git_packs_dir();
         let extra_alts = if packs_dir.is_dir() { vec![packs_dir] } else { Vec::new() };
-        sync_line_dot_git_with_alternates(worktree, git_dir, &self.pool, branch, head.as_ref(), &map, &extra_alts)
+        sync_line_dot_git_with_alternates(worktree, git_dir, &self.pool, branch, head.as_ref(), &map, &extra_alts)?;
+        self.sync_git_dir_remotes(git_dir);
+        Ok(())
+    }
+
+    /// The git remotes for line `.git/config` files: each project-local remote with a Git URL
+    /// (`layr trust remote add --local`), and `origin` from `git.origin` when it is set. Global
+    /// remotes are left out: they are the same for every project.
+    pub fn line_git_remotes(&self) -> Result<BTreeMap<String, String>> {
+        let cfg = self.load_project_local_config()?;
+        let mut remotes: BTreeMap<String, String> = cfg
+            .remotes
+            .into_iter()
+            .filter(|(_, r)| crate::git_remotes::is_git_remote_url(&r.url))
+            .map(|(name, r)| (name, r.url.trim().to_string()))
+            .collect();
+        if let Some(url) = cfg.git.origin.filter(|u| crate::git_remotes::origin_setting_ok(u)) {
+            remotes.insert("origin".to_string(), url);
+        }
+        Ok(remotes)
+    }
+
+    /// Bring the `remote` sections of `<git_dir>/config` in line with `line_git_remotes`. A failure
+    /// leaves the file as it was and only warns: the remotes are a convenience for git tools.
+    fn sync_git_dir_remotes(&self, git_dir: &Path) {
+        let r = self.line_git_remotes().and_then(|remotes| crate::git_remotes::sync_git_config_remotes(git_dir, &remotes));
+        if let Err(e) = r {
+            eprintln!("warning: git remotes in {} not updated: {e:#}", git_dir.join("config").display());
+        }
+    }
+
+    /// The `.git` folder of a line: the native cache folder of a live FUSE line, else `<line>/.git`.
+    pub fn line_git_dir(&self, line: &LineRecord) -> PathBuf {
+        if line.mount_kind == "fuse" {
+            self.project_dir.join("git").join(format!("{}.git", line.storage_key()))
+        } else {
+            Path::new(&line.path).join(".git")
+        }
+    }
+
+    /// Rewrite the `remote` sections of every line's `.git/config` from `line_git_remotes`, without
+    /// touching refs or the index. Returns the names of the lines whose config changed.
+    pub fn sync_all_line_git_remotes(&self) -> Result<Vec<String>> {
+        let remotes = self.line_git_remotes()?;
+        let mut changed = Vec::new();
+        for line in self.list_lines()? {
+            let git_dir = self.line_git_dir(&line);
+            if !git_dir.is_dir() {
+                continue;
+            }
+            match crate::git_remotes::sync_git_config_remotes(&git_dir, &remotes) {
+                Ok(true) => changed.push(line.name),
+                Ok(false) => {}
+                Err(e) => eprintln!("warning: git remotes of line '{}' not updated: {e:#}", line.name),
+            }
+        }
+        Ok(changed)
     }
 
     fn refresh_line_git_for_record(&self, line: &LineRecord) -> Result<()> {

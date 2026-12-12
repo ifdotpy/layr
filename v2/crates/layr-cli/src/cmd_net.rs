@@ -601,6 +601,7 @@ pub fn cmd_remote_add(
         let mut rcfg = repo.load_project_local_config()?;
         rcfg.remotes.insert(name.clone(), remote_cfg);
         repo.save_repo_config(&rcfg)?;
+        repo.sync_all_line_git_remotes()?;
         if ctx.json {
             return ctx.emit_json(&serde_json::json!({ "name": name, "url": url, "priority": priority, "sync": sync_str, "scope": "project", "project": repo.project }));
         }
@@ -644,6 +645,7 @@ pub fn cmd_remote_remove(ctx: &CliCtx, name: String, local: bool) -> Result<()> 
         let mut rcfg = repo.load_project_local_config()?;
         if rcfg.remotes.remove(&name).is_none() { bail!("project-local remote '{name}' not found"); }
         repo.save_repo_config(&rcfg)?;
+        repo.sync_all_line_git_remotes()?;
         if ctx.json { return ctx.emit_json(&serde_json::json!({ "removed": name, "scope": "project" })); }
         println!("Removed project-local remote '{name}'");
         return Ok(());
