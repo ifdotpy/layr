@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.9.0](https://github.com/ifdotpy/layr/compare/v2.8.0...v2.9.0) (2026-12-12)
+
+
+### Features
+
+* **v2:** Run working snapshots in the background, compare metrics and artifacts, preview merges and read diff hunks ([5c6dc58](https://github.com/ifdotpy/layr/commit/5c6dc58e629c853d735149d280f3baebf7414820))
+
+
+### Bug Fixes
+
+* **v2:** Isolate forked builds, batch status queries and retain failed runs ([a988376](https://github.com/ifdotpy/layr/commit/a988376edabc024af0d1abfff496974070ed2f1d))
+
 ## [2.8.0](https://github.com/ifdotpy/layr/compare/v2.7.1...v2.8.0) (2026-12-12)
 
 
