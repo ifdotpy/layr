@@ -553,6 +553,13 @@ enum Cmd {
         /// Expected remote `refs/heads/main` OID (enforces server-side lease + readback on Git)
         #[arg(long = "expect", alias = "expect-head")]
         expect: Option<String>,
+        /// Git remotes only: push the current line's head to `refs/heads/<BRANCH>` (for a pull request).
+        /// Never moves `main`. Updates the branch only by fast-forward unless `--force`.
+        #[arg(long)]
+        branch: Option<String>,
+        /// With `--branch`: allow a non-fast-forward update of that branch (lease on its current OID).
+        #[arg(long, requires = "branch")]
+        force: bool,
         /// Trim remote cache metadata (S3 meta.json) to newest N entries per (cache, os, arch, toolchain)
         #[arg(long)]
         keep_cache_entries: Option<usize>,
@@ -1035,7 +1042,7 @@ enum SysCmd {
     Stats,
     /// Diagnose Layr storage, identity, Git interop, and VFS backend
     Doctor,
-    /// Inspect or update project `layr.toml` checks and settings
+    /// Inspect or update project `layr.toml` checks and settings, and the commit author (`user.name`, `user.email`)
     Config {
         #[command(subcommand)]
         sub: ConfigCmd,
@@ -2049,6 +2056,8 @@ fn run_cli(cli: Cli) -> Result<i32> {
             tags,
             all,
             expect,
+            branch,
+            force,
             keep_cache_entries,
             from_dirs,
             oci_token,
@@ -2067,6 +2076,8 @@ fn run_cli(cli: Cli) -> Result<i32> {
             tags,
             all,
             expect,
+            branch,
+            force,
             keep_cache_entries,
             from_dirs,
             oci_token,

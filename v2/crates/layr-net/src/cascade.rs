@@ -78,6 +78,7 @@ impl ReadThroughCascade {
             peer: cfg.peer,
             remotes: merged,
             defaults: cfg.defaults,
+            author: cfg.author,
         };
         Self::from_config(&merged_cfg, Some(repo.home.join("objects")))
     }
@@ -147,6 +148,7 @@ impl ReadThroughCascade {
             peer: local_peer,
             remotes: Default::default(),
             defaults: Default::default(),
+            author: None,
         };
         for (name, policy) in remote_specs {
             cfg.remotes.insert(name, policy);

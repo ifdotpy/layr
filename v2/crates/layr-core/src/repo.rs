@@ -2541,8 +2541,8 @@ impl Repo {
         let scanned = self.scan_line_workspace(&line)?;
 
         let mut created = Vec::new();
-        let author_name = opts.author.clone().unwrap_or_else(|| self.global_cfg.peer.name.clone());
-        let author_email = self.global_cfg.peer.email.clone();
+        let (default_name, author_email) = self.global_cfg.commit_identity();
+        let author_name = opts.author.clone().unwrap_or(default_name);
 
         for layer_name in &dirty_layers {
             let base_files = match line.layer_heads.get(layer_name) {
@@ -2988,12 +2988,13 @@ impl Repo {
         let (merged, conflicted, conflict_hunks, auto_resolved_paths) =
             self.merge_file_maps(&base_files, &ours_files, &theirs_files);
         let msg = format!("Merge {} into {line_name}", short_oid(&theirs_oid));
+        let (identity_name, identity_email) = self.global_cfg.commit_identity();
         let commit = self.create_main_commit(
             &merged,
             vec![GitOid::from_hex(&ours_oid)?, GitOid::from_hex(&theirs_oid)?],
             &msg,
-            &self.global_cfg.peer.name,
-            &self.global_cfg.peer.email,
+            &identity_name,
+            &identity_email,
             None,
             None,
         )?;
@@ -3204,10 +3205,11 @@ impl Repo {
                     all_auto.push(p);
                 }
             }
+            let (fallback_name, fallback_email) = self.global_cfg.commit_identity();
             let (author_name, author_email) = parse_author_name_email(
                 &c.author,
-                &self.global_cfg.peer.name,
-                &self.global_cfg.peer.email,
+                &fallback_name,
+                &fallback_email,
             );
             let rebased = self.create_main_commit(
                 &merged,
@@ -3273,10 +3275,11 @@ impl Repo {
         let head_files = self.read_commit_files(&self.get_commit(&head_oid)?.unwrap())?;
         let (merged, conflicted, conflict_hunks, auto_resolved_paths) =
             self.merge_file_maps(&parent_files, &head_files, &pick_files);
+        let (fallback_name, fallback_email) = self.global_cfg.commit_identity();
         let (author_name, author_email) = parse_author_name_email(
             &pick_c.author,
-            &self.global_cfg.peer.name,
-            &self.global_cfg.peer.email,
+            &fallback_name,
+            &fallback_email,
         );
         let rec = self.create_main_commit(
             &merged,
@@ -3330,12 +3333,13 @@ impl Repo {
         let (merged, conflicted, conflict_hunks, auto_resolved_paths) =
             self.merge_file_maps(&rev_files, &head_files, &parent_files);
         let msg = format!("Revert \"{}\"", rev_c.message.lines().next().unwrap_or(&rev_oid));
+        let (identity_name, identity_email) = self.global_cfg.commit_identity();
         let rec = self.create_main_commit(
             &merged,
             vec![GitOid::from_hex(&head_oid)?],
             &msg,
-            &self.global_cfg.peer.name,
-            &self.global_cfg.peer.email,
+            &identity_name,
+            &identity_email,
             None,
             None,
         )?;
@@ -3753,6 +3757,8 @@ impl Repo {
                     self.repo.global_cfg.peer.name, self.repo.global_cfg.peer.email
                 );
                 let name_prefix = format!("{} <", self.repo.global_cfg.peer.name);
+                let (id_name, id_email) = self.repo.global_cfg.commit_identity();
+                let id_expected = format!("{id_name} <{id_email}>");
                 self.repo.db.read(|conn| {
                     let mut stmt = conn.prepare(
                         "SELECT oid, author FROM commits WHERE layer = ?1 ORDER BY timestamp DESC",
@@ -3763,7 +3769,11 @@ impl Repo {
                     let mut out = Vec::new();
                     for r in rows {
                         let (oid, author) = r?;
-                        if author == expected || author.starts_with(&name_prefix) || author == self.repo.global_cfg.peer.name {
+                        if author == expected
+                            || author == id_expected
+                            || author.starts_with(&name_prefix)
+                            || author == self.repo.global_cfg.peer.name
+                        {
                             out.push(oid);
                         }
                     }

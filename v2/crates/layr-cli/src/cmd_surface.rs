@@ -792,6 +792,8 @@ pub fn cmd_push_unified(
     tags: bool,
     all: bool,
     expect: Option<String>,
+    branch: Option<String>,
+    force: bool,
     keep_cache_entries: Option<usize>,
     from_dirs: Vec<PathBuf>,
     oci_token: Option<String>,
@@ -824,6 +826,12 @@ pub fn cmd_push_unified(
                 oci_token,
             );
         }
+    }
+    if let Some(branch) = branch {
+        if tags || all || caches || expect.is_some() || !layers.is_empty() {
+            bail!("--branch cannot be combined with --tags, --all, --caches, --expect or --layer");
+        }
+        return cmd_net::cmd_push_branch(ctx, remote, &branch, force);
     }
     cmd_net::cmd_push(ctx, remote, layers, caches, tags, all, expect, keep_cache_entries)
 }

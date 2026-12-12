@@ -2294,7 +2294,30 @@ pub fn cmd_config_list(ctx: &CliCtx) -> Result<()> {
     Ok(())
 }
 
+/// `user.name` / `user.email` live in the machine config (`~/.layr/config.toml`, `[author]`).
+fn author_config_field(key: &str) -> Option<&'static str> {
+    match key {
+        "user.name" | "author.name" => Some("name"),
+        "user.email" | "author.email" => Some("email"),
+        _ => None,
+    }
+}
+
+fn print_config_value(ctx: &CliCtx, key: &str, value: &str) -> Result<()> {
+    if ctx.json {
+        println!("{}", serde_json::to_string(&serde_json::json!({ "key": key, "value": value }))?);
+    } else {
+        println!("{value}");
+    }
+    Ok(())
+}
+
 pub fn cmd_config_get(ctx: &CliCtx, key: String) -> Result<()> {
+    if let Some(field) = author_config_field(&key) {
+        let (name, email) = layr_core::GlobalConfig::load_or_init(&ctx.home)?.commit_identity();
+        let value = if field == "name" { name } else { email };
+        return print_config_value(ctx, &key, &value);
+    }
     let repo = ctx.open_repo()?;
     let line_path = repo.get_line(&ctx.active_line())?.map(|l| PathBuf::from(l.path));
     let cfg = repo.load_effective_config(line_path.as_deref())?;
@@ -2316,7 +2339,7 @@ pub fn cmd_config_get(ctx: &CliCtx, key: String) -> Result<()> {
             .ok_or_else(|| anyhow!("config key '{key}' not found"))?;
         serde_json::to_string(c)?
     } else {
-        bail!("unsupported config key '{key}' (use check.<name>, protect.<ref>, or cache.<name>)");
+        bail!("unsupported config key '{key}' (use check.<name>, protect.<ref>, cache.<name>, user.name, or user.email)");
     };
     if ctx.json {
         println!(
@@ -2330,6 +2353,32 @@ pub fn cmd_config_get(ctx: &CliCtx, key: String) -> Result<()> {
 }
 
 pub fn cmd_config_set(ctx: &CliCtx, key: String, value: String) -> Result<()> {
+    if let Some(field) = author_config_field(&key) {
+        let value = value.trim().to_string();
+        if value.is_empty() {
+            bail!("{key} must not be empty");
+        }
+        if field == "email" && !value.contains('@') {
+            bail!("{key} must be an email address");
+        }
+        let mut cfg = layr_core::GlobalConfig::load_or_init(&ctx.home)?;
+        let author = cfg.author.get_or_insert_with(Default::default);
+        if field == "name" {
+            author.name = value.clone();
+        } else {
+            author.email = value.clone();
+        }
+        cfg.save(&ctx.home)?;
+        if ctx.json {
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({ "ok": true, "key": key, "value": value }))?
+            );
+        } else {
+            println!("Set {key} = {value}");
+        }
+        return Ok(());
+    }
     let repo = ctx.open_repo()?;
     let mut cfg = repo.load_repo_config()?;
     if let Some(name) = key.strip_prefix("check.") {
@@ -2344,7 +2393,7 @@ pub fn cmd_config_set(ctx: &CliCtx, key: String, value: String) -> Result<()> {
             });
         entry.command = value.clone();
     } else {
-        bail!("unsupported config set key '{key}' (currently supports check.<name>)");
+        bail!("unsupported config set key '{key}' (supports check.<name>, user.name, user.email)");
     }
     repo.save_repo_config(&cfg)?;
     if ctx.json {

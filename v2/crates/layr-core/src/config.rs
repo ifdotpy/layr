@@ -16,6 +16,18 @@ pub struct GlobalConfig {
     pub remotes: BTreeMap<String, RemotePolicyConfig>,
     #[serde(default)]
     pub defaults: DefaultsConfig,
+    /// Commit author for new commits. The peer name stays the mesh identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<AuthorConfig>,
+}
+
+/// `[author]` in `~/.layr/config.toml`: the person shown as author of new commits.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthorConfig {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub email: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -254,9 +266,34 @@ impl GlobalConfig {
             peer: LocalPeerConfig::generate(&host),
             remotes: BTreeMap::new(),
             defaults: DefaultsConfig::default(),
+            author: None,
         };
         cfg.save(home)?;
         Ok(cfg)
+    }
+
+    /// Name and email for new commits. The first value that is set wins:
+    /// `LAYR_AUTHOR_NAME` / `LAYR_AUTHOR_EMAIL`, then `[author]` in this file, then the global
+    /// Git `user.name` / `user.email`, then the peer name and email.
+    pub fn commit_identity(&self) -> (String, String) {
+        let cfg = self.author.clone().unwrap_or_default();
+        let pick = |env_key: &str, cfg_val: &str, git_key: &str, peer_val: &str| -> String {
+            let env_val = std::env::var(env_key).unwrap_or_default();
+            if !env_val.trim().is_empty() {
+                return env_val.trim().to_string();
+            }
+            if !cfg_val.trim().is_empty() {
+                return cfg_val.trim().to_string();
+            }
+            if let Some(v) = git_global_config(git_key) {
+                return v;
+            }
+            peer_val.to_string()
+        };
+        (
+            pick("LAYR_AUTHOR_NAME", &cfg.name, "user.name", &self.peer.name),
+            pick("LAYR_AUTHOR_EMAIL", &cfg.email, "user.email", &self.peer.email),
+        )
     }
 
     pub fn save(&self, home: &Path) -> Result<()> {
@@ -313,6 +350,20 @@ impl RepoConfig {
         fs::write(line_root.join("layr.toml"), text)?;
         Ok(())
     }
+}
+
+fn git_global_config(key: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["config", "--global", "--get", key])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!v.is_empty()).then_some(v)
 }
 
 fn hostname_fallback() -> String {

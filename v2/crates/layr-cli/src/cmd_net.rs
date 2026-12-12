@@ -9,7 +9,8 @@ use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo, SyncMod
 use layr_net::{
     caps_for_role, grant_caps, lazy_clone_project, list_peers, open_home_peers_db, pair_with_peer,
     revoke_caps, revoke_peer, rotate_private_layer_key, sync_pull, sync_pull_git_layers,
-    sync_push_git_layers, sync_push_tags, sync_push_with_options, PeerPairState, PeerServer,
+    resolve_remote_policy, sync_push_git_layers, sync_push_tags, sync_push_with_options, PeerPairState,
+    PeerServer, RemoteTransport,
 };
 use layr_run::build_remote_run_handler;
 use std::fs;
@@ -660,6 +661,66 @@ fn pick_remote(ctx: &CliCtx, repo: Option<&Repo>, remote_opt: Option<String>) ->
         .first()
         .map(|(k, _)| (*k).clone())
         .ok_or_else(|| anyhow!("no remotes configured; pass a remote name or run `layr remote add`"))
+}
+
+/// `layr push <git-remote> --branch <name>`: publish the current line's `main` layer head to
+/// `refs/heads/<name>`. `main` on the remote never moves here. Without `force` the remote
+/// branch must be absent or an ancestor of the line head.
+pub fn cmd_push_branch(ctx: &CliCtx, remote: Option<String>, branch: &str, force: bool) -> Result<()> {
+    let branch = branch.trim().trim_start_matches("refs/heads/");
+    if branch.is_empty() {
+        bail!("--branch needs a branch name");
+    }
+    if branch == "main" || branch == "master" {
+        bail!("--branch {branch} refused: publish the default branch with `layr land` and `layr push`");
+    }
+    let check = std::process::Command::new("git")
+        .args(["check-ref-format", "--branch", branch])
+        .output()?;
+    if !check.status.success() {
+        bail!("'{branch}' is not a valid Git branch name");
+    }
+    let repo = ctx.open_repo()?;
+    let rname = pick_remote(ctx, Some(&repo), remote)?;
+    let (_cfg, policy) = resolve_remote_policy(&repo, &rname)?;
+    let url = match RemoteTransport::parse(&policy.url)? {
+        RemoteTransport::Git { url } => url,
+        _ => bail!("--branch works only with Git remotes; '{rname}' is not a Git remote"),
+    };
+    let line_name = ctx.active_line();
+    let line = repo
+        .get_line(&line_name)?
+        .ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+    let head_hex = line
+        .layer_heads
+        .get("main")
+        .ok_or_else(|| anyhow!("line '{line_name}' has no commits on layer 'main'"))?;
+    let head = layr_objects::GitOid::from_hex(head_hex)?;
+    let remote_ref = format!("refs/heads/{branch}");
+    let current = layr_core::git_ls_remote_oid(&repo.pool, &url, &remote_ref)?;
+    if force {
+        layr_core::git_push_public_replace(&repo.pool, &url, &head, &remote_ref, current.as_ref())?;
+    } else {
+        layr_core::git_push_public(&repo.pool, &url, &head, &remote_ref).map_err(|e| {
+            anyhow!("{e}\nThe remote branch has other commits. Pass --force to replace it.")
+        })?;
+    }
+    let replaced = current.filter(|c| *c != head).map(|c| c.to_hex());
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "remote": rname,
+                "line": line_name,
+                "ref": remote_ref,
+                "oid": head.to_hex(),
+                "replaced": replaced,
+            }))?
+        );
+    } else {
+        println!("Pushed line '{line_name}' to '{rname}': {remote_ref} -> {}", head.to_hex());
+    }
+    Ok(())
 }
 
 pub fn cmd_push(

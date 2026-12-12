@@ -450,6 +450,49 @@ pub(crate) fn git_push_public_with_lease_impl(
     Ok(())
 }
 
+/// Replace `remote_ref` on a Git remote with `local_oid`, also when it is not a fast-forward.
+/// The update applies only while the remote ref still points at `expected_old_oid`
+/// (`None` = the ref must not exist yet). The installed OID is read back after the push.
+pub fn git_push_public_replace(
+    pool: &ObjectPool,
+    remote_url: &str,
+    local_oid: &GitOid,
+    remote_ref: &str,
+    expected_old_oid: Option<&GitOid>,
+) -> Result<()> {
+    let tmp = make_temp_git_bridge(pool)?;
+    let _guard = TempDirGuard(tmp.clone());
+    let ref_path = tmp.join(remote_ref);
+    if let Some(p) = ref_path.parent() {
+        fs::create_dir_all(p)?;
+    }
+    fs::write(&ref_path, format!("{local_oid}\n"))?;
+    let lease = match expected_old_oid {
+        Some(old) => format!("--force-with-lease={remote_ref}:{old}"),
+        None => format!("--force-with-lease={remote_ref}:"),
+    };
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(&tmp)
+        .args(["push", &lease, remote_url, &format!("{local_oid}:{remote_ref}")])
+        .output()
+        .context("spawn git push")?;
+    if !out.status.success() {
+        bail!(
+            "git push to {remote_url} {remote_ref} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let installed = git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref)?;
+    if installed.as_ref() != Some(local_oid) {
+        bail!(
+            "git push readback mismatch on {remote_ref}: expected installed {local_oid}, actual {}",
+            installed.map(|o| o.to_hex()).unwrap_or_else(|| "<missing>".to_string())
+        );
+    }
+    Ok(())
+}
+
 /// Fetch a ref from a Git remote (local bare repo, SSH, HTTPS/GitHub) and import all
 /// canonical Git objects (commits, trees, blobs) into `pool.git_objects_dir()`.
 /// Returns the fetched tip `GitOid` and all imported `GitOid`s.

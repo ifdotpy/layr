@@ -9,7 +9,7 @@ pub mod repo;
 pub mod revset;
 
 pub use config::{
-    CacheDecl, CacheSyncPolicy, CheckDecl, GlobalConfig, LayerDecl, LocalPeerConfig, ProtectDecl,
+    AuthorConfig, CacheDecl, CacheSyncPolicy, CheckDecl, GlobalConfig, LayerDecl, LocalPeerConfig, ProtectDecl,
     RemotePolicyConfig, RepoConfig, SyncMode, layr_home, verify_peer_signature,
 };
 pub use conflict::{
@@ -18,7 +18,7 @@ pub use conflict::{
 pub use db::ProjectDb;
 pub use git::{
     collect_commit_history, collect_snapshot_objects, git_fetch_public, git_ls_remote_oid,
-    git_push_public, git_push_public_with_lease, import_git_dir_objects, import_git_objects_batch,
+    git_push_public, git_push_public_replace, git_push_public_with_lease, import_git_dir_objects, import_git_objects_batch,
     sync_line_dot_git, sync_line_dot_git_with_alternates,
 };
 pub use history::{normalize_repo_path, RawFileAtRev};
