@@ -2,6 +2,7 @@ pub mod config;
 pub mod conflict;
 pub mod db;
 pub mod git;
+pub mod git_remotes;
 pub mod history;
 pub mod layer;
 pub mod model;
@@ -11,7 +12,7 @@ mod repo_merge;
 pub mod revset;
 
 pub use config::{
-    AuthorConfig, CacheDecl, CacheSyncPolicy, CheckDecl, GlobalConfig, LayerDecl, LocalPeerConfig, ProtectDecl,
+    AuthorConfig, CacheDecl, CacheSyncPolicy, CheckDecl, GitDecl, GlobalConfig, LayerDecl, LocalPeerConfig, ProtectDecl,
     RemotePolicyConfig, RepoConfig, SyncMode, layr_home, verify_peer_signature,
 };
 pub use conflict::{
@@ -3387,6 +3388,85 @@ url = "git://example.com/repo.git"
         let _ = r18_c;
         let _ = fs::remove_dir_all(&r18_home);
 
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Line `.git/config` files show the project git remotes (and `git.origin`), keep their other
+    /// sections, and refuse a plain `git push`; a live FUSE line gets them in its native `.git`.
+    #[test]
+    fn line_git_config_shows_project_remotes() {
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let home = tmp_home("git-remotes");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        fs::write(main_dir.join("a.txt"), "a\n").unwrap();
+        repo.commit("main", CommitOptions { message: "a".into(), ..Default::default() }).unwrap();
+        let cfg_path = main_dir.join(".git/config");
+        // The line was made with no remote: its config is the older `[core]`-only file.
+        assert!(!fs::read_to_string(&cfg_path).unwrap().contains("[remote"));
+        assert_eq!(git(&main_dir, &["remote", "-v"]).1, "");
+        assert!(git(&main_dir, &["config", "--local", "user.name", "Line Owner"]).0);
+
+        let remote = |url: &str| RemotePolicyConfig {
+            url: url.into(), priority: 50, caches: CacheSyncPolicy::Never, layers: vec!["main".into()],
+            peer_id: None, auth_token: None, sync: SyncMode::Manual,
+        };
+        let mut cfg = repo.load_project_local_config().unwrap();
+        cfg.remotes.insert("origin".into(), remote("git@github.com:org/app.git"));
+        cfg.remotes.insert("studio".into(), remote("peer://100.77.236.71:7421"));
+        cfg.remotes.insert("cloud".into(), remote("https://cloud.layr.ws/v2/p/app"));
+        cfg.remotes.insert("leak".into(), remote("https://u:pw@example.com/app.git"));
+        repo.save_repo_config(&cfg).unwrap();
+
+        // The next sync of the line adds the remotes to the existing file.
+        repo.refresh_line_git("main").unwrap();
+        assert_eq!(
+            git(&main_dir, &["remote", "-v"]).1,
+            "origin\tgit@github.com:org/app.git (fetch)\norigin\tlayr-push-disabled://use-layr-push (push)\n"
+        );
+        assert_eq!(git(&main_dir, &["config", "user.name"]).1.trim(), "Line Owner");
+        assert_eq!(git(&main_dir, &["config", "core.checkStat"]).1.trim(), "minimal");
+        let (pushed, _) = git(&main_dir, &["push", "origin", "HEAD:refs/heads/main"]);
+        assert!(!pushed, "a plain git push from a line folder must fail");
+
+        // `git.origin` wins over the `origin` remote; a FUSE line's native `.git` gets it too.
+        let sid = Repo::new_line_storage_id();
+        let mount = home.join("fuse-mount");
+        fs::create_dir_all(&mount).unwrap();
+        let native_git = repo.project_dir.join("git").join(format!("{sid}.git"));
+        fs::create_dir_all(&native_git).unwrap();
+        let head = repo.get_line("main").unwrap().unwrap().layer_heads.get(MAIN_LAYER).cloned();
+        repo.sync_workspace_git(&native_git, &native_git, MAIN_LAYER, head.as_deref()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&native_git, mount.join(".git")).unwrap();
+        let mut fuse = repo.get_line("main").unwrap().unwrap();
+        fuse.name = "live".into();
+        fuse.path = mount.to_string_lossy().into_owned();
+        fuse.mount_kind = "fuse".into();
+        fuse.storage_id = Some(sid);
+        repo.register_fuse_line(&fuse).unwrap();
+        assert_eq!(repo.line_git_dir(&fuse), native_git);
+        assert!(git(&mount, &["remote", "-v"]).1.contains("git@github.com:org/app.git (fetch)"));
+
+        let mut cfg = repo.load_project_local_config().unwrap();
+        cfg.git.origin = Some("https://github.com/org/app.git".into());
+        repo.save_repo_config(&cfg).unwrap();
+        let mut changed = repo.sync_all_line_git_remotes().unwrap();
+        changed.sort();
+        assert_eq!(changed, vec!["live".to_string(), "main".to_string()]);
+        for dir in [&main_dir, &mount] {
+            assert_eq!(git(dir, &["remote", "get-url", "origin"]).1.trim(), "https://github.com/org/app.git");
+        }
+        assert!(repo.sync_all_line_git_remotes().unwrap().is_empty());
+
+        // Removing the remotes removes the sections and leaves the rest of the file.
+        repo.save_repo_config(&RepoConfig::default()).unwrap();
+        repo.sync_all_line_git_remotes().unwrap();
+        assert_eq!(git(&main_dir, &["remote", "-v"]).1, "");
+        assert_eq!(git(&main_dir, &["config", "user.name"]).1.trim(), "Line Owner");
         let _ = fs::remove_dir_all(&home);
     }
 }

@@ -118,6 +118,22 @@ pub struct RepoConfig {
     pub checks: BTreeMap<String, CheckDecl>,
     #[serde(default)]
     pub protect: BTreeMap<String, ProtectDecl>,
+    /// Git settings for line folders. Read from the project-local `layr.toml` only.
+    #[serde(default, skip_serializing_if = "GitDecl::is_empty")]
+    pub git: GitDecl,
+}
+
+/// `[git]` in the project-local `layr.toml`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitDecl {
+    /// `git.origin`: the URL of `origin` in every line's `.git/config`. It wins over a git remote
+    /// named `origin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
+impl GitDecl {
+    pub fn is_empty(&self) -> bool { self.origin.is_none() }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

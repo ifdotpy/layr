@@ -218,6 +218,26 @@ layr push vault  --layer secrets
 
 External contributors and `--no-private` agents still `layr pull` and build cleanly — Layr materializes only the layers they are authorized to read.
 
+#### Git remotes in a line folder
+
+Each line folder has a `.git` folder for Git tools. Its `config` names the project's Git remotes, so `git remote -v` shows them and tools that group folders by the `origin` URL see one project on every machine:
+
+```sh
+# A project remote with a Git URL goes into the .git/config of every line, at once
+layr trust remote add --local origin git@github.com:org/my-app.git
+
+# Or set only the origin URL, also for a project that moves between machines through a peer or Layr Cloud
+layr sys config set git.origin git@github.com:org/my-app.git
+layr sys config set git.origin ""   # remove the setting
+```
+
+- Only project remotes (`--local`) with a Git URL count. `peer://`, Layr Cloud, `s3://` and global remotes are left out.
+- `git.origin` takes an `https://`, `ssh://` or `git://` URL, or `user@host:path`. It wins over a remote named `origin`.
+- A URL with a password, or a name or URL that Git config must quote, is left out.
+- Layr owns the `[remote "<name>"]` sections of the file. Every other section stays as it is.
+- Each remote gets `pushurl = layr-push-disabled://use-layr-push`, so a plain `git push` stops with an error. A line folder also holds private-layer files, so publish with `layr push`, which applies the zero-leak layer checks.
+- A line takes a change at its next Git sync (snap, merge, pull, undo). `layr trust remote add|remove --local` and `layr sys config set git.origin` update all lines of the project at once.
+
 ---
 
 ### 3. Millisecond Compilation Mesh (`layr-cc`, `layr-rustc`, `cc.sock` & Ed25519 Peers)

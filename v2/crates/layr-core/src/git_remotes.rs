@@ -1,0 +1,253 @@
+//! The `[remote "<name>"]` sections of a line's `.git/config`.
+//!
+//! Layr writes the project's git remotes into each line's `.git/config`, so `git remote -v` in a
+//! line folder shows them and tools that group folders by the `origin` URL see one project on
+//! every machine. Each remote gets a `pushurl` that always fails: a plain `git push` from a line
+//! folder must not send the line's commits past `layr push` and its layer checks.
+
+use anyhow::{bail, Result};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+/// The project setting that names the URL of `origin` in the `.git/config` of every line.
+pub const GIT_ORIGIN_KEY: &str = "git.origin";
+
+/// The `pushurl` of each remote that Layr writes. Git has no `git-remote-layr-push-disabled`
+/// helper, so `git push` stops with "remote helper 'layr-push-disabled' aborted session".
+pub const PUSH_DISABLED_URL: &str = "layr-push-disabled://use-layr-push";
+
+/// Whether `url` can stand in `.git/config` as it is: no character that git config quotes, and no
+/// password. The authority is what follows `scheme:` and its slashes (libcurl reads
+/// `https:///user:pw@host` too).
+pub fn origin_url_ok(url: &str) -> bool {
+    let plain = !url.is_empty() && !url.chars().any(|c| c.is_control() || matches!(c, '"' | '\\' | ';' | '#' | ' '));
+    let authority = url
+        .split_once(':')
+        .filter(|(scheme, _)| !scheme.is_empty() && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)))
+        .map(|(_, rest)| rest.trim_start_matches('/').split('/').next().unwrap_or(""))
+        .unwrap_or("");
+    let password = authority.rsplit_once('@').is_some_and(|(user, _)| user.contains(':'));
+    plain && !password
+}
+
+/// Whether `url` can be the setting `git.origin`: `origin_url_ok`, and a network URL (https, ssh,
+/// git, or the `user@host:path` form of ssh). It applies to every line folder of the project, so
+/// no local path and no remote helper.
+pub fn origin_setting_ok(url: &str) -> bool {
+    let network = ["https://", "ssh://", "git://"].iter().any(|p| url.starts_with(p))
+        || url.split_once(':').is_some_and(|(host, _)| host.contains('@') && !host.contains('/'));
+    network && origin_url_ok(url)
+}
+
+/// Whether a remote name can stand in `[remote "<name>"]` without quoting.
+pub fn remote_name_ok(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+/// Whether an `http(s)://` remote URL names a Git server (and not a Layr peer or cloud).
+pub fn is_git_http_url(url: &str) -> bool {
+    let without_scheme = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or(url);
+    let host = without_scheme.split('/').next().unwrap_or("").rsplit('@').next().unwrap_or("").to_ascii_lowercase();
+    if without_scheme.split('?').next().unwrap_or(without_scheme).ends_with(".git") {
+        return true;
+    }
+    matches!(host.as_str(), "github.com" | "www.github.com" | "gitlab.com" | "bitbucket.org" | "codeberg.org")
+}
+
+/// Whether a Layr remote URL is a Git remote, by the same rules as `RemoteTransport::parse` in
+/// `layr-net`, except that a relative path that exists on disk does not count (the answer must not
+/// depend on the current folder).
+pub fn is_git_remote_url(raw: &str) -> bool {
+    let url = raw.trim();
+    if ["peer://", "layr+http://", "layr://", "s3+file://", "s3://"].iter().any(|p| url.starts_with(p)) {
+        return false;
+    }
+    if ["git://", "ssh://", "git@", "file://"].iter().any(|p| url.starts_with(p)) {
+        return true;
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return is_git_http_url(url);
+    }
+    url.starts_with('/') || url.starts_with("./") || url.starts_with("../") || url.ends_with(".git")
+}
+
+/// The `[remote]` sections for `remotes` (name -> URL). A name or URL that git config would need to
+/// quote, and a URL with a password, is left out.
+pub fn render_remote_config(remotes: &BTreeMap<String, String>) -> String {
+    let mut text = String::new();
+    for (name, url) in remotes {
+        if remote_name_ok(name) && origin_url_ok(url) {
+            text.push_str(&format!(
+                "[remote \"{name}\"]\n\turl = {url}\n\tfetch = +refs/heads/*:refs/remotes/{name}/*\n\tpushurl = {PUSH_DISABLED_URL}\n"
+            ));
+        }
+    }
+    text
+}
+
+/// Whether a config line starts a section, and if so whether it is a `remote` section
+/// (`[remote "x"]` or the old `[remote.x]`; the section name is case-insensitive).
+fn section_kind(line: &str) -> Option<bool> {
+    let rest = line.trim_start().strip_prefix('[')?;
+    let end = rest.find(|c: char| c == ']' || c == '"' || c == '.' || c.is_whitespace()).unwrap_or(rest.len());
+    Some(rest[..end].eq_ignore_ascii_case("remote"))
+}
+
+/// The config text `text` without its `remote` sections. Every other section stays as it is.
+pub fn without_remotes(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_remote = false;
+    for line in text.split_inclusive('\n') {
+        if let Some(remote) = section_kind(line) {
+            in_remote = remote;
+        }
+        if !in_remote {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// `text` with its `remote` sections replaced by those for `remotes`.
+pub fn with_remotes(text: &str, remotes: &BTreeMap<String, String>) -> String {
+    let mut out = without_remotes(text);
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&render_remote_config(remotes));
+    out
+}
+
+/// Replace the `remote` sections of `<dot_git_dir>/config` with those for `remotes`. Other sections
+/// stay. The write takes git's own `config.lock`, so it never races a `git config` write. Returns
+/// whether the file changed; a missing `config` is left missing.
+pub fn sync_git_config_remotes(dot_git_dir: &Path, remotes: &BTreeMap<String, String>) -> Result<bool> {
+    let path = dot_git_dir.join("config");
+    let cur = match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_symlink() => bail!("refusing to write through symlinked Git config '{}'", path.display()),
+        Ok(_) => fs::read_to_string(&path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let want = with_remotes(&cur, remotes);
+    if want == cur {
+        return Ok(false);
+    }
+    let lock = dot_git_dir.join("config.lock");
+    let mut f = match fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => bail!("'{}' exists: another git process writes the config", lock.display()),
+        Err(e) => return Err(e.into()),
+    };
+    let written = (|| -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path)?.permissions().mode() & 0o777;
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        f.write_all(want.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&lock, &path)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&lock);
+    }
+    written.map(|_| true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_password_after_any_number_of_slashes_is_refused() {
+        for url in ["https://u:pw@example.com/p.git", "https:///u:pw@example.com/p.git", "https:////u:pw@h/p", "ssh://u:pw@h/p"] {
+            assert!(!origin_url_ok(url), "{url}");
+            assert!(!origin_setting_ok(url), "{url}");
+        }
+        for url in ["https://example.com/p.git", "https://u@example.com/p.git", "git@example.com:p.git", "ssh://git@h:22/p"] {
+            assert!(origin_setting_ok(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_setting_takes_network_urls_only() {
+        for url in ["/srv/p.git", "./p.git", "file:///srv/p.git", "ext::sh -c x", "peer://h:7421", "", "https://h/a b"] {
+            assert!(!origin_setting_ok(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn only_git_remotes_count() {
+        for url in ["git@github.com:o/p.git", "ssh://git@h/p", "git://h/p", "https://github.com/o/p", "https://h/p.git", "/srv/p.git", "file:///srv/p"] {
+            assert!(is_git_remote_url(url), "{url}");
+        }
+        for url in ["peer://100.77.236.71:7421", "https://cloud.layr.ws/v2/p/layr-cloud", "layr://cloud.layr.ws", "s3://b/p", "s3+file:///d", "http://10.0.0.1:7420"] {
+            assert!(!is_git_remote_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_remote_sections_go_and_the_others_stay() {
+        let text = "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = a\n[diff]\n\tcolor = auto\n[remote \"up\"]\n\turl = b\n[Remote.old]\n\turl = c\n[branch \"main\"]\n\tremote = origin\n";
+        assert_eq!(without_remotes(text), "[core]\n\tbare = false\n[diff]\n\tcolor = auto\n[branch \"main\"]\n\tremote = origin\n");
+    }
+
+    #[test]
+    fn rendering_skips_unsafe_names_and_urls() {
+        let remotes = BTreeMap::from([
+            ("origin".to_string(), "git@github.com:o/p.git".to_string()),
+            ("bad name".to_string(), "git@h:p.git".to_string()),
+            ("q\"".to_string(), "git@h:p.git".to_string()),
+            ("secret".to_string(), "https://u:pw@h/p.git".to_string()),
+            ("hash".to_string(), "https://h/p.git#x".to_string()),
+        ]);
+        assert_eq!(
+            render_remote_config(&remotes),
+            "[remote \"origin\"]\n\turl = git@github.com:o/p.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n\tpushurl = layr-push-disabled://use-layr-push\n"
+        );
+    }
+
+    #[test]
+    fn replacing_is_idempotent_and_keeps_core() {
+        let core = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n";
+        let remotes = BTreeMap::from([("origin".to_string(), "git@github.com:o/p.git".to_string())]);
+        let once = with_remotes(core, &remotes);
+        assert!(once.starts_with(core));
+        assert_eq!(with_remotes(&once, &remotes), once);
+        let other = BTreeMap::from([("up".to_string(), "https://h/u.git".to_string())]);
+        let moved = with_remotes(&once, &other);
+        assert!(moved.starts_with(core) && moved.contains("[remote \"up\"]") && !moved.contains("origin"));
+        assert_eq!(with_remotes(&moved, &BTreeMap::new()), core);
+        assert_eq!(with_remotes("[core]\n\tbare = false", &BTreeMap::new()), "[core]\n\tbare = false\n");
+    }
+
+    #[test]
+    fn sync_writes_config_and_git_reads_it() {
+        let dir = std::env::temp_dir().join(format!("layr-git-remotes-{}", uuid::Uuid::now_v7().simple()));
+        assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&dir).status().unwrap().success());
+        let dot_git = dir.join(".git");
+        let remotes = BTreeMap::from([("origin".to_string(), "git@github.com:o/p.git".to_string())]);
+        assert!(sync_git_config_remotes(&dot_git, &remotes).unwrap());
+        assert!(!sync_git_config_remotes(&dot_git, &remotes).unwrap());
+        assert!(!dot_git.join("config.lock").exists());
+        let out = std::process::Command::new("git").arg("-C").arg(&dir).args(["remote", "-v"]).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "origin\tgit@github.com:o/p.git (fetch)\norigin\tlayr-push-disabled://use-layr-push (push)\n"
+        );
+        let out = std::process::Command::new("git").arg("-C").arg(&dir).args(["config", "core.bare"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "false");
+        let push = std::process::Command::new("git").arg("-C").arg(&dir).args(["push", "origin", "HEAD"]).output().unwrap();
+        assert!(!push.status.success());
+        // A lock held by git makes the sync fail and leaves the file alone.
+        fs::write(dot_git.join("config.lock"), "").unwrap();
+        assert!(sync_git_config_remotes(&dot_git, &BTreeMap::new()).is_err());
+        assert!(fs::read_to_string(dot_git.join("config")).unwrap().contains("[remote \"origin\"]"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

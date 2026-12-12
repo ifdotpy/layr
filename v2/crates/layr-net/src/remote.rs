@@ -118,7 +118,7 @@ impl RemoteTransport {
             return Ok(Self::Git { url: url.to_string() });
         }
         if url.starts_with("http://") || url.starts_with("https://") {
-            return Ok(if is_git_http_url(url) { Self::Git { url: url.to_string() } } else { Self::Peer { base_url: url.trim_end_matches('/').to_string() } });
+            return Ok(if layr_core::git_remotes::is_git_http_url(url) { Self::Git { url: url.to_string() } } else { Self::Peer { base_url: url.trim_end_matches('/').to_string() } });
         }
         if url.starts_with('/') || url.starts_with("./") || url.starts_with("../") || url.ends_with(".git") || Path::new(url).exists() {
             return Ok(Self::Git { url: url.to_string() });
@@ -131,13 +131,6 @@ impl RemoteTransport {
     pub fn label(&self) -> &'static str {
         match self { Self::Git { .. } => "git", Self::LayrCloud { .. } => "layr", Self::Peer { .. } => "peer", Self::S3 { .. } => "s3" }
     }
-}
-
-fn is_git_http_url(url: &str) -> bool {
-    let without_scheme = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or(url);
-    let host = without_scheme.split('/').next().unwrap_or("").split('@').last().unwrap_or("").to_ascii_lowercase();
-    if without_scheme.split('?').next().unwrap_or(without_scheme).ends_with(".git") { return true; }
-    matches!(host.as_str(), "github.com" | "www.github.com" | "gitlab.com" | "bitbucket.org" | "codeberg.org")
 }
 
 /// Summary returned by `sync_push` / `sync_pull`.
@@ -2771,4 +2764,24 @@ pub fn stream_fetch_and_warm_cache(
         transport: transport_label,
         diagnostic,
     })
+}
+
+#[cfg(test)]
+mod git_url_tests {
+    use super::RemoteTransport;
+
+    /// `layr_core::git_remotes::is_git_remote_url` picks the remotes for line `.git/config` files.
+    /// It must agree with `RemoteTransport::parse`.
+    #[test]
+    fn core_git_url_rule_matches_parse() {
+        for url in [
+            "git@github.com:o/p.git", "ssh://git@h/p", "git://h/p", "file:///srv/p", "https://github.com/o/p",
+            "https://h/p.git", "http://h/p.git?x=1", "/srv/p.git", "./p.git", "../p.git", "p.git",
+            "peer://100.77.236.71:7421", "https://cloud.layr.ws/v2/p/layr-cloud", "layr://cloud.layr.ws", "layr+http://h:1",
+            "s3://b/p", "s3+file:///d", "http://10.0.0.1:7420",
+        ] {
+            let parsed = RemoteTransport::parse(url).map(|t| t.is_git()).unwrap_or(false);
+            assert_eq!(layr_core::git_remotes::is_git_remote_url(url), parsed, "{url}");
+        }
+    }
 }
