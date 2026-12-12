@@ -13,8 +13,96 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Platform + toolchain index key for cache entries (ADR-0006).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct PlatformKey {
+    pub os: String,
+    pub arch: String,
+    pub toolchain: String,
+}
+
+impl PlatformKey {
+    pub fn current(toolchain: impl Into<String>) -> Self {
+        let raw = toolchain.into();
+        let key = match cache_tool(&raw.to_ascii_lowercase()) {
+            Some(_) => Self::probe_toolchain(&raw),
+            None => raw,
+        };
+        Self::exact(std::env::consts::OS, std::env::consts::ARCH, key)
+    }
+
+    pub fn for_adapter(adapter: &str) -> Self {
+        Self::exact(std::env::consts::OS, std::env::consts::ARCH, Self::probe_toolchain(adapter))
+    }
+
+    pub fn exact(os: impl Into<String>, arch: impl Into<String>, toolchain: impl Into<String>) -> Self {
+        Self { os: os.into(), arch: arch.into(), toolchain: toolchain.into() }
+    }
+
+    /// Keep persisted build keys compatible. Check results use fresh, explicit probes below.
+    pub fn probe_toolchain(adapter: &str) -> String {
+        static CACHE: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
+        let versions = CACHE.get_or_init(Mutex::default);
+        let key = adapter.to_ascii_lowercase();
+        if let Ok(guard) = versions.lock() && let Some(v) = guard.get(&key) { return v.clone(); }
+        let Some(bin) = cache_tool(&key) else {
+            return if key.is_empty() { "none".into() } else { key };
+        };
+        let probe = |name| version_output(name, &BTreeMap::new())
+            .and_then(|bytes| first_line(&String::from_utf8_lossy(&bytes)));
+        let value = probe(bin).or_else(|| if bin == "clang" { probe("cc") } else { None })
+            .unwrap_or_else(|| format!("{bin}-unknown"));
+        if let Ok(mut guard) = versions.lock() { guard.insert(key, value.clone()); }
+        value
+    }
+}
+
+fn cache_tool(adapter: &str) -> Option<&'static str> {
+    match adapter {
+        "cargo" | "rust" => Some("rustc"),
+        "ninja" | "gn" => Some("clang"),
+        "npm" | "pnpm" | "yarn" | "node" => Some("node"),
+        _ => None,
+    }
+}
+
+fn first_line(output: &str) -> Option<String> {
+    output.lines().map(str::trim).find(|s| !s.is_empty()).map(str::to_owned)
+}
+
+fn version_output(bin: &str, env: &BTreeMap<String, String>) -> Option<Vec<u8>> {
+    let output = Command::new(bin).arg("--version").envs(env).output().ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+/// Probe only explicitly declared tools. An unverified identity never permits reuse.
+pub fn check_tools(tools: &[String], env: &BTreeMap<String, String>,
+                   mut command: impl FnMut(&str) -> Option<Command>) -> Option<Vec<String>> {
+    if tools.is_empty() { return Some(Vec::new()); }
+    let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok())?;
+    let search = blake3::hash(path.as_bytes());
+    tools.iter().map(|name| {
+        let bin = match name.as_str() {
+            "rust" => "rustc",
+            "rustc" | "cargo" | "node" | "npm" | "pnpm" | "yarn" | "bun" | "tsc"
+            | "ninja" | "gn" | "clang" | "cc" => name,
+            _ => return None,
+        };
+        let output = command(bin)?.arg("--version").envs(env).output().ok()?;
+        if !output.status.success() { return None; }
+        let version = String::from_utf8(output.stdout).ok()?;
+        Some(format!("{name}:{search}:{}", first_line(&version)?))
+    }).collect()
+}
+
+pub fn adapter_is_mtime_based(adapter: &str) -> bool {
+    matches!(adapter.to_ascii_lowercase().as_str(), "cargo" | "rust" | "ninja" | "gn")
+}
 
 /// Sidecar metadata stored inside content-addressed cache trees so relocation adapters
 /// know where the cache originated without mutating the SQLite schema.
@@ -82,6 +170,10 @@ pub struct SweepReport {
 /// Build-system-specific relocation and maintenance contract (ADR-0006).
 pub trait CacheAdapter: Send + Sync {
     fn name(&self) -> &'static str;
+
+    /// Some adapters verify dependencies in the destination checkout after mount.
+    fn needs_workspace(&self) -> bool { false }
+    fn capture_inputs(&self, _root: &Path, _meta: &mut CacheOriginMeta) -> Result<()> { Ok(()) }
 
     /// Validate and (where needed) relocate build metadata in `ctx.cache_dir`.
     /// Returning `Err` signals `CacheManager` to fall back cleanly to a cold cache directory.
@@ -918,6 +1010,15 @@ impl NodeAdapter {
 impl CacheAdapter for NodeAdapter {
     fn name(&self) -> &'static str {
         "npm"
+    }
+
+    fn needs_workspace(&self) -> bool { true }
+
+    fn capture_inputs(&self, root: &Path, meta: &mut CacheOriginMeta) -> Result<()> {
+        if meta.lockfile_hash.is_none() {
+            meta.lockfile_hash = Self::compute_lockfile_hash(root)?;
+        }
+        Ok(())
     }
 
     fn relocate(&self, ctx: &RelocateContext) -> Result<RelocateReport> {

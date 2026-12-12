@@ -218,6 +218,10 @@ mod imp {
             mode: LeaseMode,
             inherited_ticket: Option<&str>,
         ) -> Result<Self> {
+            Self::acquire_for(home, mode, inherited_ticket, None)
+        }
+
+        pub fn acquire_for(home: &Path, mode: LeaseMode, inherited_ticket: Option<&str>, job: Option<&crate::Job>) -> Result<Self> {
             let lease_dir = home.join("leases");
             let mutex_path = lease_dir.join("mutex.lock");
             if matches!(mode, LeaseMode::Disabled) {
@@ -290,6 +294,7 @@ mod imp {
 
             // 3. Strictly FIFO promotion loop.
             loop {
+                if let Some(job) = job { job.check()?; }
                 let promoted = {
                     let _mtx = FlockGuard::lock_exclusive(&mutex_path)?;
                     let (active, waiting, _) = reap_dead_tickets(&lease_dir)?;
@@ -349,6 +354,10 @@ mod imp {
             }
         }
 
+        pub(crate) fn capacity(&self) -> Option<usize> {
+            read_slots_from_file(&self.lease_dir.join(self.ticket_id()?))
+        }
+
         /// Active ticket name to propagate via `LAYR_LEASE_TICKET` into child commands.
         pub fn ticket_id(&self) -> Option<&str> {
             self.ticket_name.as_deref()
@@ -377,6 +386,10 @@ mod imp {
     pub struct MachineLease;
 
     impl MachineLease {
+        pub(crate) fn capacity(&self) -> Option<usize> { None }
+        pub fn acquire_for(home: &Path, mode: LeaseMode, inherited: Option<&str>, _: Option<&crate::Job>) -> Result<Self> {
+            Self::acquire_with_inherited(home, mode, inherited)
+        }
         pub fn acquire(_home: &Path, mode: LeaseMode) -> Result<Self> {
             Self::acquire_with_inherited(_home, mode, None)
         }

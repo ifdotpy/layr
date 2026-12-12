@@ -8,7 +8,7 @@ use crate::host_vfs::{
 use anyhow::{anyhow, bail, Result};
 use layr_core::git_remotes::{origin_setting_ok, GIT_ORIGIN_KEY};
 use layr_core::{
-    now_unix, short_oid, unified_diff, CommitOptions, FileChangeKind, Repo,
+    now_unix, short_oid, CommitOptions, FileChangeKind, Repo,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -273,233 +273,89 @@ pub fn cmd_status(ctx: &CliCtx, paths: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-fn matches_path_filters(path: &str, filters: &[String]) -> bool {
-    if filters.is_empty() {
-        return true;
-    }
-    filters.iter().any(|f| {
-        path == f || path.starts_with(&format!("{f}/"))
-    })
-}
-
-pub fn query_diff(
-    ctx: &CliCtx,
-    rev1: Option<&str>,
-    rev2: Option<&str>,
-    layer: Option<&str>,
-    raw_paths: &[String],
-) -> Result<String> {
-    let repo = ctx.open_repo()?;
-    let line = ctx.active_line();
-    let mut norm_paths = Vec::new();
-    for raw in raw_paths {
-        if let Some(p) = resolve_cli_repo_path(ctx, &repo, &line, raw)? {
-            norm_paths.push(p);
-        }
-    }
-    let lname = layer.unwrap_or("main");
-    // Support Git-style `layr diff A..B` range syntax when `rev2` is omitted.
-    let (rev1, rev2) = match (rev1, rev2) {
-        (Some(r1), None) if r1.contains("..") && !r1.contains('/') => {
-            if let Some((a, b)) = r1.split_once("..") {
-                if !a.is_empty() && !b.is_empty() {
-                    (Some(a), Some(b))
-                } else {
-                    (Some(r1), None)
-                }
-            } else {
-                (Some(r1), None)
-            }
-        }
-        pair => pair,
-    };
-    // Git-like ergonomics: if positional args (`rev1`/`rev2`) don't resolve as revisions and look
-    // like workspace paths when no `-- <paths>` were passed, treat them as working-tree path filters.
-    if norm_paths.is_empty() && rev1.is_some() {
-        let mut r1_is_rev = rev1
-            .is_some_and(|r| repo.resolve_exact_rev(Some(&line), lname, r).is_ok());
-        if !r1_is_rev {
-            let mut path_args: Vec<&str> = Vec::new();
-            if let Some(r1) = rev1 {
-                path_args.push(r1);
-            }
-            if let Some(r2) = rev2 {
-                path_args.push(r2);
-            }
-            let all_look_like_paths = path_args
-                .iter()
-                .all(|p| p.contains('/') || p.contains('.') || resolve_cli_repo_path(ctx, &repo, &line, p).is_ok_and(|opt| opt.is_some()));
-            if all_look_like_paths {
-                for raw in path_args {
-                    if let Some(p) = resolve_cli_repo_path(ctx, &repo, &line, raw)? {
-                        norm_paths.push(p);
-                    }
-                }
-                return repo.diff_paths(&line, layer, &norm_paths);
-            }
-            r1_is_rev = false;
-        }
-        let _ = r1_is_rev;
-    }
-    if let (Some(r1), Some(r2)) = (rev1, rev2) {
-        let o1 = repo.resolve_exact_rev(Some(&line), lname, r1)?;
-        let o2 = repo.resolve_exact_rev(Some(&line), lname, r2)?;
-        if let Some(changed) = repo.changed_paths_between(&o1, &o2)? {
-            let mut out = String::new();
-            for p in changed {
-                if !matches_path_filters(&p, &norm_paths) {
-                    continue;
-                }
-                let a = repo
-                    .read_file_at(&o1, &p)
-                    .map(|f| f.bytes)
-                    .unwrap_or_default();
-                let b = repo
-                    .read_file_at(&o2, &p)
-                    .map(|f| f.bytes)
-                    .unwrap_or_default();
-                if a != b {
-                    out.push_str(&unified_diff(&p, &a, &b));
-                }
-            }
-            return Ok(out);
-        }
-        let c1 = repo.get_commit(&o1)?.ok_or_else(|| anyhow!("commit {o1} not found"))?;
-        let c2 = repo.get_commit(&o2)?.ok_or_else(|| anyhow!("commit {o2} not found"))?;
-        let f1 = repo.read_commit_files(&c1)?;
-        let f2 = repo.read_commit_files(&c2)?;
-        let mut all_paths = std::collections::BTreeSet::new();
-        for k in f1.keys().chain(f2.keys()) {
-            if matches_path_filters(k, &norm_paths) {
-                all_paths.insert(k.clone());
-            }
-        }
-        let mut out = String::new();
-        for p in all_paths {
-            let a = f1.get(&p).map(|f| f.bytes.as_slice()).unwrap_or(&[]);
-            let b = f2.get(&p).map(|f| f.bytes.as_slice()).unwrap_or(&[]);
-            if a != b {
-                out.push_str(&unified_diff(&p, a, b));
-            }
-        }
-        return Ok(out);
-    }
-    repo.diff_paths(&line, layer, &norm_paths)
-}
-
-fn parse_hunk_counts(header: &str) -> Option<(usize, usize)> {
-    // Parse `@@ -a[,old_cnt] +c[,new_cnt] @@...`
-    let inner = header.strip_prefix("@@ -")?;
-    let (body, _) = inner.split_once(" @@")?;
-    let (old_s, new_s) = body.split_once(" +")?;
-    let parse_cnt = |s: &str| -> Option<usize> {
-        match s.split_once(',') {
-            Some((_, c)) => c.parse::<usize>().ok(),
-            None => Some(1),
-        }
-    };
-    Some((parse_cnt(old_s)?, parse_cnt(new_s)?))
-}
-
-fn summarize_unified_diff_stat(diff: &str) -> (usize, String) {
-    let mut files: Vec<(String, Option<(usize, usize)>)> = Vec::new();
-    let mut cur_path: Option<String> = None;
-    let mut cur_add = 0usize;
-    let mut cur_del = 0usize;
-    let mut pending_old_header = false;
-    let mut rem_old = 0usize;
-    let mut rem_new = 0usize;
-    for line in diff.lines() {
-        if rem_old > 0 || rem_new > 0 {
-            if line.starts_with('+') {
-                cur_add += 1;
-                rem_new = rem_new.saturating_sub(1);
-            } else if line.starts_with('-') {
-                cur_del += 1;
-                rem_old = rem_old.saturating_sub(1);
-            } else if line.starts_with(' ') || line.is_empty() {
-                rem_old = rem_old.saturating_sub(1);
-                rem_new = rem_new.saturating_sub(1);
-            } else if line.starts_with("\\ No newline") {
-                // Diff trailer inside hunk; does not consume old/new line counts.
-            } else {
-                rem_old = 0;
-                rem_new = 0;
-            }
-            continue;
-        }
-        if pending_old_header {
-            pending_old_header = false;
-            if let Some(rest) = line.strip_prefix("+++ b/") {
-                if let Some(p) = cur_path.take() {
-                    files.push((p, Some((cur_add, cur_del))));
-                }
-                cur_path = Some(rest.to_string());
-                cur_add = 0;
-                cur_del = 0;
-                continue;
-            }
-        }
-        if line.starts_with("--- a/") {
-            pending_old_header = true;
-        } else if let Some((o, n)) = parse_hunk_counts(line) {
-            rem_old = o;
-            rem_new = n;
-        } else if let Some(rest) = line.strip_prefix("Binary files a/") {
-            if let Some(p) = cur_path.take() {
-                files.push((p, Some((cur_add, cur_del))));
-            }
-            if let Some((path, _)) = rest.split_once(" and b/") {
-                files.push((path.to_string(), None));
-            }
-        }
-    }
-    if let Some(p) = cur_path {
-        files.push((p, Some((cur_add, cur_del))));
-    }
-    let mut stat = String::new();
-    for (p, counts) in &files {
-        match counts {
-            Some((a, d)) => stat.push_str(&format!("{p} | +{a} -{d}\n")),
-            None => stat.push_str(&format!("{p} | Bin\n")),
-        }
-    }
-    (files.len(), stat)
-}
-
-pub fn cmd_diff(
-    ctx: &CliCtx,
+#[derive(clap::Args, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct DiffArgs {
     rev1: Option<String>,
     rev2: Option<String>,
+    #[arg(long)]
     layer: Option<String>,
-    paths: Vec<String>,
-    stat_only: bool,
+    /// Filter by file or folder prefix
+    #[arg(long, alias = "dir")]
+    path: Option<String>,
+    /// Show file stat summary only
+    #[arg(long)]
+    stat: bool,
+    /// Disable auto-summary on large diffs
+    #[arg(long)]
     full: bool,
-) -> Result<()> {
-    let d = query_diff(ctx, rev1.as_deref(), rev2.as_deref(), layer.as_deref(), &paths)?;
-    let (file_count, stat) = summarize_unified_diff_stat(&d);
-    let auto_truncated = !full && !stat_only && paths.is_empty() && (file_count > 20 || d.len() > 16_384);
-    let body = if stat_only || auto_truncated {
-        stat.clone()
-    } else {
-        d.clone()
-    };
-    if ctx.json {
-        return ctx.emit_json(&serde_json::json!({
-            "rev1": rev1,
-            "rev2": rev2,
-            "layer": layer,
-            "paths": paths,
-            "files": file_count,
-            "truncated": auto_truncated,
-            "diff": body,
-        }));
+    /// List numbered hunk ranges and their shared input ID
+    #[arg(long)]
+    compact: bool,
+    /// Read one ID.N from --compact with the same revisions and paths
+    #[arg(long)]
+    hunk: Option<String>,
+    /// Optional path filters after `--`
+    #[arg(last = true)]
+    paths: Vec<String>,
+}
+
+impl DiffArgs {
+    pub fn render(mut self, ctx: &CliCtx, mcp: bool) -> Result<String> {
+        if [self.compact, self.full, self.stat, self.hunk.is_some()].into_iter().filter(|x| *x).count() > 1 {
+            bail!("choose one of compact, full, stat or hunk");
+        }
+        let repo = ctx.open_repo()?;
+        let line = ctx.active_line();
+        let layer = self.layer.as_deref().filter(|s| !s.is_empty());
+        let lname = layer.unwrap_or("main");
+        let (r1, r2) = (self.rev1.as_deref().filter(|s| !s.is_empty()), self.rev2.as_deref().filter(|s| !s.is_empty()));
+        if let Some(path) = self.path.filter(|s| !s.is_empty()) { self.paths.insert(0, path); }
+        let pair = match (r1, r2) {
+            (Some(a), None) if a.contains("..") && !a.contains('/') => a.split_once("..")
+                .map(|(x, y)| (if x.is_empty() { "@" } else { x }, if y.is_empty() { "@" } else { y })),
+            (Some(a), b) if self.paths.is_empty() && repo.resolve_single_rev(Some(&line), lname, a)?.is_none() => {
+                if !ctx.cwd.join(a).try_exists()? && !a.contains('/') && !a.contains('.') {
+                    bail!("unknown revision or path '{a}'; use -- for a deleted path");
+                }
+                self.paths.extend([Some(a), b].into_iter().flatten().map(str::to_owned));
+                None
+            }
+            (Some(a), Some(b)) => Some((a, b)),
+            _ => None,
+        };
+        let mut paths = Vec::new();
+        for p in &self.paths {
+            if let Some(p) = resolve_cli_repo_path(ctx, &repo, &line, p)? { paths.push(p); }
+        }
+        let pair = pair.map(|(a, b)| -> Result<_> {
+            Ok((repo.resolve_exact_rev(Some(&line), lname, a)?, repo.resolve_exact_rev(Some(&line), lname, b)?))
+        }).transpose()?;
+        let selection = self.hunk.as_deref().map(|id| -> Result<_> {
+            let (key, n) = id.split_once('.').ok_or_else(|| anyhow!("expected a hunk ID.N from --compact"))?;
+            Ok((key, n.parse::<usize>()?))
+        }).transpose()?;
+        let mut diff = layr_core::conflict::Diff::new(self.compact || self.stat, selection.map(|(_, n)| n));
+        repo.collect_diff(&line, layer, &paths, pair.as_ref().map(|(a, b)| (a.as_str(), b.as_str())), &mut diff)?;
+        if let Some((id, _)) = selection && (id != diff.id() || diff.patch.is_empty()) {
+            bail!("stale or unknown hunk, refresh with --compact");
+        }
+        let bytes = diff.patch.len();
+        let truncated = !mcp && !self.full && !self.stat && !self.compact && selection.is_none()
+            && self.paths.is_empty() && (diff.files > 20 || bytes > 16_384);
+        let mut body = if self.compact && diff.files > 0 {
+            format!("hunk {}.N\n{}", diff.id(), diff.ranges)
+        } else if self.stat || truncated { diff.stat } else { diff.patch };
+        if !mcp && ctx.json {
+            body = format!("{}\n", serde_json::json!({
+                "rev1": self.rev1, "rev2": self.rev2, "layer": self.layer, "paths": self.paths,
+                "files": diff.files, "truncated": truncated, "diff": body,
+            }));
+        } else if !mcp && truncated {
+            body.push_str(&format!("... (diff auto-summarized: {} files, {bytes} bytes; pass a path, --compact or --full)\n", diff.files));
+        }
+        Ok(body)
     }
-    print!("{body}");
-    if auto_truncated {
-        println!("... (diff auto-summarized: {file_count} files, {} bytes; pass a path or --full)", d.len());
-    }
-    Ok(())
 }
 
 /// Shared snapshot + live LayrFS (FUSE3) base-switch helper used by CLI & MCP.
@@ -1001,7 +857,7 @@ pub fn query_why(
     explicit_layer: Option<&str>,
     range: Option<(usize, usize)>,
 ) -> Result<layr_api::WhyReport> {
-    let repo = ctx.open_repo()?;
+    let repo = Repo::open(&ctx.home, &ctx.require_project()?)?;
     let line = ctx.active_line();
     let norm = resolve_cli_repo_path(ctx, &repo, &line, path)?
         .ok_or_else(|| anyhow!("path '{path}' refers to the workspace root, not a file"))?;
@@ -1009,7 +865,8 @@ pub fn query_why(
     let oid = repo.resolve_exact_rev(Some(&line), &layer, rev)?;
     let mut rep = layr_collab::explain_why(&repo, &oid, &norm, range)?;
     // Embed active sibling edits/unlanded/queued status so pre-edit context takes 1 call.
-    match query_who_else(ctx, &norm) {
+    let live = host_try_who_else(&ctx.home, &repo.project, &norm);
+    match repo.who_else(&line, &norm, live.as_ref()) {
         Ok(who) => {
             rep.siblings = who.matches;
             rep.uncovered_siblings = who.uncovered_lines;
@@ -1041,7 +898,7 @@ pub fn cmd_why(
         .range
         .map(|r| format!(" L{}-{}", r.start_line, r.end_line))
         .unwrap_or_default();
-    println!("{} @ {} [{}]{}", rep.path, short_oid(&rep.oid), rep.layer, range_hdr);
+    println!("{} @ {} [{}]{} (first parent)", rep.path, short_oid(&rep.oid), rep.layer, range_hdr);
     if rep.origins.is_empty() {
         println!("  (empty file — no lines attributed)");
     }
@@ -1062,9 +919,10 @@ pub fn cmd_why(
             continue;
         }
         println!(
-            "  {}  {} ({}) — {}",
+            "  {}  {}{} ({}) — {}",
             spans_str.join(","),
             short_oid(&origin.oid),
+            if origin.merge { " [merge]" } else { "" },
             origin.author,
             origin.subject
         );
@@ -1156,12 +1014,14 @@ pub fn cmd_why(
 
 #[derive(Default)]
 pub struct LandExtra {
+    pub preview: bool,
     pub message: Option<String>,
     pub rebase: bool,
     pub close: bool,
 }
 
 pub(crate) enum LandOutcome {
+    Preview(serde_json::Value, bool),
     Queued(layr_collab::ChangeRecord),
     Merged {
         result: layr_core::MergeResult,
@@ -1179,6 +1039,9 @@ pub(crate) fn execute_land(
     expect: Option<String>,
     extra: LandExtra,
 ) -> Result<LandOutcome> {
+    if extra.preview && (queue || title.is_some() || extra.rebase || extra.close || extra.message.is_some()) {
+        bail!("preview cannot queue, snapshot, rebase or close a line");
+    }
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
     let merge_dest_line = if queue {
@@ -1271,23 +1134,13 @@ pub(crate) fn execute_land(
         return Ok(LandOutcome::Queued(ch));
     }
 
-    let rebase_source_line: Option<String> = if extra.rebase {
-        if let Some(ref r) = rev {
-            if r == &merge_dest_line {
-                None
-            } else if repo.get_line(r)?.is_some() {
-                Some(r.clone())
-            } else {
-                bail!("--rebase requires source '{r}' to be an existing line");
-            }
-        } else if merge_dest_line != line {
-            Some(line.clone())
-        } else {
-            None
+    let source = rev.as_deref().unwrap_or(&line);
+    let rebase_source_line = if extra.rebase && source != merge_dest_line {
+        if repo.get_line(source)?.is_none() {
+            bail!("--rebase requires source '{source}' to be an existing line");
         }
-    } else {
-        None
-    };
+        Some(source)
+    } else { None };
 
     let max_attempts = if rebase_source_line.is_some() && expect.is_none() {
         3
@@ -1312,56 +1165,71 @@ pub(crate) fn execute_land(
             }
         }
         let merge_src_rev = repo.resolve_exact_rev(Some(&line), "main", rev_expr)?;
+        if extra.preview {
+            let from = match rev_expr {
+                "@" | "HEAD" | "head" => &line,
+                name => name.strip_prefix("refs/heads/").unwrap_or(name),
+            };
+            if let Some(src) = repo.get_line(from)? {
+                if src.name == merge_dest_line { bail!("cannot preview a line against itself"); }
+                if src.mount_kind == "lazy" || src.layer_heads.get("main") != Some(&merge_src_rev)
+                    || !repo.workspace_changes_unlocked(&src)?.is_empty()
+                { bail!("preview requires a clean source line '{from}' at {merge_src_rev}"); }
+            }
+        }
         landed_src_oid = merge_src_rev.clone();
         let prep = repo.prepare_merge_candidate_with_expect(
             &merge_dest_line,
             &merge_src_rev,
             expect.as_deref(),
         )?;
-        if merge_dest_line != line && prep.has_conflicts {
-            let detail = if prep.conflicted_paths.is_empty() {
-                "candidate commit still contains unresolved conflict markers".to_string()
-            } else {
-                format!("conflicts in: {}", prep.conflicted_paths.join(", "))
-            };
-            bail!(
-                "cannot land into '{merge_dest_line}' cleanly — {detail}. '{merge_dest_line}' left untouched; run `layr git rebase {merge_dest_line}` in '{line}' to resolve, then `layr land`."
-            );
+        let protection = prep.target_ref.as_deref().map(|r| repo.get_protection(r)).transpose()?.flatten();
+        if !extra.preview && prep.has_conflicts && (merge_dest_line != line || protection.is_some()) {
+            let detail = if prep.conflicted_paths.is_empty() { "unresolved conflict markers".into() }
+                else { format!("conflicts in: {}", prep.conflicted_paths.join(", ")) };
+            bail!("cannot land into '{merge_dest_line}' cleanly — {detail}. '{merge_dest_line}' left untouched. Resolve in '{line}' before landing.");
         }
-        if let Some(ref ref_name) = prep.target_ref {
-            if let Some(prot) = repo.get_protection(ref_name)? {
-                if prep.has_conflicts {
-                    bail!(
-                        "ref '{ref_name}' is protected and refuses merge {} with unresolved conflicts in: {}",
-                        short_oid(&prep.candidate_oid),
-                        prep.conflicted_paths.join(", ")
-                    );
-                }
-                let missing_checks = repo.missing_required_checks(ref_name, &prep.candidate_oid)?;
-                for req_check in missing_checks {
-                    let res = layr_run::run_workspace(
-                        &repo,
-                        layr_run::RunSpec {
-                            rev: prep.candidate_oid.clone(),
-                            line_context: Some(line.clone()),
-                            trusted_config_ref: Some(ref_name.clone()),
-                            check_name: Some(req_check.clone()),
-                            save_caches: true,
-                            ..Default::default()
-                        },
-                    )?;
-                    if res.exit_code != 0 {
-                        bail!(
-                            "protected ref '{ref_name}': required check '{req_check}' failed (exit {}) on {}; ref unchanged",
-                            res.exit_code,
-                            short_oid(&prep.candidate_oid)
-                        );
-                    }
-                }
-                if prot.require_approval {
-                    // `ensure_ref_admits_commit` inside `finish_prepared_merge` verifies approval attachment.
+        let mut checks = BTreeMap::new();
+        let mut failed = prep.has_conflicts;
+        if !prep.has_conflicts && let Some(prot) = &protection {
+            let names = if extra.preview {
+                if prep.base_ref_oid.as_ref() != Some(&prep.base_oid) { bail!("target ref differs from target line"); }
+                prot.checks.clone()
+            } else {
+                repo.missing_required_checks(&prot.ref_name, &prep.candidate_oid)?
+            };
+            for name in names {
+                let job = extra.preview.then(|| layr_run::Job::new(&repo, None)).transpose()?.map(std::sync::Arc::new);
+                let res = layr_run::run_workspace(&repo, layr_run::RunSpec {
+                    job: job.clone(),
+                    rev: prep.candidate_oid.clone(), line_context: Some(line.clone()),
+                    preview: extra.preview.then(|| prep.base_oid.clone()),
+                    trusted_config_ref: Some(prot.ref_name.clone()),
+                    check_name: Some(name.clone()), save_caches: !extra.preview,
+                    ..Default::default()
+                })?;
+                if let Some(job) = job {
+                    if res.commit_oid != prep.candidate_oid { bail!("candidate changed during preview"); }
+                    failed |= res.exit_code != 0;
+                    let report = crate::jobs::finish(&repo, &job, Ok((res, None)))?;
+                    checks.insert(name, serde_json::json!({"exit_code":report["exit_code"],"log_ref":report["log_ref"],"run_id":job.id}));
+                } else if res.exit_code != 0 {
+                    bail!("protected ref '{}': required check '{name}' failed (exit {}) on {}; ref unchanged",
+                        prot.ref_name, res.exit_code, short_oid(&prep.candidate_oid));
                 }
             }
+        }
+        if extra.preview {
+            let status = if prep.has_conflicts { "conflict" } else if failed { "failed" }
+                else if checks.is_empty() { "unchecked" } else { "passed" };
+            let candidate = repo.get_commit(&prep.candidate_oid)?.ok_or_else(|| anyhow!("preview candidate missing"))?;
+            let apply = (!failed).then_some(["land", &merge_src_rev, "--target", &merge_dest_line, "--expect", &prep.base_oid]);
+            return Ok(LandOutcome::Preview(serde_json::json!({
+                "status": status, "source_oid": merge_src_rev, "target_oid": prep.base_oid, "candidate_oid": prep.candidate_oid,
+                "tree": candidate.tree_id, "target": merge_dest_line,
+                "conflicts": prep.conflicted_paths, "checks": checks, "apply": apply,
+                "requires_approval": protection.is_some_and(|p| p.require_approval)
+            }), failed));
         }
         match repo.finish_prepared_merge(prep) {
             Ok(res) => {
@@ -1380,23 +1248,10 @@ pub(crate) fn execute_land(
         }
     }
     let res = final_res.expect("land attempt produced result");
-    let close_target: Option<String> = if extra.close && !res.has_conflicts {
-        if let Some(ref r) = rev {
-            if r != &merge_dest_line && r != "main" && repo.get_line(r)?.is_some() {
-                Some(r.clone())
-            } else if merge_dest_line != line && line != "main" {
-                Some(line.clone())
-            } else {
-                None
-            }
-        } else if merge_dest_line != line && line != "main" {
-            Some(line.clone())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let close_target = if !extra.close || res.has_conflicts { None }
+        else if source != merge_dest_line && source != "main" && repo.get_line(source)?.is_some() { Some(source.to_owned()) }
+        else if merge_dest_line != line && line != "main" { Some(line) }
+        else { None };
     let mut closed_line = None;
     let mut kept_open_reason = None;
     if let Some(target_to_close) = close_target {
@@ -1429,8 +1284,12 @@ pub fn cmd_merge(
     title: Option<String>,
     expect: Option<String>,
     extra: LandExtra,
-) -> Result<()> {
+) -> Result<i32> {
     match execute_land(ctx, rev, queue, target_ref, title, expect, extra)? {
+        LandOutcome::Preview(report, failed) => {
+            ctx.emit_json(&report)?;
+            return Ok(i32::from(failed));
+        }
         LandOutcome::Queued(ch) => {
             if ctx.json {
                 ctx.emit_json(&ch)?;
@@ -1460,7 +1319,7 @@ pub fn cmd_merge(
         } => {
             if ctx.json {
                 ctx.emit_json(&res)?;
-                return Ok(());
+                return Ok(0);
             }
             if res.has_conflicts {
                 println!(
@@ -1477,7 +1336,7 @@ pub fn cmd_merge(
             }
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 pub fn cmd_rebase(ctx: &CliCtx, onto: String) -> Result<()> {
@@ -1575,26 +1434,86 @@ pub fn cmd_revert(ctx: &CliCtx, rev: String) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn undo_with_fuse_sync(ctx: &CliCtx, repo: &Repo, expected_op_id: Option<&str>) -> Result<layr_core::OpLogEntry> {
-    let pre_fuse: BTreeMap<String, BTreeMap<String, String>> = repo.list_lines().unwrap_or_default().into_iter()
-        .filter(|l| l.mount_kind == "fuse").map(|l| (l.name, l.layer_heads)).collect();
+// Only public paths may be included in signed notes sent to peers.
+fn line_rejection(repo: &Repo, line: &str) -> Result<(Option<String>, Vec<String>)> {
+    let changes = repo.workspace_changes(line); // Repairs pending workspace updates before reading HEAD.
+    let head = main_head(repo, line)?;
+    let Ok(mut changes) = changes else { return Ok((head, Vec::new())) };
+    let mut paths = head.as_deref().map(|h| repo.unlanded_paths_against_ref("refs/heads/main", h)).unwrap_or_default();
+    paths.extend(changes.remove("main").into_iter().flatten().map(|e| e.path));
+    Ok((head, paths))
+}
+
+fn main_head(repo: &Repo, line: &str) -> Result<Option<String>> {
+    Ok(repo.get_line(line)?.and_then(|mut l| l.layer_heads.remove("main")))
+}
+
+fn record_rejection(repo: &Repo, head: Option<&str>, reason: &str, paths: Vec<String>) -> Result<()> {
+    let (kind, id) = match head {
+        Some(oid) if !oid.is_empty() => ("commit", oid),
+        _ => ("ref", "refs/heads/main"),
+    };
+    layr_collab::add_note(repo, kind, id, "rejected", reason, &paths)?;
+    Ok(())
+}
+
+/// Close and MCP checkpoint rollback annotate only discarded files. Empty paths
+/// would attach a note to every file on a shared base commit.
+pub(crate) fn discard<T>(
+    repo: &Repo, line: &str, reason: Option<&str>, action: impl FnOnce() -> Result<T>,
+) -> Result<(T, Option<anyhow::Error>)> {
+    let Some(reason) = reason.filter(|s| !s.trim().is_empty()) else { return Ok((action()?, None)); };
+    let (head, paths) = line_rejection(repo, line)?;
+    let result = action()?;
+    // A note failure must never prompt a retry of the successful action.
+    let warning = if paths.is_empty() { None } else { record_rejection(repo, head.as_deref(), reason, paths).err() };
+    Ok((result, warning))
+}
+
+pub(crate) fn undo_with_fuse_sync(
+    ctx: &CliCtx, repo: &Repo, expected_op_id: Option<&str>, reason: Option<&str>,
+) -> Result<(layr_core::OpLogEntry, Option<anyhow::Error>)> {
+    // Use the same before/after pair for live mounts and project-wide undo attribution.
+    let reason = reason.filter(|s| !s.trim().is_empty());
+    let before: BTreeMap<_, _> = repo.list_lines().unwrap_or_default().into_iter()
+        .filter(|l| reason.is_some() || l.mount_kind == "fuse")
+        .map(|l| (l.name, (l.mount_kind, l.layer_heads))).collect();
     let op = repo.undo_expected(expected_op_id)?;
+    let mut moved = BTreeMap::new();
     let empty = BTreeMap::new();
     for l in repo.list_lines().unwrap_or_default() {
-        if l.mount_kind == "fuse" && pre_fuse.get(&l.name) != Some(&l.layer_heads) {
-            let prev = pre_fuse.get(&l.name).unwrap_or(&empty);
+        let prior = before.get(&l.name);
+        if reason.is_some() && let Some((_, heads)) = prior
+            && let (Some(old), Some(new)) = (heads.get("main"), l.layer_heads.get("main"))
+            && old != new
+        {
+            moved.insert(l.name.clone(), (old, new.clone()));
+        }
+        let prev_fuse = prior.filter(|(kind, _)| kind == "fuse").map(|(_, heads)| heads);
+        if l.mount_kind == "fuse" && prev_fuse != Some(&l.layer_heads) {
+            let prev = prev_fuse.unwrap_or(&empty);
             let mut clear = repo.committed_changed_paths(prev, &l.layer_heads, &[]);
             clear.extend(repo.committed_changed_paths(&l.layer_heads, prev, &[]));
             clear.sort(); clear.dedup();
             let _ = host_try_switch_base(&ctx.home, &repo.project, &l.name, now_unix(), l.layer_heads, false, clear);
         }
     }
-    Ok(op)
+    let warning = reason.and_then(|reason| {
+        let head = moved.values().next().map(|(_, oid)| oid.clone())
+            .or_else(|| main_head(repo, &ctx.active_line()).ok().flatten());
+        let mut paths = Vec::new();
+        for (old, new) in moved.values() {
+            if let Ok(Some(diff)) = repo.changed_paths_between(new, old) { paths.extend(diff); }
+        }
+        record_rejection(repo, head.as_deref(), reason, paths).err()
+    });
+    Ok((op, warning))
 }
 
-pub fn cmd_undo(ctx: &CliCtx, expected_op_id: Option<String>) -> Result<()> {
+pub fn cmd_undo(ctx: &CliCtx, expected_op_id: Option<String>, reason: Option<&str>) -> Result<()> {
     let repo = ctx.open_repo()?;
-    let op = undo_with_fuse_sync(ctx, &repo, expected_op_id.as_deref())?;
+    let (op, warning) = undo_with_fuse_sync(ctx, &repo, expected_op_id.as_deref(), reason)?;
+    if let Some(e) = warning { eprintln!("warning: undo succeeded, but failed to record --reason note: {e}"); }
     if ctx.json {
         return ctx.emit_json(&op);
     }
@@ -1769,9 +1688,10 @@ pub(crate) fn close_line_checked(ctx: &CliCtx, repo: &Repo, name: &str, force: b
     Ok(())
 }
 
-pub fn cmd_line_delete(ctx: &CliCtx, name: String, force: bool) -> Result<()> {
+pub fn cmd_line_delete(ctx: &CliCtx, name: String, force: bool, reason: Option<&str>) -> Result<()> {
     let repo = ctx.open_repo()?;
-    close_line_checked(ctx, &repo, &name, force)?;
+    let (_, warning) = discard(&repo, &name, reason, || close_line_checked(ctx, &repo, &name, force))?;
+    if let Some(e) = warning { eprintln!("warning: line closed, but failed to record --reason note: {e}"); }
     if ctx.json { return ctx.emit_json(&serde_json::json!({ "closed": name, "force": force })); }
     println!("Deleted line '{name}'");
     Ok(())
@@ -1983,8 +1903,7 @@ pub fn cmd_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> Result<()> 
     Ok(())
 }
 
-pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, epoch: Option<u32>) -> Result<serde_json::Value> {
-    let repo = ctx.open_repo()?;
+pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Option<u32>) -> Result<serde_json::Value> {
     let line_name = ctx.active_line();
     let line_pre = repo.get_line(&line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
     let ckpt_root = repo.project_dir.join("checkpoints").join(line_pre.storage_key());
@@ -2005,7 +1924,7 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, epoch: Option<u32>) -> R
                 }
             }
         }
-        set_line_active_epoch(&repo, &line_name, target)?;
+        set_line_active_epoch(repo, &line_name, target)?;
         return Ok(serde_json::json!({ "line": line_name, "epoch": target, "vfs": "fuse" }));
     }
     repo.repair_pending_workspace_unlocked(&line_name)?;
@@ -2064,12 +1983,24 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, epoch: Option<u32>) -> R
         prune_empty_ancestors(&root, &p);
     }
     copy_overlay_dir(&src_dir, &root, is_new_fmt)?;
-    set_line_active_epoch(&repo, &line_name, u64::from(target))?;
+    set_line_active_epoch(repo, &line_name, u64::from(target))?;
     Ok(serde_json::json!({ "line": line_name, "epoch": target }))
 }
 
-pub fn cmd_checkpoint_rollback(ctx: &CliCtx, epoch: Option<u32>) -> Result<()> {
-    let val = execute_checkpoint_rollback(ctx, epoch)?;
+pub fn cmd_checkpoint_rollback(ctx: &CliCtx, epoch: Option<u32>, reason: Option<&str>) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let line = ctx.active_line();
+    let reason = reason.filter(|s| !s.trim().is_empty());
+    // CLI rollback includes both discarded and restored public paths.
+    let mut paths = reason.and_then(|_| line_rejection(&repo, &line).ok()).unwrap_or_default().1;
+    let val = execute_checkpoint_rollback(ctx, &repo, epoch)?;
+    if let Some(reason) = reason {
+        let note = line_rejection(&repo, &line).and_then(|(head, restored)| {
+            paths.extend(restored);
+            record_rejection(&repo, head.as_deref(), reason, paths)
+        });
+        if let Err(e) = note { eprintln!("warning: undo succeeded, but failed to record --reason note: {e}"); }
+    }
     if ctx.json { return ctx.emit_json(&val); }
     let (line_name, target) = (val["line"].as_str().unwrap_or(""), &val["epoch"]);
     let kind = if val.get("vfs").is_some() { "live VFS line" } else { "line" };

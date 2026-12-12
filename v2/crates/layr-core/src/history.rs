@@ -400,18 +400,18 @@ impl Repo {
             "SELECT layer, json_extract(parents_json, '$[0]'), tree_id, author FROM commits WHERE oid = ?1"
         )?;
         let mut load = |id: &str, parent_layer: Option<&str>| -> Result<Step> {
-            let mut query = || stmt.query_row([id], |r| Ok(Step {
+            let indexed = stmt.query_row([id], |r| Ok(Step {
                 oid: id.to_owned(), layer: r.get(0)?, parent: r.get(1)?, tree_id: r.get(2)?, author: r.get(3)?,
-            })).optional();
-            if let Some(c) = query()? { return Ok(c); }
-            // Older indexes skipped some valid Git commits. Only repair an actual parent edge
-            // from this project, never a caller-supplied OID from the shared object pool.
-            if let Some(layer) = parent_layer.filter(|layer| self.layer_uses_git_objects(layer)) {
-                self.index_git_commits_for_layer(layer, &[GitOid::from_hex(id)?])?;
-                conn.execute_batch("END; BEGIN")?; // Include the repaired parent in our read view.
-                if let Some(c) = query()? { return Ok(c); }
-            }
-            bail!("commit {id} is not in the local index")
+            })).optional()?;
+            if let Some(c) = indexed { return Ok(c); }
+            // Only follow a parent of the selected history. A caller-supplied start
+            // must belong to this project, even when the shared pool contains its OID.
+            let Some(layer) = parent_layer.filter(|l| self.layer_uses_git_objects(l)) else {
+                bail!("commit {id} is not in the local index");
+            };
+            let c = self.pool.get_git_commit(&GitOid::from_hex(id)?)?;
+            Ok(Step { oid: id.into(), layer: layer.into(), tree_id: c.tree.to_hex(),
+                parent: c.parents.first().map(GitOid::to_hex), author: format!("{} <{}>", c.author_name, c.author_email) })
         };
         let mut current = load(oid, None)?;
         let layer = current.layer.clone();
@@ -745,16 +745,16 @@ impl Repo {
         tree_b: Option<GitOid>,
         out: &mut Vec<String>,
     ) -> Result<()> {
-        self.diff_git_tree_entries(prefix.as_bytes(), tree_a, tree_b, &mut |path, _| {
+        self.diff_git_tree_entries(prefix.as_bytes(), tree_a, tree_b, &mut |path, _, _| {
             out.push(String::from_utf8(path)?);
             Ok(())
         })
     }
 
-    /// Visit each changed leaf with its new blob and mode, or None for a deletion.
+    /// Visit each changed leaf with both sides, including file/directory transitions.
     pub(crate) fn diff_git_tree_entries(
         &self, prefix: &[u8], tree_a: Option<GitOid>, tree_b: Option<GitOid>,
-        visit: &mut impl FnMut(Vec<u8>, Option<(GitOid, u32)>) -> Result<()>,
+        visit: &mut impl FnMut(Vec<u8>, GitStep, GitStep) -> Result<()>,
     ) -> Result<()> {
         if tree_a == tree_b { return Ok(()); }
         let mut entries = BTreeMap::new();
@@ -776,13 +776,13 @@ impl Repo {
                 }
                 (Some((old, 0o040000)), new) => {
                     self.diff_git_tree_entries(&full, Some(old), None, visit)?;
-                    if new.is_some() { visit(full, new)?; }
+                    if new.is_some() { visit(full, None, new)?; }
                 }
                 (old, Some((new, 0o040000))) => {
-                    if old.is_some() { visit(full.clone(), None)?; }
+                    if old.is_some() { visit(full.clone(), old, None)?; }
                     self.diff_git_tree_entries(&full, None, Some(new), visit)?;
                 }
-                (_, new) => visit(full, new)?,
+                (old, new) => visit(full, old, new)?,
             }
         }
         Ok(())

@@ -185,7 +185,7 @@ CREATE TABLE IF NOT EXISTS stat_cache (
 );
 "#;
 
-const CURRENT_SCHEMA_VERSION: i32 = 17;
+const CURRENT_SCHEMA_VERSION: i32 = 18;
 
 impl ProjectDb {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -314,6 +314,11 @@ impl ProjectDb {
                     .any(|col| col == col_name);
                 Ok(found)
             };
+            if !has_col("run_logs", "run_id")? {
+                tx.execute_batch("ALTER TABLE run_logs ADD COLUMN run_id TEXT;
+                    ALTER TABLE run_logs ADD COLUMN report TEXT;
+                    CREATE UNIQUE INDEX run_log_ids ON run_logs(run_id);")?;
+            }
             if !has_col("layers", "remote_url")? {
                 tx.execute("ALTER TABLE layers ADD COLUMN remote_url TEXT", [])?;
             }

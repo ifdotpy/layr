@@ -1,6 +1,8 @@
 //! Unified ephemeral `Workspace::run`, `bisect`, `--on <peer>` LAN offload,
 //! and automated `drain_merge_queue` with Atomic Merge-with-Warm-Cache (ADR-0006, ADR-0007).
 
+mod job;
+pub use job::Job;
 pub mod lease;
 pub mod sandbox;
 pub use lease::{resolve_lease_mode, LeaseMode, MachineLease, LEASE_TICKET_ENV, RUN_SLOTS_ENV};
@@ -29,6 +31,10 @@ use std::time::Instant;
 
 #[derive(Clone, Debug, Default)]
 pub struct RunSpec {
+    /// Target commit that supplies local checks for a non-attesting preview.
+    pub preview: Option<String>,
+    pub job: Option<Arc<Job>>,
+    pub work: bool,
     pub rev: String,
     pub line_context: Option<String>,
     /// When set (protected ref gate or merge queue), resolve `[checks.*]` definitions strictly
@@ -46,6 +52,8 @@ pub struct RunSpec {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunResult {
+    #[serde(default)]
+    pub run: Option<layr_api::RunInfo>,
     pub commit_oid: String,
     pub exit_code: i32,
     pub stdout: String,
@@ -89,71 +97,14 @@ pub fn collect_visible_private_heads(repo: &Repo, no_private: bool) -> BTreeMap<
     heads
 }
 
-fn host_toolchain_key() -> &'static str {
-    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    KEY.get_or_init(|| PlatformKey::for_adapter("cargo").toolchain)
-        .as_str()
-}
-
-/// Compute a deterministic versioned fingerprint for a declared named check so input-based
-/// ancestor reuse only reuses attestations produced under matching command, globs, platform,
-/// host toolchain, sandbox policy (including RW/RO/deny paths), visible private-layer heads, and explicit env.
-pub fn compute_check_fingerprint(
-    check_name: &str,
-    command: &[String],
-    inputs: &[String],
-    sandbox: &SandboxPolicy,
-    private_heads: &BTreeMap<String, String>,
-    env: &BTreeMap<String, String>,
-) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"layr-check-fp-v3\0");
-    hasher.update(check_name.as_bytes());
-    hasher.update(b"\0os=");
-    hasher.update(std::env::consts::OS.as_bytes());
-    hasher.update(b"\0arch=");
-    hasher.update(std::env::consts::ARCH.as_bytes());
-    hasher.update(b"\0tc=");
-    hasher.update(host_toolchain_key().as_bytes());
-    for arg in command {
-        hasher.update(b"\0arg=");
-        hasher.update(arg.as_bytes());
-    }
-    let mut sorted_inputs = inputs.to_vec();
-    sorted_inputs.sort();
-    for pat in &sorted_inputs {
-        hasher.update(b"\0in=");
-        hasher.update(pat.as_bytes());
-    }
-    hasher.update(b"\0sb=");
-    hasher.update(if sandbox.enabled { b"1" } else { b"0" });
-    hasher.update(if sandbox.no_private { b"1" } else { b"0" });
-    hasher.update(if sandbox.no_network { b"1" } else { b"0" });
-    for p in &sandbox.extra_ro_paths {
-        hasher.update(b"\0ro=");
-        hasher.update(p.to_string_lossy().as_bytes());
-    }
-    for p in &sandbox.extra_rw_paths {
-        hasher.update(b"\0rw=");
-        hasher.update(p.to_string_lossy().as_bytes());
-    }
-    for p in &sandbox.deny_read_paths {
-        hasher.update(b"\0deny=");
-        hasher.update(p.to_string_lossy().as_bytes());
-    }
-    for (lname, head_oid) in private_heads {
-        hasher.update(b"\0priv=");
-        hasher.update(lname.as_bytes());
-        hasher.update(b"@");
-        hasher.update(head_oid.as_bytes());
-    }
-    for (k, v) in env {
-        hasher.update(b"\0env=");
-        hasher.update(k.as_bytes());
-        hasher.update(b"=");
-        hasher.update(v.as_bytes());
-    }
-    hex::encode(hasher.finalize().as_bytes())
+fn check_fingerprint(spec: &RunSpec, decl: &CheckDecl, heads: &BTreeMap<String, String>,
+                     command: impl FnMut(&str) -> Option<std::process::Command>) -> Option<String> {
+    let tools = layr_cache::adapters::check_tools(decl.tools.as_deref()?, &spec.env, command)?;
+    let mut inputs = decl.inputs.clone();
+    inputs.sort();
+    let data = serde_json::to_vec(&("layr-check-fp-v4", std::env::consts::OS, std::env::consts::ARCH,
+        &spec.check_name, &spec.command, inputs, tools, &decl.metrics, &spec.sandbox, heads, &spec.env)).ok()?;
+    Some(blake3::hash(&data).to_hex().to_string())
 }
 
 fn compile_input_globs(patterns: &[String]) -> Result<GlobSet> {
@@ -179,16 +130,10 @@ pub fn try_reuse_unchanged_check(
     check_name: &str,
     decl: &CheckDecl,
     command: &[String],
-    sandbox: &SandboxPolicy,
-    private_heads: &BTreeMap<String, String>,
-    env: &BTreeMap<String, String>,
+    expected_fp: &str,
 ) -> Result<Option<RunResult>> {
-    if decl.inputs.is_empty() {
-        return Ok(None);
-    }
+    if decl.inputs.is_empty() { return Ok(None); }
     let glob_set = compile_input_globs(&decl.inputs)?;
-    let expected_fp =
-        compute_check_fingerprint(check_name, command, &decl.inputs, sandbox, private_heads, env);
 
     // Walk first-parent chain up to 100 commits (including `commit_oid` itself for identical rerun).
     let mut cur = Some(commit_oid.to_string());
@@ -213,7 +158,7 @@ pub fn try_reuse_unchanged_check(
         // Find the LATEST verified actual execution matching this check & fingerprint.
         let latest_match = verified_exec.iter().enumerate().rev().find(|(_, att)| {
             att.payload.get("check_fingerprint").and_then(|v| v.as_str())
-                == Some(expected_fp.as_str())
+                == Some(expected_fp)
         });
         let any_failure = |min_ts: Option<(i64, usize)>| -> bool {
             verified_exec.iter().enumerate().any(|(idx, att)| {
@@ -283,6 +228,7 @@ pub fn try_reuse_unchanged_check(
                     Vec::new(),
                 )?;
                 return Ok(Some(RunResult {
+                    run: None,
                     commit_oid: commit_oid.to_string(),
                     exit_code: 0,
                     stdout: String::new(),
@@ -356,13 +302,25 @@ pub fn run_with_host(
         .resolve_single_rev(spec.line_context.as_deref(), "main", &spec.rev)?
         .ok_or_else(|| anyhow!("cannot resolve revision '{}'", spec.rev))?;
 
+    if spec.preview.is_some() {
+        if spec.work || spec.keep_workspace || spec.check_name.is_none() || !spec.command.is_empty() || host.is_some() {
+            bail!("preview requires a local declared check on a merge candidate");
+        }
+        spec.sandbox.enabled = true;
+        spec.sandbox.no_private = true;
+    }
+    if spec.work && (spec.rev != "@" || spec.on_peer.is_some() || spec.trusted_config_ref.is_some() || spec.save_caches) {
+        bail!("--work requires a local line without a revision, --on or --save-caches");
+    }
     // If `--check <name>` is passed without explicit command, load command, save_caches, peer,
     // and input globs from effective config (tracked `layr.toml` merged with project config).
     let mut declared_check: Option<CheckDecl> = None;
     let explicit_cmd_override = !spec.command.is_empty();
     if let Some(ref check_name) = spec.check_name {
         if !explicit_cmd_override {
-            let rcfg = if let Some(ref tref) = spec.trusted_config_ref {
+            let rcfg = if let Some(base) = &spec.preview {
+                repo.load_effective_config_at_commit(Some(base))?
+            } else if let Some(ref tref) = spec.trusted_config_ref {
                 repo.load_trusted_gate_config(tref)?
             } else {
                 let committed = repo
@@ -396,28 +354,8 @@ pub fn run_with_host(
         bail!("no command provided (pass -- <cmd...> or --check <name>)");
     }
 
-    let private_heads = collect_visible_private_heads(repo, spec.sandbox.no_private);
-
-    // Preflight input-based check skip BEFORE acquiring any machine lease or materializing workspace.
-    // Never skip when `--keep` or `--save-caches` / `CheckDecl.save_caches` requires fresh artifacts.
-    if let (Some(check_name), Some(decl)) = (&spec.check_name, &declared_check)
-        && !spec.keep_workspace
-        && !spec.save_caches
-        && spec.on_peer.is_none()
-        && let Some(skipped) = try_reuse_unchanged_check(
-            repo,
-            &commit_oid,
-            check_name,
-            decl,
-            &spec.command,
-            &spec.sandbox,
-            &private_heads,
-            &spec.env,
-        )?
-    {
-        return Ok(skipped);
-    }
-
+    if spec.preview.is_some() && spec.on_peer.is_some() { bail!("preview cannot run a remote check"); }
+    if (spec.work || spec.job.as_ref().is_some_and(|j| j.notify.is_some())) && spec.on_peer.is_some() { bail!("--work and --bg cannot run a remote check"); }
     if let Some(ref remote_name) = spec.on_peer {
         return run_on_remote_peer(repo, &commit_oid, remote_name, &spec);
     }
@@ -434,25 +372,70 @@ fn run_local(
     host: Option<&dyn RunHost>,
     on_failure: Option<FailureHook<'_>>,
 ) -> Result<RunResult> {
-    // Acquire host-local FIFO machine lease BEFORE snapshotting private heads, computing check
-    // fingerprint, and materializing workspace/caches (#456) so fingerprint and execution ALWAYS
-    // observe the exact same private-layer snapshot!
-    let lease = MachineLease::acquire(&repo.home, spec.lease)?;
-    let private_heads = collect_visible_private_heads(repo, spec.sandbox.no_private);
-    if let (Some(check_name), Some(decl)) = (&spec.check_name, declared_check)
-        && !spec.keep_workspace && !spec.save_caches
-        && let Some(skipped) = try_reuse_unchanged_check(repo, commit_oid, check_name, decl, &spec.command, &spec.sandbox, &private_heads, &spec.env)?
-    {
-        drop(lease);
-        return Ok(skipped);
+    let publish = !spec.work && spec.preview.is_none();
+    let line = spec.line_context.as_deref();
+    let work = spec.work.then(|| repo.capture_work_tree(line.context("--work requires a line")?, commit_oid)).transpose()?;
+    let job = spec.job.as_deref();
+    let run_id = job.map(|j| j.id.clone()).unwrap_or_else(|| format!("run-{}", uuid::Uuid::now_v7().simple()));
+    if work.as_ref().is_some_and(|w| w.dirty_paths.iter().any(|p| p == "layr.toml")) {
+        bail!("--work requires a saved layr.toml so checks and caches use the same configuration");
     }
-    let check_fp_owned = spec.check_name.as_deref().map(|cname| {
-        let inputs = declared_check.map(|d| d.inputs.as_slice()).unwrap_or(&[]);
-        compute_check_fingerprint(cname, &spec.command, inputs, &spec.sandbox, &private_heads, &spec.env)
-    });
-    let check_fingerprint = check_fp_owned.as_deref();
+    let tree = match &work {
+        Some(w) => w.tree_id.clone(),
+        None => repo.get_commit(commit_oid)?.context("missing run commit")?.tree_id,
+    };
+    let mut layer_heads = match &work {
+        Some(w) => w.layer_heads.clone(),
+        None => collect_visible_private_heads(repo, spec.sandbox.no_private),
+    };
+    if spec.sandbox.no_private { layer_heads.clear(); }
+    layer_heads.insert("main".into(), commit_oid.into());
+    let _revision = if work.is_none() { Some(repo.pin_run_input(tree.clone(), layer_heads.clone())?) } else { None };
+    if let Some(ready) = job.and_then(|j| j.notify) {
+        ready(serde_json::json!({"state":"queued", "id":run_id, "tree":tree, "commit_oid":commit_oid}));
+    }
+    let mut extra = layer_heads.clone();
+    extra.remove("main");
+    let can_reuse = publish && !spec.keep_workspace && !spec.save_caches
+        && declared_check.is_none_or(|d| d.artifacts.is_empty() && d.metrics.is_none());
+    let reuse = |fp: &Option<String>| {
+        if can_reuse && let (Some(name), Some(decl), Some(key)) = (&spec.check_name, declared_check, fp) {
+            return try_reuse_unchanged_check(repo, commit_oid, name, decl, &spec.command, key);
+        }
+        Ok(None)
+    };
+    let finish = |mut result: RunResult, fingerprint| -> Result<RunResult> {
+        let freshness = match line.filter(|_| !spec.sandbox.no_private)
+            .map(|name| repo.matches_work_tree(name, &tree, &layer_heads)) {
+            Some(Ok(true)) => "current", Some(Ok(false)) => "stale", _ => "unknown",
+        };
+        let mode = match (result.skipped_unchanged, spec.lease) {
+            (true, _) | (_, LeaseMode::Disabled) => "none",
+            (_, LeaseMode::Exclusive) => "exclusive", _ => "shared",
+        };
+        result.run = Some(layr_api::RunInfo {
+            id: run_id.clone(), tree: tree.clone(), kind: if spec.work { "work" } else if spec.preview.is_some() { "preview" } else { "commit" }.into(),
+            snapshot: blake3::hash(&serde_json::to_vec(&(&tree, &layer_heads))?).to_hex().to_string(),
+            lease: mode.into(), freshness: freshness.into(), fingerprint,
+            cache_save_skipped: !publish && spec.save_caches,
+        });
+        Ok(result)
+    };
+    // A clean checkout can supply the same project-local versions before we pay for
+    // a lease or materialize caches. Otherwise resolve tools in the frozen workspace.
+    if can_reuse && let Some(decl) = declared_check && !decl.inputs.is_empty() {
+        let clean = std::cell::OnceCell::new();
+        let fp = check_fingerprint(spec, decl, &extra, |bin| {
+            let name = line?;
+            if spec.sandbox.enabled || !*clean.get_or_init(|| repo.matches_work_tree(name, &tree, &layer_heads).unwrap_or(false)) { return None; }
+            let mut probe = std::process::Command::new(bin);
+            probe.current_dir(repo.get_line(name).ok()??.path);
+            Some(probe)
+        });
+        if let Some(hit) = reuse(&fp)? { return finish(hit, fp); }
+    }
+    let lease = MachineLease::acquire_for(&repo.home, spec.lease, std::env::var(LEASE_TICKET_ENV).ok().as_deref(), job)?;
 
-    let run_id = format!("run-{}", uuid::Uuid::now_v7().simple());
     let runs_dir = repo.project_dir.join("runs");
     fs::create_dir_all(&runs_dir)?;
     let run_lock_path = runs_dir.join(format!(".{run_id}.lock"));
@@ -462,19 +445,15 @@ fn run_local(
     fs::create_dir(&run_root)?;
     let mut guard = RunGuard { repo, id: &run_id, root: &run_root, lock_path: run_lock_path, mounted: None, keep: false };
 
-    let mut layer_heads = BTreeMap::new();
-    layer_heads.insert(layr_core::MAIN_LAYER.to_string(), commit_oid.to_string());
-    layer_heads.extend(private_heads);
-
     let ephemeral_line = layr_core::LineRecord {
         name: run_id.clone(),
         path: run_root.to_string_lossy().to_string(),
         mount_kind: "ephemeral".to_string(),
-        layer_heads,
+        layer_heads: layer_heads.clone(),
         active_epoch: 0,
         attached_ref: None,
         change_id: layr_core::new_change_id(),
-        dirty_paths: Vec::new(),
+        dirty_paths: work.as_ref().map(|w| w.dirty_paths.clone()).unwrap_or_default(),
         unlanded_paths: Vec::new(),
         storage_id: None,
         is_attached: false,
@@ -510,18 +489,41 @@ fn run_local(
             if dev == runs_dir.metadata()?.dev() { bail!("FUSE mount '{run_id}' did not attach a distinct kernel mount"); }
             mount_dev = Some(dev);
         }
+        if let Some(input) = &work {
+            repo.apply_work_tree(&ephemeral_line, input)?;
+            warm.bump_paths.extend(input.dirty_paths.iter().cloned());
+        }
         warm.finish_mount(repo, &run_id, &run_root, Some(commit_oid))?;
         warm.cache_dirs
     } else {
         repo.materialize_line_layers(&ephemeral_line)?;
+        if let Some(input) = &work { repo.apply_work_tree(&ephemeral_line, input)?; }
         repo.sync_workspace_git(&run_root, &run_root.join(".git"), "main", Some(commit_oid))?;
         let mut dirs = Vec::new();
-        for (name, decl) in repo.load_effective_config(Some(&run_root))?.caches {
+        let config = match &spec.preview {
+            Some(target) => repo.load_effective_config_at_commit(Some(target))?,
+            None => repo.load_effective_config(Some(&run_root))?,
+        };
+        for (name, decl) in config.caches {
             let report = CacheManager::restore_declared(repo, &ephemeral_line, &name, &decl)?;
             dirs.push((name, decl, report.symlink_path.canonicalize()?));
         }
         dirs
     };
+
+    // Directory-only ignore rules miss symlinks. Scope literal exclusions to this run's Git dir.
+    if !materialized_caches.is_empty() {
+        let info = run_root.join(".git/info");
+        fs::create_dir_all(&info)?;
+        let mut rules = String::new();
+        for (_, decl, _) in &materialized_caches {
+            if decl.path.contains(['\n', '\r']) { continue; }
+            let path = decl.path.trim_end_matches('/').replace('\\', "\\\\")
+                .replace('*', "\\*").replace('?', "\\?").replace('[', "\\[").replace(' ', "\\ ");
+            rules.push_str(&format!("/{path}\n"));
+        }
+        std::io::Write::write_all(&mut fs::File::create_new(info.join("exclude"))?, rules.as_bytes())?;
+    }
 
     let started = Instant::now();
     if effective_sandbox.enabled {
@@ -535,6 +537,14 @@ fn run_local(
             effective_sandbox.deny_read_paths.push(lines_dir);
         }
     }
+    // Tool resolution can depend on project files. Probe in the exact workspace and
+    // sandbox used for execution, including when a long-lived MCP client changes PATH.
+    let fp = declared_check.and_then(|decl| check_fingerprint(spec, decl, &extra, |bin| {
+        let mut probe = build_sandboxed_command(bin, &[], &run_root, &repo.home, &effective_sandbox).ok()?;
+        probe.current_dir(&run_root);
+        Some(probe)
+    }));
+    if let Some(hit) = reuse(&fp)? { return finish(hit, fp); }
     let mut cmd = build_sandboxed_command(
         &spec.command[0],
         &spec.command[1..],
@@ -552,7 +562,13 @@ fn run_local(
         cmd.env(k, v);
     }
     let cutoff = now_unix().saturating_sub(1);
-    let output = cmd.output().with_context(|| format!("execute {:?}", spec.command))?;
+    let (exit_code, stdout, stderr) = if let Some(job) = job {
+        (job.execute(&mut cmd)?, String::new(), String::new())
+    } else {
+        let output = cmd.output().with_context(|| format!("execute {:?}", spec.command))?;
+        (output.status.code().unwrap_or(1), String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned())
+    };
     let duration_ms = started.elapsed().as_millis() as u64;
     // Refuse to publish results from a detached or replaced mount.
     if let Some(host) = host {
@@ -563,10 +579,6 @@ fn run_local(
         }
         if !host.live(repo, &run_id) { bail!("FUSE mount '{run_id}' detached during execution"); }
     }
-    let exit_code = output.status.code().unwrap_or(1);
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-
     if exit_code != 0 && let Some(hook) = on_failure {
         // Use the mounts prepared before execution, even if the command edited layr.toml.
         let mut managed: BTreeMap<_, _> = materialized_caches.iter()
@@ -579,11 +591,11 @@ fn run_local(
 
     // Save warm caches on exit 0 when requested.
     let mut saved_caches = Vec::new();
-    if exit_code == 0 && spec.save_caches {
+    if exit_code == 0 && spec.save_caches && publish {
         for (cname, decl, native_dir) in &materialized_caches {
             if native_dir.is_dir() {
                 let platform = PlatformKey::for_adapter(&decl.adapter);
-                if let Ok(entry) = CacheManager::save_cache(repo, commit_oid, cname, native_dir, &decl.adapter, &platform) {
+                if let Ok(entry) = CacheManager::save_cache_with_origin(repo, commit_oid, cname, native_dir, &decl.adapter, &platform, Some(&run_root)) {
                     saved_caches.push(entry);
                 }
             }
@@ -592,8 +604,13 @@ fn run_local(
 
     // Record signed `Attachment(kind="check")` if this was a named check
     let mut check_attachment_id = None;
-    if let Some(ref check_name) = spec.check_name {
-        let log_blob = repo.pool.put_blob(combined_log(&stdout, &stderr).as_bytes())?;
+    if publish && let Some(ref check_name) = spec.check_name {
+        let barrier = Repo::snapshot_barrier(&repo.home)?;
+        barrier.lock_shared()?;
+        let log_blob = match job {
+            Some(job) => job.store(repo),
+            None => Some(repo.pool.put_blob(combined_log(&stdout, &stderr).as_bytes())?),
+        };
         let mut payload = serde_json::json!({
             "check": check_name,
             "exit_code": exit_code,
@@ -603,7 +620,7 @@ fn run_local(
             "arch": std::env::consts::ARCH,
         });
         if host.is_some() { payload["vfs"] = "linux-fuse3".into(); }
-        if let Some(fp) = check_fingerprint {
+        if let Some(fp) = &fp {
             payload["check_fingerprint"] = serde_json::Value::String(fp.to_string());
         }
         if explicit_cmd_override {
@@ -615,18 +632,24 @@ fn run_local(
             commit_oid,
             AttachmentKind::Check,
             payload,
-            vec![log_blob],
+            log_blob.into_iter().collect(),
         )?;
         check_attachment_id = Some(att.id);
     }
 
+    if let (Some(job), Some(decl)) = (job, declared_check) {
+        if let Err(e) = job.collect(repo, &run_root, decl, lease.capacity()) {
+            eprintln!("warning: cannot collect run outputs: {e:#}");
+        }
+    }
     let workspace_path = if spec.keep_workspace {
         fs::write(runs_dir.join(format!(".{run_id}.keep")), b"1")?;
         guard.keep = true;
         Some(run_root.to_string_lossy().into_owned())
     } else { None };
 
-    Ok(RunResult {
+    finish(RunResult {
+        run: None,
         commit_oid: commit_oid.to_string(),
         exit_code,
         stdout,
@@ -638,7 +661,7 @@ fn run_local(
         saved_caches,
         skipped_unchanged: false,
         reused_from_commit: None,
-    })
+    }, fp)
 }
 
 fn run_on_remote_peer(
@@ -747,6 +770,7 @@ fn run_on_remote_peer(
     }
 
     Ok(RunResult {
+        run: None,
         commit_oid: commit_oid.to_string(),
         exit_code: resp.exit_code,
         stdout: resp.stdout,
@@ -770,6 +794,7 @@ pub fn build_remote_run_handler(home: PathBuf) -> RemoteRunHandler {
         let mut clean_env = req.env.clone();
         clean_env.remove(LEASE_TICKET_ENV);
         let spec = RunSpec {
+            job: None, work: false, preview: None,
             rev: req.commit_oid.clone(),
             line_context: None,
             trusted_config_ref: None,
@@ -989,163 +1014,15 @@ fn acquire_queue_drain_lock_and_sweep(repo: &Repo) -> Result<fs::File> {
     Ok(lock_file)
 }
 
-/// Drain the automated merge queue: for each `Queued` `Change`, rebase onto target ref,
-/// run all required `protect` checks via `Workspace::run`, verify gate, and advance
-/// `target_ref` atomically WITH newly built warm caches (ADR-0006, ADR-0007).
+/// Drain one change at a time using the normal execution lease.
 pub fn drain_merge_queue(repo: &Repo) -> Result<Vec<QueueDrainOutcome>> {
-    let _drain_lock = acquire_queue_drain_lock_and_sweep(repo)?;
-    let queued = list_changes(repo, Some(ChangeStatus::Queued))?;
-    let mut outcomes = Vec::new();
-
-    for ch in queued {
-        // Verify non-check protection gates (e.g. review approval) BEFORE spawning check runs.
-        let non_check_missing = check_non_check_gate(repo, &ch.target_ref, Some(&ch.id))?;
-        if !non_check_missing.is_empty() {
-            outcomes.push(QueueDrainOutcome {
-                change_id: ch.id,
-                merged: false,
-                result_oid: None,
-                warm_caches_attached: 0,
-                reason: format!("gate unsatisfied: {}", non_check_missing.join(", ")),
-            });
-            continue;
-        }
-        let tmp_line_name = format!("_queue-{}", uuid::Uuid::now_v7().simple());
-        let target_head = repo.get_ref("main", &ch.target_ref)?.map(|r| r.target_oid);
-
-        if let Some(ref exp) = ch.expected_target_oid {
-            if target_head.as_deref() != Some(exp.as_str()) {
-                reopen_if_queued(repo, &ch)?;
-                outcomes.push(QueueDrainOutcome {
-                    change_id: ch.id,
-                    merged: false,
-                    result_oid: None,
-                    warm_caches_attached: 0,
-                    reason: format!(
-                        "expected target OID {exp} does not match current '{}' ({}); target untouched",
-                        ch.target_ref,
-                        target_head.as_deref().unwrap_or("<missing>")
-                    ),
-                });
-                continue;
-            }
-        }
-
-        // Create queue-owned ephemeral line at change head, rebase onto target head if needed
-        let _tmp_guard = QueueTempLineGuard::create(repo, tmp_line_name.clone(), &ch.head_oid)?;
-        let candidate_oid = if let Some(ref th) = target_head {
-            match repo.rebase(&tmp_line_name, th) {
-                Ok(rb) if !rb.has_conflicts => rb.commit_oid,
-                other => {
-                    drop(_tmp_guard);
-                    reopen_if_queued(repo, &ch)?;
-                    let reason = match other {
-                        Ok(rb) => format!("rebase conflict in {:?}", rb.conflicted_paths),
-                        Err(e) => format!("rebase failed: {e}"),
-                    };
-                    outcomes.push(QueueDrainOutcome { change_id: ch.id, merged: false, result_oid: None, warm_caches_attached: 0, reason });
-                    continue;
-                }
-            }
-        } else {
-            ch.head_oid.clone()
-        };
-
-        // Run all required checks from `protections` via `Workspace::run` (capturing warm caches!)
-        let mut collected_caches: Vec<WarmCacheAttach> = Vec::new();
-        let mut failed_check: Option<String> = None;
-        if let Some(prot) = repo.get_protection(&ch.target_ref)? {
-            for req_check in &prot.checks {
-                let res = run_workspace(
-                    repo,
-                    RunSpec {
-                        rev: candidate_oid.clone(),
-                        line_context: Some(tmp_line_name.clone()),
-                        trusted_config_ref: Some(ch.target_ref.clone()),
-                        check_name: Some(req_check.clone()),
-                        save_caches: true,
-                        ..Default::default()
-                    },
-                )?;
-                if res.exit_code != 0 {
-                    failed_check = Some(format!("check '{req_check}' exited {}", res.exit_code));
-                    break;
-                }
-                for sc in res.saved_caches {
-                    collected_caches.push(WarmCacheAttach {
-                        cache_name: sc.cache_name,
-                        os: sc.os,
-                        arch: sc.arch,
-                        toolchain: sc.toolchain,
-                        tree_id: sc.tree_id,
-                        baseline_mtime: sc.baseline_mtime,
-                        bytes: sc.bytes,
-                    });
-                }
-            }
-        }
-        let _ = repo.line_delete(&tmp_line_name, true);
-
-        if let Some(reason) = failed_check {
-            reopen_if_queued(repo, &ch)?;
-            outcomes.push(QueueDrainOutcome {
-                change_id: ch.id,
-                merged: false,
-                result_oid: Some(candidate_oid),
-                warm_caches_attached: 0,
-                reason,
-            });
-            continue;
-        }
-
-        let missing = check_merge_gate(repo, &ch.target_ref, &candidate_oid, Some(&ch.id))?;
-        if !missing.is_empty() {
-            outcomes.push(QueueDrainOutcome {
-                change_id: ch.id,
-                merged: false,
-                result_oid: Some(candidate_oid),
-                warm_caches_attached: 0,
-                reason: format!("gate unsatisfied: {}", missing.join(", ")),
-            });
-            continue;
-        }
-
-        let merged_commit = repo
-            .get_commit(&candidate_oid)?
-            .ok_or_else(|| anyhow!("missing candidate commit {candidate_oid}"))?;
-        let count = collected_caches.len();
-        match atomic_merge_with_warm_cache_cas(repo, &ch, &merged_commit, Some(target_head.as_deref()), &collected_caches) {
-            Ok(()) => outcomes.push(QueueDrainOutcome {
-                change_id: ch.id, merged: true, result_oid: Some(candidate_oid), warm_caches_attached: count,
-                reason: "merged atomically with warm caches".to_string(),
-            }),
-            Err(e) => outcomes.push(handle_queue_cas_rejection(repo, &ch, &candidate_oid, e)?),
-        }
-    }
-    Ok(outcomes)
-}
-
-fn handle_queue_cas_rejection(
-    repo: &Repo,
-    ch: &layr_collab::ChangeRecord,
-    candidate_oid: &str,
-    err: anyhow::Error,
-) -> Result<QueueDrainOutcome> {
-    let msg = err.to_string();
-    if msg.contains("no longer queued") {
-        return Ok(QueueDrainOutcome { change_id: ch.id.clone(), merged: false, result_oid: None, warm_caches_attached: 0, reason: format!("land skipped: {msg}") });
-    }
-    if msg.contains("refusing ") || msg.contains("is immutable") || msg.contains("cannot change existing layer") {
-        reopen_if_queued(repo, ch)?;
-        return Ok(QueueDrainOutcome { change_id: ch.id.clone(), merged: false, result_oid: Some(candidate_oid.to_string()), warm_caches_attached: 0, reason: msg });
-    }
-    Err(err)
+    drain_queue(repo, None)
 }
 
 /// Configuration for speculative parallel merge queue draining.
 #[derive(Clone, Debug)]
 pub struct SpeculativeQueueOptions {
-    /// Maximum number of cumulative changes (`C1`, `C1+C2`, `C1+C2+C3`, ...) tested in parallel.
+    /// Maximum number of cumulative changes tested in parallel.
     pub max_parallel: usize,
     /// Optional LAN peers to distribute speculative check runs across (round-robin).
     pub peers: Vec<String>,
@@ -1153,233 +1030,221 @@ pub struct SpeculativeQueueOptions {
 
 impl Default for SpeculativeQueueOptions {
     fn default() -> Self {
-        Self {
-            max_parallel: 4,
-            peers: Vec::new(),
-        }
+        Self { max_parallel: 4, peers: Vec::new() }
     }
 }
 
-/// Speculative parallel merge queue:
-/// Builds cumulative merge candidates `[C0, C0+C1, C0+C1+C2, ...]` and executes their required
-/// `protect` checks **in parallel** (locally or across LAN peers). Lands the longest contiguous
-/// green prefix atomically WITH warm caches, rejects any failing change, and automatically re-tests
-/// remaining changes cleanly against the newly advanced target ref!
-pub fn drain_merge_queue_speculative(
-    repo: &Repo,
-    opts: SpeculativeQueueOptions,
-) -> Result<Vec<QueueDrainOutcome>> {
-    let _drain_lock = acquire_queue_drain_lock_and_sweep(repo)?;
-    let max_par = opts.max_parallel.max(1);
-    let mut all_outcomes = Vec::new();
-    let mut pending = list_changes(repo, Some(ChangeStatus::Queued))?;
+/// Check cumulative candidates in parallel and land their contiguous green prefix.
+pub fn drain_merge_queue_speculative(repo: &Repo, opts: SpeculativeQueueOptions) -> Result<Vec<QueueDrainOutcome>> {
+    drain_queue(repo, Some(opts))
+}
 
-    while !pending.is_empty() {
-        // Group consecutive changes targeting the same ref into one speculative wave.
-        let target_ref = pending[0].target_ref.clone();
-        let mut wave = Vec::new();
-        let mut rest = Vec::new();
-        for ch in pending.into_iter() {
-            if wave.len() < max_par && ch.target_ref == target_ref && rest.is_empty() {
-                wave.push(ch);
-            } else {
-                rest.push(ch);
-            }
-        }
+fn blocked(ch: &layr_collab::ChangeRecord, oid: Option<&str>, reason: String) -> QueueDrainOutcome {
+    QueueDrainOutcome {
+        change_id: ch.id.clone(), result_oid: oid.map(str::to_owned), reason,
+        merged: false, warm_caches_attached: 0,
+    }
+}
 
-        // 1. Build cumulative rebased candidate commits `S0, S1, S2...`, recording each item's
-        //    exact base OID `prev_base` for atomic CAS verification on landing.
-        let mut cur_base = repo.get_ref("main", &target_ref)?.map(|r| r.target_oid);
-        let mut candidates: Vec<(layr_collab::ChangeRecord, Option<String>, String)> = Vec::new();
-        let mut wave_tail_deferred = Vec::new();
-        let mut hit_conflict = false;
+struct QueueCandidate {
+    change: layr_collab::ChangeRecord,
+    base: Option<String>,
+    oid: String,
+}
 
-        for ch in wave {
-            if hit_conflict {
-                wave_tail_deferred.push(ch);
-                continue;
-            }
-            let non_check_missing = check_non_check_gate(repo, &ch.target_ref, Some(&ch.id))?;
-            if !non_check_missing.is_empty() {
-                all_outcomes.push(QueueDrainOutcome { change_id: ch.id, merged: false, result_oid: None, warm_caches_attached: 0, reason: format!("gate unsatisfied: {}", non_check_missing.join(", ")) });
-                continue;
-            }
-            if let Some(ref exp) = ch.expected_target_oid && cur_base.as_deref() != Some(exp.as_str()) {
-                if !candidates.is_empty() {
-                    wave_tail_deferred.push(ch);
+enum Checks {
+    Passed(Vec<WarmCacheAttach>),
+    Failed(String),
+}
+
+impl QueueCandidate {
+    fn check(&self, repo: &Repo, checks: &[String], spec: RunSpec, speculative: bool) -> Result<Checks> {
+        let mut caches = Vec::new();
+        for name in checks {
+            let result = run_workspace(repo, RunSpec {
+                rev: self.oid.clone(),
+                trusted_config_ref: Some(self.change.target_ref.clone()),
+                check_name: Some(name.clone()),
+                save_caches: true,
+                ..spec.clone()
+            })?;
+            let code = result.exit_code;
+            if code != 0 {
+                return Ok(Checks::Failed(if speculative {
+                    format!("speculative check '{name}' failed (exit {code})")
                 } else {
-                    reopen_if_queued(repo, &ch)?;
-                    all_outcomes.push(QueueDrainOutcome { change_id: ch.id, merged: false, result_oid: None, warm_caches_attached: 0, reason: format!("expected target OID {exp} does not match wave base ({}); target untouched", cur_base.as_deref().unwrap_or("<missing>")) });
-                }
-                hit_conflict = true;
-                continue;
+                    format!("check '{name}' exited {code}")
+                }));
             }
-            let prev_base = cur_base.clone();
-            let tmp_name = format!("_spec-{}", uuid::Uuid::now_v7().simple());
-            let _spec_guard = QueueTempLineGuard::create(repo, tmp_name.clone(), &ch.head_oid)?;
-            let cand_oid = if let Some(ref base) = cur_base {
-                let res = repo.rebase(&tmp_name, base);
-                drop(_spec_guard);
-                match res {
-                    Ok(rb) if !rb.has_conflicts => rb.commit_oid,
-                    other => {
-                        if !candidates.is_empty() {
-                            wave_tail_deferred.push(ch);
-                        } else {
-                            reopen_if_queued(repo, &ch)?;
-                            let reason = match other {
-                                Ok(rb) => format!("speculative rebase conflict in {:?}", rb.conflicted_paths),
-                                Err(e) => format!("speculative rebase failed: {e}"),
-                            };
-                            all_outcomes.push(QueueDrainOutcome { change_id: ch.id, merged: false, result_oid: None, warm_caches_attached: 0, reason });
-                        }
-                        hit_conflict = true;
-                        continue;
-                    }
-                }
-            } else {
-                drop(_spec_guard);
-                ch.head_oid.clone()
-            };
-            cur_base = Some(cand_oid.clone());
-            candidates.push((ch, prev_base, cand_oid));
+            caches.extend(result.saved_caches.into_iter().map(|c| WarmCacheAttach {
+                cache_name: c.cache_name, os: c.os, arch: c.arch, toolchain: c.toolchain,
+                tree_id: c.tree_id, baseline_mtime: c.baseline_mtime, bytes: c.bytes,
+            }));
         }
-
-        // 2. Run required checks for ALL speculative candidates in parallel!
-        let required_checks = repo
-            .get_protection(&target_ref)?
-            .map(|p| p.checks)
-            .unwrap_or_default();
-
-        let home = repo.home.clone();
-        let project = repo.project.clone();
-        let peers = opts.peers.clone();
-
-        let mut results: Vec<(usize, Result<(bool, Vec<WarmCacheAttach>, String)>)> =
-            std::thread::scope(|s| {
-                let mut handles = Vec::new();
-                for (idx, (ch, _prev_base, cand_oid)) in candidates.iter().enumerate() {
-                    let home = home.clone();
-                    let project = project.clone();
-                    let checks = required_checks.clone();
-                    let peer = if peers.is_empty() {
-                        None
-                    } else {
-                        Some(peers[idx % peers.len()].clone())
-                    };
-                    let ch_id = ch.id.clone();
-                    let cand = cand_oid.clone();
-                    let tref = target_ref.clone();
-
-                    handles.push((
-                        idx,
-                        s.spawn(move || -> Result<(bool, Vec<WarmCacheAttach>, String)> {
-                            let r = Repo::open(&home, &project)?;
-                            let mut caches = Vec::new();
-                            for chk in &checks {
-                                let res = run_workspace(
-                                    &r,
-                                    RunSpec {
-                                        rev: cand.clone(),
-                                        trusted_config_ref: Some(tref.clone()),
-                                        check_name: Some(chk.clone()),
-                                        on_peer: peer.clone(),
-                                        save_caches: true,
-                                        lease: LeaseMode::Shared {
-                                            slots: Some(opts.max_parallel.max(1)),
-                                        },
-                                        ..Default::default()
-                                    },
-                                )?;
-                                for c in res.saved_caches {
-                                    caches.push(WarmCacheAttach {
-                                        cache_name: c.cache_name,
-                                        os: c.os,
-                                        arch: c.arch,
-                                        toolchain: c.toolchain,
-                                        tree_id: c.tree_id,
-                                        baseline_mtime: c.baseline_mtime,
-                                        bytes: c.bytes,
-                                    });
-                                }
-                                if res.exit_code != 0 {
-                                    return Ok((
-                                        false,
-                                        Vec::new(),
-                                        format!("speculative check '{chk}' failed (exit {})", res.exit_code),
-                                    ));
-                                }
-                            }
-                            let missing = check_merge_gate(&r, &tref, &cand, Some(&ch_id))?;
-                            if !missing.is_empty() {
-                                return Ok((
-                                    false,
-                                    Vec::new(),
-                                    format!("gate unsatisfied: {}", missing.join(", ")),
-                                ));
-                            }
-                            Ok((true, caches, "speculative wave green".to_string()))
-                        }),
-                    ));
-                }
-
-                handles
-                    .into_iter()
-                    .map(|(idx, h)| (idx, h.join().unwrap_or_else(|_| Err(anyhow!("worker panicked")))))
-                    .collect()
-            });
-        results.sort_by_key(|(idx, _)| *idx);
-
-        // 3. Land the longest contiguous green prefix; reject the first failing change and re-queue the tail in exact FIFO order!
-        let mut retry_prefix = Vec::new();
-        let mut failed_idx: Option<usize> = None;
-        for (idx, res) in results {
-            let (ref ch, ref prev_base, ref cand_oid) = candidates[idx];
-            if failed_idx.is_some() {
-                retry_prefix.push(ch.clone());
-                continue;
-            }
-            match res {
-                Ok((true, caches, _)) => {
-                    // Re-verify gate against the LIVE `target_ref` config right before landing:
-                    // if an earlier change in this wave modified `layr.toml`, re-queue cleanly!
-                    let live_missing = check_merge_gate(repo, &target_ref, cand_oid, Some(&ch.id))?;
-                    if !live_missing.is_empty() {
-                        if idx > 0 { retry_prefix.push(ch.clone()); } else {
-                            reopen_if_queued(repo, &ch)?;
-                            all_outcomes.push(QueueDrainOutcome { change_id: ch.id.clone(), merged: false, result_oid: Some(cand_oid.clone()), warm_caches_attached: 0, reason: format!("gate unsatisfied on live target: {}", live_missing.join(", ")) });
-                        }
-                        failed_idx = Some(idx);
-                        continue;
-                    }
-                    let merged_commit = repo.get_commit(cand_oid)?.ok_or_else(|| anyhow!("missing candidate commit {cand_oid}"))?;
-                    let count = caches.len();
-                    match atomic_merge_with_warm_cache_cas(repo, ch, &merged_commit, Some(prev_base.as_deref()), &caches) {
-                        Ok(()) => {}
-                        Err(e) => { all_outcomes.push(handle_queue_cas_rejection(repo, ch, cand_oid, e)?); failed_idx = Some(idx); continue; }
-                    }
-                    all_outcomes.push(QueueDrainOutcome { change_id: ch.id.clone(), merged: true, result_oid: Some(cand_oid.clone()), warm_caches_attached: count, reason: "speculatively verified & merged atomically with warm caches".to_string() });
-                }
-                Ok((false, _, reason)) => {
-                    reopen_if_queued(repo, &ch)?;
-                    all_outcomes.push(QueueDrainOutcome { change_id: ch.id.clone(), merged: false, result_oid: Some(cand_oid.clone()), warm_caches_attached: 0, reason });
-                    failed_idx = Some(idx);
-                }
-                Err(e) => {
-                    reopen_if_queued(repo, &ch)?;
-                    all_outcomes.push(QueueDrainOutcome { change_id: ch.id.clone(), merged: false, result_oid: Some(cand_oid.clone()), warm_caches_attached: 0, reason: format!("speculative runner error: {e}") });
-                    failed_idx = Some(idx);
-                }
+        // A speculative worker verifies the gate on its own view of the target as well.
+        if speculative {
+            let missing = self.missing(repo)?;
+            if !missing.is_empty() {
+                return Ok(Checks::Failed(format!("gate unsatisfied: {}", missing.join(", "))));
             }
         }
-
-        // Next wave preserves exact FIFO order: failed-wave tail -> phase-1 deferred -> remaining queue!
-        retry_prefix.extend(wave_tail_deferred);
-        retry_prefix.extend(rest);
-        pending = retry_prefix;
+        Ok(Checks::Passed(caches))
     }
 
-    Ok(all_outcomes)
+    fn missing(&self, repo: &Repo) -> Result<Vec<String>> {
+        check_merge_gate(repo, &self.change.target_ref, &self.oid, Some(&self.change.id))
+    }
+
+    fn land(&self, repo: &Repo, caches: &[WarmCacheAttach], speculative: bool) -> Result<QueueDrainOutcome> {
+        let ch = &self.change;
+        let commit = repo.get_commit(&self.oid)?.with_context(|| format!("missing candidate commit {}", self.oid))?;
+        if let Err(err) = atomic_merge_with_warm_cache_cas(repo, ch, &commit, Some(self.base.as_deref()), caches) {
+            let msg = err.to_string();
+            if msg.contains("no longer queued") {
+                return Ok(blocked(ch, None, format!("land skipped: {msg}")));
+            }
+            if msg.contains("refusing ") || msg.contains("is immutable") || msg.contains("cannot change existing layer") {
+                reopen_if_queued(repo, ch)?;
+                return Ok(blocked(ch, Some(&self.oid), msg));
+            }
+            return Err(err);
+        }
+        let prefix = if speculative { "speculatively verified & " } else { "" };
+        Ok(QueueDrainOutcome {
+            change_id: ch.id.clone(), result_oid: Some(self.oid.clone()), merged: true,
+            warm_caches_attached: caches.len(), reason: format!("{prefix}merged atomically with warm caches"),
+        })
+    }
+}
+
+fn check_wave(
+    repo: &Repo, wave: &[QueueCandidate], checks: &[String], opts: &SpeculativeQueueOptions,
+) -> Vec<Result<Checks>> {
+    std::thread::scope(|scope| {
+        let mut workers = Vec::with_capacity(wave.len());
+        let mut peers = opts.peers.iter().cycle();
+        for candidate in wave {
+            let on_peer = peers.next().cloned();
+            let lease = if on_peer.is_some() {
+                LeaseMode::default()
+            } else {
+                LeaseMode::Shared { slots: Some(opts.max_parallel.max(1)) }
+            };
+            workers.push(scope.spawn(move || {
+                let worker = Repo::open(&repo.home, &repo.project)?;
+                candidate.check(&worker, checks, RunSpec { on_peer, lease, ..Default::default() }, true)
+            }));
+        }
+        // Join in FIFO order regardless of the order the workers finish.
+        workers.into_iter().map(|w| w.join().unwrap_or_else(|_| Err(anyhow!("worker panicked")))).collect()
+    })
+}
+
+fn drain_queue(repo: &Repo, options: Option<SpeculativeQueueOptions>) -> Result<Vec<QueueDrainOutcome>> {
+    let _drain_lock = acquire_queue_drain_lock_and_sweep(repo)?;
+    let speculative = options.is_some();
+    let width = options.as_ref().map_or(1, |o| o.max_parallel.max(1));
+    let mut pending = std::collections::VecDeque::from(list_changes(repo, Some(ChangeStatus::Queued))?);
+    let mut outcomes = Vec::new();
+
+    while let Some(first) = pending.front() {
+        let target = first.target_ref.clone();
+        let size = pending.iter().take(width).take_while(|ch| ch.target_ref == target).count();
+        let mut base = repo.get_ref("main", &target)?.map(|r| r.target_oid);
+        let mut wave = Vec::with_capacity(size);
+        let mut local_line = None;
+        for _ in 0..size {
+            let ch = pending.pop_front().unwrap();
+            let missing = check_non_check_gate(repo, &target, Some(&ch.id))?;
+            if !missing.is_empty() {
+                outcomes.push(blocked(&ch, None, format!("gate unsatisfied: {}", missing.join(", "))));
+                continue;
+            }
+
+            let result = if let Some(exp) = &ch.expected_target_oid && base.as_ref() != Some(exp) {
+                let what = if speculative { "wave base".into() } else { format!("current '{target}'") };
+                let actual = base.as_deref().unwrap_or("<missing>");
+                Err(format!("expected target OID {exp} does not match {what} ({actual}); target untouched"))
+            } else {
+                let prefix = if speculative { "_spec" } else { "_queue" };
+                let name = format!("{prefix}-{}", uuid::Uuid::now_v7().simple());
+                let line = QueueTempLineGuard::create(repo, name, &ch.head_oid)?;
+                let action = if speculative { "speculative rebase" } else { "rebase" };
+                let result = match &base {
+                    None => Ok(ch.head_oid.clone()),
+                    Some(oid) => match repo.rebase(&line.name, oid) {
+                        Ok(rb) if !rb.has_conflicts => Ok(rb.commit_oid),
+                        Ok(rb) => Err(format!("{action} conflict in {:?}", rb.conflicted_paths)),
+                        Err(e) => Err(format!("{action} failed: {e}")),
+                    },
+                };
+                if !speculative && result.is_ok() { local_line = Some(line); }
+                result
+            };
+            match result {
+                Ok(oid) => {
+                    let previous = base.replace(oid.clone());
+                    wave.push(QueueCandidate { change: ch, base: previous, oid });
+                }
+                Err(reason) => {
+                    // A tentative base may not land. Retry this change after resolving the prefix.
+                    if wave.is_empty() {
+                        reopen_if_queued(repo, &ch)?;
+                        outcomes.push(blocked(&ch, None, reason));
+                    } else {
+                        pending.push_front(ch);
+                    }
+                    break;
+                }
+            }
+        }
+
+        if wave.is_empty() { continue; }
+        let checks = repo.get_protection(&target)?.map(|p| p.checks).unwrap_or_default();
+        let results = match &options {
+            Some(opts) => check_wave(repo, &wave, &checks, opts),
+            None => {
+                let spec = RunSpec { line_context: local_line.as_ref().map(|line| line.name.clone()), ..Default::default() };
+                vec![wave[0].check(repo, &checks, spec, false)]
+            }
+        };
+        drop(local_line);
+
+        let mut consumed = 0;
+        for (candidate, result) in wave.iter().zip(results) {
+            let ch = &candidate.change;
+            let checked = match result {
+                Err(e) if speculative => Checks::Failed(format!("speculative runner error: {e}")),
+                other => other?,
+            };
+            let outcome = match checked {
+                Checks::Failed(reason) => {
+                    reopen_if_queued(repo, ch)?;
+                    blocked(ch, Some(&candidate.oid), reason)
+                }
+                Checks::Passed(caches) => {
+                    // A previous landing can change the trusted policy. Retest the affected suffix.
+                    let missing = candidate.missing(repo)?;
+                    if missing.is_empty() {
+                        candidate.land(repo, &caches, speculative)?
+                    } else {
+                        if consumed > 0 { break; }
+                        if speculative { reopen_if_queued(repo, ch)?; }
+                        let gate = if speculative { "gate unsatisfied on live target" } else { "gate unsatisfied" };
+                        blocked(ch, Some(&candidate.oid), format!("{gate}: {}", missing.join(", ")))
+                    }
+                }
+            };
+            consumed += 1;
+            let merged = outcome.merged;
+            outcomes.push(outcome);
+            if !merged { break; }
+        }
+        for candidate in wave.into_iter().skip(consumed).rev() {
+            pending.push_front(candidate.change);
+        }
+    }
+    Ok(outcomes)
 }
 
 #[cfg(test)]
@@ -1415,8 +1280,7 @@ mod tests {
             CheckDecl {
                 command: "mkdir -p target && grep -q 'OK' val.txt && echo built > target/artifact.o".into(),
                 save_caches: true,
-                peer: None,
-                inputs: Vec::new(),
+                ..Default::default()
             },
         );
         rcfg.save(&main_dir).unwrap();
@@ -1600,8 +1464,7 @@ mod tests {
             CheckDecl {
                 command: "sleep 0.15 && test ! -f bad.txt".into(),
                 save_caches: false,
-                peer: None,
-                inputs: Vec::new(),
+                ..Default::default()
             },
         );
         rcfg.save(&main_dir).unwrap();
@@ -1667,8 +1530,9 @@ mod tests {
             CheckDecl {
                 command: format!("echo run >> '{}'", counter_file.display()),
                 save_caches: false,
-                peer: None,
+                tools: Some(vec![]),
                 inputs: vec!["src/**/*.rs".into(), "Cargo.toml".into()],
+                ..Default::default()
             },
         );
         rcfg.save(&main_dir).unwrap();

@@ -419,83 +419,67 @@ pub fn cmd_snapshotter_serve(
 // Phase 3: `layr memo run` & `layr debug freeze|restore`
 // =============================================================================
 
-#[allow(clippy::too_many_arguments)]
-pub fn cmd_memo_run(
-    ctx: &CliCtx,
-    name: String,
-    workspace: PathBuf,
-    env_keys: Vec<String>,
-    exclude: Vec<String>,
-    extra_inputs: Vec<String>,
-    remote: Option<String>,
-    cache_failures: bool,
-    no_cache: bool,
-    extra_env: Vec<(String, String)>,
-    command: Vec<String>,
-) -> Result<i32> {
-    let project = ctx
-        .project
-        .clone()
-        .or_else(|| {
-            workspace
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(ToOwned::to_owned)
-        })
-        .unwrap_or_else(|| "default".to_string());
-    let mut excludes = exclude;
-    if !excludes.iter().any(|e| e == ".git") {
-        excludes.push(".git".to_string());
-    }
-    let rep = run_memoized(
-        &ctx.home,
-        &MemoRunSpec {
-            project,
-            name,
-            workspace,
-            command,
-            env_keys,
-            exclude_prefixes: excludes,
-            remote_url: remote,
-            cache_failures,
-            no_cache,
-            extra_inputs,
-            extra_env,
-        },
-    )?;
+#[derive(clap::Args, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct MemoOptions {
+    #[arg(long, default_value = ".", hide_short_help = true, help_heading = "Advanced")]
+    pub workspace: PathBuf,
+    #[arg(long = "env-key", hide_short_help = true, help_heading = "Advanced")]
+    pub env_keys: Vec<String>,
+    #[arg(long = "exclude", hide_short_help = true, help_heading = "Advanced")]
+    pub exclude: Vec<String>,
+    #[arg(long = "input", hide_short_help = true, help_heading = "Advanced")]
+    pub extra_inputs: Vec<String>,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    pub cache_failures: bool,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    pub no_cache: bool,
+}
 
+impl MemoOptions {
+    pub fn execute(
+        mut self, ctx: &CliCtx, project: String, name: String, command: Vec<String>,
+        remote_url: Option<String>, mode: layr_run::LeaseMode,
+    ) -> Result<layr_node::MemoRunReport> {
+        if !self.exclude.iter().any(|e| e == ".git") {
+            self.exclude.push(".git".to_string());
+        }
+        let lease = layr_run::MachineLease::acquire(&ctx.home, mode)?;
+        let extra_env = lease.ticket_id().map(|t| (layr_run::LEASE_TICKET_ENV.to_string(), t.to_string())).into_iter().collect();
+        run_memoized(&ctx.home, &MemoRunSpec {
+            project, name, command, remote_url, extra_env,
+            workspace: self.workspace,
+            env_keys: self.env_keys,
+            exclude_prefixes: self.exclude,
+            cache_failures: self.cache_failures,
+            no_cache: self.no_cache,
+            extra_inputs: self.extra_inputs,
+        })
+    }
+}
+
+pub fn cmd_memo_run(
+    ctx: &CliCtx, name: String, options: MemoOptions, remote: Option<String>,
+    mode: layr_run::LeaseMode, command: Vec<String>,
+) -> Result<i32> {
+    let project = ctx.project.as_deref()
+        .or_else(|| options.workspace.file_name()?.to_str())
+        .unwrap_or("default").to_owned();
+    let rep = options.execute(ctx, project, name, command, remote, mode)?;
     if ctx.json {
         ctx.emit_json(&rep)?;
     } else {
-        if !rep.stdout.is_empty() {
-            print!("{}", rep.stdout);
-        }
-        if !rep.stderr.is_empty() {
-            eprint!("{}", rep.stderr);
-        }
+        if !rep.stdout.is_empty() { print!("{}", rep.stdout); }
+        if !rep.stderr.is_empty() { eprint!("{}", rep.stderr); }
+        let trace = format!("{} reads, {} ENOENT, {} dirs", rep.read_file_count, rep.negative_path_count, rep.dir_count);
+        let duration = rep.original_duration_ms;
+        let backend = rep.trace_backend;
         if rep.hit {
-            eprintln!(
-                "layr memo: HIT ({} ms vs {} ms original | verified {} reads, {} ENOENT, {} dirs | Ed25519 attestation: PASS by {} | backend={})",
-                rep.elapsed_ms,
-                rep.original_duration_ms,
-                rep.read_file_count,
-                rep.negative_path_count,
-                rep.dir_count,
-                short_oid(&rep.signer_peer_id),
-                rep.trace_backend,
-            );
+            let peer = short_oid(&rep.signer_peer_id);
+            eprintln!("layr memo: HIT ({} ms vs {duration} ms original | verified {trace} | Ed25519 attestation: PASS by {peer} | backend={backend})", rep.elapsed_ms);
         } else {
-            eprintln!(
-                "layr memo: MISS ({} | ran in {} ms, exit={} | recorded {} reads, {} ENOENT, {} dirs | signed attestation {} | backend={})",
-                rep.miss_reason.as_deref().unwrap_or("cold"),
-                rep.original_duration_ms,
-                rep.exit_code,
-                rep.read_file_count,
-                rep.negative_path_count,
-                rep.dir_count,
-                short_oid(&rep.attestation_id),
-                rep.trace_backend,
-            );
+            let reason = rep.miss_reason.as_deref().unwrap_or("cold");
+            let id = short_oid(&rep.attestation_id);
+            eprintln!("layr memo: MISS ({reason} | ran in {duration} ms, exit={} | recorded {trace} | signed attestation {id} | backend={backend})", rep.exit_code);
         }
     }
     Ok(rep.exit_code)

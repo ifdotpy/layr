@@ -161,9 +161,9 @@ pub struct LayerDecl {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CacheDecl {
-    /// Relative directory path inside the line (e.g. `"target"`, `"out"`, `"node_modules"`).
+    /// Directory relative to the workspace root.
     pub path: String,
-    /// Adapter name: `"cargo"`, `"npm"`, `"pnpm"`, `"ninja"`, `"none"`.
+    /// Opaque relocation adapter identifier.
     #[serde(default = "default_adapter")]
     pub adapter: String,
     #[serde(default = "default_cache_history")]
@@ -184,9 +184,15 @@ pub struct CheckDecl {
     pub save_caches: bool,
     #[serde(default)]
     pub peer: Option<String>,
-    /// Optional repo-relative glob patterns declaring all tracked inputs this check depends on.
-    /// When non-empty and none of these paths changed since a passing ancestor check, `layr run`
-    /// skips execution and records a reused check attestation (#455/#456).
+    /// Public output files to retain, even after a failed attempt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<String>,
+    /// Explicit execution dependencies for result reuse. An empty list means no tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+    /// All tracked inputs. Both this list and the environment declaration are needed for reuse.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<String>,
 }

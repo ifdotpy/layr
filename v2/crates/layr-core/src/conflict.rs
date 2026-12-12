@@ -318,21 +318,81 @@ fn apply_hunks_in_span(base: &[&str], start: usize, end: usize, hunks: &[Hunk]) 
     out
 }
 
-/// Render a human-readable unified diff between two text buffers.
-pub fn unified_diff(path: &str, old: &[u8], new: &[u8]) -> String {
-    if old == new {
-        return String::new();
+/// Unified text, file counts and hunk ranges come from the same edit script.
+#[derive(Default)]
+pub struct Diff {
+    pub patch: String,
+    pub stat: String,
+    pub ranges: String,
+    pub files: usize,
+    pub(crate) hash: blake3::Hasher,
+    count: usize,
+    summary: bool,
+    selection: Option<usize>,
+}
+
+impl Diff {
+    pub fn new(summary: bool, selection: Option<usize>) -> Self {
+        Self { summary, selection, ..Self::default() }
     }
-    match (std::str::from_utf8(old), std::str::from_utf8(new)) {
-        (Ok(o), Ok(n)) => {
-            let diff = TextDiff::from_lines(o, n);
-            diff.unified_diff()
-                .context_radius(3)
-                .header(&format!("a/{path}"), &format!("b/{path}"))
-                .to_string()
+
+    pub fn id(&self) -> String {
+        self.hash.finalize().to_hex()[..16].to_owned()
+    }
+
+    pub(crate) fn file(&mut self, path: &str, old: Option<(Vec<u8>, u32)>, new: Option<(Vec<u8>, u32)>) {
+        let (a, am) = old.unwrap_or_default();
+        let (b, bm) = new.unwrap_or_default();
+        if a == b && am == bm { return; }
+        self.files += 1;
+        self.hash.update(path.as_bytes()).update(&[0]);
+        for (bytes, mode) in [(&a, am), (&b, bm)] {
+            self.hash.update(&mode.to_le_bytes()).update(&(bytes.len() as u64).to_le_bytes()).update(bytes);
         }
-        _ => format!("Binary files a/{path} and b/{path} differ\n"),
+        let name = if path.chars().any(char::is_control) { format!("{path:?}") } else { path.to_owned() };
+        let header = format!("--- a/{name}\n+++ b/{name}\n");
+        let (mut adds, mut dels) = (0, 0);
+        let mut first = true;
+        self.ranges.push_str(&name);
+        let mut emit = |range: &dyn std::fmt::Display, patch: &dyn std::fmt::Display, binary: bool| {
+            use std::fmt::Write;
+            self.count += 1;
+            write!(self.ranges, " {}{range}", self.count).unwrap();
+            if !self.summary && self.selection.is_none_or(|n| n == self.count) {
+                if first && !binary { self.patch.push_str(&header); }
+                write!(self.patch, "{patch}").unwrap();
+                first = false;
+            }
+        };
+        let mut binary = false;
+        if a == b || (am != bm && am != 0 && bm != 0) {
+            let mode = |m| if m == 0 { "absent".to_owned() } else { format!("{m:06o}") };
+            emit(&":mode", &format_args!("# mode {} -> {}\n", mode(am), mode(bm)), false);
+        }
+        if let (Ok(x), Ok(y)) = (std::str::from_utf8(&a), std::str::from_utf8(&b))
+            && !x.contains('\0') && !y.contains('\0')
+        {
+            for hunk in TextDiff::from_lines(x, y).unified_diff().iter_hunks() {
+                for op in hunk.ops().iter().filter(|op| op.tag() != similar::DiffTag::Equal) {
+                    adds += op.new_range().len();
+                    dels += op.old_range().len();
+                }
+                emit(&hunk.header(), &hunk, false);
+            }
+        } else if a != b {
+            binary = true;
+            emit(&":bin", &format_args!("Binary files a/{name} and b/{name} differ\n"), true);
+        }
+        self.ranges.push('\n');
+        let counts = if binary { "Bin".to_string() } else { format!("+{adds} -{dels}") };
+        self.stat.push_str(&format!("{name} | {counts}\n"));
     }
+}
+
+pub fn unified_diff(path: &str, old: &[u8], new: &[u8]) -> String {
+    let mut diff = Diff::default();
+    diff.file(path, Some((old.to_vec(), 0o100644)), Some((new.to_vec(), 0o100644)));
+    diff.patch
 }
 
 #[cfg(test)]

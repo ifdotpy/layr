@@ -1,0 +1,254 @@
+//! A live log doubles as a liveness lock. Only the worker signals its own unreaped child.
+use anyhow::{bail, Context, Result};
+use layr_core::Repo;
+use layr_objects::ObjectId;
+use serde_json::{json, Value};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::{Arc, OnceLock};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+#[derive(Debug)]
+pub struct Job {
+    pub id: String,
+    path: PathBuf,
+    _owner: File,
+    stored: OnceLock<ObjectId>,
+    pub log_error: Arc<OnceLock<String>>,
+    pub notify: Option<fn(Value)>,
+    pub relay: Option<fn(bool, &[u8])>,
+    pub outputs: OnceLock<(Value, File)>,
+}
+
+impl Job {
+    pub fn new(repo: &Repo, notify: Option<fn(Value)>) -> Result<Self> {
+        let id = format!("run-{}", uuid::Uuid::now_v7().simple());
+        fs::create_dir_all(repo.project_dir.join("runs"))?;
+        let path = Self::path(repo, &id)?;
+        let barrier = Repo::snapshot_barrier(&repo.home)?;
+        barrier.lock_shared()?;
+        let owner = File::create_new(&path)?;
+        owner.lock()?;
+        Ok(Self { id, path, _owner: owner, stored: OnceLock::new(), notify, relay: None,
+            outputs: OnceLock::new(), log_error: Arc::default() })
+    }
+
+    fn path(repo: &Repo, id: &str) -> Result<PathBuf> {
+        if id.len() != 36 || !id.starts_with("run-") || !id[4..].bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid run ID");
+        }
+        Ok(repo.validated_project_subdir("runs").context("missing runs directory")?.join(format!(".{id}.log")))
+    }
+
+    pub fn writer(&self) -> Result<File> { Ok(File::options().append(true).open(&self.path)?) }
+    pub fn reader(&self) -> Result<File> { Ok(File::open(&self.path)?) }
+
+    pub fn store(&self, repo: &Repo) -> Option<ObjectId> {
+        if self.log_error.get().is_some() { return None; }
+        if let Some(id) = self.stored.get() { return Some(*id); }
+        match self.reader().and_then(|f| repo.pool.put_file(f)) {
+            Ok(id) => { let _ = self.stored.set(id); Some(id) }
+            Err(e) => { let _ = self.log_error.set(e.to_string()); None }
+        }
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if self.path.with_extension("cancel").try_exists()? { bail!("run cancelled"); }
+        Ok(())
+    }
+
+    pub(crate) fn execute(&self, cmd: &mut Command) -> Result<i32> {
+        self.execute_with_log(cmd, self.writer()?)
+    }
+
+    fn execute_with_log(&self, cmd: &mut Command, log: File) -> Result<i32> {
+        self.check()?;
+        let (mut reader, writer) = std::io::pipe()?;
+        cmd.stdin(Stdio::null()).stdout(writer.try_clone()?);
+        if self.relay.is_some() { drop(writer); cmd.stderr(Stdio::piped()); } else { cmd.stderr(writer); }
+        #[cfg(unix)]
+        if self.notify.is_some() { std::os::unix::process::CommandExt::process_group(cmd, 0); }
+        let mut child = cmd.spawn()?;
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let error = self.log_error.clone();
+        let relay = self.relay;
+        let pump = move |input: &mut dyn Read, stderr: bool| -> Result<()> {
+            let mut buf = [0; 16384];
+            loop {
+                let n = input.read(&mut buf)?;
+                if n == 0 { return Ok(()); }
+                if let Some(emit) = relay { emit(stderr, &buf[..n]); }
+                // A failed recording must not close a producer's pipe or block its next write.
+                if error.get().is_none() && let Err(e) = (&log).write_all(&buf[..n]) {
+                    let _ = error.set(e.to_string());
+                }
+            }
+        };
+        if let Some(mut err) = child.stderr.take() {
+            let streams = std::thread::scope(|s| {
+                let t = s.spawn(|| pump(&mut err, true));
+                pump(&mut reader, false).and(t.join().unwrap())
+            });
+            let code = child.wait()?.code().unwrap_or(1);
+            streams?;
+            return Ok(code);
+        }
+        // Keep the leader unreaped until all writers close, so its group ID cannot be reused.
+        let drain = std::thread::spawn(move || pump(&mut reader, false));
+        if self.notify.is_none() {
+            let code = child.wait()?.code().unwrap_or(1);
+            drain.join().unwrap()?;
+            return Ok(code);
+        }
+        loop {
+            if drain.is_finished() && let Some(status) = child.try_wait()? {
+                drain.join().unwrap()?;
+                return Ok(status.code().unwrap_or(1));
+            }
+            if let Err(e) = self.check() {
+                #[cfg(unix)]
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
+                let _ = child.kill();
+                child.wait()?;
+                return Err(e);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
+    /// Hold GC off only from the first output write until publication of the report.
+    pub(crate) fn collect(&self, repo: &Repo, root: &std::path::Path, decl: &layr_core::CheckDecl, slots: Option<usize>) -> Result<()> {
+        if decl.artifacts.is_empty() && decl.metrics.is_none() { return Ok(()); }
+        let barrier = Repo::snapshot_barrier(&repo.home)?;
+        barrier.lock_shared()?;
+        let router = layr_core::LayerRouter::from_layers(&repo.list_layers()?)?;
+        let mut out = json!({"slots":slots});
+        for path in decl.artifacts.iter().chain(&decl.metrics) {
+            let capture = || -> Result<Value> {
+                use rustix::fs::{openat, Mode, OFlags};
+                let mut file = File::open(root)?;
+                let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+                if router.layer_for_path(path) != "main" { bail!("not a public output"); }
+                for name in path.split('/') {
+                    if matches!(name, "" | "." | "..") || name.eq_ignore_ascii_case(".git") { bail!("invalid output path"); }
+                    file = openat(&file, name, flags, Mode::empty())?.into();
+                }
+                let meta = file.metadata()?;
+                if !meta.is_file() || std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+                    bail!("expected a regular file without aliases");
+                }
+                Ok(json!(repo.pool.put_file(file)?.to_hex()))
+            };
+            match capture() {
+                Ok(oid) => out["artifacts"][path] = oid,
+                Err(e) => out["output_errors"][path] = json!(e.to_string()),
+            }
+        }
+        if let Some(path) = &decl.metrics && let Some(id) = out["artifacts"][path].as_str() {
+            let bytes = repo.pool.blob_window(&ObjectId::from_hex(id)?, 0, 65537)?;
+            match serde_json::from_slice::<Value>(&bytes) {
+                Ok(m) if bytes.len() <= 65536 && m.is_object() => out["metrics"] = m,
+                _ => out["output_errors"][path] = json!("expected a metrics object up to 64 KiB"),
+            }
+        }
+        self.outputs.set((out, barrier)).ok();
+        Ok(())
+    }
+
+    /// If retention fails, keep the command outcome beside its log until GC.
+    pub fn fallback(&self, value: &Value) -> Result<()> {
+        serde_json::to_writer(File::create_new(self.path.with_extension("result"))?, value)?;
+        Ok(())
+    }
+
+    pub fn inspect(repo: &Repo, id: &str, wait: bool, cancel: bool, cursor: Option<u64>, artifact: Option<&str>) -> Result<Value> {
+        let path = Self::path(repo, id)?;
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let mut log = match options.open(&path) {
+            Ok(f) => Some(f),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let request = path.with_extension("cancel");
+        let mut state = "lost";
+        if let Some(f) = &log {
+            if !f.metadata()?.is_file() { bail!("invalid run log"); }
+            match f.try_lock_shared() {
+                Err(fs::TryLockError::WouldBlock) => {
+                    if cancel && let Err(e) = File::create_new(&request) && e.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(e.into());
+                    }
+                    if wait || cancel { f.lock_shared()?; }
+                    else { state = if repo.project_dir.join("runs").join(id).exists() { "running" } else { "queued" }; }
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+                Ok(()) => {}
+            }
+        }
+        let saved: Option<(String, String)> = repo.db.query_opt(
+            "SELECT report, object_id FROM run_logs WHERE run_id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))
+        )?;
+        let mut value = if let Some((report, _)) = &saved {
+            serde_json::from_str(report)?
+        } else if state == "lost" && let Ok(f) = options.open(path.with_extension("result")) {
+            serde_json::from_reader(f)?
+        } else if log.is_some() {
+            json!({"state":state})
+        } else { bail!("unknown or expired run {id}"); };
+        value["id"] = json!(id);
+        if cancel { let _ = fs::remove_file(request); }
+        if let Some(pos) = cursor.or(artifact.map(|_| 0)) {
+            const LIMIT: usize = 16384;
+            let mut chunk = Vec::new();
+            if let Some(name) = artifact {
+                let oid = value["artifacts"][name].as_str().context("missing artifact")?;
+                chunk = repo.pool.blob_window(&ObjectId::from_hex(oid)?, pos, LIMIT)?;
+            } else if let Some(f) = log.as_mut() {
+                f.seek(SeekFrom::Start(pos))?;
+                f.take(LIMIT as u64).read_to_end(&mut chunk)?;
+            } else if let Some((_, oid)) = saved && !oid.is_empty() {
+                chunk = repo.pool.blob_window(&ObjectId::from_hex(&oid)?, pos, LIMIT)?;
+            }
+            value["cursor"] = json!(pos + chunk.len() as u64);
+            match String::from_utf8(chunk) {
+                Ok(text) => value["log"] = json!(text),
+                Err(binary) => value["bytes"] = json!(binary.into_bytes()),
+            }
+        }
+        Ok(value)
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if !self.path.with_extension("result").exists() { let _ = fs::remove_file(&self.path); }
+        let _ = fs::remove_file(self.path.with_extension("cancel"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_recording_never_closes_or_stalls_the_command_pipe() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("log-{}", uuid::Uuid::now_v7()));
+        let repo = Repo::init(&home, "test")?;
+        for plain in [false, true] {
+            let mut job = Job::new(&repo, None)?;
+            if plain { job.relay = Some(|_, _| {}); }
+            let mut command = Command::new("sh");
+            command.args(["-c", "head -c 1000000 /dev/zero && head -c 1000000 /dev/zero >&2 && exit 43"]);
+            // A read-only descriptor deterministically rejects writes without filling the disk.
+            assert_eq!(job.execute_with_log(&mut command, job.reader()?)?, 43);
+            assert!(job.log_error.get().is_some());
+            assert!(job.store(&repo).is_none());
+        }
+        fs::remove_dir_all(home)?;
+        Ok(())
+    }
+}

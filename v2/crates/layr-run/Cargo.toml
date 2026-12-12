@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+layr-api.workspace = true
 layr-objects.workspace = true
 layr-core.workspace = true
 layr-cache.workspace = true
@@ -16,6 +17,7 @@ globset.workspace = true
 hex.workspace = true
 libc.workspace = true
 rusqlite.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

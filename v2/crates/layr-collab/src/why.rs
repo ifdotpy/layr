@@ -5,7 +5,7 @@
 //! metadata (`commits`, `changes`, `attachments`) with explicit [`WhyBasis`] provenance tags.
 
 use crate::{parse_attachment_row, AttachmentKind, AttachmentRecord, ChangeRecord, ChangeStatus};
-use anyhow::{anyhow, Result};
+use anyhow::{bail, Result};
 use layr_api::{
     WhyBasis, WhyChangeLink, WhyCheckEvidence, WhyNoteEvidence, WhyOrigin, WhyReport,
     WhyReviewEvidence, WhySpan, API_MAJOR,
@@ -44,11 +44,12 @@ pub fn explain_why(
     for origin_oid in order {
         let line_nums = lines_by_origin.remove(&origin_oid).unwrap_or_default();
         let spans = collapse_spans(&line_nums);
-        let origin = build_origin_evidence(repo, &origin_oid, &blame.path, spans, &mut seen_note_ids)?;
+        let origin = build_origin_evidence(repo, &blame.layer, &origin_oid, &blame.path, spans, &mut seen_note_ids)?;
         origins.push(origin);
     }
     if !unresolved_lines.is_empty() {
         origins.push(WhyOrigin {
+            merge: false,
             oid: "unknown".to_string(),
             change_id: String::new(),
             author: "unknown".to_string(),
@@ -93,6 +94,7 @@ pub fn explain_why(
 
     Ok(WhyReport {
         api_major: API_MAJOR,
+        attribution_mode: "first_parent".into(),
         oid: blame.oid,
         layer: blame.layer,
         path: blame.path,
@@ -172,15 +174,24 @@ fn collect_path_notes(
 
 fn build_origin_evidence(
     repo: &Repo,
+    layer: &str,
     origin_oid: &str,
     norm_path: &str,
     spans: Vec<WhySpan>,
     seen_note_ids: &mut HashSet<String>,
 ) -> Result<WhyOrigin> {
-    let commit = repo
-        .get_commit(origin_oid)?
-        .ok_or_else(|| anyhow!("attributed commit '{origin_oid}' not found"))?;
-    let subject = commit.message.lines().next().unwrap_or("").trim().to_string();
+    // Only the distinct, resolved origins returned by blame can reach this fallback.
+    let (author, message, timestamp, change_id, merge) = match repo.get_commit(origin_oid)? {
+        Some(c) => (c.author, c.message, c.timestamp, c.change_id, c.parents.len() > 1),
+        None if repo.layer_uses_git_objects(layer) => {
+            let id = layr_objects::GitOid::from_hex(origin_oid)?;
+            let c = repo.pool.get_git_commit(&id)?;
+            (format!("{} <{}>", c.author_name, c.author_email), c.message, c.timestamp,
+                c.change_id.unwrap_or_else(|| format!("git-{}", id.short())), c.parents.len() > 1)
+        }
+        None => bail!("attributed commit '{origin_oid}' not found"),
+    };
+    let subject = message.lines().next().unwrap_or("").trim().to_string();
 
     // Perform a single short SQLite read snapshot per distinct origin OID.
     let (linked_changes, related_commits, raw_attachments) = repo.db.read(|conn| -> Result<_> {
@@ -191,7 +202,7 @@ fn build_origin_evidence(
              WHERE head_oid = ?1 OR source_head_oid = ?1 OR change_id = ?2
              ORDER BY created_at ASC",
         )?;
-        let ch_rows = ch_stmt.query_map(params![&commit.oid, &commit.change_id], |r| {
+        let ch_rows = ch_stmt.query_map(params![origin_oid, &change_id], |r| {
             let st: String = r.get(8)?;
             Ok(ChangeRecord {
                 id: r.get(0)?,
@@ -218,7 +229,7 @@ fn build_origin_evidence(
         let mut sib_stmt = conn.prepare(
             "SELECT oid FROM commits WHERE layer = ?1 AND change_id = ?2 AND oid != ?3 ORDER BY timestamp ASC",
         )?;
-        let sib_rows = sib_stmt.query_map(params![&commit.layer, &commit.change_id, &commit.oid], |r| {
+        let sib_rows = sib_stmt.query_map(params![layer, &change_id, origin_oid], |r| {
             r.get::<_, String>(0)
         })?;
         let mut siblings = Vec::new();
@@ -227,12 +238,12 @@ fn build_origin_evidence(
         }
 
         // 3. Collect all relevant target IDs for attachment lookup.
-        let mut commit_targets: Vec<(String, WhyBasis)> = vec![(commit.oid.clone(), WhyBasis::ExactCommit)];
-        let mut seen_commit_targets: HashSet<String> = HashSet::from([commit.oid.clone()]);
+        let mut commit_targets: Vec<(String, WhyBasis)> = vec![(origin_oid.to_owned(), WhyBasis::ExactCommit)];
+        let mut seen_commit_targets: HashSet<String> = HashSet::from([origin_oid.to_owned()]);
         // Recorded pre-landing source heads get explicit `QueueLanding` basis ONLY when the
         // queried commit itself is that change's merged landing commit.
         for ch in &changes {
-            if classify_change_basis(ch, &commit.oid) == WhyBasis::QueueLanding {
+            if classify_change_basis(ch, origin_oid) == WhyBasis::QueueLanding {
                 if let Some(ref src) = ch.source_head_oid {
                     if seen_commit_targets.insert(src.clone()) {
                         commit_targets.push((src.clone(), WhyBasis::QueueLanding));
@@ -249,7 +260,7 @@ fn build_origin_evidence(
         let mut change_targets: Vec<(String, WhyBasis)> = Vec::new();
         let mut seen_ch_targets = HashSet::new();
         for ch in &changes {
-            let basis = classify_change_basis(ch, &commit.oid);
+            let basis = classify_change_basis(ch, origin_oid);
             if seen_ch_targets.insert(ch.id.clone()) {
                 change_targets.push((ch.id.clone(), basis));
             }
@@ -257,8 +268,8 @@ fn build_origin_evidence(
                 change_targets.push((ch.change_id.clone(), WhyBasis::ChangeIdLink));
             }
         }
-        if seen_ch_targets.insert(commit.change_id.clone()) {
-            change_targets.push((commit.change_id.clone(), WhyBasis::ChangeIdLink));
+        if seen_ch_targets.insert(change_id.clone()) {
+            change_targets.push((change_id.clone(), WhyBasis::ChangeIdLink));
         }
 
         let mut att_stmt = conn.prepare(
@@ -287,7 +298,7 @@ fn build_origin_evidence(
     let mut source_head_unrecorded = false;
     let mut change_links = Vec::with_capacity(linked_changes.len());
     for ch in &linked_changes {
-        let basis = classify_change_basis(ch, &commit.oid);
+        let basis = classify_change_basis(ch, origin_oid);
         if basis == WhyBasis::QueueLanding && ch.source_head_oid.is_none() {
             // Legacy merged change row written before `source_head_oid` was preserved.
             source_head_unrecorded = true;
@@ -381,11 +392,12 @@ fn build_origin_evidence(
     }
 
     Ok(WhyOrigin {
-        oid: commit.oid,
-        change_id: commit.change_id,
-        author: commit.author,
+        merge,
+        oid: origin_oid.to_owned(),
+        change_id,
+        author,
         subject,
-        timestamp: commit.timestamp,
+        timestamp,
         spans,
         unresolved: false,
         source_head_unrecorded,

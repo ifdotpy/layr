@@ -712,6 +712,44 @@ cat "$src" >> "$out"
         let _ = fs::remove_dir_all(&home);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn check_tools_use_only_declared_versions_in_the_effective_environment() {
+        let check_tools = |tools: &[String], env: &_| adapters::check_tools(tools, env, |bin| Some(std::process::Command::new(bin)));
+        let dir = tmp_dir("check-tools");
+        let make = |name: &str, body: &str| {
+            let bin = dir.join(name);
+            fs::write(&bin, format!("#!/bin/sh\n[ \"$1\" = --version ] || exit 1\n{body}\n")).unwrap();
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        make("node", "echo \"$VERSION\"");
+        make("pnpm", "echo 10");
+        make("rustc", "echo called > \"$PATH/called\"");
+        make("rogue", "echo called > \"$PATH/called\"");
+        let tools = ["node".into(), "pnpm".into()];
+        let mut env = std::collections::BTreeMap::from([
+            ("PATH".into(), dir.to_string_lossy().to_string()), ("VERSION".into(), "v22".into()),
+        ]);
+        assert_eq!(check_tools(&[], &env), Some(vec![]));
+        let before = check_tools(&tools, &env).unwrap();
+        assert!(before[0].ends_with(":v22") && before[1].ends_with(":10"));
+        env.insert("VERSION".into(), "v24".into());
+        let next = check_tools(&tools, &env).unwrap();
+        assert_ne!(before[0], next[0]);
+        assert_eq!(before[1], next[1]);
+        make("pnpm", "echo 11");
+        assert_ne!(check_tools(&tools, &env).unwrap()[1], next[1]);
+        assert_eq!(check_tools(&["rogue".into()], &env), None);
+        assert!(!dir.join("called").exists());
+        make("pnpm", "echo 11; exit 1");
+        assert_eq!(check_tools(&tools, &env), None);
+        make("pnpm", "echo ' '");
+        assert_eq!(check_tools(&tools, &env), None);
+        env.insert("PATH".into(), dir.join("absent").to_string_lossy().to_string());
+        assert_eq!(check_tools(&["node".into()], &env), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn platform_key_probes_host_toolchains() {
         let p_cargo = PlatformKey::current("cargo");

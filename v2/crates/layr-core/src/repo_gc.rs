@@ -9,12 +9,19 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 impl Repo {
+    /// Serialize sweeping with publication of temporary tree roots, not with execution.
+    pub fn snapshot_barrier(home: &Path) -> Result<fs::File> {
+        Ok(fs::OpenOptions::new().create(true).read(true).append(true).open(home.join("objects/.snapshot.lock"))?)
+    }
+
     /// Fail-closed cross-project garbage collection across `<home>/projects/`.
     /// Sweeps unreferenced BLAKE3 blobs or Git objects ONLY when every reachable root set
     /// for that store was enumerated completely without I/O, permission, or key errors.
     pub fn gc_all_projects(home: impl AsRef<Path>, grace: Duration) -> Result<GcReport> {
         let home = home.as_ref();
         let pool = ObjectPool::open(home.join("objects"))?;
+        let barrier = Self::snapshot_barrier(home)?;
+        barrier.lock()?;
         let mut live_blobs = HashSet::new();
         let mut live_git = HashSet::new();
 
@@ -49,6 +56,16 @@ impl Repo {
         for entry in rd.flatten() {
             let name_os = entry.file_name();
             let name = name_os.to_string_lossy();
+            if name.starts_with(".run-") && name.ends_with(".log") {
+                if let Ok(meta) = fs::symlink_metadata(entry.path()) && meta.is_file()
+                    && meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= grace)
+                    && let Ok(f) = fs::File::open(entry.path()) && f.try_lock().is_ok() {
+                    let _ = fs::remove_file(entry.path());
+                    let _ = fs::remove_file(entry.path().with_extension("cancel"));
+                    let _ = fs::remove_file(entry.path().with_extension("result"));
+                }
+                continue;
+            }
             if !name.starts_with("run-") { continue; }
             let path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else { continue };
@@ -133,6 +150,20 @@ impl Repo {
                 complete_git_mark = false;
                 complete_blob_mark = false;
             }
+            if let Some(runs) = self.validated_project_subdir("runs") {
+                for entry in fs::read_dir(runs)? {
+                    let entry = entry?;
+                    if !entry.file_name().to_string_lossy().starts_with(".tree-") || !entry.file_type()?.is_file() { continue; }
+                    let file = fs::File::open(entry.path())?;
+                    if file.try_lock().is_ok() {
+                        let _ = fs::remove_file(entry.path()); // Owner exited without dropping the pin.
+                        continue;
+                    }
+                    let (tree, heads): (String, BTreeMap<String, String>) = serde_json::from_reader(file)?;
+                    complete_git_mark &= collect_git_tree_oids(&self.pool, &GitOid::from_hex(&tree)?, live_git);
+                    roots.extend(heads);
+                }
+            }
             let mut visited = HashSet::new();
             while let Some((layer, oid)) = roots.pop() {
                 if !visited.insert((layer.clone(), oid.clone())) { continue; }
@@ -168,7 +199,8 @@ impl Repo {
                     complete_blob_mark = false;
                 }
             }
-            let mut q6 = conn.prepare("SELECT object_id FROM action_cache UNION ALL SELECT object_id FROM run_logs")?;
+            let mut q6 = conn.prepare("SELECT object_id FROM action_cache UNION ALL SELECT object_id FROM run_logs
+                UNION ALL SELECT value FROM run_logs, json_each(report, '$.artifacts')")?;
             for r in q6.query_map([], |r| r.get::<_, String>(0))? {
                 if let Ok(oid) = ObjectId::from_hex(&r?) && self.pool.blob_path(&oid).exists() {
                     live_blobs.insert(oid);

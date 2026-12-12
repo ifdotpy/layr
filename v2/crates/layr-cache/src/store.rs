@@ -2,7 +2,7 @@
 //! materialization with managed symlinks, and unified LRU eviction (ADR-0006).
 
 use crate::adapters::{
-    adapter_for_name, clamp_baseline_mtime, dir_disk_usage, CacheOriginMeta, NodeAdapter,
+    adapter_for_name, clamp_baseline_mtime, dir_disk_usage, CacheOriginMeta,
     RelocateContext, RelocateReport, SweepReport, CACHE_META_FILE,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -14,105 +14,12 @@ use layr_objects::{
 use rayon::prelude::*;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Platform + toolchain index key for cache entries (ADR-0006).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
-pub struct PlatformKey {
-    pub os: String,
-    pub arch: String,
-    pub toolchain: String,
-}
-
-impl PlatformKey {
-    /// Construct a `PlatformKey` for the current host OS and architecture.
-    ///
-    /// When `toolchain` is a recognized adapter name (`"cargo"`, `"ninja"`, `"gn"`,
-    /// `"npm"`, `"pnpm"`, `"yarn"`, `"node"`), probes the local toolchain version
-    /// (`rustc --version`, `clang --version`, or `node --version`). Otherwise stores
-    /// the supplied toolchain fingerprint verbatim.
-    pub fn current(toolchain: impl Into<String>) -> Self {
-        let raw = toolchain.into();
-        let resolved = match raw.to_ascii_lowercase().as_str() {
-            "cargo" | "rust" | "ninja" | "gn" | "npm" | "pnpm" | "yarn" | "node" => {
-                Self::probe_toolchain(&raw)
-            }
-            _ => raw,
-        };
-        Self {
-            os: std::env::consts::OS.to_string(),
-            arch: std::env::consts::ARCH.to_string(),
-            toolchain: resolved,
-        }
-    }
-
-    /// Construct a `PlatformKey` for a `layr.toml` cache adapter, probing the host toolchain.
-    pub fn for_adapter(adapter: &str) -> Self {
-        Self {
-            os: std::env::consts::OS.to_string(),
-            arch: std::env::consts::ARCH.to_string(),
-            toolchain: Self::probe_toolchain(adapter),
-        }
-    }
-
-    /// Construct an explicit cross-platform key without probing the local host.
-    pub fn exact(
-        os: impl Into<String>,
-        arch: impl Into<String>,
-        toolchain: impl Into<String>,
-    ) -> Self {
-        Self { os: os.into(), arch: arch.into(), toolchain: toolchain.into() }
-    }
-
-    /// Probe the toolchain version string for an adapter (memoized per process).
-    pub fn probe_toolchain(adapter: &str) -> String {
-        let key = adapter.to_ascii_lowercase();
-        static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-        let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(guard) = map.lock() {
-            if let Some(v) = guard.get(&key) {
-                return v.clone();
-            }
-        }
-        let probed = match key.as_str() {
-            "cargo" | "rust" => probe_version_cmd("rustc", &["--version"])
-                .unwrap_or_else(|| "rustc-unknown".to_string()),
-            "ninja" | "gn" => probe_version_cmd("clang", &["--version"])
-                .or_else(|| probe_version_cmd("cc", &["--version"]))
-                .unwrap_or_else(|| "clang-unknown".to_string()),
-            "npm" | "pnpm" | "yarn" | "node" => probe_version_cmd("node", &["--version"])
-                .unwrap_or_else(|| "node-unknown".to_string()),
-            "none" | "" => "none".to_string(),
-            other => other.to_string(),
-        };
-        if let Ok(mut guard) = map.lock() {
-            guard.insert(key, probed.clone());
-        }
-        probed
-    }
-}
-
-fn probe_version_cmd(bin: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(bin).args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let first = text.lines().map(str::trim).find(|l| !l.is_empty())?;
-    Some(first.to_string())
-}
-
-pub fn adapter_is_mtime_based(adapter: &str) -> bool {
-    matches!(
-        adapter.to_ascii_lowercase().as_str(),
-        "cargo" | "rust" | "ninja" | "gn"
-    )
-}
+pub use crate::adapters::{adapter_is_mtime_based, PlatformKey};
 
 fn cache_entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CacheEntryRecord> {
     let tid_s: String = r.get(5)?;
@@ -201,9 +108,9 @@ pub struct FuseWarmCaches {
     pub cache_dirs: Vec<(String, CacheDecl, PathBuf)>,
     /// Per-cache restore outcomes (same engine as native lines).
     pub reports: Vec<MaterializeReport>,
-    /// Node caches copied from a fork source, checked once the mount shows the workspace:
+    /// Live copies which can only be verified once the workspace is mounted:
     /// name, source root, and whether a rejected copy falls back to a restore.
-    live_npm: Vec<(String, PathBuf, bool)>,
+    deferred_sources: Vec<(String, PathBuf, bool)>,
 }
 
 /// Whether to restore `name` from the store. A fork restores only the caches named with
@@ -234,7 +141,7 @@ pub fn prepare_fuse_caches(
         managed_links: BTreeMap::new(),
         cache_dirs: Vec::new(),
         reports: Vec::new(),
-        live_npm: Vec::new(),
+        deferred_sources: Vec::new(),
     };
     let Some(cid) = commit_oid else { return Ok(out) };
     if let Some(commit) = repo.get_commit(cid)? {
@@ -265,10 +172,9 @@ pub fn prepare_fuse_caches(
         if !selected && from.is_none() { continue; }
         out.managed_links.insert(decl.path.clone(), dir.to_string_lossy().to_string());
         out.cache_dirs.push((cname.clone(), decl.clone(), dir.clone()));
-        // A Node cache needs the destination lockfile and packages to be visible.
-        if adapter_for_name(&decl.adapter).name() == "npm" {
+        if adapter_for_name(&decl.adapter).needs_workspace() {
             fs::create_dir_all(&dir)?;
-            out.live_npm.extend(from.map(|src| (cname.clone(), src.to_path_buf(), selected)));
+            out.deferred_sources.extend(from.map(|src| (cname.clone(), src.to_path_buf(), selected)));
             continue;
         }
         let platform = PlatformKey::for_adapter(&decl.adapter);
@@ -297,10 +203,10 @@ pub fn prepare_fuse_caches(
 impl FuseWarmCaches {
     pub fn finish_mount(&mut self, repo: &Repo, owner: &str, root: &Path, head: Option<&str>) -> Result<()> {
         for (name, decl, dir) in &self.cache_dirs {
-            if adapter_for_name(&decl.adapter).name() != "npm" || self.reports.iter().any(|r| r.cache_name == *name) {
+            if !adapter_for_name(&decl.adapter).needs_workspace() || self.reports.iter().any(|r| r.cache_name == *name) {
                 continue;
             }
-            let live = self.live_npm.iter().find(|(n, ..)| n == name);
+            let live = self.deferred_sources.iter().find(|(n, ..)| n == name);
             let restore = head.filter(|_| live.is_none_or(|(.., selected)| *selected)).map(|cid| move || {
                 CacheManager::restore_into_workspace(repo, owner, root, name, decl, cid,
                     &PlatformKey::for_adapter(&decl.adapter), direct_unpack_enabled(), false)
@@ -409,10 +315,7 @@ impl MaterializeReport {
     }
 }
 
-/// Compute the native directory for a cache declaration so its leaf directory name
-/// matches the basename of `decl_path` (e.g. `.../caches/<scope>/<cname>/node_modules`).
-/// Preserving the leaf name is critical for tools like Node.js CJS module resolution,
-/// which resolves symlinks via `realpath()` and walks up looking for `node_modules/`.
+/// Preserve the declared basename for tools resolving paths through managed links.
 pub fn cache_native_dir(
     project_dir: &Path,
     scope: &str,
@@ -462,8 +365,6 @@ impl CacheManager {
             bail!("cache source path is not a directory: {}", src_dir.display());
         }
 
-        // Determine origin root BEFORE ingesting (so Cargo/Node/Ninja adapters know where
-        // the build originated without modifying `src_dir`).
         let origin_root = match explicit_origin_root {
             Some(root) => {
                 let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -472,13 +373,11 @@ impl CacheManager {
             None => infer_origin_root(repo, src_dir, &real_src)?,
         };
         let baseline_mtime = dir_mtime(&real_src, i64::max).unwrap_or_else(now_unix);
-        let lockfile_hash = match adapter.to_ascii_lowercase().as_str() {
-            "npm" | "pnpm" | "yarn" | "bun" | "node" => match origin_root.as_deref() {
-                Some(root) => NodeAdapter::compute_lockfile_hash(Path::new(root))?,
-                None => None,
-            },
-            _ => None,
-        };
+        let mut meta = CacheOriginMeta { adapter: adapter.into(), baseline_mtime, ..Default::default() };
+        if let Some(root) = &origin_root {
+            adapter_for_name(adapter).capture_inputs(Path::new(root), &mut meta)?;
+        }
+        meta.origin_root = origin_root;
 
         // 1. Heavy disk/pool work happens completely outside any SQLite transaction!
         let (raw_tree_id, total_bytes) = repo
@@ -488,12 +387,6 @@ impl CacheManager {
 
         // Attach sidecar origin metadata inside the content-addressed root tree so `src_dir`
         // remains untouched on disk while `tree_id` carries origin info across machines/lines.
-        let meta = CacheOriginMeta {
-            origin_root,
-            adapter: adapter.to_string(),
-            baseline_mtime,
-            lockfile_hash,
-        };
         let tree_id = attach_origin_meta_to_tree(repo, &raw_tree_id, &meta)?;
 
         // 2. Short WAL metadata transaction (millisecond-transaction invariant).
@@ -691,9 +584,7 @@ impl CacheManager {
         let mut meta = CacheOriginMeta::load(dir).ok().flatten().unwrap_or_default();
         meta.origin_root = Some(from.to_string_lossy().into_owned());
         meta.baseline_mtime = dir_mtime(dir, i64::min).unwrap_or_else(now_unix);
-        if meta.lockfile_hash.is_none() && adapter_for_name(&decl.adapter).name() == "npm" {
-            meta.lockfile_hash = NodeAdapter::compute_lockfile_hash(from)?;
-        }
+        adapter_for_name(&decl.adapter).capture_inputs(from, &mut meta)?;
         let res = meta.save(dir).and_then(|_| relocate_dir(dir, to, &decl.path, &decl.adapter, meta.baseline_mtime, true, true));
         match res {
             Ok((reloc, eff)) => {
@@ -723,7 +614,7 @@ impl CacheManager {
         let rep = Self::restore_into_workspace(
             repo, line_name, line_root, cache_name, cache_decl, commit_oid, platform, direct_unpack, true,
         )?;
-        // Soundness invariant for mtime-based build systems (Cargo, Ninja):
+        // Soundness invariant for mtime-based build systems:
         // unchanged files < eff_baseline; changed/dirty files > eff_baseline.
         if let (Some(from), Some(eff)) = (rep.inherited_from.as_deref(), rep.baseline_mtime)
             && adapter_is_mtime_based(&cache_decl.adapter)

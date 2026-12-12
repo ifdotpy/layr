@@ -26,6 +26,7 @@ mod cmd_vcs;
 mod context;
 mod host_vfs;
 mod import_v1;
+mod jobs;
 mod mcp;
 mod sync_loop;
 
@@ -107,24 +108,7 @@ enum Cmd {
         paths: Vec<String>,
     },
     /// Unified diff (auto-summarizes large diffs; pass `--full` or paths)
-    Diff {
-        rev1: Option<String>,
-        rev2: Option<String>,
-        #[arg(long)]
-        layer: Option<String>,
-        /// Filter by file or folder prefix
-        #[arg(long = "path", alias = "dir")]
-        path: Option<String>,
-        /// Show file stat summary only
-        #[arg(long)]
-        stat: bool,
-        /// Disable auto-summary on large diffs
-        #[arg(long)]
-        full: bool,
-        /// Optional path filters after `--`
-        #[arg(last = true)]
-        paths: Vec<String>,
-    },
+    Diff(cmd_vcs::DiffArgs),
     /// Commit history (revsets + `--author`/`--since`/`--until`/`--grep`/`--path`)
     Log {
         revset: Option<String>,
@@ -204,40 +188,7 @@ enum Cmd {
         body: String,
     },
     /// Land line into `main` or merge `<rev>` (`-m`, `--rebase`, `--close`, `--expect`)
-    Land {
-        /// Rev/line to merge (omit to land `@` into `main`)
-        rev: Option<String>,
-        /// Target line/ref (default: `main`)
-        #[arg(long)]
-        target: Option<String>,
-        /// Auto-snapshot dirty `main` edits before landing
-        #[arg(short = 'm', long, action = clap::ArgAction::Append)]
-        message: Vec<String>,
-        /// Rebase onto target before landing (retries on race)
-        #[arg(long)]
-        rebase: bool,
-        /// Close feature line after clean land
-        #[arg(long)]
-        close: bool,
-        /// CAS guard: expected target OID
-        #[arg(long = "expect", alias = "expect-head")]
-        expect: Option<String>,
-        /// Submit to merge queue
-        #[arg(long)]
-        queue: bool,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long, hide_short_help = true, help_heading = "Advanced")]
-        speculative: bool,
-        #[arg(long, default_value_t = 4, hide_short_help = true, help_heading = "Advanced")]
-        max_parallel: usize,
-        #[arg(long = "peers", value_delimiter = ',', hide_short_help = true, help_heading = "Advanced")]
-        peers: Vec<String>,
-        #[arg(long)]
-        drain: bool,
-        #[arg(long = "list-queue", alias = "ls")]
-        list_queue: bool,
-    },
+    Land(cmd_surface::LandOptions),
     /// Attach signed release artifacts or publish to Layr Cloud
     Release {
         tag: String,
@@ -972,20 +923,10 @@ enum MemoCmd {
     Run {
         #[arg(long)]
         name: String,
-        #[arg(long, default_value = ".")]
-        workspace: PathBuf,
-        #[arg(long = "env-key")]
-        env_keys: Vec<String>,
-        #[arg(long = "exclude")]
-        exclude: Vec<String>,
-        #[arg(long = "input")]
-        extra_inputs: Vec<String>,
+        #[command(flatten)]
+        options: cmd_node::MemoOptions,
         #[arg(long)]
         remote: Option<String>,
-        #[arg(long)]
-        cache_failures: bool,
-        #[arg(long)]
-        no_cache: bool,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -1311,28 +1252,16 @@ fn run_cli(cli: Cli) -> Result<i32> {
             priority,
         } => cmd_surface::cmd_new(&ctx, src, name, from_git, full, remote_name, priority)?,
         Cmd::Fork(opts) => cmd_surface::cmd_fork(&ctx, opts)?,
-        Cmd::Close {
-            name,
-            force,
-            reason,
-            pod_id,
-            socket,
-        } => cmd_surface::cmd_close(&ctx, name, force, reason, pod_id, socket)?,
+        Cmd::Close { pod_id: Some(pid), socket, .. } => cmd_node::cmd_node_unmount(&ctx, socket, pid)?,
+        Cmd::Close { name, force, reason, .. } => {
+            let name = name.ok_or_else(|| anyhow::anyhow!("specify a workspace name: `layr close <name>`"))?;
+            cmd_vcs::cmd_line_delete(&ctx, name, force, reason.as_deref())?;
+        }
         Cmd::Snap(opts) => cmd_surface::cmd_snap(&ctx, opts)?,
         Cmd::Status { paths } => cmd_vcs::cmd_status(&ctx, paths)?,
-        Cmd::Diff {
-            rev1,
-            rev2,
-            layer,
-            path,
-            stat,
-            full,
-            mut paths,
-        } => {
-            if let Some(p) = path {
-                paths.insert(0, p);
-            }
-            cmd_vcs::cmd_diff(&ctx, rev1, rev2, layer, paths, stat, full)?
+        Cmd::Diff(opts) => {
+            let body = opts.render(&ctx, false)?;
+            print!("{body}");
         }
         Cmd::Log {
             revset,
@@ -1363,22 +1292,12 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 },
             )?
         }
-        Cmd::Undo {
-            log,
-            limit,
-            checkpoint,
-            checkpoints,
-            reason,
-            expected_op_id,
-        } => cmd_surface::cmd_undo_surface(
-            &ctx,
-            log,
-            limit,
-            checkpoint,
-            checkpoints,
-            reason,
-            expected_op_id,
-        )?,
+        Cmd::Undo { checkpoints: true, .. } => cmd_vcs::cmd_checkpoint_list(&ctx)?,
+        Cmd::Undo { log: true, limit, .. } => cmd_vcs::cmd_op_log(&ctx, limit)?,
+        Cmd::Undo { checkpoint: Some(epoch), reason, .. } => {
+            cmd_vcs::cmd_checkpoint_rollback(&ctx, Some(epoch), reason.as_deref())?;
+        }
+        Cmd::Undo { expected_op_id, reason, .. } => cmd_vcs::cmd_undo(&ctx, expected_op_id, reason.as_deref())?,
         Cmd::Run(opts) => return cmd_surface::cmd_run_unified(&ctx, opts),
         Cmd::Layer { sub } => match sub {
             LayerCmd::List => cmd_vcs::cmd_layer_list(&ctx)?,
@@ -1447,38 +1366,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 cmd_collab::cmd_review(&ctx, cid, verdict, body)?;
             }
         },
-        Cmd::Land {
-            rev,
-            target,
-            message,
-            rebase,
-            close,
-            expect,
-            queue,
-            title,
-            speculative,
-            max_parallel,
-            peers,
-            drain,
-            list_queue,
-        } => cmd_surface::cmd_land(
-            &ctx,
-            rev,
-            target,
-            expect,
-            queue,
-            title,
-            speculative,
-            max_parallel,
-            peers,
-            drain,
-            list_queue,
-            cmd_vcs::LandExtra {
-                message: if message.is_empty() { None } else { Some(message.join("\n\n")) },
-                rebase,
-                close,
-            },
-        )?,
+        Cmd::Land(opts) => return opts.run(&ctx),
         Cmd::Release {
             tag,
             rev,
@@ -1653,7 +1541,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             target,
             title,
             expect,
-        } => cmd_vcs::cmd_merge(
+        } => return cmd_vcs::cmd_merge(
             &ctx,
             Some(rev),
             queue,
@@ -1661,7 +1549,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             title,
             expect,
             cmd_vcs::LandExtra::default(),
-        )?,
+        ),
         Cmd::Line { sub } => match sub {
             LineCmd::New {
                 name,
@@ -1683,12 +1571,12 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 &[],
             )?,
             LineCmd::List => cmd_vcs::cmd_line_list(&ctx)?,
-            LineCmd::Delete { name, force } => cmd_vcs::cmd_line_delete(&ctx, name, force)?,
+            LineCmd::Delete { name, force } => cmd_vcs::cmd_line_delete(&ctx, name, force, None)?,
             LineCmd::Fork { dst, from_line } => cmd_vcs::cmd_line_fork(&ctx, dst, from_line, &[])?,
         },
         Cmd::Checkpoint { sub } => match sub {
             CheckpointCmd::Save { message } => cmd_vcs::cmd_checkpoint_save(&ctx, message)?,
-            CheckpointCmd::Rollback { epoch } => cmd_vcs::cmd_checkpoint_rollback(&ctx, epoch)?,
+            CheckpointCmd::Rollback { epoch } => cmd_vcs::cmd_checkpoint_rollback(&ctx, epoch, None)?,
             CheckpointCmd::List => cmd_vcs::cmd_checkpoint_list(&ctx)?,
         },
         Cmd::Cache { sub } => match sub {
@@ -1823,34 +1711,9 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 peer,
             } => cmd_node::cmd_snapshotter_serve(socket, root, node_socket, peer)?,
         },
-        Cmd::Memo { sub } => match sub {
-            MemoCmd::Run {
-                name,
-                workspace,
-                env_keys,
-                exclude,
-                extra_inputs,
-                remote,
-                cache_failures,
-                no_cache,
-                command,
-            } => {
-                let code = cmd_node::cmd_memo_run(
-                    &ctx,
-                    name,
-                    workspace,
-                    env_keys,
-                    exclude,
-                    extra_inputs,
-                    remote,
-                    cache_failures,
-                    no_cache,
-                    Vec::new(),
-                    command,
-                )?;
-                return Ok(code);
-            }
-        },
+        Cmd::Memo { sub: MemoCmd::Run { name, options, remote, command } } => {
+            return cmd_node::cmd_memo_run(&ctx, name, options, remote, layr_run::LeaseMode::Disabled, command);
+        }
         Cmd::Debug { sub } => match sub {
             DebugCmd::Freeze {
                 socket,

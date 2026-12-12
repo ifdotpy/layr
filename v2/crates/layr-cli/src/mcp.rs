@@ -1,8 +1,7 @@
 //! Native Model Context Protocol (`MCP`) stdio JSON-RPC 2.0 server (`layr mcp serve`).
 //!
-//! All 12 advertised tools (plus hidden backward-compat handlers) execute **100% in-process**
-//! against `layr-core`, `layr-collab`, `layr-cache`, `layr-run`, and `layr-node` (zero subprocess
-//! self-exec overhead; server stdout stays strictly reserved for JSON-RPC 2.0 frames).
+//! All requests are dispatched in process. Only a detached background attempt
+//! outlives the session and gets its own worker.
 
 use crate::cmd_surface;
 use crate::cmd_vcs;
@@ -44,53 +43,57 @@ const MCP_INSTRUCTIONS: &str = "Start with layr_status and follow next[]. Before
 fn tool_definitions() -> Value {
     json!({
         "tools": [
-            { "name": "layr_status", "description": "Line status, ahead/behind, checkpoint, checks, overlaps, next[]. Pass `path` for sibling overlap.",
+            { "name": "layr_status", "description": "Line status, next steps and overlapping edits.",
               "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_why", "description": "File/line provenance, review/check evidence, rejected notes, and active sibling edits in one call.",
+            { "name": "layr_why", "description": "Line origins, reviews, checks and sibling edits.",
               "inputSchema": { "type": "object", "required": ["path"], "properties": {
                 "path": { "type": "string" }, "rev": { "type": "string" }, "start_line": { "type": "integer" },
                 "end_line": { "type": "integer" }, "layer": { "type": "string" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_show", "description": "Read exact file (`path`), saved run log (`log_ref`), or commit changed_files/attachments.",
+            { "name": "layr_show", "description": "Read a file, log_ref or commit.",
               "inputSchema": { "type": "object", "properties": {
                 "rev": { "type": "string" }, "path": { "type": "string" }, "log_ref": { "type": "string" },
                 "start_line": { "type": "integer" }, "end_line": { "type": "integer" }, "max_bytes": { "type": "integer" },
                 "layer": { "type": "string" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_review", "description": "List changes (omit `id`) or inspect one change with reviews and attachments.",
+            { "name": "layr_review", "description": "List changes or inspect one by id.",
               "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "status": { "type": "string" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_fork", "description": "Create an instant CoW workspace (omit `name` to list).",
+            { "name": "layr_fork", "description": "Create a workspace or list all.",
               "inputSchema": { "type": "object", "properties": {
                 "name": { "type": "string" }, "from": { "type": "string" }, "mount": { "type": "array", "items": { "type": "string" } },
                 "no_private": { "type": "boolean" }, "read_only": { "type": "boolean" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_close", "description": "Remove workspace (`force` discards dirty). Pass `reason` to log why an approach failed.",
+            { "name": "layr_close", "description": "Drop workspace. force discards edits, reason records why.",
               "inputSchema": { "type": "object", "required": ["name"], "properties": {
                 "name": { "type": "string" }, "force": { "type": "boolean" }, "reason": { "type": "string" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_snap", "description": "Commit (`message`, optional `paths`), checkpoint (omit `message`), or save cache (`artifact`).",
+            { "name": "layr_snap", "description": "Commit with message, checkpoint without, or save artifact.",
               "inputSchema": { "type": "object", "properties": {
                 "message": { "type": "string" }, "layer": { "type": "string" }, "paths": { "type": "array", "items": { "type": "string" } },
                 "checkpoint": { "type": "boolean" }, "artifact": { "type": "string" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_undo", "description": "Undo last op (`expected_op_id` for CAS), op-log (`log`), or rollback `checkpoint`. Optional `reason`.",
+            { "name": "layr_undo", "description": "Undo with expected_op_id, list log or restore checkpoint.",
               "inputSchema": { "type": "object", "properties": {
                 "log": { "type": "boolean" }, "checkpoint": { "type": "integer" }, "expected_op_id": { "type": "string" },
                 "reason": { "type": "string" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_diff", "description": "Unified diff of working copy or between two revisions (optional `path` filter).",
+            { "name": "layr_diff", "description": "Diff of work or rev1..rev2. Use compact for ranges, hunk ID.N with the same filters, full for all.",
               "inputSchema": { "type": "object", "properties": {
                 "rev1": { "type": "string" }, "rev2": { "type": "string" }, "path": { "type": "string" },
+                "compact": { "type": "boolean" }, "hunk": { "type": "string" }, "full": { "type": "boolean" }, "stat": { "type": "boolean" },
                 "layer": { "type": "string" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_log", "description": "Compact commit log (revsets + optional `author`, `since`, `until`, `grep`, `path` filters).",
+            { "name": "layr_log", "description": "Filtered commit log.",
               "inputSchema": { "type": "object", "properties": {
                 "revset": { "type": "string" }, "author": { "type": "string" }, "since": { "type": "string" },
                 "until": { "type": "string" }, "grep": { "type": "string" }, "path": { "type": "string" },
                 "layer": { "type": "string" }, "limit": { "type": "integer" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_run", "description": "Run declared check or command (returns compact RunDigest + `log_ref`), or memoized command (`memo`).",
+            { "name": "layr_run", "description": "Run on HEAD or work. bg returns id. Read via id and byte cursor, compare with a prior id.",
               "inputSchema": { "type": "object", "properties": {
-                "check": { "type": "string" }, "memo": { "type": "string" }, "on_peer": { "type": "string" },
+                "bg": { "type": "boolean" }, "id": { "type": "string" }, "wait": { "type": "boolean" },
+                "cursor": { "type": "integer" }, "cancel": { "type": "boolean" },
+                "artifact": { "type": "string" }, "compare": { "type": "string" },
+                "work": { "type": "boolean" }, "check": { "type": "string" }, "memo": { "type": "string" }, "on_peer": { "type": "string" },
                 "sandbox": { "type": "boolean" }, "exclusive": { "type": "boolean" },
                 "slots": { "type": "integer" }, "no_lease": { "type": "boolean" },
                 "command": { "type": "array", "items": { "type": "string" } }, "cwd": { "type": "string" } } } },
-            { "name": "layr_land", "description": "Land into target (`message` auto-snaps, `rebase` auto-rebases, `close` removes feature line, `expect` CAS).",
+            { "name": "layr_land", "description": "Land with expect CAS. message snaps, rebase rebases, close drops source.",
               "inputSchema": { "type": "object", "properties": {
                 "rev": { "type": "string" }, "target": { "type": "string" }, "message": { "type": "string" },
-                "rebase": { "type": "boolean" }, "close": { "type": "boolean" }, "expect": { "type": "string" },
+                "preview": { "type": "boolean" }, "rebase": { "type": "boolean" }, "close": { "type": "boolean" }, "expect": { "type": "string" },
                 "queue": { "type": "boolean" }, "cwd": { "type": "string" } } } }
         ]
     })
@@ -193,15 +196,6 @@ struct LogArgs {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct DiffArgs {
-    rev1: Option<String>,
-    rev2: Option<String>,
-    layer: Option<String>,
-    path: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
 struct ForkArgs {
     name: Option<String>,
     from: Option<String>,
@@ -236,6 +230,10 @@ struct UndoArgs {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct RunArgs {
+    #[serde(flatten)]
+    control: crate::jobs::Control,
+    #[serde(deserialize_with = "de_opt_bool")]
+    work: bool,
     command: Vec<String>,
     #[serde(deserialize_with = "de_opt_bool")]
     exclusive: bool,
@@ -252,6 +250,8 @@ struct RunArgs {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct LandArgs {
+    #[serde(deserialize_with = "de_opt_bool")]
+    preview: bool,
     rev: Option<String>,
     target: Option<String>,
     message: Option<String>,
@@ -431,17 +431,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, args: &Value) -> InProcessDispa
                     .collect();
                 Ok(serde_json::to_string(&compact)?)
             }
-            "layr_diff" => {
-                let a: DiffArgs = de_args(args)?;
-                let paths: Vec<String> = non_empty(a.path).into_iter().collect();
-                cmd_vcs::query_diff(
-                    &req_ctx,
-                    non_empty(a.rev1).as_deref(),
-                    non_empty(a.rev2).as_deref(),
-                    non_empty(a.layer).as_deref(),
-                    &paths,
-                )
-            }
+            "layr_diff" => de_args::<cmd_vcs::DiffArgs>(args)?.render(&req_ctx, true),
             "layr_fork" => {
                 let a: ForkArgs = de_args(args)?;
                 let repo = req_ctx.open_repo()?;
@@ -519,16 +509,9 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, args: &Value) -> InProcessDispa
                 let repo = req_ctx.open_repo()?;
                 let reason = non_empty(a.reason);
                 if let Some(ep) = a.checkpoint {
-                    let active = req_ctx.active_line();
-                    let note_ctx = reason.map(|r| {
-                        let paths = cmd_surface::collect_line_touched_paths(&repo, &active);
-                        let head = repo.get_line(&active).ok().flatten().and_then(|l| l.layer_heads.get("main").cloned());
-                        (head, paths, r)
-                    });
-                    let val = cmd_vcs::execute_checkpoint_rollback(&req_ctx, Some(ep))?;
-                    if let Some((head, paths, r)) = note_ctx && !paths.is_empty() {
-                        let _ = cmd_surface::record_rejected_note(&repo, head.as_deref(), &r, &paths);
-                    }
+                    let (val, _) = cmd_vcs::discard(&repo, &req_ctx.active_line(), reason.as_deref(), || {
+                        cmd_vcs::execute_checkpoint_rollback(&req_ctx, &repo, Some(ep))
+                    })?;
                     return Ok(serde_json::to_string(&val)?);
                 }
                 if a.log {
@@ -553,15 +536,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, args: &Value) -> InProcessDispa
                     Some(s) if s.trim().is_empty() => anyhow::bail!("parameter `expected_op_id` cannot be empty"),
                     Some(s) => Some(s),
                 };
-                let pre_heads = reason.as_ref().map(|_| cmd_surface::snapshot_all_line_main_heads(&repo));
-                let undone = cmd_vcs::undo_with_fuse_sync(&req_ctx, &repo, expected_op.as_deref())?;
-                if let (Some(r), Some(pre)) = (&reason, &pre_heads) {
-                    let (target_oid, paths) = cmd_surface::diff_undone_line_heads(&repo, pre);
-                    let fallback = target_oid.is_none().then(|| {
-                        repo.get_line(&req_ctx.active_line()).ok().flatten().and_then(|l| l.layer_heads.get("main").cloned())
-                    }).flatten();
-                    let _ = cmd_surface::record_rejected_note(&repo, target_oid.as_deref().or(fallback.as_deref()), r, &paths);
-                }
+                let (undone, _) = cmd_vcs::undo_with_fuse_sync(&req_ctx, &repo, expected_op.as_deref(), reason.as_deref())?;
                 Ok(serde_json::to_string(&undone)?)
             }
             "layr_run" => {
@@ -572,8 +547,8 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, args: &Value) -> InProcessDispa
                 }
                 let lease_mode = layr_run::resolve_lease_mode(a.exclusive, a.slots, a.no_lease)?;
                 if let Some(memo_name) = non_empty(a.memo) {
-                    if a.sandbox {
-                        anyhow::bail!("`memo` cannot be combined with `sandbox: true`");
+                    if a.sandbox || a.work || a.control.bg || a.control.id.is_some() {
+                        anyhow::bail!("`memo` cannot be combined with `sandbox: true` or `work`");
                     }
                     if non_empty(a.on_peer).is_some() {
                         anyhow::bail!("`memo` cannot be combined with `on_peer`");
@@ -581,34 +556,25 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, args: &Value) -> InProcessDispa
                     if non_empty(a.check).is_some() {
                         anyhow::bail!("`memo` cannot be combined with `check`");
                     }
-                    let lease = layr_run::MachineLease::acquire(&req_ctx.home, lease_mode)?;
-                    let extra_env = lease.ticket_id().map(|t| (layr_run::LEASE_TICKET_ENV.to_string(), t.to_string())).into_iter().collect();
-                    let rep = layr_node::run_memoized(&req_ctx.home, &layr_node::MemoRunSpec {
-                        project: req_ctx.project.clone().unwrap_or_else(|| "default".to_string()),
-                        name: memo_name, workspace: req_ctx.cwd.clone(), command: a.command,
-                        env_keys: Vec::new(), exclude_prefixes: vec![".git".to_string()],
-                        remote_url: None, cache_failures: false, no_cache: false, extra_inputs: Vec::new(), extra_env,
-                    })?;
+                    let options = crate::cmd_node::MemoOptions { workspace: req_ctx.cwd.clone(), ..Default::default() };
+                    let project = req_ctx.project.clone().unwrap_or_else(|| "default".to_string());
+                    let rep = options.execute(&req_ctx, project, memo_name, a.command, None, lease_mode)?;
                     return Ok(serde_json::to_string(&rep)?);
                 }
-                let repo = req_ctx.open_repo()?;
-                let res = layr_run::run_with_host(&repo, layr_run::RunSpec {
-                    rev: "@".to_string(),
-                    line_context: Some(req_ctx.active_line()),
-                    check_name: non_empty(a.check),
-                    command: a.command,
-                    on_peer: non_empty(a.on_peer),
-                    sandbox: layr_run::SandboxPolicy { enabled: a.sandbox, ..Default::default() },
-                    lease: lease_mode,
-                    ..Default::default()
-                }, crate::cmd_collab::run_host(&repo), None)?;
-                Ok(serde_json::to_string(&cmd_surface::build_run_digest(&repo, &res))?)
+                let result = crate::jobs::dispatch(&req_ctx, cmd_surface::UnifiedRunOptions {
+                    control: a.control,
+                    rev: "@".into(), work: a.work, check: non_empty(a.check), command: a.command,
+                    on_peer: non_empty(a.on_peer), sandbox: a.sandbox, exclusive: a.exclusive,
+                    slots: a.slots, no_lease: a.no_lease, ..Default::default()
+                })?;
+                Ok(result.to_string())
             }
             "layr_land" => {
                 require_explicit_cwd_in_line(cwd_override, &req_ctx)?;
                 let a: LandArgs = de_args(args)?;
-                let extra = cmd_vcs::LandExtra { message: non_empty(a.message), rebase: a.rebase, close: a.close };
+                let extra = cmd_vcs::LandExtra { preview: a.preview, message: non_empty(a.message), rebase: a.rebase, close: a.close };
                 match cmd_vcs::execute_land(&req_ctx, non_empty(a.rev), a.queue, non_empty(a.target), None, a.expect, extra)? {
+                    cmd_vcs::LandOutcome::Preview(report, _) => Ok(report.to_string()),
                     cmd_vcs::LandOutcome::Queued(ch) => Ok(serde_json::to_string(&ch)?),
                     cmd_vcs::LandOutcome::Merged { result, .. } => Ok(serde_json::to_string(&result)?),
                 }
@@ -620,19 +586,10 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, args: &Value) -> InProcessDispa
                 }
                 let reason = non_empty(a.reason);
                 let repo = req_ctx.open_repo()?;
-                let note_ctx = reason.as_ref().map(|r| {
-                    let paths = cmd_surface::collect_line_touched_paths(&repo, &a.name);
-                    let head = repo.get_line(&a.name).ok().flatten().and_then(|l| l.layer_heads.get("main").cloned());
-                    (head, paths, r.clone())
-                });
-                cmd_vcs::close_line_checked(&req_ctx, &repo, &a.name, a.force)?;
-                let note_warning = note_ctx
-                    .filter(|(_, paths, _)| !paths.is_empty())
-                    .and_then(|(head, paths, r)| {
-                        cmd_surface::record_rejected_note(&repo, head.as_deref(), &r, &paths)
-                            .err()
-                            .map(|e| format!("line closed, but failed to record reason note: {e}"))
-                    });
+                let (_, warning) = cmd_vcs::discard(&repo, &a.name, reason.as_deref(), || {
+                    cmd_vcs::close_line_checked(&req_ctx, &repo, &a.name, a.force)
+                })?;
+                let note_warning = warning.map(|e| format!("line closed, but failed to record reason note: {e}"));
                 Ok(serde_json::to_string(&json!({
                     "closed": a.name, "force": a.force, "reason": reason, "warning": note_warning,
                 }))?)

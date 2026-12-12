@@ -291,13 +291,13 @@ mod tests {
         let mut rcfg = RepoConfig::default();
         rcfg.checks.insert(
             "fast".to_string(),
-            CheckDecl { command: "cargo test".to_string(), save_caches: true, peer: None, inputs: Vec::new() },
+            CheckDecl { command: "./test".to_string(), save_caches: true, ..Default::default() },
         );
         rcfg.caches.insert(
-            "cargo-target".to_string(),
+            "output-cache".to_string(),
             CacheDecl {
                 path: "target".to_string(),
-                adapter: "cargo".to_string(),
+                adapter: "example".to_string(),
                 history: 3,
                 limit_gb: 20,
             },
@@ -2251,7 +2251,7 @@ url = "git://example.com/repo.git"
         fs::write(
             r18_main.join("layr.toml"),
             "[layers.priv]\nvisibility = \"private\"\npaths = [\"secret/**\"]\nauto_snap = true\n\
-             [checks.test]\ncommand = \"cargo test\"\nsave_caches = true\ninputs = [\"src/**\"]\n",
+             [checks.test]\ncommand = \"./test\"\nsave_caches = true\ninputs = [\"src/**\"]\n",
         ).unwrap();
         fs::write(
             r18.project_dir.join("layr.toml"),
@@ -2259,7 +2259,7 @@ url = "git://example.com/repo.git"
         ).unwrap();
         let eff_ov = r18.load_effective_config(Some(&r18_main)).unwrap();
         assert!(!eff_ov.layers["priv"].auto_snap, "local auto_snap=false must override committed true");
-        assert_eq!(eff_ov.checks["test"].command, "cargo test", "omitted local command must keep committed command");
+        assert_eq!(eff_ov.checks["test"].command, "./test", "omitted local command must keep committed command");
         assert!(!eff_ov.checks["test"].save_caches, "local save_caches=false must override committed true");
         assert!(eff_ov.checks["test"].inputs.is_empty(), "local inputs=[] must override committed inputs");
 
@@ -2335,7 +2335,7 @@ url = "git://example.com/repo.git"
         });
         r18.save_repo_config(&loc_rt).unwrap();
         let eff_after_rt = r18.load_effective_config(Some(&r18_main)).unwrap();
-        assert_eq!(eff_after_rt.checks["test"].command, "cargo test", "save_repo_config must not wipe committed command");
+        assert_eq!(eff_after_rt.checks["test"].command, "./test", "save_repo_config must not wipe committed command");
         assert!(!eff_after_rt.checks["test"].save_caches);
         assert!(eff_after_rt.checks["test"].inputs.is_empty(), "save_repo_config must preserve explicit inputs = []");
 

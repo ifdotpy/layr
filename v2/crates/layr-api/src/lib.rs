@@ -285,6 +285,8 @@ pub struct WhyCheckEvidence {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WhyOrigin {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge: bool,
     pub oid: String,
     pub change_id: String,
     pub author: String,
@@ -310,6 +312,8 @@ pub struct WhyOrigin {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WhyReport {
+    #[serde(default)]
+    pub attribution_mode: String,
     pub api_major: u32,
     pub oid: String,
     pub layer: String,
@@ -335,10 +339,27 @@ pub struct WhyReport {
 // Compact run output digest (`layr run --json` & MCP `layr_run`)
 // =============================================================================
 
+/// Identity of one local attempt. Private layer names and lease tokens stay local.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunInfo {
+    pub id: String,
+    pub kind: String,
+    pub tree: String,
+    pub snapshot: String,
+    pub freshness: String,
+    pub lease: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_save_skipped: bool,
+}
+
 /// Token-compact execution summary. Full combined output is stored in the local
 /// content-addressed object pool under `log_ref` and can be read on demand.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunDigest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunInfo>,
     pub exit_code: i32,
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

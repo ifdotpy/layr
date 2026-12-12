@@ -45,9 +45,8 @@ pub(crate) fn run_host(repo: &Repo) -> Option<&'static dyn RunHost> {
     host_health(&repo.home).filter(|h| h.vfs_backend.starts_with("linux-fuse3")).map(|_| &FuseHost as &dyn RunHost)
 }
 
-pub fn cmd_run(ctx: &CliCtx, opts: crate::cmd_surface::UnifiedRunOptions) -> Result<i32> {
-    let repo = ctx.open_repo()?;
-    let host = run_host(&repo);
+pub fn execute_run(ctx: &CliCtx, repo: &Repo, opts: crate::cmd_surface::UnifiedRunOptions, job: Option<std::sync::Arc<layr_run::Job>>) -> Result<(layr_run::RunResult, Option<String>)> {
+    let host = run_host(repo);
     let state_id = std::cell::OnceCell::new();
     let freeze = |root: &Path, spec: &RunSpec, code, managed: &BTreeMap<PathBuf, (PathBuf, i64)>| {
         let capture = layr_node::DebugFreezeSpec {
@@ -62,7 +61,7 @@ pub fn cmd_run(ctx: &CliCtx, opts: crate::cmd_surface::UnifiedRunOptions) -> Res
         }
     };
     let spec = RunSpec {
-        rev: opts.rev, line_context: Some(ctx.active_line()), command: opts.command,
+        job, work: opts.work, rev: opts.rev, line_context: Some(ctx.active_line()), command: opts.command,
         check_name: opts.check, on_peer: opts.on_peer, save_caches: opts.save_caches, keep_workspace: opts.keep,
         sandbox: SandboxPolicy {
             enabled: opts.sandbox, no_private: opts.no_private, no_network: opts.no_net, ..Default::default()
@@ -70,15 +69,19 @@ pub fn cmd_run(ctx: &CliCtx, opts: crate::cmd_surface::UnifiedRunOptions) -> Res
         lease: resolve_lease_mode(opts.exclusive, opts.slots, opts.no_lease)?,
         ..Default::default()
     };
-    let res = layr_run::run_with_host(&repo, spec, host, opts.freeze_on_fail.then_some(&freeze))?;
+    let res = layr_run::run_with_host(repo, spec, host, opts.freeze_on_fail.then_some(&freeze))?;
     if res.exit_code != 0 && opts.freeze_on_fail && res.runner_peer != repo.global_cfg.peer.id {
         eprintln!("warning: remote run workspace unavailable for --freeze-on-fail");
     }
-    if ctx.json {
-        let mut digest = crate::cmd_surface::build_run_digest(&repo, &res);
-        digest.state_id = state_id.into_inner();
-        ctx.emit_json(&digest)?;
-    } else if res.skipped_unchanged {
+    Ok((res, state_id.into_inner()))
+}
+
+pub fn print_run(repo: &Repo, res: &layr_run::RunResult, state_id: Option<&str>) {
+    if let Some(info) = &res.run {
+        eprintln!("[{}] {}={} workspace={}{}", info.id, info.kind, short_oid(&info.tree), info.freshness,
+            if info.cache_save_skipped { " cache publication skipped" } else { "" });
+    }
+    if res.skipped_unchanged {
         eprintln!(
             "[layr run] commit={} exit=0 SKIPPED_UNCHANGED (reused from {})",
             short_oid(&res.commit_oid),
@@ -88,14 +91,14 @@ pub fn cmd_run(ctx: &CliCtx, opts: crate::cmd_surface::UnifiedRunOptions) -> Res
             eprintln!("[layr run] signed check attachment: {att}");
         }
     } else {
-        if let Some(id) = state_id.get() { eprintln!("[layr run] frozen state_id={id}"); }
+        if let Some(id) = state_id { eprintln!("[layr run] frozen state_id={id}"); }
         if !res.stdout.is_empty() {
             print!("{}", res.stdout);
         }
         if !res.stderr.is_empty() {
             eprint!("{}", res.stderr);
         }
-        let backend = if host.is_some() && res.runner_peer == repo.global_cfg.peer.id { "/fuse3" } else { "" };
+        let backend = if run_host(repo).is_some() && res.runner_peer == repo.global_cfg.peer.id { "/fuse3" } else { "" };
         eprintln!(
             "[layr run{backend}] commit={} peer={} exit={} duration={}ms caches_saved={}",
             short_oid(&res.commit_oid),
@@ -111,7 +114,6 @@ pub fn cmd_run(ctx: &CliCtx, opts: crate::cmd_surface::UnifiedRunOptions) -> Res
             eprintln!("[layr run] workspace kept at: {ws}");
         }
     }
-    Ok(res.exit_code)
 }
 
 pub fn cmd_bisect(

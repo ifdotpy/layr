@@ -429,9 +429,7 @@ fn migrate_one_target(
                         check_name.to_string(),
                         CheckDecl {
                             command: normalized_cmd,
-                            save_caches: false,
-                            peer: None,
-                            inputs: Vec::new(),
+                            ..Default::default()
                         },
                     );
                     checks_migrated.push(check_name.to_string());

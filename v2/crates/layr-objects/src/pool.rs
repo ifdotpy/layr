@@ -221,6 +221,40 @@ impl ObjectPool {
         self.put_blob_inner(data, false)
     }
 
+    /// Store a bounded snapshot of a file using the same chunks as put_blob.
+    pub fn put_file(&self, mut file: fs::File) -> Result<ObjectId> {
+        use std::io::Read;
+        let len = file.metadata()?.len();
+        let mut buf = vec![0; len.min(CHUNK_SIZE as u64) as usize];
+        if len <= CHUNK_THRESHOLD as u64 {
+            file.read_exact(&mut buf)?;
+            return self.put_blob(&buf);
+        }
+        let mut chunks = Vec::new();
+        for offset in (0..len).step_by(CHUNK_SIZE) {
+            let part = &mut buf[..(len - offset).min(CHUNK_SIZE as u64) as usize];
+            file.read_exact(part)?;
+            chunks.push(self.put_raw_chunk(part)?);
+        }
+        self.put_chunked_manifest(len, chunks)
+    }
+
+    /// Byte window of a file encoded by put_file or put_blob (fixed-size chunks).
+    pub fn blob_window(&self, id: &ObjectId, pos: u64, limit: usize) -> Result<Vec<u8>> {
+        let slice = |data: &[u8], start: usize| {
+            let rest = data.get(start..).unwrap_or_default();
+            rest[..rest.len().min(limit)].to_vec()
+        };
+        match decode_and_verify_blob_frame(id, &self.get_blob_raw_frame(id)?)? {
+            DecodedBlobFrame::Raw(data) => Ok(slice(&data, usize::try_from(pos)?)),
+            DecodedBlobFrame::Chunked(m) => {
+                if pos >= m.total_len { return Ok(Vec::new()); }
+                let part = m.chunks.get(usize::try_from(pos)? / CHUNK_SIZE).context("short chunk manifest")?;
+                Ok(slice(&self.get_blob(part)?, pos as usize % CHUNK_SIZE))
+            }
+        }
+    }
+
     /// Store already-encrypted envelope bytes with mode 0600 (zero-knowledge storage).
     pub fn put_encrypted_blob(&self, ciphertext: &[u8]) -> Result<ObjectId> {
         self.put_blob_inner(ciphertext, true)
@@ -406,6 +440,12 @@ impl ObjectPool {
             bail!("missing git object {oid}");
         }
         Ok(fs::read(&path)?)
+    }
+
+    pub fn get_git_commit(&self, oid: &GitOid) -> Result<crate::GitCommitData> {
+        let (kind, raw) = self.get_git_object(oid)?;
+        if kind != GitObjKind::Commit { bail!("expected Git commit {oid}, got {kind:?}"); }
+        crate::decode_git_commit(&raw).with_context(|| format!("decode Git commit {oid}"))
     }
 
     pub fn get_git_object(&self, oid: &GitOid) -> Result<(GitObjKind, Vec<u8>)> {

@@ -45,3 +45,61 @@ cargo test --workspace
 # macOS FSKit staticlib + Swift 6 shim verification (isolated DerivedData, never touches /Users/igor/Applications/Layr.app)
 ./crates/layr-vfs-fskit/swift/build-fskit.sh
 ```
+
+## Local run inputs
+
+`layr run` checks the selected commit. `layr run --work --check test` freezes
+tracked and new non-ignored files before queueing. It leaves the source Git
+index and HEAD untouched. Save changes to `layr.toml` and upper layers first.
+Work attempts neither certify a commit nor publish its caches. The JSON
+`run` field identifies the attempt, input tree, layer snapshot and whether
+the source still matches at completion. A checkpoint does not advance HEAD.
+
+For result reuse, name both `inputs` and `tools` in the check declaration.
+List each required tool separately, for example `tools = ["node", "pnpm"]`.
+Use `tools = []` only for checks with no versioned tool dependencies.
+Older checks without this declaration run again. A missing or unknown tool
+also forces execution. Compatible build caches remain available in either case.
+
+## Background runs
+
+Use `layr run --bg --work --check test` to get an ID after input capture.
+A detached local worker shares the regular FIFO lease. Read a page with
+`layr run --id ID --cursor 0` and pass the returned byte cursor back for
+the next page. Pages carry UTF-8 `log` or raw `bytes` for binary fragments.
+Use `--wait` to return the command's exit code, or `--cancel` to stop the
+queued attempt or its running process group. The MCP `layr_run` fields
+have the same names without dashes. A lost worker reports `lost` until GC
+removes its unlocked spool. The last 32 completed local attempts share the log retention window,
+including foreground, MCP and preview checks.
+
+## Comparing experiments and previewing a merge
+
+A local check can name public files relative to the workspace. Each attempt
+collects them before cleanup, including on failure. Such checks always execute.
+Only regular files without symlinks or hard links are eligible. Managed cache
+directories are not output directories. Missing outputs are listed under
+`output_errors` without changing the exit status.
+
+```toml
+[checks.bench]
+command = "./benchmark"
+tools = []
+artifacts = ["out/report.txt"]
+metrics = "out/metrics.json"
+```
+
+The metrics file is a JSON object up to 64 KiB, for example
+`{"p95":{"value":7.5,"unit":"ms"}}`. Use `layr run --id NEW --compare OLD`
+for new minus old. Deltas require matching check fingerprints, lease modes and slot counts,
+input kinds, exit codes and units. An unknown environment, missing measurement
+or unit change yields a status. Read files with
+`layr run --id NEW --artifact out/report.txt --cursor 0`. The MCP parameters
+are `compare` and `artifact`.
+
+Use `layr land --preview --json` on a clean source to build a candidate
+against the current target. Local checks come from the target configuration.
+The preview publishes no check proofs or caches. An unprotected candidate
+returns `unchecked`. The returned `apply` arguments pin the source commit
+and guard the target with `--expect`. Normal approval and check rules still
+apply. Use `preview: true` in `layr_land` for the same report.
