@@ -308,6 +308,52 @@ mod tests {
     }
 
     #[test]
+    fn tracked_files_matching_gitignore_stay_in_status_and_commits() {
+        let home = tmp_home("tracked-ignored");
+        let repo = Repo::init(&home, "app").unwrap();
+        let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+
+        // Commit files first, then add a .gitignore that matches some of them. Git keeps
+        // tracking such files; only untracked matches are ignored.
+        fs::create_dir_all(main_dir.join("artifacts/run")).unwrap();
+        fs::create_dir_all(main_dir.join("api/[project]")).unwrap();
+        fs::write(main_dir.join("artifacts/run/L1.png"), b"png").unwrap();
+        fs::write(main_dir.join("api/[project]/route.ts"), "route\n").unwrap();
+        fs::write(main_dir.join("probe.dxf"), "dxf\n").unwrap();
+        fs::write(main_dir.join("a.txt"), "a0\n").unwrap();
+        repo.commit("main", CommitOptions { message: "files".into(), ..Default::default() }).unwrap();
+        fs::write(main_dir.join(".gitignore"), "artifacts/\n*.dxf\napi/\n").unwrap();
+        repo.commit("main", CommitOptions { message: "ignore".into(), ..Default::default() }).unwrap();
+
+        // An untracked file that matches .gitignore stays ignored.
+        fs::write(main_dir.join("artifacts/run/new.png"), b"new").unwrap();
+        fs::write(main_dir.join("other.dxf"), "dxf\n").unwrap();
+
+        let status = repo.status("main").unwrap();
+        let changed: Vec<String> = status.changes_by_layer.values().flatten().map(|c| c.path.clone()).collect();
+        assert!(changed.is_empty(), "tracked ignored files must not show as changed: {changed:?}");
+
+        // A commit of an unrelated edit keeps the tracked ignored files in the tree.
+        fs::write(main_dir.join("a.txt"), "a1\n").unwrap();
+        let c = repo.commit("main", CommitOptions { message: "edit".into(), ..Default::default() }).unwrap()[0].clone();
+        let files = repo.read_commit_files(&c).unwrap();
+        for p in ["artifacts/run/L1.png", "api/[project]/route.ts", "probe.dxf"] {
+            assert!(files.contains_key(p), "commit dropped tracked file {p}");
+        }
+        for p in ["artifacts/run/new.png", "other.dxf"] {
+            assert!(!files.contains_key(p), "commit added ignored untracked file {p}");
+        }
+
+        // An edit to a tracked ignored file is a change, as in Git.
+        fs::write(main_dir.join("probe.dxf"), "dxf2\n").unwrap();
+        let status = repo.status("main").unwrap();
+        let changed: Vec<String> = status.changes_by_layer.values().flatten().map(|c| c.path.clone()).collect();
+        assert_eq!(changed, vec!["probe.dxf".to_string()]);
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn regression_attar_164_merge_fetch_rebase_status_line_new() {
         let home = tmp_home("attar-164");
         let bare = tmp_home("attar-164-bare");

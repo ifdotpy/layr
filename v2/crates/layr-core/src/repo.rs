@@ -787,6 +787,58 @@ impl Repo {
         Ok(out)
     }
 
+    /// List the file paths of a Git tree without reading any blob.
+    pub fn read_git_tree_paths(&self, tree_oid: &GitOid) -> Result<BTreeSet<String>> {
+        fn walk(pool: &ObjectPool, oid: &GitOid, prefix: &str, out: &mut BTreeSet<String>) -> Result<()> {
+            let (kind, raw) = pool.get_git_object(oid)?;
+            if kind != GitObjKind::Tree {
+                bail!("expected git tree at {oid}, got {kind:?}");
+            }
+            for e in decode_git_tree(&raw)? {
+                let path = if prefix.is_empty() { e.name.clone() } else { format!("{prefix}/{}", e.name) };
+                if e.is_dir() {
+                    walk(pool, &e.oid, &path, out)?;
+                } else {
+                    out.insert(path);
+                }
+            }
+            Ok(())
+        }
+        let mut out = BTreeSet::new();
+        walk(&self.pool, tree_oid, "", &mut out)?;
+        Ok(out)
+    }
+
+    /// Paths committed at the line's head of a Git-backed layer, plus every parent directory.
+    ///
+    /// Git never ignores a tracked file, so the workspace scan must keep these paths even when a
+    /// `.gitignore` pattern matches them. Otherwise status reports them as deleted and a commit
+    /// drops them from history.
+    fn tracked_git_paths(&self, line: &LineRecord, layer: &str) -> Result<(HashSet<String>, HashSet<String>)> {
+        let mut files = HashSet::new();
+        let mut dirs = HashSet::new();
+        let Some(oid) = line.layer_heads.get(layer) else {
+            return Ok((files, dirs));
+        };
+        let Some(commit) = self.get_commit(oid)? else {
+            return Ok((files, dirs));
+        };
+        if !(self.layer_uses_git_objects(&commit.layer) || commit.tree_id.len() == 40) {
+            return Ok((files, dirs));
+        }
+        for path in self.read_git_tree_paths(&GitOid::from_hex(&commit.tree_id)?)? {
+            let mut cur = path.as_str();
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                if !dirs.insert(parent.to_string()) {
+                    break;
+                }
+                cur = parent;
+            }
+            files.insert(path);
+        }
+        Ok((files, dirs))
+    }
+
     /// Encrypt and write a flat map of private layer files into `~/.layr/objects/blobs/`.
     pub fn write_private_tree_from_flat(
         &self,
@@ -2238,13 +2290,20 @@ impl Repo {
             let _ = gi_builder.add(&gi_path);
         }
         let gi = gi_builder.build().ok();
+        let tracked = if gi.is_some() {
+            self.tracked_git_paths(line, "main")?
+        } else {
+            (HashSet::new(), HashSet::new())
+        };
 
+        #[allow(clippy::too_many_arguments)]
         fn walk_dir(
             root: &Path,
             dir: &Path,
             router: &LayerRouter,
             cache_paths: &HashSet<String>,
             gi: Option<&ignore::gitignore::Gitignore>,
+            tracked: &(HashSet<String>, HashSet<String>),
             by_layer: &mut BTreeMap<String, BTreeMap<String, FlatFile>>,
         ) -> Result<()> {
             for entry in fs::read_dir(dir)? {
@@ -2265,7 +2324,10 @@ impl Repo {
                 let owner_layer = router.layer_for_path(&rel).to_string();
                 if owner_layer == "main" {
                     if let Some(g) = gi {
-                        if g.matched_path_or_any_parents(&path, is_dir).is_ignore() {
+                        // Git never ignores a tracked path: keep committed files and the
+                        // directories that contain them.
+                        let is_tracked = if is_dir { tracked.1.contains(&rel) } else { tracked.0.contains(&rel) };
+                        if !is_tracked && g.matched_path_or_any_parents(&path, is_dir).is_ignore() {
                             continue;
                         }
                     }
@@ -2284,7 +2346,7 @@ impl Repo {
                         FlatFile { mode: 0o120000, bytes: target.into_bytes(), symlink: true, mtime },
                     );
                 } else if is_dir {
-                    walk_dir(root, &path, router, cache_paths, gi, by_layer)?;
+                    walk_dir(root, &path, router, cache_paths, gi, tracked, by_layer)?;
                 } else if meta.is_file() {
                     let bytes = fs::read(&path)?;
                     let mtime = meta
@@ -2307,7 +2369,7 @@ impl Repo {
         }
 
         if root.is_dir() {
-            walk_dir(root, root, &router, &cache_paths, gi.as_ref(), &mut by_layer)?;
+            walk_dir(root, root, &router, &cache_paths, gi.as_ref(), &tracked, &mut by_layer)?;
         }
         Ok(by_layer)
     }
