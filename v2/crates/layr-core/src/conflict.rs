@@ -329,11 +329,20 @@ pub struct Diff {
     count: usize,
     summary: bool,
     selection: Option<usize>,
+    skip_stat: bool,
+    skip_ranges: bool,
 }
 
 impl Diff {
     pub fn new(summary: bool, selection: Option<usize>) -> Self {
         Self { summary, selection, ..Self::default() }
+    }
+
+    /// Avoid generating summaries that the caller will discard.
+    pub fn summaries(mut self, stat: bool, ranges: bool) -> Self {
+        self.skip_stat = !stat;
+        self.skip_ranges = !ranges;
+        self
     }
 
     pub fn id(&self) -> String {
@@ -343,54 +352,66 @@ impl Diff {
     pub(crate) fn file(&mut self, path: &str, old: Option<(Vec<u8>, u32)>, new: Option<(Vec<u8>, u32)>) {
         let (a, am) = old.unwrap_or_default();
         let (b, bm) = new.unwrap_or_default();
-        if a == b && am == bm { return; }
+        let same_bytes = a == b;
+        if same_bytes && am == bm { return; }
         self.files += 1;
         self.hash.update(path.as_bytes()).update(&[0]);
         for (bytes, mode) in [(&a, am), (&b, bm)] {
             self.hash.update(&mode.to_le_bytes()).update(&(bytes.len() as u64).to_le_bytes()).update(bytes);
         }
-        let name = if path.chars().any(char::is_control) { format!("{path:?}") } else { path.to_owned() };
-        let header = format!("--- a/{name}\n+++ b/{name}\n");
-        let (mut adds, mut dels) = (0, 0);
+        // A selected hunk still needs the input hash of every subsequent file.
+        if self.skip_ranges && self.skip_stat && self.selection.is_some_and(|n| n <= self.count) { return; }
+        use std::fmt::Write;
+        let escaped;
+        let name = if path.chars().any(char::is_control) { escaped = format!("{path:?}"); &escaped } else { path };
         let mut first = true;
-        self.ranges.push_str(&name);
+        if !self.skip_ranges { self.ranges.push_str(name); }
         let mut emit = |range: &dyn std::fmt::Display, patch: &dyn std::fmt::Display, binary: bool| {
-            use std::fmt::Write;
             self.count += 1;
-            write!(self.ranges, " {}{range}", self.count).unwrap();
+            if !self.skip_ranges { write!(self.ranges, " {}{range}", self.count).unwrap(); }
             if !self.summary && self.selection.is_none_or(|n| n == self.count) {
-                if first && !binary { self.patch.push_str(&header); }
+                if first && !binary { writeln!(self.patch, "--- a/{name}\n+++ b/{name}").unwrap(); }
                 write!(self.patch, "{patch}").unwrap();
                 first = false;
             }
         };
-        let mut binary = false;
-        if a == b || (am != bm && am != 0 && bm != 0) {
-            let mode = |m| if m == 0 { "absent".to_owned() } else { format!("{m:06o}") };
+        if same_bytes || (am != bm && am != 0 && bm != 0) {
+            let mode = |m| std::fmt::from_fn(move |f| {
+                if m == 0 { f.write_str("absent") } else { write!(f, "{m:06o}") }
+            });
             emit(&":mode", &format_args!("# mode {} -> {}\n", mode(am), mode(bm)), false);
         }
-        if let (Ok(x), Ok(y)) = (std::str::from_utf8(&a), std::str::from_utf8(&b))
+        let (mut adds, mut dels) = (0, 0);
+        let mut binary = false;
+        if !same_bytes && let (Ok(x), Ok(y)) = (std::str::from_utf8(&a), std::str::from_utf8(&b))
             && !x.contains('\0') && !y.contains('\0')
         {
-            for hunk in TextDiff::from_lines(x, y).unified_diff().iter_hunks() {
-                for op in hunk.ops().iter().filter(|op| op.tag() != similar::DiffTag::Equal) {
+            let script = TextDiff::from_lines(x, y);
+            if !self.skip_stat {
+                for op in script.ops().iter().filter(|op| op.tag() != similar::DiffTag::Equal) {
                     adds += op.new_range().len();
                     dels += op.old_range().len();
                 }
-                emit(&hunk.header(), &hunk, false);
             }
-        } else if a != b {
+            if !self.summary || !self.skip_ranges {
+                for hunk in script.unified_diff().iter_hunks() {
+                    emit(&hunk.header(), &hunk, false);
+                }
+            }
+        } else if !same_bytes {
             binary = true;
             emit(&":bin", &format_args!("Binary files a/{name} and b/{name} differ\n"), true);
         }
-        self.ranges.push('\n');
-        let counts = if binary { "Bin".to_string() } else { format!("+{adds} -{dels}") };
-        self.stat.push_str(&format!("{name} | {counts}\n"));
+        if !self.skip_ranges { self.ranges.push('\n'); }
+        if !self.skip_stat {
+            if binary { writeln!(self.stat, "{name} | Bin").unwrap(); }
+            else { writeln!(self.stat, "{name} | +{adds} -{dels}").unwrap(); }
+        }
     }
 }
 
 pub fn unified_diff(path: &str, old: &[u8], new: &[u8]) -> String {
-    let mut diff = Diff::default();
+    let mut diff = Diff::default().summaries(false, false);
     diff.file(path, Some((old.to_vec(), 0o100644)), Some((new.to_vec(), 0o100644)));
     diff.patch
 }
@@ -398,6 +419,27 @@ pub fn unified_diff(path: &str, old: &[u8], new: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selectable_diff_outputs_share_content_and_skip_unrequested_text() {
+        let render = |mut diff: Diff| {
+            for path in ["first", "second"] {
+                diff.file(path, None, Some((b"line\n".to_vec(), 0o100644)));
+            }
+            diff
+        };
+        let full = render(Diff::default());
+        let stats = render(Diff::new(true, None).summaries(true, false));
+        let compact = render(Diff::new(true, None).summaries(false, true));
+        let first = render(Diff::new(false, Some(1)).summaries(false, false));
+        assert_eq!(stats.stat, full.stat);
+        assert!(stats.patch.is_empty() && stats.ranges.is_empty());
+        assert_eq!(compact.ranges, full.ranges);
+        assert!(compact.patch.is_empty() && compact.stat.is_empty());
+        assert_eq!(first.id(), compact.id());
+        assert!(first.stat.is_empty() && first.ranges.is_empty());
+        assert!(first.patch.contains("first") && !first.patch.contains("second"));
+    }
 
     #[test]
     fn same_anchor_inserts_produce_explicit_diff3_conflicts() {

@@ -116,6 +116,11 @@ fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool) -> Result<(
 /// A fork must substitute managed targets during the walk, before any child
 /// link can expose a writable parent cache. Ordinary copies retain clonefile.
 pub fn reflink_workspace(src: &Path, dst: &Path, caches: &Path, workspace: Option<(&Path, &Path)>) -> Result<()> {
+    reflink_workspace_with_links(src, dst, caches, workspace).map(drop)
+}
+
+/// Return the source links replaced by isolated cache copies, relative to the workspace root.
+pub fn reflink_workspace_with_links(src: &Path, dst: &Path, caches: &Path, workspace: Option<(&Path, &Path)>) -> Result<Vec<(PathBuf, PathBuf)>> {
     let src = std::path::absolute(src)?;
     let dst = std::path::absolute(dst)?;
     let caches = std::path::absolute(caches)?;
@@ -128,7 +133,8 @@ pub fn reflink_workspace(src: &Path, dst: &Path, caches: &Path, workspace: Optio
         plan.roots.push((std::path::absolute(from)?, std::path::absolute(to)?));
     }
     plan.roots.push((src.clone(), dst.clone()));
-    plan.copy(&src, &dst)
+    plan.copy(&src, &dst)?;
+    Ok(plan.links)
 }
 
 #[derive(Default)]
@@ -138,6 +144,7 @@ struct CopyPlan {
     caches: Option<(PathBuf, PathBuf)>,
     // Source and destination of the workspace, then each enclosing cache.
     roots: Vec<(PathBuf, PathBuf)>,
+    links: Vec<(PathBuf, PathBuf)>,
 }
 
 impl CopyPlan {
@@ -199,6 +206,9 @@ impl CopyPlan {
             }
         }
         let Ok(rel) = path.strip_prefix(raw).or_else(|_| path.strip_prefix(canonical)) else { return Ok(false) };
+        if self.roots.len() == 1 {
+            self.links.push((dst.strip_prefix(&self.roots[0].1)?.to_owned(), target.to_owned()));
+        }
         if rel.components().count() < 2 || rel.starts_with("_unpacked") || self.roots.len() > 32 {
             bail!("invalid managed cache link {}", path.display());
         }

@@ -14,7 +14,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -44,21 +43,31 @@ impl PlatformKey {
         Self { os: os.into(), arch: arch.into(), toolchain: toolchain.into() }
     }
 
-    /// Keep persisted build keys compatible. Check results use fresh, explicit probes below.
+    /// Failed probes are not evidence that two installations are compatible.
+    pub(crate) fn known(&self) -> bool {
+        !matches!(self.toolchain.as_str(), "rustc-unknown" | "node-unknown" | "clang-unknown")
+    }
+
+    /// Re-probe on each operation. Long-lived clients can outlive a toolchain upgrade.
     pub fn probe_toolchain(adapter: &str) -> String {
-        static CACHE: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
-        let versions = CACHE.get_or_init(Mutex::default);
         let key = adapter.to_ascii_lowercase();
-        if let Ok(guard) = versions.lock() && let Some(v) = guard.get(&key) { return v.clone(); }
         let Some(bin) = cache_tool(&key) else {
             return if key.is_empty() { "none".into() } else { key };
         };
-        let probe = |name| version_output(name, &BTreeMap::new())
-            .and_then(|bytes| first_line(&String::from_utf8_lossy(&bytes)));
-        let value = probe(bin).or_else(|| if bin == "clang" { probe("cc") } else { None })
-            .unwrap_or_else(|| format!("{bin}-unknown"));
-        if let Ok(mut guard) = versions.lock() { guard.insert(key, value.clone()); }
-        value
+        let probe = |name| {
+            let output = Command::new(name).arg("--version").output().ok()?;
+            if !output.status.success() { return None; }
+            first_line(&String::from_utf8_lossy(&output.stdout))
+        };
+        probe(bin).or_else(|| if bin == "clang" { probe("cc") } else { None })
+            .unwrap_or_else(|| format!("{bin}-unknown"))
+    }
+}
+
+/// Compatibility default for Git workspaces without a cache declaration.
+pub fn workspace_cache(name: Option<&str>) -> layr_core::CacheDecl {
+    layr_core::CacheDecl {
+        path: name.unwrap_or("target").into(), adapter: "cargo".into(), history: 3, limit_gb: 20,
     }
 }
 
@@ -73,11 +82,6 @@ fn cache_tool(adapter: &str) -> Option<&'static str> {
 
 fn first_line(output: &str) -> Option<String> {
     output.lines().map(str::trim).find(|s| !s.is_empty()).map(str::to_owned)
-}
-
-fn version_output(bin: &str, env: &BTreeMap<String, String>) -> Option<Vec<u8>> {
-    let output = Command::new(bin).arg("--version").envs(env).output().ok()?;
-    output.status.success().then_some(output.stdout)
 }
 
 /// Probe only explicitly declared tools. An unverified identity never permits reuse.

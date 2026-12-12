@@ -84,7 +84,8 @@ enum Cmd {
         #[arg(long, default_value_t = 10)]
         priority: u32,
     },
-    /// Create/list CoW workspaces (`--from <rev|crash:id>`, `--mount <caches>`)
+    /// Create or list workspaces from a revision, live line or retained run
+    #[command(after_help = "Use the run.id from a local work check to try an edit on the same input.\n  layr fork trial --from run:<id>")]
     Fork(cmd_surface::ForkOptions),
     /// Remove a workspace (pass `--reason` to record rejected approach for `why`)
     Close {

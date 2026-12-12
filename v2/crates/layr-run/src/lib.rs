@@ -97,14 +97,47 @@ pub fn collect_visible_private_heads(repo: &Repo, no_private: bool) -> BTreeMap<
     heads
 }
 
+// A declared tool list opts into a stable environment for local checks.
+// Snapshot once so both probes and execution see the bytes used for reuse.
+type CheckEnv = BTreeMap<std::ffi::OsString, std::ffi::OsString>;
+
+fn check_environment(repo: &Repo, spec: &RunSpec) -> CheckEnv {
+    let mut env: CheckEnv = std::env::vars_os().collect();
+    env.insert("LAYR_HOME".into(), repo.home.as_os_str().into());
+    env.remove(std::ffi::OsStr::new("LAYR_PROJECT"));
+    env.remove(std::ffi::OsStr::new("LAYR_LINE"));
+    env.extend(spec.env.iter().map(|(k, v)| (k.into(), v.into())));
+    // Only the acquired lease can supply a ticket, including validated re-entry.
+    for name in ["LAYR_RUN_ID", "LAYR_COMMIT", LEASE_TICKET_ENV] {
+        env.remove(std::ffi::OsStr::new(name));
+    }
+    env
+}
+
 fn check_fingerprint(spec: &RunSpec, decl: &CheckDecl, heads: &BTreeMap<String, String>,
-                     command: impl FnMut(&str) -> Option<std::process::Command>) -> Option<String> {
-    let tools = layr_cache::adapters::check_tools(decl.tools.as_deref()?, &spec.env, command)?;
+                     env: &CheckEnv, mut command: impl FnMut(&str) -> Option<std::process::Command>) -> Option<String> {
+    let mut path = BTreeMap::new();
+    if let Some(value) = env.get(std::ffi::OsStr::new("PATH")) {
+        path.insert("PATH".into(), value.to_str()?.into());
+    }
+    let tools = layr_cache::adapters::check_tools(decl.tools.as_deref()?, &path, |bin| {
+        let mut probe = command(bin)?;
+        probe.env_clear().envs(env);
+        Some(probe)
+    })?;
     let mut inputs = decl.inputs.clone();
     inputs.sort();
-    let data = serde_json::to_vec(&("layr-check-fp-v4", std::env::consts::OS, std::env::consts::ARCH,
-        &spec.check_name, &spec.command, inputs, tools, &decl.metrics, &spec.sandbox, heads, &spec.env)).ok()?;
-    Some(blake3::hash(&data).to_hex().to_string())
+    let leased = !matches!(spec.lease, LeaseMode::Disabled);
+    let data = serde_json::to_vec(&("layr-check-fp-v5", std::env::consts::OS, std::env::consts::ARCH,
+        &spec.check_name, &spec.command, inputs, tools, &decl.metrics, &spec.sandbox, leased, heads)).ok()?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(&data);
+    // Environment names and values cannot contain NUL. Empty and absent differ.
+    for (key, value) in env {
+        hash.update(key.as_encoded_bytes()).update(&[0]);
+        hash.update(value.as_encoded_bytes()).update(&[0]);
+    }
+    Some(hash.finalize().to_hex().to_string())
 }
 
 fn compile_input_globs(patterns: &[String]) -> Result<GlobSet> {
@@ -296,7 +329,38 @@ impl Drop for RunGuard<'_> {
 pub type FailureHook<'a> = &'a dyn Fn(&std::path::Path, &RunSpec, i32, &BTreeMap<PathBuf, (PathBuf, i64)>);
 
 pub fn run_with_host(
+    repo: &Repo, spec: RunSpec, host: Option<&dyn RunHost>, on_failure: Option<FailureHook<'_>>,
+) -> Result<RunResult> {
+    run_impl(repo, spec, host, on_failure, None)
+}
+
+/// Keep staged roots alive across checks, without blocking a later check that invokes GC.
+/// Only the target compare-and-swap publishes these roots.
+#[derive(Default)]
+pub struct GateCaches {
+    entries: Vec<CacheEntryRecord>,
+    _pin: Option<layr_core::repo::RunPin>,
+}
+
+impl GateCaches {
+    pub fn run(&mut self, repo: &Repo, spec: RunSpec) -> Result<RunResult> {
+        run_impl(repo, spec, None, None, Some(self))
+    }
+
+    pub fn roots(&self) -> Vec<WarmCacheAttach> {
+        self.entries.iter().map(CacheEntryRecord::warm_root).collect()
+    }
+
+    fn stage(&mut self, repo: &Repo, entries: Vec<CacheEntryRecord>) -> Result<()> {
+        let pin = repo.pin_cache_trees(&entries.iter().map(|c| c.tree_id).collect::<Vec<_>>())?;
+        *self = Self { entries, _pin: Some(pin) };
+        Ok(())
+    }
+}
+
+fn run_impl(
     repo: &Repo, mut spec: RunSpec, host: Option<&dyn RunHost>, on_failure: Option<FailureHook<'_>>,
+    gate: Option<&mut GateCaches>,
 ) -> Result<RunResult> {
     let commit_oid = repo
         .resolve_single_rev(spec.line_context.as_deref(), "main", &spec.rev)?
@@ -312,42 +376,23 @@ pub fn run_with_host(
     if spec.work && (spec.rev != "@" || spec.on_peer.is_some() || spec.trusted_config_ref.is_some() || spec.save_caches) {
         bail!("--work requires a local line without a revision, --on or --save-caches");
     }
-    // If `--check <name>` is passed without explicit command, load command, save_caches, peer,
-    // and input globs from effective config (tracked `layr.toml` merged with project config).
-    let mut declared_check: Option<CheckDecl> = None;
     let explicit_cmd_override = !spec.command.is_empty();
-    if let Some(ref check_name) = spec.check_name {
-        if !explicit_cmd_override {
-            let rcfg = if let Some(base) = &spec.preview {
-                repo.load_effective_config_at_commit(Some(base))?
-            } else if let Some(ref tref) = spec.trusted_config_ref {
-                repo.load_trusted_gate_config(tref)?
-            } else {
-                let committed = repo
-                    .load_effective_config_at_commit(Some(&commit_oid))
-                    .unwrap_or_default();
-                if committed.checks.contains_key(check_name) {
-                    committed
-                } else {
-                    let line_rec = repo.get_line(spec.line_context.as_deref().unwrap_or("main"))?;
-                    let line_path = line_rec.as_ref().map(|l| PathBuf::from(&l.path));
-                    repo.load_effective_config(line_path.as_deref()).unwrap_or_default()
-                }
-            };
-            let decl = rcfg
-                .checks
-                .get(check_name)
-                .ok_or_else(|| anyhow!("check '{check_name}' not defined in layr.toml or project config"))?
-                .clone();
-            spec.command = vec!["sh".into(), "-c".into(), decl.command.clone()];
-            if decl.save_caches {
-                spec.save_caches = true;
-            }
-            if spec.on_peer.is_none() && decl.peer.is_some() {
-                spec.on_peer = decl.peer.clone();
-            }
-            declared_check = Some(decl);
-        }
+    let mut declared_check = None;
+    if let Some(name) = &spec.check_name && !explicit_cmd_override {
+        let mut cfg = if let Some(base) = &spec.preview {
+            repo.load_effective_config_at_commit(Some(base))?
+        } else if let Some(target) = &spec.trusted_config_ref {
+            repo.load_trusted_gate_config(target)?
+        } else {
+            repo.load_effective_config_at_commit(Some(&commit_oid))?
+        };
+        let decl = cfg.checks.remove(name)
+            .ok_or_else(|| anyhow!("check '{name}' not defined in layr.toml or project config"))?;
+        if decl.command.trim().is_empty() { bail!("check '{name}' has no command in the selected configuration"); }
+        spec.command = vec!["sh".into(), "-c".into(), decl.command.clone()];
+        spec.save_caches |= decl.save_caches;
+        spec.on_peer = spec.on_peer.or_else(|| decl.peer.clone());
+        declared_check = Some(decl);
     }
 
     if spec.command.is_empty() {
@@ -357,10 +402,15 @@ pub fn run_with_host(
     if spec.preview.is_some() && spec.on_peer.is_some() { bail!("preview cannot run a remote check"); }
     if (spec.work || spec.job.as_ref().is_some_and(|j| j.notify.is_some())) && spec.on_peer.is_some() { bail!("--work and --bg cannot run a remote check"); }
     if let Some(ref remote_name) = spec.on_peer {
+        // Peer saves are immediate. A remote check cannot join the local gate transaction.
+        if gate.is_some() && spec.save_caches {
+            eprintln!("warning: remote check on '{remote_name}' cannot publish caches with the local merge");
+            spec.save_caches = false;
+        }
         return run_on_remote_peer(repo, &commit_oid, remote_name, &spec);
     }
 
-    run_local(repo, &commit_oid, &spec, declared_check.as_ref(), explicit_cmd_override, host, on_failure)
+    run_local(repo, &commit_oid, &spec, declared_check.as_ref(), explicit_cmd_override, host, on_failure, gate)
 }
 
 fn run_local(
@@ -371,10 +421,11 @@ fn run_local(
     explicit_cmd_override: bool,
     host: Option<&dyn RunHost>,
     on_failure: Option<FailureHook<'_>>,
+    gate: Option<&mut GateCaches>,
 ) -> Result<RunResult> {
     let publish = !spec.work && spec.preview.is_none();
     let line = spec.line_context.as_deref();
-    let work = spec.work.then(|| repo.capture_work_tree(line.context("--work requires a line")?, commit_oid)).transpose()?;
+    let mut work = spec.work.then(|| repo.capture_work_tree(line.context("--work requires a line")?, commit_oid)).transpose()?;
     let job = spec.job.as_deref();
     let run_id = job.map(|j| j.id.clone()).unwrap_or_else(|| format!("run-{}", uuid::Uuid::now_v7().simple()));
     if work.as_ref().is_some_and(|w| w.dirty_paths.iter().any(|p| p == "layr.toml")) {
@@ -391,11 +442,18 @@ fn run_local(
     if spec.sandbox.no_private { layer_heads.clear(); }
     layer_heads.insert("main".into(), commit_oid.into());
     let _revision = if work.is_none() { Some(repo.pin_run_input(tree.clone(), layer_heads.clone())?) } else { None };
+    // A queued job may be cancelled before it ever acquires the machine lease.
+    let work = if let Some(job) = job && let Some(mut input) = work.take() {
+        input.layer_heads.clone_from(&layer_heads);
+        job.work.set(input).map_err(|_| anyhow!("duplicate run input"))?;
+        job.work.get()
+    } else { work.as_ref() };
     if let Some(ready) = job.and_then(|j| j.notify) {
         ready(serde_json::json!({"state":"queued", "id":run_id, "tree":tree, "commit_oid":commit_oid}));
     }
     let mut extra = layer_heads.clone();
     extra.remove("main");
+    let check = declared_check.filter(|d| d.tools.is_some()).map(|d| (d, check_environment(repo, spec)));
     let can_reuse = publish && !spec.keep_workspace && !spec.save_caches
         && declared_check.is_none_or(|d| d.artifacts.is_empty() && d.metrics.is_none());
     let reuse = |fp: &Option<String>| {
@@ -423,9 +481,9 @@ fn run_local(
     };
     // A clean checkout can supply the same project-local versions before we pay for
     // a lease or materialize caches. Otherwise resolve tools in the frozen workspace.
-    if can_reuse && let Some(decl) = declared_check && !decl.inputs.is_empty() {
+    if can_reuse && let Some((decl, env)) = &check && !decl.inputs.is_empty() {
         let clean = std::cell::OnceCell::new();
-        let fp = check_fingerprint(spec, decl, &extra, |bin| {
+        let fp = check_fingerprint(spec, decl, &extra, env, |bin| {
             let name = line?;
             if spec.sandbox.enabled || !*clean.get_or_init(|| repo.matches_work_tree(name, &tree, &layer_heads).unwrap_or(false)) { return None; }
             let mut probe = std::process::Command::new(bin);
@@ -489,7 +547,7 @@ fn run_local(
             if dev == runs_dir.metadata()?.dev() { bail!("FUSE mount '{run_id}' did not attach a distinct kernel mount"); }
             mount_dev = Some(dev);
         }
-        if let Some(input) = &work {
+        if let Some(input) = work {
             repo.apply_work_tree(&ephemeral_line, input)?;
             warm.bump_paths.extend(input.dirty_paths.iter().cloned());
         }
@@ -497,15 +555,16 @@ fn run_local(
         warm.cache_dirs
     } else {
         repo.materialize_line_layers(&ephemeral_line)?;
-        if let Some(input) = &work { repo.apply_work_tree(&ephemeral_line, input)?; }
         repo.sync_workspace_git(&run_root, &run_root.join(".git"), "main", Some(commit_oid))?;
+        if let Some(input) = work { repo.apply_work_tree(&ephemeral_line, input)?; }
         let mut dirs = Vec::new();
         let config = match &spec.preview {
             Some(target) => repo.load_effective_config_at_commit(Some(target))?,
             None => repo.load_effective_config(Some(&run_root))?,
         };
         for (name, decl) in config.caches {
-            let report = CacheManager::restore_declared(repo, &ephemeral_line, &name, &decl)?;
+            let staged = gate.as_ref().map_or(&[][..], |g| g.entries.as_slice());
+            let report = CacheManager::restore_staged(repo, &ephemeral_line, &name, &decl, staged)?;
             dirs.push((name, decl, report.symlink_path.canonicalize()?));
         }
         dirs
@@ -539,7 +598,7 @@ fn run_local(
     }
     // Tool resolution can depend on project files. Probe in the exact workspace and
     // sandbox used for execution, including when a long-lived MCP client changes PATH.
-    let fp = declared_check.and_then(|decl| check_fingerprint(spec, decl, &extra, |bin| {
+    let fp = check.as_ref().and_then(|(decl, env)| check_fingerprint(spec, decl, &extra, env, |bin| {
         let mut probe = build_sandboxed_command(bin, &[], &run_root, &repo.home, &effective_sandbox).ok()?;
         probe.current_dir(&run_root);
         Some(probe)
@@ -553,20 +612,23 @@ fn run_local(
         &effective_sandbox,
     )?;
     cmd.current_dir(&run_root);
-    cmd.env("LAYR_COMMIT", commit_oid);
-    cmd.env("LAYR_RUN_ID", &run_id);
+    if let Some((_, env)) = &check {
+        cmd.env_clear().envs(env);
+    } else {
+        cmd.env("LAYR_COMMIT", commit_oid).env("LAYR_RUN_ID", &run_id).envs(&spec.env);
+    }
     if let Some(tid) = lease.ticket_id() {
         cmd.env(LEASE_TICKET_ENV, tid);
     }
-    for (k, v) in &spec.env {
-        cmd.env(k, v);
+    if let (Some(job), Some(decl)) = (job, declared_check) {
+        job.prepare_outputs(&run_root, decl);
     }
     let cutoff = now_unix().saturating_sub(1);
     let (exit_code, stdout, stderr) = if let Some(job) = job {
         (job.execute(&mut cmd)?, String::new(), String::new())
     } else {
         let output = cmd.output().with_context(|| format!("execute {:?}", spec.command))?;
-        (output.status.code().unwrap_or(1), String::from_utf8_lossy(&output.stdout).into_owned(),
+        (exit_code(output.status), String::from_utf8_lossy(&output.stdout).into_owned(),
             String::from_utf8_lossy(&output.stderr).into_owned())
     };
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -589,16 +651,31 @@ fn run_local(
         hook(&run_root, spec, exit_code, &managed);
     }
 
-    // Save warm caches on exit 0 when requested.
     let mut saved_caches = Vec::new();
-    if exit_code == 0 && spec.save_caches && publish {
-        for (cname, decl, native_dir) in &materialized_caches {
-            if native_dir.is_dir() {
-                let platform = PlatformKey::for_adapter(&decl.adapter);
-                if let Ok(entry) = CacheManager::save_cache_with_origin(repo, commit_oid, cname, native_dir, &decl.adapter, &platform, Some(&run_root)) {
-                    saved_caches.push(entry);
-                }
+    let mut cache_failed = false;
+    // A preview can stage inputs for the next check but never publishes a root.
+    let stage = spec.preview.is_some() && gate.is_some();
+    if exit_code == 0 && spec.save_caches && (publish || stage) && !materialized_caches.is_empty() {
+        let protected = gate.is_some();
+        let save = || -> Result<()> {
+            let barrier = Repo::snapshot_barrier(&repo.home)?;
+            barrier.lock_shared()?;
+            let entries = materialized_caches.iter().map(|(name, decl, dir)| {
+                CacheManager::stage_cache(repo, commit_oid, name, dir, &decl.adapter,
+                    &PlatformKey::for_adapter(&decl.adapter), Some(&run_root))
+            }).collect::<Result<Vec<_>>>()?;
+            if let Some(gate) = gate {
+                gate.stage(repo, entries)?;
+            } else {
+                CacheManager::record_entries(repo, &entries)?;
+                saved_caches = entries;
             }
+            Ok(())
+        };
+        if let Err(err) = save() {
+            if protected { return Err(err.context("check passed, but staging its caches failed")); }
+            cache_failed = true;
+            cache_warning(job, &err);
         }
     }
 
@@ -648,7 +725,7 @@ fn run_local(
         Some(run_root.to_string_lossy().into_owned())
     } else { None };
 
-    finish(RunResult {
+    let mut result = finish(RunResult {
         run: None,
         commit_oid: commit_oid.to_string(),
         exit_code,
@@ -661,7 +738,14 @@ fn run_local(
         saved_caches,
         skipped_unchanged: false,
         reused_from_commit: None,
-    }, fp)
+    }, fp)?;
+    if cache_failed && let Some(info) = &mut result.run { info.cache_save_skipped = true; }
+    Ok(result)
+}
+
+fn cache_warning(job: Option<&Job>, err: &anyhow::Error) {
+    if job.is_none_or(|j| j.relay.is_some()) { eprintln!("warning: cache save failed: {err:#}"); }
+    if let Some(job) = job { let _ = job.cache_error.set(format!("{err:#}")); }
 }
 
 fn run_on_remote_peer(
@@ -729,45 +813,24 @@ fn run_on_remote_peer(
         })?;
     }
 
-    // Import warm cache index records produced on the runner peer!
-    let mut saved_caches = Vec::new();
-    for ce in resp.updated_caches {
-        if let Ok(tid) = ObjectId::from_hex(&ce.tree_id) {
-            repo.db.write(|tx| {
-                tx.execute(
-                    "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                     ON CONFLICT(commit_oid, cache_name, os, arch, toolchain)
-                     DO UPDATE SET tree_id=excluded.tree_id, baseline_mtime=excluded.baseline_mtime, bytes=excluded.bytes, last_used_at=excluded.last_used_at",
-                    params![
-                        ce.commit_oid,
-                        ce.cache_name,
-                        ce.os,
-                        ce.arch,
-                        ce.toolchain,
-                        ce.tree_id,
-                        ce.baseline_mtime,
-                        ce.bytes as i64,
-                        ce.created_at,
-                        ce.last_used_at
-                    ],
-                )?;
-                Ok(())
-            })?;
-            saved_caches.push(CacheEntryRecord {
-                commit_oid: ce.commit_oid,
-                cache_name: ce.cache_name,
-                os: ce.os,
-                arch: ce.arch,
-                toolchain: ce.toolchain,
-                tree_id: tid,
-                baseline_mtime: ce.baseline_mtime,
-                bytes: ce.bytes,
-                created_at: ce.created_at,
-                last_used_at: ce.last_used_at,
-            });
-        }
-    }
+    let import = || -> Result<Vec<CacheEntryRecord>> {
+        if !spec.save_caches || resp.exit_code != 0 { return Ok(Vec::new()); }
+        let entries = resp.updated_caches.into_iter().map(|ce| {
+            if ce.commit_oid != commit_oid { bail!("remote cache belongs to another commit"); }
+            Ok(CacheEntryRecord {
+                commit_oid: ce.commit_oid, cache_name: ce.cache_name,
+                os: ce.os, arch: ce.arch, toolchain: ce.toolchain,
+                tree_id: ObjectId::from_hex(&ce.tree_id)?, baseline_mtime: ce.baseline_mtime,
+                bytes: ce.bytes, created_at: ce.created_at, last_used_at: ce.last_used_at,
+            })
+        }).collect::<Result<Vec<_>>>()?;
+        CacheManager::record_entries(repo, &entries)?;
+        Ok(entries)
+    };
+    let saved_caches = import().unwrap_or_else(|err| {
+        cache_warning(spec.job.as_deref(), &err);
+        Vec::new()
+    });
 
     Ok(RunResult {
         run: None,
@@ -807,7 +870,7 @@ pub fn build_remote_run_handler(home: PathBuf) -> RemoteRunHandler {
             sandbox: SandboxPolicy::default(),
             lease: LeaseMode::default(),
         };
-        let res = run_local(&repo, &req.commit_oid, &spec, None, false, None, None)?;
+        let res = run_local(&repo, &req.commit_oid, &spec, None, false, None, None, None)?;
         let check_attachment = if let Some(ref att_id) = res.check_attachment_id {
             repo.db.read(|conn| {
                 let mut stmt = conn.prepare(
@@ -863,6 +926,15 @@ pub fn build_remote_run_handler(home: PathBuf) -> RemoteRunHandler {
     })
 }
 
+/// Preserve abnormal termination for both streaming jobs and captured output.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return 128 + signal;
+    }
+    status.code().unwrap_or(128)
+}
+
 /// Thin binary-search `bisect` driver built directly on top of `Workspace::run` (ADR-0007).
 pub fn bisect(
     repo: &Repo,
@@ -877,6 +949,8 @@ pub fn bisect(
     let bad_oid = repo
         .resolve_single_rev(None, "main", bad_rev)?
         .ok_or_else(|| anyhow!("cannot resolve bad rev '{bad_rev}'"))?;
+
+    if good_oid == bad_oid { bail!("bisect needs distinct good and bad revisions"); }
 
     // Collect first-parent chain from good..bad (oldest -> newest)
     let mut chain = Vec::new();
@@ -893,72 +967,58 @@ pub fn bisect(
         bail!("good rev '{good_rev}' is not a first-parent ancestor of bad rev '{bad_rev}'");
     }
 
-    let mut lo = 0usize;
-    let mut hi = chain.len() - 1;
-    let mut bad_confirmed = false;
+    enum Probe { Good, Bad, Skip }
     let mut tested = Vec::new();
-    let mut skipped: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut verified = false;
+    let mut probe = |i: usize| -> Result<Probe> {
+        let mut run = |oid: &str| -> Result<i32> {
+            let code = run_workspace(repo, RunSpec {
+                rev: oid.to_owned(), command: command.clone(), on_peer: on_peer.clone(), ..Default::default()
+            })?.exit_code;
+            if !(0..128).contains(&code) { bail!("bisect aborted at {oid} (exit {code})"); }
+            tested.push((oid.to_owned(), code));
+            Ok(code)
+        };
+        match run(&chain[i])? {
+            0 => { verified = true; Ok(Probe::Good) }
+            125 => Ok(Probe::Skip),
+            // Skipped revisions give no evidence that the command can run.
+            126 | 127 if !verified => {
+                if let code @ (126 | 127) = run(&good_oid)? {
+                    bail!("bisect aborted: good revision returned exit {code}");
+                }
+                verified = true;
+                Ok(Probe::Bad)
+            }
+            _ => Ok(Probe::Bad),
+        }
+    };
+    let mut lo = 0;
+    let mut hi = chain.len() - 1;
+    let mut skipped = std::collections::HashSet::new();
     while lo + 1 < hi {
-        let mid_target = lo + (hi - lo) / 2;
-        let pick = ((lo + 1)..hi)
-            .filter(|idx| !skipped.contains(idx))
-            .min_by_key(|idx| idx.abs_diff(mid_target));
-        let Some(mid) = pick else {
+        let target = lo + (hi - lo) / 2;
+        let Some(mid) = ((lo + 1)..hi).filter(|i| !skipped.contains(i)).min_by_key(|i| i.abs_diff(target)) else {
             break;
         };
-        let oid = chain[mid].clone();
-        let res = run_workspace(
-            repo,
-            RunSpec {
-                rev: oid.clone(),
-                command: command.clone(),
-                on_peer: on_peer.clone(),
-                ..Default::default()
-            },
-        )?;
-        tested.push((oid, res.exit_code));
-        if res.exit_code == 125 {
-            // Standard `git bisect` protocol: exit 125 means untestable/skip.
-            skipped.insert(mid);
-        } else if res.exit_code == 0 {
-            lo = mid;
-        } else {
-            hi = mid;
-            bad_confirmed = true;
+        match probe(mid)? {
+            Probe::Good => lo = mid,
+            Probe::Bad => hi = mid,
+            Probe::Skip => { skipped.insert(mid); }
         }
     }
-    // If no intermediate commit failed, confirm the bad endpoint actually fails instead of
-    // falsely blaming `bad_rev` when the probe command always exits 0 (e.g. `-- true`).
-    if !bad_confirmed && hi == chain.len() - 1 {
-        let oid = chain[hi].clone();
-        let res = run_workspace(
-            repo,
-            RunSpec {
-                rev: oid.clone(),
-                command: command.clone(),
-                on_peer: on_peer.clone(),
-                ..Default::default()
-            },
-        )?;
-        tested.push((oid, res.exit_code));
-        if res.exit_code == 0 {
-            bail!("bad rev '{bad_rev}' passed the check (exit 0); nothing to bisect");
-        }
-        if res.exit_code == 125 {
-            bail!("bad rev '{bad_rev}' was skipped (exit 125); cannot confirm first bad commit");
+    // A midpoint already confirmed any earlier upper bound.
+    if hi == chain.len() - 1 {
+        match probe(hi)? {
+            Probe::Good => bail!("bad rev '{bad_rev}' passed the check (exit 0); nothing to bisect"),
+            Probe::Skip => bail!("bad rev '{bad_rev}' was skipped (exit 125); cannot confirm first bad commit"),
+            Probe::Bad => {}
         }
     }
-    let remaining_skipped: Vec<usize> = ((lo + 1)..hi).filter(|i| skipped.contains(i)).collect();
-    if !remaining_skipped.is_empty() {
-        let mut candidates: Vec<String> = remaining_skipped
-            .iter()
-            .map(|&i| layr_core::short_oid(&chain[i]))
-            .collect();
-        candidates.push(layr_core::short_oid(&chain[hi]));
-        bail!(
-            "bisect inconclusive: only skipped (exit 125) commits remain; first bad commit could be any of: {}",
-            candidates.join(", ")
-        );
+    if lo + 1 < hi {
+        let candidates = chain[lo + 1..=hi].iter().map(|id| layr_core::short_oid(id)).collect::<Vec<_>>();
+        bail!("bisect inconclusive: only skipped (exit 125) commits remain; first bad commit could be any of: {}",
+            candidates.join(", "));
     }
     Ok(BisectResult { first_bad_oid: chain[hi].clone(), steps: tested.len(), tested })
 }
@@ -1053,15 +1113,15 @@ struct QueueCandidate {
 }
 
 enum Checks {
-    Passed(Vec<WarmCacheAttach>),
+    Passed(GateCaches),
     Failed(String),
 }
 
 impl QueueCandidate {
     fn check(&self, repo: &Repo, checks: &[String], spec: RunSpec, speculative: bool) -> Result<Checks> {
-        let mut caches = Vec::new();
+        let mut caches = GateCaches::default();
         for name in checks {
-            let result = run_workspace(repo, RunSpec {
+            let result = caches.run(repo, RunSpec {
                 rev: self.oid.clone(),
                 trusted_config_ref: Some(self.change.target_ref.clone()),
                 check_name: Some(name.clone()),
@@ -1076,10 +1136,6 @@ impl QueueCandidate {
                     format!("check '{name}' exited {code}")
                 }));
             }
-            caches.extend(result.saved_caches.into_iter().map(|c| WarmCacheAttach {
-                cache_name: c.cache_name, os: c.os, arch: c.arch, toolchain: c.toolchain,
-                tree_id: c.tree_id, baseline_mtime: c.baseline_mtime, bytes: c.bytes,
-            }));
         }
         // A speculative worker verifies the gate on its own view of the target as well.
         if speculative {
@@ -1226,7 +1282,7 @@ fn drain_queue(repo: &Repo, options: Option<SpeculativeQueueOptions>) -> Result<
                     // A previous landing can change the trusted policy. Retest the affected suffix.
                     let missing = candidate.missing(repo)?;
                     if missing.is_empty() {
-                        candidate.land(repo, &caches, speculative)?
+                        candidate.land(repo, &caches.roots(), speculative)?
                     } else {
                         if consumed > 0 { break; }
                         if speculative { reopen_if_queued(repo, ch)?; }

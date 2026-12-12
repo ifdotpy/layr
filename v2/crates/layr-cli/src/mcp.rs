@@ -38,12 +38,12 @@ struct JsonRpcResp {
     error: Option<Value>,
 }
 
-const MCP_INSTRUCTIONS: &str = "Start with layr_status and follow next[]. Before editing a file, call layr_why (returns provenance, rejected notes, and sibling overlaps in one call). Omit message in layr_snap for a 1ms checkpoint; layr_run returns compact RunDigest + log_ref; layr_land merges into target.";
+const MCP_INSTRUCTIONS: &str = "Start with layr_status and follow next[]. Use layr_why for history and overlaps. Check edits with layr_run(work=true). Preview before landing.";
 
-fn tool_definitions() -> Value {
+static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
     json!({
         "tools": [
-            { "name": "layr_status", "description": "Line status, next steps and overlapping edits.",
+            { "name": "layr_status", "description": "Status, next steps and overlaps.",
               "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "cwd": { "type": "string" } } } },
             { "name": "layr_why", "description": "Line origins, reviews, checks and sibling edits.",
               "inputSchema": { "type": "object", "required": ["path"], "properties": {
@@ -56,9 +56,9 @@ fn tool_definitions() -> Value {
                 "layer": { "type": "string" }, "cwd": { "type": "string" } } } },
             { "name": "layr_review", "description": "List changes or inspect one by id.",
               "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "status": { "type": "string" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_fork", "description": "Create a workspace or list all.",
+            { "name": "layr_fork", "description": "Fork from a revision, run:<id> or live from_line. Omit name to list.",
               "inputSchema": { "type": "object", "properties": {
-                "name": { "type": "string" }, "from": { "type": "string" }, "mount": { "type": "array", "items": { "type": "string" } },
+                "name": { "type": "string" }, "from": { "type": "string" }, "from_line": { "type": "string" }, "mount": { "type": "array", "items": { "type": "string" } },
                 "no_private": { "type": "boolean" }, "read_only": { "type": "boolean" }, "cwd": { "type": "string" } } } },
             { "name": "layr_close", "description": "Drop workspace. force discards edits, reason records why.",
               "inputSchema": { "type": "object", "required": ["name"], "properties": {
@@ -71,7 +71,7 @@ fn tool_definitions() -> Value {
               "inputSchema": { "type": "object", "properties": {
                 "log": { "type": "boolean" }, "checkpoint": { "type": "integer" }, "expected_op_id": { "type": "string" },
                 "reason": { "type": "string" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_diff", "description": "Diff of work or rev1..rev2. Use compact for ranges, hunk ID.N with the same filters, full for all.",
+            { "name": "layr_diff", "description": "Use path or start with stat. Expand compact ranges via hunk ID.N with the same filters.",
               "inputSchema": { "type": "object", "properties": {
                 "rev1": { "type": "string" }, "rev2": { "type": "string" }, "path": { "type": "string" },
                 "compact": { "type": "boolean" }, "hunk": { "type": "string" }, "full": { "type": "boolean" }, "stat": { "type": "boolean" },
@@ -81,12 +81,12 @@ fn tool_definitions() -> Value {
                 "revset": { "type": "string" }, "author": { "type": "string" }, "since": { "type": "string" },
                 "until": { "type": "string" }, "grep": { "type": "string" }, "path": { "type": "string" },
                 "layer": { "type": "string" }, "limit": { "type": "integer" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_run", "description": "Run on HEAD or work. bg returns id. Read via id and byte cursor, compare with a prior id.",
+            { "name": "layr_run", "description": "Check edits with work. Otherwise run rev or HEAD. bg returns id. Read by id and cursor.",
               "inputSchema": { "type": "object", "properties": {
                 "bg": { "type": "boolean" }, "id": { "type": "string" }, "wait": { "type": "boolean" },
                 "cursor": { "type": "integer" }, "cancel": { "type": "boolean" },
                 "artifact": { "type": "string" }, "compare": { "type": "string" },
-                "work": { "type": "boolean" }, "check": { "type": "string" }, "memo": { "type": "string" }, "on_peer": { "type": "string" },
+                "rev": { "type": "string" }, "work": { "type": "boolean" }, "check": { "type": "string" }, "memo": { "type": "string" }, "on_peer": { "type": "string" },
                 "sandbox": { "type": "boolean" }, "exclusive": { "type": "boolean" },
                 "slots": { "type": "integer" }, "no_lease": { "type": "boolean" },
                 "command": { "type": "array", "items": { "type": "string" } }, "cwd": { "type": "string" } } } },
@@ -97,7 +97,7 @@ fn tool_definitions() -> Value {
                 "queue": { "type": "boolean" }, "cwd": { "type": "string" } } } }
         ]
     })
-}
+});
 
 fn non_empty(s: Option<String>) -> Option<String> {
     s.filter(|v| !v.is_empty())
@@ -138,17 +138,8 @@ impl std::fmt::Display for InvalidParamsError {
 
 impl std::error::Error for InvalidParamsError {}
 
-fn de_opt_bool<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
-    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
-}
-
 fn de_args<T: for<'de> Deserialize<'de>>(args: &Value) -> Result<T> {
-    if !args.is_object() {
-        return Err(anyhow::Error::new(InvalidParamsError(
-            "tool arguments must be a JSON object".into(),
-        )));
-    }
-    serde_json::from_value(args.clone())
+    T::deserialize(args)
         .map_err(|e| anyhow::Error::new(InvalidParamsError(format!("invalid parameters: {e}"))))
 }
 
@@ -196,24 +187,11 @@ struct LogArgs {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct ForkArgs {
-    name: Option<String>,
-    from: Option<String>,
-    mount: Option<Vec<String>>,
-    #[serde(deserialize_with = "de_opt_bool")]
-    no_private: bool,
-    #[serde(deserialize_with = "de_opt_bool")]
-    read_only: bool,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
 struct SnapArgs {
     artifact: Option<String>,
     message: Option<String>,
     layer: Option<String>,
     paths: Option<Vec<String>>,
-    #[serde(deserialize_with = "de_opt_bool")]
     checkpoint: bool,
 }
 
@@ -222,52 +200,27 @@ struct SnapArgs {
 struct UndoArgs {
     reason: Option<String>,
     checkpoint: Option<u32>,
-    #[serde(deserialize_with = "de_opt_bool")]
     log: bool,
     expected_op_id: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct RunArgs {
-    #[serde(flatten)]
-    control: crate::jobs::Control,
-    #[serde(deserialize_with = "de_opt_bool")]
-    work: bool,
-    command: Vec<String>,
-    #[serde(deserialize_with = "de_opt_bool")]
-    exclusive: bool,
-    #[serde(deserialize_with = "de_opt_bool")]
-    no_lease: bool,
-    #[serde(deserialize_with = "de_opt_bool")]
-    sandbox: bool,
-    slots: Option<usize>,
-    memo: Option<String>,
-    check: Option<String>,
-    on_peer: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
 struct LandArgs {
-    #[serde(deserialize_with = "de_opt_bool")]
     preview: bool,
     rev: Option<String>,
     target: Option<String>,
     message: Option<String>,
     expect: Option<String>,
-    #[serde(deserialize_with = "de_opt_bool")]
     queue: bool,
-    #[serde(deserialize_with = "de_opt_bool")]
     rebase: bool,
-    #[serde(deserialize_with = "de_opt_bool")]
     close: bool,
 }
 
 #[derive(Deserialize)]
 struct CloseArgs {
     name: String,
-    #[serde(default, deserialize_with = "de_opt_bool")]
+    #[serde(default)]
     force: bool,
     #[serde(default)]
     reason: Option<String>,
@@ -279,10 +232,25 @@ enum InProcessDispatch {
     InvalidParams(String),
 }
 
-fn dispatch_in_process(ctx: &CliCtx, name: &str, args: &Value) -> InProcessDispatch {
-    if !args.is_object() {
+fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProcessDispatch {
+    let Some(fields) = arguments.as_object_mut() else {
         return InProcessDispatch::InvalidParams("tool arguments must be a JSON object".into());
+    };
+    // Only the advertised subset reaches the shared CLI types, including flattened fields.
+    let schema = if name == "layr_blame" { "layr_why" } else { name };
+    let tool = TOOLS["tools"].as_array().unwrap().iter().find(|t| t["name"] == schema);
+    if tool.is_none() && name != "layr_sys_stats" {
+        return InProcessDispatch::InvalidParams(format!("unknown MCP tool '{name}'"));
     }
+    for key in fields.keys() {
+        if key != "cwd" && !tool.is_some_and(|t| t["inputSchema"]["properties"].get(key).is_some()) {
+            return InProcessDispatch::InvalidParams(format!("unknown parameter `{key}` for {name}"));
+        }
+    }
+    // Older MCP clients send null for omitted optional booleans and mounts.
+    fields.retain(|key, value| !value.is_null() || !(key == "mount" ||
+        tool.is_some_and(|t| t["inputSchema"]["properties"][key]["type"] == "boolean")));
+    let args = &arguments;
     let cwd_override = match args.get("cwd") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => (!s.is_empty()).then_some(s.as_str()),
@@ -433,9 +401,13 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, args: &Value) -> InProcessDispa
             }
             "layr_diff" => de_args::<cmd_vcs::DiffArgs>(args)?.render(&req_ctx, true),
             "layr_fork" => {
-                let a: ForkArgs = de_args(args)?;
+                let a: cmd_surface::ForkOptions = de_args(args)?;
+                a.validate()?;
                 let repo = req_ctx.open_repo()?;
-                let Some(line_name) = non_empty(a.name) else {
+                if a.name.is_none() {
+                    if a.from.is_some() || !a.mount.is_empty() || a.read_only || a.no_private {
+                        anyhow::bail!("fork options require a workspace name");
+                    }
                     let lines: Vec<Value> = repo
                         .line_summaries()?
                         .into_iter()
@@ -450,10 +422,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, args: &Value) -> InProcessDispa
                         .collect();
                     return Ok(serde_json::to_string(&lines)?);
                 };
-                let created = cmd_vcs::create_line_with_policy(
-                    &repo, a.mount.as_deref().unwrap_or_default(), line_name, non_empty(a.from), None,
-                    a.no_private, a.read_only, Vec::new(), Vec::new(),
-                )?;
+                let created = a.create(&repo)?;
                 let line = created.line;
                 let mut summary = json!({
                     "name": line.name, "path": line.path, "mount_kind": line.mount_kind, "layer_heads": line.layer_heads,
@@ -541,33 +510,16 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, args: &Value) -> InProcessDispa
             }
             "layr_run" => {
                 require_explicit_cwd_in_line(cwd_override, &req_ctx)?;
-                let a: RunArgs = de_args(args)?;
-                if a.slots == Some(0) {
-                    anyhow::bail!("parameter `slots` must be >= 1");
-                }
-                let lease_mode = layr_run::resolve_lease_mode(a.exclusive, a.slots, a.no_lease)?;
-                if let Some(memo_name) = non_empty(a.memo) {
-                    if a.sandbox || a.work || a.control.bg || a.control.id.is_some() {
-                        anyhow::bail!("`memo` cannot be combined with `sandbox: true` or `work`");
-                    }
-                    if non_empty(a.on_peer).is_some() {
-                        anyhow::bail!("`memo` cannot be combined with `on_peer`");
-                    }
-                    if non_empty(a.check).is_some() {
-                        anyhow::bail!("`memo` cannot be combined with `check`");
-                    }
-                    let options = crate::cmd_node::MemoOptions { workspace: req_ctx.cwd.clone(), ..Default::default() };
+                let mut opts: cmd_surface::UnifiedRunOptions = de_args(args)?;
+                opts.validate()?;
+                if let Some(name) = opts.memo {
+                    let lease = layr_run::resolve_lease_mode(opts.exclusive, opts.slots, opts.no_lease)?;
+                    opts.memo_options.workspace = req_ctx.cwd.clone();
                     let project = req_ctx.project.clone().unwrap_or_else(|| "default".to_string());
-                    let rep = options.execute(&req_ctx, project, memo_name, a.command, None, lease_mode)?;
-                    return Ok(serde_json::to_string(&rep)?);
+                    let result = opts.memo_options.execute(&req_ctx, project, name, opts.command, None, lease)?;
+                    return Ok(serde_json::to_string(&result)?);
                 }
-                let result = crate::jobs::dispatch(&req_ctx, cmd_surface::UnifiedRunOptions {
-                    control: a.control,
-                    rev: "@".into(), work: a.work, check: non_empty(a.check), command: a.command,
-                    on_peer: non_empty(a.on_peer), sandbox: a.sandbox, exclusive: a.exclusive,
-                    slots: a.slots, no_lease: a.no_lease, ..Default::default()
-                })?;
-                Ok(result.to_string())
+                Ok(crate::jobs::dispatch(&req_ctx, opts)?.to_string())
             }
             "layr_land" => {
                 require_explicit_cwd_in_line(cwd_override, &req_ctx)?;
@@ -603,14 +555,6 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, args: &Value) -> InProcessDispa
     }
     if name == "layr_close" && args.get("name").and_then(Value::as_str).is_none_or(str::is_empty) {
         return InProcessDispatch::InvalidParams("missing required parameter `name`".into());
-    }
-    if !matches!(
-        name,
-        "layr_status" | "layr_why" | "layr_blame" | "layr_show" | "layr_sys_stats"
-            | "layr_review" | "layr_log" | "layr_diff" | "layr_fork" | "layr_snap"
-            | "layr_undo" | "layr_run" | "layr_land" | "layr_close"
-    ) {
-        return InProcessDispatch::InvalidParams(format!("unknown MCP tool '{name}'"));
     }
     match run() {
         Ok(out) => InProcessDispatch::Handled(Ok(out)),
@@ -652,7 +596,7 @@ pub fn handle_mcp_line(ctx: &CliCtx, raw_line: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let req: JsonRpcReq = match serde_json::from_str(trimmed) {
+    let mut req: JsonRpcReq = match serde_json::from_str(trimmed) {
         Ok(r) => r,
         Err(e) => {
             let resp = JsonRpcResp {
@@ -694,33 +638,13 @@ pub fn handle_mcp_line(ctx: &CliCtx, raw_line: &str) -> Option<String> {
         "tools/list" => JsonRpcResp {
             jsonrpc: "2.0",
             id: req.id,
-            result: Some(tool_definitions()),
+            result: Some(TOOLS.clone()),
             error: None,
         },
         "tools/call" => {
-            let name = req
-                .params
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let arguments = match req.params.get("arguments") {
-                None => json!({}),
-                Some(v @ Value::Object(_)) => v.clone(),
-                Some(_) => {
-                    let resp = JsonRpcResp {
-                        jsonrpc: "2.0",
-                        id: req.id,
-                        result: None,
-                        error: Some(json!({
-                            "code": -32602,
-                            "message": "tool arguments must be a JSON object",
-                        })),
-                    };
-                    return serde_json::to_string(&resp).ok();
-                }
-            };
-
-            match dispatch_in_process(ctx, name, &arguments) {
+            let arguments = req.params.get_mut("arguments").map(Value::take).unwrap_or_else(|| json!({}));
+            let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
+            match dispatch_in_process(ctx, name, arguments) {
                 InProcessDispatch::Handled(Ok(output)) => JsonRpcResp {
                     jsonrpc: "2.0",
                     id: req.id,
@@ -842,6 +766,55 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
         )
         .is_none());
+    }
+
+    #[test]
+    fn selectors_are_checked_before_side_effects() {
+        let home = std::env::temp_dir().join(format!("selectors-{}", uuid::Uuid::now_v7()));
+        let repo = Repo::init(&home, "demo").unwrap();
+        let cwd = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        let ctx = CliCtx { home: home.clone(), project: Some("demo".into()), line: Some("main".into()),
+            explicit_project: None, explicit_line: None, json: true, cwd: cwd.clone() };
+        let call = |name, args| match dispatch_in_process(&ctx, name, args) {
+            InProcessDispatch::Handled(Ok(text)) => Some(serde_json::from_str::<Value>(&text).unwrap()),
+            _ => None,
+        };
+        let commit = |value: &str| {
+            std::fs::write(cwd.join("input"), value).unwrap();
+            repo.commit("main", CommitOptions { message: value.into(), ..Default::default() }).unwrap();
+            repo.get_line("main").unwrap().unwrap().layer_heads["main"].clone()
+        };
+        let old = commit("before");
+        std::fs::write(cwd.join("layr.toml"), "[checks.unit]\ncommand = \"grep -q good input\"\n").unwrap();
+        commit("good");
+        std::fs::write(cwd.join("input"), "broken").unwrap();
+        let count = || repo.db.read(|db| Ok(db.query_row(
+            "SELECT (SELECT count(*) FROM run_logs), (SELECT count(*) FROM op_log)", [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?)).unwrap();
+        let before = count();
+        for args in [json!({"reV":old}), json!({"rev":"check:undefined"}), json!({"worker":true}), json!({"work":true,"rev":"@"}),
+                     json!({"slots":0,"exclusive":true}), json!({"slots":0,"no_lease":true}),
+                     json!({"rev":" "}), json!({"control":{"bg":true}}), json!({"bg":true,"on_peer":"peer"})] {
+            let mut args = args;
+            args["command"] = json!(["true"]);
+            assert!(call("layr_run", args.clone()).is_none(), "{args}");
+        }
+        for args in [json!({"name":"bad","from":"main","from_line":"main"}),
+                     json!({"name":"bad","from_lien":"main"}), json!({"name":"bad","from_line":""})] {
+            assert!(call("layr_fork", args.clone()).is_none(), "{args}");
+        }
+        assert!(repo.get_line("bad").unwrap().is_none());
+        assert_eq!(count(), before);
+        let run = call("layr_run", json!({"rev":old, "work":null, "command":["cat","input"]})).unwrap();
+        assert_eq!(run["commit_oid"], old);
+        assert_eq!(run["tail"][0], "before");
+        let status = call("layr_status", json!({})).unwrap();
+        assert_eq!(status["next"][0], "layr run --work --check unit");
+        let fork = call("layr_fork", json!({"name":"copy","from_line":"main","mount":null,"no_private":null})).unwrap();
+        let dirty = call("layr_run", json!({"cwd":fork["path"],"work":true,"check":"unit"})).unwrap();
+        assert_eq!(dirty["exit_code"], 1);
+        assert_eq!(dirty["run"]["freshness"], "current");
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

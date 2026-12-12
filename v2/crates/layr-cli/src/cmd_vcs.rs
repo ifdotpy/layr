@@ -5,7 +5,7 @@ use crate::host_vfs::{
     host_try_who_else, preflight_fskit_manifest_writable, remove_macos_fskit_manifest_line,
     ForkLineRequest, MountLineRequest,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use layr_core::git_remotes::{origin_setting_ok, GIT_ORIGIN_KEY};
 use layr_core::{
     now_unix, short_oid, CommitOptions, FileChangeKind, Repo,
@@ -103,9 +103,25 @@ pub fn query_status(ctx: &CliCtx) -> Result<(String, layr_api::StatusReport)> {
     } else if let (Some(a), Some(b)) = layers {
         for layer in [a, b] { st.next.push(format!("layr snap --layer {layer} \"<message>\"")); }
     } else {
+        if layers.0.is_some_and(|layer| layer == "main")
+            && !st.changes_by_layer["main"].iter().any(|f| f.path == "layr.toml")
+            && let Some(head) = st.layer_heads.get("main")
+            && let Ok(cfg) = repo.load_effective_config_at_commit(Some(head))
+            && st.layer_heads.iter().all(|(layer, id)| repo.is_layer_head_readable(layer, id))
+        {
+            let mut local = cfg.checks.iter().filter(|(_, c)| c.peer.is_none() && !c.command.trim().is_empty());
+            if let Some((name, _)) = local.next() {
+                if local.next().is_none() && !name.is_empty() && !name.starts_with('-')
+                    && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)) {
+                    st.next.push(format!("layr run --work --check {name}"));
+                } else {
+                    st.next.push("choose a local check from layr.toml or project config for `layr run --work --check <name>`".into());
+                }
+            }
+        }
         if layers.0.is_some() { st.next.push("layr snap \"<message>\"".into()); }
         if st.base_behind > 0 { st.next.push("layr git rebase main".into()); }
-        if layers.0.is_none() && line != "main" && st.base_ahead > 0 { st.next.push("layr land".into()); }
+        if layers.0.is_none() && line != "main" && st.base_ahead > 0 { st.next.push("layr land --preview".into()); }
     }
     Ok((repo.project, st))
 }
@@ -144,13 +160,15 @@ pub(crate) fn resolve_cli_repo_path(
 
         let p = Path::new(trimmed);
         if p.is_absolute() {
-            // Do NOT follow a final symlink component (e.g. `link -> .`) into the workspace root!
-            let canon_p = if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
-                && let (Some(parent), Some(name)) = (p.parent(), p.file_name())
-            {
-                fs::canonicalize(parent).map(|cp| cp.join(name)).unwrap_or_else(|_| p.to_path_buf())
-            } else {
-                fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+            // Resolve the closest existing parent, keeping deleted paths and
+            // the final symlink itself relative to the workspace.
+            let mut dir = if p.file_name().is_some() { p.parent().unwrap_or(p) } else { p };
+            let canon_p = loop {
+                match fs::canonicalize(dir) {
+                    Ok(base) => break base.join(p.strip_prefix(dir)?),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && let Some(parent) = dir.parent() => dir = parent,
+                    Err(e) => return Err(e.into()),
+                }
             };
             if canon_p == canon_root {
                 return Ok(None);
@@ -305,44 +323,68 @@ impl DiffArgs {
         if [self.compact, self.full, self.stat, self.hunk.is_some()].into_iter().filter(|x| *x).count() > 1 {
             bail!("choose one of compact, full, stat or hunk");
         }
+        if mcp && [&self.path, &self.layer].into_iter().flatten().any(|v| v.trim().is_empty()) {
+            bail!("path and layer must be nonempty when specified");
+        }
         let repo = ctx.open_repo()?;
         let line = ctx.active_line();
         let layer = self.layer.as_deref().filter(|s| !s.is_empty());
         let lname = layer.unwrap_or("main");
-        let (r1, r2) = (self.rev1.as_deref().filter(|s| !s.is_empty()), self.rev2.as_deref().filter(|s| !s.is_empty()));
         if let Some(path) = self.path.filter(|s| !s.is_empty()) { self.paths.insert(0, path); }
-        let pair = match (r1, r2) {
-            (Some(a), None) if a.contains("..") && !a.contains('/') => a.split_once("..")
-                .map(|(x, y)| (if x.is_empty() { "@" } else { x }, if y.is_empty() { "@" } else { y })),
-            (Some(a), b) if self.paths.is_empty() && repo.resolve_single_rev(Some(&line), lname, a)?.is_none() => {
-                if !ctx.cwd.join(a).try_exists()? && !a.contains('/') && !a.contains('.') {
-                    bail!("unknown revision or path '{a}'; use -- for a deleted path");
-                }
-                self.paths.extend([Some(a), b].into_iter().flatten().map(str::to_owned));
-                None
-            }
-            (Some(a), Some(b)) => Some((a, b)),
-            _ => None,
+        let exists = |path: &str| match ctx.cwd.join(path).symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(false),
+            Err(e) => Err(e),
         };
+        let resolve = |r: &str| repo.resolve_single_rev(Some(&line), lname, r);
+        let (base, target) = match (self.rev1.as_deref(), self.rev2.as_deref()) {
+            (None, None) => (None, None),
+            (None, Some(_)) => bail!("rev2 requires rev1"),
+            (Some(range), None) if (mcp || range != "..") && let Some((a, b)) = range.split_once("..") => {
+                let end = |r: &str| resolve(if r.is_empty() { "@" } else { r });
+                end(a)?.zip(end(b)?).unzip()
+            }
+            (Some(a), b) => match resolve(a)? {
+                Some(oid) => (Some(oid), b.map(|r| repo.resolve_exact_rev(Some(&line), lname, r)).transpose()?),
+                None => (None, None),
+            },
+        };
+        // CLI positional arguments can also be paths. MCP revision fields cannot.
+        if base.is_none() && let Some(a) = self.rev1.as_deref() {
+            if mcp || !self.paths.is_empty() || (self.rev2.is_some() && !exists(a)?) {
+                bail!("unknown revision '{a}'; use -- for a deleted path");
+            }
+            self.paths.push(a.to_owned());
+            self.paths.extend(self.rev2.iter().cloned());
+        }
         let mut paths = Vec::new();
         for p in &self.paths {
-            if let Some(p) = resolve_cli_repo_path(ctx, &repo, &line, p)? { paths.push(p); }
+            // Resolve parent components against the caller's directory. The absolute
+            // path resolver enforces the workspace boundary and preserves leaf symlinks.
+            let absolute;
+            let path = if Path::new(p).components().any(|c| c == std::path::Component::ParentDir) {
+                absolute = ctx.cwd.join(p);
+                absolute.to_str().context("non-UTF-8 path")?
+            } else { p };
+            if let Some(p) = resolve_cli_repo_path(ctx, &repo, &line, path)? { paths.push(p); }
         }
-        let pair = pair.map(|(a, b)| -> Result<_> {
-            Ok((repo.resolve_exact_rev(Some(&line), lname, a)?, repo.resolve_exact_rev(Some(&line), lname, b)?))
-        }).transpose()?;
         let selection = self.hunk.as_deref().map(|id| -> Result<_> {
             let (key, n) = id.split_once('.').ok_or_else(|| anyhow!("expected a hunk ID.N from --compact"))?;
             Ok((key, n.parse::<usize>()?))
         }).transpose()?;
-        let mut diff = layr_core::conflict::Diff::new(self.compact || self.stat, selection.map(|(_, n)| n));
-        repo.collect_diff(&line, layer, &paths, pair.as_ref().map(|(a, b)| (a.as_str(), b.as_str())), &mut diff)?;
+        let auto = !mcp && !self.full && !self.stat && !self.compact && selection.is_none() && self.paths.is_empty();
+        let mut diff = layr_core::conflict::Diff::new(self.compact || self.stat, selection.map(|(_, n)| n))
+            .summaries(self.stat || auto, self.compact);
+        repo.collect_diff_between(&line, layer, &paths, base.as_deref(), target.as_deref(), &mut diff)?;
+        // A bare CLI path may have been deleted. In that case the diff identifies it.
+        if base.is_none() && diff.files == 0 && let Some(path) = &self.rev1 && !exists(path)? {
+            bail!("unknown revision or path '{path}'");
+        }
         if let Some((id, _)) = selection && (id != diff.id() || diff.patch.is_empty()) {
             bail!("stale or unknown hunk, refresh with --compact");
         }
         let bytes = diff.patch.len();
-        let truncated = !mcp && !self.full && !self.stat && !self.compact && selection.is_none()
-            && self.paths.is_empty() && (diff.files > 20 || bytes > 16_384);
+        let truncated = auto && (diff.files > 20 || bytes > 16_384);
         let mut body = if self.compact && diff.files > 0 {
             format!("hunk {}.N\n{}", diff.id(), diff.ranges)
         } else if self.stat || truncated { diff.stat } else { diff.patch };
@@ -1190,29 +1232,31 @@ pub(crate) fn execute_land(
             bail!("cannot land into '{merge_dest_line}' cleanly — {detail}. '{merge_dest_line}' left untouched. Resolve in '{line}' before landing.");
         }
         let mut checks = BTreeMap::new();
+        let mut caches = layr_run::GateCaches::default();
         let mut failed = prep.has_conflicts;
-        if !prep.has_conflicts && let Some(prot) = &protection {
-            let names = if extra.preview {
-                if prep.base_ref_oid.as_ref() != Some(&prep.base_oid) { bail!("target ref differs from target line"); }
-                prot.checks.clone()
-            } else {
-                repo.missing_required_checks(&prot.ref_name, &prep.candidate_oid)?
-            };
-            for name in names {
+        // A partial gate has no published cache outputs. Run it in order so
+        // later checks see what their predecessors produced.
+        if !prep.has_conflicts && let Some(prot) = &protection
+            && (extra.preview || !repo.missing_required_checks(&prot.ref_name, &prep.candidate_oid)?.is_empty())
+        {
+            if extra.preview && prep.base_ref_oid.as_ref() != Some(&prep.base_oid) {
+                bail!("target ref differs from target line");
+            }
+            for (i, name) in prot.checks.iter().enumerate() {
                 let job = extra.preview.then(|| layr_run::Job::new(&repo, None)).transpose()?.map(std::sync::Arc::new);
-                let res = layr_run::run_workspace(&repo, layr_run::RunSpec {
+                let res = caches.run(&repo, layr_run::RunSpec {
                     job: job.clone(),
                     rev: prep.candidate_oid.clone(), line_context: Some(line.clone()),
                     preview: extra.preview.then(|| prep.base_oid.clone()),
                     trusted_config_ref: Some(prot.ref_name.clone()),
-                    check_name: Some(name.clone()), save_caches: !extra.preview,
+                    check_name: Some(name.clone()), save_caches: !extra.preview || i + 1 < prot.checks.len(),
                     ..Default::default()
                 })?;
                 if let Some(job) = job {
                     if res.commit_oid != prep.candidate_oid { bail!("candidate changed during preview"); }
                     failed |= res.exit_code != 0;
                     let report = crate::jobs::finish(&repo, &job, Ok((res, None)))?;
-                    checks.insert(name, serde_json::json!({"exit_code":report["exit_code"],"log_ref":report["log_ref"],"run_id":job.id}));
+                    checks.insert(name.clone(), serde_json::json!({"exit_code":report["exit_code"],"log_ref":report["log_ref"],"run_id":job.id}));
                 } else if res.exit_code != 0 {
                     bail!("protected ref '{}': required check '{name}' failed (exit {}) on {}; ref unchanged",
                         prot.ref_name, res.exit_code, short_oid(&prep.candidate_oid));
@@ -1231,19 +1275,12 @@ pub(crate) fn execute_land(
                 "requires_approval": protection.is_some_and(|p| p.require_approval)
             }), failed));
         }
-        match repo.finish_prepared_merge(prep) {
+        match repo.finish_prepared_merge_with_caches(prep, &caches.roots()) {
             Ok(res) => {
                 final_res = Some(res);
                 break;
             }
-            Err(e) if attempt + 1 < max_attempts && {
-                let msg = e.to_string();
-                msg.contains("changed concurrently")
-                    || msg.contains("changed before merge finalized")
-                    || msg.contains("advanced concurrently")
-            } => {
-                continue;
-            }
+            Err(e) if attempt + 1 < max_attempts && e.is::<layr_core::repo::MergeTargetChanged>() => continue,
             Err(e) => return Err(e),
         }
     }
@@ -1568,7 +1605,7 @@ pub(crate) struct CreatedLine {
 }
 
 impl CreatedLine {
-    fn emit(mut self, ctx: &CliCtx, repo: &Repo, verb: &str) -> Result<()> {
+    pub(crate) fn emit(mut self, ctx: &CliCtx, repo: &Repo, verb: &str) -> Result<()> {
         if ctx.json {
             if let Some(head) = self.line.layer_heads.get("main") {
                 self.line.unlanded_paths = repo.unlanded_paths_against_ref("refs/heads/main", head);
@@ -1601,7 +1638,10 @@ pub(crate) fn create_line_with_policy(
         deny_write,
     };
 
-    if attach_path.is_none() && host_health(&repo.home).is_some_and(|h| h.vfs_backend.starts_with("linux-fuse3")) {
+    // Retained work is restored into a local native copy on every platform.
+    let replay = from.as_deref().is_some_and(|r| r.starts_with("run:"));
+    if replay && has_write_policy { bail!("run inputs cannot be combined with write-policy flags"); }
+    if !replay && attach_path.is_none() && host_health(&repo.home).is_some_and(|h| h.vfs_backend.starts_with("linux-fuse3")) {
         let heads = repo.initial_line_heads(&name, from.as_deref(), !no_private)?;
         return create_fuse_line(repo, name, heads, None, mounts, write_policy);
     }
@@ -1700,8 +1740,7 @@ pub fn cmd_line_delete(ctx: &CliCtx, name: String, force: bool, reason: Option<&
 fn create_fuse_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, String>,
     source: Option<&layr_core::LineRecord>, mounts: &[String], write_policy: layr_vfs_core::WritePolicy,
 ) -> Result<CreatedLine> {
-    let _lock = repo.lock_line_workspace(&name)?;
-    if repo.get_line(&name)?.is_some() { bail!("line '{name}' already exists"); }
+    let _locks = repo.lock_line_creation(&name, source)?;
     let sid = Repo::new_line_storage_id();
     let mount = ensure_project_subdir_safe(repo, "lines")?.join(&name);
     let state = ensure_project_subdir_safe(repo, "vfs-state")?.join(&sid);
@@ -1743,22 +1782,25 @@ fn create_fuse_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
 }
 
 pub fn cmd_line_fork(ctx: &CliCtx, dst: String, from_line: Option<String>, mounts: &[String]) -> Result<()> {
-    Repo::validate_line_name(&dst)?;
     let repo = ctx.open_repo()?;
     let name = from_line.unwrap_or_else(|| ctx.active_line());
+    fork_line(&repo, dst, name, mounts)?.emit(ctx, &repo, "Forked")
+}
+
+pub(crate) fn fork_line(repo: &Repo, dst: String, name: String, mounts: &[String]) -> Result<CreatedLine> {
+    Repo::validate_line_name(&dst)?;
     let src = repo.get_line(&name)?.ok_or_else(|| anyhow!("source line '{name}' not found"))?;
-    let created = if src.mount_kind == "fuse" {
+    if src.mount_kind == "fuse" {
         if host_try_fsmonitor(&repo.home, &repo.project, &name, "0").is_none() {
             bail!("cannot fork offline FUSE line '{name}'; start layr host first");
         }
-        create_fuse_line(&repo, dst, src.layer_heads.clone(), Some(&src), mounts, Default::default())?
+        create_fuse_line(repo, dst, src.layer_heads.clone(), Some(&src), mounts, Default::default())
     } else {
         let (line, mut caches) = repo.create_native_line(&dst, None, None, true, Some(&src),
-            |line| crate::cmd_collab::warm_line(&repo, line, mounts, Some(Path::new(&src.path))))?;
+            |line| crate::cmd_collab::warm_line(repo, line, mounts, Some(Path::new(&src.path))))?;
         crate::cmd_collab::report_missing(&mut caches, mounts);
-        CreatedLine { line, caches }
-    };
-    created.emit(ctx, &repo, "Forked")
+        Ok(CreatedLine { line, caches })
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

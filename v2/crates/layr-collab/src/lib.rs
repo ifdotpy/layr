@@ -646,16 +646,7 @@ pub fn check_merge_gate(repo: &Repo, target_ref: &str, commit_oid: &str, change_
     Ok(missing)
 }
 
-/// Callback invoked by the merge queue to run checks and capture warm caches on the merge candidate.
-pub struct WarmCacheAttach {
-    pub cache_name: String,
-    pub os: String,
-    pub arch: String,
-    pub toolchain: String,
-    pub tree_id: ObjectId,
-    pub baseline_mtime: i64,
-    pub bytes: u64,
-}
+pub use layr_core::db::WarmCacheAttach;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QueueDrainOutcome {
@@ -788,23 +779,7 @@ pub fn atomic_merge_with_warm_cache_cas(
             None => Repo::upsert_ref_tx(tx, layr_core::MAIN_LAYER, &change.target_ref, &merged_commit.oid, false, now)?,
         }
         for wc in warm_caches {
-            tx.execute(
-                "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
-                 ON CONFLICT(commit_oid, cache_name, os, arch, toolchain)
-                 DO UPDATE SET tree_id=excluded.tree_id, baseline_mtime=excluded.baseline_mtime, bytes=excluded.bytes, last_used_at=excluded.last_used_at",
-                params![
-                    merged_commit.oid,
-                    wc.cache_name,
-                    wc.os,
-                    wc.arch,
-                    wc.toolchain,
-                    wc.tree_id.to_hex(),
-                    wc.baseline_mtime,
-                    wc.bytes as i64,
-                    now
-                ],
-            )?;
+            wc.record_tx(tx, &merged_commit.oid, now, now)?;
         }
         let (cur_upd, cur_eff): (i64, i64) = tx.query_row(
             "SELECT updated_at, CASE WHEN updated_ms > 0 THEN updated_ms WHEN status = 'closed' THEN updated_at * 1000 + 999 ELSE updated_at * 1000 END FROM changes WHERE id = ?1",

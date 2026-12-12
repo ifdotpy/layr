@@ -766,141 +766,126 @@ cat "$src" >> "$out"
     }
 
     #[test]
-    fn warm_cargo_cache_never_false_fresh_on_broken_syntax_and_stays_fresh_on_unchanged() {
+    fn cache_timestamp_ignores_metadata_without_changing_the_tree() -> anyhow::Result<()> {
+        let home = tmp_dir("cache-mtime");
+        let repo = Repo::init(&home, "demo")?;
+        let root = home.join("cache");
+        fs::create_dir_all(root.join("sub"))?;
+        let expected = 1_600_000_000;
+        for (path, delta) in [("sub/output", 0), (CACHE_META_FILE, 30), ("sub/.layr-cache-meta.json", 10)] {
+            fs::File::create(root.join(path))?.set_modified(UNIX_EPOCH + Duration::from_secs(expected + delta))?;
+        }
+        fs::File::open(root.join("sub"))?.set_modified(UNIX_EPOCH + Duration::from_secs(expected - 1))?;
+        let (tree, bytes, newest) = repo.pool.ingest_cache_with_mtime(&root, CACHE_META_FILE)?;
+        assert_eq!(newest, Some(expected as i64));
+        assert_eq!((tree, bytes), repo.pool.ingest_dir_as_cache_tree(&root)?);
+        fs::remove_dir_all(&home)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn platform_key_tracks_tool_replacement() -> anyhow::Result<()> {
+        // Keep the fake PATH local to this test process.
+        if std::env::var_os("LAYR_TEST_TOOL_PATH").is_none() {
+            let bin = tmp_dir("fake-node");
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "tests::platform_key_tracks_tool_replacement"])
+                .env("LAYR_TEST_TOOL_PATH", &bin).env("PATH", &bin).status()?;
+            fs::remove_dir_all(bin)?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let node = PathBuf::from(std::env::var_os("LAYR_TEST_TOOL_PATH").unwrap()).join("node");
+        for version in ["v22", "v24"] {
+            fs::write(&node, format!("#!/bin/sh\necho {version}\n"))?;
+            fs::set_permissions(&node, fs::Permissions::from_mode(0o755))?;
+            assert_eq!(PlatformKey::for_adapter("node").toolchain, version);
+        }
+        fs::remove_file(node)?;
+        assert!(!PlatformKey::for_adapter("node").known());
+        Ok(())
+    }
+
+    #[test]
+    fn warm_cargo_cache_never_false_fresh_on_broken_syntax_and_stays_fresh_on_unchanged() -> anyhow::Result<()> {
         use std::process::Command;
 
         let home = tmp_dir("cargo-soundness");
-        let repo = Repo::init(&home, "demo").unwrap();
-        let main_dir = PathBuf::from(&repo.get_line("main").unwrap().unwrap().path);
-
-        write_file_all(
-            &main_dir.join("Cargo.toml"),
-            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        );
-        write_file_all(
-            &main_dir.join("src/lib.rs"),
-            b"pub fn f() -> u32 { 42 }\n",
-        );
-        write_file_all(
-            &main_dir.join("layr.toml"),
-            b"[caches.target]\npath = \"target\"\nadapter = \"cargo\"\n",
-        );
-        let c1 = repo
-            .commit(
-                "main",
-                CommitOptions {
-                    message: "c1 valid".into(),
-                    ..Default::default()
-                },
-            )
-            .unwrap()[0]
-            .oid
-            .clone();
-
-        // Build c1 with CARGO_INCREMENTAL=1 and save warm cache
-        let out1 = Command::new("cargo")
-            .args(["check"])
-            .env("CARGO_INCREMENTAL", "1")
-            .current_dir(&main_dir)
-            .output()
-            .expect("cargo check c1");
-        assert!(
-            out1.status.success(),
-            "c1 cargo check failed: {}",
-            String::from_utf8_lossy(&out1.stderr)
-        );
-        let plat = PlatformKey::for_adapter("cargo");
-        CacheManager::save_cache(&repo, &c1, "target", &main_dir.join("target"), "cargo", &plat)
-            .unwrap();
-
-        // Commit c2 with BROKEN_SYNTAX (no sleep needed — must be sound even within the same second!)
-        write_file_all(
-            &main_dir.join("src/lib.rs"),
-            b"pub fn f() -> u32 { BROKEN_SYNTAX }\n",
-        );
-        let c2 = repo
-            .commit(
-                "main",
-                CommitOptions {
-                    message: "c2 broken".into(),
-                    ..Default::default()
-                },
-            )
-            .unwrap()[0]
-            .oid
-            .clone();
-
-        let decl = CacheDecl {
-            path: "target".to_string(),
-            adapter: "cargo".to_string(),
-            history: 4,
-            limit_gb: 5,
+        let repo = Repo::init(&home, "demo")?;
+        let main = PathBuf::from(repo.get_line("main")?.unwrap().path);
+        write_file_all(&main.join("Cargo.toml"), br#"[package]
+name = "demo"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+helper = { path = "helper" }
+"#);
+        write_file_all(&main.join("helper/Cargo.toml"), br#"[package]
+name = "helper"
+version = "0.1.0"
+edition = "2021"
+[lib]
+proc-macro = true
+"#);
+        write_file_all(&main.join("helper/src/lib.rs"), br#"
+extern crate proc_macro;
+#[proc_macro]
+pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
+"#);
+        write_file_all(&main.join("build.rs"), br#"fn main() { println!("cargo:rustc-env=MARKER=ok"); }"#);
+        write_file_all(&main.join("src/main.rs"), br#"fn main() { println!("{}:{}", env!("MARKER"), helper::id!(demo::f())); }"#);
+        write_file_all(&main.join("src/lib.rs"), b"pub fn f() -> u32 { 42 }\n");
+        write_file_all(&main.join("layr.toml"), b"[caches.target]\npath='target'\nadapter='cargo'\n");
+        let commit = |message: &str| repo.commit("main", CommitOptions { message: message.into(), ..Default::default() })
+            .map(|entries| entries[0].oid.clone());
+        let build = |dir: &Path| Command::new("cargo")
+            .args(["build", "--offline", "--message-format=json-render-diagnostics"])
+            .env("CARGO_TARGET_DIR", dir.join("target")).env("CARGO_INCREMENTAL", "1")
+            .current_dir(dir).output();
+        let units = |out: &std::process::Output| {
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).lines().filter(|line| {
+                let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                v["reason"] == "compiler-artifact" && v["fresh"] == false
+            }).count()
         };
+        let output = |dir: &Path| Command::new(dir.join("target/debug/demo")).output();
+        let c1 = commit("valid")?;
+        let cold = units(&build(&main)?);
+        let expected = output(&main)?;
+        assert!(expected.status.success() && expected.stdout == b"ok:42\n");
+        let plat = PlatformKey::for_adapter("cargo");
+        CacheManager::save_cache(&repo, &c1, "target", &main.join("target"), "cargo", &plat)?;
+        let decl = adapters::workspace_cache(None);
+        let restore = |name, rev| CacheManager::materialize_into_line_with_platform(&repo, name, "target", &decl, rev, &plat);
 
-        // 1. New line at c2 inherits warm cache from c1: `cargo check` MUST FAIL on BROKEN_SYNTAX!
-        let pr_line = repo.line_new("pr-broken", Some(&c2), None).unwrap();
-        let rep_c2 =
-            CacheManager::materialize_into_line_with_platform(&repo, "pr-broken", "target", &decl, &c2, &plat)
-                .unwrap();
-        assert!(rep_c2.warm_hit && !rep_c2.exact_hit && !rep_c2.cold_fallback);
+        let exact = PathBuf::from(repo.line_new("fresh", Some(&c1), None)?.path);
+        assert!(restore("fresh", &c1)?.exact_hit);
+        let warm = units(&build(&exact)?);
+        assert!(warm < cold, "warm {warm}, cold {cold}");
+        assert_eq!(output(&exact)?, expected);
 
-        let out_c2 = Command::new("cargo")
-            .args(["check", "-v"])
-            .env("CARGO_INCREMENTAL", "1")
-            .current_dir(&pr_line.path)
-            .output()
-            .expect("cargo check c2");
-        let stderr_c2 = String::from_utf8_lossy(&out_c2.stderr);
-        assert!(
-            !out_c2.status.success(),
-            "SOUNDNESS BUG: cargo check returned Fresh/success on BROKEN_SYNTAX!\n{stderr_c2}"
-        );
-        assert!(
-            stderr_c2.contains("BROKEN_SYNTAX"),
-            "expected BROKEN_SYNTAX compile error, got:\n{stderr_c2}"
-        );
+        // A same-size dirty edit must recompile, even if its mtime predates the cache.
+        let src = exact.join("src/lib.rs");
+        fs::write(&src, b"pub fn f() -> u32 { ?? }\n")?;
+        fs::File::open(src)?.set_modified(UNIX_EPOCH + Duration::from_secs(10))?;
+        restore("fresh", &c1)?;
+        assert!(!build(&exact)?.status.success());
 
-        // 2. New line at c1 (exact warm hit): `cargo check` MUST be Fresh without recompiling!
-        let exact_line = repo.line_new("pr-fresh", Some(&c1), None).unwrap();
-        let rep_c1 =
-            CacheManager::materialize_into_line_with_platform(&repo, "pr-fresh", "target", &decl, &c1, &plat)
-                .unwrap();
-        assert!(rep_c1.warm_hit && rep_c1.exact_hit && !rep_c1.cold_fallback);
-
-        let out_c1 = Command::new("cargo")
-            .args(["check", "-v"])
-            .env("CARGO_INCREMENTAL", "1")
-            .current_dir(&exact_line.path)
-            .output()
-            .expect("cargo check c1 exact");
-        let stderr_c1 = String::from_utf8_lossy(&out_c1.stderr);
-        assert!(out_c1.status.success(), "c1 exact check failed:\n{stderr_c1}");
-        assert!(
-            stderr_c1.contains("Fresh demo"),
-            "expected warm Fresh hit on unchanged c1, got:\n{stderr_c1}"
-        );
-
-        // 3. Uncommitted dirty edit on exact_line (same byte length!): `cargo check` MUST recompile and fail!
-        write_file_all(
-            &PathBuf::from(&exact_line.path).join("src/lib.rs"),
-            b"pub fn f() -> u32 { ?? }\n",
-        );
-        // Re-running materialize_into_line even AFTER an uncommitted same-length edit must still fail!
-        let _ =
-            CacheManager::materialize_into_line_with_platform(&repo, "pr-fresh", "target", &decl, &c1, &plat)
-                .unwrap();
-        let out_dirty = Command::new("cargo")
-            .args(["check"])
-            .env("CARGO_INCREMENTAL", "1")
-            .current_dir(&exact_line.path)
-            .output()
-            .expect("cargo check dirty");
-        assert!(
-            !out_dirty.status.success(),
-            "SOUNDNESS BUG: cargo check returned Fresh on uncommitted dirty edit!"
-        );
-
-        let _ = fs::remove_dir_all(&home);
+        fs::write(main.join("src/lib.rs"), b"pub fn f() -> u32 { BROKEN_SYNTAX }\n")?;
+        let c2 = commit("broken")?;
+        let broken = PathBuf::from(repo.line_new("broken", Some(&c2), None)?.path);
+        let hit = restore("broken", &c2)?;
+        assert!(hit.warm_hit && !hit.exact_hit);
+        let control = PathBuf::from(repo.line_new("cold", Some(&c2), None)?.path);
+        let (cold, warm) = (build(&control)?, build(&broken)?);
+        assert_eq!(cold.status, warm.status);
+        for out in [cold, warm] {
+            assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("BROKEN_SYNTAX"));
+        }
+        fs::remove_dir_all(&home)?;
+        Ok(())
     }
 
     #[test]

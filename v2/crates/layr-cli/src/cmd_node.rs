@@ -420,6 +420,7 @@ pub fn cmd_snapshotter_serve(
 // =============================================================================
 
 #[derive(clap::Args, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct MemoOptions {
     #[arg(long, default_value = ".", hide_short_help = true, help_heading = "Advanced")]
     pub workspace: PathBuf,

@@ -123,7 +123,7 @@ flowchart TB
 
     subgraph LOCAL["Local Dev & Parallel AI Agent Fleets"]
         VFS["LayrFS: Linux FUSE3 io_uring / macOS FSKit & APFS CoW - Deterministic mtime, Write Globs, Overlap Radar, 1 ms Undo"]
-        MCP["Native MCP Server (layr mcp serve) - 10 JSON-RPC 2.0 Tools for Claude Code, Cursor & Orchestrators"]
+        MCP["Native MCP Server (layr mcp serve)"]
     end
 
     subgraph COMPILE["Compiler & Action Cache Mesh"]
@@ -186,7 +186,7 @@ Expose Layr directly to Claude Code, Cursor, Windsurf, or custom orchestrators o
 }
 ```
 
-Native MCP tools: `layr_status`, `layr_fork`, `layr_close`, `layr_snap`, `layr_undo`, `layr_diff`, `layr_log`, `layr_run`, `layr_land`, and `layr_sys_stats`.
+Discover the available tools with `tools/list`. Start with `layr_status` and follow `next`. Use `layr_why` for the history and reviews behind a change. See [local checks and experiments](v2/README.md#local-run-inputs).
 
 ---
 

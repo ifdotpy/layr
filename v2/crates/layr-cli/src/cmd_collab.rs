@@ -61,7 +61,7 @@ pub fn execute_run(ctx: &CliCtx, repo: &Repo, opts: crate::cmd_surface::UnifiedR
         }
     };
     let spec = RunSpec {
-        job, work: opts.work, rev: opts.rev, line_context: Some(ctx.active_line()), command: opts.command,
+        job, work: opts.work, rev: opts.rev.unwrap_or_else(|| "@".into()), line_context: Some(ctx.active_line()), command: opts.command,
         check_name: opts.check, on_peer: opts.on_peer, save_caches: opts.save_caches, keep_workspace: opts.keep,
         sandbox: SandboxPolicy {
             enabled: opts.sandbox, no_private: opts.no_private, no_network: opts.no_net, ..Default::default()
@@ -127,7 +127,9 @@ pub fn cmd_bisect(
     if command.is_empty() {
         bail!("bisect requires a test command after `--`");
     }
-    let res = bisect(&repo, &good, &bad, command, on_peer)?;
+    let line = ctx.active_line();
+    let resolve = |rev: &str| repo.resolve_exact_rev(Some(&line), "main", rev);
+    let res = bisect(&repo, &resolve(&good)?, &resolve(&bad)?, command, on_peer)?;
     if ctx.json {
         ctx.emit_json(&res)?;
     } else {
@@ -432,16 +434,8 @@ pub fn cmd_cache_save(
 
     let mut rcfg = repo.load_effective_config(Some(&root))?;
     if rcfg.caches.is_empty() && explicit_origin.is_some() {
-        let cname = name.clone().unwrap_or_else(|| "target".to_string());
-        rcfg.caches.insert(
-            cname.clone(),
-            layr_core::CacheDecl {
-                path: cname,
-                adapter: "cargo".to_string(),
-                history: 3,
-                limit_gb: 20,
-            },
-        );
+        let decl = layr_cache::adapters::workspace_cache(name.as_deref());
+        rcfg.caches.insert(decl.path.clone(), decl);
     }
 
     let mut saved = 0usize;

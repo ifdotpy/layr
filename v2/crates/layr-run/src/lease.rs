@@ -415,6 +415,9 @@ pub use imp::MachineLease;
 
 /// Helper to build a [`LeaseMode`] from CLI flags (`--exclusive`, `--slots`, `--no-lease`).
 pub fn resolve_lease_mode(exclusive: bool, slots: Option<usize>, no_lease: bool) -> Result<LeaseMode> {
+    if slots == Some(0) {
+        bail!("--slots must be >= 1");
+    }
     if no_lease {
         if exclusive {
             bail!("--no-lease and --exclusive cannot be combined");
@@ -423,9 +426,6 @@ pub fn resolve_lease_mode(exclusive: bool, slots: Option<usize>, no_lease: bool)
     }
     if exclusive {
         return Ok(LeaseMode::Exclusive);
-    }
-    if slots == Some(0) {
-        bail!("--slots must be >= 1");
     }
     Ok(LeaseMode::Shared { slots })
 }

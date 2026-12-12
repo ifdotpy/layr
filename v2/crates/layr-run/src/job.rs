@@ -16,9 +16,13 @@ pub struct Job {
     _owner: File,
     stored: OnceLock<ObjectId>,
     pub log_error: Arc<OnceLock<String>>,
+    pub cache_error: OnceLock<String>,
+    absent_outputs: OnceLock<std::collections::BTreeSet<String>>,
     pub notify: Option<fn(Value)>,
     pub relay: Option<fn(bool, &[u8])>,
     pub outputs: OnceLock<(Value, File)>,
+    /// Keep a work tree pinned until its report and GC root are committed together.
+    pub work: OnceLock<layr_core::repo::WorkTree>,
 }
 
 impl Job {
@@ -30,8 +34,8 @@ impl Job {
         barrier.lock_shared()?;
         let owner = File::create_new(&path)?;
         owner.lock()?;
-        Ok(Self { id, path, _owner: owner, stored: OnceLock::new(), notify, relay: None,
-            outputs: OnceLock::new(), log_error: Arc::default() })
+        Ok(Self { id, path, _owner: owner, stored: OnceLock::new(), notify, relay: None, work: OnceLock::new(),
+            outputs: OnceLock::new(), log_error: Arc::default(), cache_error: OnceLock::new(), absent_outputs: OnceLock::new() })
     }
 
     fn path(repo: &Repo, id: &str) -> Result<PathBuf> {
@@ -90,21 +94,21 @@ impl Job {
                 let t = s.spawn(|| pump(&mut err, true));
                 pump(&mut reader, false).and(t.join().unwrap())
             });
-            let code = child.wait()?.code().unwrap_or(1);
+            let code = super::exit_code(child.wait()?);
             streams?;
             return Ok(code);
         }
         // Keep the leader unreaped until all writers close, so its group ID cannot be reused.
         let drain = std::thread::spawn(move || pump(&mut reader, false));
         if self.notify.is_none() {
-            let code = child.wait()?.code().unwrap_or(1);
+            let code = super::exit_code(child.wait()?);
             drain.join().unwrap()?;
             return Ok(code);
         }
         loop {
             if drain.is_finished() && let Some(status) = child.try_wait()? {
                 drain.join().unwrap()?;
-                return Ok(status.code().unwrap_or(1));
+                return Ok(super::exit_code(status));
             }
             if let Err(e) = self.check() {
                 #[cfg(unix)]
@@ -117,6 +121,27 @@ impl Job {
         }
     }
 
+    // Use the same no-follow traversal before and after the command. Only a
+    // definite absence at launch makes an output eligible for collection.
+    fn open_output(root: &std::path::Path, path: &str) -> std::io::Result<File> {
+        use rustix::fs::{openat, Mode, OFlags};
+        let mut file = File::open(root)?;
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        for name in path.split('/') {
+            if matches!(name, "" | "." | "..") || name.eq_ignore_ascii_case(".git") {
+                return Err(std::io::Error::other("invalid output path"));
+            }
+            file = openat(&file, name, flags, Mode::empty())?.into();
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn prepare_outputs(&self, root: &std::path::Path, decl: &layr_core::CheckDecl) {
+        self.absent_outputs.get_or_init(|| decl.artifacts.iter().chain(&decl.metrics)
+            .filter(|p| Self::open_output(root, p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+            .cloned().collect());
+    }
+
     /// Hold GC off only from the first output write until publication of the report.
     pub(crate) fn collect(&self, repo: &Repo, root: &std::path::Path, decl: &layr_core::CheckDecl, slots: Option<usize>) -> Result<()> {
         if decl.artifacts.is_empty() && decl.metrics.is_none() { return Ok(()); }
@@ -126,14 +151,11 @@ impl Job {
         let mut out = json!({"slots":slots});
         for path in decl.artifacts.iter().chain(&decl.metrics) {
             let capture = || -> Result<Value> {
-                use rustix::fs::{openat, Mode, OFlags};
-                let mut file = File::open(root)?;
-                let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK;
                 if router.layer_for_path(path) != "main" { bail!("not a public output"); }
-                for name in path.split('/') {
-                    if matches!(name, "" | "." | "..") || name.eq_ignore_ascii_case(".git") { bail!("invalid output path"); }
-                    file = openat(&file, name, flags, Mode::empty())?.into();
+                if !self.absent_outputs.get().is_some_and(|paths| paths.contains(path)) {
+                    bail!("output already present or inaccessible before execution");
                 }
+                let file = Self::open_output(root, path)?;
                 let meta = file.metadata()?;
                 if !meta.is_file() || std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
                     bail!("expected a regular file without aliases");

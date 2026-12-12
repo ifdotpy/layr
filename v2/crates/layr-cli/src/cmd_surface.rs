@@ -127,11 +127,12 @@ pub struct NodeServeArgs {
     pub block_backend: String,
 }
 
-#[derive(clap::Args, Debug)]
+#[derive(clap::Args, Debug, Default, serde::Deserialize)]
+#[serde(default)]
 pub struct ForkOptions {
     /// Workspace name (omit to list)
     pub name: Option<String>,
-    /// Base rev, branch, or `crash:<id>`
+    /// Base revision, branch, retained work input `run:<id>`, or `crash:<id>`
     #[arg(long)]
     pub from: Option<String>,
     /// Copy dirty state from another line
@@ -186,8 +187,40 @@ pub struct ForkOptions {
     pub mount_crash: bool,
 }
 
+impl ForkOptions {
+    pub fn validate(&self) -> Result<()> {
+        if [&self.name, &self.from, &self.from_line].into_iter().flatten().any(|s| s.trim().is_empty()) {
+            bail!("workspace name and source must not be empty");
+        }
+        if self.from.as_deref().is_some_and(|s| s.starts_with("run:"))
+            && (self.list || self.pod_id.is_some() || self.from_state.is_some() || self.tree_id.is_some()
+                || self.workspace.is_some() || self.s3.is_some() || self.mount_crash || !self.extra_lower.is_empty())
+        {
+            bail!("a retained run requires a local workspace");
+        }
+        if self.from_line.is_some() && (self.name.is_none() || self.list || self.pod_id.is_some() || self.from_state.is_some()
+            || self.from.is_some() || self.attach.is_some() || self.no_private
+            || self.read_only || !self.allow_write.is_empty() || !self.deny_write.is_empty())
+        {
+            bail!("--from-line requires a name and cannot be combined with another source, attach or policy");
+        }
+        Ok(())
+    }
+
+    pub fn create(self, repo: &layr_core::Repo) -> Result<cmd_vcs::CreatedLine> {
+        let name = self.name.ok_or_else(|| anyhow!("missing workspace name"))?;
+        if let Some(source) = self.from_line {
+            cmd_vcs::fork_line(repo, name, source, &self.mount)
+        } else {
+            cmd_vcs::create_line_with_policy(repo, &self.mount, name, self.from, self.attach,
+                self.no_private, self.read_only, self.allow_write, self.deny_write)
+        }
+    }
+}
+
 /// `layr fork` — open an instant CoW workspace (code + layers + warm caches, or `crash:<id>`).
 pub fn cmd_fork(ctx: &CliCtx, opts: ForkOptions) -> Result<()> {
+    opts.validate()?;
     if opts.list || (opts.name.is_none() && opts.from.is_none() && opts.pod_id.is_none()) {
         return cmd_vcs::cmd_line_list(ctx);
     }
@@ -230,24 +263,9 @@ pub fn cmd_fork(ctx: &CliCtx, opts: ForkOptions) -> Result<()> {
         );
     }
 
-    let name = opts
-        .name
-        .ok_or_else(|| anyhow!("missing workspace name (use `layr fork <name>` or `layr fork --list`)"))?;
-
-    // 3. Fork dirty working copy from another live line, or create fresh CoW workspace.
-    if opts.from_line.is_some() {
-        if opts.from.is_some() || opts.attach.is_some() || opts.no_private
-            || opts.read_only || !opts.allow_write.is_empty() || !opts.deny_write.is_empty()
-        {
-            bail!("--from-line cannot be combined with --from, --attach, --no-private, or write-policy flags");
-        }
-        cmd_vcs::cmd_line_fork(ctx, name, opts.from_line, &opts.mount)
-    } else {
-        cmd_vcs::cmd_line_new(
-            ctx, name, opts.from, opts.attach, opts.no_private,
-            opts.read_only, opts.allow_write, opts.deny_write, &opts.mount,
-        )
-    }
+    let repo = ctx.open_repo()?;
+    let verb = if opts.from_line.is_some() { "Forked" } else { "Created" };
+    opts.create(&repo)?.emit(ctx, &repo, verb)
 }
 
 #[derive(clap::Args, Debug)]
@@ -418,8 +436,10 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
 }
 
 #[derive(clap::Args, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct UnifiedRunOptions {
     #[command(flatten)]
+    #[serde(flatten)]
     pub control: crate::jobs::Control,
     #[arg(long, hide = true)]
     #[serde(skip)]
@@ -427,8 +447,8 @@ pub struct UnifiedRunOptions {
     /// Freeze current files before queueing a local run. Never certifies HEAD.
     #[arg(long, conflicts_with_all = ["rev", "memo", "bisect", "on_peer", "save_caches"])]
     pub work: bool,
-    #[arg(default_value = "@")]
-    pub rev: String,
+    /// Revision to check (defaults to HEAD).
+    pub rev: Option<String>,
     #[arg(long)]
     pub check: Option<String>,
     #[arg(long)]
@@ -468,6 +488,37 @@ pub struct UnifiedRunOptions {
     pub command: Vec<String>,
 }
 
+impl UnifiedRunOptions {
+    pub fn validate(&self) -> Result<()> {
+        let ctl = &self.control;
+        if [&self.rev, &self.check, &self.memo, &self.on_peer, &ctl.id, &ctl.compare]
+            .into_iter().flatten().any(|s| s.trim().is_empty())
+        {
+            bail!("run selectors must not be empty");
+        }
+        if ctl.id.is_some() {
+            if ctl.bg || self.work || self.rev.is_some() || self.check.is_some() || !self.command.is_empty()
+                || self.memo.is_some() || self.bisect.is_some() || self.on_peer.is_some() || self.sandbox
+                || self.exclusive || self.slots.is_some() || self.no_lease || self.save_caches || self.keep
+                || self.freeze_on_fail || self.no_net || self.no_private {
+                bail!("run ID cannot be combined with a new command");
+            }
+        } else if ctl.wait || ctl.cancel || ctl.cursor.is_some() || ctl.artifact.is_some() || ctl.compare.is_some() {
+            bail!("missing run ID");
+        }
+        layr_run::resolve_lease_mode(self.exclusive, self.slots, self.no_lease)?;
+        if self.work && (self.rev.is_some() || self.on_peer.is_some() || self.save_caches || self.bisect.is_some()) {
+            bail!("--work requires a local line without a revision, --on, --bisect or --save-caches");
+        }
+        if ctl.bg && (self.on_peer.is_some() || self.bisect.is_some()) { bail!("--bg requires a local run"); }
+        if self.memo.is_some() && (self.sandbox || self.no_private || self.no_net || self.on_peer.is_some()
+            || self.check.is_some() || self.rev.is_some() || self.work || ctl.bg || self.bisect.is_some()) {
+            bail!("--memo cannot be combined with sandbox, revision, peer, check, work, bg or bisect options");
+        }
+        Ok(())
+    }
+}
+
 /// Scan bounded line prefixes, including the first error before the tail.
 pub(crate) fn build_run_digest(res: &layr_run::RunResult, job: &layr_run::Job) -> layr_api::RunDigest {
     use std::io::{BufRead, BufReader, Read};
@@ -501,9 +552,12 @@ pub(crate) fn build_run_digest(res: &layr_run::RunResult, job: &layr_run::Job) -
         }
         tail.push_back(clip(line.trim_end_matches(['\r', '\n'])));
     }
-    let signal_lines = signals.into_iter().flatten().map(|(line, n)| {
+    let mut signal_lines: Vec<_> = signals.into_iter().flatten().map(|(line, n)| {
         if n == 1 { line } else { format!("{line} (×{n})") }
     }).collect();
+    if let Some(error) = job.cache_error.get() {
+        signal_lines.push(clip(&format!("warning: cache save failed: {error}")));
+    }
     layr_api::RunDigest {
         run: res.run.clone(),
         exit_code: res.exit_code, duration_ms: res.duration_ms, commit_oid: Some(res.commit_oid.clone()),
@@ -517,6 +571,7 @@ pub(crate) fn build_run_digest(res: &layr_run::RunResult, job: &layr_run::Job) -
 pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32> {
     if opts.worker {
         let mut input: UnifiedRunOptions = serde_json::from_reader(std::io::stdin())?;
+        input.validate()?;
         input.worker = true;
         match crate::jobs::dispatch(ctx, input) {
             Ok(v) if v.get("error").is_some() => println!("{v}"),
@@ -525,12 +580,12 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
         }
         return Ok(0);
     }
-    // Allow shorthand `layr run check:fast`
-    if opts.check.is_none() {
-        if let Some(cname) = opts.rev.strip_prefix("check:") {
-            opts.check = Some(cname.to_string());
-            opts.rev = "@".to_string();
-        }
+    opts.validate()?;
+    // Only the positional CLI argument accepts the check:name shorthand.
+    if opts.check.is_none() && let Some(name) = opts.rev.as_deref().and_then(|r| r.strip_prefix("check:")) {
+        if name.trim().is_empty() { bail!("missing check name"); }
+        opts.check = Some(name.into());
+        opts.rev = None;
     }
 
     // 1. Bisect mode: `layr run --bisect good..bad -- <cmd...>`
@@ -553,9 +608,6 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
 
     // 2. Sound VFS memoization mode: `layr run --memo <name> -- <cmd...>`
     if let Some(memo_name) = opts.memo {
-        if opts.sandbox || opts.no_private || opts.no_net || opts.on_peer.is_some() || opts.check.is_some() {
-            bail!("--memo does not support --sandbox, --no-private, --no-net, --on, or --check");
-        }
         let lease_mode = layr_run::resolve_lease_mode(opts.exclusive, opts.slots, opts.no_lease)?;
         let workspace = opts.memo_options.workspace.clone();
         let code = cmd_node::cmd_memo_run(ctx, memo_name.clone(), opts.memo_options, opts.remote.clone(), lease_mode, opts.command.clone())?;

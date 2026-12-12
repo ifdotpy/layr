@@ -12,6 +12,31 @@ pub struct ProjectDb {
     path: PathBuf,
 }
 
+/// A prepared cache root. Only the metadata write runs under SQLite's writer lock.
+pub struct WarmCacheAttach {
+    pub cache_name: String,
+    pub os: String,
+    pub arch: String,
+    pub toolchain: String,
+    pub tree_id: layr_objects::ObjectId,
+    pub baseline_mtime: i64,
+    pub bytes: u64,
+}
+
+impl WarmCacheAttach {
+    pub fn record_tx(&self, tx: &Transaction<'_>, commit: &str, created: i64, used: i64) -> Result<()> {
+        tx.execute(
+            "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(commit_oid, cache_name, os, arch, toolchain)
+             DO UPDATE SET tree_id=excluded.tree_id, baseline_mtime=excluded.baseline_mtime, bytes=excluded.bytes, last_used_at=excluded.last_used_at",
+            rusqlite::params![commit, self.cache_name, self.os, self.arch, self.toolchain,
+                self.tree_id.to_hex(), self.baseline_mtime, self.bytes as i64, created, used],
+        ).with_context(|| format!("publish cache '{}'", self.cache_name))?;
+        Ok(())
+    }
+}
+
 const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -185,7 +210,7 @@ CREATE TABLE IF NOT EXISTS stat_cache (
 );
 "#;
 
-const CURRENT_SCHEMA_VERSION: i32 = 18;
+const CURRENT_SCHEMA_VERSION: i32 = 19;
 
 impl ProjectDb {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -318,6 +343,9 @@ impl ProjectDb {
                 tx.execute_batch("ALTER TABLE run_logs ADD COLUMN run_id TEXT;
                     ALTER TABLE run_logs ADD COLUMN report TEXT;
                     CREATE UNIQUE INDEX run_log_ids ON run_logs(run_id);")?;
+            }
+            if !has_col("run_logs", "work_input")? {
+                tx.execute("ALTER TABLE run_logs ADD COLUMN work_input TEXT", [])?;
             }
             if !has_col("layers", "remote_url")? {
                 tx.execute("ALTER TABLE layers ADD COLUMN remote_url TEXT", [])?;

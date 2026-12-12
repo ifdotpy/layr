@@ -42,7 +42,9 @@ fn preview_checks_combined_changes_and_never_approves_them() {
 [checks.budget]
 command = "w=$(cat workers) && m=$(cat memory) && echo $((w*m)) && echo warm > build/output && test $((w*m)) -le 8"
 inputs = ["workers", "memory"]
+[checks.verify]
 save_caches = true
+command = "grep -qx warm build/output"
 [caches.build]
 path = "build"
 "#).unwrap();
@@ -54,7 +56,7 @@ path = "build"
         run(name, &["snap", "-m", "increase"], true);
     }
     assert_eq!(preview("workers", true)["status"], "unchecked");
-    repo.protect_ref("refs/heads/main", vec!["budget".into()], false).unwrap();
+    repo.protect_ref("refs/heads/main", vec!["budget".into(), "verify".into()], false).unwrap();
     let before = state();
     let first = preview("workers", true);
     let second = preview("memory", true);
@@ -62,6 +64,7 @@ path = "build"
         assert_eq!(p["status"], "passed", "{p}");
         assert_eq!(p["candidate_oid"], p["source_oid"]);
         assert_eq!(p["checks"]["budget"]["exit_code"], 0);
+        assert_eq!(p["checks"]["verify"]["exit_code"], 0);
     }
     assert_eq!(state(), before);
     let apply = |p: &Value, ok| {

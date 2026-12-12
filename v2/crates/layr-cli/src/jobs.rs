@@ -55,9 +55,6 @@ fn launch(ctx: &CliCtx, opts: &UnifiedRunOptions) -> Result<Value> {
 pub fn dispatch(ctx: &CliCtx, opts: UnifiedRunOptions) -> Result<Value> {
     let ctl = &opts.control;
     if let Some(id) = &ctl.id {
-        if ctl.bg || opts.work || opts.check.is_some() || !opts.command.is_empty() || opts.memo.is_some() {
-            bail!("run ID cannot be combined with a new command");
-        }
         let repo = ctx.open_repo()?;
         let mut report = Job::inspect(&repo, id, ctl.wait, ctl.cancel, ctl.cursor, ctl.artifact.as_deref())?;
         if let Some(base) = &ctl.compare {
@@ -66,7 +63,6 @@ pub fn dispatch(ctx: &CliCtx, opts: UnifiedRunOptions) -> Result<Value> {
         }
         return Ok(report);
     }
-    if ctl.wait || ctl.cancel || ctl.cursor.is_some() || ctl.artifact.is_some() || ctl.compare.is_some() { bail!("missing run ID"); }
     if ctl.bg && !opts.worker { return launch(ctx, &opts); }
     let repo = ctx.open_repo()?;
     let mut job = Job::new(&repo, opts.worker.then_some(|v| println!("{v}")))?;
@@ -120,9 +116,10 @@ pub fn finish(repo: &Repo, job: &Job, execution: Result<(layr_run::RunResult, Op
             value["log_ref"] = json!(oid);
         }
         if let Some(e) = job.log_error.get() { value["log_error"] = json!(e); }
+        let input = job.work.get().map(|w| serde_json::to_string(&(&w.tree_id, &w.layer_heads))).transpose()?;
         repo.db.write(|tx| {
-            tx.execute("INSERT INTO run_logs(commit_oid, object_id, run_id, report) VALUES (?1, ?2, ?3, ?4)",
-                [&commit, &oid, &job.id, &value.to_string()])?;
+            tx.execute("INSERT INTO run_logs(commit_oid, object_id, run_id, report, work_input) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![commit, oid, job.id, value.to_string(), input])?;
             tx.execute("DELETE FROM run_logs WHERE seq <= (SELECT max(seq) - 32 FROM run_logs)", [])?;
             Ok(())
         })
@@ -139,10 +136,21 @@ pub fn finish(repo: &Repo, job: &Job, execution: Result<(layr_run::RunResult, Op
 
 fn compare(base: &Value, current: &Value) -> Value {
     let mut result = json!({"baseline":base["id"]});
-    if !base["run"]["fingerprint"].is_string()
-        || ["fingerprint", "lease", "kind"].iter().any(|k| base["run"][k] != current["run"][k])
-        || base["slots"] != current["slots"] || base["exit_code"] != current["exit_code"] {
+    let mut differences = Vec::new();
+    if !base["run"]["fingerprint"].is_string() || !current["run"]["fingerprint"].is_string() {
+        differences.push("missing_fingerprint");
+    } else if base["run"]["fingerprint"] != current["run"]["fingerprint"] {
+        differences.push("fingerprint");
+    }
+    for key in ["lease", "kind"] {
+        if base["run"][key] != current["run"][key] { differences.push(key); }
+    }
+    for key in ["slots", "exit_code"] {
+        if base[key] != current[key] { differences.push(key); }
+    }
+    if !differences.is_empty() {
         result["status"] = json!("different_conditions");
+        result["differences"] = json!(differences);
         return result;
     }
     let (Some(old), Some(new)) = (base["metrics"].as_object(), current["metrics"].as_object()) else {

@@ -468,6 +468,12 @@ impl ObjectPool {
     /// caches (`target/`, `node_modules/`) skip re-reading, re-hashing, and re-compressing when
     /// their blob is already present in `ObjectPool`.
     pub fn ingest_dir_as_cache_tree(&self, dir: &Path) -> Result<(ObjectId, u64)> {
+        let (tree, bytes, _) = self.ingest_cache_with_mtime(dir, "")?;
+        Ok((tree, bytes))
+    }
+
+    /// Compute the newest output timestamp in the same scan, ignoring adapter metadata.
+    pub fn ingest_cache_with_mtime(&self, dir: &Path, metadata_name: &str) -> Result<(ObjectId, u64, Option<i64>)> {
         struct PendingFile {
             path: PathBuf,
             rel_path: String,
@@ -483,6 +489,7 @@ impl ObjectPool {
             name: String,
             mode: u32,
             mtime: i64,
+            newest: Option<i64>,
             symlinks: Vec<TreeEntry>,
             files: Vec<usize>, // indices into flat `all_files`
             subdirs: Vec<PendingDir>,
@@ -582,11 +589,13 @@ impl ObjectPool {
             mode: u32,
             mtime: i64,
             all_files: &mut Vec<PendingFile>,
+            metadata_name: &str,
         ) -> Result<PendingDir> {
             let mut node = PendingDir {
                 name,
                 mode,
                 mtime,
+                newest: None,
                 symlinks: Vec::new(),
                 files: Vec::new(),
                 subdirs: Vec::new(),
@@ -596,12 +605,12 @@ impl ObjectPool {
                 let ename = entry.file_name().to_string_lossy().to_string();
                 let path = entry.path();
                 let meta = fs::symlink_metadata(&path)?;
-                let (emtime, emtime_nanos) = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
-                    .unwrap_or((0, 0));
+                let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+                if ename != metadata_name {
+                    node.newest = node.newest.max(modified.map(|d| d.as_secs() as i64));
+                }
+                let time = modified.unwrap_or_default();
+                let (emtime, emtime_nanos) = (time.as_secs() as i64, time.subsec_nanos());
                 #[cfg(unix)]
                 let (emode, edev, eino) = {
                     use std::os::unix::fs::MetadataExt;
@@ -629,7 +638,10 @@ impl ObjectPool {
                         symlink_target: Some(target),
                     });
                 } else if meta.is_dir() {
-                    let child = scan_dir(&path, &rel, ename, emode | 0o040000, emtime, all_files)?;
+                    let child = scan_dir(&path, &rel, ename, emode | 0o040000, emtime, all_files, metadata_name)?;
+                    if child.name != metadata_name {
+                        node.newest = node.newest.max(child.newest);
+                    }
                     node.subdirs.push(child);
                 } else if meta.is_file() {
                     let idx = all_files.len();
@@ -658,7 +670,7 @@ impl ObjectPool {
             .unwrap_or(0);
 
         let mut all_files = Vec::new();
-        let root_node = scan_dir(dir, "", String::new(), 0o040755, 0, &mut all_files)?;
+        let root_node = scan_dir(dir, "", String::new(), 0o040755, 0, &mut all_files, metadata_name)?;
 
         // Phase 2: parallel file read + FastCDC chunking + zstd compression + atomic blob store
         // (skipping unchanged files whose `(dev, ino, size, mtime)` match the racy-safe stat-index
@@ -756,7 +768,8 @@ impl ObjectPool {
             Ok((tree_id, total_bytes))
         }
 
-        build_tree(self, &root_node, &all_files, &file_results)
+        let (tree, bytes) = build_tree(self, &root_node, &all_files, &file_results)?;
+        Ok((tree, bytes, root_node.newest))
     }
 
     /// Materialize a stored cache tree onto a native host directory in parallel (`rayon`),

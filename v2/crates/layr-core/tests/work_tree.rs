@@ -106,3 +106,28 @@ fn work_tree_rejects_unsaved_upper_files_without_copying_them_to_git() -> anyhow
     fs::remove_dir_all(home)?;
     Ok(())
 }
+
+#[test]
+fn live_fork_checks_both_sides_before_publication() -> anyhow::Result<()> {
+    let home = std::env::temp_dir().join(format!("fork-{}", uuid::Uuid::now_v7()));
+    let repo = Repo::init(&home, "demo")?;
+    repo.create_private_layer("private", vec!["local".into()])?;
+    let src = repo.get_line("main")?.unwrap();
+    let root = Path::new(&src.path);
+    fs::write(root.join("input"), "original")?;
+    fs::write(root.join("local"), "unsaved")?;
+    for name in ["moving-source", "changed-copy"] {
+        let result = repo.create_native_line(name, None, None, true, Some(&src), |copy| {
+            let path = if name == "moving-source" { root.join("input") } else { Path::new(&copy.path).join("local") };
+            Ok(fs::write(path, "changed")?)
+        });
+        assert!(result.unwrap_err().to_string().contains("input_changed"));
+        assert!(repo.get_line(name)?.is_none() && !root.with_file_name(name).exists());
+        assert!(repo.get_ref("main", &format!("refs/heads/{name}"))?.is_none());
+    }
+    let copy = repo.line_fork("main", "copy")?;
+    assert_eq!(fs::read(Path::new(&copy.path).join("local"))?, b"unsaved");
+    assert!(!repo.pool.has_git(&git_hash(GitObjKind::Blob, b"unsaved")));
+    fs::remove_dir_all(home)?;
+    Ok(())
+}

@@ -33,8 +33,7 @@ Side-by-side implementation of the Layr v2 architecture (`docs/adr/0001`–`0008
   `state_id`. Inspect it with `debug restore <state_id> --out <directory>`.
   The snapshot includes recent outputs in managed caches, selected by file
   modification time at command start. GC keeps snapshots while their local
-  manifests exist and the last 32 nonempty digest logs per project. Checks can
-  keep their own logs longer.
+  manifests exist. Checks can keep their own logs longer.
 
 ## Building & Testing
 
@@ -54,10 +53,22 @@ index and HEAD untouched. Save changes to `layr.toml` and upper layers first.
 Work attempts neither certify a commit nor publish its caches. The JSON
 `run` field identifies the attempt, input tree, layer snapshot and whether
 the source still matches at completion. A checkpoint does not advance HEAD.
+A named check uses the selected revision's configuration with the project
+overrides. A missing definition fails explicitly.
+
+To recover a retained local work input, use `layr fork trial --from run:<id>`
+with the full `run.id`. Two forks of that ID start with the same public files,
+base revision and accessible committed layers. Each gets its own writable
+workspace. The input expires with the report. Access is checked again.
+Use `--from-line` to copy live edits, including private ones.
 
 For result reuse, name both `inputs` and `tools` in the check declaration.
 List each required tool separately, for example `tools = ["node", "pnpm"]`.
 Use `tools = []` only for checks with no versioned tool dependencies.
+Local checks with `tools` omit `LAYR_RUN_ID` and `LAYR_COMMIT`. Changes to
+the inherited environment prevent reuse, including per-call IDs set by a
+client. A persistent MCP process keeps that environment stable. Layr reserves
+`LAYR_LEASE_TICKET` for nested commands. Ordinary commands retain both IDs.
 Older checks without this declaration run again. A missing or unknown tool
 also forces execution. Compatible build caches remain available in either case.
 
@@ -78,7 +89,8 @@ including foreground, MCP and preview checks.
 A local check can name public files relative to the workspace. Each attempt
 collects them before cleanup, including on failure. Such checks always execute.
 Only regular files without symlinks or hard links are eligible. Managed cache
-directories are not output directories. Missing outputs are listed under
+directories and paths present before execution are ineligible. Missing or
+ineligible outputs are listed under
 `output_errors` without changing the exit status.
 
 ```toml
@@ -95,11 +107,18 @@ for new minus old. Deltas require matching check fingerprints, lease modes and s
 input kinds, exit codes and units. An unknown environment, missing measurement
 or unit change yields a status. Read files with
 `layr run --id NEW --artifact out/report.txt --cursor 0`. The MCP parameters
-are `compare` and `artifact`.
+are `compare` and `artifact`. When conditions differ, `comparison.differences`
+lists the mismatched fields. A fingerprint covers the check, environment,
+declared tools and layer context. The report omits environment values.
 
 Use `layr land --preview --json` on a clean source to build a candidate
 against the current target. Local checks come from the target configuration.
 The preview publishes no check proofs or caches. An unprotected candidate
 returns `unchecked`. The returned `apply` arguments pin the source commit
-and guard the target with `--expect`. Normal approval and check rules still
-apply. Use `preview: true` in `layr_land` for the same report.
+and guard the target with `--expect`. Use `preview: true` in `layr_land` for
+the same report.
+
+Direct `land` skips fully confirmed checks. If any required check is missing,
+it runs the whole set in order. Only a successful merge publishes the staged
+local caches together with the target update. Remote checks run without
+saving caches during this step.

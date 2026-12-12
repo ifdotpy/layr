@@ -618,7 +618,6 @@ mod tests {
         //    Two threads synchronize on a Barrier and race `update_line_main_head_cas` from
         //    `base_c.oid` to distinct commits `c1.oid` and `c2.oid`. Exactly ONE wins inside the
         //    SQLite IMMEDIATE transaction, and the loser fails with expected & actual OIDs!
-        let base_heads = repo.get_line("main").unwrap().unwrap().layer_heads;
         let mut line_for_c1 = repo.get_line("main").unwrap().unwrap();
         line_for_c1.layer_heads.insert("main".into(), c1.oid.clone());
         let mut line_for_c2 = repo.get_line("main").unwrap().unwrap();
@@ -629,7 +628,7 @@ mod tests {
                 cas_barrier.wait();
                 repo.update_line_main_head_cas(
                     &line_for_c1,
-                    &base_heads,
+                    &[],
                     &base_c.oid,
                     Some(&base_c.oid),
                     &c1.oid,
@@ -640,7 +639,7 @@ mod tests {
                 cas_barrier.wait();
                 repo.update_line_main_head_cas(
                     &line_for_c2,
-                    &base_heads,
+                    &[],
                     &base_c.oid,
                     Some(&base_c.oid),
                     &c2.oid,
@@ -655,10 +654,12 @@ mod tests {
             "exactly one concurrent SQLite CAS must win: cas1={cas1:?} cas2={cas2:?}"
         );
         let (winner_oid, cas_loser_err) = match (&cas1, &cas2) {
-            (Ok(_), Err(e)) => (c1.oid.as_str(), e.to_string()),
-            (Err(e), Ok(_)) => (c2.oid.as_str(), e.to_string()),
+            (Ok(_), Err(e)) => (c1.oid.as_str(), e),
+            (Err(e), Ok(_)) => (c2.oid.as_str(), e),
             _ => unreachable!(),
         };
+        assert!(cas_loser_err.is::<crate::repo::MergeTargetChanged>());
+        let cas_loser_err = cas_loser_err.to_string();
         assert!(
             cas_loser_err.contains(&base_c.oid) && cas_loser_err.contains(winner_oid),
             "expected expected/actual OIDs in concurrent CAS error, got: {cas_loser_err}"
@@ -676,12 +677,11 @@ mod tests {
 
         // Restore main line + ref back to base_c.oid cleanly, then test same-OID retry after
         // failed `read-tree --reset` (checking exit status of every Git command!).
-        let winner_heads = repo.get_line("main").unwrap().unwrap().layer_heads;
         let mut restore_line = repo.get_line("main").unwrap().unwrap();
         restore_line.layer_heads.insert("main".into(), base_c.oid.clone());
         repo.update_line_main_head_cas(
             &restore_line,
-            &winner_heads,
+            &[],
             winner_oid,
             Some(winner_oid),
             &base_c.oid,

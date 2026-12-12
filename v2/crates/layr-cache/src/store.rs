@@ -6,7 +6,7 @@ use crate::adapters::{
     RelocateContext, RelocateReport, SweepReport, CACHE_META_FILE,
 };
 use anyhow::{anyhow, bail, Context, Result};
-use layr_core::{now_unix, CacheDecl, LineRecord, Repo};
+use layr_core::{db::WarmCacheAttach, now_unix, CacheDecl, LineRecord, Repo};
 use layr_objects::{
     git_hash, reflink_dir, EntryKind, GitObjKind, GitOid, ObjectId,
     Tree, TreeEntry,
@@ -179,7 +179,7 @@ pub fn prepare_fuse_caches(
         }
         let platform = PlatformKey::for_adapter(&decl.adapter);
         let restore = selected.then_some(|| CacheManager::restore_into_workspace(
-            repo, owner_id, mount_root, cname, decl, cid, &platform, direct_unpack_enabled(), false,
+            repo, owner_id, mount_root, cname, decl, cid, &platform, direct_unpack_enabled(), false, &[],
         ));
         let live = from.map(|src| (dir.as_path(), src));
         let Some(rep) = CacheManager::adopt_or_restore(repo, owner_id, cname, decl, live, mount_root, restore)? else { continue };
@@ -209,7 +209,7 @@ impl FuseWarmCaches {
             let live = self.deferred_sources.iter().find(|(n, ..)| n == name);
             let restore = head.filter(|_| live.is_none_or(|(.., selected)| *selected)).map(|cid| move || {
                 CacheManager::restore_into_workspace(repo, owner, root, name, decl, cid,
-                    &PlatformKey::for_adapter(&decl.adapter), direct_unpack_enabled(), false)
+                    &PlatformKey::for_adapter(&decl.adapter), direct_unpack_enabled(), false, &[])
             });
             let live = live.map(|(_, src, _)| (dir.as_path(), src.as_path()));
             self.reports.extend(CacheManager::adopt_or_restore(repo, owner, name, decl, live, root, restore)?);
@@ -237,6 +237,16 @@ pub struct CacheEntryRecord {
     pub bytes: u64,
     pub created_at: i64,
     pub last_used_at: i64,
+}
+
+impl CacheEntryRecord {
+    pub fn warm_root(&self) -> WarmCacheAttach {
+        WarmCacheAttach {
+            cache_name: self.cache_name.clone(), os: self.os.clone(), arch: self.arch.clone(),
+            toolchain: self.toolchain.clone(), tree_id: self.tree_id,
+            baseline_mtime: self.baseline_mtime, bytes: self.bytes,
+        }
+    }
 }
 
 /// Result of materializing a declared cache into a `Line`.
@@ -359,6 +369,23 @@ impl CacheManager {
         platform: &PlatformKey,
         explicit_origin_root: Option<&Path>,
     ) -> Result<CacheEntryRecord> {
+        let barrier = Repo::snapshot_barrier(&repo.home)?;
+        barrier.lock_shared()?;
+        let rec = Self::stage_cache(repo, commit_oid, cache_name, src_dir, adapter, platform, explicit_origin_root)?;
+        Self::record_entry(repo, &rec)?;
+        Ok(rec)
+    }
+
+    /// Keep a snapshot barrier until the returned tree is published or pinned.
+    pub fn stage_cache(
+        repo: &Repo,
+        commit_oid: &str,
+        cache_name: &str,
+        src_dir: &Path,
+        adapter: &str,
+        platform: &PlatformKey,
+        explicit_origin_root: Option<&Path>,
+    ) -> Result<CacheEntryRecord> {
         let real_src = fs::canonicalize(src_dir)
             .with_context(|| format!("cache source directory not found: {}", src_dir.display()))?;
         if !real_src.is_dir() {
@@ -372,26 +399,26 @@ impl CacheManager {
             }
             None => infer_origin_root(repo, src_dir, &real_src)?,
         };
-        let baseline_mtime = dir_mtime(&real_src, i64::max).unwrap_or_else(now_unix);
-        let mut meta = CacheOriginMeta { adapter: adapter.into(), baseline_mtime, ..Default::default() };
+        let mut meta = CacheOriginMeta { adapter: adapter.into(), ..Default::default() };
         if let Some(root) = &origin_root {
             adapter_for_name(adapter).capture_inputs(Path::new(root), &mut meta)?;
         }
         meta.origin_root = origin_root;
 
         // 1. Heavy disk/pool work happens completely outside any SQLite transaction!
-        let (raw_tree_id, total_bytes) = repo
+        let (raw_tree_id, total_bytes, newest) = repo
             .pool
-            .ingest_dir_as_cache_tree(&real_src)
+            .ingest_cache_with_mtime(&real_src, CACHE_META_FILE)
             .with_context(|| format!("ingest cache dir {}", real_src.display()))?;
+        let baseline_mtime = newest.unwrap_or_else(now_unix);
+        meta.baseline_mtime = baseline_mtime;
 
         // Attach sidecar origin metadata inside the content-addressed root tree so `src_dir`
         // remains untouched on disk while `tree_id` carries origin info across machines/lines.
         let tree_id = attach_origin_meta_to_tree(repo, &raw_tree_id, &meta)?;
 
-        // 2. Short WAL metadata transaction (millisecond-transaction invariant).
         let now = now_unix();
-        let rec = CacheEntryRecord {
+        Ok(CacheEntryRecord {
             commit_oid: commit_oid.to_string(),
             cache_name: cache_name.to_string(),
             os: platform.os.clone(),
@@ -402,38 +429,19 @@ impl CacheManager {
             bytes: total_bytes,
             created_at: now,
             last_used_at: now,
-        };
-
-        Self::record_entry(repo, &rec)?;
-        Ok(rec)
+        })
     }
 
-    /// Upsert a cache entry metadata record into `meta.sqlite`.
     pub fn record_entry(repo: &Repo, rec: &CacheEntryRecord) -> Result<()> {
+        Self::record_entries(repo, std::slice::from_ref(rec))
+    }
+
+    pub fn record_entries(repo: &Repo, entries: &[CacheEntryRecord]) -> Result<()> {
+        if entries.is_empty() { return Ok(()); }
         repo.db.write(|tx| {
-            tx.execute(
-                "INSERT INTO cache_entries(
-                    commit_oid, cache_name, os, arch, toolchain, tree_id,
-                    baseline_mtime, bytes, created_at, last_used_at
-                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(commit_oid, cache_name, os, arch, toolchain) DO UPDATE SET
-                    tree_id = excluded.tree_id,
-                    baseline_mtime = excluded.baseline_mtime,
-                    bytes = excluded.bytes,
-                    last_used_at = excluded.last_used_at",
-                params![
-                    rec.commit_oid,
-                    rec.cache_name,
-                    rec.os,
-                    rec.arch,
-                    rec.toolchain,
-                    rec.tree_id.to_hex(),
-                    rec.baseline_mtime,
-                    rec.bytes as i64,
-                    rec.created_at,
-                    rec.last_used_at,
-                ],
-            )?;
+            for rec in entries {
+                rec.warm_root().record_tx(tx, &rec.commit_oid, rec.created_at, rec.last_used_at)?;
+            }
             Ok(())
         })
     }
@@ -449,6 +457,7 @@ impl CacheManager {
         cache_name: &str,
         platform: &PlatformKey,
     ) -> Result<Option<CacheEntryRecord>> {
+        if !platform.known() { return Ok(None); }
         let found: Option<CacheEntryRecord> = repo.db.read(|conn| {
             // A cold cache name must not trigger thousands of parent lookups.
             let any: bool = conn.query_row(
@@ -542,12 +551,18 @@ impl CacheManager {
         let line = repo
             .get_line(line_name)?
             .ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
-        Self::restore_line(repo, &line, cache_name, cache_decl, commit_oid, platform, direct_unpack)
+        Self::restore_line(repo, &line, cache_name, cache_decl, commit_oid, platform, direct_unpack, &[])
     }
 
     pub fn restore_declared(repo: &Repo, line: &LineRecord, name: &str, decl: &CacheDecl) -> Result<MaterializeReport> {
+        Self::restore_staged(repo, line, name, decl, &[])
+    }
+
+    /// The next check in the same gate can use the previous check's private generation.
+    pub fn restore_staged(repo: &Repo, line: &LineRecord, name: &str, decl: &CacheDecl,
+        staged: &[CacheEntryRecord]) -> Result<MaterializeReport> {
         let head = line.layer_heads.get("main").ok_or_else(|| anyhow!("line '{}' has no main commit", line.name))?;
-        Self::restore_line(repo, line, name, decl, head, &PlatformKey::for_adapter(&decl.adapter), direct_unpack_enabled())
+        Self::restore_line(repo, line, name, decl, head, &PlatformKey::for_adapter(&decl.adapter), direct_unpack_enabled(), staged)
     }
 
     /// Attach the live copy a fork made at `live.0` from the line at `live.1` if the adapter
@@ -583,7 +598,7 @@ impl CacheManager {
         let mut rep = MaterializeReport::empty(scope, name, native, to.join(&decl.path));
         let mut meta = CacheOriginMeta::load(dir).ok().flatten().unwrap_or_default();
         meta.origin_root = Some(from.to_string_lossy().into_owned());
-        meta.baseline_mtime = dir_mtime(dir, i64::min).unwrap_or_else(now_unix);
+        meta.baseline_mtime = oldest_mtime(dir).unwrap_or_else(now_unix);
         adapter_for_name(&decl.adapter).capture_inputs(from, &mut meta)?;
         let res = meta.save(dir).and_then(|_| relocate_dir(dir, to, &decl.path, &decl.adapter, meta.baseline_mtime, true, true));
         match res {
@@ -607,12 +622,12 @@ impl CacheManager {
     }
 
     fn restore_line(repo: &Repo, line: &LineRecord, cache_name: &str, cache_decl: &CacheDecl,
-        commit_oid: &str, platform: &PlatformKey, direct_unpack: bool) -> Result<MaterializeReport> {
+        commit_oid: &str, platform: &PlatformKey, direct_unpack: bool, staged: &[CacheEntryRecord]) -> Result<MaterializeReport> {
         let line_name = &line.name;
         let line_root = Path::new(&line.path);
         fs::create_dir_all(line_root)?;
         let rep = Self::restore_into_workspace(
-            repo, line_name, line_root, cache_name, cache_decl, commit_oid, platform, direct_unpack, true,
+            repo, line_name, line_root, cache_name, cache_decl, commit_oid, platform, direct_unpack, true, staged,
         )?;
         // Soundness invariant for mtime-based build systems:
         // unchanged files < eff_baseline; changed/dirty files > eff_baseline.
@@ -646,6 +661,7 @@ impl CacheManager {
         platform: &PlatformKey,
         direct_unpack: bool,
         link: bool,
+        staged: &[CacheEntryRecord],
     ) -> Result<MaterializeReport> {
         if link {
             Repo::validate_workspace_rel_path(workspace_root, &decl.path)?;
@@ -653,7 +669,11 @@ impl CacheManager {
         let native_dir = cache_native_dir(&repo.project_dir, scope, cache_name, &decl.path);
         validate_cache_dir(repo, &native_dir)?;
         let mut rep = MaterializeReport::empty(scope, cache_name, native_dir, workspace_root.join(&decl.path));
-        let mut warm = Self::find_warm_cache(repo, commit_oid, cache_name, platform)?;
+        let mut warm = staged.iter().find(|r| platform.known() && r.commit_oid == commit_oid && r.cache_name == cache_name
+            && r.os == platform.os && r.arch == platform.arch && r.toolchain == platform.toolchain).cloned();
+        if warm.is_none() {
+            warm = Self::find_warm_cache(repo, commit_oid, cache_name, platform)?;
+        }
         if warm.is_none() && cache_name != decl.path {
             warm = Self::find_warm_cache(repo, commit_oid, &decl.path, platform)?;
         }
@@ -1293,24 +1313,24 @@ fn infer_origin_root(repo: &Repo, src_dir: &Path, real_src: &Path) -> Result<Opt
     Ok(abs_src.parent().map(|p| p.to_string_lossy().to_string()))
 }
 
-/// Newest (`i64::max`) or oldest (`i64::min`) mtime under `dir`, ignoring cache metadata.
-fn dir_mtime(dir: &Path, pick: fn(i64, i64) -> i64) -> Option<i64> {
-    fn walk(d: &Path, pick: fn(i64, i64) -> i64, acc: &mut Option<i64>) {
+/// Oldest live output, ignoring cache metadata.
+fn oldest_mtime(dir: &Path) -> Option<i64> {
+    fn walk(d: &Path, acc: &mut Option<i64>) {
         let Ok(entries) = fs::read_dir(d) else { return };
         for e in entries.flatten() {
             let Ok(meta) = e.metadata() else { continue };
             if e.file_name() == CACHE_META_FILE { continue; }
             if let Some(secs) = meta.modified().ok().and_then(|m| m.duration_since(UNIX_EPOCH).ok()) {
                 let secs = secs.as_secs() as i64;
-                *acc = Some(acc.map_or(secs, |cur| pick(cur, secs)));
+                *acc = Some(acc.map_or(secs, |cur| cur.min(secs)));
             }
             if meta.is_dir() {
-                walk(&e.path(), pick, acc);
+                walk(&e.path(), acc);
             }
         }
     }
     let mut acc = None;
-    walk(dir, pick, &mut acc);
+    walk(dir, &mut acc);
     acc
 }
 

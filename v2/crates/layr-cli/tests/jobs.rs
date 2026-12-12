@@ -121,6 +121,7 @@ metrics = "report"
     let report = run(&["--id", id, "--wait", "--compare", baseline]);
     assert_ne!(first["run"]["snapshot"], report["run"]["snapshot"]);
     assert_eq!(report["comparison"]["metrics"]["p50"]["delta"], -4.0, "{report}");
+    assert!(report["comparison"].get("differences").is_none());
     assert_eq!(report["comparison"]["metrics"]["x"], "incompatible");
     assert_eq!(report["comparison"]["metrics"]["old"], "missing");
     assert!(cli(&["sys", "gc", "--grace-secs", "0"]).status.success());
@@ -130,6 +131,107 @@ metrics = "report"
     let other = changed["run"]["id"].as_str().unwrap();
     let bad = run(&["--id", other, "--compare", id]);
     assert_eq!(bad["comparison"]["status"], "different_conditions");
+    assert_eq!(bad["comparison"]["differences"], serde_json::json!(["slots"]), "{bad}");
+    let out = Command::new(env!("CARGO_BIN_EXE_layr")).current_dir(&root)
+        .env("BENCH_SEED", "private-value").arg("--home").arg(&home)
+        .args(["--json", "run", "--work", "--check", "bench"]).output().unwrap();
+    let changed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run(&["--id", changed["run"]["id"].as_str().unwrap(), "--compare", id]);
+    assert_eq!(report["comparison"]["differences"], serde_json::json!(["fingerprint"]));
+    assert!(report["comparison"]["metrics"].is_null());
+    assert!(!report.to_string().contains("private-value"));
+    // A check may overwrite its input, but an existing file is never a fresh output.
+    fs::write(root.join("report"), input).unwrap();
+    let collision = run(&["--work", "--check", "bench"]);
+    assert_eq!(collision["exit_code"], 9);
+    assert!(collision["output_errors"]["report"].is_string(), "{collision}");
+    assert!(collision["metrics"].is_null() && collision["artifacts"]["report"].is_null());
+    assert_eq!(fs::read_to_string(root.join("report")).unwrap(), input);
     assert!(repo.project_dir.join("runs").read_dir().unwrap().next().is_none());
     fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn check_identity_uses_the_selected_config_and_real_environment() {
+    let home = std::env::temp_dir().join(format!("inputs-{}", uuid::Uuid::now_v7()));
+    let repo = layr_core::Repo::init(&home, "demo").unwrap();
+    let root = home.join("projects/demo/lines/main");
+    let cli = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_layr"));
+        c.current_dir(&root).arg("--home").arg(&home).args(args)
+            .env_remove("FEATURE_OK").env("LAYR_RUN_ID", "outer").env("LAYR_COMMIT", "outer");
+        c
+    };
+    fs::write(root.join("input"), "original").unwrap();
+    assert!(cli(&["snap", "-m", "original"]).status().unwrap().success());
+    let old = repo.get_line("main").unwrap().unwrap().layer_heads["main"].clone();
+    fs::write(root.join("layr.toml"), r#"
+[checks.unit]
+command = 'test -z "${LAYR_COMMIT+x}${LAYR_RUN_ID+x}" && test "${FEATURE_OK-unset}" = unset'
+inputs = ["input"]
+tools = []
+[checks.lease]
+command = 'echo "${LAYR_LEASE_TICKET-unset}"'
+inputs = ["input"]
+tools = []
+"#).unwrap();
+    assert!(cli(&["snap", "-m", "declare check"]).status().unwrap().success());
+    assert!(!cli(&["run", &old, "--check", "unit"]).status().unwrap().success());
+    // A project overlay can amend a real command but cannot supply an empty one.
+    fs::write(repo.project_dir.join("layr.toml"), "[checks.unit]\ninputs=['input']\ntools=[]\n").unwrap();
+    let empty = cli(&["run", &old, "--check", "unit"]).output().unwrap();
+    assert!(!empty.status.success() && String::from_utf8_lossy(&empty.stderr).contains("no command"), "{empty:?}");
+    let check = |value: Option<&str>| -> Value {
+        let mut c = cli(&["--json", "run", "--check", "unit"]);
+        if let Some(v) = value { c.env("FEATURE_OK", v); }
+        let out = c.output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"))
+    };
+    assert_eq!(check(None)["exit_code"], 0);
+    fs::write(root.join("docs"), "unrelated").unwrap();
+    assert!(cli(&["snap", "-m", "docs"]).status().unwrap().success());
+    assert_eq!(check(None)["skipped"], true);
+    let parent = layr_run::MachineLease::acquire(&home, layr_run::LeaseMode::Shared { slots: None }).unwrap();
+    let ticket = parent.ticket_id().unwrap();
+    let nested = |args: &[&str]| -> Value {
+        let out = cli(&["--json", "run"]).args(args).env(layr_run::LEASE_TICKET_ENV, ticket).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(nested(&["--check","unit"])["skipped"], true);
+    assert_eq!(nested(&["--check","lease"])["tail"][0], ticket);
+    assert_eq!(nested(&["--no-lease","--check","lease"])["tail"][0], "unset");
+    drop(parent);
+    assert_eq!(check(Some(""))["exit_code"], 1);
+    assert!(cli(&["run", "--", "sh", "-c", r#"test -n "$LAYR_COMMIT" && test -n "$LAYR_RUN_ID""#])
+        .status().unwrap().success());
+    fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn empty_checks_cannot_approve_a_merge() -> anyhow::Result<()> {
+    let home = std::env::temp_dir().join(format!("check-{}", uuid::Uuid::now_v7()));
+    let repo = layr_core::Repo::init(&home, "demo")?;
+    let main = repo.project_dir.join("lines/main");
+    fs::write(main.join("input"), "original")?;
+    repo.commit("main", layr_core::CommitOptions { message: "base".into(), ..Default::default() })?;
+    fs::write(repo.project_dir.join("layr.toml"), "[checks.unit]\ncommand='   '")?;
+    let required = vec!["unit".to_string()];
+    repo.protect_ref("refs/heads/main", required.clone(), false)?;
+    let config = repo.load_trusted_gate_config("refs/heads/main")?;
+    let old = json!({"check":"unit", "command":["sh","-c","   "], "exit_code":0});
+    assert_eq!(layr_core::Repo::evaluate_required_checks(&required, &config, [(old, 1)], true), required);
+    let topic = repo.line_new("topic", Some("main"), None)?;
+    fs::write(std::path::Path::new(&topic.path).join("input"), "edited")?;
+    repo.commit("topic", layr_core::CommitOptions { message: "edit".into(), ..Default::default() })?;
+    let head = || repo.get_ref("main", "refs/heads/main");
+    let before = head()?.unwrap().target_oid;
+    for args in [vec!["land", "--preview"], vec!["land"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_layr")).current_dir(&topic.path)
+            .arg("--home").arg(&home).args(args).output()?;
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("no command"), "{out:?}");
+        assert_eq!(head()?.unwrap().target_oid, before);
+    }
+    fs::remove_dir_all(&home)?;
+    Ok(())
 }

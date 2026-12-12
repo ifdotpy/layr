@@ -150,18 +150,35 @@ impl Repo {
                 complete_git_mark = false;
                 complete_blob_mark = false;
             }
+            let mut mark_input = |(tree, heads): (String, BTreeMap<String, String>)| -> Result<()> {
+                complete_git_mark &= collect_git_tree_oids(&self.pool, &GitOid::from_hex(&tree)?, live_git);
+                roots.extend(heads);
+                Ok(())
+            };
+            let mut retained = conn.prepare("SELECT work_input FROM run_logs WHERE work_input IS NOT NULL")?;
+            for input in retained.query_map([], |r| r.get::<_, String>(0))? {
+                mark_input(serde_json::from_str(&input?)?)?;
+            }
+            let mut visited_cache_trees = HashSet::new();
             if let Some(runs) = self.validated_project_subdir("runs") {
                 for entry in fs::read_dir(runs)? {
                     let entry = entry?;
-                    if !entry.file_name().to_string_lossy().starts_with(".tree-") || !entry.file_type()?.is_file() { continue; }
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    let cache = name.starts_with(".cache-");
+                    if !(cache || name.starts_with(".tree-")) || !entry.file_type()?.is_file() { continue; }
                     let file = fs::File::open(entry.path())?;
                     if file.try_lock().is_ok() {
                         let _ = fs::remove_file(entry.path()); // Owner exited without dropping the pin.
                         continue;
                     }
-                    let (tree, heads): (String, BTreeMap<String, String>) = serde_json::from_reader(file)?;
-                    complete_git_mark &= collect_git_tree_oids(&self.pool, &GitOid::from_hex(&tree)?, live_git);
-                    roots.extend(heads);
+                    if cache {
+                        for id in serde_json::from_reader::<_, Vec<ObjectId>>(file)? {
+                            complete_blob_mark &= collect_cache_tree_oids(&self.pool, &id, live_blobs, &mut visited_cache_trees);
+                        }
+                    } else {
+                        mark_input(serde_json::from_reader(file)?)?;
+                    }
                 }
             }
             let mut visited = HashSet::new();
@@ -190,7 +207,6 @@ impl Repo {
                     }
                 }
             }
-            let mut visited_cache_trees = HashSet::new();
             let mut q5 = conn.prepare("SELECT tree_id FROM cache_entries")?;
             for r in q5.query_map([], |r| r.get::<_, String>(0))? {
                 if let Ok(tid) = ObjectId::from_hex(&r?) && self.pool.blob_path(&tid).exists()

@@ -10,7 +10,7 @@
 
 use crate::config::{verify_peer_signature, GlobalConfig, LayerDecl, RepoConfig};
 use crate::conflict::{contains_conflict_markers, extract_conflict_hunks, Diff};
-use crate::db::ProjectDb;
+use crate::db::{ProjectDb, WarmCacheAttach};
 use crate::git::{
     git_fetch_public, git_push_public_with_lease, import_git_dir_objects,
     sync_line_dot_git_with_alternates,
@@ -51,13 +51,29 @@ pub struct WorkTree {
     pub tree_id: String,
     pub dirty_paths: Vec<String>,
     pub layer_heads: BTreeMap<String, String>,
-    _pin: fs::File,
+    _pin: RunPin,
+}
+
+/// A transient GC root owned by a live run. GC also reclaims pins after a worker exits.
+#[derive(Debug)]
+pub struct RunPin {
+    owner: fs::File,
     path: PathBuf,
 }
 
-impl Drop for WorkTree {
+impl Drop for RunPin {
     fn drop(&mut self) { let _ = fs::remove_file(&self.path); }
 }
+
+/// Only a stale merge target can be retried by recomputing the candidate.
+#[derive(Debug)]
+pub struct MergeTargetChanged(String);
+
+impl std::fmt::Display for MergeTargetChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for MergeTargetChanged {}
 
 /// Prepared merge candidate computed before advancing a line or protected ref.
 #[derive(Clone, Debug)]
@@ -1239,15 +1255,16 @@ impl Repo {
                     && v.get("status").and_then(|s| s.as_str()) == Some("pass"));
             // Fail-closed: untrusted/override passes NEVER satisfy a declared check, while
             // any failing attestation still invalidates older passes so the gate re-runs.
-            if is_pass && let Some(decl) = trusted_cfg.checks.get(name) {
-                if v.get("explicit_override").and_then(|x| x.as_bool()) == Some(true) {
-                    continue;
-                }
-                let att_cmd: Option<Vec<&str>> = v
-                    .get("command")
-                    .and_then(|c| c.as_array())
-                    .and_then(|arr| arr.iter().map(|x| x.as_str()).collect());
-                if att_cmd.as_deref() != Some(&["sh", "-c", decl.command.as_str()][..]) {
+            if is_pass {
+                let script = match v.get("command").and_then(|c| c.as_array()).map(Vec::as_slice) {
+                    Some([sh, flag, script]) if sh == "sh" && flag == "-c" => script.as_str(),
+                    _ => None,
+                };
+                // Old releases could sign an empty shell command after a partial override.
+                if script.is_some_and(|s| s.trim().is_empty()) { continue; }
+                if let Some(decl) = trusted_cfg.checks.get(name)
+                    && (v["explicit_override"] == true || script != Some(decl.command.as_str()))
+                {
                     continue;
                 }
             }
@@ -1563,15 +1580,63 @@ impl Repo {
         self.resolve_initial_layer_heads(main_oid, include_private)
     }
 
+    /// Serialize creation and source changes in the same order as multi-line operations.
+    pub fn lock_line_creation(&self, name: &str, source: Option<&LineRecord>) -> Result<Vec<fs::File>> {
+        let mut names = vec![name];
+        if let Some(src) = source { names.push(&src.name); }
+        names.sort_unstable();
+        names.dedup();
+        let locks = names.into_iter().map(|n| self.lock_line_workspace(n)).collect::<Result<_>>()?;
+        if self.get_line(name)?.is_some() { bail!("line '{name}' already exists"); }
+        if let Some(src) = source {
+            self.repair_pending_workspace_unlocked(&src.name)?;
+            if !self.get_line(&src.name)?.is_some_and(|l| l.storage_key() == src.storage_key()
+                && l.path == src.path && l.mount_kind == src.mount_kind
+                && l.layer_heads == src.layer_heads && l.active_epoch == src.active_epoch)
+            {
+                bail!("input_changed: source line moved");
+            }
+        }
+        Ok(locks)
+    }
+
+    /// Compare all visible files, including private edits, without storing private data in Git.
+    fn fork_files(&self, line: &LineRecord, isolated: &[String]) -> Result<BTreeMap<String, (u32, blake3::Hash)>> {
+        let root = Path::new(&line.path);
+        let layers = self.effective_layers_for_line(root)?;
+        let mut files = BTreeMap::new();
+        let links = self.walk_workspace(line, &layers, isolated, |rel, _, path, meta| {
+            let hash = if meta.is_symlink() {
+                blake3::hash(fs::read_link(path)?.as_os_str().as_encoded_bytes())
+            } else {
+                blake3::Hasher::new().update_reader(fs::File::open(path)?)?.finalize()
+            };
+            files.insert(rel, (FlatFile::mode(meta), hash));
+            Ok(())
+        })?;
+        for (p, oid) in links {
+            files.insert(p, (0o160000, blake3::hash(&oid.0)));
+        }
+        Ok(files)
+    }
+
     /// Keep the destination locked and unpublished until workspace preparation succeeds.
     pub fn create_native_line<T>(&self, name: &str, rev: Option<&str>, attach: Option<&Path>,
         include_private: bool, source: Option<&LineRecord>, prepare: impl FnOnce(&LineRecord) -> Result<T>,
     ) -> Result<(LineRecord, T)> {
         Self::validate_line_name(name)?;
         let _attach_lock = attach.map(|_| self.lock_home_attach()).transpose()?;
-        let _ws_lock = self.lock_line_workspace(name)?;
-        if self.get_line(name)?.is_some() { bail!("line '{name}' already exists"); }
-        let heads = if let Some(src) = source {
+        let _locks = self.lock_line_creation(name, source)?;
+        let work = rev.and_then(|r| r.strip_prefix("run:")).map(|id| {
+            if source.is_some() || attach.is_some() || !include_private {
+                bail!("run inputs cannot be combined with --from-line, --attach or --no-private");
+            }
+            self.retained_work_input(id)
+        }).transpose()?;
+        let heads = if let Some(input) = &work {
+            self.check_ref_mutable_for_line(name, Some(&input.layer_heads["main"]))?;
+            input.layer_heads.clone()
+        } else if let Some(src) = source {
             if src.mount_kind == "lazy" { bail!("cannot fork from lazy line '{}'; run layr pull first", src.name); }
             if src.mount_kind != "native" || attach.is_some() { bail!("native fork requires native lines"); }
             self.check_ref_mutable_for_line(name, src.layer_heads.get("main").map(String::as_str))?;
@@ -1590,20 +1655,42 @@ impl Repo {
             change_id: new_change_id(), dirty_paths: Vec::new(), unlanded_paths: Vec::new(),
             storage_id: Some(Self::new_line_storage_id()), is_attached: attach.is_some(), created_at: now_unix(),
         };
-        let (kind, summary) = if let Some(src) = source {
-            layr_objects::reflink::reflink_workspace(Path::new(&src.path), &path, &self.project_dir.join("caches"), None)?;
-            ("line_fork", format!("fork {} -> {name}", src.name))
+        let (kind, summary, original) = if let Some(src) = source {
+            let files = self.fork_files(src, &[])?;
+            let links = layr_objects::reflink::reflink_workspace_with_links(Path::new(&src.path), &path, &self.project_dir.join("caches"), None)?;
+            ("line_fork", format!("fork {} -> {name}", src.name), Some((src, files, links)))
         } else {
             if !existing {
                 if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
                 fs::create_dir(&path).with_context(|| format!("cannot create line at occupied destination '{}'", path.display()))?;
             }
-            ("line_new", format!("create line {name}"))
+            ("line_new", format!("create line {name}"), None)
         };
         let result = (|| {
             if source.is_none() { self.materialize_line_layers(&rec)?; }
             self.refresh_line_git_for_record(&rec)?;
+            let restored = work.as_ref().map(|w| self.apply_work_entries(&rec, w)).transpose()?;
             let prepared = prepare(&rec)?;
+            // External editors do not take our locks. Verify the copy before publishing it.
+            if let Some((src, mut before, links)) = original {
+                if self.fork_files(src, &[])? != before { bail!("input_changed: source changed while forking"); }
+                let mut isolated = Vec::new();
+                for (path, target) in links {
+                    let path = path.to_string_lossy().replace('\\', "/");
+                    if let Some(link) = before.remove(&path)
+                        && link != (0o120000, blake3::hash(target.as_os_str().as_encoded_bytes()))
+                    {
+                        bail!("input_changed: managed link changed while forking");
+                    }
+                    isolated.push(path);
+                }
+                if self.fork_files(&rec, &isolated)? != before {
+                    bail!("input_changed: copied files or staged submodules differ from source");
+                }
+            }
+            if let Some(entries) = restored && !self.work_files_match(&rec, &entries)? {
+                bail!("input_changed: workspace no longer matches the recorded input");
+            }
             self.persist_new_line_op(kind, &summary, &rec)?;
             Ok((rec, prepared))
         })();
@@ -1676,22 +1763,24 @@ impl Repo {
     pub(crate) fn read_synced_staged_gitlinks(&self, root: &Path, head_oid: Option<&str>) -> Result<Option<BTreeMap<String, GitOid>>> {
         let dg = root.join(".git");
         if !dg.is_dir() || !dg.join("index").is_file() { return Ok(None); }
-        let marker = dg.join("layr-index-synced");
-        let head_resolved = crate::git::resolve_git_ref_oid(&dg, "HEAD");
-        let synced = match head_oid {
-            Some(h) => fs::read_to_string(&marker).ok().is_some_and(|s| s.trim() == h)
-                || (!marker.exists() && head_resolved.as_deref() == Some(h)),
-            None => !marker.exists() && head_resolved.is_none(),
+        let synced = match fs::read_to_string(dg.join("layr-index-synced")) {
+            Ok(marker) => Some(marker.trim()) == head_oid,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::git::resolve_git_ref_oid(&dg, "HEAD").as_deref() == head_oid,
+            Err(e) => return Err(e.into()),
         };
         if !synced { return Ok(None); }
+        // Index entries are authoritative even without .gitmodules. A nested
+        // repository can be staged directly with git add or git update-index.
         let out = crate::git::clean_git_cmd().arg("--git-dir").arg(&dg).args(["ls-files", "-s", "-z"]).output()?;
-        if !out.status.success() { return Ok(None); }
-        let router = LayerRouter::from_layers(&self.list_layers()?)?;
+        if !out.status.success() { bail!("cannot read Git index: {}", String::from_utf8_lossy(&out.stderr).trim()); }
         let mut map = BTreeMap::new();
-        for l in String::from_utf8_lossy(&out.stdout).split('\0') {
+        let data = String::from_utf8_lossy(&out.stdout);
+        let mut links = data.split('\0').filter_map(|row| row.strip_prefix("160000 ")).peekable();
+        if links.peek().is_none() { return Ok(Some(map)); }
+        let router = LayerRouter::from_layers(&self.list_layers()?)?;
+        for l in links {
             let Some((meta, path)) = l.split_once('\t') else { continue; };
             let mut parts = meta.split_whitespace();
-            if parts.next() != Some("160000") { continue; }
             let Some(oid_s) = parts.next() else { continue; };
             let stage = parts.next().unwrap_or("0");
             if stage != "0" {
@@ -2454,7 +2543,7 @@ impl Repo {
             .iter()
             .map(|l| (l.name.clone(), BTreeMap::new()))
             .collect();
-        self.walk_workspace(line, &layers, |rel, owner, path, meta| {
+        self.walk_workspace(line, &layers, &[], |rel, owner, path, meta| {
             by_layer.entry(owner).or_default().insert(rel, FlatFile::read(path, meta)?);
             Ok(())
         })?;
@@ -2493,13 +2582,20 @@ impl Repo {
     }
 
     pub fn diff_paths(&self, line_name: &str, layer: Option<&str>, paths: &[String]) -> Result<String> {
-        let mut diff = Diff::default();
+        let mut diff = Diff::default().summaries(false, false);
         self.collect_diff(line_name, layer, paths, None, &mut diff)?;
         Ok(diff.patch)
     }
 
     pub fn collect_diff(&self, line_name: &str, layer: Option<&str>, paths: &[String],
                         pair: Option<(&str, &str)>, diff: &mut Diff) -> Result<()> {
+        let (base, target) = pair.unzip();
+        self.collect_diff_between(line_name, layer, paths, base, target, diff)
+    }
+
+    /// Without a target commit compare the selected base (default HEAD) to disk.
+    pub fn collect_diff_between(&self, line_name: &str, layer: Option<&str>, paths: &[String],
+                                base: Option<&str>, target: Option<&str>, diff: &mut Diff) -> Result<()> {
         let matches = |p: &str| paths.is_empty() || paths.iter().any(|f| p == f || p.strip_prefix(f).is_some_and(|s| s.starts_with('/')));
         let commit = |id: &str| self.get_commit(id)?.ok_or_else(|| anyhow!("missing commit {id}"));
         let read = |entry: Option<(GitOid, u32)>| entry.map(|(oid, mode)| -> Result<_> {
@@ -2509,9 +2605,13 @@ impl Repo {
             Ok((bytes, mode))
         }).transpose();
         let flat = |f: &FlatFile| (f.bytes.clone(), if f.symlink { 0o120000 } else if f.mode & 0o111 != 0 { 0o100755 } else { 0o100644 });
-        if let Some((a, b)) = pair {
-            let (a, b) = (commit(a)?, commit(b)?);
-            if a.layer != b.layer || a.layer != layer.unwrap_or("main") { bail!("diff layer mismatch"); }
+        let base = base.map(commit).transpose()?;
+        let layer = if base.is_some() { Some(layer.unwrap_or("main")) } else { layer };
+        if let Some(a) = &base && Some(a.layer.as_str()) != layer { bail!("diff layer mismatch"); }
+        if let Some(id) = target {
+            let a = base.context("missing diff base")?;
+            let b = commit(id)?;
+            if a.layer != b.layer { bail!("diff layer mismatch"); }
             diff.hash.update(a.oid.as_bytes()).update(b.oid.as_bytes());
             if self.layer_uses_git_objects(&a.layer) {
                 let (old, new) = (GitOid::from_hex(&a.tree_id)?, GitOid::from_hex(&b.tree_id)?);
@@ -2529,10 +2629,11 @@ impl Repo {
         }
         let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         let root = Path::new(&line.path);
-        let scan = self.scan_layers(&line, &self.effective_layers_for_line(root)?)?;
+        if base.is_some() && line.mount_kind == "lazy" { bail!("cannot diff against an unavailable workspace"); }
+        let scan = self.scan_layers_against(&line, &self.effective_layers_for_line(root)?, base.as_ref())?;
         for (name, items) in scan.changes {
             if layer.is_some_and(|l| l != name) || items.is_empty() { continue; }
-            let head = line.layer_heads.get(&name);
+            let head = base.as_ref().map(|c| &c.oid).or_else(|| line.layer_heads.get(&name));
             diff.hash.update(name.as_bytes()).update(&[0]).update(head.map_or(&[], String::as_bytes));
             let git = scan.base.get(&name);
             let private = match head {
@@ -2595,8 +2696,12 @@ impl Repo {
         Ok(scan)
     }
 
+    fn work_files_match(&self, line: &LineRecord, entries: &BTreeMap<String, GitTreeLeaf>) -> Result<bool> {
+        Ok(self.work_scan(line)?.git["main"].iter().map(|(p, (v, _))| (p, v)).eq(entries.iter()))
+    }
+
     fn matches_entries(&self, line: &LineRecord, entries: &BTreeMap<String, GitTreeLeaf>) -> Result<bool> {
-        Ok(self.work_scan(line)?.git["main"].iter().map(|(p, (v, _))| (p, v)).eq(entries.iter())
+        Ok(self.work_files_match(line, entries)?
             && self.get_line(&line.name)?.is_some_and(|l| l.layer_heads == line.layer_heads))
     }
 
@@ -2634,14 +2739,46 @@ impl Repo {
     }
 
     fn pin_tree(&self, tree_id: String, layer_heads: BTreeMap<String, String>, dirty_paths: Vec<String>) -> Result<WorkTree> {
+        let pin = self.pin_run_roots("tree", &(&tree_id, &layer_heads))?;
+        Ok(WorkTree { tree_id, layer_heads, dirty_paths, _pin: pin })
+    }
+
+    /// The caller holds the shared snapshot barrier from ingestion through pinning.
+    pub fn pin_cache_trees(&self, roots: &[ObjectId]) -> Result<RunPin> {
+        self.pin_run_roots("cache", &roots)
+    }
+
+    fn pin_run_roots(&self, kind: &str, data: &impl serde::Serialize) -> Result<RunPin> {
         fs::create_dir_all(self.project_dir.join("runs"))?;
         let path = self.validated_project_subdir("runs").context("invalid runs directory")?
-            .join(format!(".tree-{}", uuid::Uuid::now_v7()));
-        let pin = fs::File::create_new(&path)?;
-        pin.lock()?;
-        let tree = WorkTree { tree_id, layer_heads, dirty_paths, _pin: pin, path };
-        serde_json::to_writer(&tree._pin, &(&tree.tree_id, &tree.layer_heads))?;
-        Ok(tree)
+            .join(format!(".{kind}-{}", uuid::Uuid::now_v7()));
+        let pin = RunPin { owner: fs::File::create_new(&path)?, path };
+        pin.owner.lock()?;
+        serde_json::to_writer(&pin.owner, data)?;
+        Ok(pin)
+    }
+
+    /// A report can be evicted during a fork. Pin its tree under the GC barrier before copying.
+    fn retained_work_input(&self, id: &str) -> Result<WorkTree> {
+        let barrier = Self::snapshot_barrier(&self.home)?;
+        barrier.lock_shared()?;
+        let input: String = self.db.query_opt(
+            "SELECT work_input FROM run_logs WHERE run_id=?1 AND work_input IS NOT NULL", [id], |r| r.get(0)
+        )?.context("input_expired: no retained work input for this run")?;
+        let (tree, heads): (String, BTreeMap<String, String>) = serde_json::from_str(&input)?;
+        if !heads.contains_key("main") || !self.pool.has_git(&GitOid::from_hex(&tree)?) {
+            bail!("input_expired: missing recorded tree or base");
+        }
+        let input = self.pin_tree(tree, heads, Vec::new())?;
+        drop(barrier);
+        let layers = self.list_layers()?;
+        for (name, oid) in &input.layer_heads {
+            if !layers.iter().any(|l| &l.name == name) || self.get_commit(oid)?.is_none() {
+                bail!("input_expired: missing recorded layer or base");
+            }
+            if !self.is_layer_head_readable(name, oid) { bail!("recorded layer is no longer readable"); }
+        }
+        Ok(input)
     }
 
     /// Replay only changed entries onto the isolated base before validating its build caches.
@@ -2649,9 +2786,25 @@ impl Repo {
         if run.mount_kind != "ephemeral" || run.layer_heads.get("main") != tree.layer_heads.get("main") {
             bail!("invalid working tree destination or base");
         }
+        self.apply_work_entries(run, tree)?;
+        Ok(())
+    }
+
+    fn apply_work_entries(&self, run: &LineRecord, tree: &WorkTree) -> Result<BTreeMap<String, GitTreeLeaf>> {
         let old = self.read_commit_git_entries(&tree.layer_heads["main"])?;
         let new = self.read_git_tree_entries(&GitOid::from_hex(&tree.tree_id)?)?;
-        self.apply_git_entries(Path::new(&run.path), &old, &new, None)
+        self.apply_git_entries(Path::new(&run.path), &old, &new, None)?;
+        // A gitlink's empty directory carries no revision. The isolated run and
+        // every fork must expose the same gitlinks, with ordinary edits unstaged.
+        let links: BTreeSet<_> = old.iter().chain(&new)
+            .filter(|(p, leaf)| leaf.is_gitlink() && old.get(*p) != new.get(*p))
+            .map(|(p, _)| p).collect();
+        if !links.is_empty() && Path::new(&run.path).join(".git").try_exists()? {
+            let out = crate::git::clean_git_cmd().current_dir(&run.path)
+                .args(["--literal-pathspecs", "reset", "-q", &tree.tree_id, "--"]).args(links).output()?;
+            if !out.status.success() { bail!("restore gitlinks: {}", String::from_utf8_lossy(&out.stderr)); }
+        }
+        Ok(new)
     }
 
     /// Working-copy-as-commit (`layr commit -m "..."`):
@@ -3170,6 +3323,10 @@ impl Repo {
     /// SQLite IMMEDIATE write transaction), non-destructively updates the working copy, refreshes
     /// `.git`, and records the op_log entry.
     pub fn finish_prepared_merge(&self, prep: PreparedMerge) -> Result<MergeResult> {
+        self.finish_prepared_merge_with_caches(prep, &[])
+    }
+
+    pub fn finish_prepared_merge_with_caches(&self, prep: PreparedMerge, caches: &[WarmCacheAttach]) -> Result<MergeResult> {
         let mut line = self
             .get_line(&prep.line_name)?
             .ok_or_else(|| anyhow!("line '{}' not found", prep.line_name))?;
@@ -3185,12 +3342,12 @@ impl Repo {
         // Pre-flight verify target head & ref BEFORE touching the working tree.
         let cur_line_head = line.layer_heads.get("main").map(String::as_str);
         if cur_line_head != Some(expected_old) {
-            bail!(
+            bail!(MergeTargetChanged(format!(
                 "target line '{}' changed before merge finalized: expected {}, actual {}; target untouched",
                 prep.line_name,
                 expected_old,
                 cur_line_head.unwrap_or("<none>")
-            );
+            )));
         }
         let ref_name = line
             .attached_ref
@@ -3199,7 +3356,7 @@ impl Repo {
         let cur_ref_oid = self.get_ref("main", &ref_name)?.map(|r| r.target_oid);
         if let Some(exp_ref) = expected_ref_old {
             if cur_ref_oid.as_deref() != Some(exp_ref) {
-                bail!("target ref '{ref_name}' changed before merge finalized: expected {exp_ref}, actual {}; target untouched", cur_ref_oid.as_deref().unwrap_or("<missing>"));
+                bail!(MergeTargetChanged(format!("target ref '{ref_name}' changed before merge finalized: expected {exp_ref}, actual {}; target untouched", cur_ref_oid.as_deref().unwrap_or("<missing>"))));
             }
         }
         if let Some(ref actual) = cur_ref_oid && actual != expected_old && !self.is_ancestor(actual, expected_old)? {
@@ -3227,7 +3384,7 @@ impl Repo {
         self.check_tree_transition_safe(&line, &prep.old_heads, &line.layer_heads)?;
         let updated_heads = self.update_line_main_head_cas(
             &line,
-            &prep.old_heads,
+            caches,
             expected_old,
             expected_ref_old,
             &prep.candidate_oid,
@@ -3499,7 +3656,7 @@ impl Repo {
     }
 
     pub(crate) fn update_line_main_head_cas(
-        &self, line: &LineRecord, _old_heads: &BTreeMap<String, String>,
+        &self, line: &LineRecord, caches: &[WarmCacheAttach],
         expected_line_oid: &str, expected_ref_oid: Option<&str>, new_oid: &str, op_summary: Option<&str>,
     ) -> Result<BTreeMap<String, String>> {
         let (now, ref_name) = (now_unix(), line.attached_ref.clone().unwrap_or_else(|| format!("refs/heads/{}", line.name)));
@@ -3509,19 +3666,22 @@ impl Repo {
                 .map_err(|_| anyhow!("line '{}' disappeared during merge", line.name))?;
             let mut cur_heads: BTreeMap<String, String> = serde_json::from_str(&cur_heads_json).unwrap_or_default();
             if cur_heads.get("main").map(String::as_str) != Some(expected_line_oid) {
-                bail!("target line '{}' changed concurrently: expected {expected_line_oid}, actual {}; target untouched", line.name, cur_heads.get("main").map(String::as_str).unwrap_or("<none>"));
+                bail!(MergeTargetChanged(format!("target line '{}' changed concurrently: expected {expected_line_oid}, actual {}; target untouched", line.name, cur_heads.get("main").map(String::as_str).unwrap_or("<none>"))));
             }
             let cur_ref_oid: Option<String> = tx.query_row("SELECT target_oid FROM refs WHERE layer = 'main' AND name = ?1", params![ref_name], |r| r.get(0)).optional()?;
             if cur_ref_oid.as_deref() != expected_ref_oid {
-                bail!("target ref '{ref_name}' changed concurrently: expected {}, actual {}; target untouched", expected_ref_oid.unwrap_or("<missing>"), cur_ref_oid.as_deref().unwrap_or("<missing>"));
+                bail!(MergeTargetChanged(format!("target ref '{ref_name}' changed concurrently: expected {}, actual {}; target untouched", expected_ref_oid.unwrap_or("<missing>"), cur_ref_oid.as_deref().unwrap_or("<missing>"))));
             }
             Self::verify_ref_can_advance_tx(tx, "main", &ref_name, Some(expected_line_oid), &line.name)?;
             if let Some(exp) = expected_ref_oid {
                 if tx.execute("UPDATE refs SET target_oid = ?1, updated_at = ?2 WHERE layer = 'main' AND name = ?3 AND target_oid = ?4", params![new_oid, now, ref_name, exp])? != 1 {
-                    bail!("atomic CAS failed for target ref '{ref_name}' (expected {exp}); target untouched");
+                    bail!(MergeTargetChanged(format!("atomic CAS failed for target ref '{ref_name}' (expected {exp}); target untouched")));
                 }
             } else {
                 tx.execute("INSERT INTO refs(layer, name, target_oid, immutable, updated_at) VALUES('main', ?1, ?2, 0, ?3)", params![ref_name, new_oid, now])?;
+            }
+            for cache in caches {
+                cache.record_tx(tx, new_oid, now, now)?;
             }
             cur_heads.insert("main".into(), new_oid.to_string());
             tx.execute("UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]', pending_from_heads_json = ?2 WHERE name = ?3",
