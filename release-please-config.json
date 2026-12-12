@@ -58,13 +58,68 @@
       "extra-files": [
         {
           "type": "toml",
-          "path": "v2/crates/layr-cli/Cargo.toml",
-          "jsonpath": "$.package.version"
+          "path": "v2/Cargo.toml",
+          "jsonpath": "$.workspace.package.version"
+        },
+        {
+          "type": "toml",
+          "path": "v2/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='layr-api')].version"
+        },
+        {
+          "type": "toml",
+          "path": "v2/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='layr-cache')].version"
         },
         {
           "type": "toml",
           "path": "v2/Cargo.lock",
           "jsonpath": "$.package[?(@.name.value=='layr-cli')].version"
+        },
+        {
+          "type": "toml",
+          "path": "v2/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='layr-collab')].version"
+        },
+        {
+          "type": "toml",
+          "path": "v2/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='layr-core')].version"
+        },
+        {
+          "type": "toml",
+          "path": "v2/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='layr-net')].version"
+        },
+        {
+          "type": "toml",
+          "path": "v2/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='layr-node')].version"
+        },
+        {
+          "type": "toml",
+          "path": "v2/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='layr-objects')].version"
+        },
+        {
+          "type": "toml",
+          "path": "v2/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='layr-run')].version"
+        },
+        {
+          "type": "toml",
+          "path": "v2/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='layr-vfs-core')].version"
+        },
+        {
+          "type": "toml",
+          "path": "v2/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='layr-vfs-fskit')].version"
+        },
+        {
+          "type": "toml",
+          "path": "v2/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='layr-vfs-fuse')].version"
         }
       ]
     }
