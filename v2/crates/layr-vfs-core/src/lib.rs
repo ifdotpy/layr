@@ -906,6 +906,9 @@ mod tests {
         let a_fork = proj
             .fork_line("a", "a-fork", dir.join("state-a-fork"))
             .unwrap();
+        assert!(a_fork.managed_links().is_empty());
+        assert!(a_fork.lookup(ROOT_INO, "target").is_err());
+        assert!(line_a.lookup(ROOT_INO, "target").is_ok());
         let af_src = a_fork.lookup(ROOT_INO, "src").unwrap();
         let af_lib = a_fork.lookup(af_src.ino, "lib.rs").unwrap();
         assert!(

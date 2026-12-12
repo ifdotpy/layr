@@ -1,13 +1,10 @@
 //! Thin OS reflink acceleration helper (`clonefile` on macOS, `FICLONE` on Linux,
 //! graceful copy fallback). Host filesystems are NEVER a storage format (ADR-0002).
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use std::fs;
-use std::path::{Path, PathBuf};
-
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
 
 /// Clone a single file using OS copy-on-write reflink when available, falling back to copy.
 /// Preserves permissions and modification time (`mtime`) across all platforms/filesystems.
@@ -113,46 +110,121 @@ fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool) -> Result<(
         }
     }
 
-    copy_dir_recursive(src, dst)
+    CopyPlan::default().copy(src, dst)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    // Atomically claim `dst` first: if `create_dir` fails (e.g. concurrent EEXIST), never touch `dst`.
-    fs::create_dir(dst)?;
-    let res: Result<()> = (|| {
-        let (mut files, mut dirs_to_chmod) = (Vec::new(), Vec::new());
-        collect_dir_copy_plan_inner(src, dst, false, &mut files, &mut dirs_to_chmod)?;
-        files.par_iter().try_for_each(|(sp, dp)| reflink_file(sp, dp))?;
-        #[cfg(unix)]
-        for (dp, perms) in dirs_to_chmod { let _ = fs::set_permissions(&dp, fs::Permissions::from_mode(perms.mode())); }
-        Ok(())
-    })();
-    if res.is_err() { let _ = fs::remove_dir_all(dst); }
-    res
-}
-
-fn collect_dir_copy_plan(src: &Path, dst: &Path, files: &mut Vec<(PathBuf, PathBuf)>, dirs_to_chmod: &mut Vec<(PathBuf, fs::Permissions)>) -> Result<()> {
-    collect_dir_copy_plan_inner(src, dst, true, files, dirs_to_chmod)
-}
-
-fn collect_dir_copy_plan_inner(src: &Path, dst: &Path, create_root: bool, files: &mut Vec<(PathBuf, PathBuf)>, dirs_to_chmod: &mut Vec<(PathBuf, fs::Permissions)>) -> Result<()> {
-    if create_root { fs::create_dir(dst)?; }
-    let src_meta = fs::symlink_metadata(src)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let sp = entry.path();
-        let dp = dst.join(entry.file_name());
-        let ft = entry.file_type()?;
-        if ft.is_symlink() {
-            let target = fs::read_link(&sp)?;
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&target, &dp)?;
-        } else if ft.is_dir() {
-            collect_dir_copy_plan(&sp, &dp, files, dirs_to_chmod)?;
-        } else if ft.is_file() {
-            files.push((sp, dp));
-        }
+/// A fork must substitute managed targets during the walk, before any child
+/// link can expose a writable parent cache. Ordinary copies retain clonefile.
+pub fn reflink_workspace(src: &Path, dst: &Path, caches: &Path, workspace: Option<(&Path, &Path)>) -> Result<()> {
+    let src = std::path::absolute(src)?;
+    let dst = std::path::absolute(dst)?;
+    let caches = std::path::absolute(caches)?;
+    let canonical = caches.parent().context("missing project directory")?.canonicalize()?.join("caches");
+    if caches.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+        bail!("unsafe project cache root {}", caches.display());
     }
-    dirs_to_chmod.push((dst.to_path_buf(), src_meta.permissions()));
-    Ok(())
+    let mut plan = CopyPlan { caches: Some((caches, canonical)), ..Default::default() };
+    if let Some((from, to)) = workspace {
+        plan.roots.push((std::path::absolute(from)?, std::path::absolute(to)?));
+    }
+    plan.roots.push((src.clone(), dst.clone()));
+    plan.copy(&src, &dst)
+}
+
+#[derive(Default)]
+struct CopyPlan {
+    files: Vec<(PathBuf, PathBuf)>,
+    dirs: Vec<(PathBuf, fs::Permissions)>,
+    caches: Option<(PathBuf, PathBuf)>,
+    // Source and destination of the workspace, then each enclosing cache.
+    roots: Vec<(PathBuf, PathBuf)>,
+}
+
+impl CopyPlan {
+    fn copy(&mut self, src: &Path, dst: &Path) -> Result<()> {
+        fs::create_dir(dst)?; // Only clean up a destination we actually claimed.
+        let result = self.collect(src, dst).and_then(|_| {
+            self.files.par_iter().try_for_each(|(sp, dp)| reflink_file(sp, dp))
+        });
+        if result.is_err() {
+            let _ = fs::remove_dir_all(dst);
+        } else {
+            for (dir, mode) in &self.dirs { let _ = fs::set_permissions(dir, mode.clone()); }
+        }
+        result
+    }
+
+    fn collect(&mut self, src: &Path, dst: &Path) -> Result<()> {
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let sp = entry.path();
+            let dp = dst.join(entry.file_name());
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                let target = fs::read_link(&sp)?;
+                if self.caches.is_some() && self.copy_link(src, &dp, &target)? { continue; }
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target, dp)?;
+            } else if kind.is_dir() {
+                fs::create_dir(&dp)?;
+                self.collect(&sp, &dp)?;
+            } else if kind.is_file() {
+                self.files.push((sp, dp));
+            }
+        }
+        self.dirs.push((dst.into(), src.symlink_metadata()?.permissions()));
+        Ok(())
+    }
+
+    /// Return false for ordinary links. Never follow an external target to
+    /// populate a managed directory, even through an intermediate symlink.
+    fn copy_link(&mut self, parent: &Path, dst: &Path, target: &Path) -> Result<bool> {
+        let (raw, canonical) = self.caches.as_ref().unwrap();
+        let mut path = PathBuf::new();
+        for part in parent.join(target).components() {
+            match part {
+                Component::ParentDir => { path.pop(); }
+                Component::CurDir => {}
+                _ => path.push(part),
+            }
+        }
+        if self.roots.len() > 1 {
+            for (from, to) in self.roots.iter().rev() {
+                if let Ok(rel) = path.strip_prefix(from) {
+                    if target.is_relative() && from == &self.roots.last().unwrap().0 { return Ok(false); }
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(to.join(rel), dst)?;
+                    return Ok(true);
+                }
+            }
+        }
+        let Ok(rel) = path.strip_prefix(raw).or_else(|_| path.strip_prefix(canonical)) else { return Ok(false) };
+        if rel.components().count() < 2 || rel.starts_with("_unpacked") || self.roots.len() > 32 {
+            bail!("invalid managed cache link {}", path.display());
+        }
+        let mut source = canonical.clone();
+        for part in rel {
+            source.push(part);
+            match source.symlink_metadata() {
+                Ok(m) if m.is_symlink() => bail!("unsafe symlink in cache target {}", source.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Relative pnpm links can resolve only in the logical workspace.
+                    if self.roots.len() > 1 && target.is_relative() { return Ok(false); }
+                    fs::create_dir(dst)?;
+                    return Ok(true);
+                }
+                Err(e) => return Err(e.into()),
+                _ => {}
+            }
+        }
+        if source.is_file() {
+            self.files.push((source, dst.into()));
+        } else {
+            fs::create_dir(dst)?;
+            self.roots.push((source.clone(), dst.into()));
+            self.collect(&source, dst)?;
+            self.roots.pop();
+        }
+        Ok(true)
+    }
 }

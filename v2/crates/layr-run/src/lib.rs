@@ -14,7 +14,7 @@ use layr_collab::{
     list_attachments, list_changes, reopen_if_queued, verify_attachment, AttachmentKind,
     ChangeStatus, QueueDrainOutcome, WarmCacheAttach,
 };
-use layr_core::{now_unix, CheckDecl, Repo, RepoConfig};
+use layr_core::{now_unix, CheckDecl, LineRecord, Repo};
 use layr_net::{
     sync_push, PeerClient, RemoteRunHandler, RemoteRunRequest, RemoteRunResponse, RemoteTransport,
 };
@@ -66,6 +66,12 @@ pub struct BisectResult {
     pub first_bad_oid: String,
     pub steps: usize,
     pub tested: Vec<(String, i32)>,
+}
+
+/// Checks and compact run digests must refer to the same log object.
+pub fn combined_log(stdout: &str, stderr: &str) -> String {
+    let sep = if stderr.is_empty() || stdout.is_empty() || stdout.ends_with('\n') { "" } else { "\n" };
+    format!("{stdout}{sep}{stderr}")
 }
 
 /// Collect visible encrypted/stacked layer heads overlaid into a local run workspace.
@@ -307,7 +313,45 @@ pub fn try_reuse_unchanged_check(
 
 /// Single unified ephemeral execution entrypoint (`ADR-0007`).
 /// Handles local ad-hoc runs, named `--check` runs, and `--on <peer>` LAN offload.
-pub fn run_workspace(repo: &Repo, mut spec: RunSpec) -> Result<RunResult> {
+pub fn run_workspace(repo: &Repo, spec: RunSpec) -> Result<RunResult> {
+    run_with_host(repo, spec, None, None)
+}
+
+/// The host owns the kernel mount. Lease, execution, attestation and cleanup
+/// have the same ordering for mounted and materialized workspaces.
+pub trait RunHost {
+    fn mount(&self, repo: &Repo, line: &LineRecord, warm: &mut layr_cache::FuseWarmCaches) -> Result<()>;
+    fn live(&self, repo: &Repo, id: &str) -> bool;
+    fn unmount(&self, repo: &Repo, id: &str) -> bool;
+}
+
+struct RunGuard<'a> {
+    repo: &'a Repo,
+    id: &'a str,
+    root: &'a std::path::Path,
+    lock_path: PathBuf,
+    mounted: Option<&'a dyn RunHost>,
+    keep: bool,
+}
+
+impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        if !self.keep && self.mounted.is_none_or(|host| host.unmount(self.repo, self.id)) {
+            let _ = fs::remove_dir_all(self.root);
+            for dir in ["caches", "vfs-state"] {
+                let _ = fs::remove_dir_all(self.repo.project_dir.join(dir).join(self.id));
+            }
+            let _ = fs::remove_dir_all(self.repo.project_dir.join("git").join(format!("{}.git", self.id)));
+        }
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+pub type FailureHook<'a> = &'a dyn Fn(&std::path::Path, &RunSpec, i32, &BTreeMap<PathBuf, (PathBuf, i64)>);
+
+pub fn run_with_host(
+    repo: &Repo, mut spec: RunSpec, host: Option<&dyn RunHost>, on_failure: Option<FailureHook<'_>>,
+) -> Result<RunResult> {
     let commit_oid = repo
         .resolve_single_rev(spec.line_context.as_deref(), "main", &spec.rev)?
         .ok_or_else(|| anyhow!("cannot resolve revision '{}'", spec.rev))?;
@@ -378,7 +422,7 @@ pub fn run_workspace(repo: &Repo, mut spec: RunSpec) -> Result<RunResult> {
         return run_on_remote_peer(repo, &commit_oid, remote_name, &spec);
     }
 
-    run_local(repo, &commit_oid, &spec, declared_check.as_ref(), explicit_cmd_override)
+    run_local(repo, &commit_oid, &spec, declared_check.as_ref(), explicit_cmd_override, host, on_failure)
 }
 
 fn run_local(
@@ -387,6 +431,8 @@ fn run_local(
     spec: &RunSpec,
     declared_check: Option<&layr_core::CheckDecl>,
     explicit_cmd_override: bool,
+    host: Option<&dyn RunHost>,
+    on_failure: Option<FailureHook<'_>>,
 ) -> Result<RunResult> {
     // Acquire host-local FIFO machine lease BEFORE snapshotting private heads, computing check
     // fingerprint, and materializing workspace/caches (#456) so fingerprint and execution ALWAYS
@@ -413,7 +459,8 @@ fn run_local(
     let run_lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&run_lock_path)?;
     run_lock.try_lock().with_context(|| format!("acquire per-run lock {}", run_lock_path.display()))?;
     let run_root = runs_dir.join(&run_id);
-    fs::create_dir_all(&run_root)?;
+    fs::create_dir(&run_root)?;
+    let mut guard = RunGuard { repo, id: &run_id, root: &run_root, lock_path: run_lock_path, mounted: None, keep: false };
 
     let mut layer_heads = BTreeMap::new();
     layer_heads.insert(layr_core::MAIN_LAYER.to_string(), commit_oid.to_string());
@@ -433,74 +480,50 @@ fn run_local(
         is_attached: false,
         created_at: now_unix(),
     };
-    repo.materialize_line_layers(&ephemeral_line)?;
-
-    // Expose a real `.git` control directory (with `.git/index` populated via `read-tree --reset`)
-    // inside native ephemeral run workspaces, matching the FUSE3 `layr run` contract so tools
-    // invoking `git rev-parse`, `git show`, `git status`, and `git ls-files` work identically on
-    // macOS and Linux. Fail closed if `.git` setup fails so a stale/missing index is never masked.
-    repo.sync_workspace_git(&run_root, &run_root.join(".git"), layr_core::MAIN_LAYER, Some(commit_oid))
-        .with_context(|| format!("sync .git for run workspace {}", run_root.display()))?;
-
-    // Materialize warm caches (native reflink + managed symlink + relocation adapter!)
-    let rcfg = repo
-        .load_effective_config(Some(&run_root))
-        .unwrap_or_else(|_| RepoConfig::load(&run_root).unwrap_or_default());
-    let mut materialized_caches: Vec<(String, layr_core::CacheDecl, PathBuf)> = Vec::new();
-    for (cname, decl) in &rcfg.caches {
-        // Temporarily register line in DB? No — use cache native root directly to keep runs zero-pollution!
-        let native_dir = layr_cache::cache_native_dir(
-            &repo.project_dir,
-            &run_id,
-            cname,
-            &decl.path,
-        );
-        fs::create_dir_all(&native_dir)?;
-        let platform = PlatformKey::for_adapter(&decl.adapter);
-        if let Some(warm) = CacheManager::find_warm_cache(repo, commit_oid, cname, &platform)? {
-            let unpacked = layr_cache::ensure_unpacked_tree(repo, &warm.tree_id)?;
-            let _ = layr_objects::reflink_dir(&unpacked, &native_dir);
-            if let Ok((_rep, eff_baseline)) = layr_cache::relocate_warm_native_dir(
-                &native_dir,
-                &run_root,
-                &decl.path,
-                &decl.adapter,
-                warm.baseline_mtime,
-                true,
-                false,
-            ) {
-                if layr_cache::adapter_is_mtime_based(&decl.adapter) {
-                    let _ = layr_cache::sync_workspace_source_mtimes(
-                        repo,
-                        &run_root,
-                        &warm.commit_oid,
-                        commit_oid,
-                        eff_baseline,
-                        &[],
-                    );
-                }
-            }
+    let mut effective_sandbox = spec.sandbox.clone();
+    #[cfg(unix)]
+    let mut mount_dev = None;
+    let materialized_caches = if let Some(host) = host {
+        let git = repo.project_dir.join("git").join(format!("{run_id}.git"));
+        let state = repo.project_dir.join("vfs-state").join(&run_id);
+        for dir in [&git, &state] {
+            fs::create_dir_all(dir.parent().unwrap())?;
+            fs::create_dir(dir)?;
         }
-        Repo::validate_workspace_rel_path(&run_root, &decl.path)
-            .with_context(|| format!("invalid cache path for cache '{cname}'"))?;
-        let link_path = run_root.join(&decl.path);
-        if let Some(p) = link_path.parent() {
-            fs::create_dir_all(p)?;
-        }
-        if let Ok(md) = link_path.symlink_metadata() {
-            if md.is_dir() && !md.file_type().is_symlink() {
-                fs::remove_dir_all(&link_path)?;
-            } else {
-                fs::remove_file(&link_path)?;
-            }
-        }
+        repo.sync_workspace_git(&git, &git, "main", Some(commit_oid))?;
+        let mut warm = layr_cache::prepare_fuse_warm_caches(repo, &run_id, &run_root, Some(commit_oid), now_unix())?;
+        warm.managed_links.insert(".git".into(), git.to_string_lossy().into_owned());
+        effective_sandbox.extra_rw_paths.push(git);
+        effective_sandbox.extra_ro_paths.extend([repo.pool.git_objects_dir(), repo.git_packs_dir()]);
+        guard.mounted = Some(host);
+        let mounted = host.mount(repo, &ephemeral_line, &mut warm);
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&native_dir, &link_path)?;
-        materialized_caches.push((cname.clone(), decl.clone(), native_dir));
-    }
+        if mounted.is_err() && !host.live(repo, &run_id) {
+            use std::os::unix::fs::MetadataExt;
+            if run_root.metadata()?.dev() == runs_dir.metadata()?.dev() { guard.mounted = None; }
+        }
+        mounted?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let dev = run_root.metadata()?.dev();
+            if dev == runs_dir.metadata()?.dev() { bail!("FUSE mount '{run_id}' did not attach a distinct kernel mount"); }
+            mount_dev = Some(dev);
+        }
+        warm.finish_mount(repo, &run_id, &run_root, Some(commit_oid))?;
+        warm.cache_dirs
+    } else {
+        repo.materialize_line_layers(&ephemeral_line)?;
+        repo.sync_workspace_git(&run_root, &run_root.join(".git"), "main", Some(commit_oid))?;
+        let mut dirs = Vec::new();
+        for (name, decl) in repo.load_effective_config(Some(&run_root))?.caches {
+            let report = CacheManager::restore_declared(repo, &ephemeral_line, &name, &decl)?;
+            dirs.push((name, decl, report.symlink_path.canonicalize()?));
+        }
+        dirs
+    };
 
     let started = Instant::now();
-    let mut effective_sandbox = spec.sandbox.clone();
     if effective_sandbox.enabled {
         // Allow writes into materialized native cache directories linked into the workspace
         for (_, _, native_dir) in &materialized_caches {
@@ -512,14 +535,9 @@ fn run_local(
             effective_sandbox.deny_read_paths.push(lines_dir);
         }
     }
-    let rest_args: Vec<String> = if spec.command.len() > 1 {
-        spec.command[1..].to_vec()
-    } else {
-        Vec::new()
-    };
     let mut cmd = build_sandboxed_command(
         &spec.command[0],
-        &rest_args,
+        &spec.command[1..],
         &run_root,
         &repo.home,
         &effective_sandbox,
@@ -533,13 +551,33 @@ fn run_local(
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
+    let cutoff = now_unix().saturating_sub(1);
     let output = cmd.output().with_context(|| format!("execute {:?}", spec.command))?;
     let duration_ms = started.elapsed().as_millis() as u64;
+    // Refuse to publish results from a detached or replaced mount.
+    if let Some(host) = host {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if run_root.metadata().ok().map(|m| m.dev()) != mount_dev { bail!("FUSE mount '{run_id}' changed during execution"); }
+        }
+        if !host.live(repo, &run_id) { bail!("FUSE mount '{run_id}' detached during execution"); }
+    }
     let exit_code = output.status.code().unwrap_or(1);
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
-    // Save warm caches on exit 0 when requested!
+    if exit_code != 0 && let Some(hook) = on_failure {
+        // Use the mounts prepared before execution, even if the command edited layr.toml.
+        let mut managed: BTreeMap<_, _> = materialized_caches.iter()
+            .map(|(_, decl, dir)| (run_root.join(&decl.path), (dir.clone(), cutoff))).collect();
+        if host.is_some() {
+            managed.insert(run_root.join(".git"), (repo.project_dir.join("git").join(format!("{run_id}.git")), 0));
+        }
+        hook(&run_root, spec, exit_code, &managed);
+    }
+
+    // Save warm caches on exit 0 when requested.
     let mut saved_caches = Vec::new();
     if exit_code == 0 && spec.save_caches {
         for (cname, decl, native_dir) in &materialized_caches {
@@ -555,7 +593,7 @@ fn run_local(
     // Record signed `Attachment(kind="check")` if this was a named check
     let mut check_attachment_id = None;
     if let Some(ref check_name) = spec.check_name {
-        let log_blob = repo.pool.put_blob(format!("{stdout}\n{stderr}").as_bytes())?;
+        let log_blob = repo.pool.put_blob(combined_log(&stdout, &stderr).as_bytes())?;
         let mut payload = serde_json::json!({
             "check": check_name,
             "exit_code": exit_code,
@@ -564,6 +602,7 @@ fn run_local(
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
         });
+        if host.is_some() { payload["vfs"] = "linux-fuse3".into(); }
         if let Some(fp) = check_fingerprint {
             payload["check_fingerprint"] = serde_json::Value::String(fp.to_string());
         }
@@ -582,19 +621,10 @@ fn run_local(
     }
 
     let workspace_path = if spec.keep_workspace {
-        let _ = fs::write(runs_dir.join(format!(".{run_id}.keep")), b"1");
-        drop(run_lock);
-        let _ = fs::remove_file(&run_lock_path);
-        Some(run_root.to_string_lossy().to_string())
-    } else {
-        let _ = fs::remove_dir_all(&run_root);
-        let _ = fs::remove_dir_all(repo.project_dir.join("caches").join(&run_id));
-        drop(run_lock);
-        let _ = fs::remove_file(&run_lock_path);
-        None
-    };
-
-    drop(lease);
+        fs::write(runs_dir.join(format!(".{run_id}.keep")), b"1")?;
+        guard.keep = true;
+        Some(run_root.to_string_lossy().into_owned())
+    } else { None };
 
     Ok(RunResult {
         commit_oid: commit_oid.to_string(),
@@ -752,7 +782,7 @@ pub fn build_remote_run_handler(home: PathBuf) -> RemoteRunHandler {
             sandbox: SandboxPolicy::default(),
             lease: LeaseMode::default(),
         };
-        let res = run_local(&repo, &req.commit_oid, &spec, None, false)?;
+        let res = run_local(&repo, &req.commit_oid, &spec, None, false, None, None)?;
         let check_attachment = if let Some(ref att_id) = res.check_attachment_id {
             repo.db.read(|conn| {
                 let mut stmt = conn.prepare(
@@ -1355,6 +1385,7 @@ pub fn drain_merge_queue_speculative(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use layr_core::RepoConfig;
     use std::path::Path;
     use layr_collab::{open_change, queue_change};
     use layr_core::{CacheDecl, CheckDecl, CommitOptions};

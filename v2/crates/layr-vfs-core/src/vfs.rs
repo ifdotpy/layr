@@ -1212,6 +1212,9 @@ impl LineVfs {
         };
 
         forked.restore_overlay_snapshot(&snap)?;
+        // Managed targets belong to the parent. Record their removal for journal
+        // replay too. The mount owner installs the child's own targets before use.
+        for path in forked.managed_links().keys() { forked.remove_managed_link(path)?; }
         Ok(forked)
     }
 
@@ -2298,10 +2301,10 @@ impl LineVfs {
                 }
                 FileType::Symlink => {
                     let st = node.state.lock().unwrap();
-                    if (in_upper || st.is_managed_link) && let Some(ref target) = st.symlink_target {
+                    if in_upper && !st.is_managed_link && let Some(ref target) = st.symlink_target {
                         out.push(SnapshotEntry {
                             rel_path,
-                            kind: SnapshotEntryKind::Symlink { target: target.clone(), mode, mtime, mtime_nsec, in_upper, is_managed_link: st.is_managed_link },
+                            kind: SnapshotEntryKind::Symlink { target: target.clone(), mode, mtime, mtime_nsec, in_upper, is_managed_link: false },
                         });
                     }
                 }
@@ -2827,6 +2830,8 @@ impl LineVfs {
 
         // Restore snapshot entries (already ordered parent-before-child by pre-order DFS).
         for entry in &snap.entries {
+            // The current mount owns managed targets. A checkpoint may belong to a parent line.
+            if matches!(entry.kind, SnapshotEntryKind::Symlink { is_managed_link: true, .. }) { continue; }
             let (parent_ino, base) = self.resolve_parent_dir(&entry.rel_path, true)?;
             let parent_node = self.slab.get(parent_ino).ok_or(VfsError::NotFound)?;
             let mut whiteouts_opt = None;

@@ -2,7 +2,7 @@
 
 use crate::repo::Repo;
 use anyhow::{bail, Result};
-use layr_objects::{decode_git_tree, EntryKind, GcReport, GitObjKind, GitOid, ObjectId, ObjectPool, Tree};
+use layr_objects::{git_codec::git_tree_entries, EntryKind, GcReport, GitObjKind, GitOid, ObjectId, ObjectPool, Tree};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,6 +31,7 @@ impl Repo {
                 Err(_) => { complete_blob_mark = false; complete_git_mark = false; }
             }
         }
+        complete_blob_mark &= collect_debug_snapshot_blobs(&home.join("debug_snapshots"), &pool, &mut live_blobs);
         pool.sweep_unreferenced_opts(&live_blobs, &live_git, grace, complete_blob_mark, complete_git_mark)
     }
 
@@ -167,7 +168,7 @@ impl Repo {
                     complete_blob_mark = false;
                 }
             }
-            let mut q6 = conn.prepare("SELECT object_id FROM action_cache")?;
+            let mut q6 = conn.prepare("SELECT object_id FROM action_cache UNION ALL SELECT object_id FROM run_logs")?;
             for r in q6.query_map([], |r| r.get::<_, String>(0))? {
                 if let Ok(oid) = ObjectId::from_hex(&r?) && self.pool.blob_path(&oid).exists() {
                     live_blobs.insert(oid);
@@ -448,11 +449,11 @@ fn mark_native_git_roots(project_dir: &Path, line_paths: &[PathBuf], live_git: &
 fn collect_git_tree_oids(pool: &ObjectPool, oid: &GitOid, out: &mut HashSet<GitOid>) -> bool {
     if !out.insert(*oid) { return true; }
     let Ok((GitObjKind::Tree, raw)) = pool.get_git_object(oid) else { return false; };
-    let Ok(entries) = decode_git_tree(&raw) else { return false; };
     let mut complete = true;
-    for e in entries {
-        if e.is_dir() { complete &= collect_git_tree_oids(pool, &e.oid, out); }
-        else if e.mode != 0o160000 { out.insert(e.oid); }
+    for entry in git_tree_entries(&raw) {
+        let Ok((_, id, mode)) = entry else { return false; };
+        if mode == 0o040000 { complete &= collect_git_tree_oids(pool, &id, out); }
+        else if mode != 0o160000 { out.insert(id); }
     }
     complete
 }
@@ -471,4 +472,30 @@ fn collect_cache_tree_oids(pool: &ObjectPool, id: &ObjectId, out: &mut HashSet<O
         }
     }
     complete
+}
+
+fn collect_debug_snapshot_blobs(dir: &Path, pool: &ObjectPool, live_blobs: &mut HashSet<ObjectId>) -> bool {
+    let entries = match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Ok(m) if m.is_dir() => fs::read_dir(dir),
+        _ => return false,
+    };
+    let Ok(mut entries) = entries else { return false; };
+    let mut visited = HashSet::new();
+    entries.all(|entry| {
+        let Ok(entry) = entry else { return false; };
+        let path = entry.path();
+        if path.extension().is_none_or(|s| s != "json") { return true; }
+        let Some(state) = path.file_stem().and_then(|s| ObjectId::from_hex(s.to_str()?).ok()) else { return false; };
+        if !entry.file_type().is_ok_and(|t| t.is_file()) { return false; }
+        let Ok(raw) = fs::read(path) else { return false; };
+        let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&raw) else { return false; };
+        let Some(body) = manifest["body"].as_object() else { return false; };
+        if pool.has_blob(&state) { live_blobs.insert(state); }
+        ["overlay_tree_id", "capture_tree_id"].iter().all(|key| {
+            let Some(value) = body.get(*key).filter(|v| !v.is_null()) else { return true; };
+            let Some(id) = value.as_str().and_then(|s| ObjectId::from_hex(s).ok()) else { return false; };
+            !pool.has_blob(&id) || collect_cache_tree_oids(pool, &id, live_blobs, &mut visited)
+        })
+    })
 }

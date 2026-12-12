@@ -1,3 +1,21 @@
+// A downstream reader (e.g. head) may close stdout while a command still has
+// cleanup to do. Stop writing, finish the command, then report real I/O errors.
+// Protocol streams (MCP, host sockets) keep their own error handling.
+static OUTPUT_ERROR: std::sync::OnceLock<std::io::Error> = std::sync::OnceLock::new();
+
+fn output(write: impl FnOnce(&mut std::io::StdoutLock<'_>) -> std::io::Result<()>) {
+    if OUTPUT_ERROR.get().is_none() && let Err(err) = write(&mut std::io::stdout().lock()) {
+        let _ = OUTPUT_ERROR.set(err);
+    }
+}
+
+macro_rules! println {
+    ($($arg:tt)*) => { crate::output(|out| { use std::io::Write as _; writeln!(out, $($arg)*) }) };
+}
+macro_rules! print {
+    ($($arg:tt)*) => { crate::output(|out| { use std::io::Write as _; write!(out, $($arg)*) }) };
+}
+
 mod cc_daemon;
 mod cmd_collab;
 mod cmd_net;
@@ -1662,10 +1680,11 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 read_only,
                 allow_write,
                 deny_write,
+                &[],
             )?,
             LineCmd::List => cmd_vcs::cmd_line_list(&ctx)?,
             LineCmd::Delete { name, force } => cmd_vcs::cmd_line_delete(&ctx, name, force)?,
-            LineCmd::Fork { dst, from_line } => cmd_vcs::cmd_line_fork(&ctx, dst, from_line)?,
+            LineCmd::Fork { dst, from_line } => cmd_vcs::cmd_line_fork(&ctx, dst, from_line, &[])?,
         },
         Cmd::Checkpoint { sub } => match sub {
             CheckpointCmd::Save { message } => cmd_vcs::cmd_checkpoint_save(&ctx, message)?,
@@ -1887,7 +1906,12 @@ fn main() -> ExitCode {
     let argv = normalize_legacy_argv(env::args().collect());
     let cli = Cli::parse_from(argv);
     let json_mode = cli.json;
-    match run_cli(cli) {
+    match run_cli(cli).and_then(|code| {
+        if let Some(err) = OUTPUT_ERROR.get() && err.kind() != std::io::ErrorKind::BrokenPipe {
+            anyhow::bail!("writing stdout: {err}");
+        }
+        Ok(code)
+    }) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(err) => {
             if json_mode {

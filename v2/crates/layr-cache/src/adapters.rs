@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -44,6 +44,7 @@ impl CacheOriginMeta {
     pub fn save(&self, cache_dir: &Path) -> Result<()> {
         let p = cache_dir.join(CACHE_META_FILE);
         let bytes = serde_json::to_vec_pretty(self)?;
+        if p.symlink_metadata().is_ok_and(|m| m.is_symlink()) { bail!("unsafe cache metadata link {}", p.display()); }
         fs::write(&p, bytes).with_context(|| format!("write {}", p.display()))?;
         Ok(())
     }
@@ -955,48 +956,54 @@ impl CacheAdapter for NodeAdapter {
             }
         }
 
-        // 2. Collect and validate all symlinks inside node_modules
+        // 2. Re-point links that leave the cache, then verify every link resolves. Absolute links
+        //    under the old root move to the new root. Relative links that climb out of the cache
+        //    (pnpm workspace links such as `node_modules/demo -> ../packages/demo`) resolve from
+        //    the workspace path, not from the native cache dir, so they become absolute links to
+        //    the destination workspace's own package.
         let mut symlinks = Vec::new();
         collect_symlinks(&ctx.cache_dir, &mut symlinks)?;
-
-        let old_prefix = old_root.as_ref().map(|p| normalize_prefix(p));
-        let new_prefix = normalize_prefix(&ctx.new_root);
-        let rewritten = AtomicUsize::new(0);
-        let checked = AtomicUsize::new(0);
-
-        symlinks.par_iter().try_for_each(|link_path| -> Result<()> {
-            checked.fetch_add(1, Ordering::Relaxed);
-            let target = fs::read_link(link_path)
-                .with_context(|| format!("read_link {}", link_path.display()))?;
-
-            let mut effective_target = target.clone();
-            if target.is_absolute() {
-                if let Some(old) = &old_prefix {
-                    let t_str = target.to_string_lossy();
-                    if t_str.starts_with(old.as_str()) && old != &new_prefix {
-                        let replaced = t_str.replacen(old.as_str(), &new_prefix, 1);
-                        let new_target = PathBuf::from(&replaced);
-                        #[cfg(unix)]
-                        {
-                            let _ = fs::remove_file(link_path);
-                            std::os::unix::fs::symlink(&new_target, link_path)?;
-                        }
-                        effective_target = new_target;
-                        rewritten.fetch_add(1, Ordering::Relaxed);
+        let logical_root = ctx.new_root.join(&ctx.cache_rel_path);
+        // `Some(was_relative)` for each rewritten link.
+        let rewrites = symlinks
+            .par_iter()
+            .map(|link| -> Result<Option<bool>> {
+                let target = fs::read_link(link).with_context(|| format!("read_link {}", link.display()))?;
+                let new_target = if target.is_absolute() {
+                    old_root
+                        .as_deref()
+                        .filter(|old| normalize_prefix(old) != normalize_prefix(&ctx.new_root))
+                        .and_then(|old| target.strip_prefix(old).ok())
+                        .map(|rest| ctx.new_root.join(rest))
+                } else {
+                    let rel_dir = link.parent().and_then(|p| p.strip_prefix(&ctx.cache_dir).ok());
+                    let logical = lexical_join(&logical_root.join(rel_dir.unwrap_or(Path::new(""))), &target);
+                    if !logical.starts_with(&ctx.new_root) {
+                        bail!("broken relative link {} escapes workspace", link.display());
                     }
-                }
-            }
-
-            let resolved = if effective_target.is_absolute() {
-                effective_target.clone()
-            } else {
-                link_path.parent().unwrap_or(&ctx.cache_dir).join(&effective_target)
+                    (!logical.starts_with(&logical_root)).then_some(logical)
+                };
+                let Some(new_target) = new_target else { return Ok(None) };
+                fs::remove_file(link)?;
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&new_target, link)?;
+                Ok(Some(target.is_relative()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        symlinks.par_iter().zip(&rewrites).try_for_each(|(link, rewrite)| -> Result<()> {
+            let target = fs::read_link(link)?;
+            // Paths inside the destination cache are checked in `cache_dir`, which may not be
+            // linked into the workspace yet.
+            let resolved = match target.strip_prefix(&logical_root) {
+                Ok(rest) if target.is_absolute() => ctx.cache_dir.join(rest),
+                _ => link.parent().unwrap_or(&ctx.cache_dir).join(&target),
             };
             if !resolved.exists() {
+                let relative = rewrite.unwrap_or(target.is_relative());
                 bail!(
-                    "broken symlink in node_modules: {} -> {} (resolved {})",
-                    link_path.display(),
-                    effective_target.display(),
+                    "broken {}link {} -> {}",
+                    if relative { "relative " } else { "" },
+                    Path::new(&ctx.cache_rel_path).join(link.strip_prefix(&ctx.cache_dir).unwrap_or(link)).display(),
                     resolved.display()
                 );
             }
@@ -1004,12 +1011,27 @@ impl CacheAdapter for NodeAdapter {
         })?;
 
         Ok(RelocateReport {
-            rewritten_files: rewritten.load(Ordering::Relaxed),
-            checked_files: checked.load(Ordering::Relaxed),
+            rewritten_files: rewrites.iter().flatten().count(),
+            checked_files: symlinks.len(),
             baseline_mtime: Some(ctx.baseline_mtime),
             notes: vec!["node_modules symlinks and lockfile verified".to_string()],
         })
     }
+}
+
+/// Join `rel` onto `base` and fold `.`/`..` components lexically (no filesystem access).
+fn lexical_join(base: &Path, rel: &Path) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for c in rel.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn collect_symlinks(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {

@@ -229,40 +229,19 @@ pub fn list_attachments(
     target_id: Option<&str>,
     kind_filter: Option<AttachmentKind>,
 ) -> Result<Vec<AttachmentRecord>> {
-    repo.db.read(|conn| {
-        let mut clauses: Vec<&str> = Vec::new();
-        let mut dyn_params: Vec<String> = Vec::new();
-        if let Some(tk) = target_kind {
-            dyn_params.push(tk.to_string());
-            clauses.push("target_kind = ?");
+    let mut filters = Vec::new();
+    let mut values = Vec::new();
+    for (column, value) in [("target_kind", target_kind), ("target_id", target_id),
+                            ("kind", kind_filter.as_ref().map(AttachmentKind::as_str))] {
+        if let Some(value) = value {
+            filters.push(format!("{column} = ?"));
+            values.push(value);
         }
-        if let Some(tid) = target_id {
-            dyn_params.push(tid.to_string());
-            clauses.push("target_id = ?");
-        }
-        if let Some(ref kf) = kind_filter {
-            dyn_params.push(kf.as_str().to_string());
-            clauses.push("kind = ?");
-        }
-        let sql = if clauses.is_empty() {
-            "SELECT id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at
-             FROM attachments ORDER BY created_at ASC"
-                .to_string()
-        } else {
-            format!(
-                "SELECT id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at
-                 FROM attachments WHERE {} ORDER BY created_at ASC",
-                clauses.join(" AND ")
-            )
-        };
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params.iter()), parse_attachment_row)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
-    })
+    }
+    let mut sql = "SELECT id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at FROM attachments".to_string();
+    if !filters.is_empty() { sql.push_str(&format!(" WHERE {}", filters.join(" AND "))); }
+    sql.push_str(" ORDER BY created_at ASC");
+    repo.db.query_vec(&sql, rusqlite::params_from_iter(values), parse_attachment_row)
 }
 
 // -----------------------------------------------------------------------------
@@ -873,33 +852,13 @@ pub fn atomic_merge_with_warm_cache_cas(
             let mut merged_heads = cur_heads.clone();
             merged_heads.insert("main".into(), merged_commit.oid.clone());
             let heads_json = serde_json::to_string(&merged_heads)?;
-            let unlanded_json = if new_line.name == "main" || change.target_ref == "refs/heads/main" {
-                "[]".to_string()
-            } else {
-                serde_json::to_string(&repo.unlanded_paths_against_ref("refs/heads/main", &merged_commit.oid))?
-            };
             tx.execute(
-                "UPDATE lines SET layer_heads_json = ?1, pending_from_heads_json = COALESCE(pending_from_heads_json, ?2), unlanded_paths_json = ?3 WHERE name = ?4",
-                params![heads_json, cur_heads_json, unlanded_json, new_line.name],
+                "UPDATE lines SET layer_heads_json = ?1, pending_from_heads_json = COALESCE(pending_from_heads_json, ?2) WHERE name = ?3",
+                params![heads_json, cur_heads_json, new_line.name],
             )?;
             let mut updated_line = new_line.clone();
             updated_line.layer_heads = merged_heads;
             synced_updates.push((updated_line, sync_from_heads));
-        }
-        // Clear stale `unlanded_paths` on any line whose head was just fast-forwarded into `main`.
-        if change.target_ref == "refs/heads/main" {
-            let landed_head = merged_commit.oid.as_str();
-            let src_head = change.source_head_oid.as_deref().unwrap_or(change.head_oid.as_str());
-            for l in &all_lines {
-                if l.layer_heads.get("main").map(String::as_str) == Some(landed_head)
-                    || l.layer_heads.get("main").map(String::as_str) == Some(src_head)
-                {
-                    tx.execute(
-                        "UPDATE lines SET unlanded_paths_json = '[]' WHERE name = ?1",
-                        params![l.name],
-                    )?;
-                }
-            }
         }
         Ok(synced_updates)
     })?;
@@ -910,7 +869,6 @@ pub fn atomic_merge_with_warm_cache_cas(
         repo.sync_line_workspace_from_trees(new_line, old_heads)?;
         repo.refresh_line_git(&new_line.name)?;
         repo.clear_workspace_sync_pending(&new_line.name, &new_line.layer_heads)?;
-        let _ = repo.status(&new_line.name);
     }
     Ok(())
 }

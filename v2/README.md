@@ -17,6 +17,25 @@ Side-by-side implementation of the Layr v2 architecture (`docs/adr/0001`–`0008
 | `layr-run` | Unified ephemeral `Workspace::run` (local, `--check`, `--on <peer>`), automated `bisect`, and `drain_merge_queue` |
 | `layr-cli` | Single binary `layr2` + `layr-cc` multicall + thin `layr2 host` + `layr2 import-v1` non-destructive migrator |
 
+## Working across lines
+
+- `status` checks the edited paths in sibling workspaces. It labels unsaved edits
+  `also dirty in` and committed changes still pending against main `unlanded in`.
+  JSON includes the latter in both `overlaps` and `unlanded_overlaps`, and lists
+  workspaces without live coverage in `uncovered_lines`. The `last_dirty` count in
+  `line list` is the last observation and can be stale.
+- `fork --from-line` isolates managed build directories, including unsaved outputs.
+  With `--mount all`, inspect `caches` in JSON for exact or ancestor hits, preserved
+  builds, cold starts and missing declarations. A copied build must pass the
+  relocation adapter before use. On filesystems without reflinks, isolation
+  requires copying the build files, even when no caches are selected for restore.
+- A failed local `run --freeze-on-fail --json` returns the executed workspace's
+  `state_id`. Inspect it with `debug restore <state_id> --out <directory>`.
+  The snapshot includes recent outputs in managed caches, selected by file
+  modification time at command start. GC keeps snapshots while their local
+  manifests exist and the last 32 nonempty digest logs per project. Checks can
+  keep their own logs longer.
+
 ## Building & Testing
 
 ```bash

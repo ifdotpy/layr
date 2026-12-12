@@ -447,7 +447,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, args: &Value) -> InProcessDispa
                 let repo = req_ctx.open_repo()?;
                 let Some(line_name) = non_empty(a.name) else {
                     let lines: Vec<Value> = repo
-                        .list_lines()?
+                        .line_summaries()?
                         .into_iter()
                         .map(|l| json!({
                             "name": l.name,
@@ -460,25 +460,16 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, args: &Value) -> InProcessDispa
                         .collect();
                     return Ok(serde_json::to_string(&lines)?);
                 };
-                let line = cmd_vcs::create_line_with_policy(
-                    &req_ctx, line_name, non_empty(a.from), None, a.no_private, a.read_only, Vec::new(), Vec::new(),
+                let created = cmd_vcs::create_line_with_policy(
+                    &repo, a.mount.as_deref().unwrap_or_default(), line_name, non_empty(a.from), None,
+                    a.no_private, a.read_only, Vec::new(), Vec::new(),
                 )?;
-                if let Some(mounts) = a.mount {
-                    let head = line.layer_heads.get("main").map(String::as_str).unwrap_or("");
-                    let cfg = layr_core::RepoConfig::load(std::path::Path::new(&line.path)).unwrap_or_default();
-                    for cname in mounts {
-                        if cname == "all" {
-                            for decl in cfg.caches.values() {
-                                let _ = CacheManager::materialize_into_line(&repo, &line.name, decl, head);
-                            }
-                        } else if let Some(decl) = cfg.caches.get(&cname) {
-                            let _ = CacheManager::materialize_into_line(&repo, &line.name, decl, head);
-                        }
-                    }
-                }
-                Ok(serde_json::to_string(&json!({
+                let line = created.line;
+                let mut summary = json!({
                     "name": line.name, "path": line.path, "mount_kind": line.mount_kind, "layer_heads": line.layer_heads,
-                }))?)
+                });
+                if !created.caches.is_empty() { summary["caches"] = json!(created.caches); }
+                Ok(serde_json::to_string(&summary)?)
             }
             "layr_snap" => {
                 require_explicit_cwd_in_line(cwd_override, &req_ctx)?;
@@ -488,7 +479,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, args: &Value) -> InProcessDispa
                 if let Some(artifact) = non_empty(a.artifact) {
                     let line_rec = repo.get_line(&line)?.ok_or_else(|| anyhow!("line '{line}' not found"))?;
                     let head = line_rec.layer_heads.get("main").ok_or_else(|| anyhow!("line '{line}' has no commits"))?;
-                    let cfg = layr_core::RepoConfig::load(std::path::Path::new(&line_rec.path)).unwrap_or_default();
+                    let cfg = repo.load_effective_config(Some(std::path::Path::new(&line_rec.path)))?;
                     let decl = cfg.caches.get(&artifact).ok_or_else(|| anyhow!("cache '{artifact}' not declared in layr.toml"))?;
                     let dir = PathBuf::from(&line_rec.path).join(&decl.path);
                     let entry = CacheManager::save_cache(&repo, head, &artifact, &dir, &decl.adapter, &PlatformKey::for_adapter(&decl.adapter))?;
@@ -601,7 +592,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, args: &Value) -> InProcessDispa
                     return Ok(serde_json::to_string(&rep)?);
                 }
                 let repo = req_ctx.open_repo()?;
-                let res = layr_run::run_workspace(&repo, layr_run::RunSpec {
+                let res = layr_run::run_with_host(&repo, layr_run::RunSpec {
                     rev: "@".to_string(),
                     line_context: Some(req_ctx.active_line()),
                     check_name: non_empty(a.check),
@@ -610,11 +601,8 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, args: &Value) -> InProcessDispa
                     sandbox: layr_run::SandboxPolicy { enabled: a.sandbox, ..Default::default() },
                     lease: lease_mode,
                     ..Default::default()
-                })?;
-                Ok(serde_json::to_string(&cmd_surface::build_run_digest(
-                    &repo, Some(res.commit_oid), res.exit_code, res.duration_ms,
-                    res.skipped_unchanged, res.reused_from_commit, &res.stdout, &res.stderr,
-                ))?)
+                }, crate::cmd_collab::run_host(&repo), None)?;
+                Ok(serde_json::to_string(&cmd_surface::build_run_digest(&repo, &res))?)
             }
             "layr_land" => {
                 require_explicit_cwd_in_line(cwd_override, &req_ctx)?;

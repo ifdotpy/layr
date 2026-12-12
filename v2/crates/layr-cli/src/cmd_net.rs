@@ -864,8 +864,7 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
             })?;
             repo.refresh_line_git(&line_name)?;
         } else if !updates.is_empty() {
-            let st = repo.status(&line_name)?;
-            if st.changes_by_layer.values().all(|v| v.is_empty()) {
+            if repo.workspace_changes(&line_name)?.values().all(Vec::is_empty) {
                 let old_heads = line.layer_heads.clone();
                 for (lname, oid) in updates { line.layer_heads.insert(lname, oid); }
                 repo.sync_line_workspace_from_trees(&line, &old_heads)?;

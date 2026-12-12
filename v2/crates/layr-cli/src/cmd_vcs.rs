@@ -1,18 +1,18 @@
 use crate::context::CliCtx;
 use crate::host_vfs::{
     host_health, host_try_checkpoint, host_try_fork, host_try_fsmonitor, host_try_mount_line,
-    host_try_overlaps, host_try_rollback, host_try_switch_base, host_try_unmount_line,
+    host_try_rollback, host_try_switch_base, host_try_unmount_line,
     host_try_who_else, preflight_fskit_manifest_writable, remove_macos_fskit_manifest_line,
     ForkLineRequest, MountLineRequest,
 };
 use anyhow::{anyhow, bail, Result};
 use layr_core::git_remotes::{origin_setting_ok, GIT_ORIGIN_KEY};
 use layr_core::{
-    now_unix, short_oid, unified_diff, CommitOptions, FileChangeKind, Repo, RepoConfig,
+    now_unix, short_oid, unified_diff, CommitOptions, FileChangeKind, Repo,
 };
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -68,156 +68,45 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
 pub fn query_status(ctx: &CliCtx) -> Result<(String, layr_api::StatusReport)> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
-    let mut st = repo.status(&line)?;
-    // Merge live O(dirty) overlaps from running LayrFS host if available
-    if let Some(live_overlaps) = host_try_overlaps(&ctx.home, &repo.project, &line) {
-        for (p, siblings) in live_overlaps {
-            let entry = st.overlaps.entry(p).or_default();
-            for s in siblings { if !entry.contains(&s) { entry.push(s); } }
+    let mut st = repo.status_with_live(&line, |name| {
+        let fm = host_try_fsmonitor(&ctx.home, &repo.project, name, "0")?;
+        Some(fm.dirty_paths.unwrap_or(fm.paths).into_iter().collect())
+    })?;
+
+    if let Some(lr) = repo.get_line(&line)? {
+        let dir = repo.project_dir.join("checkpoints").join(lr.storage_key());
+        st.latest_checkpoint = load_cli_checkpoints(&dir).pop()
+            .map(|c| layr_api::CheckpointBrief { epoch: c.epoch, label: c.label })
+            .or_else(|| (lr.mount_kind == "fuse" && lr.active_epoch > 0)
+                .then_some(layr_api::CheckpointBrief { epoch: lr.active_epoch as u32, label: None }));
+    }
+    if let Some(head) = st.layer_heads.get("main") {
+        // Keep the most recent result. A failure at the same timestamp wins.
+        let mut latest = BTreeMap::new();
+        for att in layr_collab::list_attachments(&repo, Some("commit"), Some(head), Some(layr_collab::AttachmentKind::Check))? {
+            let p = att.payload;
+            let name = p["check"].as_str().or_else(|| p["name"].as_str()).unwrap_or("unknown");
+            let code = p["exit_code"].as_i64().or_else(|| p["status"].as_str().map(|s| {
+                i64::from(!s.eq_ignore_ascii_case("pass") && !s.eq_ignore_ascii_case("ok"))
+            }));
+            let rank = (att.created_at, code != Some(0));
+            let entry = latest.entry(name.to_owned()).or_insert((rank, code));
+            if rank > entry.0 { *entry = (rank, code); }
         }
+        st.checks_at_head = latest.into_iter().map(|(name, (_, exit_code))| layr_api::CheckBrief { name, exit_code }).collect();
     }
 
-    // Enrich with fast handoff fields so agents orient in 1 call.
-    // 1. Latest 1ms checkpoint on this line (independent of HEAD; supports FUSE & native).
-    let line_rec = repo.get_line(&line).ok().flatten();
-    let ckpt_root = repo.line_checkpoints_dir(&line);
-    let native_ckpt = load_cli_checkpoints(&ckpt_root).into_iter().last();
-    if let Some(last) = native_ckpt {
-        st.latest_checkpoint = Some(layr_api::CheckpointBrief { epoch: last.epoch, label: last.label });
-    } else if let Some(ref lr) = line_rec && lr.mount_kind == "fuse" && lr.active_epoch > 0 {
-        st.latest_checkpoint = Some(layr_api::CheckpointBrief { epoch: lr.active_epoch as u32, label: None });
-    }
-
-    if let Some(head_oid) = st.layer_heads.get("main").cloned() {
-        // 2. DAG-accurate divergence vs main (uses fast single-conn merge_base + ancestor check).
-        if line != "main" {
-            if let Ok(Some(main_ref)) = repo.get_ref("main", "refs/heads/main") {
-                let main_oid = main_ref.target_oid;
-                if head_oid == main_oid {
-                    st.unlanded_paths.clear();
-                } else if let Ok(Some(mb)) = repo.merge_base(&main_oid, &head_oid) {
-                    if mb == head_oid {
-                        // Already merged/fast-forwarded into main (including merge-parent landings).
-                        st.unlanded_paths.clear();
-                    }
-                    // Count ahead commits along first-parent from head to merge-base.
-                    let mut ahead_count = 0usize;
-                    let mut cur = head_oid.clone();
-                    let mut seen_a = std::collections::HashSet::new();
-                    while cur != mb && seen_a.insert(cur.clone()) {
-                        let Some(c) = repo.get_commit(&cur)? else { break };
-                        ahead_count += 1;
-                        if st.ahead_commits.len() < 3 {
-                            let subj = c.message.lines().next().unwrap_or("").trim().to_string();
-                            st.ahead_commits.push(layr_api::CompactCommit {
-                                oid: short_oid(&cur),
-                                subject: subj,
-                            });
-                        }
-                        let Some(p) = c.parents.first().cloned() else { break };
-                        cur = p;
-                    }
-                    st.base_ahead = ahead_count;
-                    // Count behind commits along first-parent from main to merge-base (capped at 1000).
-                    let mut behind_count = 0usize;
-                    let mut mcur = main_oid;
-                    let mut seen_b = std::collections::HashSet::new();
-                    while mcur != mb && behind_count < 1000 && seen_b.insert(mcur.clone()) {
-                        let Some(c) = repo.get_commit(&mcur)? else { break };
-                        behind_count += 1;
-                        let Some(p) = c.parents.first().cloned() else { break };
-                        mcur = p;
-                    }
-                    st.base_behind = behind_count;
-                }
-            }
-        }
-
-        // 3. Authoritative latest check results directly on this line's HEAD commit
-        //    (matches protected-ref tie-breaking: on equal created_at, failure overrides pass).
-        if let Ok(atts) = layr_collab::list_attachments(
-            &repo,
-            Some("commit"),
-            Some(&head_oid),
-            Some(layr_collab::AttachmentKind::Check),
-        ) {
-            let mut by_name: BTreeMap<String, (i64, Option<i64>)> = BTreeMap::new();
-            for att in atts {
-                let name = att
-                    .payload
-                    .get("check")
-                    .or_else(|| att.payload.get("name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-                let exit_code = att
-                    .payload
-                    .get("exit_code")
-                    .and_then(|v| v.as_i64())
-                    .or_else(|| {
-                        att.payload.get("status").and_then(|v| v.as_str()).map(|s| {
-                            if s.eq_ignore_ascii_case("pass") || s.eq_ignore_ascii_case("ok") {
-                                0
-                            } else {
-                                1
-                            }
-                        })
-                    });
-                let replace = match by_name.get(&name) {
-                    None => true,
-                    Some((prev_ts, prev_code)) => {
-                        att.created_at > *prev_ts
-                            || (att.created_at == *prev_ts && *prev_code == Some(0) && exit_code != Some(0))
-                    }
-                };
-                if replace {
-                    by_name.insert(name, (att.created_at, exit_code));
-                }
-            }
-            for (name, (_ts, exit_code)) in by_name {
-                st.checks_at_head.push(layr_api::CheckBrief { name, exit_code });
-            }
-        }
-    }
-
-    // 4. Compute 0-2 exact next-action hints from state.
-    let head_flagged_conflicted = st
-        .layer_heads
-        .get("main")
-        .and_then(|oid| repo.get_commit(oid).ok().flatten())
-        .is_some_and(|c| c.has_conflicts);
-    let has_conflicts = head_flagged_conflicted
-        || st
-            .changes_by_layer
-            .values()
-            .flatten()
-            .any(|f| f.kind == FileChangeKind::Conflicted);
-    let dirty_layers: Vec<&String> = st
-        .changes_by_layer
-        .iter()
-        .filter(|(_, items)| !items.is_empty())
-        .map(|(layer, _)| layer)
-        .collect();
-    if has_conflicts {
+    let mut dirty = st.changes_by_layer.iter().filter(|(_, files)| !files.is_empty()).map(|(layer, _)| layer);
+    let layers = (dirty.next(), dirty.next());
+    if st.head_has_conflicts || st.changes_by_layer.values().flatten().any(|f| f.kind == FileChangeKind::Conflicted) {
         st.next.push("resolve conflicts, then `layr snap --amend`".into());
-    } else if dirty_layers.len() > 1 {
-        for layer in dirty_layers.into_iter().take(2) {
-            st.next.push(format!("layr snap --layer {layer} \"<message>\""));
-        }
-    } else if dirty_layers.len() == 1 {
-        st.next.push("layr snap \"<message>\"".into());
-        if st.base_behind > 0 {
-            st.next.push("layr git rebase main".into());
-        }
-    } else if line != "main" && st.base_ahead > 0 {
-        if st.base_behind > 0 {
-            st.next.push("layr git rebase main".into());
-        }
-        st.next.push("layr land".into());
-    } else if line != "main" && st.base_behind > 0 {
-        st.next.push("layr git rebase main".into());
+    } else if let (Some(a), Some(b)) = layers {
+        for layer in [a, b] { st.next.push(format!("layr snap --layer {layer} \"<message>\"")); }
+    } else {
+        if layers.0.is_some() { st.next.push("layr snap \"<message>\"".into()); }
+        if st.base_behind > 0 { st.next.push("layr git rebase main".into()); }
+        if layers.0.is_none() && line != "main" && st.base_ahead > 0 { st.next.push("layr land".into()); }
     }
-
     Ok((repo.project, st))
 }
 
@@ -347,18 +236,8 @@ pub fn cmd_status(ctx: &CliCtx, paths: Vec<String>) -> Result<()> {
         );
     }
     let total_changes: usize = st.changes_by_layer.values().map(|v| v.len()).sum();
-    let head_flagged_conflicted = ctx
-        .open_repo()
-        .ok()
-        .and_then(|repo| {
-            st.layer_heads
-                .get("main")
-                .and_then(|oid| repo.get_commit(oid).ok().flatten())
-                .map(|c| c.has_conflicts)
-        })
-        .unwrap_or(false);
     if total_changes == 0 {
-        if head_flagged_conflicted {
+        if st.head_has_conflicts {
             println!("HEAD has unresolved conflicts (e.g. file/directory conflict) — resolve and run `layr snap`.");
         } else {
             println!("Working copy clean.");
@@ -377,10 +256,16 @@ pub fn cmd_status(ctx: &CliCtx, paths: Vec<String>) -> Result<()> {
         }
     }
     if !st.overlaps.is_empty() {
-        println!("\nOverlap radar (live edits in sibling lines):");
+        println!("\nOverlap radar:");
         for (path, siblings) in &st.overlaps {
-            println!("  ~ {path}  also dirty in: {}", siblings.join(", "));
+            let saved = st.unlanded_overlaps.get(path).map(Vec::as_slice).unwrap_or_default();
+            let dirty: Vec<_> = siblings.iter().filter(|s| !saved.contains(s)).map(String::as_str).collect();
+            if !dirty.is_empty() { println!("  ~ {path}  also dirty in: {}", dirty.join(", ")); }
+            if !saved.is_empty() { println!("  ~ {path}  unlanded in: {}", saved.join(", ")); }
         }
+    }
+    if !st.uncovered_lines.is_empty() {
+        println!("No live coverage: {}", st.uncovered_lines.join(", "));
     }
     if !st.next.is_empty() {
         println!("Next:    {}", st.next.join("  |  "));
@@ -949,9 +834,7 @@ pub fn cmd_show(ctx: &CliCtx, rev: String, layer: Option<String>) -> Result<()> 
         if ctx.json {
             ctx.emit_json(&file.into_dto())?;
         } else {
-            let stdout = io::stdout();
-            let mut lock = stdout.lock();
-            lock.write_all(&file.bytes)?;
+            crate::output(|out| out.write_all(&file.bytes));
         }
         return Ok(());
     }
@@ -1757,19 +1640,32 @@ fn ensure_project_subdir_safe(repo: &Repo, sub: &str) -> Result<PathBuf> {
     repo.validated_project_subdir(sub).ok_or_else(|| anyhow!("refusing to use unsafe or symlinked project subdir '{sub}'"))
 }
 
-fn insert_fuse_line_or_unmount(home: &Path, repo: &Repo, line: &layr_core::LineRecord, owned: &mut OwnedDirsGuard) -> Result<()> {
-    if let Err(e) = repo.register_fuse_line(line) {
-        if !host_try_unmount_line(home, &repo.project, &line.name).unwrap_or(false) {
-            // Never remove_dir_all a still-mounted FUSE mountpoint.
-            owned.0.retain(|p| p != Path::new(&line.path));
-        }
-        return Err(e);
-    }
-    Ok(())
+#[derive(serde::Serialize)]
+pub(crate) struct CreatedLine {
+    #[serde(flatten)]
+    pub line: layr_core::LineRecord,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub caches: crate::cmd_collab::CacheOutcomes,
 }
 
+impl CreatedLine {
+    fn emit(mut self, ctx: &CliCtx, repo: &Repo, verb: &str) -> Result<()> {
+        if ctx.json {
+            if let Some(head) = self.line.layer_heads.get("main") {
+                self.line.unlanded_paths = repo.unlanded_paths_against_ref("refs/heads/main", head);
+            }
+            return ctx.emit_json(&self);
+        }
+        let kind = if self.line.mount_kind == "fuse" { "live FUSE3 " } else { "" };
+        println!("{verb} {kind}line '{}' at {}", self.line.name, self.line.path);
+        crate::cmd_collab::print_caches(&self.caches);
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_line_with_policy(
-    ctx: &CliCtx,
+    repo: &Repo, mounts: &[String],
     name: String,
     from: Option<String>,
     attach_path: Option<PathBuf>,
@@ -1777,9 +1673,8 @@ pub(crate) fn create_line_with_policy(
     read_only: bool,
     allow_write: Vec<String>,
     deny_write: Vec<String>,
-) -> Result<layr_core::LineRecord> {
+) -> Result<CreatedLine> {
     layr_core::Repo::validate_line_name(&name)?;
-    let repo = ctx.open_repo()?;
     let has_write_policy = read_only || !allow_write.is_empty() || !deny_write.is_empty();
     let write_policy = layr_vfs_core::WritePolicy {
         read_only,
@@ -1787,104 +1682,43 @@ pub(crate) fn create_line_with_policy(
         deny_write,
     };
 
-    // Fast zero-copy LayrFS path when `layr2 host` is live with Linux FUSE3!
-    let live_fuse = attach_path.is_none()
-        && host_health(&ctx.home)
-            .map(|h| h.vfs_backend.starts_with("linux-fuse3"))
-            .unwrap_or(false);
-
-    if has_write_policy && !live_fuse {
-        bail!("write policy (--read-only / --allow-write / --deny-write) requires a live LayrFS host (`layr host start`)");
+    if attach_path.is_none() && host_health(&repo.home).is_some_and(|h| h.vfs_backend.starts_with("linux-fuse3")) {
+        let heads = repo.initial_line_heads(&name, from.as_deref(), !no_private)?;
+        return create_fuse_line(repo, name, heads, None, mounts, write_policy);
     }
-
-    if live_fuse {
-        let _ws_lock = repo.lock_line_workspace(&name)?;
-        if repo.get_line(&name)?.is_some() {
-            bail!("line '{name}' already exists");
-        }
-        let main_head = if let Some(ref rev) = from {
-            Some(repo.resolve_single_rev(None, layr_core::MAIN_LAYER, rev)?.ok_or_else(|| anyhow!("cannot resolve revision '{rev}'"))?)
-        } else {
-            repo.get_ref(layr_core::MAIN_LAYER, "refs/heads/main")?.map(|r| r.target_oid)
-        };
-        if repo.get_line(layr_core::MAIN_LAYER)?.is_some_and(|m| m.mount_kind == "lazy")
-            || main_head.as_ref().is_some_and(|o| layr_objects::GitOid::from_hex(o).ok().is_some_and(|go| !repo.pool.has_git(&go)))
-        {
-            bail!("cannot create live FUSE line '{name}' from lazy (unmaterialized) clone; run `layr pull` to hydrate first");
-        }
-        let layer_heads = repo.resolve_initial_layer_heads(main_head.clone(), !no_private)?;
-        let sid = Repo::new_line_storage_id();
-        let mount_point = ensure_project_subdir_safe(&repo, "lines")?.join(&name);
-        let state_dir = ensure_project_subdir_safe(&repo, "vfs-state")?.join(&sid);
-        let native_git = ensure_project_subdir_safe(&repo, "git")?.join(format!("{sid}.git"));
-        let mut owned = OwnedDirsGuard::new();
-        owned.create_fresh(&mount_point)?;
-        owned.create_fresh(&state_dir)?;
-        owned.create_fresh(&native_git)?;
-        repo.sync_workspace_git(&native_git, &native_git, layr_core::MAIN_LAYER, main_head.as_deref())?;
-        let mut managed_links = BTreeMap::new();
-        managed_links.insert(".git".to_string(), native_git.to_string_lossy().to_string());
-        let warm_fuse = layr_cache::prepare_fuse_warm_caches(&repo, &name, &mount_point, main_head.as_deref(), now_unix().saturating_sub(3))?;
-        managed_links.extend(warm_fuse.managed_links);
-        let unlanded = layer_heads.get(layr_core::MAIN_LAYER).map(|h| repo.unlanded_paths_against_ref("refs/heads/main", h)).unwrap_or_default();
-        let line = layr_core::LineRecord {
-            name: name.clone(), path: mount_point.to_string_lossy().to_string(), mount_kind: "fuse".to_string(),
-            layer_heads: layer_heads.clone(), active_epoch: 0, attached_ref: None,
-            change_id: layr_core::new_change_id(), dirty_paths: Vec::new(), unlanded_paths: unlanded,
-            storage_id: Some(sid), is_attached: false, created_at: now_unix(),
-        };
-        // Mount BEFORE inserting into SQLite; fail closed if host became unavailable!
-        if !host_try_mount_line(&ctx.home, &MountLineRequest {
-            project: repo.project.clone(), line_name: name.clone(), mount_point: line.path.clone(),
-            state_dir: state_dir.to_string_lossy().to_string(), baseline_mtime: warm_fuse.baseline_mtime,
-            managed_links, layer_heads, use_uring: true, write_policy: write_policy.clone(),
-        })? {
-            bail!("layr host unavailable; cannot mount live FUSE line '{name}'");
-        }
-        insert_fuse_line_or_unmount(&ctx.home, &repo, &line, &mut owned)?;
-        owned.disarm();
-        if !warm_fuse.fail_closed && !warm_fuse.bump_paths.is_empty() {
-            let bump_ts = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now_unix().max(warm_fuse.baseline_mtime + 3) as u64);
-            for rel in &warm_fuse.bump_paths {
-                if let Ok(f) = fs::OpenOptions::new().write(true).open(mount_point.join(rel)) { let _ = f.set_modified(bump_ts); }
-            }
-        }
-        return Ok(line);
+    if has_write_policy {
+        bail!("write policy (--read-only / --allow-write / --deny-write) requires a live LayrFS host (layr host start)");
     }
-    let line = repo.line_new_with_options(&name, from.as_deref(), attach_path.as_deref(), !no_private)?;
-    let rcfg = RepoConfig::load(Path::new(&line.path)).unwrap_or_default();
-    if let Some(head_oid) = line.layer_heads.get(layr_core::MAIN_LAYER) {
-        for decl in rcfg.caches.values() { let _ = layr_cache::CacheManager::materialize_into_line(&repo, &name, decl, head_oid); }
-    }
+    let (line, mut caches) = repo.create_native_line(&name, from.as_deref(), attach_path.as_deref(), !no_private, None,
+        |line| crate::cmd_collab::warm_line(repo, line, mounts, None))?;
+    crate::cmd_collab::report_missing(&mut caches, mounts);
     if cfg!(target_os = "macos") {
         let state_dir = repo.project_dir.join("vfs-state").join(line.storage_key());
-        let _ = crate::host_vfs::write_macos_fskit_manifest(&ctx.home, &MountLineRequest {
+        let _ = crate::host_vfs::write_macos_fskit_manifest(&repo.home, &MountLineRequest {
             project: repo.project.clone(), line_name: name.clone(), mount_point: line.path.clone(),
             state_dir: state_dir.to_string_lossy().to_string(), baseline_mtime: now_unix(),
             managed_links: BTreeMap::new(), layer_heads: line.layer_heads.clone(), use_uring: false, write_policy,
         });
     }
-    Ok(line)
+    Ok(CreatedLine { line, caches })
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_line_new(
     ctx: &CliCtx, name: String, from: Option<String>, attach_path: Option<PathBuf>,
-    no_private: bool, read_only: bool, allow_write: Vec<String>, deny_write: Vec<String>,
+    no_private: bool, read_only: bool, allow_write: Vec<String>, deny_write: Vec<String>, mounts: &[String],
 ) -> Result<()> {
-    let line = create_line_with_policy(ctx, name, from, attach_path, no_private, read_only, allow_write, deny_write)?;
-    if ctx.json { return ctx.emit_json(&line); }
-    if line.mount_kind == "fuse" { println!("Created live FUSE3 line '{}' at {}", line.name, line.path); }
-    else { println!("Created line '{}' at {}", line.name, line.path); }
-    Ok(())
+    let repo = ctx.open_repo()?;
+    create_line_with_policy(&repo, mounts, name, from, attach_path, no_private, read_only, allow_write, deny_write)?
+        .emit(ctx, &repo, "Created")
 }
 
 pub fn cmd_line_list(ctx: &CliCtx) -> Result<()> {
-    let lines = ctx.open_repo()?.list_lines()?;
-    if ctx.json { return ctx.emit_json(&lines); }
-    for l in lines {
+    let repo = ctx.open_repo()?;
+    if ctx.json { return ctx.emit_json(&repo.line_summaries()?); }
+    for l in repo.list_lines()? {
         let head = l.layer_heads.get(layr_core::MAIN_LAYER).map(|h| short_oid(h)).unwrap_or_else(|| "empty".into());
-        println!("{:<18} {:<10} dirty={:<3} {}", l.name, head, l.dirty_paths.len(), l.path);
+        println!("{:<18} {:<10} last_dirty={:<3} {}", l.name, head, l.dirty_paths.len(), l.path);
     }
     Ok(())
 }
@@ -1943,58 +1777,68 @@ pub fn cmd_line_delete(ctx: &CliCtx, name: String, force: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_line_fork(ctx: &CliCtx, dst: String, from_line: Option<String>) -> Result<()> {
-    layr_core::Repo::validate_line_name(&dst)?;
-    let repo = ctx.open_repo()?;
-    let src = from_line.unwrap_or_else(|| ctx.active_line());
-
-    if let Some(src_line) = repo.get_line(&src)? && src_line.mount_kind == "fuse" {
-        if !host_health(&ctx.home).is_some_and(|h| h.vfs_backend.starts_with("linux-fuse3"))
-            || host_try_fsmonitor(&ctx.home, &repo.project, &src, "0").is_none()
-        {
-            bail!("cannot fork offline FUSE line '{src}'; start `layr host start` and verify it is mounted first");
-        }
-        let _dst_lock = repo.lock_line_workspace(&dst)?;
-        if repo.get_line(&dst)?.is_some() { bail!("line '{dst}' already exists"); }
-        let sid = Repo::new_line_storage_id();
-        let dst_mount = ensure_project_subdir_safe(&repo, "lines")?.join(&dst);
-        let dst_state = ensure_project_subdir_safe(&repo, "vfs-state")?.join(&sid);
-        let dst_git = ensure_project_subdir_safe(&repo, "git")?.join(format!("{sid}.git"));
-        let mut owned = OwnedDirsGuard::new();
-        owned.create_fresh(&dst_mount)?;
-        owned.create_fresh(&dst_state)?;
-        owned.create_fresh(&dst_git)?;
-        repo.sync_workspace_git(&dst_git, &dst_git, layr_core::MAIN_LAYER, src_line.layer_heads.get(layr_core::MAIN_LAYER).map(String::as_str))?;
-        let mut dst_links = BTreeMap::new();
-        dst_links.insert(".git".to_string(), dst_git.to_string_lossy().to_string());
-        let req = ForkLineRequest {
-            project: repo.project.clone(), src_line: src.clone(), dst_line: dst.clone(),
-            dst_mount_point: dst_mount.to_string_lossy().to_string(),
-            dst_state_dir: dst_state.to_string_lossy().to_string(),
-            dst_managed_links: dst_links,
-        };
-        if !host_try_fork(&ctx.home, &req)? {
-            bail!("layr host declined live FUSE fork '{src}' -> '{dst}'");
-        }
-        let forked = layr_core::LineRecord {
-            name: dst.clone(), path: dst_mount.to_string_lossy().to_string(), mount_kind: "fuse".to_string(),
-            layer_heads: src_line.layer_heads, active_epoch: 0, attached_ref: None,
-            change_id: layr_core::new_change_id(), dirty_paths: Vec::new(),
-            unlanded_paths: src_line.unlanded_paths.clone(), storage_id: Some(sid), is_attached: false, created_at: now_unix(),
-        };
-        insert_fuse_line_or_unmount(&ctx.home, &repo, &forked, &mut owned)?;
-        owned.disarm();
-        if ctx.json { ctx.emit_json(&forked)?; } else { println!("Forked live FUSE3 line '{src}' -> '{}' at {}", forked.name, forked.path); }
-        return Ok(());
-    }
-
-    let forked = repo.line_fork(&src, &dst)?;
-    if ctx.json {
-        ctx.emit_json(&forked)?;
+fn create_fuse_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, String>,
+    source: Option<&layr_core::LineRecord>, mounts: &[String], write_policy: layr_vfs_core::WritePolicy,
+) -> Result<CreatedLine> {
+    let _lock = repo.lock_line_workspace(&name)?;
+    if repo.get_line(&name)?.is_some() { bail!("line '{name}' already exists"); }
+    let sid = Repo::new_line_storage_id();
+    let mount = ensure_project_subdir_safe(repo, "lines")?.join(&name);
+    let state = ensure_project_subdir_safe(repo, "vfs-state")?.join(&sid);
+    let git = ensure_project_subdir_safe(repo, "git")?.join(format!("{sid}.git"));
+    let mut owned = OwnedDirsGuard::new();
+    for dir in [&mount, &state, &git] { owned.create_fresh(dir)?; }
+    let line = layr_core::LineRecord {
+        name, path: mount.to_string_lossy().into_owned(), mount_kind: "fuse".into(),
+        layer_heads, active_epoch: 0, attached_ref: None, change_id: layr_core::new_change_id(),
+        dirty_paths: Vec::new(), unlanded_paths: Vec::new(), storage_id: Some(sid), is_attached: false, created_at: now_unix(),
+    };
+    let head = line.layer_heads.get("main").map(String::as_str);
+    repo.sync_workspace_git(&git, &git, "main", head)?;
+    let mut warm = layr_cache::store::prepare_fuse_caches(repo, &line.name, &mount, head, now_unix(), mounts, source)?;
+    let mut managed_links = std::mem::take(&mut warm.managed_links);
+    managed_links.insert(".git".into(), git.to_string_lossy().into_owned());
+    let state_dir = state.to_string_lossy().into_owned();
+    let mounted = if let Some(src) = source {
+        host_try_fork(&repo.home, &ForkLineRequest {
+            project: repo.project.clone(), src_line: src.name.clone(), dst_line: line.name.clone(),
+            dst_mount_point: line.path.clone(), dst_state_dir: state_dir, dst_managed_links: managed_links,
+        })?
     } else {
-        println!("Forked line '{src}' -> '{}' at {}", forked.name, forked.path);
+        host_try_mount_line(&repo.home, &MountLineRequest {
+            project: repo.project.clone(), line_name: line.name.clone(), mount_point: line.path.clone(),
+            state_dir, baseline_mtime: warm.baseline_mtime, managed_links, layer_heads: line.layer_heads.clone(),
+            use_uring: true, write_policy,
+        })?
+    };
+    if !mounted { bail!("host declined live FUSE line '{}'", line.name); }
+    if let Err(e) = warm.finish_mount(repo, &line.name, &mount, head).and_then(|_| repo.register_fuse_line(&line)) {
+        if !host_try_unmount_line(&repo.home, &repo.project, &line.name).unwrap_or(false) { owned.disarm(); }
+        return Err(e);
     }
-    Ok(())
+    owned.disarm();
+    let mut caches = warm.reports.iter().map(|r| (r.cache_name.clone(), crate::cmd_collab::cache_outcome(r))).collect();
+    crate::cmd_collab::report_missing(&mut caches, mounts);
+    Ok(CreatedLine { line, caches })
+}
+
+pub fn cmd_line_fork(ctx: &CliCtx, dst: String, from_line: Option<String>, mounts: &[String]) -> Result<()> {
+    Repo::validate_line_name(&dst)?;
+    let repo = ctx.open_repo()?;
+    let name = from_line.unwrap_or_else(|| ctx.active_line());
+    let src = repo.get_line(&name)?.ok_or_else(|| anyhow!("source line '{name}' not found"))?;
+    let created = if src.mount_kind == "fuse" {
+        if host_try_fsmonitor(&repo.home, &repo.project, &name, "0").is_none() {
+            bail!("cannot fork offline FUSE line '{name}'; start layr host first");
+        }
+        create_fuse_line(&repo, dst, src.layer_heads.clone(), Some(&src), mounts, Default::default())?
+    } else {
+        let (line, mut caches) = repo.create_native_line(&dst, None, None, true, Some(&src),
+            |line| crate::cmd_collab::warm_line(&repo, line, mounts, Some(Path::new(&src.path))))?;
+        crate::cmd_collab::report_missing(&mut caches, mounts);
+        CreatedLine { line, caches }
+    };
+    created.emit(ctx, &repo, "Forked")
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -2102,9 +1946,8 @@ pub(crate) fn execute_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> 
     fs::create_dir_all(&tree_dir)?;
 
     let root = PathBuf::from(&line.path);
-    let st = repo.status_unlocked(&line_name)?;
     let mut deleted_paths = Vec::new();
-    for entry in st.changes_by_layer.values().flatten() {
+    for entry in repo.workspace_changes_unlocked(&line)?.values().flatten() {
         if entry.kind == FileChangeKind::Deleted {
             if root.join(&entry.path).symlink_metadata().is_err() {
                 deleted_paths.push(entry.path.clone());
@@ -2188,8 +2031,7 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, epoch: Option<u32>) -> R
     let cur_f = if target_heads != &line.layer_heads { Some(repo.collect_heads_files(&line.layer_heads)?) } else { None };
     let root = PathBuf::from(&line.path);
     let mut removable: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    let added_paths: Vec<PathBuf> = repo.status_unlocked(&line_name).ok().into_iter()
-        .flat_map(|st| st.changes_by_layer.into_values().flatten())
+    let added_paths: Vec<PathBuf> = repo.workspace_changes_unlocked(&line)?.into_values().flatten()
         .filter(|e| e.kind == FileChangeKind::Added)
         .map(|e| root.join(e.path))
         .collect();
@@ -2472,8 +2314,8 @@ pub fn cmd_watch(ctx: &CliCtx, once: bool, interval_ms: u64) -> Result<()> {
         let lines = repo.list_lines()?;
         let mut by_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for l in &lines {
-            if let Ok(st) = repo.status(&l.name) {
-                for e in st.changes_by_layer.values().flatten() { by_path.entry(e.path.clone()).or_default().push(l.name.clone()); }
+            if let Ok(changes) = repo.workspace_changes(&l.name) {
+                for e in changes.into_values().flatten() { by_path.entry(e.path).or_default().push(l.name.clone()); }
             }
         }
         let overlaps: BTreeMap<String, Vec<String>> = by_path.into_iter().filter(|(_, ls)| ls.len() > 1).collect();
@@ -2483,7 +2325,7 @@ pub fn cmd_watch(ctx: &CliCtx, once: bool, interval_ms: u64) -> Result<()> {
             println!("[watch] {} overlapping path(s):", overlaps.len());
             for (p, ls) in &overlaps { println!("  ! {p}  ({})", ls.join(", ")); }
         }
-        if once { break; }
+        if once || crate::OUTPUT_ERROR.get().is_some() { break; }
         thread::sleep(Duration::from_millis(interval_ms.max(250)));
     }
     Ok(())
@@ -2494,17 +2336,19 @@ pub fn cmd_watch(ctx: &CliCtx, once: bool, interval_ms: u64) -> Result<()> {
 pub fn cmd_fsmonitor(ctx: &CliCtx, _version: u32, token: String) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
-    let mut out = io::stdout().lock();
-    if let Some(live) = host_try_fsmonitor(&ctx.home, &repo.project, &line, &token) {
-        write!(out, "{}\0", live.token)?;
-        for p in live.paths { write!(out, "{p}\0")?; }
-        return Ok(out.flush()?);
-    }
-    let st = repo.status(&line)?;
-    let now_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-    write!(out, "{now_ns}\0")?;
-    for e in st.changes_by_layer.values().flatten() { write!(out, "{}\0", e.path)?; }
-    Ok(out.flush()?)
+    let (token, paths) = if let Some(live) = host_try_fsmonitor(&ctx.home, &repo.project, &line, &token) {
+        (live.token, live.paths)
+    } else {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let changes = repo.workspace_changes(&line)?;
+        (now.as_nanos().to_string(), changes.into_values().flatten().map(|e| e.path).collect())
+    };
+    crate::output(|out| {
+        write!(out, "{token}\0")?;
+        for p in paths { write!(out, "{p}\0")?; }
+        out.flush()
+    });
+    Ok(())
 }
 
 /// Resolve a revset (`@`, `main`, commit prefix, etc.) to its canonical commit OID.

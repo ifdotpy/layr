@@ -274,14 +274,10 @@ fn fast_forward_clean_lines(repo: &Repo) -> Result<()> {
         let is_lazy = line.mount_kind == "lazy";
 
         // Skip lines with uncommitted edits (never overwrite dirty local work!).
-        if !is_lazy && line_path.is_dir() {
-            let Ok(st) = repo.status(&line.name) else {
-                continue;
-            };
-            let is_clean = st.changes_by_layer.values().all(|v| v.is_empty());
-            if !is_clean {
-                continue;
-            }
+        if !is_lazy && line_path.is_dir()
+            && !repo.workspace_changes(&line.name).is_ok_and(|changes| changes.values().all(Vec::is_empty))
+        {
+            continue;
         }
 
         let old_heads = line.layer_heads.clone();

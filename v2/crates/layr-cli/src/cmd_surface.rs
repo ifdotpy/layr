@@ -241,43 +241,13 @@ pub fn cmd_fork(ctx: &CliCtx, opts: ForkOptions) -> Result<()> {
         {
             bail!("--from-line cannot be combined with --from, --attach, --no-private, or write-policy flags");
         }
-        cmd_vcs::cmd_line_fork(ctx, name.clone(), opts.from_line)?;
+        cmd_vcs::cmd_line_fork(ctx, name, opts.from_line, &opts.mount)
     } else {
         cmd_vcs::cmd_line_new(
-            ctx, name.clone(), opts.from, opts.attach, opts.no_private,
-            opts.read_only, opts.allow_write, opts.deny_write,
-        )?;
+            ctx, name, opts.from, opts.attach, opts.no_private,
+            opts.read_only, opts.allow_write, opts.deny_write, &opts.mount,
+        )
     }
-
-    // 4. Optional immediate cache warming (`--mount target,node_modules`)
-    if !opts.mount.is_empty() {
-        let mut line_ctx = ctx.clone();
-        line_ctx.line = Some(name);
-        // When parent `fork` already emitted a single JSON object on stdout, do not append a
-        // second stream of human cache-warm lines to stdout.
-        if !ctx.json {
-            for cache_name in opts.mount {
-                let filter = if cache_name == "all" { None } else { Some(cache_name) };
-                cmd_collab::cmd_cache_warm(&line_ctx, filter)?;
-            }
-        } else {
-            let repo = line_ctx.open_repo()?;
-            let lname = line_ctx.active_line();
-            if let Ok(Some(line)) = repo.get_line(&lname) {
-                if let Some(head_oid) = line.layer_heads.get("main") {
-                    let rcfg = layr_core::RepoConfig::load(std::path::Path::new(&line.path)).unwrap_or_default();
-                    for cache_name in opts.mount {
-                        for (cname, decl) in &rcfg.caches {
-                            if cache_name == "all" || cname == &cache_name {
-                                let _ = layr_cache::CacheManager::materialize_into_line(&repo, &lname, decl, head_oid);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Collect public (`main`-layer) repo-relative paths touched by a line: uncommitted main-layer
@@ -285,39 +255,11 @@ pub fn cmd_fork(ctx: &CliCtx, opts: ForkOptions) -> Result<()> {
 /// Private/encrypted layers are intentionally excluded so plaintext note attachments never leak
 /// private filenames during peer sync.
 pub(crate) fn collect_line_touched_paths(repo: &layr_core::Repo, line_name: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    if let Ok(st) = repo.status(line_name) {
-        if let Some(items) = st.changes_by_layer.get("main") {
-            for e in items {
-                paths.push(e.path.clone());
-            }
-        }
-    }
-    if let Ok(Some(line)) = repo.get_line(line_name) {
-        if let Some(line_head) = line.layer_heads.get("main") {
-            let main_head = repo
-                .get_ref("main", "refs/heads/main")
-                .ok()
-                .flatten()
-                .map(|r| r.target_oid);
-            if let Some(main_oid) = main_head {
-                if main_oid != *line_head {
-                    // Compare against merge-base so advancing `main` never tags unrelated commits
-                    // from other lines on a stale fork.
-                    let compare_base = repo
-                        .merge_base(&main_oid, line_head)
-                        .ok()
-                        .flatten()
-                        .unwrap_or(main_oid);
-                    if compare_base != *line_head {
-                        if let Ok(Some(diff_paths)) = repo.changed_paths_between(&compare_base, line_head) {
-                            paths.extend(diff_paths);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let Ok(mut changes) = repo.workspace_changes(line_name) else { return Vec::new() };
+    let mut paths = repo.get_line(line_name).ok().flatten()
+        .and_then(|line| line.layer_heads.get("main").map(|head| repo.unlanded_paths_against_ref("refs/heads/main", head)))
+        .unwrap_or_default();
+    paths.extend(changes.remove("main").into_iter().flatten().map(|e| e.path));
     paths.sort();
     paths.dedup();
     paths
@@ -725,71 +667,48 @@ pub struct UnifiedRunOptions {
 /// Build a token-compact [`layr_api::RunDigest`] from raw command output, storing the full
 /// combined log in `repo.pool` under `log_ref` so agents can inspect full details on demand
 /// via `layr_show(log_ref=...)` without flooding context windows.
-pub(crate) fn build_run_digest(
-    repo: &layr_core::Repo,
-    commit_oid: Option<String>,
-    exit_code: i32,
-    duration_ms: u64,
-    skipped: bool,
-    reused_from_commit: Option<String>,
-    stdout: &str,
-    stderr: &str,
-) -> layr_api::RunDigest {
-    let mut combined = String::with_capacity(stdout.len() + stderr.len() + 2);
-    combined.push_str(stdout);
-    if !stderr.is_empty() {
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
-        }
-        combined.push_str(stderr);
-    }
-    let log_ref = if combined.is_empty() {
-        None
-    } else {
-        repo.pool.put_blob(combined.as_bytes()).ok().map(|id| id.to_hex())
+pub(crate) fn build_run_digest(repo: &layr_core::Repo, res: &layr_run::RunResult) -> layr_api::RunDigest {
+    let combined = layr_run::combined_log(&res.stdout, &res.stderr);
+    let save_log = || -> Result<String> {
+        let id = repo.pool.put_blob(combined.as_bytes())?.to_hex();
+        repo.db.write(|tx| {
+            tx.execute("INSERT INTO run_logs(commit_oid, object_id) VALUES (?1, ?2)", [&res.commit_oid, &id])?;
+            tx.execute("DELETE FROM run_logs WHERE seq <= (SELECT max(seq) - 32 FROM run_logs)", [])?;
+            Ok(())
+        })?;
+        Ok(id)
     };
-    let cap_line = |s: &str| -> String {
-        if s.chars().count() <= 400 {
-            s.to_string()
-        } else {
-            let head: String = s.chars().take(400).collect();
-            format!("{head}…")
-        }
+    let log_ref = if combined.is_empty() { None } else {
+        save_log().inspect_err(|err| eprintln!("warning: cannot retain run log: {err:#}")).ok()
     };
-    let all_lines: Vec<&str> = combined.lines().collect();
-    let total_lines = all_lines.len();
+    let clip = |s: &str| {
+        let mut chars = s.chars();
+        let mut text: String = chars.by_ref().take(400).collect();
+        if chars.next().is_some() { text.push('…'); }
+        text
+    };
+    let mut tail = std::collections::VecDeque::with_capacity(40);
     let mut signal_lines = Vec::new();
-    for line in &all_lines {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("error")
-            || lower.contains("failed")
-            || lower.contains("panicked")
-            || lower.contains("fatal:")
-            || lower.contains("assertion")
-            || lower.contains("traceback")
-            || lower.starts_with("warning:")
-        {
-            signal_lines.push(cap_line(line));
-            if signal_lines.len() >= 30 {
-                break;
+    let mut total_lines = 0;
+    for line in combined.lines() {
+        total_lines += 1;
+        if tail.len() == 40 {
+            let prev: &str = tail.pop_front().unwrap();
+            if signal_lines.len() < 30 {
+                let lower = prev.to_ascii_lowercase();
+                if lower.starts_with("warning:") || ["error", "failed", "panicked", "fatal:", "assertion", "traceback"]
+                    .iter().any(|key| lower.contains(key))
+                {
+                    signal_lines.push(clip(prev));
+                }
             }
         }
+        tail.push_back(line);
     }
-    let tail_start = total_lines.saturating_sub(40);
-    let tail: Vec<String> = all_lines[tail_start..]
-        .iter()
-        .map(|s| cap_line(s))
-        .collect();
     layr_api::RunDigest {
-        exit_code,
-        duration_ms,
-        commit_oid,
-        skipped,
-        reused_from_commit,
-        log_ref,
-        total_lines,
-        signal_lines,
-        tail,
+        exit_code: res.exit_code, duration_ms: res.duration_ms, commit_oid: Some(res.commit_oid.clone()),
+        skipped: res.skipped_unchanged, reused_from_commit: res.reused_from_commit.clone(),
+        state_id: None, log_ref, total_lines, signal_lines, tail: tail.into_iter().map(clip).collect(),
     }
 }
 
@@ -840,39 +759,7 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
         return Ok(code);
     }
 
-    // 3. Standard ephemeral / check / remote-peer execution
-    let code = cmd_collab::cmd_run(
-        ctx,
-        opts.rev,
-        opts.check.clone(),
-        opts.on_peer,
-        opts.save_caches,
-        opts.keep,
-        opts.sandbox,
-        opts.no_private,
-        opts.no_net,
-        opts.exclusive,
-        opts.slots,
-        opts.no_lease,
-        opts.command.clone(),
-    )?;
-    if code != 0 && opts.freeze_on_fail {
-        let label = opts
-            .check
-            .unwrap_or_else(|| opts.command.join(" "));
-        let _ = cmd_node::cmd_debug_freeze(
-            ctx,
-            opts.socket,
-            None,
-            Some(opts.workspace.clone()),
-            Some(opts.workspace),
-            Some(label),
-            Some(code),
-            Some("auto-frozen via `layr run --freeze-on-fail`".into()),
-            opts.remote,
-        );
-    }
-    Ok(code)
+    cmd_collab::cmd_run(ctx, opts)
 }
 
 /// `layr land` — land changes into a target branch (merge, `--expect` CAS, or speculative queue).

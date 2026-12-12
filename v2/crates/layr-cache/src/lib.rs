@@ -32,7 +32,7 @@ pub use rustc_cache::{
 };
 pub use store::{
     adapter_is_mtime_based, cache_native_dir, diff_commit_changed_paths, ensure_unpacked_tree,
-    prepare_fuse_warm_caches, relocate_warm_native_dir, sync_workspace_source_mtimes,
+    prepare_fuse_warm_caches, relocate_warm_native_dir, restore_selected, sync_workspace_source_mtimes,
     sync_workspace_source_mtimes_from_git, CacheEntryRecord, CacheManager, CacheStats, CleanReport,
     EvictReport, FuseWarmCaches, MaterializeReport, PlatformKey, SourceMtimeSyncReport,
 };
@@ -281,12 +281,11 @@ mod tests {
         assert!(!rep2.warm_hit);
         assert!(rep2.cold_fallback);
         assert!(rep2.diagnostic.as_deref().unwrap().contains("degraded cleanly"));
-        assert!(rep2.native_dir.is_dir());
-        assert_eq!(fs::read_dir(&rep2.native_dir).unwrap().count(), 0);
-        assert_eq!(
-            fs::read_link(PathBuf::from(&agent2.path).join("target")).unwrap(),
-            rep2.native_dir
-        );
+        // agent-2 got a physical copy of main's `target`; a failed restore keeps it.
+        assert!(rep2.preserved);
+        let agent2_target = PathBuf::from(&agent2.path).join("target");
+        assert!(fs::symlink_metadata(&agent2_target).unwrap().is_dir());
+        assert!(agent2_target.join("debug/deps/libapp-0123456789abcdef.rlib").is_file());
 
         // Test clean_line_caches removes native dir and managed symlink
         let clean = CacheManager::clean_line_caches(&repo, "agent-1").unwrap();
@@ -2162,21 +2161,19 @@ cat "$src" >> "$out"
         assert!(repo.project_dir.join("caches/run-active/target/active.o").is_file());
         assert!(repo.project_dir.join("caches/_unpacked/deadbeef/file.o").is_file());
 
-        // Fork reference safety: if `child-fork` was forked from `parent-src` and still holds a
-        // deeply nested (depth > 4, inside a real `target/` dir, undeclared in layr.toml) symlink
-        // into `caches/parent-src/target`, deleting `parent-src` AND running GC must keep
-        // `caches/parent-src` intact until `child-fork` is also deleted.
+        // Old releases could leave shared links in deeply nested directories.
+        // GC must protect such links, even though new forks isolate them.
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
-            let parent = repo.line_new("parent-src", None, None).unwrap();
+            repo.line_new("parent-src", None, None).unwrap();
+            let child = repo.line_fork("parent-src", "child-fork").unwrap();
             let parent_cache = repo.project_dir.join("caches/parent-src/target");
             write_file_all(&parent_cache.join("shared.o"), b"shared-artifact");
-            let deep_dir = Path::new(&parent.path).join("target/a/b/c/d/e");
+            let deep_dir = Path::new(&child.path).join("target/a/b/c/d/e");
             fs::create_dir_all(&deep_dir).unwrap();
             symlink(&parent_cache, deep_dir.join("nested-cache")).unwrap();
 
-            let _child = repo.line_fork("parent-src", "child-fork").unwrap();
             repo.line_delete("parent-src", true).unwrap();
             assert!(
                 parent_cache.join("shared.o").is_file(),
@@ -2362,5 +2359,242 @@ cat "$src" >> "$out"
 
         let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&work);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fork_isolates_nested_managed_links_and_preserves_ordinary_links() {
+        use std::os::unix::fs::symlink;
+        let home = tmp_dir("fork-links");
+        let repo = Repo::init(&home, "app").unwrap();
+        let parent = PathBuf::from(repo.line_new("parent", None, None).unwrap().path);
+        let caches = repo.project_dir.join("caches");
+        let deps = caches.join("parent/node_modules");
+        let build = caches.join("other/build");
+        write_file_all(&parent.join("packages/pkg/code"), b"work");
+        write_file_all(&deps.join("lib/code"), b"dep");
+        write_file_all(&build.join("object"), b"build");
+        symlink(&deps, parent.join("node_modules")).unwrap();
+        symlink(&build, deps.join("cross")).unwrap();
+        symlink(&deps, build.join("cycle")).unwrap();
+        symlink("../packages/pkg", deps.join("pkg")).unwrap();
+        symlink(parent.join("packages/pkg"), deps.join("abs")).unwrap();
+        symlink(deps.join("lib"), deps.join("self")).unwrap();
+        symlink("../../caches/other/build", parent.join("target")).unwrap();
+        symlink("target", parent.join("alias")).unwrap();
+        symlink(&home, parent.join("external")).unwrap();
+        symlink(caches.join("gone/out"), parent.join("gone")).unwrap();
+
+        let a = PathBuf::from(repo.line_fork("parent", "a").unwrap().path);
+        let b = PathBuf::from(repo.line_fork("parent", "b").unwrap().path);
+        assert!(a.join("gone").symlink_metadata().unwrap().is_dir());
+        assert_eq!(fs::read_link(a.join("alias")).unwrap(), Path::new("target"));
+        assert_eq!(fs::read_link(a.join("external")).unwrap(), home);
+        for (rel, original) in [("alias/object", "build"), ("node_modules/abs/code", "work"),
+            ("node_modules/self/code", "dep"), ("node_modules/cross/cycle/lib/code", "dep")]
+        {
+            assert_eq!(fs::read_to_string(b.join(rel)).unwrap(), original);
+            fs::write(a.join(rel), "child").unwrap();
+            assert_eq!(fs::read_to_string(b.join(rel)).unwrap(), original);
+        }
+        assert_eq!(fs::read_to_string(a.join("node_modules/pkg/code")).unwrap(), "child");
+        assert_eq!(fs::read_to_string(parent.join("packages/pkg/code")).unwrap(), "work");
+        assert_eq!(fs::read_to_string(deps.join("lib/code")).unwrap(), "dep");
+        repo.line_delete("parent", true).unwrap();
+        assert_eq!(fs::read_to_string(b.join("node_modules/lib/code")).unwrap(), "dep");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fork_rejects_cache_escapes_without_leaving_a_partial_line() {
+        use std::os::unix::fs::symlink;
+        let home = tmp_dir("fork-escape");
+        let repo = Repo::init(&home, "app").unwrap();
+        let src = PathBuf::from(repo.line_new("src", None, None).unwrap().path);
+        let caches = repo.project_dir.join("caches");
+        fs::create_dir_all(caches.join("src")).unwrap();
+        symlink(&home, caches.join("src/escape")).unwrap();
+        for path in ["src/escape", "src/escape/missing", "_unpacked", ""] {
+            symlink(caches.join(path), src.join("out")).unwrap();
+            assert!(repo.line_fork("src", "bad").is_err());
+            assert!(!repo.project_dir.join("lines/bad").exists());
+            fs::remove_file(src.join("out")).unwrap();
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    fn decl(path: &str, adapter: &str) -> CacheDecl {
+        CacheDecl { path: path.to_string(), adapter: adapter.to_string(), history: 3, limit_gb: 10 }
+    }
+
+    fn no_tmp_leftovers(dir: &Path) -> bool {
+        fs::read_dir(dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".tmp-"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_miss_keeps_isolated_builds_and_replaces_shared_symlink() {
+        let home = tmp_dir("restore-miss");
+        let repo = Repo::init(&home, "app").unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        write_file_all(&main_dir.join("src/lib.rs"), b"pub fn f() {}\n");
+        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0]
+            .oid
+            .clone();
+        let d = decl("target", "cargo");
+
+        // A physical build dir copied into a line survives a miss untouched.
+        let phys = PathBuf::from(repo.line_new("phys", Some(&c1), None).unwrap().path);
+        write_file_all(&phys.join("target/debug/app"), b"BIN");
+        let rep = CacheManager::materialize_into_line(&repo, "phys", &d, &c1).unwrap();
+        assert!(!rep.warm_hit && !rep.cold_fallback && rep.preserved);
+        assert!(!fs::symlink_metadata(phys.join("target")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(phys.join("target/debug/app")).unwrap(), b"BIN");
+
+        // A symlink shared with another line's cache is replaced by this line's own directory.
+        let shared = home.join("shared-target");
+        write_file_all(&shared.join("marker"), b"PARENT");
+        let child = PathBuf::from(repo.line_new("child", Some(&c1), None).unwrap().path);
+        std::os::unix::fs::symlink(&shared, child.join("target")).unwrap();
+        let rep = CacheManager::materialize_into_line(&repo, "child", &d, &c1).unwrap();
+        assert!(!rep.preserved);
+        assert_eq!(fs::read_link(child.join("target")).unwrap(), rep.native_dir);
+        assert_ne!(rep.native_dir, shared);
+        assert_eq!(fs::read(shared.join("marker")).unwrap(), b"PARENT");
+
+        // The line's own non-empty cache is kept on a later miss.
+        write_file_all(&rep.native_dir.join("debug/own"), b"OWN");
+        let rep = CacheManager::materialize_into_line(&repo, "child", &d, &c1).unwrap();
+        assert!(rep.preserved);
+        assert_eq!(fs::read(rep.native_dir.join("debug/own")).unwrap(), b"OWN");
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn restore_failure_keeps_existing_cache_and_cleans_staging() {
+        let home = tmp_dir("restore-fail");
+        let repo = Repo::init(&home, "app").unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        write_file_all(&main_dir.join("src/lib.rs"), b"pub fn f() {}\n");
+        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0]
+            .oid
+            .clone();
+        let d = decl("target", "cargo");
+        repo.line_new("agent", Some(&c1), None).unwrap();
+        let first = CacheManager::materialize_into_line(&repo, "agent", &d, &c1).unwrap();
+        write_file_all(&first.native_dir.join("debug/own"), b"OWN");
+
+        let corrupt = home.join("corrupt");
+        write_file_all(&corrupt.join("debug/.fingerprint/app-deadbeefdeadbeef/lib-app.json"), b"{ NOT JSON");
+        CacheManager::save_cache(&repo, &c1, "target", &corrupt, "cargo", &PlatformKey::for_adapter("cargo"))
+            .unwrap();
+        let rep = CacheManager::materialize_into_line(&repo, "agent", &d, &c1).unwrap();
+        assert!(!rep.warm_hit && rep.cold_fallback && rep.preserved);
+        assert!(rep.diagnostic.as_deref().unwrap().contains("degraded cleanly"));
+        assert_eq!(fs::read(rep.native_dir.join("debug/own")).unwrap(), b"OWN");
+        assert!(no_tmp_leftovers(rep.native_dir.parent().unwrap()));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pnpm_relative_workspace_link_points_at_destination_package() {
+        let home = tmp_dir("pnpm-link");
+        let repo = Repo::init(&home, "web").unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        write_file_all(&main_dir.join("pnpm-lock.yaml"), b"lockfileVersion: '9.0'\n");
+        write_file_all(&main_dir.join("packages/demo/index.js"), b"module.exports = 1;\n");
+        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0]
+            .oid
+            .clone();
+        let nm = main_dir.join("node_modules");
+        write_file_all(&nm.join(".pnpm/lodash@4/node_modules/lodash/index.js"), b"x");
+        std::os::unix::fs::symlink("../packages/demo", nm.join("demo")).unwrap();
+        std::os::unix::fs::symlink(".pnpm/lodash@4/node_modules/lodash", nm.join("lodash")).unwrap();
+        CacheManager::save_cache(&repo, &c1, "node_modules", &nm, "pnpm", &PlatformKey::for_adapter("pnpm"))
+            .unwrap();
+
+        let d = decl("node_modules", "pnpm");
+        let child = PathBuf::from(repo.line_new("child", Some(&c1), None).unwrap().path);
+        let rep = CacheManager::materialize_into_line(&repo, "child", &d, &c1).unwrap();
+        assert!(rep.warm_hit, "{:?}", rep.diagnostic);
+        assert_eq!(fs::read_link(rep.native_dir.join("demo")).unwrap(), child.join("packages/demo"));
+        assert_eq!(
+            fs::read_link(rep.native_dir.join("lodash")).unwrap(),
+            PathBuf::from(".pnpm/lodash@4/node_modules/lodash")
+        );
+        assert_eq!(
+            fs::canonicalize(child.join("node_modules/demo")).unwrap(),
+            fs::canonicalize(child.join("packages/demo")).unwrap()
+        );
+
+        // Without the package in the destination, the miss is explicit and nothing is linked.
+        let bare = PathBuf::from(repo.line_new("bare", Some(&c1), None).unwrap().path);
+        fs::remove_dir_all(bare.join("packages")).unwrap();
+        let rep = CacheManager::materialize_into_line(&repo, "bare", &d, &c1).unwrap();
+        assert!(!rep.warm_hit && rep.cold_fallback);
+        assert!(rep.diagnostic.as_deref().unwrap().contains("broken relative link"));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fork_checks_live_ninja_copies_against_the_source_root() {
+        let home = tmp_dir("fork-ninja");
+        let repo = Repo::init(&home, "app").unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        write_file_all(&main_dir.join("layr.toml"), b"[caches.out]\npath = \"out\"\nadapter = \"ninja\"\n");
+        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0]
+            .oid
+            .clone();
+        let src = repo.line_new("parent", Some(&c1), None).unwrap();
+        let parent = PathBuf::from(&src.path);
+        let native = cache_native_dir(&repo.project_dir, "parent", "out", "out");
+        std::os::unix::fs::symlink(&native, parent.join("out")).unwrap();
+        let none = None::<fn() -> anyhow::Result<MaterializeReport>>;
+        for (i, target) in [format!("{}/out/stamp", parent.display()), "stamp".to_string()].iter().enumerate() {
+            let graph = format!("rule w\n  command = echo CHILD > $out\nbuild {target}: w\n");
+            write_file_all(&native.join("build.ninja"), graph.as_bytes());
+            let child = PathBuf::from(repo.line_fork("parent", &format!("child{i}")).unwrap().path);
+            let rep = CacheManager::adopt_or_restore(&repo, &format!("child{i}"), "out", &decl("out", "ninja"),
+                Some((&child.join("out"), &parent)), &child, none).unwrap().unwrap();
+            let warm = store::prepare_fuse_caches(&repo, &format!("fuse{i}"), &home.join(format!("mnt{i}")),
+                Some(&c1), 0, &[], Some(&src)).unwrap();
+            for rep in [&rep, &warm.reports[0]] {
+                assert_eq!(rep.preserved, i == 1, "{:?}", rep.diagnostic);
+                let attached = if rep.line_name.starts_with("child") { rep.symlink_path.clone() } else { rep.native_dir.clone() };
+                assert_eq!(fs::read_to_string(attached.join("build.ninja")).is_ok_and(|g| g == graph), i == 1);
+            }
+            assert!(warm.reports[0].diagnostic.as_deref().is_none_or(|d| d.contains("foreign absolute path")));
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn fuse_prepare_uses_shared_restore_engine() {
+        let home = tmp_dir("fuse-prepare");
+        let repo = Repo::init(&home, "app").unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        write_file_all(&main_dir.join("layr.toml"), b"[caches.build]\npath = \"out\"\nadapter = \"none\"\n");
+        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0]
+            .oid
+            .clone();
+        let out = home.join("out-src");
+        write_file_all(&out.join("bin/app"), b"APP");
+        CacheManager::save_cache(&repo, &c1, "build", &out, "none", &PlatformKey::for_adapter("none")).unwrap();
+
+        let mount = home.join("mnt");
+        let warm = prepare_fuse_warm_caches(&repo, "run-1", &mount, Some(&c1), 0).unwrap();
+        let rep = &warm.reports[0];
+        assert!(rep.warm_hit && rep.exact_hit, "{:?}", rep.diagnostic);
+        assert_eq!(warm.managed_links["out"], rep.native_dir.to_string_lossy());
+        assert_eq!(fs::read(rep.native_dir.join("bin/app")).unwrap(), b"APP");
+        assert!(fs::symlink_metadata(mount.join("out")).is_err(), "FUSE prepare must not link into the mount");
+
+        let _ = fs::remove_dir_all(&home);
     }
 }

@@ -74,8 +74,15 @@ pub struct StatusReport {
     pub line: String,
     pub layer_heads: BTreeMap<String, String>,
     pub changes_by_layer: BTreeMap<String, Vec<FileStatus>>,
-    /// Other local lines currently modifying the same file paths (`O(dirty)` overlap radar).
+    /// Local lines touching each dirty path. Includes work committed ahead of main.
     pub overlaps: BTreeMap<String, Vec<String>>,
+    /// Subset of overlaps with only committed changes, without confirmed working edits.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unlanded_overlaps: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncovered_lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub head_has_conflicts: bool,
     /// Public paths committed on this line ahead of `main` (not yet landed).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unlanded_paths: Vec<String>,
@@ -342,6 +349,8 @@ pub struct RunDigest {
     pub reused_from_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_id: Option<String>,
     pub total_lines: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signal_lines: Vec<String>,
@@ -362,6 +371,9 @@ mod tests {
             layer_heads: heads,
             changes_by_layer: BTreeMap::new(),
             overlaps: BTreeMap::new(),
+            unlanded_overlaps: BTreeMap::new(),
+            uncovered_lines: Vec::new(),
+            head_has_conflicts: false,
             unlanded_paths: Vec::new(),
             base_ahead: 0,
             ahead_commits: Vec::new(),

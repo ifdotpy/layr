@@ -905,13 +905,6 @@ pub fn host_try_switch_base(
     }
 }
 
-pub fn host_try_overlaps(home: &Path, project: &str, line_name: &str) -> Option<BTreeMap<String, Vec<String>>> {
-    let (ep, el) = (percent_encode(project), percent_encode(line_name));
-    fskit_try_json::<(), OverlapsResponse>(home, project, "GET", &format!("/_host/overlaps?line={el}"), None)
-        .or_else(|| host_get_json(home, &format!("/_host/overlaps?project={ep}&line={el}")))
-        .map(|o| o.overlaps)
-}
-
 /// Query a running LayrFS host for live pre-edit overlap on `rel_path`.
 /// Returns a map of `mounted_line_name -> is_dirty_on_rel_path` for lines covered by the host.
 pub fn host_try_who_else(home: &Path, project: &str, rel_path: &str) -> Option<std::collections::HashMap<String, bool>> {

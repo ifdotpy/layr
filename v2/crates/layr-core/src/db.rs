@@ -85,6 +85,15 @@ CREATE TABLE IF NOT EXISTS cache_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_cache_lru ON cache_entries(last_used_at);
 
+CREATE INDEX IF NOT EXISTS idx_cache_platform ON cache_entries(cache_name, os, arch, toolchain);
+
+-- Local log handles are never included in a peer metadata snapshot.
+CREATE TABLE IF NOT EXISTS run_logs (
+    seq INTEGER PRIMARY KEY,
+    commit_oid TEXT NOT NULL,
+    object_id TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS action_cache (
     key TEXT PRIMARY KEY,
     object_id TEXT NOT NULL,
@@ -176,7 +185,7 @@ CREATE TABLE IF NOT EXISTS stat_cache (
 );
 "#;
 
-const CURRENT_SCHEMA_VERSION: i32 = 16;
+const CURRENT_SCHEMA_VERSION: i32 = 17;
 
 impl ProjectDb {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {

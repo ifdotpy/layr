@@ -153,16 +153,7 @@ pub fn build_erofs_tree_to_pool(
     origin_root: Option<String>,
     pool: &ObjectPool,
 ) -> Result<ErofsBuildReport> {
-    build_erofs_tree_to_pool_filtered(
-        dir,
-        baseline_mtime,
-        default_uid,
-        default_gid,
-        chunk_size,
-        origin_root,
-        None,
-        pool,
-    )
+    build_erofs_tree_to_pool_filtered(dir, baseline_mtime, default_uid, default_gid, chunk_size, origin_root, None, pool)
 }
 
 /// Same as [`build_erofs_tree_to_pool`], with an optional `skip_files_at_or_before_mtime` cutoff
@@ -179,6 +170,18 @@ pub fn build_erofs_tree_to_pool_filtered(
     origin_root: Option<String>,
     skip_files_at_or_before_mtime: Option<i64>,
     pool: &ObjectPool,
+) -> Result<ErofsBuildReport> {
+    build_mapped_tree(dir, baseline_mtime, default_uid, default_gid, chunk_size, origin_root,
+        skip_files_at_or_before_mtime, &BTreeMap::new(), pool)
+}
+
+/// A failed run has private, ephemeral mounts. Include their outputs in the same image
+/// without mutating the workspace or dereferencing arbitrary user symlinks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_mapped_tree(
+    dir: &Path, baseline_mtime: i64, default_uid: u16, default_gid: u16, chunk_size: usize,
+    origin_root: Option<String>, skip_files_at_or_before_mtime: Option<i64>,
+    managed: &BTreeMap<PathBuf, (PathBuf, i64)>, pool: &ObjectPool,
 ) -> Result<ErofsBuildReport> {
     if !dir.is_dir() {
         bail!("EROFS source directory does not exist: {}", dir.display());
@@ -215,7 +218,7 @@ pub fn build_erofs_tree_to_pool_filtered(
         0,
         default_uid as u32,
         default_gid as u32,
-        skip_files_at_or_before_mtime,
+        skip_files_at_or_before_mtime, managed,
         &mut nodes,
         &mut file_count,
         &mut dir_count,
@@ -584,6 +587,7 @@ fn walk_dir_recursive(
     default_uid: u32,
     default_gid: u32,
     skip_files_at_or_before_mtime: Option<i64>,
+    managed: &BTreeMap<PathBuf, (PathBuf, i64)>,
     nodes: &mut Vec<FsNode>,
     file_count: &mut u64,
     dir_count: &mut u64,
@@ -599,7 +603,15 @@ fn walk_dir_recursive(
     let mut child_indices = Vec::with_capacity(raw_entries.len());
     let mut subdir_count = 0u32;
 
-    for (name, path) in raw_entries {
+    for (name, mut path) in raw_entries {
+        let mut cutoff = skip_files_at_or_before_mtime;
+        if let Some((target, since)) = managed.get(&path)
+            && fs::read_link(&path).as_ref().ok() == Some(target)
+        {
+            if fs::canonicalize(target).as_ref().ok() != Some(target) { continue; }
+            path.clone_from(target);
+            cutoff = Some(*since);
+        }
         let meta = match fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(_) => continue,
@@ -657,7 +669,7 @@ fn walk_dir_recursive(
                 idx,
                 default_uid,
                 default_gid,
-                skip_files_at_or_before_mtime,
+                cutoff, managed,
                 nodes,
                 file_count,
                 dir_count,

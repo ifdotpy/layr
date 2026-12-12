@@ -361,7 +361,7 @@ fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
     );
     fs::write(
         main_dir.join("layr.toml"),
-        "[caches.target]\npath = \"target\"\nadapter = \"none\"\n",
+        "[caches.target]\npath = \"target\"\nadapter = \"none\"\n[caches.other]\npath = \"other\"\nadapter = \"none\"\n",
     )
     .unwrap();
     fs::write(main_dir.join("src.txt"), "hello-from-git-tree\n").unwrap();
@@ -411,8 +411,15 @@ fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
     let target_link = fs::read_link(dir_a.join("target")).unwrap();
     assert!(target_link.to_string_lossy().contains("caches/live-a/target"));
 
+    let status = || assert_ok(&run_layr(&home, Some(&main_dir), &["status"]), "native status");
+    fs::write(main_dir.join("src.txt"), "native edit").unwrap();
+    let clean = status();
+    assert!(!clean.contains("No live coverage") && !clean.contains("also dirty in"), "{clean}");
+
     // 4. Live 1-ms VFS checkpoint save -> unlink -> rollback!
     fs::write(dir_a.join("src.txt"), "edited-in-live-fuse3\n").unwrap();
+    assert!(status().contains("also dirty in: live-a"));
+    fs::write(main_dir.join("src.txt"), "hello-from-git-tree\n").unwrap();
     let ck = assert_ok(
         &run_layr(&home, Some(&dir_a), &["checkpoint", "save", "-m", "snap-1"]),
         "checkpoint save",
@@ -438,12 +445,21 @@ fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
     assert!(fsm_a.contains("src.txt"), "fsmonitor must report src.txt: {fsm_a:?}");
 
     // 6. Instant CoW FUSE3 fork preserves dirty upper edits!
+    fs::write(dir_a.join("target/live.o"), "parent build").unwrap();
+    fs::write(dir_a.join("other/stamp"), "parent").unwrap();
     let fk = assert_ok(
-        &run_layr(&home, Some(&dir_a), &["line", "fork", "live-a-fork"]),
+        &run_layr(&home, Some(&dir_a), &["fork", "live-a-fork", "--from-line", "live-a", "--mount", "target"]),
         "line fork live-a-fork",
     );
-    assert!(fk.contains("Forked live FUSE3"));
+    assert!(fk.contains("live-a-fork"), "{fk}");
     let dir_fk = home.join("projects/vfstest/lines/live-a-fork");
+    assert_eq!(fs::read_to_string(dir_fk.join("target/live.o")).unwrap(), "parent build");
+    assert_ok(&run_layr(&home, Some(&dir_fk), &["checkpoint", "rollback"]), "rollback in fork");
+    assert_eq!(fs::read_to_string(dir_fk.join("other/stamp")).unwrap(), "parent");
+    fs::write(dir_fk.join("other/stamp"), "child").unwrap();
+    assert_eq!(fs::read_to_string(dir_a.join("other/stamp")).unwrap(), "parent");
+    fs::write(dir_fk.join("target/live.o"), "child build").unwrap();
+    assert_eq!(fs::read_to_string(dir_a.join("target/live.o")).unwrap(), "parent build");
     assert_eq!(fs::read_to_string(dir_fk.join("src.txt")).unwrap(), "edited-in-live-fuse3\n");
 
     // 7. Live ephemeral FUSE3 `layr2 run @`!
@@ -457,6 +473,16 @@ fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
     assert!(run_stdout.contains("hello-from-git-tree"));
     assert!(run_stdout.contains("TOKEN=decrypted-through-fuse3"));
     assert!(run_stderr.contains("[layr run/fuse3]"), "expected live fuse3 run: {run_stderr}");
+
+    let failure = run_layr(&home, Some(&dir_a), &["--json", "run", "--freeze-on-fail", "--", "sh", "-c",
+        "echo output > target/crash.txt; rm layr.toml; exit 23"]);
+    assert_eq!(failure.status.code(), Some(23), "{failure:?}");
+    let digest: layr_api::RunDigest = serde_json::from_slice(&failure.stdout).unwrap();
+    let out = home.join("failed-fuse");
+    assert_ok(&run_layr(&home, Some(&dir_a), &["debug", "restore", &digest.state_id.unwrap(),
+        "--out", out.to_str().unwrap()]), "restore FUSE run");
+    assert_eq!(fs::read_to_string(out.join("state/target/crash.txt")).unwrap(), "output\n");
+    assert!(!out.join("state/.git").is_symlink());
 
     // 7b. Live VFS Agent Guardrails: `--no-private --allow-write src/**`!
     let new_guard = assert_ok(
@@ -2053,4 +2079,119 @@ fn e2e_line_git_config_shows_project_remotes_and_git_origin() {
     assert_eq!(git(&feat_dir, &["remote", "-v"]).1, "");
     assert_eq!(git(&feat_dir, &["config", "core.checkStat"]).1, "minimal");
     let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn status_rechecks_live_paths_and_tracks_the_current_merge_base() {
+    let home = tmp_dir("overlap");
+    let dir = |name: &str| home.join("projects/app/lines").join(name);
+    let run = |line: &str, args: &[&str]| assert_ok(&run_layr(&home, Some(&dir(line)), args), "overlap");
+    let json = |line: &str, args: &[&str]| serde_json::from_str::<serde_json::Value>(&run(line, args)).unwrap();
+    assert_ok(&run_layr(&home, None, &["new", "app"]), "new");
+    fs::write(dir("main/x"), "base").unwrap();
+    run("main", &["snap", "-m", "base"]);
+    for line in ["viewer", "a"] { run("main", &["fork", line]); }
+    fs::write(dir("viewer/x"), "viewer").unwrap();
+    fs::write(dir("a/x"), "live").unwrap();
+    assert!(run("viewer", &["status"]).contains("also dirty in: a"));
+    run("a", &["status"]);
+    fs::write(dir("a/x"), "base").unwrap();
+    assert_eq!(json("viewer", &["--json", "status"])["overlaps"], serde_json::json!({}));
+    fs::write(dir("a/x"), "saved").unwrap();
+    run("a", &["snap", "-m", "edit"]);
+    run("a", &["fork", "stack", "--from", "a"]);
+    fs::write(dir("stack/y"), "independent").unwrap();
+    run("stack", &["snap", "-m", "more"]);
+    let status = run("viewer", &["status"]);
+    assert!(status.contains("unlanded in: a, stack") && !status.contains("also dirty in"));
+    run("a", &["land"]);
+    assert_eq!(json("stack", &["--json", "status"])["unlanded_paths"], serde_json::json!(["y"]));
+    assert_eq!(json("viewer", &["--json", "status"])["overlaps"], serde_json::json!({}));
+    assert_eq!(json("viewer", &["--json", "status", "x"])["matches"], serde_json::json!([]));
+    let lines = json("viewer", &["--json", "line", "list"]);
+    let stack = lines.as_array().unwrap().iter().find(|row| row["name"] == "stack").unwrap();
+    assert_eq!(stack["unlanded_paths"], serde_json::json!(["y"]));
+
+    fs::write(dir("stack/.gitignore"), "extra\n").unwrap();
+    for line in ["viewer", "stack"] { fs::write(dir(line).join("extra"), "untracked").unwrap(); }
+    assert_eq!(json("viewer", &["--json", "status", "extra"])["matches"], serde_json::json!([]));
+    assert_eq!(json("viewer", &["--json", "status"])["overlaps"], serde_json::json!({}));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir("main/x"), dir("main/link")).unwrap();
+        run("main", &["snap", "-m", "tracked absolute link"]);
+        run("main", &["fork", "copy", "--from-line", "main"]);
+        assert_eq!(fs::read_link(dir("copy/link")).unwrap(), dir("main/x"));
+    }
+    fs::write(dir("main/layr.toml"), "[caches.bad]\npath='../invalid'\nadapter='none'\n").unwrap();
+    run("main", &["snap", "-m", "invalid cache"]);
+    assert!(!run_layr(&home, Some(&dir("main")), &["--json", "fork", "retry"]).status.success());
+    assert!(!dir("retry").exists());
+    fs::remove_file(dir("main/layr.toml")).unwrap();
+    run("main", &["snap", "-m", "remove invalid cache"]);
+    run("main", &["fork", "retry"]);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn closed_stdout_is_normal_for_text_and_json() {
+    use std::{os::fd::OwnedFd, os::unix::net::UnixStream, process::Stdio};
+    let home = tmp_dir("pipe");
+    assert_ok(&run_layr(&home, None, &["new", "app"]), "new");
+    for format in [None, Some("--json")] {
+        let (reader, writer) = UnixStream::pair().unwrap();
+        drop(reader);
+        let out = Command::new(layr_bin()).arg("--home").arg(&home)
+            .args(["-p", "app", "line", "list"]).args(format)
+            .stdout(Stdio::from(OwnedFd::from(writer))).output().unwrap();
+        assert_ok(&out, "closed stdout");
+        assert!(out.stderr.is_empty());
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn failed_run_freezes_the_executed_workspace_and_keeps_its_log_after_gc() {
+    let home = tmp_dir("failed-run");
+    assert_ok(&run_layr(&home, None, &["new", "app"]), "new");
+    let main = home.join("projects/app/lines/main");
+    let cli = |args: &[&str]| run_layr(&home, Some(&main), args);
+    fs::write(main.join("layr.toml"), "[caches.target]\npath = \"target\"\nadapter = \"none\"\n").unwrap();
+    fs::write(main.join("input"), "original").unwrap();
+    let foreign_target = home.join("outside-secret.txt");
+    fs::write(&foreign_target, "do-not-capture").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&foreign_target, main.join("foreign_link")).unwrap();
+    assert_ok(&cli(&["snap", "-m", "initial"]), "snap");
+    fs::write(main.join("caller.txt"), "unsaved").unwrap();
+    let out = cli(&["--json", "run", "--freeze-on-fail", "--", "sh", "-c",
+        "echo failed; echo crash > crash.txt; echo cache-crash > target/crash.txt; exit 42"]);
+    assert_eq!(out.status.code(), Some(42), "{out:?}");
+    let digest: layr_api::RunDigest = serde_json::from_slice(&out.stdout).unwrap();
+    let state_id = digest.state_id.unwrap();
+    assert_ok(&cli(&["sys", "gc", "--grace-secs", "0"]), "gc");
+    let restore = home.join("restore");
+    assert_ok(&cli(&["debug", "restore", &state_id, "--out", restore.to_str().unwrap()]), "restore after gc");
+    assert_eq!(fs::read_to_string(restore.join("state/crash.txt")).unwrap(), "crash\n");
+    assert!(!fs::symlink_metadata(restore.join("state/target")).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_to_string(restore.join("state/target/crash.txt")).unwrap(), "cache-crash\n");
+    assert!(!restore.join("state/caller.txt").exists());
+    #[cfg(unix)]
+    {
+        let link = restore.join("state/foreign_link");
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), foreign_target);
+    }
+    let repo = layr_core::Repo::open(&home, "app").unwrap();
+    let oid = layr_objects::ObjectId::from_hex(&digest.log_ref.unwrap()).unwrap();
+    assert_eq!(repo.pool.get_blob(&oid).unwrap(), b"failed\n");
+    repo.db.write(|tx| Ok(tx.execute_batch(
+        "CREATE TRIGGER reject_log BEFORE INSERT ON run_logs BEGIN SELECT RAISE(FAIL, 'test'); END;"
+    )?)).unwrap();
+    let failed_log = cli(&["--json", "run", "--", "sh", "-c", "echo failure; exit 43"]);
+    assert_eq!(failed_log.status.code(), Some(43), "{failed_log:?}");
+    let digest: layr_api::RunDigest = serde_json::from_slice(&failed_log.stdout).unwrap();
+    assert!(digest.log_ref.is_none() && digest.exit_code == 43);
+    let _ = fs::remove_dir_all(home);
 }

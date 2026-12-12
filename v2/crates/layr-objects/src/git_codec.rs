@@ -130,71 +130,38 @@ pub fn encode_git_tree(entries: &[GitTreeEntry]) -> Vec<u8> {
     out
 }
 
-pub fn decode_git_tree(raw: &[u8]) -> Result<Vec<GitTreeEntry>> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < raw.len() {
-        let sp = raw[i..]
-            .iter()
-            .position(|&b| b == b' ')
-            .ok_or_else(|| anyhow!("malformed git tree: missing space"))?;
-        let mode_str = std::str::from_utf8(&raw[i..i + sp])?;
-        let mode = u32::from_str_radix(mode_str, 8)?;
-        i += sp + 1;
-        let nul = raw[i..]
-            .iter()
-            .position(|&b| b == 0)
-            .ok_or_else(|| anyhow!("malformed git tree: missing NUL"))?;
-        let name = std::str::from_utf8(&raw[i..i + nul])?.to_string();
-        if name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.eq_ignore_ascii_case(".git")
-            || name.contains('/')
-            || name.contains('\0')
-        {
-            bail!("malformed git tree: unsafe entry name '{name}'");
-        }
-        i += nul + 1;
-        if i + 20 > raw.len() {
-            bail!("truncated git tree entry oid");
-        }
-        let mut oid = [0u8; 20];
-        oid.copy_from_slice(&raw[i..i + 20]);
-        i += 20;
-        out.push(GitTreeEntry { mode, name, oid: GitOid(oid) });
-    }
-    Ok(out)
+/// Git names are bytes. Decode text only at the workspace/API boundary.
+pub fn git_tree_entries(mut raw: &[u8]) -> impl Iterator<Item = Result<(&[u8], GitOid, u32)>> {
+    std::iter::from_fn(move || {
+        if raw.is_empty() { return None; }
+        let entry = std::mem::take(&mut raw);
+        Some((|| {
+            let sp = entry.iter().position(|&b| b == b' ').ok_or_else(|| anyhow!("malformed git tree: missing space"))?;
+            let mode = u32::from_str_radix(std::str::from_utf8(&entry[..sp])?, 8)?;
+            let rest = &entry[sp + 1..];
+            let nul = rest.iter().position(|&b| b == 0).ok_or_else(|| anyhow!("malformed git tree: missing NUL"))?;
+            let name = &rest[..nul];
+            if matches!(name, b"" | b"." | b"..") || name.eq_ignore_ascii_case(b".git") || name.contains(&b'/') {
+                bail!("malformed git tree: unsafe entry name");
+            }
+            let oid = rest.get(nul + 1..nul + 21).ok_or_else(|| anyhow!("truncated git tree entry oid"))?;
+            raw = &rest[nul + 21..];
+            Ok((name, GitOid(oid.try_into()?), mode))
+        })())
+    })
 }
 
-/// Zero-allocation lookup for a single entry name in a raw Git tree payload.
+pub fn decode_git_tree(raw: &[u8]) -> Result<Vec<GitTreeEntry>> {
+    git_tree_entries(raw).map(|entry| {
+        let (name, oid, mode) = entry?;
+        Ok(GitTreeEntry { mode, name: std::str::from_utf8(name)?.to_owned(), oid })
+    }).collect()
+}
+
 pub fn find_git_tree_entry(raw: &[u8], target_name: &str) -> Result<Option<(GitOid, u32)>> {
-    let target = target_name.as_bytes();
-    let mut i = 0;
-    while i < raw.len() {
-        let sp = raw[i..]
-            .iter()
-            .position(|&b| b == b' ')
-            .ok_or_else(|| anyhow!("malformed git tree: missing space"))?;
-        let mode_end = i + sp;
-        let name_start = mode_end + 1;
-        let nul = raw[name_start..]
-            .iter()
-            .position(|&b| b == 0)
-            .ok_or_else(|| anyhow!("malformed git tree: missing NUL"))?;
-        let name_end = name_start + nul;
-        let oid_start = name_end + 1;
-        if oid_start + 20 > raw.len() {
-            bail!("truncated git tree entry oid");
-        }
-        if &raw[name_start..name_end] == target {
-            let mode_str = std::str::from_utf8(&raw[i..mode_end])?;
-            let mode = u32::from_str_radix(mode_str, 8)?;
-            let mut oid = [0u8; 20];
-            oid.copy_from_slice(&raw[oid_start..oid_start + 20]);
-            return Ok(Some((GitOid(oid), mode)));
-        }
-        i = oid_start + 20;
+    for entry in git_tree_entries(raw) {
+        let (name, oid, mode) = entry?;
+        if name == target_name.as_bytes() { return Ok(Some((oid, mode))); }
     }
     Ok(None)
 }
@@ -231,49 +198,67 @@ pub fn encode_git_commit(c: &GitCommitData) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// Decode metadata for the index. The original bytes, including signatures, committer and
+/// encoding, remain the sole source of the imported object's identity.
 pub fn decode_git_commit(raw: &[u8]) -> Result<GitCommitData> {
-    let text = std::str::from_utf8(raw)?;
-    let (headers, msg) = text
-        .split_once("\n\n")
+    let end = raw.windows(2).position(|w| w == b"\n\n")
         .ok_or_else(|| anyhow!("malformed git commit: missing blank line"))?;
     let mut tree = None;
     let mut parents = Vec::new();
-    let mut author_name = String::from("Layr");
-    let mut author_email = String::from("layr@local");
-    let mut timestamp = 0i64;
-    let mut tz_offset = String::from("+0000");
+    let mut author = &b""[..];
+    let mut latin1 = false;
     let mut change_id = None;
-    for line in headers.lines() {
-        if let Some(rest) = line.strip_prefix("tree ") {
-            tree = Some(GitOid::from_hex(rest)?);
-        } else if let Some(rest) = line.strip_prefix("parent ") {
-            parents.push(GitOid::from_hex(rest)?);
-        } else if let Some(rest) = line.strip_prefix("author ") {
-            if let Some((name_part, tail)) = rest.rsplit_once(" <") {
-                if let Some((email_part, time_part)) = tail.split_once("> ") {
-                    author_name = name_part.to_string();
-                    author_email = email_part.to_string();
-                    let mut parts = time_part.split_whitespace();
-                    if let Some(ts) = parts.next().and_then(|s| s.parse::<i64>().ok()) {
-                        timestamp = ts;
-                    }
-                    if let Some(tz) = parts.next() {
-                        tz_offset = tz.to_string();
-                    }
-                }
-            }
-        } else if let Some(rest) = line.strip_prefix("change-id ") {
-            change_id = Some(rest.trim().to_string());
+    for line in raw[..end].split(|&b| b == b'\n') {
+        if let Some(id) = line.strip_prefix(b"tree ") {
+            tree = Some(GitOid::from_hex(std::str::from_utf8(id)?)?);
+        } else if let Some(id) = line.strip_prefix(b"parent ") {
+            parents.push(GitOid::from_hex(std::str::from_utf8(id)?)?);
+        } else if let Some(value) = line.strip_prefix(b"author ") {
+            author = value;
+        } else if let Some(value) = line.strip_prefix(b"encoding ") {
+            latin1 = [b"iso-8859-1".as_slice(), b"iso8859-1", b"latin1"]
+                .iter().any(|label| value.trim_ascii().eq_ignore_ascii_case(label));
+        } else if let Some(value) = line.strip_prefix(b"change-id ") {
+            change_id = Some(String::from_utf8_lossy(value.trim_ascii()).into_owned());
         }
     }
+
+    let decode = |bytes: &[u8]| -> String {
+        if latin1 { bytes.iter().copied().map(char::from).collect() }
+        else { String::from_utf8_lossy(bytes).into_owned() }
+    };
+    let author = decode(author);
+    let (name, email, time) = author.rsplit_once(" <")
+        .and_then(|(name, tail)| tail.split_once("> ").map(|(mail, time)| (name, mail, time)))
+        .unwrap_or(("Layr", "layr@local", ""));
+    let mut time = time.split_ascii_whitespace();
     Ok(GitCommitData {
         tree: tree.ok_or_else(|| anyhow!("git commit missing tree header"))?,
         parents,
-        author_name,
-        author_email,
-        timestamp,
-        tz_offset,
-        message: msg.to_string(),
+        author_name: name.to_owned(),
+        author_email: email.to_owned(),
+        timestamp: time.next().and_then(|s| s.parse().ok()).unwrap_or_default(),
+        tz_offset: time.next().unwrap_or("+0000").to_owned(),
+        message: decode(&raw[end + 2..]),
         change_id,
     })
+}
+
+#[test]
+fn git_commit_keeps_graph_strict_and_text_fallible() {
+    let raw = b"tree 1111111111111111111111111111111111111111\n\
+                parent 2222222222222222222222222222222222222222\n\
+                parent 3333333333333333333333333333333333333333\n\
+                author Jos\xe9 <mail> 123 -0530\nencoding ISO-8859-1\n\
+                gpgsig x\n parent invalid\nchange-id id\n\ncaf\xe9";
+    let c = decode_git_commit(raw).unwrap();
+    assert_eq!(c.parents, [GitOid([0x22; 20]), GitOid([0x33; 20])]);
+    assert_eq!(c.author_name, "José");
+    assert_eq!(c.timestamp, 123);
+    assert_eq!(c.tz_offset, "-0530");
+    assert_eq!(c.change_id.as_deref(), Some("id"));
+    assert_eq!(c.message, "café");
+    let raw = b"tree 1111111111111111111111111111111111111111\nextra \xff\n\n\xff";
+    assert_eq!(decode_git_commit(raw).unwrap().message, "�");
+    assert!(decode_git_commit(b"tree 1111111111111111111111111111111111111111\nparent \xff\n\n").is_err());
 }

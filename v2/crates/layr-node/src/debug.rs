@@ -9,7 +9,7 @@ use crate::block_store::{BlockBackend, ChunkStats, ChunkedBlockDevice, RemoteChu
 use crate::client::{node_freeze, node_mount};
 use crate::daemon::{FreezeRequest, MountRequest};
 use crate::erofs::{
-    build_erofs_tree_to_pool, extract_erofs_bytes, BlockImageManifest, DEFAULT_IMAGE_CHUNK_SIZE,
+    build_mapped_tree, extract_erofs_bytes, BlockImageManifest, DEFAULT_IMAGE_CHUNK_SIZE,
     IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -17,7 +17,7 @@ use layr_core::{now_unix, verify_peer_signature, GlobalConfig};
 use layr_net::{PeerClient, RemoteTransport};
 use layr_objects::{ObjectId, ObjectPool, Tree};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -84,10 +84,12 @@ pub struct DebugRestoreReport {
     pub metadata: DebugSnapshotBody,
 }
 
-pub fn debug_freeze(
-    layr_home: &Path,
-    pool: &ObjectPool,
-    spec: &DebugFreezeSpec,
+pub fn debug_freeze(home: &Path, pool: &ObjectPool, spec: &DebugFreezeSpec) -> Result<DebugFreezeReport> {
+    debug_freeze_with_managed(home, pool, spec, &BTreeMap::new())
+}
+
+pub fn debug_freeze_with_managed(
+    layr_home: &Path, pool: &ObjectPool, spec: &DebugFreezeSpec, managed: &BTreeMap<PathBuf, (PathBuf, i64)>,
 ) -> Result<DebugFreezeReport> {
     let t0 = Instant::now();
     let cfg = GlobalConfig::load_or_init(layr_home)?;
@@ -122,15 +124,7 @@ pub fn debug_freeze(
             bail!("--dir does not exist or is not a directory: {}", dir.display());
         }
         let baseline = now_unix().saturating_sub(2).max(1);
-        let rep = build_erofs_tree_to_pool(
-            dir,
-            baseline,
-            0,
-            0,
-            DEFAULT_IMAGE_CHUNK_SIZE,
-            None,
-            pool,
-        )?;
+        let rep = build_mapped_tree(dir, baseline, 0, 0, DEFAULT_IMAGE_CHUNK_SIZE, None, None, managed, pool)?;
         capture_tree_id = Some(rep.tree_id.to_hex());
         total_bytes += rep.manifest.total_bytes;
         file_count += rep.manifest.file_count;

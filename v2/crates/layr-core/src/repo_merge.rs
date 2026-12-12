@@ -82,6 +82,11 @@ impl StatEntry {
         }
     }
 
+    fn reusable(&self, root_dev: Option<i64>, now: i64) -> bool {
+        root_dev == Some(self.dev) && self.mtime_sec > 0 && self.mtime_sec.saturating_add(1) < now
+            && self.ctime_sec > 0 && self.ctime_sec.saturating_add(1) < now
+    }
+
     fn matches(&self, cur: &Self) -> bool {
         self.dev == cur.dev && self.ino == cur.ino && self.size == cur.size
             && self.mtime_sec == cur.mtime_sec && self.mtime_nsec == cur.mtime_nsec
@@ -109,6 +114,10 @@ impl WorkspaceFilter {
         let gi_path = root.join(".gitignore");
         if gi_path.is_file() { let _ = gi_builder.add(&gi_path); }
         Self { cache_paths, skip_dirs, tracked_main_or_dir, gi: gi_builder.build().ok() }
+    }
+
+    fn ignored(&self, path: &Path, is_dir: bool) -> bool {
+        self.gi.as_ref().is_some_and(|g| g.matched_path_or_any_parents(path, is_dir).is_ignore())
     }
 }
 
@@ -143,7 +152,7 @@ where
         // files (in any layer) or directories that could contain files routed to an upper layer!
         let upper_dir = is_dir && router.could_match_dir(&rel);
         if owner == crate::layer::MAIN_LAYER && !upper_dir && !filter.tracked_main_or_dir.contains(&rel)
-            && filter.gi.as_ref().is_some_and(|g| g.matched_path_or_any_parents(&path, is_dir).is_ignore())
+            && filter.ignored(&path, is_dir)
         { continue; }
         if is_dir {
             walk_workspace_dir(root, &path, filter, router, visit)?;
@@ -234,6 +243,60 @@ fn root_has_trusted_ctime(root: &Path) -> bool {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn root_has_trusted_ctime(_root: &Path) -> bool {
     false
+}
+
+fn trusted_device(root: &Path) -> Option<i64> {
+    #[cfg(unix)]
+    if root_has_trusted_ctime(root) { return Some(root.metadata().ok()?.dev() as i64); }
+    None
+}
+
+/// Per-sibling inputs reused across all paths in a single overlap query.
+#[derive(Default)]
+pub(crate) struct WorkspaceProbe {
+    device: std::cell::OnceCell<Option<i64>>,
+    filter: std::cell::OnceCell<WorkspaceFilter>,
+    gitlinks: Option<BTreeMap<String, GitOid>>,
+}
+
+impl WorkspaceProbe {
+    pub fn dirty(&mut self, repo: &Repo, conn: &rusqlite::Connection, line: &LineRecord,
+                 layer: &str, rel: &str, leaf: Option<&GitTreeLeaf>) -> Result<bool> {
+        let root = Path::new(&line.path);
+        if Repo::ensure_no_symlink_ancestors(root, rel).is_err() { return Ok(leaf.is_some()); }
+        let path = root.join(rel);
+        let meta = match path.symlink_metadata() {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(leaf.is_some()),
+            Err(e) => return Err(e.into()),
+        };
+        if meta.is_dir() {
+            if layer != "main" || leaf.is_some_and(|l| !l.is_gitlink()) { return Ok(leaf.is_some()); }
+            if self.gitlinks.is_none() && (leaf.is_some() || root.join(".gitmodules").exists()) {
+                self.gitlinks = Some(repo.read_synced_staged_gitlinks(root, line.layer_heads.get(layer).map(String::as_str))?.unwrap_or_default());
+            }
+            return Ok(self.gitlinks.as_ref().and_then(|m| m.get(rel)).is_some_and(|id| Some(id) != leaf.map(|l| &l.oid)));
+        }
+        let Some(leaf) = leaf else {
+            let filter = self.filter.get_or_init(|| WorkspaceFilter::load(repo, root, HashSet::new(), HashSet::new()));
+            return Ok((meta.is_file() || meta.is_symlink()) && !Path::new(rel).ancestors().any(|p| filter.cache_paths.contains(p.to_string_lossy().as_ref()))
+                && (layer != "main" || !filter.ignored(&path, false)));
+        };
+        if meta.is_file() {
+            use rusqlite::OptionalExtension;
+            let stat = StatEntry::from_meta(&meta, String::new());
+            if stat.reusable(*self.device.get_or_init(|| trusted_device(root)), now_unix())
+                && let Some((_, entry)) = conn.prepare_cached(
+                    "SELECT path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid
+                     FROM stat_cache WHERE line_name = ?1 AND path = ?2"
+                )?.query_row(params![line.name, rel], StatEntry::from_row).optional()?
+                && entry.matches(&stat)
+            {
+                return Ok(entry.git_oid != leaf.oid.to_hex() || GitTreeLeaf::from_git_mode(stat.mode as u32, leaf.oid) != *leaf);
+            }
+        }
+        Ok(!Repo::disk_matches_tree_leaf(&path, leaf))
+    }
 }
 
 impl Repo {
@@ -985,11 +1048,8 @@ impl Repo {
         self.sync_git_alternates_if_stale(&root.join(".git"));
 
         // Load existing stat_cache for this line in one fast SQLite read.
-        let trusted_ctime = root_has_trusted_ctime(root);
-        #[cfg(unix)]
-        let root_dev: Option<i64> = fs::symlink_metadata(root).ok().map(|m| m.dev() as i64);
-        #[cfg(not(unix))]
-        let root_dev: Option<i64> = None;
+        let root_dev = trusted_device(root);
+        let trusted_ctime = root_dev.is_some();
         let stat_map: HashMap<String, StatEntry> = if trusted_ctime {
             self.db
                 .query_vec(
@@ -1047,13 +1107,7 @@ impl Repo {
                     seen_git_paths.insert(rel.clone());
                     // Racy-git + mtime-restore + nested-mount safety: trust stat_cache ONLY on
                     // the root's own device with kernel-maintained ctime outside the 1s racy window.
-                    let same_dev = root_dev.is_some_and(|rd| cur_stat.dev == rd);
-                    let stat_safe = trusted_ctime
-                        && same_dev
-                        && cur_stat.mtime_sec > 0
-                        && cur_stat.mtime_sec.saturating_add(1) < now_sec
-                        && cur_stat.ctime_sec > 0
-                        && cur_stat.ctime_sec.saturating_add(1) < now_sec;
+                    let stat_safe = cur_stat.reusable(root_dev, now_sec);
                     let cached_oid = stat_safe
                         .then(|| stat_map.get(&rel))
                         .flatten()

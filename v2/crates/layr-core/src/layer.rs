@@ -483,7 +483,7 @@ impl Repo {
             self.db.read(|conn| {
                 for seed in [old_main_head, main_ref_oid.as_deref()].into_iter().flatten() {
                     if old_anc.insert(seed.to_string()) {
-                        Repo::walk_parents(conn, seed, |oid| { old_anc.insert(oid.to_string()); std::ops::ControlFlow::<()>::Continue(()) })?;
+                        Repo::find_ancestor(conn, seed, usize::MAX, |oid| { old_anc.insert(oid.to_string()); Ok(None::<()>) })?;
                     }
                 }
                 Ok(())
