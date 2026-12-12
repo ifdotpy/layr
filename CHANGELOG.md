@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.8.0](https://github.com/ifdotpy/layr/compare/v2.7.1...v2.8.0) (2026-12-12)
+
+
+### Features
+
+* **v2:** write project git remotes into line .git/config and restore git.origin ([#464](https://github.com/ifdotpy/layr/issues/464)) ([091936f](https://github.com/ifdotpy/layr/commit/091936f176907da4e818f5a258c93ad9ac4328c4))
+
 ## [2.3.1](https://github.com/ifdotpy/layr/compare/v2.3.0...v2.3.1) (2026-12-07)
 
 ### Performance
