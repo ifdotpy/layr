@@ -3336,47 +3336,6 @@ impl Repo {
         Ok(Self::find_ancestor(conn, desc, usize::MAX, |oid| Ok((oid == anc).then_some(())))?.is_some())
     }
 
-    pub fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>> {
-        if a == b { return Ok(Some(a.to_owned())); }
-        self.db.read(|conn| Self::merge_base_conn(conn, a, b))
-    }
-
-    pub(crate) fn merge_base_conn(conn: &rusqlite::Connection, a: &str, b: &str) -> Result<Option<String>> {
-        // Walk from both tips. When the walks meet, stop both the new walk and
-        // any work already queued above that point. Commit clocks need not agree.
-        let mut parents = conn.prepare_cached("SELECT parents_json FROM commits WHERE oid = ?1")?;
-        let mut seen = std::collections::HashMap::<String, (u8, Vec<String>)>::new();
-        let mut queue = std::collections::VecDeque::from([(a.to_owned(), 1), (b.to_owned(), 2)]);
-        let mut candidates = Vec::new();
-        while let Some((oid, side)) = queue.pop_front() {
-            if let Some((flags, prev)) = seen.get_mut(&oid) {
-                if *flags & side == side { continue; }
-                if side != 3 { candidates.push(oid); }
-                *flags = 3;
-                for p in prev.drain(..) { queue.push_front((p, 3)); }
-            } else if side == 3 {
-                seen.insert(oid, (3, Vec::new()));
-            } else {
-                let raw: Option<String> = parents.query_row([&oid], |r| r.get(0)).optional()?;
-                let prev: Vec<String> = serde_json::from_str(raw.as_deref().unwrap_or("[]"))?;
-                queue.extend(prev.iter().map(|p| (p.clone(), side)));
-                seen.insert(oid, (side, prev));
-            }
-        }
-        // A shorter path through a merge can expose an older common ancestor first.
-        for candidate in &candidates {
-            let mut dominated = false;
-            for other in &candidates {
-                if other != candidate && Self::is_ancestor_conn(conn, candidate, other)? {
-                    dominated = true;
-                    break;
-                }
-            }
-            if !dominated { return Ok(Some(candidate.clone())); }
-        }
-        Ok(None)
-    }
-
     /// Return true iff the ancestor is reachable following any parent.
     pub fn is_ancestor(&self, ancestor_oid: &str, descendant_oid: &str) -> Result<bool> {
         if ancestor_oid == descendant_oid { return Ok(true); }

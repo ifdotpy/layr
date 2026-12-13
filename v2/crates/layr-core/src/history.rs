@@ -15,8 +15,9 @@ use layr_api::{
 use layr_objects::{git_codec::git_tree_entries, find_git_tree_entry, EntryKind, GitObjKind, GitOid, ObjectId};
 use rusqlite::{params, OptionalExtension};
 use similar::{DiffTag, TextDiff};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 
 type GitStep = Option<(GitOid, u32)>;
 type StepCache<'a> = HashMap<(GitOid, &'a str), GitStep>;
@@ -32,11 +33,85 @@ fn walk_git_path<'p>(mut dir: GitOid, path: &'p str, mut lookup: impl FnMut(GitO
     Ok(None)
 }
 
+/// Lazily number commits so comparisons against many line heads share parent
+/// reads, while each walk keeps its own reachability marks.
+#[derive(Default)]
+struct CommitGraph {
+    ids: HashMap<Arc<str>, usize>,
+    nodes: Vec<CommitNode>,
+}
+
+struct CommitNode {
+    oid: Arc<str>,
+    parents: Option<Vec<usize>>,
+}
+
+impl CommitGraph {
+    const PARENTS: &str = "SELECT parents_json FROM commits WHERE oid = ?1";
+
+    fn id(&mut self, oid: &str) -> usize {
+        if let Some(&id) = self.ids.get(oid) { return id; }
+        let id = self.nodes.len();
+        let oid: Arc<str> = oid.into();
+        self.ids.insert(oid.clone(), id);
+        self.nodes.push(CommitNode { oid, parents: None });
+        id
+    }
+
+    fn parents(&mut self, stmt: &mut rusqlite::Statement, id: usize) -> Result<&[usize]> {
+        if self.nodes[id].parents.is_none() {
+            let raw: Option<String> = stmt.query_row([self.nodes[id].oid.as_ref()], |r| r.get(0)).optional()?;
+            let parents: Vec<String> = serde_json::from_str(raw.as_deref().unwrap_or("[]"))?;
+            self.nodes[id].parents = Some(parents.iter().map(|p| self.id(p)).collect());
+        }
+        Ok(self.nodes[id].parents.as_deref().unwrap())
+    }
+
+    fn merge_base(&mut self, conn: &rusqlite::Connection, a: &str, b: &str) -> Result<Option<String>> {
+        let mut stmt = conn.prepare_cached(Self::PARENTS)?;
+        let mut queue = VecDeque::from([(self.id(a), 1), (self.id(b), 2)]);
+        let mut seen = Vec::new();
+        let mut candidates = Vec::new();
+        // When the walks meet, stop both the new walk and work already queued above it.
+        while let Some((id, side)) = queue.pop_front() {
+            seen.resize(self.nodes.len(), 0u8);
+            let flags = seen[id];
+            if flags & side == side { continue; }
+            seen[id] |= side;
+            if flags != 0 {
+                if side != 3 { candidates.push(id); }
+                for &p in self.parents(&mut stmt, id)? { queue.push_front((p, 3)); }
+            } else if side != 3 {
+                queue.extend(self.parents(&mut stmt, id)?.iter().map(|&p| (p, side)));
+            }
+        }
+        // A shorter path through a merge can expose an older common ancestor first.
+        // Keep the first candidate that is not an ancestor of any other candidate.
+        'candidate: for &id in &candidates {
+            seen.fill(0);
+            for &other in &candidates {
+                if other == id { continue; }
+                let mut ancestors = VecDeque::from([other]);
+                while let Some(next) = ancestors.pop_front() {
+                    if next == id { continue 'candidate; }
+                    seen.resize(self.nodes.len(), 0);
+                    if seen[next] != 0 { continue; }
+                    seen[next] = 1;
+                    ancestors.extend(self.parents(&mut stmt, next)?);
+                }
+            }
+            return Ok(Some(self.nodes[id].oid.to_string()));
+        }
+        Ok(None)
+    }
+}
+
 /// One read view for a status request. All caches are scoped to this main tip.
 struct LineQuery<'a> {
     repo: &'a Repo,
     conn: rusqlite::Connection,
     main: Option<String>,
+    graph: CommitGraph,
     bases: HashMap<String, String>,
     trees: HashMap<String, GitOid>,
     dirs: HashMap<GitOid, HashMap<Vec<u8>, (GitOid, u32)>>,
@@ -47,14 +122,14 @@ impl<'a> LineQuery<'a> {
         let conn = repo.db.connect()?;
         let main = conn.query_row("SELECT target_oid FROM refs WHERE layer='main' AND name=?1",
             [target_ref], |r| r.get(0)).optional()?;
-        Ok(Self { repo, conn, main, bases: HashMap::new(), trees: HashMap::new(), dirs: HashMap::new() })
+        Ok(Self { repo, conn, main, graph: CommitGraph::default(), bases: HashMap::new(), trees: HashMap::new(), dirs: HashMap::new() })
     }
 
     fn base(&mut self, head: &str) -> Result<String> {
         let Some(main) = &self.main else { return Ok(head.to_owned()) };
         if head == main { return Ok(main.clone()); }
         if !self.bases.contains_key(head) {
-            let base = Repo::merge_base_conn(&self.conn, main, head)?.unwrap_or_else(|| main.clone());
+            let base = self.graph.merge_base(&self.conn, main, head)?.unwrap_or_else(|| main.clone());
             self.bases.insert(head.to_owned(), base);
         }
         Ok(self.bases[head].clone())
@@ -223,6 +298,11 @@ pub fn normalize_repo_path(raw: &str) -> Result<String> {
 }
 
 impl Repo {
+    pub fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>> {
+        if a == b { return Ok(Some(a.to_owned())); }
+        self.db.read(|conn| CommitGraph::default().merge_base(conn, a, b))
+    }
+
     /// Resolve a revision string to an unambiguous full commit OID in `layer`.
     /// Rejects SQL wildcard characters in prefix lookups and ambiguous hex prefixes.
     pub fn resolve_exact_rev(&self, line: Option<&str>, layer: &str, rev: &str) -> Result<String> {
@@ -827,5 +907,30 @@ fn bulk_status_reuses_one_index_per_git_directory() -> Result<()> {
     for i in 0..1024 { assert!(query.entry(head, &format!("src/{i}"))?.is_some()); }
     assert_eq!(query.dirs.len(), 2);
     std::fs::remove_dir_all(home)?;
+    Ok(())
+}
+
+#[test]
+fn sibling_merge_bases_read_each_commit_once() -> Result<()> {
+    let conn = rusqlite::Connection::open_in_memory()?;
+    conn.execute_batch("CREATE TABLE commits(oid TEXT PRIMARY KEY, parents_json TEXT)")?;
+    let add = |oid: &str, parents: &[&str]| -> Result<()> {
+        conn.execute("INSERT INTO commits VALUES (?1,?2)", params![oid, serde_json::to_string(parents)?])?;
+        Ok(())
+    };
+    // A shortcut through the old root must not beat the newer common parent.
+    add("root", &[])?;
+    add("fork", &["root"])?;
+    add("main", &["root", "fork"])?;
+    let mut graph = CommitGraph::default();
+    for i in 0..128 {
+        let line = format!("line-{i}");
+        add(&line, &["root", "fork"])?;
+        assert_eq!(graph.merge_base(&conn, "main", &line)?.as_deref(), Some("fork"));
+    }
+    let reads = conn.prepare_cached(CommitGraph::PARENTS)?.get_status(rusqlite::StatementStatus::Run);
+    assert_eq!(reads, 128 + 3);
+    add("other", &["missing"])?;
+    assert_eq!(graph.merge_base(&conn, "main", "other")?, None);
     Ok(())
 }
