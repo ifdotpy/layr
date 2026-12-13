@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.9.6](https://github.com/ifdotpy/layr/compare/v2.9.5...v2.9.6) (2026-12-13)
+
+
+### Bug Fixes
+
+* **git:** Keep local main in sync across line workspaces ([61a3e53](https://github.com/ifdotpy/layr/commit/61a3e534316e28b23fa63c7ee3fc6b5f0c2837df))
+
+
+### Performance
+
+* **status:** reuse commit parents across sibling merge-base walks ([a671ef8](https://github.com/ifdotpy/layr/commit/a671ef83eb2605f0c62eab2571889169173489d8))
+
 ## [2.9.5](https://github.com/ifdotpy/layr/compare/v2.9.4...v2.9.5) (2026-12-13)
 
 
