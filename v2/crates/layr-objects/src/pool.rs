@@ -474,6 +474,11 @@ impl ObjectPool {
 
     /// Compute the newest output timestamp in the same scan, ignoring adapter metadata.
     pub fn ingest_cache_with_mtime(&self, dir: &Path, metadata_name: &str) -> Result<(ObjectId, u64, Option<i64>)> {
+        self.ingest_cache(dir, metadata_name, false)
+    }
+
+    /// Build graphs need a baseline older than every output, including previous builds.
+    pub fn ingest_cache(&self, dir: &Path, metadata_name: &str, oldest_output: bool) -> Result<(ObjectId, u64, Option<i64>)> {
         struct PendingFile {
             path: PathBuf,
             rel_path: String,
@@ -769,7 +774,10 @@ impl ObjectPool {
         }
 
         let (tree, bytes) = build_tree(self, &root_node, &all_files, &file_results)?;
-        Ok((tree, bytes, root_node.newest))
+        let baseline = if oldest_output {
+            all_files.iter().filter(|f| f.name != metadata_name).map(|f| f.mtime).min()
+        } else { root_node.newest };
+        Ok((tree, bytes, baseline))
     }
 
     /// Materialize a stored cache tree onto a native host directory in parallel (`rayon`),

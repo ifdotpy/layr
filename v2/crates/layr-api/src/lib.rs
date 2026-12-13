@@ -350,6 +350,8 @@ pub struct RunInfo {
     pub lease: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cache_save_skipped: bool,
 }

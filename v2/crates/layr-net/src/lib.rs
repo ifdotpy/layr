@@ -1424,7 +1424,7 @@ mod tests {
             origin_root: Some(old_root.to_string()),
             adapter: "cargo".to_string(),
             baseline_mtime: old_baseline,
-            lockfile_hash: None,
+            ..Default::default()
         }
         .save(&target_fixture)
         .unwrap();
@@ -1491,25 +1491,15 @@ mod tests {
             .unwrap();
 
         // Stream-fetch directly into `git_ws/target` from fresh `home_cli` (no `layr init`!).
-        let peer_url = server.peer_url();
-        let home_cli_cl = home_cli.clone();
-        let git_ws_cl = git_ws.clone();
-        let rep = tokio::task::spawn_blocking(move || {
-            stream_fetch_and_warm_cache(
-                &home_cli_cl,
-                "stream-proj",
-                &peer_url,
-                None,
-                &git_ws_cl,
-                "target",
-                "target",
-                "cargo",
-                false,
-            )
-        })
-        .await
-        .unwrap()
-        .unwrap();
+        let fetch = || {
+            let peer_url = server.peer_url();
+            let home_cli = home_cli.clone();
+            let git_ws = git_ws.clone();
+            tokio::task::spawn_blocking(move || stream_fetch_and_warm_cache(
+                &home_cli, "stream-proj", &peer_url, None, &git_ws, "target", "target", "cargo", false,
+            ))
+        };
+        let rep = fetch().await.unwrap().unwrap();
 
         assert!(rep.warm_hit, "expected warm hit on ancestor main_oid");
         assert!(!rep.exact_hit, "PR commit P1 should be an ancestor hit, not exact");
@@ -1573,6 +1563,21 @@ mod tests {
             "changed file mtime ({changed_mtime}) should be > baseline ({})",
             meta.baseline_mtime
         );
+
+        #[cfg(unix)]
+        {
+            // Refuse the new graph when a tracked input becomes a symlink.
+            // Roll back the directory already in use before reporting cold.
+            let keep = git_ws.join("target/local");
+            fs::write(&keep, "local").unwrap();
+            let changed = git_ws.join("src/changed.rs");
+            fs::remove_file(&changed).unwrap();
+            std::os::unix::fs::symlink("unchanged.rs", &changed).unwrap();
+            let rejected = fetch().await.unwrap().unwrap();
+            assert!(rejected.cold_fallback && !rejected.warm_hit && !rejected.exact_hit);
+            assert!(rejected.diagnostic.as_deref().unwrap().contains("changed.rs"));
+            assert_eq!(fs::read_to_string(keep).unwrap(), "local");
+        }
 
         server.shutdown();
         let _ = fs::remove_dir_all(&home_srv);

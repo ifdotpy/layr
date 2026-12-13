@@ -254,7 +254,7 @@ enum Cmd {
         #[command(subcommand)]
         sub: TrustCmd,
     },
-    /// Background daemon (`start --role local|peer|node`, `stop`, `status`)
+    /// Background daemon (`start --role local|peer|node`, `restart`, `stop`, `status`)
     Daemon {
         #[command(subcommand)]
         sub: DaemonCmd,
@@ -542,6 +542,8 @@ enum TrustCmd {
 enum DaemonCmd {
     /// Start the unified Layr daemon (`--role local | peer | node`)
     Start(cmd_surface::DaemonStartOptions),
+    /// Start the current binary and keep existing mounts on their original host until closed
+    Restart,
     /// Stop the running local daemon
     Stop,
     /// Show daemon health, active mounts, and node NVMe pool stats
@@ -1477,6 +1479,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
         Cmd::Daemon { sub } => match sub {
             DaemonCmd::Start(opts) => cmd_surface::cmd_daemon_start(&ctx, opts)?,
             DaemonCmd::Stop => cmd_net::cmd_host_stop(&ctx)?,
+            DaemonCmd::Restart => cmd_net::lifecycle::restart(&ctx)?,
             DaemonCmd::Status { role, socket } => {
                 cmd_surface::cmd_daemon_status(&ctx, role, socket)?
             }
@@ -1755,7 +1758,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 listen,
                 autoupdate,
                 autoupdate_interval_secs,
-            } => cmd_net::cmd_host_start(&ctx, listen, autoupdate, autoupdate_interval_secs)?,
+            } => cmd_net::cmd_host_start(&ctx, listen, autoupdate, autoupdate_interval_secs, None)?,
             HostCmd::Status => cmd_net::cmd_host_status(&ctx)?,
             HostCmd::Stop => cmd_net::cmd_host_stop(&ctx)?,
         },

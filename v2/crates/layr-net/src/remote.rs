@@ -12,7 +12,7 @@ use crate::protocol::{
 };
 use crate::s3_sigv4::SigV4S3Client;
 use anyhow::{anyhow, bail, Context, Result};
-use layr_cache::{sync_workspace_source_mtimes_from_git, PlatformKey};
+use layr_cache::PlatformKey;
 use layr_core::{
     git::{git_push_public, git_push_public_with_lease_outcome, GitPushOutcome},
     CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo, SyncMode,
@@ -2336,6 +2336,7 @@ pub fn stream_fetch_and_warm_cache(
     let t_total = Instant::now();
     let workspace = fs::canonicalize(workspace)
         .with_context(|| format!("canonicalize workspace {}", workspace.display()))?;
+    Repo::validate_workspace_rel_path(&workspace, cache_path)?;
     let target_dir = workspace.join(cache_path);
 
     // 1. Resolve Git HEAD + ordered ancestors directly from the existing checkout (~15ms).
@@ -2402,7 +2403,8 @@ pub fn stream_fetch_and_warm_cache(
         };
 
     // 3. Match nearest warm cache entry for current (os, arch, toolchain).
-    let platform = PlatformKey::for_adapter(adapter_name);
+    let platform = PlatformKey::for_workspace(adapter_name, &workspace);
+    if !platform.known() { bail!("toolchain_unavailable: cannot verify adapter '{adapter_name}'"); }
     let mut by_commit: HashMap<&str, &crate::protocol::CacheEntryRecord> = HashMap::new();
     for ce in &snap.cache_entries {
         if (ce.cache_name == cache_name || ce.cache_name == cache_path)
@@ -2702,53 +2704,15 @@ pub fn stream_fetch_and_warm_cache(
     }
     let fetch_and_unpack_ms = t_fetch.elapsed().as_millis() as u64;
 
-    // 5. Atomically swap staging dir into `<workspace>/<cache_path>`.
-    if target_dir.symlink_metadata().is_ok() {
-        let rm_res = if target_dir.is_dir()
-            && !target_dir.symlink_metadata()?.file_type().is_symlink()
-        {
-            fs::remove_dir_all(&target_dir)
-        } else {
-            fs::remove_file(&target_dir)
-        };
-        if let Err(err) = rm_res {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return Err(err).with_context(|| format!("remove existing {}", target_dir.display()));
-        }
-    }
-    if let Err(err) = fs::rename(&tmp_dir, &target_dir) {
-        let _ = fs::remove_dir_all(&tmp_dir);
-        return Err(err).with_context(|| format!("publish streamed cache {}", target_dir.display()));
-    }
-
-    // 6. Run build-system relocation adapter + Git-native source mtime synchronization.
     let t_reloc = Instant::now();
-    let (warm_hit, exact_hit, cold_fallback, diagnostic) = match layr_cache::relocate_warm_native_dir(
-        &target_dir,
-        &workspace,
-        cache_path,
-        adapter_name,
-        entry.baseline_mtime,
-        true,
-        true,
+    let (warm_hit, exact_hit, cold_fallback, diagnostic) = match layr_cache::store::install_git_cache(
+        &tmp_dir, &workspace, cache_path, adapter_name, entry.baseline_mtime, &entry.commit_oid, &head_oid,
     ) {
-        Ok((_reloc, eff_baseline)) => {
-            if layr_cache::adapter_is_mtime_based(adapter_name) {
-                let _ = sync_workspace_source_mtimes_from_git(
-                    &workspace,
-                    &entry.commit_oid,
-                    &head_oid,
-                    eff_baseline,
-                );
-            }
-            (true, exact_hit, false, None)
+        Ok(()) => (true, exact_hit, false, None),
+        Err(err) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            (false, false, true, Some(format!("cache restore failed: {err:#}")))
         }
-        Err(err) => (
-            false,
-            false,
-            true,
-            Some(format!("relocation failed (fell back to cold cache): {err}")),
-        ),
     };
     Ok(StreamWarmReport {
         warm_hit,

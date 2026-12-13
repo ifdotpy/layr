@@ -35,6 +35,85 @@ Side-by-side implementation of the Layr v2 architecture (`docs/adr/0001`–`0008
   modification time at command start. GC keeps snapshots while their local
   manifests exist. Checks can keep their own logs longer.
 
+## Moving builds across checkouts
+
+Declare the directory containing the generated graph. The `gn`, `ninja` and
+`siso` adapters keep it inside the workspace so relative inputs still resolve.
+
+```toml
+[caches.build]
+path = "out/Default"
+adapter = "gn"
+```
+
+A timestamp-based build belongs to one commit. Before saving, run `layr snap`
+and rebuild if you changed the sources. Manual saves require a clean line
+or Git checkout, including untracked files outside ignored and cache paths.
+Pass the Git root to `--workspace` and declare the output relative to that
+root (e.g. `sub/out`). If you move the output, regenerate the graph in a
+clean directory. A relative input like `../source` can now mean another file.
+Use `run --work` or `fork --from-line` for unsaved work.
+
+Save with `layr cache save build`, then use `layr fork try --mount build`.
+A saved directory records its platform, toolchain and, for timestamp-based
+builds, the source commit in `.layr-cache-meta.json`.
+For a live fork, an unmarked build is copied with an `unverified_toolchain`
+warning. The build system must validate it. A known mismatch rejects the
+copy and looks for a compatible snapshot. On a cold start regenerate the graph,
+for example with `gn gen out/Default`. The source line keeps its outputs.
+When no compatible snapshot exists, `cache warm` returns `toolchain_changed`
+for a marked, incompatible directory and leaves it untouched. Start a clean
+build in a new directory before saving again.
+
+An older build needs changed inputs to have newer timestamps than its outputs.
+If a write policy, changed symlink or future-dated graph output prevents
+that, `fork` skips the affected cache and reports `mtime_unavailable`.
+Rebuild it on the new line.
+A manual `cache warm` fails and leaves that directory in place. The write
+policy stays in force.
+
+Probes run from the selected checkout. Graph adapters include all available
+C and C++ drivers (`clang`, `clang++`, `cc`, `c++`, `gcc`, `g++`) and Chromium's
+Clang and Rust revision files. Updating an unused driver can cause a cold
+build. Put the intended tools on `PATH`.
+A moved Siso build needs `siso fs relocate`. If this command or a format
+check fails, the cache report gives the reason. Layr does not fetch checkout
+dependencies or run project hooks.
+
+`layr-cc` and `layr-rustc` accept simple UTF-8 response files (`@args.rsp`).
+C and C++ runs preprocess each response-file invocation before reusing an
+object. Layr hashes the source and all included headers as well, since
+preprocessing can lose column positions used by the compiler. Layr caches
+only recognized C/C++ options that produce one object and an optional
+dependency file. Other modes such as split DWARF go to the compiler.
+Rust needs an explicit `--emit=dep-info` alongside the requested outputs. The compiler
+receives the original arguments. Nested files, C/C++ quoting or escapes,
+Rust shell syntax and more than 4 MiB of response text bypass caching.
+Rustc option groups, unstable `-Z` modes and implicit library searches
+(`-L`, `-l`, bare `--extern`) also run directly. An explicit `--extern name=path`
+lets Layr hash the dependency. For C/C++, only `-Wall`, `-Wextra`, `-Wpedantic`
+and `-Werror` are supported among `-W` flags. A compiler invocation can bypass
+the object cache while the build directory stays warm.
+
+`close` and `land --close` use the same ignore rules as `status` on native and
+FUSE lines. Ignored untracked files, including an ignored `.env`, are discarded
+with the line. Unsaved tracked and private changes still prevent closing.
+
+## Updating the local daemon
+
+Run `layr daemon restart` with the new binary and inspect `layr daemon status`.
+On Linux existing FUSE mounts stay with the previous process until closed.
+The successor accepts new mounts immediately. The peer listener, compiler
+socket and sync move when the old process exits. During that interval
+`draining.mounted_lines` lists the remaining mounts and another restart is
+deferred. An explicit `daemon stop` shuts down both processes.
+
+After a stop or crash, startup recovers registered persistent FUSE lines
+with their recorded write policy. A missing policy or occupied mount point
+leaves the line offline with a diagnostic. Daemons without handoff support
+need a one-time maintenance window. Finish active builds before stopping
+them and remount legacy lines with their original permissions.
+
 ## Building & Testing
 
 ```bash
@@ -110,6 +189,13 @@ or unit change yields a status. Read files with
 are `compare` and `artifact`. When conditions differ, `comparison.differences`
 lists the mismatched fields. A fingerprint covers the check, environment,
 declared tools and layer context. The report omits environment values.
+
+Comparison uses the full environment by default. For an importer that only
+depends on `BENCH_SEED`, add `compare_env = ["BENCH_SEED"]` to the check.
+Use `compare_env = []` if no environment values affect the measurement.
+The variable names and their values must match, including unset versus empty.
+This affects metric comparison only. Checks still receive the same environment
+and the full fingerprint governs result reuse.
 
 Use `layr land --preview --json` on a clean source to build a candidate
 against the current target. Local checks come from the target configuration.

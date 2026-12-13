@@ -2,6 +2,8 @@
 //! (`FuseHub` on Linux FUSE3 with `--no-open` + `io_uring`, and `ProjectVfs` / `layrfs2` FSKit
 //! on macOS) — holding ZERO SQLite write locks (ADR-0002, ADR-0005).
 
+pub mod recovery;
+
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
@@ -22,6 +24,14 @@ use tokio::net::TcpListener;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HostStateFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor: Option<Box<HostStateFile>>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub autoupdate_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recovery_errors: BTreeMap<String, String>,
     pub pid: u32,
     pub listen_addr: String,
     pub control_addr: String,
@@ -96,6 +106,8 @@ pub struct SwitchBaseRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HostHealthResponse {
+    #[serde(default)]
+    pub version: Option<String>,
     pub pid: u32,
     pub vfs_backend: String,
     pub uring_available: bool,
@@ -303,19 +315,24 @@ async fn handle_control_req(
         (Method::GET, "/_host/health") => json_resp(
             StatusCode::OK,
             &HostHealthResponse {
+                version: Some(env!("CARGO_PKG_VERSION").to_owned()),
                 pid: std::process::id(), vfs_backend: state.vfs_backend.clone(),
                 uring_available: fuse_uring_available(), mounted_lines: state.hub.list_mounted(),
                 sync: Some(state.sync.snapshot()), partial_switch_base: true,
             },
         ),
         (Method::POST, "/_host/mount") => match serde_json::from_slice::<MountLineRequest>(&body_bytes) {
-            Ok(r) => blocking_ok(tokio::task::spawn_blocking(move || mount_line_blocking(&state, r)).await),
+            Ok(r) => blocking_ok(tokio::task::spawn_blocking(move || mount_line_blocking(&state, r, None)).await),
             Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
         },
         (Method::POST, "/_host/unmount") => match serde_json::from_slice::<UnmountLineRequest>(&body_bytes) {
             Ok(r) => {
                 let key = hub_key(&r.project, &r.line_name);
-                blocking_ok(tokio::task::spawn_blocking(move || state.hub.unmount_line(&key)).await)
+                blocking_ok(tokio::task::spawn_blocking(move || {
+                    let gate = mount_gate(&state.home)?;
+                    gate.lock_shared()?;
+                    state.hub.unmount_line(&key)
+                }).await)
             }
             Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
         },
@@ -356,11 +373,12 @@ async fn handle_control_req(
             Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
             Ok(r) => {
                 let key = hub_key(&r.project, &r.line_name);
-                if state.hub.get_line(&key).is_none() {
+                let Some(vfs) = state.hub.get_line(&key) else {
                     return err_resp(StatusCode::NOT_FOUND, format!("line '{key}' not mounted"));
-                }
+                };
                 match resolve_layer_specs(&state.home, &r.project, &r.layer_heads)
-                    .and_then(|specs| state.hub.switch_base_line(&key, specs, Some(r.baseline_mtime), r.reset_upper, &r.clear_paths).map_err(Into::into))
+                    .and_then(|specs| state.hub.switch_base_line(&key, specs, Some(r.baseline_mtime), r.reset_upper, &r.clear_paths))
+                    .and_then(|_| recovery::save_baseline(&vfs))
                 {
                     Ok(_) => ok_json(),
                     Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -452,8 +470,19 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn mount_line_blocking(state: &VfsHostState, req: MountLineRequest) -> Result<()> {
+pub fn mount_gate(home: &Path) -> Result<fs::File> {
+    Ok(fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(home.join("host.mounts.lock"))?)
+}
+
+fn mount_line_blocking(state: &VfsHostState, req: MountLineRequest, recovery_inode: Option<u64>) -> Result<()> {
+    let gate = mount_gate(&state.home)?;
+    gate.lock_shared()?;
     let key = hub_key(&req.project, &req.line_name);
+    // A client may have read the former endpoint just before publication.
+    if recovery_inode.is_none() && load_host_state(&state.home).is_some_and(|s| s.predecessor.is_some_and(|p| p.pid == std::process::id())) {
+        if !host_try_mount_line(&state.home, &req)? { bail!("successor declined mount"); }
+        return Ok(());
+    }
     if let Some(existing) = state.hub.get_line(&key) {
         if existing.state_dir() == Path::new(&req.state_dir) {
             return Ok(());
@@ -463,6 +492,9 @@ fn mount_line_blocking(state: &VfsHostState, req: MountLineRequest) -> Result<()
 
     let pool = ObjectPool::open(state.home.join("objects"))?;
     let layers = resolve_layer_specs(&state.home, &req.project, &req.layer_heads)?;
+    if layers.len() != req.layer_heads.len() {
+        bail!("missing layer heads for '{key}'");
+    }
     let state_dir = PathBuf::from(&req.state_dir);
     fs::create_dir_all(&state_dir)?;
     let mount_point = PathBuf::from(&req.mount_point);
@@ -486,11 +518,12 @@ fn mount_line_blocking(state: &VfsHostState, req: MountLineRequest) -> Result<()
     let mut mcfg = FuseMountConfig::new(&mount_point);
     mcfg.use_uring = req.use_uring;
     mcfg.no_open = true;
-    state.hub.mount_line(key, vfs, mcfg)?;
-    Ok(())
+    recovery::mount(state, key, vfs, mcfg, recovery_inode)
 }
 
 fn fork_line_blocking(state: &VfsHostState, req: ForkLineRequest) -> Result<()> {
+    let gate = mount_gate(&state.home)?;
+    gate.lock_shared()?;
     let src_key = hub_key(&req.project, &req.src_line);
     let dst_key = hub_key(&req.project, &req.dst_line);
     let src_vfs = state
@@ -503,6 +536,21 @@ fn fork_line_blocking(state: &VfsHostState, req: ForkLineRequest) -> Result<()> 
     fs::create_dir_all(&dst_mount)?;
 
     let forked = Arc::new(src_vfs.fork_state(&dst_state_dir, dst_key.clone())?);
+    // Only the source host can snapshot dirty state. During handoff let the
+    // successor open the child's journal, so the fork doesn't extend the drain.
+    if load_host_state(&state.home).is_some_and(|s| s.predecessor.is_some_and(|p| p.pid == std::process::id())) {
+        let line = Repo::open(&state.home, &req.project)?.get_line(&req.src_line)?.context("missing fork source")?;
+        let mount = MountLineRequest {
+            project: req.project, line_name: req.dst_line,
+            mount_point: req.dst_mount_point, state_dir: req.dst_state_dir,
+            baseline_mtime: forked.baseline_mtime(), write_policy: forked.write_policy(),
+            managed_links: req.dst_managed_links, layer_heads: line.layer_heads, use_uring: true,
+        };
+        forked.unmount();
+        drop(forked);
+        if !host_try_mount_line(&state.home, &mount)? { bail!("successor declined fork"); }
+        return Ok(());
+    }
     forked.attach_overlap_registry(state.hub.overlap_registry().clone());
     for (rel, target) in &req.dst_managed_links {
         forked.set_managed_link(rel, target)?;
@@ -510,8 +558,7 @@ fn fork_line_blocking(state: &VfsHostState, req: ForkLineRequest) -> Result<()> 
     let mut mcfg = FuseMountConfig::new(&dst_mount);
     mcfg.use_uring = true;
     mcfg.no_open = true;
-    state.hub.mount_line(dst_key, forked, mcfg)?;
-    Ok(())
+    recovery::mount(state, dst_key, forked, mcfg, None)
 }
 
 // =============================================================================
@@ -524,26 +571,42 @@ pub fn load_host_state(home: &Path) -> Option<HostStateFile> {
 }
 
 pub fn save_host_state(home: &Path, st: &HostStateFile) -> Result<()> {
-    fs::write(home.join("host.json"), serde_json::to_vec_pretty(st)?)?;
-    Ok(())
+    write_file_atomic(&home.join("host.json"), &serde_json::to_vec_pretty(st)?)
 }
 
 fn blocking_client() -> Result<reqwest::blocking::Client> {
     Ok(reqwest::blocking::Client::builder()
+        .no_proxy()
         .connect_timeout(std::time::Duration::from_millis(500))
         .timeout(std::time::Duration::from_secs(10))
         .build()?)
 }
 
+fn line_owner(home: &Path, project: &str, line: &str) -> Option<HostStateFile> {
+    let mut st = load_host_state(home)?;
+    if let Some(old) = st.predecessor.take()
+        && health_at(&old).is_some_and(|h| h.mounted_lines.contains(&hub_key(project, line))) {
+        return Some(*old);
+    }
+    Some(st)
+}
+
 pub fn host_health(home: &Path) -> Option<HostHealthResponse> {
     let st = load_host_state(home)?;
+    health_at(&st)
+}
+
+pub fn health_at(st: &HostStateFile) -> Option<HostHealthResponse> {
+    let addr: std::net::SocketAddr = st.control_addr.parse().ok()?;
+    if !addr.ip().is_loopback() { return None; }
     let cli = blocking_client().ok()?;
     let url = format!("http://{}/_host/health", st.control_addr);
     let resp = cli.get(url).send().ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    resp.json().ok()
+    let h: HostHealthResponse = resp.json().ok()?;
+    (h.pid == st.pid).then_some(h)
 }
 
 #[cfg(unix)]
@@ -690,7 +753,7 @@ pub fn host_try_unmount_line(home: &Path, project: &str, line_name: &str) -> Res
         }
     }
 
-    let Some(st) = load_host_state(home) else {
+    let Some(st) = line_owner(home, project, line_name) else {
         return Ok(false);
     };
     if !st.vfs_backend.starts_with("linux-fuse3") {
@@ -723,14 +786,12 @@ fn fskit_try_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     None
 }
 
-fn host_get_json<Resp: for<'de> Deserialize<'de>>(home: &Path, path_and_query: &str) -> Option<Resp> {
-    let st = load_host_state(home)?;
+fn host_get_json<Resp: for<'de> Deserialize<'de>>(st: &HostStateFile, path_and_query: &str) -> Option<Resp> {
     let resp = blocking_client().ok()?.get(format!("http://{}{path_and_query}", st.control_addr)).send().ok()?;
     resp.status().is_success().then(|| resp.json().ok()).flatten()
 }
 
-fn host_post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(home: &Path, path: &str, body: &Req) -> Option<Resp> {
-    let st = load_host_state(home)?;
+fn host_post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(st: &HostStateFile, path: &str, body: &Req) -> Option<Resp> {
     let resp = blocking_client().ok()?.post(format!("http://{}{path}", st.control_addr)).json(body).send().ok()?;
     resp.status().is_success().then(|| resp.json().ok()).flatten()
 }
@@ -742,7 +803,7 @@ pub fn host_try_checkpoint(home: &Path, project: &str, line_name: &str, label: &
     ) {
         return Some(out.epoch);
     }
-    host_post_json::<_, CheckpointResponse>(home, "/_host/checkpoint", &CheckpointRequest {
+    host_post_json::<_, CheckpointResponse>(&line_owner(home, project, line_name)?, "/_host/checkpoint", &CheckpointRequest {
         project: project.to_string(), line_name: line_name.to_string(), label: label.to_string(),
     }).map(|o| o.epoch)
 }
@@ -754,7 +815,7 @@ pub fn host_try_rollback(home: &Path, project: &str, line_name: &str, epoch: Opt
     ) {
         return Some(out.epoch);
     }
-    host_post_json::<_, CheckpointResponse>(home, "/_host/rollback", &RollbackRequest {
+    host_post_json::<_, CheckpointResponse>(&line_owner(home, project, line_name)?, "/_host/rollback", &RollbackRequest {
         project: project.to_string(), line_name: line_name.to_string(), epoch,
     }).map(|o| o.epoch)
 }
@@ -766,7 +827,7 @@ pub fn host_try_fork(home: &Path, req: &ForkLineRequest) -> Result<bool> {
     ).is_some() {
         return Ok(true);
     }
-    let Some(st) = load_host_state(home) else { return Ok(false); };
+    let Some(st) = line_owner(home, &req.project, &req.src_line) else { return Ok(false); };
     if !st.vfs_backend.starts_with("linux-fuse3") { return Ok(false); }
     let resp = blocking_client()?.post(format!("http://{}/_host/fork", st.control_addr)).json(req).send()?;
     Ok(resp.status().is_success())
@@ -883,9 +944,9 @@ pub fn host_try_switch_base(
             };
         }
     }
-    let Some(st) = load_host_state(home) else { return SwitchBaseStatus::NotMounted; };
+    let Some(st) = line_owner(home, project, line_name) else { return SwitchBaseStatus::NotMounted; };
     if !reset_upper {
-        match host_health(home) {
+        match health_at(&st) {
             Some(h) if h.partial_switch_base => {}
             Some(_) => return SwitchBaseStatus::UnsupportedHost,
             None => return SwitchBaseStatus::Failed,
@@ -910,7 +971,17 @@ pub fn host_try_switch_base(
 pub fn host_try_who_else(home: &Path, project: &str, rel_path: &str) -> Option<std::collections::HashMap<String, bool>> {
     let ep = percent_encode(rel_path);
     let out: WhoElseHostResponse = fskit_try_json::<(), _>(home, project, "GET", &format!("/_host/who-else?path={ep}"), None)
-        .or_else(|| host_get_json(home, &format!("/_host/who-else?project={}&path={ep}", percent_encode(project))))?;
+        .or_else(|| {
+            let st = load_host_state(home)?;
+            let url = format!("/_host/who-else?project={}&path={ep}", percent_encode(project));
+            let mut out: WhoElseHostResponse = host_get_json(&st, &url)?;
+            if let Some(old) = st.predecessor
+                && let Some(previous) = host_get_json::<WhoElseHostResponse>(&old, &url) {
+                out.covered_lines.extend(previous.covered_lines);
+                out.dirty_lines.extend(previous.dirty_lines);
+            }
+            Some(out)
+        })?;
     let dirty_set: std::collections::HashSet<String> = out.dirty_lines.into_iter().collect();
     Some(out.covered_lines.into_iter().map(|line| { let d = dirty_set.contains(&line); (line, d) }).collect())
 }
@@ -918,7 +989,7 @@ pub fn host_try_who_else(home: &Path, project: &str, rel_path: &str) -> Option<s
 pub fn host_try_fsmonitor(home: &Path, project: &str, line_name: &str, token: &str) -> Option<FsMonitorResponse> {
     let (ep, el, et) = (percent_encode(project), percent_encode(line_name), percent_encode(token));
     fskit_try_json::<(), _>(home, project, "GET", &format!("/_host/fsmonitor?line={el}&token={et}"), None)
-        .or_else(|| host_get_json(home, &format!("/_host/fsmonitor?project={ep}&line={el}&token={et}")))
+        .or_else(|| host_get_json(&line_owner(home, project, line_name)?, &format!("/_host/fsmonitor?project={ep}&line={el}&token={et}")))
 }
 
 /// Write/update `<home>/projects/<project>/layrfs2-project.json` consumed by `LayrFS2Shim.swift`

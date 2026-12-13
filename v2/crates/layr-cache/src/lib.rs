@@ -318,6 +318,7 @@ mod tests {
             adapter: "npm".to_string(),
             baseline_mtime: 1_700_000_000,
             lockfile_hash: Some(lock_hash),
+            ..Default::default()
         }
         .save(&nm_dir)
         .unwrap();
@@ -783,6 +784,28 @@ cat "$src" >> "$out"
         Ok(())
     }
 
+    #[test]
+    fn graph_platform_follows_checkout_compilers() -> anyhow::Result<()> {
+        let root = tmp_dir("pinned");
+        let clang = root.join("third_party/llvm-build/Release+Asserts/cr_build_revision");
+        let rust = root.join("third_party/rust-toolchain/VERSION");
+        let key = || PlatformKey::for_workspace("gn", &root);
+        write_file_all(&clang, b"clang-rev-a");
+        let a = key();
+        assert!(a.known());
+        write_file_all(&rust, b"rust-rev-1");
+        let b = key();
+        assert_ne!(a, b);
+        write_file_all(&clang, b"clang-rev-b");
+        assert_ne!(key(), b);
+        write_file_all(&clang, b"clang-rev-a");
+        assert_eq!(key(), b);
+        write_file_all(&rust, b"");
+        assert!(!key().known());
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn platform_key_tracks_tool_replacement() -> anyhow::Result<()> {
@@ -1237,7 +1260,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             origin_root: Some(old_root.to_string()),
             adapter: "cargo".to_string(),
             baseline_mtime: restored_baseline_secs,
-            lockfile_hash: None,
+            ..Default::default()
         }
         .save(&target)
         .unwrap();
@@ -1350,7 +1373,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             origin_root: Some("/old/ci/warm".to_string()),
             adapter: "cargo".to_string(),
             baseline_mtime: baseline_secs as i64,
-            lockfile_hash: None,
+            ..Default::default()
         }
         .save(&target)
         .unwrap();
@@ -2578,21 +2601,24 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let parent = PathBuf::from(&src.path);
         let native = cache_native_dir(&repo.project_dir, "parent", "out", "out");
         std::os::unix::fs::symlink(&native, parent.join("out")).unwrap();
-        let none = None::<fn() -> anyhow::Result<MaterializeReport>>;
+        let none = None::<fn(&mut store::RestoreBatch) -> anyhow::Result<MaterializeReport>>;
         for (i, target) in [format!("{}/out/stamp", parent.display()), "stamp".to_string()].iter().enumerate() {
             let graph = format!("rule w\n  command = echo CHILD > $out\nbuild {target}: w\n");
             write_file_all(&native.join("build.ninja"), graph.as_bytes());
             let child = PathBuf::from(repo.line_fork("parent", &format!("child{i}")).unwrap().path);
             let rep = CacheManager::adopt_or_restore(&repo, &format!("child{i}"), "out", &decl("out", "ninja"),
-                Some((&child.join("out"), &parent)), &child, none).unwrap().unwrap();
-            let warm = store::prepare_fuse_caches(&repo, &format!("fuse{i}"), &home.join(format!("mnt{i}")),
+                Some((&child.join("out"), &parent)), &child, &mut store::RestoreBatch::default(), none).unwrap().unwrap();
+            let mount = home.join(format!("mnt{i}"));
+            let mut warm = store::prepare_fuse_caches(&repo, &format!("fuse{i}"), &mount,
                 Some(&c1), 0, &[], Some(&src)).unwrap();
+            assert!(!warm.managed_links.contains_key("out"));
+            warm.finish_mount(&repo, &format!("fuse{i}"), &mount, Some(&c1)).unwrap();
             for rep in [&rep, &warm.reports[0]] {
                 assert_eq!(rep.preserved, i == 1, "{:?}", rep.diagnostic);
-                let attached = if rep.line_name.starts_with("child") { rep.symlink_path.clone() } else { rep.native_dir.clone() };
-                assert_eq!(fs::read_to_string(attached.join("build.ninja")).is_ok_and(|g| g == graph), i == 1);
+                assert_eq!(fs::read_to_string(rep.symlink_path.join("build.ninja")).is_ok_and(|g| g == graph), i == 1);
+                let expected = if i == 0 { "foreign absolute path" } else { "unverified_toolchain" };
+                assert!(rep.diagnostic.as_deref().is_some_and(|d| d.contains(expected)), "{rep:?}");
             }
-            assert!(warm.reports[0].diagnostic.as_deref().is_none_or(|d| d.contains("foreign absolute path")));
         }
         let _ = fs::remove_dir_all(&home);
     }

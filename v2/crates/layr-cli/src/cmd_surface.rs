@@ -555,8 +555,8 @@ pub(crate) fn build_run_digest(res: &layr_run::RunResult, job: &layr_run::Job) -
     let mut signal_lines: Vec<_> = signals.into_iter().flatten().map(|(line, n)| {
         if n == 1 { line } else { format!("{line} (×{n})") }
     }).collect();
-    if let Some(error) = job.cache_error.get() {
-        signal_lines.push(clip(&format!("warning: cache save failed: {error}")));
+    for warning in job.cache_warnings.lock().unwrap().iter() {
+        signal_lines.push(clip(&format!("warning: {warning}")));
     }
     layr_api::RunDigest {
         run: res.run.clone(),
@@ -731,6 +731,9 @@ pub fn cmd_push_unified(
 
 #[derive(clap::Args, Debug)]
 pub struct DaemonStartOptions {
+    /// Internal handoff, bound to the exact daemon being replaced.
+    #[arg(long, hide = true)]
+    pub replace_pid: Option<u32>,
     /// Daemon role: `local` (VFS + PeerServer + cc.sock), `peer` (PeerServer + GC + cc.sock), or `node` (EKS CoW mounts + optional containerd snapshotter)
     #[arg(long, default_value = "local")]
     pub role: String,
@@ -762,6 +765,7 @@ pub fn cmd_daemon_start(ctx: &CliCtx, opts: DaemonStartOptions) -> Result<()> {
             opts.listen,
             opts.autoupdate,
             opts.autoupdate_interval_secs,
+            opts.replace_pid,
         ),
         "peer" => cmd_net::cmd_peer_serve(
             ctx,

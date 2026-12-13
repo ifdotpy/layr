@@ -1,8 +1,7 @@
 //! Build-system relocation and hygiene adapters (`CargoAdapter`, `NodeAdapter`, `NinjaAdapter`)
 //! per ADR-0006.
 //!
-//! Relocation runs on the native host filesystem directory `<project>/caches/<line>/<name>`
-//! after reflink materialization. If any adapter detects corrupted metadata or unsafe foreign
+//! Relocation runs on a private copy of each cache after materialization. If any adapter detects corrupted metadata or unsafe foreign
 //! state, it returns `Err`, allowing `CacheManager` to degrade cleanly to a cold empty directory
 //! with a single diagnostic rather than corrupting a build.
 
@@ -28,39 +27,30 @@ pub struct PlatformKey {
 impl PlatformKey {
     pub fn current(toolchain: impl Into<String>) -> Self {
         let raw = toolchain.into();
-        let key = match cache_tool(&raw.to_ascii_lowercase()) {
-            Some(_) => Self::probe_toolchain(&raw),
-            None => raw,
-        };
+        let key = adapter_for_name(&raw).identity(&raw, Path::new(".")).unwrap_or(raw);
         Self::exact(std::env::consts::OS, std::env::consts::ARCH, key)
     }
 
     pub fn for_adapter(adapter: &str) -> Self {
-        Self::exact(std::env::consts::OS, std::env::consts::ARCH, Self::probe_toolchain(adapter))
+        Self::for_workspace(adapter, Path::new("."))
+    }
+
+    pub fn for_workspace(adapter: &str, root: &Path) -> Self {
+        let key = adapter_for_name(adapter).identity(adapter, root)
+            .unwrap_or_else(|| if adapter.is_empty() { "none".into() } else { adapter.to_ascii_lowercase() });
+        Self::exact(std::env::consts::OS, std::env::consts::ARCH, key)
     }
 
     pub fn exact(os: impl Into<String>, arch: impl Into<String>, toolchain: impl Into<String>) -> Self {
         Self { os: os.into(), arch: arch.into(), toolchain: toolchain.into() }
     }
 
-    /// Failed probes are not evidence that two installations are compatible.
-    pub(crate) fn known(&self) -> bool {
-        !matches!(self.toolchain.as_str(), "rustc-unknown" | "node-unknown" | "clang-unknown")
+    pub fn known(&self) -> bool {
+        !self.toolchain.ends_with("-unknown")
     }
 
-    /// Re-probe on each operation. Long-lived clients can outlive a toolchain upgrade.
     pub fn probe_toolchain(adapter: &str) -> String {
-        let key = adapter.to_ascii_lowercase();
-        let Some(bin) = cache_tool(&key) else {
-            return if key.is_empty() { "none".into() } else { key };
-        };
-        let probe = |name| {
-            let output = Command::new(name).arg("--version").output().ok()?;
-            if !output.status.success() { return None; }
-            first_line(&String::from_utf8_lossy(&output.stdout))
-        };
-        probe(bin).or_else(|| if bin == "clang" { probe("cc") } else { None })
-            .unwrap_or_else(|| format!("{bin}-unknown"))
+        Self::for_adapter(adapter).toolchain
     }
 }
 
@@ -71,17 +61,39 @@ pub fn workspace_cache(name: Option<&str>) -> layr_core::CacheDecl {
     }
 }
 
-fn cache_tool(adapter: &str) -> Option<&'static str> {
-    match adapter {
-        "cargo" | "rust" => Some("rustc"),
-        "ninja" | "gn" => Some("clang"),
-        "npm" | "pnpm" | "yarn" | "node" => Some("node"),
-        _ => None,
-    }
+fn version(mut command: Command) -> Option<String> {
+    let output = command.arg("--version").output().ok()?;
+    if !output.status.success() { return None; }
+    std::str::from_utf8(&output.stdout).ok()?.lines().map(str::trim).find(|s| !s.is_empty()).map(str::to_owned)
 }
 
-fn first_line(output: &str) -> Option<String> {
-    output.lines().map(str::trim).find(|s| !s.is_empty()).map(str::to_owned)
+pub(crate) fn executable_path(bin: &str, search: &str, root: &Path) -> Option<PathBuf> {
+    std::env::split_paths(search).map(|p| root.join(p).join(bin)).find(|p| {
+        let Ok(meta) = p.metadata() else { return false };
+        #[cfg(unix)]
+        if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 == 0 { return false; }
+        meta.is_file()
+    })
+}
+
+fn executable_digest(bin: &str, search: &str, root: &Path) -> Option<String> {
+    crate::digest_cache::hash_file_blake3_cached(&executable_path(bin, search, root)?).ok()
+}
+
+fn workspace_binary(bin: &str, root: &Path) -> Option<String> {
+    let path = executable_path(bin, &std::env::var("PATH").ok()?, root)?;
+    workspace_binary_at(bin, root, &path)
+}
+
+fn workspace_binary_at(bin: &str, root: &Path, path: &Path) -> Option<String> {
+    let digest = crate::digest_cache::hash_file_blake3_cached(path).ok()?;
+    Some(format!("{}:{digest}", workspace_version(bin, root)?))
+}
+
+fn workspace_version(bin: &str, root: &Path) -> Option<String> {
+    let mut command = Command::new(bin);
+    command.current_dir(root);
+    version(command)
 }
 
 /// Probe only explicitly declared tools. An unverified identity never permits reuse.
@@ -89,23 +101,21 @@ pub fn check_tools(tools: &[String], env: &BTreeMap<String, String>,
                    mut command: impl FnMut(&str) -> Option<Command>) -> Option<Vec<String>> {
     if tools.is_empty() { return Some(Vec::new()); }
     let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok())?;
-    let search = blake3::hash(path.as_bytes());
     tools.iter().map(|name| {
-        let bin = match name.as_str() {
-            "rust" => "rustc",
-            "rustc" | "cargo" | "node" | "npm" | "pnpm" | "yarn" | "bun" | "tsc"
-            | "ninja" | "gn" | "clang" | "cc" => name,
-            _ => return None,
-        };
-        let output = command(bin)?.arg("--version").envs(env).output().ok()?;
-        if !output.status.success() { return None; }
-        let version = String::from_utf8(output.stdout).ok()?;
-        Some(format!("{name}:{search}:{}", first_line(&version)?))
+        if name != &name.to_ascii_lowercase() { return None; }
+        let adapter = adapter_for_name(name);
+        let bin = adapter.executable(name)?;
+        let mut probe = command(bin)?;
+        probe.envs(env);
+        let cwd = probe.get_current_dir().unwrap_or(Path::new("."));
+        let digest = executable_digest(bin, &path, cwd)?;
+        let stamp = adapter.checkout_identity(name, cwd)?;
+        Some(format!("{name}:{digest}:{stamp}:{}", version(probe)?))
     }).collect()
 }
 
 pub fn adapter_is_mtime_based(adapter: &str) -> bool {
-    matches!(adapter.to_ascii_lowercase().as_str(), "cargo" | "rust" | "ninja" | "gn")
+    adapter_for_name(adapter).uses_mtime()
 }
 
 /// Sidecar metadata stored inside content-addressed cache trees so relocation adapters
@@ -119,13 +129,41 @@ pub struct CacheOriginMeta {
     pub baseline_mtime: i64,
     #[serde(default)]
     pub lockfile_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<PlatformKey>,
+    /// Source revision of a saved build, retained when copying a live directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_commit: Option<String>,
+    /// Moving a graph within a checkout changes the meaning of its relative inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_path: Option<PathBuf>,
 }
 
 impl CacheOriginMeta {
+    /// Never label an existing build with a different compiler or graph location.
+    pub fn check_save(dir: &Path, path: Option<&Path>, platform: &PlatformKey) -> Result<()> {
+        let Some(saved) = Self::load(dir)? else { return Ok(()); };
+        if let Some(path) = path { saved.check_path(path)?; }
+        if saved.platform.is_some_and(|p| p != *platform) {
+            bail!("toolchain_changed: start a clean build before saving {}", dir.display());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_path(&self, path: &Path) -> Result<()> {
+        if let Some(old) = &self.graph_path && old != path {
+            bail!("cache_path_changed: {} moved to {}. Regenerate the build graph", old.display(), path.display());
+        }
+        Ok(())
+    }
+
     pub fn load(cache_dir: &Path) -> Result<Option<Self>> {
         let p = cache_dir.join(CACHE_META_FILE);
-        if !p.is_file() {
-            return Ok(None);
+        match p.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+            Ok(m) if !m.is_file() => bail!("unsafe cache metadata {}", p.display()),
+            Ok(_) => {}
         }
         let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
         let meta: Self =
@@ -137,8 +175,7 @@ impl CacheOriginMeta {
         let p = cache_dir.join(CACHE_META_FILE);
         let bytes = serde_json::to_vec_pretty(self)?;
         if p.symlink_metadata().is_ok_and(|m| m.is_symlink()) { bail!("unsafe cache metadata link {}", p.display()); }
-        fs::write(&p, bytes).with_context(|| format!("write {}", p.display()))?;
-        Ok(())
+        crate::cache_common::write_output_file_atomic(&p, &bytes, "meta", false)
     }
 }
 
@@ -175,6 +212,20 @@ pub struct SweepReport {
 pub trait CacheAdapter: Send + Sync {
     fn name(&self) -> &'static str;
 
+    /// Only registered executable names are eligible for check reuse.
+    fn executable<'a>(&self, name: &'a str) -> Option<&'a str> { Some(name) }
+
+    fn checkout_identity(&self, _name: &str, _root: &Path) -> Option<String> { Some(String::new()) }
+
+    /// Probe the destination, since tool selection may depend on the checkout.
+    /// No identity means a plain directory without a toolchain requirement.
+    fn identity(&self, _: &str, root: &Path) -> Option<String> {
+        Some(workspace_binary(self.name(), root).unwrap_or_else(|| format!("{}-unknown", self.name())))
+    }
+
+    fn uses_mtime(&self) -> bool { false }
+    fn in_workspace(&self) -> bool { false }
+
     /// Some adapters verify dependencies in the destination checkout after mount.
     fn needs_workspace(&self) -> bool { false }
     fn capture_inputs(&self, _root: &Path, _meta: &mut CacheOriginMeta) -> Result<()> { Ok(()) }
@@ -189,13 +240,19 @@ pub trait CacheAdapter: Send + Sync {
     }
 }
 
+const C_DRIVERS: [&str; 6] = ["clang", "clang++", "cc", "c++", "gcc", "g++"];
+
 /// Resolve an adapter implementation by its `layr.toml` adapter name.
 pub fn adapter_for_name(name: &str) -> Box<dyn CacheAdapter> {
     match name.to_ascii_lowercase().as_str() {
         "cargo" | "rust" => Box::new(CargoAdapter),
         "npm" | "pnpm" | "yarn" | "bun" | "node" => Box::new(NodeAdapter),
-        "ninja" | "gn" => Box::new(NinjaAdapter),
-        _ => Box::new(NoopAdapter),
+        "ninja" | "gn" | "siso" => Box::new(NinjaAdapter),
+        key => match C_DRIVERS.into_iter().chain(["python", "python3", "vpython3",
+                      "rustc", "tsc", "autoninja", "gclient"]).find(|&bin| bin == key) {
+            Some(bin) => Box::new(ExecutableAdapter(bin)),
+            None => Box::new(NoopAdapter),
+        },
     }
 }
 
@@ -246,6 +303,17 @@ enum CargoFileKind {
 const CARGO_SWEEP_LIVE_WINDOW: Duration = Duration::from_secs(7 * 86_400);
 
 impl CacheAdapter for CargoAdapter {
+    fn executable<'a>(&self, name: &'a str) -> Option<&'a str> {
+        Some(if name == "rust" { "rustc" } else { name })
+    }
+
+    fn identity(&self, _: &str, root: &Path) -> Option<String> {
+        Some(workspace_version("rustc", root).unwrap_or_else(|| "rustc-unknown".into()))
+    }
+
+    fn uses_mtime(&self) -> bool { true }
+    fn needs_workspace(&self) -> bool { true }
+
     fn name(&self) -> &'static str {
         "cargo"
     }
@@ -1012,6 +1080,10 @@ impl NodeAdapter {
 }
 
 impl CacheAdapter for NodeAdapter {
+    fn identity(&self, _: &str, root: &Path) -> Option<String> {
+        Some(workspace_version("node", root).unwrap_or_else(|| "node-unknown".into()))
+    }
+
     fn name(&self) -> &'static str {
         "npm"
     }
@@ -1165,62 +1237,135 @@ pub struct NinjaAdapter;
 const NINJA_DEPS_MAGIC: &[u8; 12] = b"# ninjadeps\n";
 
 impl CacheAdapter for NinjaAdapter {
-    fn name(&self) -> &'static str {
-        "ninja"
+    fn uses_mtime(&self) -> bool { true }
+    fn in_workspace(&self) -> bool { true }
+
+    fn checkout_identity(&self, _: &str, root: &Path) -> Option<String> {
+        checkout_revisions(root, &[CLANG_REVISION, RUST_REVISION])
     }
+
+    fn identity(&self, name: &str, root: &Path) -> Option<String> {
+        let name = &*name.to_ascii_lowercase();
+        let probe = || {
+            let revisions = self.checkout_identity(name, root)?;
+            // A graph can mix drivers. Neither clang++ nor c++ has to be an
+            // alias of the C compiler, even in a checkout with pinned tools.
+            let search = std::env::var("PATH").ok()?;
+            let drivers = C_DRIVERS.par_iter().filter_map(|&bin| {
+                let path = executable_path(bin, &search, root)?;
+                Some(workspace_binary_at(bin, root, &path).map(|id| (bin, id)))
+            }).collect::<Option<Vec<_>>>()?;
+            if drivers.is_empty() && !root.join(CLANG_REVISION).is_file() { return None; }
+            let compiler = blake3::hash(&serde_json::to_vec(&drivers).ok()?);
+            let builder = match name {
+                "siso" => workspace_version("siso", root)?,
+                "gn" => workspace_version("gn", root).unwrap_or_default(),
+                _ => workspace_version("ninja", root).unwrap_or_default(),
+            };
+            Some(format!("{name}:{compiler}:{revisions}:{builder}"))
+        };
+        Some(probe().unwrap_or_else(|| format!("{name}-unknown")))
+    }
+
+    fn name(&self) -> &'static str { "ninja" }
 
     fn relocate(&self, ctx: &RelocateContext) -> Result<RelocateReport> {
-        if !ctx.cache_dir.is_dir() {
-            bail!("ninja cache dir does not exist: {}", ctx.cache_dir.display());
+        let meta = CacheOriginMeta::load(&ctx.cache_dir)?;
+        let old = ctx.old_root.as_deref().or_else(|| meta.as_ref()?.origin_root.as_deref().map(Path::new));
+        let baseline = clamp_baseline_mtime(ctx.baseline_mtime);
+        let mut rep = RelocateReport { baseline_mtime: Some(baseline), ..Default::default() };
+        verify_graph(&ctx.cache_dir, old, ctx, baseline, &mut rep)?;
+        if rep.checked_files == 0 && fs::read_dir(&ctx.cache_dir)?.any(|e| e.is_ok_and(|e| e.file_name() != CACHE_META_FILE)) {
+            bail!("unsupported_format: no build graph in {}", ctx.cache_rel_path);
         }
-
-        let origin_meta = CacheOriginMeta::load(&ctx.cache_dir)?;
-        let old_root = ctx
-            .old_root
-            .clone()
-            .or_else(|| origin_meta.as_ref().and_then(|m| m.origin_root.as_deref().map(PathBuf::from)));
-        let old_prefix = old_root.as_ref().map(|p| normalize_prefix(p));
-        let new_prefix = normalize_prefix(&ctx.new_root);
-
-        let mut checked = 0usize;
-
-        // 1. Verify `build.ninja` (and top-level `*.ninja`) have 0 foreign absolute paths
-        for entry in fs::read_dir(&ctx.cache_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if entry.file_type()?.is_file()
-                && path.extension().and_then(|e| e.to_str()) == Some("ninja")
-            {
-                checked += 1;
-                verify_ninja_file(&path, old_prefix.as_deref(), &new_prefix)?;
-            }
-        }
-
-        // 2. Verify `.ninja_deps` binary log if present
-        let deps_path = ctx.cache_dir.join(".ninja_deps");
-        if deps_path.is_file() {
-            checked += 1;
-            verify_ninja_deps(&deps_path, old_prefix.as_deref(), &new_prefix)?;
-        }
-
-        let effective_baseline = clamp_baseline_mtime(ctx.baseline_mtime);
-        for marker in [".ninja_log", ".ninja_deps", "build.ninja"] {
-            let p = ctx.cache_dir.join(marker);
-            if p.is_file() {
-                let _ = clamp_file_mtime_to_baseline(&p, effective_baseline, false);
-            }
-        }
-
-        Ok(RelocateReport {
-            rewritten_files: 0,
-            checked_files: checked,
-            baseline_mtime: Some(effective_baseline),
-            notes: vec![format!(
-                "ninja build graph verified relative (0 foreign abs paths; baseline_mtime={})",
-                effective_baseline
-            )],
-        })
+        Ok(rep)
     }
+}
+
+// Chromium writes these revision files when installing its hermetic compilers.
+// Read them as data. Never execute a binary just because it is in a checkout.
+const CLANG_REVISION: &str = "third_party/llvm-build/Release+Asserts/cr_build_revision";
+const RUST_REVISION: &str = "third_party/rust-toolchain/VERSION";
+
+fn checkout_revisions(root: &Path, paths: &[&str]) -> Option<String> {
+    let mut hash = blake3::Hasher::new();
+    for rel in paths {
+        let path = root.join(rel);
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(meta) if meta.is_file() && (1..=4096).contains(&meta.len()) => {}
+            _ => return None,
+        }
+        let bytes = fs::read(path).ok()?;
+        hash.update(rel.as_bytes()).update(blake3::hash(&bytes).as_bytes());
+    }
+    Some(hash.finalize().to_hex().to_string())
+}
+
+/// An output ahead of the local clock could mask even a newly edited input.
+#[derive(Debug)]
+pub(crate) struct FutureOutput(PathBuf);
+
+impl std::fmt::Display for FutureOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cached output {} is ahead of the local clock", self.0.display())
+    }
+}
+
+impl std::error::Error for FutureOutput {}
+
+fn verify_graph(dir: &Path, old: Option<&Path>, ctx: &RelocateContext, baseline: i64, report: &mut RelocateReport) -> Result<()> {
+    let root = &ctx.new_root;
+    let old_prefix = old.map(normalize_prefix);
+    let new_prefix = normalize_prefix(root);
+    let mut siso = false;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        // The freshly written origin record follows the FUSE upper clock.
+        // It is owned by Layr, never an output of the build graph.
+        if dir == ctx.cache_dir && entry.file_name() == CACHE_META_FILE { continue; }
+        let path = entry.path();
+        let meta = entry.metadata()?;
+        let kind = meta.file_type();
+        if kind.is_file() && meta.modified()? > SystemTime::now() {
+            bail!(FutureOutput(path));
+        }
+        if kind.is_dir() {
+            verify_graph(&path, old, ctx, baseline, report)?;
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == ".siso_deps" && !dir.join(".siso_fs_state").is_file() {
+            bail!("unsupported_format: Siso dependencies without filesystem state");
+        }
+        if name.ends_with(".ninja") || matches!(&*name, "build.ninja.d" | "args.gn" | ".ninja_deps" | ".siso_fs_state") {
+            if !kind.is_file() { bail!("unsafe build metadata {}", path.display()); }
+            match &*name {
+                ".ninja_deps" => verify_ninja_deps(&path, old_prefix.as_deref(), &new_prefix)?,
+                ".siso_fs_state" => siso = true,
+                _ => verify_ninja_file(&path, old_prefix.as_deref(), &new_prefix)?,
+            }
+            report.checked_files += 1;
+        }
+        if kind.is_file() && matches!(&*name, ".ninja_log" | ".ninja_deps" | "build.ninja") {
+            clamp_file_mtime_to_baseline(&path, baseline, false)?;
+        }
+    }
+    // Relocation consumes Siso's journal. Finish verifying this directory
+    // before allowing Siso to modify its entries at their final paths.
+    if siso {
+        let from = old.context("missing original Siso workspace")?;
+        if from != root {
+            let output = Command::new("siso").current_dir(root).args(["fs", "relocate", "-C"])
+                .arg(dir).arg("-from").arg(from).output().context("siso fs relocate")?;
+            if !output.status.success() {
+                bail!("siso fs relocate: {}", String::from_utf8_lossy(&output.stderr).lines().next().unwrap_or("failed"));
+            }
+            report.rewritten_files += 1;
+        }
+    }
+    Ok(())
 }
 
 fn verify_ninja_file(path: &Path, old_prefix: Option<&str>, new_prefix: &str) -> Result<()> {
@@ -1271,11 +1416,11 @@ fn verify_ninja_file(path: &Path, old_prefix: Option<&str>, new_prefix: &str) ->
 fn verify_ninja_deps(path: &Path, old_prefix: Option<&str>, new_prefix: &str) -> Result<()> {
     let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     if raw.len() < 16 || &raw[..12] != NINJA_DEPS_MAGIC {
-        bail!("corrupted .ninja_deps header in {}", path.display());
+        bail!("unsupported_format: corrupted .ninja_deps header in {}", path.display());
     }
     let version = u32::from_le_bytes(raw[12..16].try_into()?);
     if version != 3 && version != 4 {
-        bail!("unsupported .ninja_deps version {version} in {}", path.display());
+        bail!("unsupported_format: unsupported .ninja_deps version {version} in {}", path.display());
     }
 
     let mut pos = 16usize;
@@ -1342,7 +1487,25 @@ fn is_foreign_abs_path(p: &str, old_prefix: Option<&str>, new_prefix: &str) -> b
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopAdapter;
 
+struct ExecutableAdapter(&'static str);
+
+impl CacheAdapter for ExecutableAdapter {
+    fn needs_workspace(&self) -> bool { true }
+    fn checkout_identity(&self, name: &str, root: &Path) -> Option<String> {
+        match name {
+            "clang" | "clang++" => checkout_revisions(root, &[CLANG_REVISION]),
+            "rustc" => checkout_revisions(root, &[RUST_REVISION]),
+            _ => Some(String::new()),
+        }
+    }
+    fn name(&self) -> &'static str { self.0 }
+    fn relocate(&self, ctx: &RelocateContext) -> Result<RelocateReport> { NoopAdapter.relocate(ctx) }
+}
+
 impl CacheAdapter for NoopAdapter {
+    fn executable<'a>(&self, _: &'a str) -> Option<&'a str> { None }
+    fn identity(&self, _: &str, _: &Path) -> Option<String> { None }
+
     fn name(&self) -> &'static str {
         "none"
     }

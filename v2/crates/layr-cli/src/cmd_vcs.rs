@@ -1649,7 +1649,7 @@ pub(crate) fn create_line_with_policy(
         bail!("write policy (--read-only / --allow-write / --deny-write) requires a live LayrFS host (layr host start)");
     }
     let (line, mut caches) = repo.create_native_line(&name, from.as_deref(), attach_path.as_deref(), !no_private, None,
-        |line| crate::cmd_collab::warm_line(repo, line, mounts, None))?;
+        |line| crate::cmd_collab::warm_line(repo, line, mounts, None, false))?;
     crate::cmd_collab::report_missing(&mut caches, mounts);
     if cfg!(target_os = "macos") {
         let state_dir = repo.project_dir.join("vfs-state").join(line.storage_key());
@@ -1708,14 +1708,12 @@ pub(crate) fn close_line_checked(ctx: &CliCtx, repo: &Repo, name: &str, force: b
         bail!("line '{name}' not found");
     };
     if !force {
-        if let Some(fm) = host_try_fsmonitor(&ctx.home, &repo.project, name, "0") {
-            let dirty = fm.dirty_paths.as_deref().unwrap_or(&fm.paths);
-            if !dirty.is_empty() {
-                bail!("line '{name}' has uncommitted changes in live LayrFS ({}); commit or pass --force", dirty.len());
-            }
-        } else if offline_vfs_state_dirty(&repo.project_dir.join("vfs-state").join(lr.storage_key()))? {
+        let live = host_try_fsmonitor(&ctx.home, &repo.project, name, "0");
+        if live.is_none() && offline_vfs_state_dirty(&repo.project_dir.join("vfs-state").join(lr.storage_key()))? {
             bail!("line '{name}' has offline LayrFS state; start `layr host` to verify cleanliness or pass --force");
         }
+        // A live journal also records ignored files and reverted edits.
+        // Let the same layer scan as status decide what remains unsaved.
         repo.check_line_clean_for_delete_unlocked(name)?;
     }
     preflight_fskit_manifest_writable(&ctx.home, &repo.project)?;
@@ -1771,7 +1769,7 @@ fn create_fuse_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
         })?
     };
     if !mounted { bail!("host declined live FUSE line '{}'", line.name); }
-    if let Err(e) = warm.finish_mount(repo, &line.name, &mount, head).and_then(|_| repo.register_fuse_line(&line)) {
+    if let Err(e) = warm.finish_line(repo, &line).and_then(|_| repo.register_fuse_line(&line)) {
         if !host_try_unmount_line(&repo.home, &repo.project, &line.name).unwrap_or(false) { owned.disarm(); }
         return Err(e);
     }
@@ -1797,7 +1795,7 @@ pub(crate) fn fork_line(repo: &Repo, dst: String, name: String, mounts: &[String
         create_fuse_line(repo, dst, src.layer_heads.clone(), Some(&src), mounts, Default::default())
     } else {
         let (line, mut caches) = repo.create_native_line(&dst, None, None, true, Some(&src),
-            |line| crate::cmd_collab::warm_line(repo, line, mounts, Some(Path::new(&src.path))))?;
+            |line| crate::cmd_collab::warm_line(repo, line, mounts, Some(Path::new(&src.path)), false))?;
         crate::cmd_collab::report_missing(&mut caches, mounts);
         Ok(CreatedLine { line, caches })
     }

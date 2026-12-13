@@ -1,6 +1,8 @@
+pub mod lifecycle;
+
 use crate::context::CliCtx;
 use crate::host_vfs::{
-    bind_host_control_server, host_health, load_host_state, save_host_state, HostStateFile,
+    bind_host_control_server, health_at, load_host_state, save_host_state, HostStateFile,
     VfsHostState,
 };
 use anyhow::{anyhow, bail, Result};
@@ -261,6 +263,7 @@ async fn wait_for_shutdown_signal() -> Result<()> {
 pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
     let cfg = GlobalConfig::load_or_init(&ctx.home)?;
     let flags = opts.flags;
+    let _owner = (!flags.enable_pair).then(|| lifecycle::Lease::claim(&ctx.home, None)).transpose()?;
     let pair_state = if flags.enable_pair {
         let proj = flags.pair_project.or_else(|| ctx.project.clone());
         let ps = match opts.pair_caps.clone() {
@@ -326,9 +329,13 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
         // Write host status file so `layr2 host status` / `stop` can inspect it
         // (skip during ephemeral `trust invite` / `trust pair` so a live daemon's host.json is preserved).
         if owns_host_files {
-            let _ = save_host_state(
+            save_host_state(
                 &ctx.home,
                 &HostStateFile {
+                    predecessor: None,
+                    version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                    autoupdate_interval_secs: None,
+                    recovery_errors: Default::default(),
                     pid: std::process::id(),
                     listen_addr: addr.to_string(),
                     control_addr: String::new(),
@@ -336,7 +343,7 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
                     uring_available: layr_vfs_fuse::fuse_uring_available(),
                     started_at: layr_core::now_unix(),
                 },
-            );
+            )?;
         }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -394,7 +401,7 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
             let _ = task.await;
         }
         if owns_host_files {
-            let _ = fs::remove_file(ctx.home.join("host.json"));
+            lifecycle::clear_owned_state(&ctx.home);
         }
         if let Some((_, cc_shutdown)) = cc_uds {
             let _ = cc_shutdown.send(());
@@ -968,10 +975,12 @@ pub fn cmd_host_start(
     listen: String,
     autoupdate: bool,
     autoupdate_interval_secs: u64,
+    replace_pid: Option<u32>,
 ) -> Result<()> {
     // Thin optional OS host (`ADR-0002`, `ADR-0005`): runs live LayrFS/FUSE hub + HTTP/2 PeerServer
     // WITHOUT ever holding SQLite write locks or owning CLI transactions!
     let cfg = GlobalConfig::load_or_init(&ctx.home)?;
+    let mut lease = lifecycle::Lease::claim(&ctx.home, replace_pid)?;
     let enable_autoupdate = autoupdate
         || std::env::var("LAYR_AUTOUPDATE")
             .ok()
@@ -979,22 +988,96 @@ pub fn cmd_host_start(
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         let vfs_state = Arc::new(VfsHostState::new(ctx.home.clone()));
-        let sync_task = vfs_state.sync.clone().spawn();
         let (control_addr, control_shutdown) = bind_host_control_server(vfs_state.clone()).await?;
-        let handler = build_remote_run_handler(ctx.home.clone());
-        let server = PeerServer::bind(&ctx.home, &listen, None, Some(handler)).await?;
-        let cc_uds = crate::cc_daemon::spawn_cc_uds_server(ctx.home.clone()).ok();
-        let peer_addr = server.local_addr();
-
-        let state_file = HostStateFile {
+        #[cfg(unix)]
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        // One signal subscription spans publication, handoff and active service.
+        // A signal received during promotion must still reach the new owner.
+        let shutdown = async {
+            #[cfg(unix)]
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+            #[cfg(not(unix))]
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        tokio::pin!(shutdown);
+        let mut state_file = HostStateFile {
+            predecessor: lease.previous.take(),
+            version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            autoupdate_interval_secs: enable_autoupdate.then_some(autoupdate_interval_secs.max(60)),
+            recovery_errors: Default::default(),
             pid: std::process::id(),
-            listen_addr: peer_addr.to_string(),
+            listen_addr: listen.clone(),
             control_addr: control_addr.to_string(),
             vfs_backend: vfs_state.vfs_backend.clone(),
             uring_available: layr_vfs_fuse::fuse_uring_available(),
             started_at: layr_core::now_unix(),
         };
+        if let Some(old) = &state_file.predecessor {
+            // Publish only after the control listener is live. Existing mounts
+            // stay with their owner, even if this CLI or its caller exits.
+            state_file.listen_addr = old.listen_addr.clone();
+            state_file.recovery_errors.clone_from(&old.recovery_errors);
+            let gate = crate::host_vfs::mount_gate(&ctx.home)?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match gate.try_lock() {
+                    Ok(()) => break,
+                    Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                    }
+                    Err(e) => bail!("cannot start handoff while mounts are changing: {e}"),
+                }
+            }
+            if !load_host_state(&ctx.home).is_some_and(|s| s.pid == old.pid && s.control_addr == old.control_addr) {
+                bail!("daemon changed before handoff");
+            }
+            save_host_state(&ctx.home, &state_file)?;
+            drop(gate);
+            tokio::select! {
+                result = lease.wait_for_owner() => result?,
+                _ = &mut shutdown => {
+                    let result = lease.begin_shutdown(&ctx.home);
+                    let _ = vfs_state.hub.unmount_all();
+                    return result;
+                }
+            }
+        }
+
+        // If another service acquired the peer port during handoff, keep
+        // serving mounts and retry. Never tear down the new VFS on bind error.
+        let server = loop {
+            let handler = build_remote_run_handler(ctx.home.clone());
+            match PeerServer::bind(&ctx.home, &state_file.listen_addr, None, Some(handler)).await {
+                Ok(server) => break server,
+                Err(e) if state_file.predecessor.is_some() => {
+                    state_file.recovery_errors.insert("peer".to_owned(), format!("{e:#}"));
+                    let _ = save_host_state(&ctx.home, &state_file);
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        _ = &mut shutdown => {
+                            lifecycle::clear_owned_state(&ctx.home);
+                            let _ = vfs_state.hub.unmount_all();
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let peer_addr = server.local_addr();
+        let cc_uds = crate::cc_daemon::spawn_cc_uds_server(ctx.home.clone()).ok();
+        state_file.listen_addr = peer_addr.to_string();
+        state_file.predecessor = None;
+        state_file.recovery_errors = crate::host_vfs::recovery::recover(&vfs_state);
+        for (key, error) in &state_file.recovery_errors {
+            eprintln!("layr daemon: could not recover {key}: {error}");
+        }
+        let sync_task = vfs_state.sync.clone().spawn();
         save_host_state(&ctx.home, &state_file)?;
+        lease.activated();
 
         let autoupdate_task = if enable_autoupdate {
             let interval_s = autoupdate_interval_secs.max(60);
@@ -1046,33 +1129,24 @@ pub fn cmd_host_start(
             println!("  update:  enabled (every {}s from https://cloud.layr.ws/p/layr)", autoupdate_interval_secs.max(60));
         }
 
-        #[cfg(unix)]
-        {
-            let mut sigterm =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = sigterm.recv() => {}
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            tokio::signal::ctrl_c().await?;
-        }
+        let retiring = tokio::select! {
+            _ = &mut shutdown => None,
+            gate = lifecycle::retire_when_idle(&vfs_state, &lease) => Some(gate),
+        };
 
         if let Some(t) = autoupdate_task {
             t.abort();
         }
         sync_task.abort();
         vfs_state.hub.overlap_registry().set_dirty_listener(None);
-        let _ = fs::remove_file(ctx.home.join("host.json"));
+        let result = if retiring.is_none() { lease.begin_shutdown(&ctx.home) } else { Ok(()) };
         if let Some((_, cc_shutdown)) = cc_uds {
             let _ = cc_shutdown.send(());
         }
         let _ = control_shutdown.send(());
         let _ = vfs_state.hub.unmount_all();
         server.shutdown();
-        Ok::<_, anyhow::Error>(())
+        result
     })
 }
 
@@ -1081,10 +1155,14 @@ pub fn cmd_host_status(ctx: &CliCtx) -> Result<()> {
         println!("layr-host: not running (CLI operates daemonless directly on SQLite WAL)");
         return Ok(());
     };
-    let live = host_health(&ctx.home);
+    let mut live = health_at(&st);
+    let draining = st.predecessor.as_deref().and_then(health_at);
+    if let (Some(h), Some(old)) = (&mut live, &draining) {
+        h.mounted_lines.extend(old.mounted_lines.iter().cloned());
+        h.mounted_lines.sort();
+    }
     if ctx.json {
-        println!("{}", serde_json::json!({ "state": st, "live": live }));
-        return Ok(());
+        return ctx.emit_json(&serde_json::json!({ "state": st, "live": live, "draining": draining }));
     }
     if let Some(h) = live {
         let sync_suffix = match h.sync.as_ref() {
@@ -1102,31 +1180,30 @@ pub fn cmd_host_status(ctx: &CliCtx) -> Result<()> {
             _ => String::new(),
         };
         println!(
-            "layr-host: RUNNING pid={} peer=http://{} control=http://{} vfs={} uring={} mounted={:?}{sync_suffix}",
-            h.pid, st.listen_addr, st.control_addr, h.vfs_backend, h.uring_available, h.mounted_lines
+            "layr-host: RUNNING pid={} version={} peer=http://{} control=http://{} vfs={} uring={} mounted={:?}{sync_suffix}",
+            h.pid, h.version.as_deref().unwrap_or("unknown"), st.listen_addr, st.control_addr, h.vfs_backend, h.uring_available, h.mounted_lines
         );
     } else {
         println!(
-            "layr-host: pid={} peer=http://{} control=http://{} (control unreachable)",
-            st.pid, st.listen_addr, st.control_addr
+            "layr-host: pid={} version={} peer=http://{} control=http://{} (control unreachable)",
+            st.pid, st.version.as_deref().unwrap_or("unknown"), st.listen_addr, st.control_addr
         );
+    }
+    if let Some(old) = draining {
+        println!("  draining pid={} version={} mounted={:?}", old.pid, old.version.as_deref().unwrap_or("unknown"), old.mounted_lines);
+    }
+    for (key, error) in st.recovery_errors {
+        println!("  could not recover {key}: {error}");
     }
     Ok(())
 }
 
 pub fn cmd_host_stop(ctx: &CliCtx) -> Result<()> {
-    let p = ctx.home.join("host.json");
     let Some(st) = load_host_state(&ctx.home) else {
         println!("layr-host: not running");
         return Ok(());
     };
-    #[cfg(unix)]
-    {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &st.pid.to_string()])
-            .status();
-    }
-    let _ = fs::remove_file(&p);
+    lifecycle::stop(&ctx.home, &st)?;
     println!("Stopped layr-host (pid {})", st.pid);
     Ok(())
 }

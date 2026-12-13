@@ -137,9 +137,14 @@ pub fn finish(repo: &Repo, job: &Job, execution: Result<(layr_run::RunResult, Op
 fn compare(base: &Value, current: &Value) -> Value {
     let mut result = json!({"baseline":base["id"]});
     let mut differences = Vec::new();
-    if !base["run"]["fingerprint"].is_string() || !current["run"]["fingerprint"].is_string() {
+    fn fingerprint(report: &Value) -> Option<&str> {
+        let run = &report["run"];
+        run["comparison_fingerprint"].as_str().or_else(|| run["fingerprint"].as_str())
+    }
+    let (a, b) = (fingerprint(base), fingerprint(current));
+    if a.is_none() || b.is_none() {
         differences.push("missing_fingerprint");
-    } else if base["run"]["fingerprint"] != current["run"]["fingerprint"] {
+    } else if a != b {
         differences.push("fingerprint");
     }
     for key in ["lease", "kind"] {

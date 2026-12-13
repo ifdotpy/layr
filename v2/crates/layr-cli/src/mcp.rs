@@ -7,13 +7,12 @@ use crate::cmd_surface;
 use crate::cmd_vcs;
 use crate::context::CliCtx;
 use anyhow::{anyhow, Result};
-use layr_cache::{ActionCache, CacheManager, PlatformKey, RustcActionCache};
+use layr_cache::{ActionCache, CacheManager, RustcActionCache};
 use layr_collab::{get_change, list_attachments, list_changes, ChangeStatus};
 use layr_core::CommitOptions;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -440,8 +439,10 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                     let head = line_rec.layer_heads.get("main").ok_or_else(|| anyhow!("line '{line}' has no commits"))?;
                     let cfg = repo.load_effective_config(Some(std::path::Path::new(&line_rec.path)))?;
                     let decl = cfg.caches.get(&artifact).ok_or_else(|| anyhow!("cache '{artifact}' not declared in layr.toml"))?;
-                    let dir = PathBuf::from(&line_rec.path).join(&decl.path);
-                    let entry = CacheManager::save_cache(&repo, head, &artifact, &dir, &decl.adapter, &PlatformKey::for_adapter(&decl.adapter))?;
+                    let root = std::path::Path::new(&line_rec.path);
+                    crate::cmd_collab::check_cache_source(&repo, root, Some(&line), &cfg, Some(&artifact))?;
+                    let platform = layr_cache::PlatformKey::for_workspace(&decl.adapter, root);
+                    let entry = CacheManager::save_declared(&repo, root, Some(&line), head, &artifact, decl, &platform)?;
                     return Ok(serde_json::to_string(&entry)?);
                 }
                 let message = non_empty(a.message);
@@ -698,6 +699,7 @@ pub fn cmd_mcp_serve(ctx: &CliCtx) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use super::*;
     use layr_collab::{add_review, attach_with_blobs, open_change, AttachmentKind};
     use layr_core::{CommitOptions, Repo};

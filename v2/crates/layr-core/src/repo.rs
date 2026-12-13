@@ -452,6 +452,7 @@ impl Repo {
                         if ct.is_some_and(|m| m.contains_key("artifacts")) { ex.artifacts = v.artifacts; }
                         if v.metrics.is_some() { ex.metrics = v.metrics; }
                         if v.tools.is_some() { ex.tools = v.tools; }
+                        if v.compare_env.is_some() { ex.compare_env = v.compare_env; }
                     }
                     None => { cfg.checks.insert(k, v); }
                 }
@@ -2393,17 +2394,31 @@ impl Repo {
     /// Acquire an exclusive advisory lock for workspace + `.git` synchronization on `line_name`
     /// using Rust std `File::lock()` (prevents concurrent `status` repair from racing an active
     /// `land`/`rebase` on `.git/index.lock`).
-    fn lock_file_path(lock_path: &Path, label: &str) -> Result<fs::File> {
+    fn open_lock_file(lock_path: &Path) -> Result<fs::File> {
         if let Some(par) = lock_path.parent() { fs::create_dir_all(par)?; }
-        let file = fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(lock_path)
-            .with_context(|| format!("open lock {}", lock_path.display()))?;
+        fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(lock_path)
+            .with_context(|| format!("open lock {}", lock_path.display()))
+    }
+
+    fn lock_file_path(lock_path: &Path, label: &str) -> Result<fs::File> {
+        let file = Self::open_lock_file(lock_path)?;
         file.lock().with_context(|| format!("lock {label}"))?;
         Ok(file)
     }
 
+    fn line_workspace_lock_path(&self, line_name: &str) -> PathBuf {
+        self.project_dir.join("locks").join(format!("line-{}.lock", ObjectId::hash_bytes(line_name.as_bytes()).to_hex()))
+    }
+
     pub fn lock_line_workspace(&self, line_name: &str) -> Result<fs::File> {
-        let p = self.project_dir.join("locks").join(format!("line-{}.lock", ObjectId::hash_bytes(line_name.as_bytes()).to_hex()));
-        Self::lock_file_path(&p, &format!("line workspace '{line_name}'"))
+        Self::lock_file_path(&self.line_workspace_lock_path(line_name), &format!("line workspace '{line_name}'"))
+    }
+
+    /// During host startup a concurrent CLI can itself be waiting for the host.
+    pub fn try_lock_line_workspace(&self, line_name: &str) -> Result<fs::File> {
+        let file = Self::open_lock_file(&self.line_workspace_lock_path(line_name))?;
+        file.try_lock().with_context(|| format!("line workspace '{line_name}' is busy"))?;
+        Ok(file)
     }
 
     fn lock_home_attach(&self) -> Result<fs::File> {

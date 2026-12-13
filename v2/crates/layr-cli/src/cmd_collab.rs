@@ -3,7 +3,7 @@ use crate::host_vfs::{
     host_health, host_try_fsmonitor, host_try_mount_line, host_try_unmount_line, MountLineRequest,
 };
 use anyhow::{anyhow, bail, Result};
-use layr_cache::{ActionCache, CacheManager, PlatformKey, RustcActionCache, TestCache};
+use layr_cache::{ActionCache, CacheManager, RustcActionCache, TestCache};
 use layr_collab::{
     add_comment, add_review, attach_release_files, attach_screenshot, get_change,
     list_attachments, list_changes, open_change_with_expect, queue_change_with_expect,
@@ -381,6 +381,39 @@ pub fn cmd_protect(ctx: &CliCtx, ref_name: Option<String>, checks: Vec<String>, 
     Ok(())
 }
 
+/// A build restored for HEAD may backdate its inputs. Check the source
+/// once, before sweeping or publishing any of the requested directories.
+pub(crate) fn check_cache_source(
+    repo: &layr_core::Repo, root: &Path, scope: Option<&str>, cfg: &layr_core::RepoConfig, name: Option<&str>,
+) -> Result<()> {
+    if !cfg.caches.iter().any(|(key, decl)| name.is_none_or(|n| n == key)
+        && layr_cache::adapter_is_mtime_based(&decl.adapter) && root.join(&decl.path).is_dir())
+    {
+        return Ok(());
+    }
+    if let Some(line) = scope {
+        if !repo.workspace_changes(line)?.is_empty() {
+            bail!("cannot save a build for HEAD with unsaved changes; run `layr snap`, then rebuild and save");
+        }
+    } else {
+        // A saved build is addressed by the checkout's HEAD, even when
+        // another project below it has a cache with the same name.
+        let prefix = Command::new("git").current_dir(root).args(["rev-parse", "--show-prefix"]).output()?;
+        if !prefix.status.success() || !matches!(prefix.stdout.as_slice(), b"\n" | b"\r\n") {
+            bail!("pass the Git root to --workspace and declare the build path relative to it");
+        }
+        let status = Command::new("git").current_dir(root)
+            .args(["status", "--porcelain", "--untracked-files=normal", "--"])
+            .args(cfg.caches.values().map(|d| format!(":(exclude,literal){}", d.path.trim_end_matches('/'))))
+            .output()?;
+        if !status.status.success() { bail!("cannot verify Git workspace: {}", String::from_utf8_lossy(&status.stderr)); }
+        if !status.stdout.is_empty() {
+            bail!("cannot save a build for HEAD with uncommitted changes; commit, then rebuild and save");
+        }
+    }
+    Ok(())
+}
+
 pub fn cmd_cache_save(
     ctx: &CliCtx,
     name: Option<String>,
@@ -389,7 +422,8 @@ pub fn cmd_cache_save(
     erofs: bool,
     erofs_only: bool,
 ) -> Result<()> {
-    let (repo, root, head, explicit_origin) = if let Some(ws) = workspace {
+    let external = workspace.is_some();
+    let (repo, root, head) = if let Some(ws) = workspace {
         let root = fs::canonicalize(&ws)
             .map_err(|e| anyhow!("canonicalize workspace {}: {e}", ws.display()))?;
         let project = ctx
@@ -417,7 +451,7 @@ pub fn cmd_cache_save(
             );
         }
         let head = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
-        (repo, root.clone(), head, Some(root))
+        (repo, root, head)
     } else {
         let repo = ctx.open_repo()?;
         let line_name = ctx.active_line();
@@ -429,15 +463,17 @@ pub fn cmd_cache_save(
             .get("main")
             .cloned()
             .ok_or_else(|| anyhow!("line '{line_name}' has no main commit yet"))?;
-        (repo, PathBuf::from(&line.path), head, None)
+        (repo, PathBuf::from(&line.path), head)
     };
 
     let mut rcfg = repo.load_effective_config(Some(&root))?;
-    if rcfg.caches.is_empty() && explicit_origin.is_some() {
+    if rcfg.caches.is_empty() && external {
         let decl = layr_cache::adapters::workspace_cache(name.as_deref());
         rcfg.caches.insert(decl.path.clone(), decl);
     }
 
+    let scope = (!external).then(|| ctx.active_line());
+    check_cache_source(&repo, &root, scope.as_deref(), &rcfg, name.as_deref())?;
     let mut saved = 0usize;
     for (cname, decl) in &rcfg.caches {
         if let Some(ref filter) = name {
@@ -445,8 +481,14 @@ pub fn cmd_cache_save(
                 continue;
             }
         }
-        let dir = root.join(&decl.path);
+        let dir = CacheManager::declared_dir(&repo, &root, scope.as_deref(), cname, decl)?;
         if dir.exists() {
+            let platform = layr_cache::PlatformKey::for_workspace(&decl.adapter, &root);
+            // Validate before a sweep can mutate the source. EROFS-only
+            // skips the regular ingestion path and needs the same check.
+            if sweep || erofs_only {
+                layr_cache::CacheOriginMeta::check_save(&dir, Some(Path::new(&decl.path)), &platform)?;
+            }
             if sweep {
                 let srep = layr_cache::adapter_for_name(&decl.adapter).sweep(&dir)?;
                 println!(
@@ -456,16 +498,7 @@ pub fn cmd_cache_save(
                 );
             }
             if !erofs_only {
-                let plat = PlatformKey::for_adapter(&decl.adapter);
-                let entry = CacheManager::save_cache_with_origin(
-                    &repo,
-                    &head,
-                    cname,
-                    &dir,
-                    &decl.adapter,
-                    &plat,
-                    explicit_origin.as_deref(),
-                )?;
+                let entry = CacheManager::save_declared(&repo, &root, scope.as_deref(), &head, cname, decl, &platform)?;
                 println!(
                     "Saved cache '{cname}' for {} ({} bytes, tree {})",
                     short_oid(&head),
@@ -480,10 +513,8 @@ pub fn cmd_cache_save(
                     &head,
                     &erofs_name,
                     &dir,
-                    &decl.adapter,
-                    explicit_origin
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().to_string()),
+                    platform,
+                    external.then(|| root.to_string_lossy().into_owned()),
                     None,
                 )?;
             }
@@ -524,13 +555,9 @@ pub fn cmd_cache_fetch_warm(
             "target".to_string()
         }
     });
-    let decl = rcfg.caches.get(&cname);
-    let eff_path = cache_path
-        .or_else(|| decl.map(|d| d.path.clone()))
-        .unwrap_or_else(|| "target".to_string());
-    let eff_adapter = adapter
-        .or_else(|| decl.map(|d| d.adapter.clone()))
-        .unwrap_or_else(|| "cargo".to_string());
+    let decl = rcfg.caches.get(&cname).cloned().unwrap_or_else(|| layr_cache::adapters::workspace_cache(None));
+    let eff_path = cache_path.unwrap_or(decl.path);
+    let eff_adapter = adapter.unwrap_or(decl.adapter);
 
     let cfg = layr_core::GlobalConfig::load_or_init(&ctx.home)?;
     let (remote_url, auth_token) = if remote.contains("://") {
@@ -600,23 +627,37 @@ pub(crate) fn cache_outcome(rep: &layr_cache::MaterializeReport) -> String {
 /// rejected, and only caches named in `names` are restored.
 pub(crate) fn warm_line(
     repo: &layr_core::Repo, line: &layr_core::LineRecord, names: &[String], source: Option<&Path>,
+    explicit: bool,
 ) -> Result<CacheOutcomes> {
     let root = Path::new(&line.path);
     let config = repo.load_effective_config(Some(root))?;
     let mut outcomes = BTreeMap::new();
+    let mut batch = layr_cache::store::RestoreBatch::for_workspace(line);
+    batch.explicit = explicit;
     for (name, decl) in config.caches {
         let selected = layr_cache::restore_selected(names, &name, source.is_some());
         layr_core::Repo::validate_workspace_rel_path(root, &decl.path)?;
-        let path = root.join(&decl.path);
+        let path = root.join(decl.path.trim_end_matches('/'));
         let has_head = line.layer_heads.contains_key("main");
-        let restore = (selected && has_head).then_some(|| CacheManager::restore_declared(repo, line, &name, &decl));
+        let restore = (selected && has_head).then_some(|batch: &mut _| CacheManager::restore_for_batch(repo, line, &name, &decl, &[], batch));
         let live = source.map(|from| (path.as_path(), from));
-        match CacheManager::adopt_or_restore(repo, &line.name, &name, &decl, live, root, restore)? {
-            Some(rep) => { outcomes.insert(name, cache_outcome(&rep)); }
+        match CacheManager::adopt_or_restore(repo, &line.name, &name, &decl, live, root, &mut batch, restore)? {
+            Some(rep) => {
+                batch.include(&decl, &rep);
+                outcomes.insert(name, cache_outcome(&rep));
+            }
             None if selected => { outcomes.insert(name, "cold: no commit".into()); }
+            None if source.is_none() => {
+                if let Ok(dir) = CacheManager::declared_dir(repo, root, Some(&line.name), &name, &decl)
+                    && dir.is_dir()
+                {
+                    batch.preserve(&decl, &dir, None);
+                }
+            }
             None => {}
         }
     }
+    batch.finish(root);
     Ok(outcomes)
 }
 
@@ -636,7 +677,7 @@ pub fn cmd_cache_warm(ctx: &CliCtx, name: Option<String>) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line_name = ctx.active_line();
     let line = repo.get_line(&line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
-    let mut outcomes = warm_line(&repo, &line, name.as_slice(), None)?;
+    let mut outcomes = warm_line(&repo, &line, name.as_slice(), None, true)?;
     report_missing(&mut outcomes, name.as_slice());
     if ctx.json { return ctx.emit_json(&outcomes); }
     print_caches(&outcomes);

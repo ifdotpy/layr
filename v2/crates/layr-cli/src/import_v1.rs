@@ -613,7 +613,7 @@ fn migrate_one_target(
                             history: 3,
                             limit_gb: 100,
                         });
-                    let plat = PlatformKey::for_adapter(adapter);
+                    let plat = PlatformKey::for_workspace(adapter, &v1_main);
                     if CacheManager::save_cache(&repo, &main_hex, cname, &candidate, adapter, &plat)
                         .is_ok()
                     {

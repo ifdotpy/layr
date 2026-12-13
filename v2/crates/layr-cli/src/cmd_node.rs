@@ -123,6 +123,14 @@ pub fn cmd_node_mount(
 
     // Link `<workspace>/<target_path>` -> `rep.merged_path` if workspace was provided.
     if let Some(ref ws) = canon_ws {
+        // A failed timestamp check must not replace the current build.
+        if !skip_git_mtime_sync && rep.baseline_mtime > 0
+            && let (Some(head), Some(warm)) = (&head_oid, &rep.commit_oid)
+            && let Err(e) = sync_workspace_source_mtimes_from_git(ws, warm, head, rep.baseline_mtime)
+        {
+            node_unmount(&socket, &req.pod_id)?;
+            return Err(e);
+        }
         let link_path = ws.join(&target_path);
         if let Some(parent) = link_path.parent() {
             fs::create_dir_all(parent)?;
@@ -136,19 +144,6 @@ pub fn cmd_node_mount(
         }
         #[cfg(unix)]
         std::os::unix::fs::symlink(&rep.merged_path, &link_path)?;
-
-        // Sync Git source mtimes against the EROFS superblock's uniform `baseline_mtime` (~100 ms)
-        // so Cargo gets 100% incremental hits without touching a single file inside the RO EROFS!
-        if !skip_git_mtime_sync && rep.baseline_mtime > 0 {
-            if let (Some(head), Some(warm_commit)) = (&head_oid, &rep.commit_oid) {
-                let _ = sync_workspace_source_mtimes_from_git(
-                    ws,
-                    warm_commit,
-                    head,
-                    rep.baseline_mtime,
-                );
-            }
-        }
     }
 
     if ctx.json {
@@ -236,7 +231,7 @@ pub fn save_erofs_cache_entry(
     commit_oid: &str,
     cache_name: &str,
     dir: &Path,
-    adapter: &str,
+    plat: PlatformKey,
     origin_root: Option<String>,
     chunk_size_kb: Option<usize>,
 ) -> Result<()> {
@@ -253,7 +248,6 @@ pub fn save_erofs_cache_entry(
         origin_root,
         &repo.pool,
     )?;
-    let plat = PlatformKey::for_adapter(adapter);
     let now = now_unix();
     layr_cache::CacheManager::record_entry(
         repo,

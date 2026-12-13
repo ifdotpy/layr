@@ -114,8 +114,13 @@ fn check_environment(repo: &Repo, spec: &RunSpec) -> CheckEnv {
     env
 }
 
+struct Fingerprints {
+    strict: String,
+    comparison: Option<String>,
+}
+
 fn check_fingerprint(spec: &RunSpec, decl: &CheckDecl, heads: &BTreeMap<String, String>,
-                     env: &CheckEnv, mut command: impl FnMut(&str) -> Option<std::process::Command>) -> Option<String> {
+                     env: &CheckEnv, mut command: impl FnMut(&str) -> Option<std::process::Command>) -> Option<Fingerprints> {
     let mut path = BTreeMap::new();
     if let Some(value) = env.get(std::ffi::OsStr::new("PATH")) {
         path.insert("PATH".into(), value.to_str()?.into());
@@ -132,12 +137,25 @@ fn check_fingerprint(spec: &RunSpec, decl: &CheckDecl, heads: &BTreeMap<String, 
         &spec.check_name, &spec.command, inputs, tools, &decl.metrics, &spec.sandbox, leased, heads)).ok()?;
     let mut hash = blake3::Hasher::new();
     hash.update(&data);
+    // Domain-separate an explicit comparison policy, even an empty one.
+    let comparison = decl.compare_env.as_ref().filter(|_| decl.metrics.is_some()).map(|names| {
+        let mut selected = hash.clone();
+        selected.update(b"compare-env-v1\0");
+        for name in names.iter().collect::<std::collections::BTreeSet<_>>() {
+            selected.update(name.as_bytes()).update(&[0]);
+            match env.get(std::ffi::OsStr::new(name)) {
+                Some(value) => { selected.update(&[1]).update(value.as_encoded_bytes()).update(&[0]); }
+                None => { selected.update(&[0]); }
+            }
+        }
+        selected.finalize().to_hex().to_string()
+    });
     // Environment names and values cannot contain NUL. Empty and absent differ.
     for (key, value) in env {
         hash.update(key.as_encoded_bytes()).update(&[0]);
         hash.update(value.as_encoded_bytes()).update(&[0]);
     }
-    Some(hash.finalize().to_hex().to_string())
+    Some(Fingerprints { strict: hash.finalize().to_hex().to_string(), comparison })
 }
 
 fn compile_input_globs(patterns: &[String]) -> Result<GlobSet> {
@@ -389,6 +407,9 @@ fn run_impl(
         let decl = cfg.checks.remove(name)
             .ok_or_else(|| anyhow!("check '{name}' not defined in layr.toml or project config"))?;
         if decl.command.trim().is_empty() { bail!("check '{name}' has no command in the selected configuration"); }
+        if decl.compare_env.iter().flatten().any(|key| key.is_empty() || key.contains(['=', '\0'])) {
+            bail!("check '{name}' contains an invalid compare_env name");
+        }
         spec.command = vec!["sh".into(), "-c".into(), decl.command.clone()];
         spec.save_caches |= decl.save_caches;
         spec.on_peer = spec.on_peer.or_else(|| decl.peer.clone());
@@ -456,13 +477,13 @@ fn run_local(
     let check = declared_check.filter(|d| d.tools.is_some()).map(|d| (d, check_environment(repo, spec)));
     let can_reuse = publish && !spec.keep_workspace && !spec.save_caches
         && declared_check.is_none_or(|d| d.artifacts.is_empty() && d.metrics.is_none());
-    let reuse = |fp: &Option<String>| {
+    let reuse = |fp: &Option<Fingerprints>| {
         if can_reuse && let (Some(name), Some(decl), Some(key)) = (&spec.check_name, declared_check, fp) {
-            return try_reuse_unchanged_check(repo, commit_oid, name, decl, &spec.command, key);
+            return try_reuse_unchanged_check(repo, commit_oid, name, decl, &spec.command, &key.strict);
         }
         Ok(None)
     };
-    let finish = |mut result: RunResult, fingerprint| -> Result<RunResult> {
+    let finish = |mut result: RunResult, fp: Option<Fingerprints>| -> Result<RunResult> {
         let freshness = match line.filter(|_| !spec.sandbox.no_private)
             .map(|name| repo.matches_work_tree(name, &tree, &layer_heads)) {
             Some(Ok(true)) => "current", Some(Ok(false)) => "stale", _ => "unknown",
@@ -474,7 +495,9 @@ fn run_local(
         result.run = Some(layr_api::RunInfo {
             id: run_id.clone(), tree: tree.clone(), kind: if spec.work { "work" } else if spec.preview.is_some() { "preview" } else { "commit" }.into(),
             snapshot: blake3::hash(&serde_json::to_vec(&(&tree, &layer_heads))?).to_hex().to_string(),
-            lease: mode.into(), freshness: freshness.into(), fingerprint,
+            lease: mode.into(), freshness: freshness.into(),
+            comparison_fingerprint: fp.as_ref().and_then(|f| f.comparison.clone()),
+            fingerprint: fp.map(|f| f.strict),
             cache_save_skipped: !publish && spec.save_caches,
         });
         Ok(result)
@@ -520,6 +543,11 @@ fn run_local(
     let mut effective_sandbox = spec.sandbox.clone();
     #[cfg(unix)]
     let mut mount_dev = None;
+    let warn_restore = |report: &layr_cache::MaterializeReport| {
+        if let Some(reason) = &report.diagnostic {
+            cache_warning(job, format!("cache '{}': {reason}", report.cache_name));
+        }
+    };
     let materialized_caches = if let Some(host) = host {
         let git = repo.project_dir.join("git").join(format!("{run_id}.git"));
         let state = repo.project_dir.join("vfs-state").join(&run_id);
@@ -552,6 +580,7 @@ fn run_local(
             warm.bump_paths.extend(input.dirty_paths.iter().cloned());
         }
         warm.finish_mount(repo, &run_id, &run_root, Some(commit_oid))?;
+        warm.reports.iter().for_each(warn_restore);
         warm.cache_dirs
     } else {
         repo.materialize_line_layers(&ephemeral_line)?;
@@ -562,11 +591,15 @@ fn run_local(
             Some(target) => repo.load_effective_config_at_commit(Some(target))?,
             None => repo.load_effective_config(Some(&run_root))?,
         };
+        let mut batch = layr_cache::store::RestoreBatch::for_snapshot(&ephemeral_line);
         for (name, decl) in config.caches {
             let staged = gate.as_ref().map_or(&[][..], |g| g.entries.as_slice());
-            let report = CacheManager::restore_staged(repo, &ephemeral_line, &name, &decl, staged)?;
+            let report = CacheManager::restore_for_batch(repo, &ephemeral_line, &name, &decl, staged, &mut batch)?;
+            batch.include(&decl, &report);
+            warn_restore(&report);
             dirs.push((name, decl, report.symlink_path.canonicalize()?));
         }
+        batch.finish(&run_root);
         dirs
     };
 
@@ -604,6 +637,9 @@ fn run_local(
         Some(probe)
     }));
     if let Some(hit) = reuse(&fp)? { return finish(hit, fp); }
+    if fp.is_none() && let Some((decl, _)) = &check {
+        cache_warning(job, format!("toolchain_unavailable: cannot verify declared tools [{}]", decl.tools.as_deref().unwrap_or_default().join(", ")));
+    }
     let mut cmd = build_sandboxed_command(
         &spec.command[0],
         &spec.command[1..],
@@ -662,7 +698,7 @@ fn run_local(
             barrier.lock_shared()?;
             let entries = materialized_caches.iter().map(|(name, decl, dir)| {
                 CacheManager::stage_cache(repo, commit_oid, name, dir, &decl.adapter,
-                    &PlatformKey::for_adapter(&decl.adapter), Some(&run_root))
+                    &PlatformKey::for_workspace(&decl.adapter, &run_root), Some(&run_root))
             }).collect::<Result<Vec<_>>>()?;
             if let Some(gate) = gate {
                 gate.stage(repo, entries)?;
@@ -675,7 +711,7 @@ fn run_local(
         if let Err(err) = save() {
             if protected { return Err(err.context("check passed, but staging its caches failed")); }
             cache_failed = true;
-            cache_warning(job, &err);
+            cache_warning(job, format!("cache save failed: {err:#}"));
         }
     }
 
@@ -698,7 +734,7 @@ fn run_local(
         });
         if host.is_some() { payload["vfs"] = "linux-fuse3".into(); }
         if let Some(fp) = &fp {
-            payload["check_fingerprint"] = serde_json::Value::String(fp.to_string());
+            payload["check_fingerprint"] = serde_json::Value::String(fp.strict.clone());
         }
         if explicit_cmd_override {
             payload["explicit_override"] = serde_json::Value::Bool(true);
@@ -743,9 +779,9 @@ fn run_local(
     Ok(result)
 }
 
-fn cache_warning(job: Option<&Job>, err: &anyhow::Error) {
-    if job.is_none_or(|j| j.relay.is_some()) { eprintln!("warning: cache save failed: {err:#}"); }
-    if let Some(job) = job { let _ = job.cache_error.set(format!("{err:#}")); }
+fn cache_warning(job: Option<&Job>, message: String) {
+    if job.is_none_or(|j| j.relay.is_some()) { eprintln!("warning: {message}"); }
+    if let Some(job) = job { job.cache_warnings.lock().unwrap().push(message); }
 }
 
 fn run_on_remote_peer(
@@ -828,7 +864,7 @@ fn run_on_remote_peer(
         Ok(entries)
     };
     let saved_caches = import().unwrap_or_else(|err| {
-        cache_warning(spec.job.as_deref(), &err);
+        cache_warning(spec.job.as_deref(), format!("cache save failed: {err:#}"));
         Vec::new()
     });
 

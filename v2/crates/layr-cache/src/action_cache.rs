@@ -5,20 +5,22 @@
 //! multi-file invocations, assembly, and all Rust (`rustc`/`cargo`) commands — passes through
 //! transparently to the real tool.
 //!
+//! Response files with simple whitespace-separated arguments use preprocessed hits only.
+//! Quoting, escapes and nested response files are left to the compiler.
+//!
 //! Soundness invariants (cf. `ifdotpy/layr#461`):
-//! - Always invokes the compiler preprocessor (`-E`, preserving line markers) so newly
-//!   preferred headers earlier in `-I` search order are always resolved by the compiler itself.
-//! - Emits the caller's own depfile (`-MD`/`-MMD`/`-MF`/`-MT`/`-MQ`/`-MP`) during `-E` and
-//!   caches only the compiled object `.o` (never rewrites or reuses stale depfiles).
-//! - Keys on the live `--version` output (no persistent or stale compiler-version memo),
+//! - Direct mode validates the complete `-MD` dependency list, including system headers.
+//! - Replays the compiler's own depfile for the requested flags and target. In particular,
+//!   `-MMD` omits system headers from the caller's file, never from validation.
+//! - Keys on the driver spelling, executable digest and `--version` output,
 //!   invocation `cwd`, exact source spelling (for `__FILE__` and DWARF debug info),
-//!   codegen-affecting env vars, canonical compiler flags, and preprocessed source bytes.
+//!   codegen-affecting env vars, canonical flags, preprocessed bytes and raw dependency contents.
 //! - Passes through transparently on any preprocessor failure, empty/failed `--version`,
 //!   or non-deterministic `__DATE__`/`__TIME__`/`__TIMESTAMP__` macro usage.
 
 use crate::cache_common::{
     is_native_executable_binary, lookup_action_oid, read_json_counters, run_passthrough,
-    update_json_counters, upsert_action_row, write_json_counters,
+    update_json_counters, upsert_action_row, write_json_counters, ResponseFiles,
 };
 use crate::digest_cache::{file_stat_key, hash_file_blake3, hash_file_blake3_cached, FileStatKey};
 use anyhow::{anyhow, bail, Context, Result};
@@ -96,10 +98,10 @@ struct DirectManifest {
     action_key: String,
     /// `(resolved_header_path, content_blake3_hex)` for every included header.
     headers: Vec<(String, String)>,
-    /// Candidate paths in earlier include search dirs that MUST NOT exist (prevents `#461` Case 3a).
+    /// Other possible header paths that must not exist (prevents `#461` Case 3a).
     shadow_probes: Vec<String>,
-    /// Dependency paths as emitted by the compiler preprocessor (used to emit fresh `.d` on direct hit).
-    dep_paths: Vec<String>,
+    /// The caller's exact dependency output, including targets and -MP phony rules.
+    depfile: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,23 +121,11 @@ impl ActionExecOutcome {
     }
 }
 
-struct TempFileGuard(Option<PathBuf>);
-
-impl TempFileGuard {
-    fn new(path: Option<PathBuf>) -> Self {
-        Self(path)
-    }
-
-    fn take(&mut self) -> Option<PathBuf> {
-        self.0.take()
-    }
-}
+struct TempFileGuard(PathBuf);
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = fs::remove_file(p);
-        }
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -150,6 +140,7 @@ pub struct ActionExecCtx {
 }
 
 pub const CODEGEN_ENV_VARS: &[&str] = &[
+    "PATH",
     "SDKROOT",
     "DEVELOPER_DIR",
     "MACOSX_DEPLOYMENT_TARGET",
@@ -184,6 +175,8 @@ impl ActionExecCtx {
 /// (preserving process group, stdio, and signals) and then hand the compiled `.o` back to store.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PreparedCompileMiss {
+    #[serde(default)]
+    response_files: ResponseFiles,
     pub action_key: String,
     pub direct_key: String,
     pub cwd: PathBuf,
@@ -191,6 +184,8 @@ pub struct PreparedCompileMiss {
     pub output_file: PathBuf,
     pub canonical_args: Vec<String>,
     pub dep_paths: Option<Vec<String>>,
+    #[serde(default)]
+    depfile: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -279,10 +274,16 @@ impl ActionCache {
             return Ok(ActionLookupOutcome::Passthrough);
         };
 
-        let direct_key = compute_direct_key(&version, &parsed, &raw_source, ctx);
+        // argv[0] selects the language and ABI even when clang and clang++
+        // resolve to the same executable and report identical versions.
+        let version = format!("{compiler}\0{version}");
 
-        // 0. Direct Mode fast path (zero `clang -E` spawn!).
-        if !ctx.disable_direct {
+        // An @file can expand to the same flags as a plain command. Always re-run
+        // preprocessing for @files, even when a plain command has a direct entry.
+        let direct = !ctx.disable_direct && parsed.response_files.is_empty();
+        let source_hash = blake3::hash(&raw_source);
+        let direct_key = compute_direct_key(&version, &parsed, &source_hash, ctx);
+        if direct {
             if let Some(ActionExecOutcome::Hit { key, object_id }) =
                 try_direct_mode_hit(pool, db, &parsed, &direct_key, ctx, remote)?
             {
@@ -290,31 +291,41 @@ impl ActionCache {
             }
         }
 
-        // Run preprocessor to resolve includes and emit caller's depfile.
         let Some(pp) = run_preprocessor(compiler, &parsed, ctx) else {
             let _ = bump_counter(db, CounterKind::Passthrough);
             return Ok(ActionLookupOutcome::Passthrough);
         };
-        let mut dep_tmp_guard = TempFileGuard::new(pp.dep_tmp_file);
-        let parsed_deps = dep_tmp_guard
-            .0
-            .as_deref()
-            .and_then(|p| fs::read_to_string(p).ok())
-            .map(|txt| parse_makefile_deps(&txt));
-
-        let key = compute_action_key(&version, &parsed, &pp.stdout, ctx);
-        let abs_output = resolve_under(&ctx.cwd, &parsed.output_file);
+        let Some(key) = compute_action_key(&version, &parsed, &pp, &source_hash, ctx) else {
+            let _ = bump_counter(db, CounterKind::Passthrough);
+            return Ok(ActionLookupOutcome::Passthrough);
+        };
+        // A depfile cannot list unsuccessful __has_include probes.
+        let deps = (direct && !has_include_probe(&raw_source)).then_some(pp.dependencies);
+        let prepared = PreparedCompileMiss {
+            response_files: parsed.response_files,
+            action_key: key.clone(),
+            direct_key,
+            cwd: ctx.cwd.clone(),
+            input_file: parsed.input_file,
+            output_file: parsed.output_file,
+            canonical_args: parsed.canonical_args,
+            dep_paths: deps,
+            depfile: parsed.dep_file.as_ref().map(|_| pp.depfile),
+        };
+        let restore = |obj_bytes: &[u8]| -> Result<()> {
+            if let (Some(dest), Some(text)) = (&parsed.dep_file, &prepared.depfile) {
+                write_output_file_atomic(&resolve_under(&ctx.cwd, dest), text.as_bytes())?;
+            }
+            write_output_file_atomic(&resolve_under(&ctx.cwd, &prepared.output_file), obj_bytes)?;
+            let _ = store_direct_manifest(pool, db, &prepared);
+            Ok(())
+        };
 
         // 1. Lookup in local `action_cache`
         if let Some(oid) = lookup_action_oid(db, &key)? {
             if let Ok(raw) = pool.get_blob(&oid) {
                 if let Ok(obj_bytes) = decode_artifact(&raw) {
-                    write_output_file_atomic(&abs_output, &obj_bytes)?;
-                    if let (Some(dep_dest), Some(dep_tmp)) =
-                        (&parsed.dep_file, dep_tmp_guard.take())
-                    {
-                        commit_temp_file(&dep_tmp, &resolve_under(&ctx.cwd, dep_dest))?;
-                    }
+                    restore(&obj_bytes)?;
                     let now = now_unix();
                     let _ = db.write(|tx| {
                         tx.execute(
@@ -323,18 +334,6 @@ impl ActionCache {
                         )?;
                         Ok(())
                     });
-                    if let Some(ref deps) = parsed_deps {
-                        let _ = store_direct_manifest(
-                            pool,
-                            db,
-                            &parsed.input_file,
-                            &parsed.canonical_args,
-                            &ctx.cwd,
-                            &direct_key,
-                            &key,
-                            deps,
-                        );
-                    }
                     let _ = bump_counter(db, CounterKind::Hit);
                     return Ok(ActionLookupOutcome::Hit { key, object_id: oid });
                 }
@@ -348,25 +347,8 @@ impl ActionCache {
                     if let Ok(obj_bytes) = decode_artifact(&raw) {
                         if let Ok(stored_oid) = pool.put_blob(&raw) {
                             if stored_oid == expected_oid {
-                                write_output_file_atomic(&abs_output, &obj_bytes)?;
-                                if let (Some(dep_dest), Some(dep_tmp)) =
-                                    (&parsed.dep_file, dep_tmp_guard.take())
-                                {
-                                    commit_temp_file(&dep_tmp, &resolve_under(&ctx.cwd, dep_dest))?;
-                                }
+                                restore(&obj_bytes)?;
                                 upsert_action_row(db, &key, &stored_oid, raw.len() as i64)?;
-                                if let Some(ref deps) = parsed_deps {
-                                    let _ = store_direct_manifest(
-                                        pool,
-                                        db,
-                                        &parsed.input_file,
-                                        &parsed.canonical_args,
-                                        &ctx.cwd,
-                                        &direct_key,
-                                        &key,
-                                        deps,
-                                    );
-                                }
                                 let _ = bump_counter(db, CounterKind::RemoteHit);
                                 return Ok(ActionLookupOutcome::Hit {
                                     key,
@@ -384,17 +366,7 @@ impl ActionCache {
             }
         }
 
-        // Drop temp depfile before the caller invokes the real compiler.
-        drop(dep_tmp_guard);
-        Ok(ActionLookupOutcome::Miss(PreparedCompileMiss {
-            action_key: key,
-            direct_key,
-            cwd: ctx.cwd.clone(),
-            input_file: parsed.input_file,
-            output_file: parsed.output_file,
-            canonical_args: parsed.canonical_args,
-            dep_paths: parsed_deps,
-        }))
+        Ok(ActionLookupOutcome::Miss(prepared))
     }
 
     /// Phase 2 (daemon-safe): store the compiled `.o` locally + record Direct Mode manifest.
@@ -405,6 +377,9 @@ impl ActionCache {
         prepared: &PreparedCompileMiss,
     ) -> Result<Option<(String, ObjectId, Vec<u8>)>> {
         let _ = bump_counter(db, CounterKind::Miss);
+        if !prepared.response_files.unchanged() {
+            return Ok(None);
+        }
         let abs_output = resolve_under(&prepared.cwd, &prepared.output_file);
         if !abs_output.is_file() {
             return Ok(None);
@@ -415,18 +390,7 @@ impl ActionCache {
         let stored_len = payload.len() as u64;
         let oid = pool.put_blob(&payload)?;
         upsert_action_row(db, &prepared.action_key, &oid, stored_len as i64)?;
-        if let Some(ref deps) = prepared.dep_paths {
-            let _ = store_direct_manifest(
-                pool,
-                db,
-                &prepared.input_file,
-                &prepared.canonical_args,
-                &prepared.cwd,
-                &prepared.direct_key,
-                &prepared.action_key,
-                deps,
-            );
-        }
+        let _ = store_direct_manifest(pool, db, prepared);
         Ok(Some((prepared.action_key.clone(), oid, payload)))
     }
 
@@ -528,20 +492,23 @@ impl ActionCache {
 
 #[derive(Debug)]
 struct ParsedCompile {
+    response_files: ResponseFiles,
     input_file: PathBuf,
-    input_spelling: String,
     output_file: PathBuf,
     output_spelling: String,
     dep_file: Option<PathBuf>,
     dep_flags: Vec<String>,
     dep_target_flags: Vec<String>,
+    explicit_compilation_dir: bool,
+    recorded_args: Option<Vec<String>>,
     canonical_args: Vec<String>,
     preprocess_args: Vec<String>,
 }
 
 struct PreprocessResult {
     stdout: Vec<u8>,
-    dep_tmp_file: Option<PathBuf>,
+    depfile: String,
+    dependencies: Vec<String>,
 }
 
 fn is_supported_cc_binary(compiler: &str) -> bool {
@@ -588,12 +555,31 @@ fn flag_takes_separate_arg(flag: &str) -> bool {
             | "-l"
             | "-B"
             | "--sysroot"
-            | "-Xclang"
-            | "-Xpreprocessor"
-            | "-Xassembler"
-            | "-Xlinker"
-            | "-mllvm"
     )
+}
+
+// A hit can reproduce one object and its optional dependency file. Keep the
+// supported flag set explicit: new compiler modes can write other files or
+// skip writing the object altogether (e.g. split DWARF or syntax checks).
+fn object_only_flag(arg: &str) -> bool {
+    matches!(arg,
+        "-g" | "-g0" | "-g1" | "-g2" | "-g3" | "-gline-tables-only" | "-ggdb"
+        | "-O" | "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz" | "-Og" | "-Ofast"
+        | "-fPIC" | "-fpic" | "-fPIE" | "-fpie" | "-fno-exceptions" | "-fno-rtti"
+        | "-ffunction-sections" | "-fdata-sections" | "-fno-omit-frame-pointer"
+        | "-fvisibility-inlines-hidden" | "-fno-strict-aliasing" | "-fno-common"
+        | "-fcolor-diagnostics" | "-fno-color-diagnostics" | "-fno-math-errno"
+        | "-frecord-command-line" | "-frecord-gcc-switches" | "-grecord-command-line"
+        | "-gno-record-command-line" | "-gno-record-gcc-switches" | "-fno-record-command-line"
+        | "-fno-record-gcc-switches" | "-grecord-gcc-switches"
+        | "-pthread" | "-pipe" | "-pedantic" | "-pedantic-errors" | "-w"
+        | "-nostdinc" | "-nostdinc++" | "-m32" | "-m64"
+        | "-Wall" | "-Wextra" | "-Wpedantic" | "-Werror"
+    )
+        || ["-D", "-U", "-I", "-isystem", "-iquote", "-idirafter", "-std=", "-stdlib=",
+            "--target=", "--sysroot=", "-march=", "-mcpu=", "-mtune=", "-fvisibility=",
+            "-fdebug-prefix-map=", "-ffile-prefix-map=", "-fmacro-prefix-map=", "-gdwarf-"]
+            .iter().any(|prefix| arg.starts_with(prefix))
 }
 
 fn profile_use_flag_prefix(flag: &str) -> Option<(&'static str, &str)> {
@@ -636,65 +622,46 @@ fn parse_cacheable_compile(
         return None;
     }
 
-    let preserve_profile_spelling = records_command_line(args);
+    let (args, response_files) = ResponseFiles::expand(args, cwd, |text| {
+        // GCC and Clang agree on space, tab, CR and LF, but not VT, FF or quoting rules.
+        if text.contains(['"', '\'', '\\', '\x0b', '\x0c']) {
+            return None;
+        }
+        Some(text.split_ascii_whitespace().collect())
+    })?;
     let mut has_c = false;
+    let mut explicit_compilation_dir = false;
     let mut output_file: Option<PathBuf> = None;
     let mut output_spelling: Option<String> = None;
     let mut dep_file: Option<PathBuf> = None;
     let mut has_md = false;
     let mut dep_flags: Vec<String> = Vec::new();
     let mut dep_target_flags: Vec<String> = Vec::new();
-    let mut inputs: Vec<(PathBuf, String)> = Vec::new();
+    let mut input_file = None;
     let mut canonical_args: Vec<String> = Vec::new();
     let mut preprocess_args: Vec<String> = Vec::new();
 
     let mut i = 0usize;
     while i < args.len() {
         let a = &args[i];
-        // Read-only PGO profile inputs (`-fprofile-use=<file>`, `-fprofile-instr-use=<file>`,
-        // `-fprofile-sample-use=<file>`): hash the profile file contents into `canonical_args`
-        // (normalized by BLAKE3 digest unless `-grecord-command-line` / `-grecord-gcc-switches`
-        // embeds the raw flag spelling in debug info) and omit from `-E` preprocessing. Missing
-        // files, directories (e.g. GCC `.gcda` dirs), and all generating/other `-fprofile-*`
-        // flags remain passthrough.
+        // A read-only profile is a separate compiler input. Its spelling
+        // is covered by recorded_args whenever it can appear in the object.
         if let Some((prefix, raw_path)) = profile_use_flag_prefix(a) {
             let abs = resolve_under(cwd, Path::new(raw_path));
             let digest = profile_input_digest(db, &abs)?;
-            if preserve_profile_spelling {
-                canonical_args.push(format!("{prefix}{raw_path}#blake3:{digest}"));
-            } else {
-                canonical_args.push(format!("{prefix}blake3:{digest}"));
-            }
+            canonical_args.push(format!("{prefix}blake3:{digest}"));
             i += 1;
             continue;
         }
-        // Non-cacheable flags -> passthrough
-        if matches!(
-            a.as_str(),
-            "-E" | "-S"
-                | "-M"
-                | "-MM"
-                | "-MV"
-                | "-MJ"
-                | "-save-temps"
-                | "--save-temps"
-                | "--version"
-                | "-v"
-                | "-###"
-                | "-"
-        ) || a.starts_with("@")
-            || a.starts_with("-Wp,-M")
-            || a.starts_with("-fprofile-")
-            || a.starts_with("-ftest-coverage")
-            || a.starts_with("--coverage")
-        {
-            return None;
-        }
-
         if a == "-c" {
             has_c = true;
             i += 1;
             continue;
+        }
+        if (output_file.is_some() && a.starts_with("-o"))
+            || (dep_file.is_some() && a.starts_with("-MF"))
+        {
+            return None;
         }
         if a == "-o" {
             let next = args.get(i + 1)?;
@@ -748,19 +715,28 @@ fn parse_cacheable_compile(
             }
         }
         if a == "-MD" || a == "-MMD" {
+            if has_md {
+                return None;
+            }
             has_md = true;
             dep_flags.push(a.clone());
             i += 1;
             continue;
         }
-        if a == "-MP" || a == "-MG" {
+        if a == "-MP" {
             dep_flags.push(a.clone());
             i += 1;
             continue;
         }
 
+        if a.starts_with("-M") {
+            return None; // Unsupported dependency output mode.
+        }
         if flag_takes_separate_arg(a) {
             let next = args.get(i + 1)?;
+            if a == "-x" && !matches!(next.as_str(), "c" | "c++" | "objective-c" | "objective-c++" | "none") {
+                return None;
+            }
             canonical_args.push(a.clone());
             canonical_args.push(next.clone());
             preprocess_args.push(a.clone());
@@ -769,41 +745,52 @@ fn parse_cacheable_compile(
             continue;
         }
 
-        if a.starts_with('-') {
-            canonical_args.push(a.clone());
-            preprocess_args.push(a.clone());
-            i += 1;
-            continue;
+        // A language switch such as -x only affects subsequent inputs.
+        // Keep the source in place in both the compiler key and the -E command.
+        if !a.starts_with('-') {
+            if input_file.replace(PathBuf::from(a)).is_some() { return None; }
+        } else if let Some(("-fdebug-compilation-dir" | "-ffile-compilation-dir", dir)) = a.split_once('=') {
+            explicit_compilation_dir = !dir.is_empty();
+        } else if !object_only_flag(a) {
+            return None;
         }
-
-        // Positional argument: candidate source file
-        inputs.push((PathBuf::from(a), a.clone()));
+        canonical_args.push(a.clone());
+        preprocess_args.push(a.clone());
         i += 1;
     }
 
-    if !has_c || inputs.len() != 1 {
-        return None;
-    }
-    let (input_file, input_spelling) = inputs.pop()?;
+    if !has_c { return None; }
+    let input_file = input_file?;
     if !is_c_cpp_source(&input_file) || !resolve_under(cwd, &input_file).is_file() {
         return None;
     }
     let output_file = output_file?;
     let output_spelling = output_spelling?;
+    if !has_md && (dep_file.is_some() || !dep_flags.is_empty() || !dep_target_flags.is_empty()) {
+        return None;
+    }
+    if output_file == Path::new("-") || dep_file.as_deref() == Some(Path::new("-")) {
+        return None;
+    }
     if dep_file.is_none() && has_md {
         let mut d = output_file.clone();
         d.set_extension("d");
         dep_file = Some(d);
     }
+    if dep_file.as_ref().is_some_and(|p| resolve_under(cwd, p) == resolve_under(cwd, &output_file)) {
+        return None;
+    }
 
     Some(ParsedCompile {
+        recorded_args: records_command_line(&args).then(|| args.into_owned()),
+        response_files,
         input_file,
-        input_spelling,
         output_file,
         output_spelling,
         dep_file,
         dep_flags,
         dep_target_flags,
+        explicit_compilation_dir,
         canonical_args,
         preprocess_args,
     })
@@ -816,11 +803,24 @@ fn contains_time_macro(bytes: &[u8]) -> bool {
     s.contains("__DATE__") || s.contains("__TIME__") || s.contains("__TIMESTAMP__")
 }
 
-fn run_preprocessor(
-    compiler: &str,
-    parsed: &ParsedCompile,
-    ctx: &ActionExecCtx,
-) -> Option<PreprocessResult> {
+fn has_include_probe(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).map_or(true, |s| s.contains("__has_include"))
+}
+
+fn run_preprocessor(compiler: &str, parsed: &ParsedCompile, ctx: &ActionExecCtx) -> Option<PreprocessResult> {
+    // Preserve the caller's exact -MMD output, but always use the full list
+    // (including system headers) to identify a compilation.
+    let filtered = parsed.dep_flags.iter().any(|f| f == "-MMD");
+    let (stdout, depfile) = preprocess(compiler, parsed, ctx, if filtered { "-MMD" } else { "-MD" })?;
+    let dependencies = if filtered {
+        parse_makefile_deps(&preprocess(compiler, parsed, ctx, "-M")?.1)
+    } else {
+        parse_makefile_deps(&depfile)
+    };
+    Some(PreprocessResult { stdout, depfile, dependencies })
+}
+
+fn preprocess(compiler: &str, parsed: &ParsedCompile, ctx: &ActionExecCtx, mode: &str) -> Option<(Vec<u8>, String)> {
     let mut cmd = Command::new(compiler);
     cmd.current_dir(&ctx.cwd);
     for &var in CODEGEN_ENV_VARS {
@@ -833,107 +833,44 @@ fn run_preprocessor(
     cmd.arg("-E");
     cmd.args(&parsed.preprocess_args);
 
-    let dep_tmp_file = if let Some(dep_dest) = &parsed.dep_file {
-        let abs_dep = resolve_under(&ctx.cwd, dep_dest);
-        let parent = abs_dep
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(&ctx.cwd);
-        fs::create_dir_all(parent).ok()?;
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(
-            ".layr-cc-dep.{}.{}.tmp",
-            std::process::id(),
-            seq
-        ));
-        cmd.args(&parsed.dep_flags);
-        cmd.arg("-MF").arg(&tmp);
-        if parsed.dep_target_flags.is_empty() {
-            cmd.arg("-MQ").arg(&parsed.output_spelling);
-        } else {
-            cmd.args(&parsed.dep_target_flags);
-        }
-        Some(tmp)
+    let dest = resolve_under(&ctx.cwd, parsed.dep_file.as_ref().unwrap_or(&parsed.output_file));
+    let parent = dest.parent()?;
+    fs::create_dir_all(parent).ok()?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = parent.join(format!(".layr-cc-dep.{}.{seq}.tmp", std::process::id()));
+    fs::File::create_new(&path).ok()?;
+    let tmp = TempFileGuard(path);
+    cmd.arg(mode).arg("-MF").arg(&tmp.0);
+    if parsed.dep_flags.iter().any(|f| f == "-MP") {
+        cmd.arg("-MP");
+    }
+    if parsed.dep_target_flags.is_empty() {
+        cmd.arg("-MQ").arg(&parsed.output_spelling);
     } else {
-        // Even when the caller did not ask for a depfile, emit an ephemeral depfile during `-E`
-        // so Direct Mode learns the exact included headers.
-        let abs_out = resolve_under(&ctx.cwd, &parsed.output_file);
-        let parent = abs_out
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(&ctx.cwd);
-        if fs::create_dir_all(parent).is_ok() {
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = parent.join(format!(
-                ".layr-cc-dm-dep.{}.{}.tmp",
-                std::process::id(),
-                seq
-            ));
-            cmd.arg("-MMD").arg("-MF").arg(&tmp).arg("-MQ").arg(&parsed.output_spelling);
-            Some(tmp)
-        } else {
-            None
-        }
-    };
-
-    cmd.arg(&parsed.input_file);
-
-    let out = match cmd.output() {
-        Ok(o) => o,
-        Err(_) => {
-            if let Some(tmp) = dep_tmp_file {
-                let _ = fs::remove_file(tmp);
-            }
-            return None;
-        }
-    };
-
+        cmd.args(&parsed.dep_target_flags);
+    }
+    let out = cmd.output().ok()?;
     if !out.status.success() {
-        if let Some(tmp) = dep_tmp_file {
-            let _ = fs::remove_file(tmp);
-        }
         return None;
     }
-
-    if let Some(ref tmp) = dep_tmp_file {
-        if !tmp.is_file() {
-            let _ = fs::remove_file(tmp);
-            return None;
-        }
+    let depfile = fs::read_to_string(&tmp.0).ok()?;
+    if depfile.is_empty() {
+        return None;
     }
-
-    Some(PreprocessResult {
-        stdout: out.stdout,
-        dep_tmp_file,
-    })
+    Some((out.stdout, depfile))
 }
 
-fn has_explicit_compilation_dir(args: &[String]) -> bool {
-    args.iter().any(|a| {
-        a.starts_with("-fdebug-compilation-dir=")
-            || a.starts_with("-ffile-compilation-dir=")
-            || a == "-fdebug-compilation-dir"
-            || a == "-ffile-compilation-dir"
-    })
-}
-
-fn compute_action_key(
-    version: &str,
-    parsed: &ParsedCompile,
-    preprocessed_source: &[u8],
-    ctx: &ActionExecCtx,
-) -> String {
+fn compile_key(
+    domain: &[u8], version: &str, parsed: &ParsedCompile, ctx: &ActionExecCtx, include_cwd: bool,
+) -> blake3::Hasher {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"layr-cc-v2\0");
+    hasher.update(domain);
     hasher.update(version.as_bytes());
-    if !has_explicit_compilation_dir(&parsed.canonical_args) {
+    if include_cwd {
         hasher.update(b"\0cwd=");
-        hasher.update(ctx.cwd.to_string_lossy().as_bytes());
+        hasher.update(ctx.cwd.as_os_str().as_encoded_bytes());
     }
-    hasher.update(b"\0src=");
-    hasher.update(parsed.input_spelling.as_bytes());
     hasher.update(b"\0");
-
     // Hash codegen-affecting environment variables in deterministic order.
     for &var in CODEGEN_ENV_VARS {
         if let Some(val) = ctx.env.get(var) {
@@ -945,38 +882,12 @@ fn compute_action_key(
         }
     }
 
-    for arg in &parsed.canonical_args {
-        hasher.update(arg.as_bytes());
-        hasher.update(b"\0");
-    }
-    hasher.update(&(preprocessed_source.len() as u64).to_le_bytes());
-    hasher.update(preprocessed_source);
-
-    format!("cc:{}", hex::encode(hasher.finalize().as_bytes()))
-}
-
-fn compute_direct_key(
-    version: &str,
-    parsed: &ParsedCompile,
-    raw_source: &[u8],
-    ctx: &ActionExecCtx,
-) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"layr-cc-direct-v1\0");
-    hasher.update(version.as_bytes());
-    if !has_explicit_compilation_dir(&parsed.canonical_args) {
-        hasher.update(b"\0cwd=");
-        hasher.update(ctx.cwd.to_string_lossy().as_bytes());
-    }
-    hasher.update(b"\0src=");
-    hasher.update(parsed.input_spelling.as_bytes());
-    hasher.update(b"\0");
-    for &var in CODEGEN_ENV_VARS {
-        if let Some(val) = ctx.env.get(var) {
-            hasher.update(b"env:");
-            hasher.update(var.as_bytes());
-            hasher.update(b"=");
-            hasher.update(val.as_bytes());
+    // Output and dependency flags normally do not affect the object.
+    // Once embedded, the complete argument sequence is part of its contents.
+    if let Some(recorded) = &parsed.recorded_args {
+        hasher.update(b"\0recorded\0");
+        for arg in recorded {
+            hasher.update(arg.as_bytes());
             hasher.update(b"\0");
         }
     }
@@ -984,59 +895,72 @@ fn compute_direct_key(
         hasher.update(arg.as_bytes());
         hasher.update(b"\0");
     }
-    hasher.update(blake3::hash(raw_source).as_bytes());
+    hasher
+}
+
+fn compute_action_key(
+    version: &str, parsed: &ParsedCompile, pp: &PreprocessResult, source_hash: &blake3::Hash, ctx: &ActionExecCtx,
+) -> Option<String> {
+    let mut hasher = compile_key(b"layr-cc-v4\0", version, parsed, ctx, !parsed.explicit_compilation_dir);
+    hasher.update(&(pp.stdout.len() as u64).to_le_bytes());
+    hasher.update(&pp.stdout);
+
+    // -E can discard columns used by debug info and __builtin_COLUMN().
+    // Include bytes from every input, even when the token stream is identical.
+    let input = resolve_under(&ctx.cwd, &parsed.input_file);
+    let mut found = false;
+    for dep in &pp.dependencies {
+        let path = resolve_under(&ctx.cwd, Path::new(dep));
+        if path == input {
+            found = true;
+            hasher.update(source_hash.as_bytes());
+        } else {
+            hasher.update(hash_file_blake3_cached(&path).ok()?.as_bytes());
+        }
+    }
+    found.then(|| format!("cc:{}", hex::encode(hasher.finalize().as_bytes())))
+}
+
+fn compute_direct_key(
+    version: &str,
+    parsed: &ParsedCompile,
+    source_hash: &blake3::Hash,
+    ctx: &ActionExecCtx,
+) -> String {
+    // A manifest names absolute headers, even with remapped debug paths.
+    let mut hasher = compile_key(b"layr-cc-direct-v6\0", version, parsed, ctx, true);
+    // Direct hits replay the exact depfile. Object reuse across other target names
+    // remains possible through the preprocessed key.
+    hasher.update(b"\0deps\0");
+    for flag in parsed.dep_flags.iter().chain(&parsed.dep_target_flags) {
+        hasher.update(flag.as_bytes());
+        hasher.update(b"\0");
+    }
+    if parsed.dep_file.is_some() && parsed.dep_target_flags.is_empty() {
+        hasher.update(parsed.output_spelling.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.update(source_hash.as_bytes());
     format!("dm:{}", hex::encode(hasher.finalize().as_bytes()))
 }
 
 fn extract_include_search_dirs(input_file: &Path, canonical_args: &[String], cwd: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(parent) = input_file.parent() {
-        let p = if parent.as_os_str().is_empty() {
-            cwd.to_path_buf()
-        } else {
-            resolve_under(cwd, parent)
+    let mut dirs = vec![resolve_under(cwd, input_file.parent().unwrap_or(Path::new("")))];
+    let mut args = canonical_args.iter();
+    while let Some(arg) = args.next() {
+        let Some(rest) = ["-I", "-isystem", "-iquote", "-idirafter"]
+            .iter().find_map(|prefix| arg.strip_prefix(prefix)) else {
+            if flag_takes_separate_arg(arg) {
+                args.next();
+            }
+            continue;
         };
-        dirs.push(fs::canonicalize(&p).unwrap_or(p));
-    }
-    let args = canonical_args;
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = &args[i];
-        let dir_str: Option<&str> = match a.as_str() {
-            "-I" | "-isystem" | "-iquote" | "-idirafter" => {
-                let next = args.get(i + 1).map(|s| s.as_str());
-                i += 2;
-                next
-            }
-            _ if a.starts_with("-I") && a.len() > 2 => {
-                i += 1;
-                Some(&a[2..])
-            }
-            _ if a.starts_with("-isystem") && a.len() > 8 => {
-                i += 1;
-                Some(&a[8..])
-            }
-            _ if a.starts_with("-iquote") && a.len() > 7 => {
-                i += 1;
-                Some(&a[7..])
-            }
-            _ if a.starts_with("-idirafter") && a.len() > 10 => {
-                i += 1;
-                Some(&a[10..])
-            }
-            _ => {
-                i += 1;
-                None
-            }
-        };
-        if let Some(d) = dir_str {
-            if !d.is_empty() && d != "-" {
-                let p = PathBuf::from(d);
-                let full = if p.is_absolute() { p } else { cwd.join(p) };
-                let canon = fs::canonicalize(&full).unwrap_or(full);
-                if !dirs.contains(&canon) {
-                    dirs.push(canon);
-                }
+        let dir = if rest.is_empty() { args.next().map(String::as_str).unwrap_or("") } else { rest };
+        if !dir.is_empty() && dir != "-" {
+            // Preserve symlink spellings so a search directory can be retargeted.
+            let path = resolve_under(cwd, Path::new(dir));
+            if !dirs.contains(&path) {
+                dirs.push(path);
             }
         }
     }
@@ -1061,7 +985,7 @@ fn parse_makefile_deps(text: &str) -> Vec<String> {
         }
         if bytes[i] == b':' {
             // Skip Windows drive letter like C:\...
-            if i == 1 && bytes[0].is_ascii_alphabetic() {
+            if i == 1 && bytes[0].is_ascii_alphabetic() && matches!(bytes.get(2), Some(b'/' | b'\\')) {
                 i += 1;
                 continue;
             }
@@ -1100,113 +1024,61 @@ fn parse_makefile_deps(text: &str) -> Vec<String> {
     deps
 }
 
-fn escape_makefile_token(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            ' ' | '#' | ':' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            '$' => out.push_str("$$"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn render_makefile_depfile(parsed: &ParsedCompile, dep_paths: &[String]) -> String {
-    let mut targets = Vec::new();
-    let mut i = 0usize;
-    while i < parsed.dep_target_flags.len() {
-        let flag = &parsed.dep_target_flags[i];
-        if let Some(val) = parsed.dep_target_flags.get(i + 1) {
-            if flag == "-MQ" {
-                targets.push(escape_makefile_token(val));
-            } else {
-                targets.push(val.clone());
-            }
-        }
-        i += 2;
-    }
-    if targets.is_empty() {
-        targets.push(escape_makefile_token(&parsed.output_spelling));
-    }
-    let escaped_deps: Vec<String> = dep_paths.iter().map(|d| escape_makefile_token(d)).collect();
-    let mut out = format!("{}: {}\n", targets.join(" "), escaped_deps.join(" "));
-    if parsed.dep_flags.iter().any(|f| f == "-MP") {
-        // Emit phony targets for headers (skip index 0 which is the primary source file).
-        for dep in escaped_deps.iter().skip(1) {
-            out.push_str(dep);
-            out.push_str(":\n");
-        }
-    }
-    out
-}
-
-fn store_direct_manifest(
-    pool: &ObjectPool,
-    db: &ProjectDb,
-    input_file: &Path,
-    canonical_args: &[String],
-    cwd: &Path,
-    direct_key: &str,
-    action_key: &str,
-    dep_paths: &[String],
-) -> Result<()> {
-    let abs_input = resolve_under(cwd, input_file);
-    let canon_input = fs::canonicalize(&abs_input).unwrap_or(abs_input);
-    let search_dirs = extract_include_search_dirs(input_file, canonical_args, cwd);
+fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedCompileMiss) -> Result<()> {
+    let Some(dep_paths) = &prepared.dep_paths else { return Ok(()) };
+    let cwd = &prepared.cwd;
+    let abs_input = resolve_under(cwd, &prepared.input_file);
+    let search_dirs = extract_include_search_dirs(&prepared.input_file, &prepared.canonical_args, cwd);
 
     let mut headers = Vec::new();
     let mut shadow_set = std::collections::BTreeSet::new();
 
     for dep in dep_paths {
-        let dep_path = PathBuf::from(dep);
-        let abs = if dep_path.is_absolute() {
-            dep_path
-        } else {
-            cwd.join(dep_path)
-        };
-        let canon = fs::canonicalize(&abs).unwrap_or(abs);
-        if canon == canon_input {
+        let abs = resolve_under(cwd, Path::new(dep));
+        if abs == abs_input {
             continue;
         }
-        let Ok(digest) = hash_file_blake3_cached(&canon) else {
+        let bytes = fs::read(&abs)?;
+        if has_include_probe(&bytes) || contains_time_macro(&bytes) {
             return Ok(());
+        }
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+
+        // The compiler groups -I, -isystem, etc. independently of argv order.
+        // For each possible include spelling, check every alternative directory.
+        let mut probe = |relative: &Path| {
+            for dir in &search_dirs {
+                let candidate = dir.join(relative);
+                if candidate != abs {
+                    shadow_set.insert(candidate.to_string_lossy().to_string());
+                }
+            }
         };
-        // Compute shadow probes in all earlier include search directories so a newly created
-        // header earlier in `-I` order ALWAYS invalidates Direct Mode (`#461` Case 3a).
-        // Check EVERY matching search_dir (not just the first, because `source_dir` at index 0
-        // may be an ancestor of a later `-I` directory like `-I first -I second`).
-        let mut matched_any = false;
-        for (idx, sdir) in search_dirs.iter().enumerate() {
-            if let Ok(rel) = canon.strip_prefix(sdir) {
-                matched_any = true;
-                for earlier in &search_dirs[..idx] {
-                    shadow_set.insert(earlier.join(rel).to_string_lossy().to_string());
-                }
+        let mut matched = false;
+        for dir in &search_dirs {
+            if let Ok(relative) = abs.strip_prefix(dir) {
+                matched = true;
+                probe(relative);
             }
         }
-        if !matched_any {
-            if let Some(fname) = canon.file_name() {
-                for sdir in &search_dirs {
-                    shadow_set.insert(sdir.join(fname).to_string_lossy().to_string());
-                }
+        if !matched {
+            if let Some(name) = abs.file_name() {
+                probe(Path::new(name));
             }
         }
-        headers.push((canon.to_string_lossy().to_string(), digest));
+        // Re-open the compiler's spelling on hits so a retargeted symlink invalidates.
+        headers.push((abs.to_string_lossy().to_string(), digest));
     }
 
     let manifest = DirectManifest {
-        action_key: action_key.to_string(),
+        action_key: prepared.action_key.clone(),
         headers,
         shadow_probes: shadow_set.into_iter().collect(),
-        dep_paths: dep_paths.to_vec(),
+        depfile: prepared.depfile.clone(),
     };
     let bytes = serde_json::to_vec(&manifest)?;
     let oid = pool.put_blob(&bytes)?;
-    upsert_action_row(db, direct_key, &oid, bytes.len() as i64)?;
+    upsert_action_row(db, &prepared.direct_key, &oid, bytes.len() as i64)?;
     Ok(())
 }
 
@@ -1228,7 +1100,7 @@ fn try_direct_mode_hit(
         return Ok(None);
     };
 
-    // 1. Verify no shadow header appeared earlier in include search order (`#461` Case 3a).
+    // 1. A competing header may now take precedence (`#461` Case 3a).
     for probe in &manifest.shadow_probes {
         if Path::new(probe).exists() {
             return Ok(None);
@@ -1247,15 +1119,17 @@ fn try_direct_mode_hit(
 
     // 3. Direct manifest verified! Resolve compiled `.o` from local L1 or remote peer.
     let key = manifest.action_key;
-    let abs_output = resolve_under(&ctx.cwd, &parsed.output_file);
+    let restore = |obj_bytes: &[u8]| -> Result<()> {
+        if let Some(dest) = &parsed.dep_file {
+            let text = manifest.depfile.as_ref().context("missing direct depfile")?;
+            write_output_file_atomic(&resolve_under(&ctx.cwd, dest), text.as_bytes())?;
+        }
+        write_output_file_atomic(&resolve_under(&ctx.cwd, &parsed.output_file), obj_bytes)
+    };
     if let Some(oid) = lookup_action_oid(db, &key)? {
         if let Ok(raw) = pool.get_blob(&oid) {
             if let Ok(obj_bytes) = decode_artifact(&raw) {
-                write_output_file_atomic(&abs_output, &obj_bytes)?;
-                if let Some(ref dep_dest) = parsed.dep_file {
-                    let dep_text = render_makefile_depfile(parsed, &manifest.dep_paths);
-                    write_output_file_atomic(&resolve_under(&ctx.cwd, dep_dest), dep_text.as_bytes())?;
-                }
+                restore(&obj_bytes)?;
                 let now = now_unix();
                 let _ = db.write(|tx| {
                     tx.execute(
@@ -1276,14 +1150,7 @@ fn try_direct_mode_hit(
                 if let Ok(obj_bytes) = decode_artifact(&raw) {
                     if let Ok(stored_oid) = pool.put_blob(&raw) {
                         if stored_oid == expected_oid {
-                            write_output_file_atomic(&abs_output, &obj_bytes)?;
-                            if let Some(ref dep_dest) = parsed.dep_file {
-                                let dep_text = render_makefile_depfile(parsed, &manifest.dep_paths);
-                                write_output_file_atomic(
-                                    &resolve_under(&ctx.cwd, dep_dest),
-                                    dep_text.as_bytes(),
-                                )?;
-                            }
+                            restore(&obj_bytes)?;
                             upsert_action_row(db, &key, &stored_oid, raw.len() as i64)?;
                             let _ = bump_counter(db, CounterKind::DirectRemoteHit);
                             return Ok(Some(ActionExecOutcome::Hit {
@@ -1449,22 +1316,6 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
     Some(digest)
 }
 
-fn resolve_compiler_on_path(compiler: &str, cwd: &Path) -> Option<PathBuf> {
-    let p = Path::new(compiler);
-    if p.components().count() > 1 || p.is_absolute() {
-        let abs = resolve_under(cwd, p);
-        return abs.is_file().then(|| fs::canonicalize(&abs).unwrap_or(abs));
-    }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(compiler);
-        if cand.is_file() {
-            return Some(fs::canonicalize(&cand).unwrap_or(cand));
-        }
-    }
-    None
-}
-
 // Compiler version probing & live preprocessor execution
 // (File BLAKE3 stat-cached hashing lives in `crate::digest_cache` so both
 // `layr-cc` and `layr-rustc` share identical ctime + FUSE-safe soundness rules.)
@@ -1508,14 +1359,13 @@ fn compiler_version_fingerprint(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> Option<String> {
-    let Some(resolved) = resolve_compiler_on_path(compiler, cwd) else {
-        let combined = probe_compiler_version_live(compiler, cwd, env)?;
-        return Some(format!("{compiler}\n{combined}"));
+    let path = if Path::new(compiler).components().count() > 1 {
+        resolve_under(cwd, Path::new(compiler))
+    } else {
+        crate::adapters::executable_path(compiler, env.get("PATH")?, cwd)?
     };
-    let Ok(meta) = fs::metadata(&resolved) else {
-        let combined = probe_compiler_version_live(compiler, cwd, env)?;
-        return Some(format!("{compiler}\n{combined}"));
-    };
+    let resolved = fs::canonicalize(path).ok()?;
+    let meta = fs::metadata(&resolved).ok()?;
     let len = meta.len();
     let (mtime_secs, mtime_nanos) = meta
         .modified()
@@ -1526,7 +1376,7 @@ fn compiler_version_fingerprint(
     let is_native = is_native_executable_binary(&resolved);
 
     let cache_path = db.path().with_file_name(COMPILER_DIGESTS_FILE_NAME);
-    let path_key = resolved.to_string_lossy().to_string();
+    let path_key = format!("{compiler}\0{}", resolved.display());
     let mut map: std::collections::BTreeMap<String, CachedCompilerDigest> =
         fs::read_to_string(&cache_path)
             .ok()
@@ -1593,19 +1443,6 @@ fn compiler_version_fingerprint(
 
 fn write_output_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     crate::cache_common::write_output_file_atomic(path, bytes, "layr-cc", false)
-}
-
-fn commit_temp_file(tmp: &Path, dest: &Path) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    if let Err(e) = fs::rename(tmp, dest) {
-        let _ = fs::remove_file(tmp);
-        return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), dest.display()));
-    }
-    Ok(())
 }
 
 // =============================================================================

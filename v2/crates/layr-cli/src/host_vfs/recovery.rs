@@ -1,0 +1,198 @@
+//! SQLite owns line membership and layer heads. The journal owns edits, checkpoints
+//! and managed links. Persist only the mount properties that neither records.
+use super::*;
+
+const FILE: &str = "mount.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MountMetadata {
+    key: String,
+    mount_inode: u64,
+    baseline_mtime: i64,
+    use_uring: bool,
+    // Required fields: a partial or old record must never grant additional writes.
+    read_only: bool,
+    allow_write: Vec<String>,
+    deny_write: Vec<String>,
+}
+
+fn read_metadata(state: &Path) -> Result<MountMetadata> {
+    let path = state.join(FILE);
+    if !path.symlink_metadata().context("missing mount metadata, cannot determine write policy")?.is_file() {
+        bail!("invalid mount metadata");
+    }
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+pub(super) fn save_baseline(vfs: &LineVfs) -> Result<()> {
+    let mut metadata = read_metadata(vfs.state_dir())?;
+    metadata.baseline_mtime = vfs.baseline_mtime();
+    write_file_atomic(&vfs.state_dir().join(FILE), &serde_json::to_vec(&metadata)?)
+}
+
+pub(super) fn mount(
+    host: &VfsHostState,
+    key: String,
+    vfs: Arc<LineVfs>,
+    config: FuseMountConfig,
+    recovery_inode: Option<u64>,
+) -> Result<()> {
+    let point = &config.mount_point;
+    let inode = empty_mount_inode(point)?;
+    if let Some(expected) = recovery_inode {
+        if inode != expected {
+            bail!("mount directory has been replaced: {}", point.display());
+        }
+    } else if point.parent().is_some_and(|p| p.ends_with("lines")) {
+        let WritePolicy { read_only, allow_write, deny_write } = vfs.write_policy();
+        let metadata = MountMetadata {
+            key: key.clone(),
+            mount_inode: inode,
+            baseline_mtime: vfs.baseline_mtime(),
+            use_uring: config.use_uring,
+            read_only,
+            allow_write,
+            deny_write,
+        };
+        write_file_atomic(&vfs.state_dir().join(FILE), &serde_json::to_vec(&metadata)?)?;
+    }
+    host.hub.mount_line(key, vfs, config)
+}
+
+fn empty_mount_inode(point: &Path) -> Result<u64> {
+    let meta = point.symlink_metadata()?;
+    if !meta.is_dir() {
+        bail!("not a directory or is a symlink: {}", point.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != point.parent().context("missing parent")?.metadata()?.dev() {
+            bail!("already mounted: {}", point.display());
+        }
+    }
+    if fs::read_dir(point)?.next().is_some() {
+        bail!("refusing to mount over nonempty directory {}", point.display());
+    }
+    #[cfg(unix)]
+    return Ok(std::os::unix::fs::MetadataExt::ino(&meta));
+    #[cfg(not(unix))]
+    Ok(0)
+}
+
+#[cfg(target_os = "linux")]
+fn check_mount(point: &Path, key: &str) -> Result<()> {
+    // A killed FUSE server leaves a disconnected kernel mount. Only detach
+    // this line's own stale mount, never a live server or another filesystem.
+    let escape = |s: &str| s.replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011").replace('\n', "\\012");
+    let path = escape(point.to_str().context("invalid mount path")?);
+    let source = format!("fuse.layrfs layr:{} ", escape(key));
+    let raw = fs::read("/proc/self/mountinfo")?;
+    let table = String::from_utf8_lossy(&raw);
+    let mut mounts = table.lines().filter(|row| row.split_ascii_whitespace().nth(4) == Some(&path));
+    let Some(row) = mounts.next() else {
+        return Ok(());
+    };
+    if mounts.next().is_some()
+        || !row.split_once(" - ").is_some_and(|(_, fs)| fs.starts_with(&source))
+        // The kernel may still cache attributes for a disconnected root.
+        || !fs::read_dir(point).and_then(|mut entries| entries.next().transpose())
+            .is_err_and(|e| e.raw_os_error() == Some(libc::ENOTCONN))
+    {
+        bail!("refusing to replace existing mount {}", point.display());
+    }
+    if !std::process::Command::new("fusermount3").arg("-u").arg(point).status()?.success() {
+        bail!("could not unmount disconnected line {}", point.display());
+    }
+    Ok(())
+}
+
+fn recover_line(host: &VfsHostState, repo: &Repo, name: &str) -> Result<()> {
+    Repo::validate_line_name(name)?;
+    let _lock = repo.try_lock_line_workspace(name)?;
+    let Some(line) = repo.get_line(name)? else {
+        return Ok(());
+    };
+    if line.mount_kind != "fuse" || line.is_attached {
+        return Ok(());
+    }
+    let key = hub_key(&repo.project, name);
+    let storage = line.storage_key();
+    if !storage.strip_prefix('-').is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
+        bail!("missing or invalid FUSE storage identifier");
+    }
+    let state = repo.validated_project_subdir("vfs-state").context("invalid vfs-state directory")?.join(storage);
+    let journal = state.join("journal.bin");
+    if !state.symlink_metadata()?.is_dir()
+        || !journal.symlink_metadata()?.is_file()
+        || !state.join("epochs").symlink_metadata()?.is_dir()
+    {
+        bail!("invalid FUSE state directory or journal");
+    }
+    let meta = read_metadata(&state)?;
+    if meta.key != key {
+        bail!("mount metadata belongs to a different line");
+    }
+    let point = repo.validated_project_subdir("lines").context("invalid lines directory")?.join(name);
+    #[cfg(target_os = "linux")]
+    check_mount(&point, &key)?;
+    if empty_mount_inode(&point)? != meta.mount_inode {
+        bail!("mount directory has been replaced: {}", point.display());
+    }
+    // LineVfs::open would initialize an empty or corrupt journal. Recovery
+    // must leave it untouched instead of silently abandoning previous edits.
+    if layr_vfs_core::MetadataJournal::read_ops(&journal)?.is_empty() {
+        bail!("no valid records in the FUSE journal");
+    }
+    let request = MountLineRequest {
+        project: repo.project.clone(),
+        line_name: name.to_owned(),
+        mount_point: point.to_string_lossy().into_owned(),
+        state_dir: state.to_string_lossy().into_owned(),
+        baseline_mtime: meta.baseline_mtime,
+        use_uring: meta.use_uring,
+        layer_heads: line.layer_heads,
+        managed_links: BTreeMap::new(),
+        write_policy: WritePolicy {
+            read_only: meta.read_only,
+            allow_write: meta.allow_write,
+            deny_write: meta.deny_write,
+        },
+    };
+    mount_line_blocking(host, request, Some(meta.mount_inode))
+}
+
+pub fn recover(host: &VfsHostState) -> BTreeMap<String, String> {
+    let mut errors = BTreeMap::new();
+    if !host.vfs_backend.starts_with("linux-fuse3") {
+        return errors;
+    }
+    let projects = match Repo::list_projects(&host.home) {
+        Ok(projects) => projects,
+        Err(e) => {
+            errors.insert("projects".to_owned(), format!("{e:#}"));
+            return errors;
+        }
+    };
+    for project in projects {
+        let lines = Repo::open(&host.home, &project).and_then(|repo| Ok((repo.list_lines()?, repo)));
+        match lines {
+            Ok((lines, repo)) => {
+                for line in lines {
+                    if line.mount_kind == "fuse"
+                        && !line.is_attached
+                        && host.hub.get_line(&hub_key(&project, &line.name)).is_none()
+                        && let Err(e) = recover_line(host, &repo, &line.name)
+                    {
+                        errors.insert(hub_key(&project, &line.name), format!("{e:#}"));
+                    }
+                }
+            }
+            Err(e) => {
+                errors.insert(project, format!("{e:#}"));
+            }
+        }
+    }
+    errors
+}

@@ -1,11 +1,11 @@
 //! Content-addressed Rust compiler action cache (`layr-rustc` / `RUSTC_WRAPPER=layr-rustc`).
 //!
 //! Strictly caches single-crate non-incremental `rustc` compilations (`--crate-name <name>`,
-//! `--out-dir <dir>` or `-o <file>`, `--emit` containing only `link`/`metadata`/`dep-info`,
+//! `--out-dir <dir>` or `-o <file>`, `--emit=dep-info` with optional `link`/`metadata`,
 //! and NO `-C incremental=...`). Everything else — including incremental workspace builds,
 //! `--print`, `-vV`/`-V`/`--version`, `--help`, `-` stdin, `--test` without `--out-dir`,
-//! response files (`@...`), and invocations with missing `--extern` paths — passes through
-//! transparently to the real `rustc`.
+//! and invocations with missing `--extern` paths — passes through transparently to the real
+//! `rustc`. Plain `@file` arguments are interpreted as one literal argument per line.
 //!
 //! Soundness invariants:
 //! - Keys on `rustc -vV` + native `rustc` binary BLAKE3 (memoized by
@@ -23,7 +23,7 @@
 use crate::action_cache::{ActionCacheRemote, ActionExecOutcome, RemoteActionGet};
 use crate::cache_common::{
     is_native_executable_binary, lookup_action_oid, read_json_counters, run_passthrough,
-    update_json_counters, upsert_action_row, write_json_counters,
+    update_json_counters, upsert_action_row, write_json_counters, ResponseFiles,
 };
 use crate::digest_cache::{
     dev_has_trusted_ctime, file_stat_key, hash_file_blake3, hash_file_blake3_cached,
@@ -155,6 +155,8 @@ impl RustcExecCtx {
 /// emitted outputs back to `RustcActionCache::store_prepared`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PreparedRustcMiss {
+    #[serde(default)]
+    response_files: ResponseFiles,
     pub direct_key: String,
     pub cwd: PathBuf,
     pub crate_name: String,
@@ -309,6 +311,7 @@ impl RustcActionCache {
         }
 
         Ok(RustcLookupOutcome::Miss(PreparedRustcMiss {
+            response_files: parsed.response_files,
             direct_key,
             cwd: ctx.cwd.clone(),
             crate_name: parsed.crate_name,
@@ -345,6 +348,9 @@ impl RustcActionCache {
         prepared: &PreparedRustcMiss,
     ) -> Result<Option<StoredRustcArtifacts>> {
         let _ = bump_counter(db, CounterKind::Miss);
+        if !prepared.response_files.unchanged() {
+            return Ok(None);
+        }
 
         let abs_base = resolve_under(&prepared.cwd, &prepared.output_base_dir);
         let stem = format!("{}{}", prepared.crate_name, prepared.extra_filename);
@@ -362,11 +368,14 @@ impl RustcActionCache {
             // Malformed or conflicting `# env-dep:` in `.d` -> decline caching soundly.
             return Ok(None);
         };
+        let abs_root = resolve_under(&prepared.cwd, &prepared.input_file);
+        if !parsed_dep_info.files.iter().any(|p| resolve_under(&prepared.cwd, Path::new(p)) == abs_root) {
+            return Ok(None);
+        }
         let mut dep_map: BTreeMap<String, String> = BTreeMap::new();
 
         // Always include the root input file as well as every transitive dep reported in `.d`.
         // Keep the resolved (non-canonicalized) path so a retargeted symlink invalidates on lookup.
-        let abs_root = resolve_under(&prepared.cwd, &prepared.input_file);
         let Ok(root_hex) = hash_file_blake3_cached(&abs_root) else {
             return Ok(None);
         };
@@ -393,8 +402,8 @@ impl RustcActionCache {
             .collect();
         let action_key = compute_action_key(&prepared.direct_key, &deps, &env_deps);
 
-        // Collect all produced output files matching the crate stem / explicit targets.
-        let bundle_files = collect_output_bundle_files(prepared, &abs_base, &stem)?;
+        // Only bundle outputs reported by this invocation, never neighboring stale artifacts.
+        let bundle_files = collect_output_bundle_files(prepared, &abs_base, &dep_path, parsed_dep_info.outputs)?;
         if bundle_files.is_empty() {
             return Ok(None);
         }
@@ -529,6 +538,7 @@ impl RustcActionCache {
 
 #[derive(Debug)]
 struct ParsedRustc {
+    response_files: ResponseFiles,
     crate_name: String,
     extra_filename: String,
     input_file: PathBuf,
@@ -563,56 +573,38 @@ fn is_supported_rustc_binary(compiler: &str) -> bool {
     base == "rustc" || base.starts_with("rustc-") || base.starts_with("rustc_")
 }
 
-fn rustc_flag_takes_separate_arg(flag: &str) -> bool {
-    matches!(
-        flag,
-        "--cfg"
-            | "--check-cfg"
-            | "-L"
-            | "-l"
-            | "--crate-type"
-            | "--crate-name"
-            | "--edition"
-            | "--emit"
-            | "-o"
-            | "--out-dir"
-            | "--target"
-            | "-A"
-            | "--allow"
-            | "-W"
-            | "--warn"
-            | "--force-warn"
-            | "-D"
-            | "--deny"
-            | "-F"
-            | "--forbid"
-            | "--cap-lints"
-            | "-C"
-            | "--codegen"
-            | "-Z"
-            | "--extern"
-            | "--sysroot"
-            | "--error-format"
-            | "--json"
-            | "--color"
-            | "--diagnostic-width"
-            | "--remap-path-prefix"
-            | "--remap-path-scope"
-            | "--env-set"
-            | "--extern-html-root-url"
-    )
-}
-
-fn is_disallowed_codegen_opt(opt: &str) -> bool {
-    opt == "incremental"
-        || opt.starts_with("incremental=")
-        || opt == "help"
-        || opt == "save-temps"
-        || opt.starts_with("save-temps=")
-        || opt.starts_with("profile-generate")
-        || opt.starts_with("profile-use")
-        || opt == "instrument-coverage"
-        || opt.starts_with("instrument-coverage=")
+// Keep short, separate and --long=value spellings on the same path.
+// Library search (-L/-l) is deliberately absent: rustc does not list the
+// resolved libraries in dep-info. Explicit --extern files are hashed below.
+fn rustc_option(name: &str, value: &str, suffix: &mut String, externs: &mut Vec<(String, String)>) -> Option<()> {
+    // Lint and codegen options can ask rustc for a list instead of a
+    // compilation. Never associate that successful exit with existing files.
+    match name {
+        "--extern" => {
+            let (spec, path) = value.split_once('=')?;
+            externs.push((spec.to_owned(), path.to_owned()));
+        }
+        "-A" | "-W" | "-D" | "-F" | "--allow" | "--warn" | "--force-warn" | "--deny" | "--forbid"
+            if value != "help" => {}
+        "-C" | "--codegen" => {
+            let (key, val) = value.split_once('=').unwrap_or((value, ""));
+            match key.replace('_', "-").as_str() {
+                _ if val == "help" => return None,
+                "extra-filename" => *suffix = val.to_owned(),
+                "split-debuginfo" if val == "off" => {}
+                "metadata" | "opt-level" | "debuginfo" | "debug-assertions" | "overflow-checks"
+                | "panic" | "codegen-units" | "target-feature" | "target-cpu" | "strip" | "lto"
+                | "embed-bitcode" | "prefer-dynamic" | "force-frame-pointers" | "relocation-model"
+                | "symbol-mangling-version" | "debug-info-for-profiling" => {}
+                _ => return None,
+            }
+        }
+        "--cfg" | "--check-cfg" | "--edition" | "--target" | "--cap-lints" | "--sysroot"
+        | "--error-format" | "--json" | "--color" | "--diagnostic-width" | "--remap-path-prefix"
+        | "--remap-path-scope" | "--env-set" => {}
+        _ => return None,
+    }
+    Some(())
 }
 
 fn parse_emit_value(
@@ -634,11 +626,13 @@ fn parse_emit_value(
         if !matches!(kind, "link" | "metadata" | "dep-info") {
             return false;
         }
-        if !emit_kinds.iter().any(|k| k == kind) {
-            emit_kinds.push(kind.to_string());
+        // Repeated kinds can change which explicit output rustc actually writes.
+        if emit_kinds.iter().any(|k| k == kind) {
+            return false;
         }
+        emit_kinds.push(kind.to_string());
         if let Some(p) = opt_path {
-            if p.is_empty() {
+            if p.is_empty() || p == "-" {
                 return false;
             }
             let pb = PathBuf::from(p);
@@ -655,6 +649,11 @@ fn parse_cacheable_rustc(compiler: &str, args: &[String], cwd: &Path) -> Option<
     if !is_supported_rustc_binary(compiler) {
         return None;
     }
+    // Rustc reads literal lines (including spaces and quotes). Leave shell mode to rustc.
+    if args.iter().any(|a| a.starts_with("@shell:")) {
+        return None;
+    }
+    let (args, response_files) = ResponseFiles::expand(args, cwd, |text| Some(text.lines().collect()))?;
     // Leading `+toolchain` selector is handled by rustup proxies -> pass through cleanly.
     if args.first().is_some_and(|a| a.starts_with('+')) {
         return None;
@@ -693,7 +692,7 @@ fn parse_cacheable_rustc(compiler: &str, args: &[String], cwd: &Path) -> Option<
             continue;
         }
 
-        // Non-cacheable probe / info / stdin / response-file invocations -> passthrough.
+        // Non-cacheable probe / info / stdin invocations -> passthrough.
         if matches!(
             a.as_str(),
             "--print"
@@ -707,7 +706,6 @@ fn parse_cacheable_rustc(compiler: &str, args: &[String], cwd: &Path) -> Option<
                 | "-"
         ) || a.starts_with("--print=")
             || a.starts_with("--explain=")
-            || a.starts_with('@')
         {
             return None;
         }
@@ -819,109 +817,26 @@ fn parse_cacheable_rustc(compiler: &str, args: &[String], cwd: &Path) -> Option<
             continue;
         }
 
-        // `-C <opt>` / `-C<opt>` / `--codegen <opt>` / `--codegen=<opt>`
-        if a == "-C" || a == "--codegen" {
-            let next = args.get(i + 1)?;
-            if is_disallowed_codegen_opt(next) {
-                return None;
-            }
-            if let Some(ef) = next.strip_prefix("extra-filename=") {
-                extra_filename = ef.to_string();
-            }
-            canonical_args.push(a.clone());
-            canonical_args.push(next.clone());
-            i += 2;
-            continue;
-        }
-        if let Some(opt) = a.strip_prefix("-C") {
-            if !opt.is_empty() {
-                if is_disallowed_codegen_opt(opt) {
-                    return None;
-                }
-                if let Some(ef) = opt.strip_prefix("extra-filename=") {
-                    extra_filename = ef.to_string();
-                }
-                canonical_args.push(a.clone());
-                i += 1;
-                continue;
-            }
-        }
-        if let Some(opt) = a.strip_prefix("--codegen=") {
-            if is_disallowed_codegen_opt(opt) {
-                return None;
-            }
-            if let Some(ef) = opt.strip_prefix("extra-filename=") {
-                extra_filename = ef.to_string();
-            }
-            canonical_args.push(a.clone());
-            i += 1;
-            continue;
-        }
-
-        // `-Z <opt>` / `-Z<opt>`
-        if a == "-Z" {
-            let next = args.get(i + 1)?;
-            if next == "help" || next.starts_with("incremental") {
-                return None;
-            }
-            canonical_args.push(a.clone());
-            canonical_args.push(next.clone());
-            i += 2;
-            continue;
-        }
-        if let Some(opt) = a.strip_prefix("-Z") {
-            if !opt.is_empty() {
-                if opt == "help" || opt.starts_with("incremental") {
-                    return None;
-                }
-                canonical_args.push(a.clone());
-                i += 1;
-                continue;
-            }
-        }
-
-        // `-W help`
-        if a == "-W" || a == "--warn" {
-            let next = args.get(i + 1)?;
-            if next == "help" {
-                return None;
-            }
-            canonical_args.push(a.clone());
-            canonical_args.push(next.clone());
-            i += 2;
-            continue;
-        }
-
-        // `--extern <spec>[=<path>]` / `--extern=<spec>[=<path>]`
-        if a == "--extern" {
-            let next = args.get(i + 1)?;
-            if let Some((spec, path_str)) = next.split_once('=') {
-                extern_files.push((spec.to_string(), path_str.to_string()));
-            }
-            canonical_args.push(a.clone());
-            canonical_args.push(next.clone());
-            i += 2;
-            continue;
-        }
-        if let Some(val) = a.strip_prefix("--extern=") {
-            if let Some((spec, path_str)) = val.split_once('=') {
-                extern_files.push((spec.to_string(), path_str.to_string()));
-            }
-            canonical_args.push(a.clone());
-            i += 1;
-            continue;
-        }
-
-        if rustc_flag_takes_separate_arg(a) {
-            let next = args.get(i + 1)?;
-            canonical_args.push(a.clone());
-            canonical_args.push(next.clone());
-            i += 2;
-            continue;
-        }
-
         if a.starts_with('-') {
+            if matches!(a.as_str(), "-g" | "-O") {
+                canonical_args.push(a.clone());
+                i += 1;
+                continue;
+            }
+            // One short option with a value, never a group like -gCsplit-debuginfo.
+            let (name, attached) = if a.starts_with("--") {
+                a.split_once('=').map_or((a.as_str(), None), |(key, val)| (key, Some(val)))
+            } else {
+                let (key, val) = a.split_at_checked(2)?;
+                (key, (!val.is_empty()).then_some(val))
+            };
+            let value = attached.or_else(|| args.get(i + 1).map(String::as_str))?;
+            rustc_option(name, value, &mut extra_filename, &mut extern_files)?;
             canonical_args.push(a.clone());
+            if attached.is_none() {
+                canonical_args.push(value.to_owned());
+                i += 1;
+            }
             i += 1;
             continue;
         }
@@ -935,7 +850,8 @@ fn parse_cacheable_rustc(compiler: &str, args: &[String], cwd: &Path) -> Option<
     if crate_name.is_empty() {
         return None;
     }
-    if emit_kinds.is_empty() {
+    // A previous invocation may have left a .d file next to the requested outputs.
+    if !emit_kinds.iter().any(|k| k == "dep-info") {
         return None;
     }
     if is_test && out_dir.is_none() {
@@ -960,6 +876,20 @@ fn parse_cacheable_rustc(compiler: &str, args: &[String], cwd: &Path) -> Option<
         _ => return None,
     };
 
+    if let Some(output) = &explicit_output_file {
+        if output == Path::new("-") {
+            return None;
+        }
+        // With -o and several unnamed outputs, rustc can report an executable
+        // target in dep-info while actually producing a differently named library.
+        if emit_kinds.len() > explicit_emit_files.len() + 1
+            && emit_kinds.iter().any(|k| k == "link")
+            && crate_types != ["bin"]
+        {
+            return None;
+        }
+    }
+
     // Ensure every explicit `--emit=<kind>=<path>` output stays inside `output_base_dir` so
     // the LRC1 bundle remains strictly sandboxed under `output_base_dir`.
     let abs_base = resolve_under(cwd, &output_base_dir);
@@ -971,6 +901,7 @@ fn parse_cacheable_rustc(compiler: &str, args: &[String], cwd: &Path) -> Option<
     }
 
     Some(ParsedRustc {
+        response_files,
         crate_name,
         extra_filename,
         input_file,
@@ -995,7 +926,7 @@ fn compute_direct_key(
     ctx: &RustcExecCtx,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"layr-rustc-direct-v2\0");
+    hasher.update(b"layr-rustc-direct-v3\0");
     hasher.update(version.as_bytes());
     hasher.update(b"\0cwd=");
     hasher.update(ctx.cwd.to_string_lossy().as_bytes());
@@ -1075,6 +1006,7 @@ fn compute_action_key(
 // =============================================================================
 
 struct ParsedDepInfo {
+    outputs: BTreeSet<PathBuf>,
     files: Vec<String>,
     env_deps: BTreeMap<String, Option<String>>,
 }
@@ -1139,6 +1071,7 @@ fn parse_rustc_dep_info(text: &str) -> Option<ParsedDepInfo> {
     let joined = makefile_body.replace("\\\n", " ");
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
+    let mut outputs = BTreeSet::new();
 
     for line in joined.lines() {
         let trimmed = line.trim_start();
@@ -1155,7 +1088,7 @@ fn parse_rustc_dep_info(text: &str) -> Option<ParsedDepInfo> {
             }
             if bytes[i] == b':' {
                 // Skip Windows drive letter like `C:\...`.
-                if i == 1 && bytes[0].is_ascii_alphabetic() {
+                if i == 1 && bytes[0].is_ascii_alphabetic() && matches!(bytes.get(2), Some(b'/' | b'\\')) {
                     i += 1;
                     continue;
                 }
@@ -1168,6 +1101,12 @@ fn parse_rustc_dep_info(text: &str) -> Option<ParsedDepInfo> {
             continue;
         };
         let rest = &trimmed[ci + 1..];
+        // rustc writes one output per rule, with spaces literal on the left. The
+        // trailing phony rules for input files have empty prerequisite lists.
+        if rest.trim().is_empty() {
+            continue;
+        }
+        outputs.insert(PathBuf::from(&trimmed[..ci]));
         let mut cur = String::new();
         let mut chars = rest.chars().peekable();
         while let Some(ch) = chars.next() {
@@ -1196,6 +1135,7 @@ fn parse_rustc_dep_info(text: &str) -> Option<ParsedDepInfo> {
     }
 
     Some(ParsedDepInfo {
+        outputs,
         files: out,
         env_deps,
     })
@@ -1206,60 +1146,25 @@ fn find_emitted_dep_file(
     abs_base: &Path,
     stem: &str,
 ) -> Option<PathBuf> {
-    if let Some(ref explicit) = prepared.explicit_dep_file {
-        let p = resolve_under(&prepared.cwd, explicit);
-        if p.is_file() {
-            return Some(p);
+    if !prepared.emit_kinds.iter().any(|kind| kind == "dep-info") {
+        return None;
+    }
+    let path = if let Some(dep) = &prepared.explicit_dep_file {
+        resolve_under(&prepared.cwd, dep)
+    } else if let Some(out) = &prepared.explicit_output_file {
+        // -o names the sole unnamed output verbatim. With multiple unnamed
+        // outputs rustc derives each filename from its stem plus extra-filename.
+        let path = resolve_under(&prepared.cwd, out);
+        if prepared.emit_kinds.len() > prepared.explicit_emit_files.len() + 1 {
+            let name = path.file_stem()?.to_str()?;
+            path.with_file_name(format!("{name}{}.d", prepared.extra_filename))
+        } else {
+            path
         }
-    }
-    if let Some(ref out_file) = prepared.explicit_output_file {
-        let mut p = resolve_under(&prepared.cwd, out_file);
-        p.set_extension("d");
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let default_d = abs_base.join(format!("{stem}.d"));
-    if default_d.is_file() {
-        return Some(default_d);
-    }
-    None
-}
-
-fn matches_crate_output_filename(name: &str, stem: &str, is_bin_or_test: bool) -> bool {
-    const EXTS: &[&str] = &[".rlib", ".rmeta", ".d", ".so", ".dylib", ".a", ".rlink"];
-    let lib_stem = format!("lib{stem}");
-    for ext in EXTS {
-        if name.len() == stem.len() + ext.len()
-            && name.starts_with(stem)
-            && name.ends_with(ext)
-        {
-            return true;
-        }
-        if name.len() == lib_stem.len() + ext.len()
-            && name.starts_with(&lib_stem)
-            && name.ends_with(ext)
-        {
-            return true;
-        }
-    }
-    if is_bin_or_test && (name == stem || name == format!("{stem}.exe")) {
-        return true;
-    }
-    false
-}
-
-fn matches_dsym_dir_name(name: &str, stem: &str, explicit_out_name: Option<&str>) -> bool {
-    let lib_stem = format!("lib{stem}");
-    if name == format!("{stem}.dSYM") || name == format!("{lib_stem}.dylib.dSYM") {
-        return true;
-    }
-    if let Some(exp) = explicit_out_name {
-        if name == format!("{exp}.dSYM") {
-            return true;
-        }
-    }
-    false
+    } else {
+        abs_base.join(format!("{stem}.d"))
+    };
+    path.is_file().then_some(path)
 }
 
 fn collect_dir_recursive(
@@ -1310,60 +1215,31 @@ fn add_bundle_file(
 fn collect_output_bundle_files(
     prepared: &PreparedRustcMiss,
     abs_base: &Path,
-    stem: &str,
+    dep_path: &Path,
+    targets: BTreeSet<PathBuf>,
 ) -> Result<Vec<BundleFile>> {
-    let is_bin_or_test = prepared.is_test
-        || prepared.crate_types.is_empty()
-        || prepared.crate_types.iter().any(|ct| ct == "bin");
-    let explicit_out_name = prepared
-        .explicit_output_file
-        .as_ref()
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str());
+    let outputs: BTreeSet<_> = targets.iter().map(|p| resolve_under(&prepared.cwd, p)).collect();
+    if !outputs.contains(dep_path)
+        || outputs.len() < prepared.emit_kinds.len()
+        || prepared.explicit_emit_files.iter().any(|p| !outputs.contains(&resolve_under(&prepared.cwd, p)))
+    {
+        return Ok(Vec::new());
+    }
 
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-
-    if abs_base.is_dir() {
-        let mut dir_entries: Vec<PathBuf> = fs::read_dir(abs_base)?
-            .filter_map(|e| e.ok().map(|de| de.path()))
-            .collect();
-        dir_entries.sort();
-        for path in dir_entries {
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_file() {
-                if matches_crate_output_filename(name, stem, is_bin_or_test) {
-                    add_bundle_file(abs_base, &path, &mut seen, &mut out)?;
-                }
-            } else if meta.file_type().is_dir()
-                && matches_dsym_dir_name(name, stem, explicit_out_name)
-            {
-                collect_dir_recursive(abs_base, &path, &mut seen, &mut out)?;
+    for path in outputs {
+        if !path.starts_with(abs_base) || !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return Ok(Vec::new());
+        }
+        add_bundle_file(abs_base, &path, &mut seen, &mut out)?;
+        if path != dep_path && prepared.emit_kinds.iter().any(|kind| kind == "link") {
+            let mut dsym = path.into_os_string();
+            dsym.push(".dSYM");
+            let dir = PathBuf::from(dsym);
+            if dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                collect_dir_recursive(abs_base, &dir, &mut seen, &mut out)?;
             }
-        }
-    }
-
-    if let Some(ref explicit_out) = prepared.explicit_output_file {
-        let abs_out = resolve_under(&prepared.cwd, explicit_out);
-        if abs_out.is_file() {
-            add_bundle_file(abs_base, &abs_out, &mut seen, &mut out)?;
-        }
-        let mut companion_d = abs_out;
-        companion_d.set_extension("d");
-        if companion_d.is_file() {
-            add_bundle_file(abs_base, &companion_d, &mut seen, &mut out)?;
-        }
-    }
-
-    for explicit_emit in &prepared.explicit_emit_files {
-        let abs_ef = resolve_under(&prepared.cwd, explicit_emit);
-        if abs_ef.is_file() {
-            add_bundle_file(abs_base, &abs_ef, &mut seen, &mut out)?;
         }
     }
 

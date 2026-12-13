@@ -192,6 +192,9 @@ pub struct CheckDecl {
     /// Explicit execution dependencies for result reuse. An empty list means no tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
+    /// Restrict only metric comparisons. Reuse always keys on the complete environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_env: Option<Vec<String>>,
     /// All tracked inputs. Both this list and an explicit tools declaration are needed for reuse.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<String>,

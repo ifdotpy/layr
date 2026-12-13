@@ -5,7 +5,7 @@ use layr_objects::ObjectId;
 use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -16,7 +16,7 @@ pub struct Job {
     _owner: File,
     stored: OnceLock<ObjectId>,
     pub log_error: Arc<OnceLock<String>>,
-    pub cache_error: OnceLock<String>,
+    pub cache_warnings: Mutex<Vec<String>>,
     absent_outputs: OnceLock<std::collections::BTreeSet<String>>,
     pub notify: Option<fn(Value)>,
     pub relay: Option<fn(bool, &[u8])>,
@@ -35,7 +35,7 @@ impl Job {
         let owner = File::create_new(&path)?;
         owner.lock()?;
         Ok(Self { id, path, _owner: owner, stored: OnceLock::new(), notify, relay: None, work: OnceLock::new(),
-            outputs: OnceLock::new(), log_error: Arc::default(), cache_error: OnceLock::new(), absent_outputs: OnceLock::new() })
+            outputs: OnceLock::new(), log_error: Arc::default(), cache_warnings: Mutex::default(), absent_outputs: OnceLock::new() })
     }
 
     fn path(repo: &Repo, id: &str) -> Result<PathBuf> {

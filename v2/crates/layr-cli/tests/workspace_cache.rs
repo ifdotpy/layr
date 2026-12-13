@@ -1,0 +1,514 @@
+//! A build entered with -C must be able to walk back up into its own checkout.
+// # ci: macos overlayfs
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+struct Host(std::process::Child);
+
+impl Host {
+    fn start(mut cmd: Command, home: &Path) -> anyhow::Result<Self> {
+        let host = Host(cmd.args(["host", "start", "--listen", "127.0.0.1:0"]).spawn()?);
+        for _ in 0..100 {
+            if home.join("host.json").exists() { return Ok(host); }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        anyhow::bail!("test host did not start")
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = Command::new("kill").args(["-TERM", &self.0.id().to_string()]).status();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn close_after_land_uses_status_ignore_rules() -> anyhow::Result<()> {
+    let home = std::env::temp_dir().join(format!("close-{}", uuid::Uuid::now_v7()));
+    let repo = layr_core::Repo::init(&home, "demo")?;
+    let main = repo.project_dir.join("lines/main");
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_layr"));
+        cmd.current_dir(&main).env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"));
+        cmd
+    };
+    let run = |cwd: &Path, args: &[&str]| {
+        let out = command().current_dir(cwd).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    fs::write(main.join("tracked"), "initial")?;
+    run(&main, &["snap", "-m", "base"]);
+    fs::write(main.join(".gitignore"), "__pycache__/\ntarget/\n.env\ntracked\n")?;
+    run(&main, &["snap", "-m", "ignore build files"]);
+    let exercise = |kind: &str| -> anyhow::Result<()> {
+        for auto in [false, true] {
+            let name = format!("{kind}-{auto}");
+            run(&main, &["fork", &name]);
+            let line = main.with_file_name(&name);
+            assert_eq!(repo.get_line(&name)?.unwrap().mount_kind, kind);
+            fs::write(line.join("tracked"), &name)?;
+            run(&line, &["snap", "-m", "edit"]);
+            for rel in ["__pycache__/generated.pyc", "target/debug/app", ".env"] {
+                let file = line.join(rel);
+                fs::create_dir_all(file.parent().unwrap())?;
+                fs::write(file, "ignored")?;
+            }
+            if auto {
+                run(&main, &["land", &name, "--close"]);
+            } else {
+                run(&line, &["land"]);
+                assert!(run(&line, &["status"]).contains("Working copy clean"));
+                fs::write(line.join("tracked"), "edited again")?;
+                assert!(!command().args(["close", &name]).status()?.success());
+                fs::write(line.join("tracked"), &name)?;
+                run(&main, &["close", &name]);
+            }
+            assert!(repo.get_line(&name)?.is_none() && !line.exists());
+            assert_eq!(fs::read_to_string(main.join("tracked"))?, name);
+        }
+        Ok(())
+    };
+    exercise("native")?;
+    if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() {
+        let _host = Host::start(command(), &home)?;
+        exercise("fuse")?;
+    }
+    fs::remove_dir_all(&home)?;
+    Ok(())
+}
+
+#[test]
+fn all_restored_graphs_share_one_source_clock() -> anyhow::Result<()> {
+    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipping relative build test: ninja unavailable");
+        return Ok(());
+    }
+    let home = std::env::temp_dir().join(format!("multi-cache-{}", uuid::Uuid::now_v7()));
+    let repo = layr_core::Repo::init(&home, "demo")?;
+    let main = repo.project_dir.join("lines/main");
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_layr"));
+        cmd.current_dir(&main).env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"));
+        cmd
+    };
+    let run = |args: &[&str]| {
+        let out = command().args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    fs::write(main.join("layr.toml"), r#"
+[caches.a]
+path = "out/one"
+adapter = "gn"
+[caches.b]
+path = "out/two"
+adapter = "gn"
+"#)?;
+    fs::write(main.join("extra"), "base")?;
+    fs::write(main.join("replacement"), "new")?;
+    let build = |line: &Path, dir: &str| {
+        let out = Command::new("ninja").arg("-C").arg(line.join("out").join(dir)).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for (name, value) in [("a", "one"), ("b", "two")] {
+        fs::write(main.join("input"), value)?;
+        run(&["snap", "-m", value]);
+        let cache = main.join("out").join(value);
+        fs::create_dir_all(&cache)?;
+        fs::write(cache.join("build.ninja"), r#"rule copy
+  command = cp $in $out
+build result: copy ../../input
+build extra: copy ../../extra
+"#)?;
+        build(&main, value);
+        if name == "a" {
+            // Force distinct baselines even when both snapshots are saved
+            // in the same second. The unchanged edge must remain clean.
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            fs::File::open(cache.join("extra"))?.set_modified(old)?;
+        }
+        run(&["cache", "save", name]);
+    }
+    let retarget = |kind: &str| -> anyhow::Result<()> {
+        // Ninja stats the target. Backdating a newly selected target would
+        // make the previous copy look fresh, even if the link itself is new.
+        fs::rename(main.join("input"), main.join("original"))?;
+        std::os::unix::fs::symlink("original", main.join("input"))?;
+        run(&["snap", "-m", "use a link"]);
+        build(&main, "two");
+        run(&["cache", "save", "b"]);
+        for case in ["live", "snapshot", "committed"] {
+            let parent = format!("{kind}-parent-{case}");
+            let child = format!("{kind}-link-{case}");
+            let dir = main.with_file_name(&parent);
+            run(&["fork", &parent, "--mount", "b"]);
+            assert_eq!(repo.get_line(&parent)?.unwrap().mount_kind, kind);
+            fs::remove_file(dir.join("input"))?;
+            std::os::unix::fs::symlink("extra", dir.join("input"))?;
+            if case == "snapshot" {
+                fs::remove_dir_all(dir.join("out/two"))?;
+            } else if case == "committed" {
+                let output = command().current_dir(&dir).args(["snap", "-m", "redirect"]).output()?;
+                assert!(output.status.success(), "{output:?}");
+            }
+            let report = run(&["fork", &child, "--from-line", &parent, "--mount", "b"]);
+            assert!(report.contains("mtime_unavailable"), "{report}");
+            assert!(!main.with_file_name(&child).join("out/two/result").exists());
+        }
+        fs::remove_file(main.join("input"))?;
+        std::os::unix::fs::symlink("extra", main.join("input"))?;
+        let warm = command().args(["cache", "warm", "b"]).output()?;
+        assert!(!warm.status.success() && String::from_utf8_lossy(&warm.stderr).contains("mtime_unavailable"), "{warm:?}");
+        assert_eq!(fs::read_to_string(main.join("out/two/result"))?, "two");
+        run(&["snap", "-m", "redirect input"]);
+        let name = format!("{kind}-link");
+        let text = run(&["fork", &name, "--mount", "b"]);
+        let line = repo.project_dir.join("lines").join(&name);
+        assert!(text.contains("mtime_unavailable"), "{text}");
+        assert!(!line.join("out/two/result").exists());
+        assert_eq!(fs::read_link(line.join("input"))?, Path::new("extra"));
+        fs::remove_file(main.join("input"))?;
+        fs::rename(main.join("original"), main.join("input"))?;
+        run(&["snap", "-m", "restore input"]);
+        Ok(())
+    };
+    let exercise = |kind: &str| -> anyhow::Result<()> {
+        for selection in ["all", "a", "b"] {
+            let name = format!("{kind}-{selection}");
+            let report = run(&["fork", &name, "--mount", selection, "--json"]);
+            let line = repo.project_dir.join("lines").join(&name);
+            assert_eq!(repo.get_line(&name)?.unwrap().mount_kind, kind);
+            assert_eq!(line.join("out/one").exists(), selection != "b");
+            assert_eq!(line.join("out/two").exists(), selection != "a");
+            if selection != "a" { assert!(report.contains("exact"), "{report}"); }
+            if selection == "a" {
+                // A later restore must not hide a rebuild already pending in
+                // the live graph, either in a copy or in the original line.
+                let mixed = format!("{kind}-mixed");
+                run(&["fork", &mixed, "--from-line", &name, "--mount", "b"]);
+                let child = repo.project_dir.join("lines").join(&mixed);
+                assert!(child.join("out/two/result").exists());
+                build(&child, "one");
+                assert_eq!(fs::read_to_string(child.join("out/one/result"))?, "two");
+                let warm = command().current_dir(&line).args(["cache", "warm", "b"]).output()?;
+                assert!(warm.status.success(), "{warm:?}");
+            }
+            if selection != "b" {
+                assert!(report.contains("ancestor"), "{report}");
+                let log = build(&line, "one");
+                assert_eq!(fs::read_to_string(line.join("out/one/result"))?, "two", "{report} {log}");
+                assert!(!log.contains("../../extra"), "{log}");
+            }
+            if selection == "b" {
+                assert!(build(&line, "two").contains("no work to do"));
+                #[cfg(unix)]
+                {
+                    // This line's sources predate the outputs. The first
+                    // restore must still invalidate its inputs if b fails.
+                    let external = home.join(format!("{kind}-external"));
+                    fs::create_dir(&external)?;
+                    fs::remove_dir_all(line.join("out/two"))?;
+                    std::os::unix::fs::symlink(&external, line.join("out/two"))?;
+                    let failed = command().current_dir(&line).args(["cache", "warm"]).output()?;
+                    assert!(!failed.status.success(), "{failed:?}");
+                    assert!(line.join("out/two").is_symlink());
+                    assert!(fs::read_dir(external)?.next().is_none());
+                    build(&line, "one");
+                    assert_eq!(fs::read_to_string(line.join("out/one/result"))?, "two");
+                }
+            }
+        }
+        // A rename keeps the old timestamp from the warm checkout. Both
+        // live and committed replacements must invalidate the copied build.
+        for stage in ["dirty", "committed"] {
+            let parent = format!("{kind}-move-{stage}");
+            let child = format!("{parent}-copy");
+            run(&["fork", &parent, "--mount", "b"]);
+            let dir = main.with_file_name(&parent);
+            fs::rename(dir.join("replacement"), dir.join("input"))?;
+            if stage == "committed" {
+                let out = command().current_dir(&dir).args(["snap", "-m", "replace"]).output()?;
+                assert!(out.status.success(), "{out:?}");
+            }
+            let report = run(&["fork", &child, "--from-line", &parent, "--mount", "b"]);
+            assert!(report.contains("preserved"), "{report}");
+            let copy = main.with_file_name(&child);
+            let log = build(&copy, "two");
+            assert_eq!(fs::read_to_string(copy.join("out/two/result"))?, "new", "{log}");
+            assert_eq!(fs::read_to_string(copy.join("out/two/extra"))?, "base");
+            assert!(build(&copy, "two").contains("no work to do"));
+        }
+        let check = "ninja -C out/one && cmp input out/one/result && cmp extra out/one/extra";
+        run(&["run", "--", "sh", "-c", check]);
+        fs::write(main.join("extra"), "work")?;
+        run(&["run", "--work", "--", "sh", "-c", check]);
+        fs::write(main.join("extra"), "base")?;
+        Ok(())
+    };
+    exercise("native")?;
+    if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() {
+        let host = Host::start(command(), &home)?;
+        exercise("fuse")?;
+        // A protected lower input cannot take the timestamp required by a.
+        // An exact hit (b) and a policy on an unrelated path still work.
+        let guarded = repo.project_dir.join("lines/guarded");
+        let manual = repo.project_dir.join("lines/manual");
+        let allowed = repo.project_dir.join("lines/allowed");
+        let blocked = run(&["fork", "guarded", "--mount", "a", "--deny-write", "input"]);
+        assert!(blocked.contains("cold: mtime_unavailable") && blocked.contains("Rebuild required"), "{blocked}");
+        run(&["fork", "manual", "--mount", "b", "--deny-write", "input"]);
+        assert!(build(&manual, "two").contains("no work to do"));
+        fs::rename(manual.join("out/two"), manual.join("out/one"))?;
+        fs::write(manual.join("out/one/sentinel"), "local")?;
+        let warm = command().current_dir(&manual).args(["cache", "warm", "a"]).output()?;
+        assert!(!warm.status.success() && String::from_utf8_lossy(&warm.stderr).contains("mtime_unavailable"), "{warm:?}");
+        run(&["fork", "allowed", "--mount", "a", "--deny-write", "extra"]);
+        let verify = || -> anyhow::Result<()> {
+            for path in [&guarded, &manual] {
+                assert!(fs::write(path.join("input"), "overwrite").is_err());
+                assert_eq!(fs::read_to_string(path.join("input"))?, "two");
+            }
+            assert!(!guarded.join("out/one/result").exists());
+            assert_eq!(fs::read_to_string(manual.join("out/one/sentinel"))?, "local");
+            assert_eq!(fs::read_to_string(manual.join("out/one/result"))?, "two");
+            assert!(fs::write(allowed.join("extra"), "overwrite").is_err());
+            assert!(allowed.join("input").metadata()?.modified()? > allowed.join("out/one/result").metadata()?.modified()?);
+            Ok(())
+        };
+        verify()?;
+        drop(host);
+        let _restarted = Host::start(command(), &home)?;
+        verify()?;
+        build(&allowed, "one");
+        assert_eq!(fs::read_to_string(allowed.join("out/one/result"))?, "two");
+    }
+    retarget("native")?;
+    if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() {
+        let _host = Host::start(command(), &home)?;
+        retarget("fuse")?;
+    }
+    fs::remove_dir_all(&home)?;
+    Ok(())
+}
+
+#[test]
+fn relative_build_graph_survives_restore_and_fork() -> anyhow::Result<()> {
+    for tool in ["ninja", "clang++"] {
+        if !Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("skipping relative build test: {tool} unavailable");
+            return Ok(());
+        }
+    }
+    let home = std::env::temp_dir().join(format!("workspace-cache-{}", uuid::Uuid::now_v7()));
+    let repo = layr_core::Repo::init(&home, "demo")?;
+    let line = |name: &str| repo.project_dir.join("lines").join(name);
+    let command = |name: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_layr"));
+        cmd.current_dir(line(name)).env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"));
+        cmd
+    };
+    let run = |name: &str, args: &[&str], success| {
+        let out = command(name).args(args).output().unwrap();
+        assert_eq!(out.status.success(), success, "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let build = |name: &str, warm| {
+        let out = Command::new("ninja").args(["-C", "out/Default", "-d", "explain"])
+            .current_dir(line(name)).output().unwrap();
+        assert!(out.status.success(), "{name}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).contains("no work to do"), warm, "{name}: {out:?}");
+    };
+    let base = "int value() { return 1; }\n";
+    let edit = "int value() { return 2; }\n";
+    fs::write(line("main/b.cc"), base)?;
+    fs::write(line("main/.gitignore"), "ignored.tmp\n")?;
+    fs::write(line("main/layr.toml"), r#"
+[caches.objects]
+path = "out/Default"
+adapter = "gn"
+[checks.compile]
+command = "ninja -C out/Default"
+[checks.verify]
+command = "ninja -C out/Default | grep -q 'no work to do' && test -f ready"
+"#)?;
+    run("main", &["snap", "-m", "base"], true);
+    fs::create_dir_all(line("main/out/Default"))?;
+    fs::write(line("main/out/Default/build.ninja"), r#"rule cxx
+  command = clang++ -MMD -MF $out.d -c $in -o $out
+  depfile = $out.d
+  deps = gcc
+build test.o: cxx ../../b.cc
+"#)?;
+    build("main", false);
+    run("main", &["cache", "save", "objects"], true);
+    run("main", &["fork", "other", "--mount", "unrelated"], true);
+    let other = line("other/out/Default");
+    assert!(!other.exists());
+    fs::create_dir_all(&other)?;
+    fs::write(other.join("local"), "unsaved")?;
+    let preserved = run("other", &["cache", "warm", "objects"], true);
+    assert!(preserved.contains("unverified_toolchain"), "{preserved}");
+    assert_eq!(fs::read_to_string(other.join("local"))?, "unsaved");
+    #[cfg(unix)]
+    {
+        fs::rename(&other, home.join("outside"))?;
+        std::os::unix::fs::symlink(home.join("outside"), &other)?;
+        run("other", &["cache", "warm", "objects"], false);
+        assert!(other.is_symlink() && !other.join("build.ninja").exists());
+    }
+    let exercise = |kind: &str| -> anyhow::Result<()> {
+        let live = format!("{kind}-live");
+        let report = run("main", &["fork", kind, "--mount", "objects", "--json"], true);
+        assert!(report.contains("exact"), "{report}");
+        assert!(line(kind).join("out/Default").symlink_metadata()?.is_dir());
+        build(kind, true);
+        run(kind, &["fork", &live, "--from-line", kind, "--mount", "objects"], true);
+        build(&live, true);
+        fs::write(line(&live).join("b.cc"), edit)?;
+        build(&live, false);
+        build(&live, true);
+        // Publishing a dirty build as HEAD would let a clean fork accept
+        // the wrong object without invoking the compiler.
+        let rejected = command(&live).args(["cache", "save", "objects"]).output()?;
+        assert!(!rejected.status.success() && String::from_utf8_lossy(&rejected.stderr).contains("snap"), "{rejected:?}");
+        let verified = format!("{kind}-verified");
+        run("main", &["fork", &verified, "--mount", "objects"], true);
+        build(&verified, true);
+        let object = |name| fs::read(line(name).join("out/Default/test.o"));
+        assert_ne!(object(&live)?, object(&verified)?);
+        assert_eq!(object(kind)?, object(&verified)?);
+        build(kind, true);
+        let command = ["--", "ninja", "-C", "out/Default"];
+        for flags in [&["run"][..], &["run", "--work"]] {
+            let result = run("main", &[flags, &command].concat(), true);
+            assert!(result.contains("no work to do"), "{result}");
+        }
+        fs::write(line(kind).join("b.cc"), edit)?;
+        let result = run(kind, &[&["run", "--work"][..], &command].concat(), true);
+        assert!(result.contains("clang++"), "{result}");
+        build(kind, false);
+        build(kind, true);
+        Ok(())
+    };
+    exercise("native")?;
+    run("native", &["snap", "-m", "edit"], true);
+    if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() {
+        let _host = Host::start(command("main"), &home)?;
+        assert!(run("main", &["host", "status"], true).contains("linux-fuse3"));
+        exercise("fuse")?;
+        assert_eq!(repo.get_line("fuse")?.unwrap().mount_kind, "fuse");
+        run("main", &["close", "fuse"], false);
+        run("main", &["fork", "clean", "--mount", "objects"], true);
+        run("main", &["close", "clean"], true);
+        run("main", &["fork", "older", "--from", "native", "--mount", "objects"], true);
+        build("older", false);
+        build("older", true);
+        let source = line("older/b.cc");
+        fs::remove_file(&source)?;
+        run("main", &["close", "older"], false);
+        fs::write(&source, edit)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o755))?;
+            run("main", &["close", "older"], false);
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o644))?;
+        }
+        fs::write(line("older/ignored.tmp"), "generated")?;
+        fs::write(line("older/unsaved"), "local")?;
+        run("main", &["close", "older"], false);
+        fs::remove_file(line("older/unsaved"))?;
+        run("main", &["close", "older"], true);
+        let report = run("main", &["fork", "inspect", "--read-only", "--mount", "objects"], true);
+        assert!(report.contains("read_only"), "{report}");
+        assert!(!line("inspect/out/Default").exists());
+        assert!(fs::write(line("inspect/b.cc"), edit).is_err());
+    }
+
+    // The failed gate must not publish the build, and the next check must
+    // see the first check's private snapshot, including its dependency log.
+    repo.protect_ref("refs/heads/main", vec!["compile".into(), "verify".into()], false)?;
+    let inherited = run("main", &["fork", "inherited", "--from", "native", "--mount", "objects"], true);
+    assert!(inherited.contains("ancestor"), "{inherited}");
+    build("inherited", false);
+    build("inherited", true);
+    run("native", &["land"], false);
+    assert_eq!(layr_cache::CacheManager::stats(&repo)?.cache_entry_count, 1);
+    fs::write(line("native/ready"), "ok")?;
+    run("native", &["snap", "-m", "ready"], true);
+    run("native", &["land"], true);
+    assert_eq!(layr_cache::CacheManager::stats(&repo)?.cache_entry_count, 2);
+    for subdir in ["runs", "caches", "vfs-state", "git"] {
+        if let Ok(mut dirs) = fs::read_dir(repo.project_dir.join(subdir)) {
+            assert!(!dirs.any(|e| e.unwrap().file_name().to_string_lossy().starts_with("run-")));
+        }
+    }
+    fs::remove_dir_all(&home)?;
+    Ok(())
+}
+
+#[test]
+fn siso_relocates_its_own_state_in_the_final_directory() -> anyhow::Result<()> {
+    if !Command::new("siso").args(["fs", "relocate", "-h"]).output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stderr).contains("-from") || String::from_utf8_lossy(&o.stdout).contains("-from")) {
+        eprintln!("skipping Siso test, siso fs relocate unavailable");
+        return Ok(());
+    }
+    let home = std::env::temp_dir().join(format!("siso-{}", uuid::Uuid::now_v7()));
+    let repo = layr_core::Repo::init(&home, "demo")?;
+    let root = repo.project_dir.join("lines/main");
+    fs::create_dir_all(root.join("build/config/siso"))?;
+    fs::write(root.join("build/config/siso/main.star"), r#"load("@builtin//struct.star", "module")
+def init(ctx):
+    return module("config", step_config = "{}", filegroups = {}, handlers = {})
+"#)?;
+    fs::write(root.join("input"), "original")?;
+    fs::write(root.join("layr.toml"), "[caches.graph]\npath='out'\nadapter='siso'\n")?;
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_layr"));
+        cmd.current_dir(&root).env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"));
+        cmd
+    };
+    let cli = |args: &[&str]| {
+        let out = command().args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    cli(&["snap", "-m", "base"]);
+    fs::create_dir_all(root.join("out/Default"))?;
+    fs::write(root.join("out/Default/build.ninja"), "rule cp\n  command = cp $in $out\nbuild copy: cp ../../input\n")?;
+    let build = |ws: &Path, warm| {
+        let out = Command::new("siso").current_dir(ws).args(["ninja", "-C", "out/Default", "copy"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = [out.stdout, out.stderr].concat();
+        assert_eq!(String::from_utf8_lossy(&text).contains("no work to do"), warm, "{}", String::from_utf8_lossy(&text));
+    };
+    build(&root, false);
+    build(&root, true);
+    cli(&["cache", "save", "graph"]);
+    let state = root.join("out/Default/.siso_fs_state");
+    let original = fs::read(&state)?;
+    let exercise = |kind: &str| -> anyhow::Result<()> {
+        let report = cli(&["fork", kind, "--mount", "graph", "--json"]);
+        assert!(report.contains("exact"), "{report}");
+        assert_eq!(repo.get_line(kind)?.unwrap().mount_kind, kind);
+        let child = root.with_file_name(kind);
+        build(&child, true);
+        fs::write(child.join("input"), "modified")?;
+        build(&child, false);
+        assert_eq!(fs::read(child.join("out/Default/copy"))?, b"modified");
+        assert_eq!(fs::read(&state)?, original);
+        Ok(())
+    };
+    exercise("native")?;
+    if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() {
+        let _host = Host::start(command(), &home)?;
+        exercise("fuse")?;
+    }
+    fs::remove_dir_all(home)?;
+    Ok(())
+}

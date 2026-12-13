@@ -235,3 +235,52 @@ fn empty_checks_cannot_approve_a_merge() -> anyhow::Result<()> {
     fs::remove_dir_all(&home)?;
     Ok(())
 }
+
+#[test]
+fn metric_environment_is_opt_in_and_never_weakens_reuse() {
+    let home = std::env::temp_dir().join(format!("compare-env-{}", uuid::Uuid::now_v7()));
+    let _repo = layr_core::Repo::init(&home, "demo").unwrap();
+    let root = home.join("projects/demo/lines/main");
+    let cli = |args: &[&str], call: &str, seed: Option<&str>| -> Value {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_layr"));
+        cmd.current_dir(&root).arg("--home").arg(&home).arg("--json").args(args)
+            .env("CODEX_TOOL_CALL_ID", call).env("PWD", call).env_remove("BENCH_SEED");
+        if let Some(value) = seed { cmd.env("BENCH_SEED", value); }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    fs::write(root.join("layr.toml"), r#"
+[checks.import]
+command = "cp input report"
+inputs = ["input"]
+tools = []
+metrics = "report"
+compare_env = ["BENCH_SEED"]
+[checks.test]
+command = "true"
+inputs = ["input"]
+tools = []
+compare_env = []
+"#).unwrap();
+    fs::write(root.join("input"), r#"{"p50":{"value":5,"unit":"ms"}}"#).unwrap();
+    cli(&["snap", "-m", "bench"], "a", None);
+    let measure = |call: &str, seed: Option<&str>| cli(&["run", "--check", "import"], call, seed);
+    let first = measure("a", None);
+    let compare = |other: &Value| cli(&["run", "--id", other["run"]["id"].as_str().unwrap(),
+        "--compare", first["run"]["id"].as_str().unwrap()], "d", None)["comparison"].clone();
+    let next = measure("b", None);
+    assert_ne!(first["run"]["fingerprint"], next["run"]["fingerprint"]);
+    assert_eq!(compare(&next)["metrics"]["p50"]["delta"], 0.0);
+    for seed in ["", "private-value"] {
+        let report = compare(&measure("c", Some(seed)));
+        assert_eq!(report["status"], "different_conditions");
+        assert!(!report.to_string().contains("private-value"));
+    }
+    let check = |call: &str| cli(&["run", "--check", "test"], call, None);
+    check("a");
+    fs::write(root.join("unrelated"), "x").unwrap();
+    cli(&["snap", "-m", "next"], "a", None);
+    assert_ne!(check("b")["skipped"], true);
+    std::fs::remove_dir_all(&home).unwrap();
+}
