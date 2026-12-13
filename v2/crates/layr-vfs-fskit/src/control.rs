@@ -89,7 +89,8 @@ impl ControlServer {
                 }
                 (ControlListener::Unix(ul), None)
             }
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) => {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES))
+                || e.kind() == std::io::ErrorKind::InvalidInput => {
                 // Inside macOS App Sandbox (FSKit .appex), binding AF_UNIX outside the sandbox
                 // container returns EPERM; fall back to loopback TCP with a 0600 bearer-token
                 // descriptor file (`<project>/layrfs2.ctl`).
@@ -602,6 +603,7 @@ struct HealthResponse {
     mounted_lines: Vec<String>,
     mounted_runs: Vec<String>,
     partial_switch_base: bool,
+    persistent_line_policy: bool,
 }
 
 #[derive(Deserialize)]
@@ -621,6 +623,7 @@ struct AddLineRequest {
 #[derive(Deserialize)]
 struct RemoveLineRequest {
     line_name: String,
+    expected_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -767,6 +770,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
                 mounted_lines: state.project.list_lines(),
                 mounted_runs: state.project.list_runs(),
                 partial_switch_base: true,
+                persistent_line_policy: true,
             },
         ),
         ("POST", "/_host/add-line") => {
@@ -819,10 +823,10 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
                 Ok(v) => v,
                 Err(e) => return HttpResponse::error(400, e),
             };
-            match state.project.remove_line(&r.line_name) {
+            match state.project.remove_line_if_unchanged(&r.line_name, r.expected_token.as_deref()) {
                 Ok(Some(_)) => {
                     state.clear_eof_tails();
-                    HttpResponse::json(200, &serde_json::json!({ "ok": true }))
+                    HttpResponse::json(200, &serde_json::json!({ "ok": true, "token_checked": r.expected_token.is_some() }))
                 }
                 Ok(None) => {
                     HttpResponse::error(404, format!("line '{}' not mounted", r.line_name))
@@ -845,10 +849,13 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
                 Ok(forked) => {
                     for (rel, target) in &r.managed_links {
                         if let Err(e) = forked.set_managed_link(rel, target) {
+                            let _ = state.project.remove_line(&r.dst_line);
                             return HttpResponse::from_vfs_error(e);
                         }
                     }
-                    HttpResponse::json(200, &serde_json::json!({ "ok": true }))
+                    HttpResponse::json(200, &serde_json::json!({
+                        "ok": true, "write_policy": forked.write_policy(), "baseline_mtime": forked.baseline_mtime()
+                    }))
                 }
                 Err(e) => HttpResponse::from_vfs_error(e),
             }

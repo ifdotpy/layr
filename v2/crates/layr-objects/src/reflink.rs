@@ -130,9 +130,9 @@ pub fn reflink_workspace_with_links(src: &Path, dst: &Path, caches: &Path, works
     }
     let mut plan = CopyPlan { caches: Some((caches, canonical)), ..Default::default() };
     if let Some((from, to)) = workspace {
-        plan.roots.push((std::path::absolute(from)?, std::path::absolute(to)?));
+        plan.roots.push(CopyRoot::new(from, to)?);
     }
-    plan.roots.push((src.clone(), dst.clone()));
+    plan.roots.push(CopyRoot::new(&src, &dst)?);
     plan.copy(&src, &dst)?;
     Ok(plan.links)
 }
@@ -143,8 +143,22 @@ struct CopyPlan {
     dirs: Vec<(PathBuf, fs::Permissions)>,
     caches: Option<(PathBuf, PathBuf)>,
     // Source and destination of the workspace, then each enclosing cache.
-    roots: Vec<(PathBuf, PathBuf)>,
+    roots: Vec<CopyRoot>,
     links: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Resolve trusted roots once. Link targets may use either spelling, but
+/// must never be canonicalized through untrusted links inside the cache.
+struct CopyRoot {
+    raw: PathBuf,
+    physical: PathBuf,
+    dst: PathBuf,
+}
+
+impl CopyRoot {
+    fn new(src: &Path, dst: &Path) -> Result<Self> {
+        Ok(Self { raw: std::path::absolute(src)?, physical: src.canonicalize()?, dst: std::path::absolute(dst)? })
+    }
 }
 
 impl CopyPlan {
@@ -196,18 +210,18 @@ impl CopyPlan {
             }
         }
         if self.roots.len() > 1 {
-            for (from, to) in self.roots.iter().rev() {
-                if let Ok(rel) = path.strip_prefix(from) {
-                    if target.is_relative() && from == &self.roots.last().unwrap().0 { return Ok(false); }
+            for (depth, root) in self.roots.iter().rev().enumerate() {
+                if let Ok(rel) = path.strip_prefix(&root.raw).or_else(|_| path.strip_prefix(&root.physical)) {
+                    if target.is_relative() && depth == 0 { return Ok(false); }
                     #[cfg(unix)]
-                    std::os::unix::fs::symlink(to.join(rel), dst)?;
+                    std::os::unix::fs::symlink(root.dst.join(rel), dst)?;
                     return Ok(true);
                 }
             }
         }
         let Ok(rel) = path.strip_prefix(raw).or_else(|_| path.strip_prefix(canonical)) else { return Ok(false) };
         if self.roots.len() == 1 {
-            self.links.push((dst.strip_prefix(&self.roots[0].1)?.to_owned(), target.to_owned()));
+            self.links.push((dst.strip_prefix(&self.roots[0].dst)?.to_owned(), target.to_owned()));
         }
         if rel.components().count() < 2 || rel.starts_with("_unpacked") || self.roots.len() > 32 {
             bail!("invalid managed cache link {}", path.display());
@@ -231,7 +245,7 @@ impl CopyPlan {
             self.files.push((source, dst.into()));
         } else {
             fs::create_dir(dst)?;
-            self.roots.push((source.clone(), dst.into()));
+            self.roots.push(CopyRoot { raw: raw.join(rel), physical: source.clone(), dst: dst.into() });
             self.collect(&source, dst)?;
             self.roots.pop();
         }

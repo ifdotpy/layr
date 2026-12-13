@@ -2,7 +2,7 @@ use crate::context::CliCtx;
 use crate::host_vfs::{
     host_health, host_try_checkpoint, host_try_fork, host_try_fsmonitor, host_try_mount_line,
     host_try_rollback, host_try_switch_base, host_try_unmount_line,
-    host_try_who_else, preflight_fskit_manifest_writable, remove_macos_fskit_manifest_line,
+    host_try_who_else, Detach,
     ForkLineRequest, MountLineRequest,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -23,6 +23,8 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
             .map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "project".to_string())
     });
     let repo = Repo::init(&ctx.home, &project_name)?;
+    #[cfg(target_os = "macos")]
+    crate::host_vfs::ensure_fskit_manifest(&repo)?;
     let main_line = repo.get_line(layr_core::MAIN_LAYER)?.ok_or_else(|| anyhow!("main line missing after init"))?;
     if let Some(git_src) = from_git {
         let git_dir = if git_src.join(".git").is_dir() { git_src.join(".git") } else { git_src.clone() };
@@ -74,6 +76,7 @@ pub fn query_status(ctx: &CliCtx) -> Result<(String, layr_api::StatusReport)> {
     })?;
 
     if let Some(lr) = repo.get_line(&line)? {
+        if lr.mount_kind == "native" { check_native_view(&repo, &lr)?; }
         let dir = repo.project_dir.join("checkpoints").join(lr.storage_key());
         st.latest_checkpoint = load_cli_checkpoints(&dir).pop()
             .map(|c| layr_api::CheckpointBrief { epoch: c.epoch, label: c.label })
@@ -419,6 +422,7 @@ pub fn execute_commit_and_sync(
     if is_fuse && host_try_fsmonitor(&ctx.home, &repo.project, line, "0").is_none() {
         bail!("line '{line}' is an offline LayrFS line; start `layr host` before snapping");
     }
+    if let Some(lr) = &pre_line && !is_fuse { check_native_view(repo, lr)?; }
     let commits = repo.commit_unlocked(line, opts)?;
     if is_fuse {
         if let Ok(Some(updated_line)) = repo.get_line(line) {
@@ -447,8 +451,6 @@ pub fn execute_commit_and_sync(
                 }
             }
         }
-    } else if cfg!(target_os = "macos") && let Ok(Some(updated_line)) = repo.get_line(line) {
-        crate::host_vfs::update_macos_fskit_manifest_heads(&ctx.home, &repo.project, line, now_unix(), &updated_line.layer_heads);
     }
     Ok(commits)
 }
@@ -1612,7 +1614,11 @@ impl CreatedLine {
             }
             return ctx.emit_json(&self);
         }
-        let kind = if self.line.mount_kind == "fuse" { "live FUSE3 " } else { "" };
+        let kind = match (self.line.mount_kind.as_str(), self.line.is_attached) {
+            ("fuse", true) => "live FSKit ",
+            ("fuse", false) => "live FUSE3 ",
+            _ => "",
+        };
         println!("{verb} {kind}line '{}' at {}", self.line.name, self.line.path);
         crate::cmd_collab::print_caches(&self.caches);
         Ok(())
@@ -1641,24 +1647,21 @@ pub(crate) fn create_line_with_policy(
     // Retained work is restored into a local native copy on every platform.
     let replay = from.as_deref().is_some_and(|r| r.starts_with("run:"));
     if replay && has_write_policy { bail!("run inputs cannot be combined with write-policy flags"); }
-    if !replay && attach_path.is_none() && host_health(&repo.home).is_some_and(|h| h.vfs_backend.starts_with("linux-fuse3")) {
-        let heads = repo.initial_line_heads(&name, from.as_deref(), !no_private)?;
-        return create_fuse_line(repo, name, heads, None, mounts, write_policy);
+    if !replay && attach_path.is_none() {
+        #[cfg(target_os = "macos")]
+        crate::host_vfs::ensure_fskit_manifest(repo)?;
+        let volume = crate::host_vfs::fskit_volume(repo)?;
+        if volume.is_some() || host_health(&repo.home).is_some_and(|h| h.vfs_backend.starts_with("linux-fuse3")) {
+            let heads = repo.initial_line_heads(&name, from.as_deref(), !no_private)?;
+            return create_live_line(repo, name, heads, None, mounts, write_policy, volume);
+        }
     }
     if has_write_policy {
-        bail!("write policy (--read-only / --allow-write / --deny-write) requires a live LayrFS host (layr host start)");
+        bail!("write policy requires a live LayrFS host (Linux FUSE3 or a mounted macOS FSKit project)");
     }
     let (line, mut caches) = repo.create_native_line(&name, from.as_deref(), attach_path.as_deref(), !no_private, None,
         |line| crate::cmd_collab::warm_line(repo, line, mounts, None, false))?;
     crate::cmd_collab::report_missing(&mut caches, mounts);
-    if cfg!(target_os = "macos") {
-        let state_dir = repo.project_dir.join("vfs-state").join(line.storage_key());
-        let _ = crate::host_vfs::write_macos_fskit_manifest(&repo.home, &MountLineRequest {
-            project: repo.project.clone(), line_name: name.clone(), mount_point: line.path.clone(),
-            state_dir: state_dir.to_string_lossy().to_string(), baseline_mtime: now_unix(),
-            managed_links: BTreeMap::new(), layer_heads: line.layer_heads.clone(), use_uring: false, write_policy,
-        });
-    }
     Ok(CreatedLine { line, caches })
 }
 
@@ -1682,21 +1685,46 @@ pub fn cmd_line_list(ctx: &CliCtx) -> Result<()> {
     Ok(())
 }
 
-fn offline_vfs_state_dirty(state_dir: &Path) -> Result<bool> {
-    if !state_dir.is_dir() { return Ok(false); }
-    let jpath = state_dir.join("journal.bin");
-    if jpath.is_file() && fs::metadata(&jpath)?.len() > 8 {
-        let ops = layr_vfs_core::MetadataJournal::read_ops(&jpath)?;
-        if ops.iter().any(|op| !matches!(op, layr_vfs_core::JournalOp::ManagedLink { .. })) {
-            return Ok(true);
+fn check_offline_state(repo: &Repo, line: &layr_core::LineRecord) -> Result<()> {
+    let dir = repo.project_dir.join("vfs-state").join(line.storage_key());
+    let journal = dir.join("journal.bin");
+    let epochs = dir.join("epochs");
+    if journal.try_exists()? && layr_vfs_core::MetadataJournal::read_complete_ops(&journal)?
+        .iter().any(|op| !matches!(op, layr_vfs_core::JournalOp::ManagedLink { .. })) {
+        bail!("line '{}' has offline LayrFS state, mount it and preserve the edits first", line.name);
+    }
+    if epochs.try_exists()? {
+        for entry in fs::read_dir(epochs)? {
+            let files = entry?.path().join("files");
+            if files.try_exists()? && fs::read_dir(files)?.next().is_some() {
+                bail!("line '{}' has offline LayrFS files, mount it and preserve the edits first", line.name);
+            }
         }
     }
-    if let Ok(rd) = fs::read_dir(state_dir.join("epochs")) {
-        for e in rd.flatten() {
-            if fs::read_dir(e.path().join("files")).is_ok_and(|mut r| r.next().is_some()) { return Ok(true); }
-        }
+    Ok(())
+}
+
+// Older macOS clients exposed a native checkout and an independent writable
+// FSKit upper under the same name. A native scan cannot see the latter.
+fn has_legacy_view(repo: &Repo, line: &layr_core::LineRecord) -> Result<bool> {
+    if repo.project_dir.join("vfs-state").join(line.storage_key()).try_exists()? { return Ok(true); }
+    let path = repo.project_dir.join("layrfs2-project.json");
+    if !path.try_exists()? { return Ok(false); }
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+    let lines = manifest["lines"].as_array().context("invalid FSKit manifest")?;
+    Ok(lines.iter().any(|entry| entry["name"] == line.name))
+}
+
+fn check_native_view(repo: &Repo, line: &layr_core::LineRecord) -> Result<Option<String>> {
+    if !has_legacy_view(repo, line)? { return Ok(None); }
+    let Some(fm) = crate::host_vfs::fskit_monitor(repo, &line.name)? else {
+        check_offline_state(repo, line)?;
+        return Ok(None);
+    };
+    if !fm.dirty_paths.unwrap_or(fm.paths).is_empty() {
+        bail!("line '{}' has unsaved FSKit edits, copy them out of the volume first", line.name);
     }
-    Ok(false)
+    Ok(Some(fm.token))
 }
 
 pub(crate) fn close_line_checked(ctx: &CliCtx, repo: &Repo, name: &str, force: bool) -> Result<()> {
@@ -1707,23 +1735,33 @@ pub(crate) fn close_line_checked(ctx: &CliCtx, repo: &Repo, name: &str, force: b
     let Some(lr) = repo.get_line(name)? else {
         bail!("line '{name}' not found");
     };
+    let native = lr.mount_kind != "fuse";
+    if native && !has_legacy_view(repo, &lr)? {
+        if !force { repo.check_line_clean_for_delete_unlocked(name)?; }
+        return repo.line_delete(name, true);
+    }
+    let token = if native {
+        if force { None } else { check_native_view(repo, &lr)? }
+    } else if lr.is_attached {
+        let token = crate::host_vfs::fskit_monitor(repo, name)?.map(|fm| fm.token);
+        if token.is_none() && !force { bail!("mount the FSKit project before closing '{name}'"); }
+        token
+    } else {
+        host_try_fsmonitor(&ctx.home, &repo.project, name, "0").map(|fm| fm.token)
+    };
     if !force {
-        let live = host_try_fsmonitor(&ctx.home, &repo.project, name, "0");
-        if live.is_none() && offline_vfs_state_dirty(&repo.project_dir.join("vfs-state").join(lr.storage_key()))? {
-            bail!("line '{name}' has offline LayrFS state; start `layr host` to verify cleanliness or pass --force");
-        }
-        // A live journal also records ignored files and reverted edits.
-        // Let the same layer scan as status decide what remains unsaved.
+        if !native && token.is_none() { check_offline_state(repo, &lr)?; }
+        // On a mounted line the scan sees ignored files and reverted edits.
         repo.check_line_clean_for_delete_unlocked(name)?;
     }
-    preflight_fskit_manifest_writable(&ctx.home, &repo.project)?;
-    let unmounted = host_try_unmount_line(&ctx.home, &repo.project, name).unwrap_or(false);
-    if lr.mount_kind == "fuse" && !unmounted && host_try_fsmonitor(&ctx.home, &repo.project, name, "0").is_some() {
-        bail!("failed to unmount live FUSE line '{name}'; refusing to delete active mount");
+    let expected = if force { None } else { token.as_deref() };
+    let detached = crate::host_vfs::host_unmount_checked(&ctx.home, &repo.project, name, expected)?;
+    if detached == Detach::Absent && token.is_some() {
+        bail!("failed to unmount live LayrFS line '{name}', refusing to delete active mount");
     }
-    repo.line_delete(name, true)?;
-    remove_macos_fskit_manifest_line(&ctx.home, &repo.project, name)?;
-    Ok(())
+    // Older extensions ignored expected_token. Recheck their detached journal.
+    if native && !force && detached != Detach::Checked { check_offline_state(repo, &lr)?; }
+    crate::host_vfs::delete_with_fskit_manifest(repo, name)
 }
 
 pub fn cmd_line_delete(ctx: &CliCtx, name: String, force: bool, reason: Option<&str>) -> Result<()> {
@@ -1735,20 +1773,26 @@ pub fn cmd_line_delete(ctx: &CliCtx, name: String, force: bool, reason: Option<&
     Ok(())
 }
 
-fn create_fuse_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, String>,
+fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, String>,
     source: Option<&layr_core::LineRecord>, mounts: &[String], write_policy: layr_vfs_core::WritePolicy,
+    volume: Option<PathBuf>,
 ) -> Result<CreatedLine> {
     let _locks = repo.lock_line_creation(&name, source)?;
     let sid = Repo::new_line_storage_id();
-    let mount = ensure_project_subdir_safe(repo, "lines")?.join(&name);
+    let mount = match &volume {
+        Some(root) => root.join("lines").join(&name),
+        None => ensure_project_subdir_safe(repo, "lines")?.join(&name),
+    };
     let state = ensure_project_subdir_safe(repo, "vfs-state")?.join(&sid);
     let git = ensure_project_subdir_safe(repo, "git")?.join(format!("{sid}.git"));
     let mut owned = OwnedDirsGuard::new();
-    for dir in [&mount, &state, &git] { owned.create_fresh(dir)?; }
+    if volume.is_none() { owned.create_fresh(&mount)?; }
+    owned.create_fresh(&state)?;
+    owned.create_fresh(&git)?;
     let line = layr_core::LineRecord {
         name, path: mount.to_string_lossy().into_owned(), mount_kind: "fuse".into(),
         layer_heads, active_epoch: 0, attached_ref: None, change_id: layr_core::new_change_id(),
-        dirty_paths: Vec::new(), unlanded_paths: Vec::new(), storage_id: Some(sid), is_attached: false, created_at: now_unix(),
+        dirty_paths: Vec::new(), unlanded_paths: Vec::new(), storage_id: Some(sid), is_attached: volume.is_some(), created_at: now_unix(),
     };
     let head = line.layer_heads.get("main").map(String::as_str);
     repo.sync_workspace_git(&git, &git, "main", head)?;
@@ -1756,20 +1800,42 @@ fn create_fuse_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
     let mut managed_links = std::mem::take(&mut warm.managed_links);
     managed_links.insert(".git".into(), git.to_string_lossy().into_owned());
     let state_dir = state.to_string_lossy().into_owned();
-    let mounted = if let Some(src) = source {
+    let mut req = MountLineRequest {
+        project: repo.project.clone(), line_name: line.name.clone(), mount_point: line.path.clone(),
+        state_dir, baseline_mtime: warm.baseline_mtime, managed_links, layer_heads: line.layer_heads.clone(),
+        use_uring: volume.is_none(), write_policy,
+    };
+    let mounted = if volume.is_some() {
+        if let Err(e) = crate::host_vfs::mount_fskit(&repo.home, &mut req, source.map(|s| s.name.as_str())) {
+            // A lost response may leave this state mounted. Do not remove
+            // another line of the same name or unlink a live backing store.
+            owned.disarm();
+            return Err(e);
+        }
+        true
+    } else if let Some(src) = source {
         host_try_fork(&repo.home, &ForkLineRequest {
             project: repo.project.clone(), src_line: src.name.clone(), dst_line: line.name.clone(),
-            dst_mount_point: line.path.clone(), dst_state_dir: state_dir, dst_managed_links: managed_links,
+            dst_mount_point: line.path.clone(), dst_state_dir: req.state_dir.clone(),
+            dst_managed_links: std::mem::take(&mut req.managed_links),
         })?
     } else {
-        host_try_mount_line(&repo.home, &MountLineRequest {
-            project: repo.project.clone(), line_name: line.name.clone(), mount_point: line.path.clone(),
-            state_dir, baseline_mtime: warm.baseline_mtime, managed_links, layer_heads: line.layer_heads.clone(),
-            use_uring: true, write_policy,
-        })?
+        host_try_mount_line(&repo.home, &req)?
     };
-    if !mounted { bail!("host declined live FUSE line '{}'", line.name); }
-    if let Err(e) = warm.finish_line(repo, &line).and_then(|_| repo.register_fuse_line(&line)) {
+    if !mounted { bail!("host declined live LayrFS line '{}'", line.name); }
+    let result = (|| {
+        if volume.is_some() && repo.vfs_offline(&line) {
+            bail!("FSKit did not expose '{}' at {}", line.name, line.path);
+        }
+        warm.finish_line(repo, &line)?;
+        let register = || repo.register_fuse_line(&line);
+        if volume.is_some() {
+            crate::host_vfs::write_macos_fskit_manifest(&repo.home, &req, register)
+        } else {
+            register()
+        }
+    })();
+    if let Err(e) = result {
         if !host_try_unmount_line(&repo.home, &repo.project, &line.name).unwrap_or(false) { owned.disarm(); }
         return Err(e);
     }
@@ -1792,10 +1858,18 @@ pub(crate) fn fork_line(repo: &Repo, dst: String, name: String, mounts: &[String
         if host_try_fsmonitor(&repo.home, &repo.project, &name, "0").is_none() {
             bail!("cannot fork offline FUSE line '{name}'; start layr host first");
         }
-        create_fuse_line(repo, dst, src.layer_heads.clone(), Some(&src), mounts, Default::default())
+        let volume = if src.is_attached {
+            if repo.vfs_offline(&src) { bail!("remount the FSKit project at its original path before forking"); }
+            Some(crate::host_vfs::fskit_volume(repo)?.context("mount the FSKit project before forking")?)
+        } else { None };
+        create_live_line(repo, dst, src.layer_heads.clone(), Some(&src), mounts, Default::default(), volume)
     } else {
-        let (line, mut caches) = repo.create_native_line(&dst, None, None, true, Some(&src),
-            |line| crate::cmd_collab::warm_line(repo, line, mounts, Some(Path::new(&src.path)), false))?;
+        let token = check_native_view(repo, &src)?;
+        let (line, mut caches) = repo.create_native_line(&dst, None, None, true, Some(&src), |line| {
+            let caches = crate::cmd_collab::warm_line(repo, line, mounts, Some(Path::new(&src.path)), false)?;
+            if token != check_native_view(repo, &src)? { bail!("input_changed: FSKit source changed while forking"); }
+            Ok(caches)
+        })?;
         crate::cmd_collab::report_missing(&mut caches, mounts);
         Ok(CreatedLine { line, caches })
     }
@@ -1895,6 +1969,7 @@ pub(crate) fn execute_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> 
     if line.mount_kind == "lazy" {
         bail!("line '{line_name}' is a lazy (unmaterialized) clone; run `layr pull` to hydrate before creating checkpoints");
     }
+    check_native_view(&repo, &line)?;
     fs::create_dir_all(&ckpt_root)?;
     let mut next_epoch = load_cli_checkpoints(&ckpt_root).iter().filter(|m| !m.live_vfs).map(|m| m.epoch).max().map(|e| e + 1).unwrap_or(1);
     while ckpt_root.join(format!("e_{next_epoch}.meta.json")).exists() || ckpt_root.join(format!("e_{next_epoch}")).exists() {
@@ -1969,6 +2044,7 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
     }
     repo.repair_pending_workspace_unlocked(&line_name)?;
     let line = repo.get_line(&line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+    check_native_view(repo, &line)?;
     let list: Vec<CliCheckpointMeta> = load_cli_checkpoints(&ckpt_root).into_iter().filter(|m| !m.live_vfs).collect();
     let target = match epoch {
         Some(e) => e,

@@ -1471,6 +1471,40 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
 
     #[cfg(unix)]
     #[test]
+    fn framework_header_precedence_is_resolved_by_clang_on_every_lookup() {
+        if !std::process::Command::new("clang").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let home = tmp_dir("framework");
+        let repo = Repo::init(&home, "app").unwrap();
+        let src = home.join("query.c");
+        let obj = home.join("query.o");
+        let dep = home.join("query.d");
+        write_file_all(&src, b"#include <Foo/Code.h>\nint query(void) { return CODE; }\n");
+        for flag in ["-F", "-iframework"] {
+            let first = home.join(format!("{flag}-first"));
+            let next = home.join(format!("{flag}-next"));
+            fs::create_dir(&first).unwrap();
+            let header = "Foo.framework/Headers/Code.h";
+            write_file_all(&next.join(header), b"#define CODE 1\n");
+            let args = vec!["clang".into(), "--target=arm64-apple-macos11".into(),
+                flag.into(), first.display().to_string(), flag.into(), next.display().to_string(),
+                "-MD".into(), "-MF".into(), dep.display().to_string(),
+                "-c".into(), src.display().to_string(), "-o".into(), obj.display().to_string()];
+            let compile = || ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args).unwrap();
+            assert!(matches!(compile(), ActionExecOutcome::Miss { exit_code: 0, .. }));
+            let old = fs::read(&obj).unwrap();
+            assert!(matches!(compile(), ActionExecOutcome::Hit { .. }));
+            write_file_all(&first.join(header), b"#define CODE 2\n");
+            assert!(matches!(compile(), ActionExecOutcome::Miss { exit_code: 0, .. }));
+            assert_ne!(old, fs::read(&obj).unwrap());
+            assert!(fs::read_to_string(&dep).unwrap().contains(&format!("{flag}-first/{header}")));
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn direct_mode_skips_preprocessor_on_repeat_hit_and_invalidates_on_header_edit() {
         let Some(real_cc) = ["clang", "cc", "gcc"].into_iter().find(|c| {
             std::process::Command::new(c)
@@ -2411,7 +2445,9 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
     #[test]
     fn fork_isolates_nested_managed_links_and_preserves_ordinary_links() {
         use std::os::unix::fs::symlink;
-        let home = tmp_dir("fork-links");
+        let base = tmp_dir("fork-links");
+        let home = base.join("alias");
+        symlink(&base, &home).unwrap();
         let repo = Repo::init(&home, "app").unwrap();
         let parent = PathBuf::from(repo.line_new("parent", None, None).unwrap().path);
         let caches = repo.project_dir.join("caches");
@@ -2425,6 +2461,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         symlink(&deps, build.join("cycle")).unwrap();
         symlink("../packages/pkg", deps.join("pkg")).unwrap();
         symlink(parent.join("packages/pkg"), deps.join("abs")).unwrap();
+        symlink(parent.canonicalize().unwrap().join("packages/pkg"), deps.join("physical")).unwrap();
         symlink(deps.join("lib"), deps.join("self")).unwrap();
         symlink("../../caches/other/build", parent.join("target")).unwrap();
         symlink("target", parent.join("alias")).unwrap();
@@ -2444,11 +2481,12 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             assert_eq!(fs::read_to_string(b.join(rel)).unwrap(), original);
         }
         assert_eq!(fs::read_to_string(a.join("node_modules/pkg/code")).unwrap(), "child");
+        assert_eq!(fs::read_to_string(a.join("node_modules/physical/code")).unwrap(), "child");
         assert_eq!(fs::read_to_string(parent.join("packages/pkg/code")).unwrap(), "work");
         assert_eq!(fs::read_to_string(deps.join("lib/code")).unwrap(), "dep");
         repo.line_delete("parent", true).unwrap();
         assert_eq!(fs::read_to_string(b.join("node_modules/lib/code")).unwrap(), "dep");
-        fs::remove_dir_all(home).unwrap();
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(unix)]

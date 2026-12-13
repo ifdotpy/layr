@@ -38,3 +38,6 @@ sha2.workspace = true
 tokio.workspace = true
 toml.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+layr-vfs-fskit = { path = "../layr-vfs-fskit" }

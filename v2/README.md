@@ -82,7 +82,8 @@ dependencies or run project hooks.
 
 `layr-cc` and `layr-rustc` accept simple UTF-8 response files (`@args.rsp`).
 C and C++ runs preprocess each response-file invocation before reusing an
-object. Layr hashes the source and all included headers as well, since
+object. The same applies to Clang framework searches (`-F` and `-iframework`),
+so an earlier framework can supply a newly added header. Layr hashes the source and all included headers as well, since
 preprocessing can lose column positions used by the compiler. Layr caches
 only recognized C/C++ options that produce one object and an optional
 dependency file. Other modes such as split DWARF go to the compiler.
@@ -98,6 +99,21 @@ the object cache while the build directory stays warm.
 `close` and `land --close` use the same ignore rules as `status` on native and
 FUSE lines. Ignored untracked files, including an ignored `.env`, are discarded
 with the line. Unsaved tracked and private changes still prevent closing.
+
+## Workspaces on macOS
+
+Mount the project with the updated LayrFS extension to create live lines
+under `<volume>/lines/` and use write policies. Remount at the same path.
+If an older extension is mounted, update it or unmount the project
+before creating a line. Without a mount, new lines use native directories.
+A fork from a line uses its source's storage type. Attached directories
+and retained run inputs stay native. A native line cannot enforce a write
+policy.
+
+Older versions could expose a second writable copy of a native line on
+the FSKit volume. If Layr reports unsaved FSKit edits, copy the changes
+out of the volume before closing the line. Closing with `--force` discards
+both copies.
 
 ## Updating the local daemon
 

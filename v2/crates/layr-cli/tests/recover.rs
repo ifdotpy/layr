@@ -43,8 +43,13 @@ fn recover_retained_work_by_id() -> anyhow::Result<()> {
     fs::remove_file(root.join("removed"))?;
     let restricted: Value = serde_json::from_slice(&cli(&["run", "--work", "--no-private", "--", "true"]).output()?.stdout)?;
     let public = format!("run:{}", restricted["run"]["id"].as_str().unwrap());
+    let manifest = repo.project_dir.join("layrfs2-project.json");
+    let empty = json!({ "objectsRoot": home.join("objects"), "lines": [], "runs": [] }).to_string();
+    fs::write(&manifest, &empty)?;
     let copy = cli(&["fork", "public", "--from", &public]).output()?;
     assert!(copy.status.success(), "{copy:?}");
+    assert_eq!(repo.get_line("public")?.unwrap().mount_kind, "native");
+    assert_eq!(fs::read_to_string(manifest)?, empty);
     assert_eq!(repo.get_line("public")?.unwrap().layer_heads.len(), 1);
     assert!(!root.with_file_name("public").join("local").exists());
     let run: Value = serde_json::from_slice(&cli(&[

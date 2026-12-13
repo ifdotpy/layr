@@ -2170,7 +2170,10 @@ fn closed_stdout_is_normal_for_text_and_json() {
 
 #[test]
 fn failed_run_freezes_the_executed_workspace_and_keeps_its_log_after_gc() {
-    let home = tmp_dir("failed-run");
+    let base = tmp_dir("failed-run");
+    let home = base.join("alias");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&base, &home).unwrap();
     assert_ok(&run_layr(&home, None, &["new", "app"]), "new");
     let main = home.join("projects/app/lines/main");
     let cli = |args: &[&str]| run_layr(&home, Some(&main), args);
@@ -2210,7 +2213,7 @@ fn failed_run_freezes_the_executed_workspace_and_keeps_its_log_after_gc() {
     assert_eq!(failed_log.status.code(), Some(43), "{failed_log:?}");
     let digest: layr_api::RunDigest = serde_json::from_slice(&failed_log.stdout).unwrap();
     assert!(digest.log_ref.is_none() && digest.exit_code == 43);
-    let _ = fs::remove_dir_all(home);
+    let _ = fs::remove_dir_all(base);
 }
 
 #[test]

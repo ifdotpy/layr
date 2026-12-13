@@ -1802,6 +1802,19 @@ impl Repo {
         self.check_line_clean_for_delete_unlocked(name)
     }
 
+    /// Linux mounts each line separately. An attached LayrFS line lives on
+    /// a shared FSKit volume, so check the line-specific Git link instead.
+    pub fn vfs_offline(&self, line: &LineRecord) -> bool {
+        if line.mount_kind != "fuse" { return false; }
+        let root = Path::new(&line.path);
+        if line.is_attached {
+            let Some(git) = self.validated_project_subdir("git") else { return true; };
+            fs::read_link(root.join(".git")).ok() != Some(git.join(format!("{}.git", line.storage_key())))
+        } else {
+            root.parent().is_none_or(|p| same_fs_dev(p, root))
+        }
+    }
+
     pub fn check_line_clean_for_delete_unlocked(&self, name: &str) -> Result<()> {
         if name == crate::layer::MAIN_LAYER { bail!("cannot delete primary line 'main'"); }
         let line = self.get_line(name)?.ok_or_else(|| anyhow!("line '{name}' not found"))?;
@@ -2543,7 +2556,7 @@ impl Repo {
 
     fn refresh_line_git_for_record(&self, line: &LineRecord) -> Result<()> {
         let line_dir = Path::new(&line.path);
-        if !line_dir.is_dir() || (line.mount_kind == "fuse" && line_dir.parent().is_some_and(|p| same_fs_dev(p, line_dir))) { return Ok(()); }
+        if !line_dir.is_dir() || self.vfs_offline(line) { return Ok(()); }
         self.sync_workspace_git(line_dir, &line_dir.join(".git"), &line.name, line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str))
     }
 
@@ -4366,14 +4379,21 @@ impl Repo {
         if let Some(exp) = expected_op_id && pre_op_id != exp {
             bail!("refused undo: latest op_id is '{pre_op_id}' ({pre_summary}), expected '{exp}' (another workspace operated concurrently; check `layr undo --log`)");
         }
-        let (_, raw_pre_lines) = self.parse_op_snapshot_for(&pre_before_json)?;
-        let ext_lines: Vec<PathBuf> = raw_pre_lines.iter()
-            .filter(|l| !current_heads_by_line.contains_key(&l.name) && !self.is_managed_line_parts(&l.name, &l.path, l.storage_id.as_deref(), l.is_attached))
+        let (refs, raw_lines) = self.parse_op_snapshot_for(&pre_before_json)?;
+        // A closed live workspace comes back as a local directory. Its
+        // former FSKit path belongs to the volume, including on later undos.
+        let pre_lines: Vec<LineRecord> = raw_lines.into_iter().map(|mut l| {
+            let current = current_mount_kinds.get(&l.name);
+            if l.mount_kind == "fuse" && current.is_none_or(|kind| kind != "fuse") {
+                l.is_attached = false;
+                l.mount_kind = "native".into();
+            }
+            if let Some(kind) = current { l.mount_kind.clone_from(kind); }
+            self.resolve_line(l)
+        }).collect();
+        let ext_lines: Vec<PathBuf> = pre_lines.iter()
+            .filter(|l| !current_heads_by_line.contains_key(&l.name) && l.is_attached)
             .map(|l| fs::canonicalize(&l.path).unwrap_or_else(|_| resolve_path_with_symlinks(Path::new(&l.path)).unwrap_or_else(|_| PathBuf::from(&l.path)))).collect();
-        let mut pre_lines: Vec<LineRecord> = raw_pre_lines.into_iter().map(|l| self.resolve_line(l)).collect();
-        for l in &mut pre_lines {
-            if let Some(mk) = current_mount_kinds.get(&l.name) { l.mount_kind = mk.clone(); } else if l.mount_kind == "fuse" { l.mount_kind = "native".to_string(); }
-        }
         let _attach_lock = if !ext_lines.is_empty() { Some(self.lock_home_attach()?) } else { None };
         for ep in &ext_lines { self.check_path_no_home_or_other_project_overlap(ep)?; }
         let (mut ws_locks, empty_heads) = (Vec::new(), BTreeMap::new());
@@ -4413,7 +4433,7 @@ impl Repo {
                         }
                     }
                 }
-                if prev_opt.is_some() && current_mount_kinds.get(&l.name).map(String::as_str) == Some("fuse") && lp.parent().is_some_and(|p| same_fs_dev(p, lp)) {
+                if prev_opt.is_some() && self.vfs_offline(l) {
                     bail!("cannot undo on offline LayrFS line '{}'; start `layr host` first", l.name);
                 }
                 ws_locks.push(self.lock_line_workspace(&l.name)?);
@@ -4433,11 +4453,8 @@ impl Repo {
             let cur_line_heads: BTreeMap<String, BTreeMap<String, String>> = tx.prepare("SELECT name, layer_heads_json FROM lines")?.query_map([], |r| Ok((r.get::<_, String>(0)?, serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default())))?.collect::<rusqlite::Result<_>>()?;
             if cur_line_heads != expected_line_heads { bail!("refused undo: lines diverged since op '{op_id}' (another line update occurred)"); }
             let existing_pending: BTreeMap<String, String> = tx.prepare("SELECT name, pending_from_heads_json FROM lines WHERE pending_from_heads_json IS NOT NULL")?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<_>>()?;
-            let (refs, raw_lines) = self.parse_op_snapshot_for(&before_json)?;
-            let mut lines: Vec<LineRecord> = raw_lines.into_iter().map(|l| self.resolve_line(l)).collect();
-            for l in &mut lines {
-                if let Some(cur_mk) = current_mount_kinds.get(&l.name) { l.mount_kind = cur_mk.clone(); } else if l.mount_kind == "fuse" { l.mount_kind = "native".to_string(); }
-            }
+            if before_json != pre_before_json { bail!("refused undo: snapshot changed during workspace checks"); }
+            let lines = pre_lines;
             let cur_main_refs: BTreeMap<&str, &str> = cur_map.iter().filter(|((l, _), _)| l == crate::layer::MAIN_LAYER).map(|((_, n), o)| (n.as_str(), o.as_str())).collect();
             let restored_main_refs: BTreeMap<&str, &str> = refs.iter().filter(|r| r.layer == crate::layer::MAIN_LAYER).map(|r| (r.name.as_str(), r.target_oid.as_str())).collect();
             let main_refs_changed = cur_main_refs != restored_main_refs;
@@ -4480,7 +4497,7 @@ impl Repo {
     fn sync_sibling_refs_only(&self, line: &LineRecord, removed_main_refs: &[(String, String)]) {
         let lp = Path::new(&line.path);
         if !lp.is_absolute() || fs::symlink_metadata(lp).is_ok_and(|m| m.file_type().is_symlink()) || !lp.is_dir()
-            || (line.mount_kind == "fuse" && lp.parent().is_some_and(|p| same_fs_dev(p, lp)))
+            || self.vfs_offline(line)
         { return; }
         let dg = lp.join(".git");
         if !self.is_valid_line_git_dir(line, &dg) { return; }

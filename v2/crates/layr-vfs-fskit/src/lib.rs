@@ -600,10 +600,20 @@ pub unsafe extern "C" fn layr_vfs_add_line(
             return Err(-libc::EINVAL);
         }
         let bm = h.effective_baseline(baseline_mtime);
-        let layers = if layers_json.is_null() {
-            Vec::new()
+        // Swift passes layersJSON through unchanged. A restricted line uses an
+        // object so older extensions reject it instead of mounting it writable.
+        let json = if layers_json.is_null() { "" } else { cstr_to_str(layers_json)? };
+        let (layers, policy) = if json.trim_start().starts_with('{') {
+            #[derive(serde::Deserialize)]
+            struct RestrictedLine {
+                layers: serde_json::Value,
+                write_policy: layr_vfs_core::WritePolicy,
+            }
+            let line: RestrictedLine = serde_json::from_str(json).map_err(|_| -libc::EINVAL)?;
+            if line.write_policy.is_unrestricted() { return Err(-libc::EINVAL); }
+            (parse_layers_value(&line.layers, bm)?, line.write_policy)
         } else {
-            parse_layers_json(cstr_to_str(layers_json)?, bm)?
+            (parse_layers_json(json, bm)?, Default::default())
         };
         let cfg = LineConfig::new(
             line_name,
@@ -612,7 +622,7 @@ pub unsafe extern "C" fn layr_vfs_add_line(
             h.project.tree_cache(),
             layers,
             bm,
-        );
+        ).with_write_policy(policy);
         let vfs = Arc::new(LineVfs::open(cfg).map_err(|e| err_to_neg_errno(&e))?);
         h.project
             .add_line(line_name, vfs)

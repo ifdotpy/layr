@@ -1065,7 +1065,7 @@ impl Repo {
         if !root.is_dir() {
             bail!("workspace directory '{}' for line '{}' does not exist", root.display(), line.name);
         }
-        if line.mount_kind == "fuse" && root.parent().is_some_and(|p| crate::repo::same_fs_dev(p, root)) {
+        if self.vfs_offline(line) {
             bail!("line '{}' is an offline LayrFS line; start `layr host` first", line.name);
         }
         self.sync_git_alternates_if_stale(&root.join(".git"));

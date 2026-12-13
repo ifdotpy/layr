@@ -109,6 +109,39 @@ mod tests {
     }
 
     #[test]
+    fn undo_closed_volume_line_restores_a_managed_native_directory() -> anyhow::Result<()> {
+        let home = tmp_home("undo-volume");
+        let repo = Repo::init(&home, "project")?;
+        let main = repo.project_dir.join("lines/main");
+        fs::write(main.join("input"), "original")?;
+        repo.commit("main", CommitOptions { message: "base".into(), ..Default::default() })?;
+        let mut line = repo.get_line("main")?.unwrap();
+        line.name = "volume".into();
+        line.storage_id = Some(Repo::new_line_storage_id());
+        line.path = home.join("unmounted/lines/volume").display().to_string();
+        line.is_attached = true;
+        line.mount_kind = "fuse".into();
+        line.attached_ref = None;
+        repo.register_fuse_line(&line)?;
+        // Both the deletion and the preceding commit captured a volume path.
+        fs::write(main.join("input"), "updated")?;
+        repo.commit("main", CommitOptions { message: "update".into(), ..Default::default() })?;
+        repo.line_delete("volume", true)?;
+        for _ in 0..2 {
+            repo.undo()?;
+            let restored = repo.get_line("volume")?.unwrap();
+            assert!(!restored.is_attached);
+            assert_eq!(restored.mount_kind, "native");
+            let root = repo.project_dir.join("lines/volume");
+            assert_eq!(std::path::Path::new(&restored.path), root);
+            assert_eq!(fs::read(root.join("input"))?, b"original");
+            repo.status("volume")?;
+        }
+        fs::remove_dir_all(&home)?;
+        Ok(())
+    }
+
+    #[test]
     fn first_class_conflicts_protected_ref_and_undo_and_line_fork_and_overlap() {
         let home = tmp_home("conflicts-undo");
         let repo = Repo::init(&home, "app").unwrap();

@@ -1,0 +1,173 @@
+//! Exercise the same ProjectVfs, control socket and manifest that Swift uses.
+use super::*;
+use crate::{cmd_vcs, context::CliCtx};
+use layr_vfs_fskit::*;
+use std::ffi::CString;
+
+struct Volume(*mut LayrProjectVfsHandle);
+
+impl Volume {
+    fn open(repo: &Repo) -> Self {
+        let objects = CString::new(repo.home.join("objects").as_os_str().as_encoded_bytes()).unwrap();
+        let project = CString::new(repo.project_dir.as_os_str().as_encoded_bytes()).unwrap();
+        unsafe {
+            let v = Self(layr_vfs_project_open(objects.as_ptr(), project.as_ptr(), 42));
+            assert!(!v.0.is_null());
+            assert_eq!(layr_vfs_project_start_control(v.0, std::ptr::null()), 0);
+            v
+        }
+    }
+
+    fn lookup(&self, parent: u64, name: &str) -> u64 {
+        let mut attr = LayrVfsAttr::default();
+        assert_eq!(unsafe { layr_vfs_lookup(self.0, parent, name.as_ptr().cast(), name.len(), &mut attr) }, 0);
+        attr.ino
+    }
+
+    fn create(&self, line: &str, name: &str) -> i32 {
+        let parent = self.lookup(LAYR_VFS_LINES_DIR_INO, line);
+        unsafe { layr_vfs_create(self.0, parent, name.as_ptr().cast(), name.len(), 0o644, &mut LayrVfsAttr::default()) }
+    }
+
+    fn readlink(&self, line: &str, name: &str) -> Vec<u8> {
+        let ino = self.lookup(self.lookup(LAYR_VFS_LINES_DIR_INO, line), name);
+        let mut buf = vec![0; 128];
+        let mut len = 0;
+        assert_eq!(unsafe { layr_vfs_readlink(self.0, ino, buf.as_mut_ptr().cast(), buf.len(), &mut len) }, 0);
+        buf.truncate(len);
+        buf
+    }
+}
+
+impl Drop for Volume {
+    fn drop(&mut self) { unsafe { layr_vfs_project_close(self.0) } }
+}
+
+fn setup() -> Result<(Repo, CliCtx, MountLineRequest)> {
+    let home = std::env::temp_dir().join(format!("fs{:x}", uuid::Uuid::now_v7().as_u128() as u32));
+    let repo = Repo::init(&home, "p")?;
+    let ctx = CliCtx::resolve(Some(home), Some("p".into()), Some("old".into()), false)?;
+    let line = repo.line_new("old", None, None)?;
+    let req = MountLineRequest {
+        project: repo.project.clone(), line_name: line.name.clone(), mount_point: line.path.clone(),
+        state_dir: repo.project_dir.join("vfs-state").join(line.storage_key()).display().to_string(),
+        baseline_mtime: 42, layer_heads: line.layer_heads, managed_links: BTreeMap::new(),
+        use_uring: false, write_policy: WritePolicy::default(),
+    };
+    ensure_fskit_manifest(&repo)?;
+    Ok((repo, ctx, req))
+}
+
+#[test]
+fn stale_project_control_does_not_block_independent_native_lines() -> Result<()> {
+    let (repo, ctx, req) = setup()?;
+    fs::write(repo.project_dir.join("layrfs2.ctl"), b"stale")?;
+    cmd_vcs::query_status(&ctx)?;
+    cmd_vcs::execute_checkpoint_save(&ctx, None)?;
+    cmd_vcs::fork_line(&repo, "copy".into(), "old".into(), &[])?;
+    cmd_vcs::close_line_checked(&ctx, &repo, "copy", false)?;
+    write_macos_fskit_manifest(&repo.home, &req, || Ok(()))?;
+    cmd_vcs::query_status(&ctx)?;
+    let files = Path::new(&req.state_dir).join("epochs/0/files");
+    fs::create_dir_all(&files)?;
+    fs::write(files.join("edited"), b"keep")?;
+    assert!(cmd_vcs::execute_checkpoint_save(&ctx, None).is_err());
+    assert!(cmd_vcs::close_line_checked(&ctx, &repo, "old", false).is_err());
+    assert!(repo.get_line("old")?.is_some());
+    cmd_vcs::close_line_checked(&ctx, &repo, "old", true)?;
+    fs::remove_dir_all(&repo.home)?;
+    Ok(())
+}
+
+#[test]
+fn crashed_linux_host_does_not_prevent_forced_close() -> Result<()> {
+    let (repo, ctx, _) = setup()?;
+    let mut line = repo.get_line("old")?.unwrap();
+    line.name = "offline".into();
+    line.path = repo.project_dir.join("lines/offline").display().to_string();
+    line.storage_id = Some(Repo::new_line_storage_id());
+    line.mount_kind = "fuse".into();
+    fs::create_dir(&line.path)?;
+    repo.register_fuse_line(&line)?;
+    fs::write(repo.home.join("host.json"), serde_json::json!({
+        "pid": 1, "listen_addr": "127.0.0.1:0", "control_addr": "127.0.0.1:0",
+        "vfs_backend": "linux-fuse3", "uring_available": false, "started_at": 0,
+    }).to_string())?;
+    assert!(load_host_state(&repo.home).is_some());
+    assert!(cmd_vcs::close_line_checked(&ctx, &repo, "offline", false).is_err());
+    cmd_vcs::close_line_checked(&ctx, &repo, "offline", true)?;
+    assert!(repo.get_line("offline")?.is_none());
+    fs::remove_dir_all(&repo.home)?;
+    Ok(())
+}
+
+#[test]
+fn legacy_native_line_cannot_drop_volume_edits_live_or_offline() -> Result<()> {
+    let (repo, ctx, mut req) = setup()?;
+    let volume = Volume::open(&repo);
+    mount_fskit(&repo.home, &mut req, None)?;
+    write_macos_fskit_manifest(&repo.home, &req, || Ok(()))?;
+    let clean = fskit_monitor(&repo, "old")?.unwrap();
+    assert_eq!(volume.create("old", "unsaved"), 0);
+    assert!(host_unmount_checked(&repo.home, "p", "old", Some(&clean.token)).is_err());
+    assert!(cmd_vcs::close_line_checked(&ctx, &repo, "old", false).is_err());
+    assert!(cmd_vcs::fork_line(&repo, "copy".into(), "old".into(), &[]).is_err());
+    assert!(repo.get_line("copy")?.is_none());
+    assert_eq!(fskit_monitor(&repo, "old")?.unwrap().dirty_paths.unwrap(), ["unsaved"]);
+    drop(volume);
+    assert!(cmd_vcs::close_line_checked(&ctx, &repo, "old", false).is_err());
+    assert!(cmd_vcs::fork_line(&repo, "copy".into(), "old".into(), &[]).is_err());
+    assert!(repo.get_line("old")?.is_some());
+    assert!(Path::new(&req.state_dir).join("journal.bin").exists());
+    cmd_vcs::close_line_checked(&ctx, &repo, "old", true)?;
+    assert!(repo.get_line("old")?.is_none());
+    fs::remove_dir_all(&repo.home)?;
+    Ok(())
+}
+
+#[test]
+fn live_fork_and_remount_keep_policy_and_child_links() -> Result<()> {
+    let (repo, _, mut req) = setup()?;
+    let volume = Volume::open(&repo);
+    req.write_policy.deny_write.push("blocked".into());
+    mount_fskit(&repo.home, &mut req, None)?;
+    assert_eq!(volume.create("old", "input"), 0);
+    req.line_name = "child".into();
+    req.state_dir.push_str("-child");
+    req.managed_links.insert(".git".into(), "/child.git".into());
+    req.managed_links.insert("build".into(), "/build-cache".into());
+    req.write_policy = Default::default();
+    mount_fskit(&repo.home, &mut req, Some("old"))?;
+    assert_eq!(volume.create("child", "input"), -libc::EEXIST);
+    assert_eq!(volume.create("child", "blocked"), -libc::EROFS);
+    assert_eq!(volume.readlink("child", ".git"), b"/child.git");
+    assert_eq!(req.write_policy.deny_write, ["blocked"]);
+    assert!(write_macos_fskit_manifest(&repo.home, &req, || bail!("registration failed")).is_err());
+    write_macos_fskit_manifest(&repo.home, &req, || Ok(()))?;
+    assert!(matches!(host_try_switch_base(&repo.home, "p", "child", 43, req.layer_heads.clone(), false, vec!["input".into()]), SwitchBaseStatus::Switched));
+    let parent = volume.lookup(LAYR_VFS_LINES_DIR_INO, "child");
+    assert_eq!(unsafe { layr_vfs_unlink(volume.0, parent, c"build".as_ptr(), 5) }, 0);
+    assert_eq!(volume.create("child", "build"), 0);
+    drop(volume);
+
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(repo.project_dir.join("layrfs2-project.json"))?)?;
+    let child = &manifest["lines"][0];
+    assert!(child.get("managedLinks").is_none());
+    assert_eq!(child["baselineMtime"], 43);
+    let volume = Volume::open(&repo);
+    let layers = CString::new(child["layersJSON"].as_str().unwrap())?;
+    let dir = CString::new(child["dir"].as_str().unwrap())?;
+    assert_eq!(unsafe { layr_vfs_add_line(volume.0, c"child".as_ptr(), dir.as_ptr(), layers.as_ptr(), 43) }, 0);
+    assert_eq!(volume.readlink("child", ".git"), b"/child.git");
+    let parent = volume.lookup(LAYR_VFS_LINES_DIR_INO, "child");
+    let ino = volume.lookup(parent, "build");
+    let mut len = 0;
+    assert_eq!(unsafe { layr_vfs_readlink(volume.0, ino, std::ptr::null_mut(), 0, &mut len) }, -libc::EINVAL);
+    assert_eq!(volume.create("child", "blocked"), -libc::EROFS);
+    assert_eq!(volume.create("child", "allowed"), 0);
+    let token = fskit_monitor(&repo, "child")?.unwrap().token;
+    assert_eq!(host_unmount_checked(&repo.home, "p", "child", Some(&token))?, Detach::Checked);
+    drop(volume);
+    fs::remove_dir_all(&repo.home)?;
+    Ok(())
+}

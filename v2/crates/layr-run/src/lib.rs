@@ -517,6 +517,9 @@ fn run_local(
     }
     let lease = MachineLease::acquire_for(&repo.home, spec.lease, std::env::var(LEASE_TICKET_ENV).ok().as_deref(), job)?;
 
+    // Keep every ephemeral path (including managed links) under the same
+    // physical root. The failure snapshot verifies exact link targets.
+    let repo = &Repo { project_dir: repo.project_dir.canonicalize()?, ..repo.clone() };
     let runs_dir = repo.project_dir.join("runs");
     fs::create_dir_all(&runs_dir)?;
     let run_lock_path = runs_dir.join(format!(".{run_id}.lock"));
@@ -597,7 +600,7 @@ fn run_local(
             let report = CacheManager::restore_for_batch(repo, &ephemeral_line, &name, &decl, staged, &mut batch)?;
             batch.include(&decl, &report);
             warn_restore(&report);
-            dirs.push((name, decl, report.symlink_path.canonicalize()?));
+            dirs.push((name, decl, report.native_dir));
         }
         batch.finish(&run_root);
         dirs

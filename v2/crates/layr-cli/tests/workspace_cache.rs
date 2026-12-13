@@ -303,7 +303,11 @@ fn relative_build_graph_survives_restore_and_fork() -> anyhow::Result<()> {
             return Ok(());
         }
     }
-    let home = std::env::temp_dir().join(format!("workspace-cache-{}", uuid::Uuid::now_v7()));
+    let temp = std::env::temp_dir().join(format!("workspace-cache-{}", uuid::Uuid::now_v7()));
+    fs::create_dir(&temp)?;
+    let home = temp.join("alias");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&temp, &home)?;
     let repo = layr_core::Repo::init(&home, "demo")?;
     let line = |name: &str| repo.project_dir.join("lines").join(name);
     let command = |name: &str| {
@@ -447,7 +451,7 @@ build test.o: cxx ../../b.cc
             assert!(!dirs.any(|e| e.unwrap().file_name().to_string_lossy().starts_with("run-")));
         }
     }
-    fs::remove_dir_all(&home)?;
+    fs::remove_dir_all(&temp)?;
     Ok(())
 }
 

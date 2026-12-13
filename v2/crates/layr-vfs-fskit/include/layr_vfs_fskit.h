@@ -120,6 +120,7 @@ int layr_vfs_project_stop_control(
  *   - {"kind":"git","name":"main","root_tree":"<40-hex-oid>","default_mtime":1700000000}
  *   - {"kind":"layr","name":"base","root_tree":"<64-hex-oid>"}
  *   - {"kind":"encrypted","name":"private","root_tree":"<64-hex-oid>","key_base64":"<b64>"}
+ * A restricted line supplies {"layers":[...],"write_policy":{...}} instead.
  */
 int layr_vfs_add_line(
     LayrProjectVfsHandle *handle,

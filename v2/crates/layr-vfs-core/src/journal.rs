@@ -195,13 +195,26 @@ impl MetadataJournal {
     /// Read and decode all CRC-valid frames from an existing `journal.bin` WITHOUT modifying or
     /// truncating the file (fail-closed on I/O errors or corrupt headers).
     pub fn read_ops(path: &Path) -> VfsResult<Vec<JournalOp>> {
+        Self::read_existing(path, false)
+    }
+
+    /// A valid prefix is sufficient for replay, but cannot prove that
+    /// deleting an offline workspace is safe.
+    pub fn read_complete_ops(path: &Path) -> VfsResult<Vec<JournalOp>> {
+        Self::read_existing(path, true)
+    }
+
+    fn read_existing(path: &Path, require_complete: bool) -> VfsResult<Vec<JournalOp>> {
         let mut raw = Vec::new();
         File::open(path)?.read_to_end(&mut raw)?;
         if raw.is_empty() { return Ok(Vec::new()); }
         if raw.len() < JOURNAL_MAGIC.len() || &raw[..8] != JOURNAL_MAGIC {
             return Err(VfsError::Io(format!("corrupt journal header in {}", path.display())));
         }
-        let (ops, _) = decode_frames(&raw[8..]);
+        let (ops, valid) = decode_frames(&raw[8..]);
+        if require_complete && valid != raw.len() - 8 {
+            return Err(VfsError::Io(format!("incomplete journal in {}", path.display())));
+        }
         Ok(ops)
     }
 
@@ -641,8 +654,11 @@ mod tests {
             f.write_all(&[0xFF, 0x00, 0x11, 0x22, 0x33]).unwrap();
         }
 
+        assert_eq!(MetadataJournal::read_ops(&path).unwrap(), ops);
+        assert!(MetadataJournal::read_complete_ops(&path).is_err());
         let (mut j, replayed) = MetadataJournal::open_and_replay(&path).unwrap();
         assert_eq!(replayed, ops);
+        assert_eq!(MetadataJournal::read_complete_ops(&path).unwrap(), ops);
 
         // Compact down to just ManagedLink + Truncate
         let compacted = vec![ops[0].clone(), ops[4].clone()];

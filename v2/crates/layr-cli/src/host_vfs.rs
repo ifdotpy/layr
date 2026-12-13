@@ -11,7 +11,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use layr_core::{now_unix, Repo};
+use layr_core::Repo;
 use layr_objects::{GitOid, ObjectId, ObjectPool};
 use layr_vfs_core::{LayerSpec, LineConfig, LineVfs, OverlapRegistry, TreeCache, WritePolicy};
 use layr_vfs_fuse::{fuse_uring_available, FuseHub, FuseMountConfig};
@@ -693,37 +693,78 @@ fn unix_http_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     unix_http_status_json(sock, method, path_and_query, body).and_then(|(_, v)| v)
 }
 
-pub fn host_try_mount_line(home: &Path, req: &MountLineRequest) -> Result<bool> {
-    #[cfg(unix)]
+/// The daemon can run on a Mac without any mounted FSKit volume. Only use
+/// the actual ProjectVfs volume and its control endpoint as a live workspace.
+pub fn fskit_volume(repo: &Repo) -> Result<Option<PathBuf>> {
+    let Some(root) = mounted_fskit_root(&repo.project_dir)? else { return Ok(None); };
+    let health = fskit_try_json::<(), serde_json::Value>(&repo.home, &repo.project, "GET", "/_host/health", None)
+        .context("FSKit volume is mounted but its control service is unavailable")?;
+    if health["persistent_line_policy"] != true {
+        bail!("update the LayrFS extension and remount this project before creating live lines");
+    }
+    Ok(Some(root))
+}
+
+fn mounted_fskit_root(project_dir: &Path) -> Result<Option<PathBuf>> {
+    #[cfg(target_os = "macos")]
     {
-        let sock = fskit_sock_path(home, &req.project);
-        if fskit_control_exists(&sock) {
-            let layers_json = build_fskit_layers_json(home, &req.project, &req.layer_heads)?;
-            let body = serde_json::json!({
-                "line_name": req.line_name,
-                "state_dir": req.state_dir,
-                "layers_json": layers_json,
-                "baseline_mtime": req.baseline_mtime,
-                "managed_links": req.managed_links,
-                "write_policy": req.write_policy,
-            });
-            if unix_http_json::<_, serde_json::Value>(&sock, "POST", "/_host/add-line", Some(&body))
-                .is_some()
-            {
-                let _ = write_macos_fskit_manifest(home, req);
-                return Ok(true);
-            }
+        use std::os::unix::ffi::OsStrExt;
+        let project = project_dir.canonicalize()?;
+        let bytes = |s: &[libc::c_char]| s.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect::<Vec<_>>();
+        let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+        if count < 0 { return Err(std::io::Error::last_os_error().into()); }
+        let mut mounts = Vec::<libc::statfs>::with_capacity(count as usize + 8);
+        let len = (mounts.capacity() * std::mem::size_of::<libc::statfs>()).try_into()?;
+        // SAFETY: getfsstat initializes at most len bytes of complete statfs entries.
+        let n = unsafe { libc::getfsstat(mounts.as_mut_ptr(), len, libc::MNT_NOWAIT) };
+        if n < 0 { return Err(std::io::Error::last_os_error().into()); }
+        unsafe { mounts.set_len((n as usize).min(mounts.capacity())) };
+        for m in mounts {
+            let from = bytes(&m.f_mntfromname);
+            let source = if from.starts_with(b"file://") {
+                let Ok(url) = reqwest::Url::parse(&String::from_utf8_lossy(&from)) else { continue; };
+                let Ok(path) = url.to_file_path() else { continue; };
+                path
+            } else {
+                PathBuf::from(std::ffi::OsStr::from_bytes(&from))
+            };
+            if !source.is_absolute() || source.canonicalize().ok().as_ref() != Some(&project) { continue; }
+            let root = PathBuf::from(std::ffi::OsStr::from_bytes(&bytes(&m.f_mntonname)));
+            return Ok(Some(root));
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = project_dir;
+    Ok(None)
+}
 
-    let Some(st) = load_host_state(home) else {
-        return Ok(false);
+/// FSKit owns its line directory. Never create an empty stand-in on the host.
+pub fn mount_fskit(home: &Path, req: &mut MountLineRequest, source: Option<&str>) -> Result<()> {
+    let (route, body) = if let Some(src) = source {
+        ("/_host/fork-line", serde_json::json!({
+            "src_line": src, "dst_line": req.line_name, "dst_state_dir": req.state_dir,
+            "managed_links": req.managed_links,
+        }))
+    } else {
+        ("/_host/add-line", serde_json::json!({
+            "line_name": req.line_name, "state_dir": req.state_dir,
+            "layers_json": build_fskit_layers_json(home, &req.project, &req.layer_heads)?,
+            "baseline_mtime": req.baseline_mtime, "managed_links": req.managed_links,
+            "write_policy": req.write_policy,
+        }))
     };
-    if !st.vfs_backend.starts_with("linux-fuse3") {
-        // On macOS without live socket yet, update `<project>/layrfs2-project.json` manifest for FSKit ProjectVfs!
-        let _ = write_macos_fskit_manifest(home, req);
-        return Ok(false);
+    let reply: serde_json::Value = fskit_try_json(home, &req.project, "POST", route, Some(&body))
+        .context("FSKit line creation failed")?;
+    if source.is_some() {
+        req.write_policy = serde_json::from_value(reply["write_policy"].clone())?;
+        req.baseline_mtime = reply["baseline_mtime"].as_i64().context("missing fork baseline")?;
     }
+    Ok(())
+}
+
+pub fn host_try_mount_line(home: &Path, req: &MountLineRequest) -> Result<bool> {
+    let Some(st) = load_host_state(home) else { return Ok(false); };
+    if !st.vfs_backend.starts_with("linux-fuse3") { return Ok(false); }
     let cli = blocking_client()?;
     let url = format!("http://{}/_host/mount", st.control_addr);
     let resp = cli.post(url).json(req).send()?;
@@ -735,29 +776,35 @@ pub fn host_try_mount_line(home: &Path, req: &MountLineRequest) -> Result<bool> 
 }
 
 pub fn host_try_unmount_line(home: &Path, project: &str, line_name: &str) -> Result<bool> {
+    Ok(host_unmount_checked(home, project, line_name, None)? != Detach::Absent)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Detach { Absent, Unchecked, Checked }
+
+pub fn host_unmount_checked(home: &Path, project: &str, line_name: &str, expected_token: Option<&str>) -> Result<Detach> {
     #[cfg(unix)]
     {
         let sock = fskit_sock_path(home, project);
         if fskit_control_exists(&sock) {
-            let body = serde_json::json!({ "line_name": line_name });
-            if unix_http_json::<_, serde_json::Value>(
-                &sock,
-                "POST",
-                "/_host/remove-line",
-                Some(&body),
-            )
-            .is_some()
-            {
-                return Ok(true);
-            }
+            let body = serde_json::json!({ "line_name": line_name, "expected_token": expected_token });
+            return match unix_http_status_json::<_, serde_json::Value>(&sock, "POST", "/_host/remove-line", Some(&body)) {
+                Some((200, Some(v))) if v["ok"] == true =>
+                    Ok(if v["token_checked"] == true { Detach::Checked } else { Detach::Unchecked }),
+                Some((404, _)) => Ok(Detach::Absent),
+                None if expected_token.is_none() && mounted_fskit_root(&home.join("projects").join(project))?.is_none() => Ok(Detach::Absent),
+                _ => bail!("could not safely detach FSKit line '{line_name}', check for concurrent writes and retry"),
+            };
+        }
+        if mounted_fskit_root(&home.join("projects").join(project))?.is_some() {
+            bail!("cannot reach the mounted FSKit project to detach '{line_name}'");
         }
     }
-
     let Some(st) = line_owner(home, project, line_name) else {
-        return Ok(false);
+        return Ok(Detach::Absent);
     };
     if !st.vfs_backend.starts_with("linux-fuse3") {
-        return Ok(false);
+        return Ok(Detach::Absent);
     }
     let cli = blocking_client()?;
     let url = format!("http://{}/_host/unmount", st.control_addr);
@@ -767,8 +814,10 @@ pub fn host_try_unmount_line(home: &Path, project: &str, line_name: &str) -> Res
             project: project.to_string(),
             line_name: line_name.to_string(),
         })
-        .send()?;
-    Ok(resp.status().is_success())
+        .send();
+    // A crashed Linux host can leave host.json behind. The caller still
+    // requires a successful detach for a line observed to be live.
+    Ok(if resp.is_ok_and(|r| r.status().is_success()) { Detach::Unchecked } else { Detach::Absent })
 }
 
 fn fskit_try_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
@@ -821,12 +870,6 @@ pub fn host_try_rollback(home: &Path, project: &str, line_name: &str, epoch: Opt
 }
 
 pub fn host_try_fork(home: &Path, req: &ForkLineRequest) -> Result<bool> {
-    if fskit_try_json::<_, serde_json::Value>(
-        home, &req.project, "POST", "/_host/fork-line",
-        Some(&serde_json::json!({ "src_line": req.src_line, "dst_line": req.dst_line, "dst_state_dir": req.dst_state_dir })),
-    ).is_some() {
-        return Ok(true);
-    }
     let Some(st) = line_owner(home, &req.project, &req.src_line) else { return Ok(false); };
     if !st.vfs_backend.starts_with("linux-fuse3") { return Ok(false); }
     let resp = blocking_client()?.post(format!("http://{}/_host/fork", st.control_addr)).json(req).send()?;
@@ -860,53 +903,52 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(fs::rename(&tmp, path)?)
 }
 
-pub fn update_macos_fskit_manifest_heads(
-    home: &Path, project: &str, line_name: &str, baseline_mtime: i64, layer_heads: &BTreeMap<String, String>,
-) {
-    let Ok((manifest_path, _lock)) = lock_fskit_manifest(home, project) else { return; };
-    let Ok(raw) = fs::read_to_string(&manifest_path) else { return; };
-    let Ok(mut manifest) = serde_json::from_str::<serde_json::Value>(&raw) else { return; };
-    let Ok(layers_json) = build_fskit_layers_json(home, project, layer_heads) else { return; };
-    let mut updated = false;
-    if let Some(arr) = manifest.get_mut("lines").and_then(|v| v.as_array_mut()) {
-        for entry in arr.iter_mut() {
-            if entry.get("name").and_then(|n| n.as_str()) == Some(line_name) {
-                entry["layersJSON"] = serde_json::Value::String(layers_json.clone());
-                entry["baselineMtime"] = serde_json::json!(baseline_mtime);
-                updated = true;
-            }
-        }
+fn edit_fskit_lines(
+    home: &Path, project: &str,
+    edit: impl FnOnce(&mut Vec<serde_json::Value>) -> Result<bool>,
+    commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let (path, _lock) = lock_fskit_manifest(home, project)?;
+    let original = fs::read(&path)?;
+    let mut manifest: serde_json::Value = serde_json::from_slice(&original)?;
+    let lines = manifest["lines"].as_array_mut().context("invalid FSKit manifest")?;
+    if !edit(lines)? { return commit(); }
+    write_file_atomic(&path, &serde_json::to_vec_pretty(&manifest)?)?;
+    // Keep the manifest lock through the metadata change and its rollback.
+    if let Err(e) = commit() {
+        write_file_atomic(&path, &original).with_context(|| format!("failed to restore FSKit manifest after {e}"))?;
+        return Err(e);
     }
-    if updated && let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
-        let _ = write_file_atomic(&manifest_path, &bytes);
-    }
-}
-
-pub fn preflight_fskit_manifest_writable(home: &Path, project: &str) -> Result<()> {
-    let mp = home.join("projects").join(project).join("layrfs2-project.json");
-    if !mp.is_file() && fs::symlink_metadata(&mp).is_err() { return Ok(()); }
-    let (manifest_path, _lock) = lock_fskit_manifest(home, project)?;
-    let raw = fs::read_to_string(&manifest_path)?;
-    let _ = serde_json::from_str::<serde_json::Value>(&raw)?;
-    let probe = manifest_path.with_extension(format!("probe.{}.{}", std::process::id(), uuid::Uuid::now_v7().simple()));
-    fs::write(&probe, b"")?;
-    let _ = fs::remove_file(&probe);
     Ok(())
 }
 
-pub fn remove_macos_fskit_manifest_line(home: &Path, project: &str, line_name: &str) -> Result<()> {
-    if !home.join("projects").join(project).join("layrfs2-project.json").is_file() { return Ok(()); }
-    let (manifest_path, _lock) = lock_fskit_manifest(home, project)?;
-    let raw = fs::read_to_string(&manifest_path)?;
-    let mut manifest = serde_json::from_str::<serde_json::Value>(&raw)?;
-    if let Some(arr) = manifest.get_mut("lines").and_then(|v| v.as_array_mut()) {
-        let before = arr.len();
-        arr.retain(|e| e.get("name").and_then(|n| n.as_str()) != Some(line_name));
-        if arr.len() != before {
-            write_file_atomic(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)?;
+fn update_macos_fskit_manifest_heads(
+    home: &Path, project: &str, line_name: &str, baseline_mtime: i64, layers: &str,
+) -> Result<()> {
+    edit_fskit_lines(home, project, |lines| {
+        let entry = lines.iter_mut().find(|e| e["name"] == line_name).context("missing FSKit line")?;
+        let mut config: serde_json::Value = serde_json::from_str(entry["layersJSON"].as_str().context("missing FSKit layers")?)?;
+        // A restricted line wraps its layers and policy in the same payload.
+        // Preserve the policy when changing the base, including on remount.
+        if config.is_object() {
+            config["layers"] = serde_json::from_str(layers)?;
+        } else {
+            config = serde_json::from_str(layers)?;
         }
-    }
-    Ok(())
+        entry["layersJSON"] = config.to_string().into();
+        entry["baselineMtime"] = baseline_mtime.into();
+        Ok(true)
+    }, || Ok(()))
+}
+
+pub fn delete_with_fskit_manifest(repo: &Repo, line_name: &str) -> Result<()> {
+    let delete = || repo.line_delete(line_name, true);
+    if !repo.project_dir.join("layrfs2-project.json").try_exists()? { return delete(); }
+    edit_fskit_lines(&repo.home, &repo.project, |lines| {
+        let before = lines.len();
+        lines.retain(|e| e["name"] != line_name);
+        Ok(lines.len() != before)
+    }, delete)
 }
 
 pub fn host_try_switch_base(
@@ -933,13 +975,12 @@ pub fn host_try_switch_base(
             });
             return match unix_http_status_json::<_, serde_json::Value>(&sock, "POST", "/_host/switch-base", Some(&body)) {
                 Some((200..300, _)) => {
-                    update_macos_fskit_manifest_heads(home, project, line_name, baseline_mtime, &layer_heads);
-                    SwitchBaseStatus::Switched
+                    match update_macos_fskit_manifest_heads(home, project, line_name, baseline_mtime, &layers_json) {
+                        Ok(()) => SwitchBaseStatus::Switched,
+                        Err(_) => SwitchBaseStatus::Failed,
+                    }
                 }
-                Some((404, _)) => {
-                    update_macos_fskit_manifest_heads(home, project, line_name, baseline_mtime, &layer_heads);
-                    SwitchBaseStatus::NotMounted
-                }
+                Some((404, _)) => SwitchBaseStatus::NotMounted,
                 _ => SwitchBaseStatus::Failed,
             };
         }
@@ -986,6 +1027,28 @@ pub fn host_try_who_else(home: &Path, project: &str, rel_path: &str) -> Option<s
     Some(out.covered_lines.into_iter().map(|line| { let d = dirty_set.contains(&line); (line, d) }).collect())
 }
 
+/// A crashed extension may leave a socket behind. Only fall back to the
+/// offline journal when there is no mounted volume.
+pub fn fskit_monitor(repo: &Repo, line: &str) -> Result<Option<FsMonitorResponse>> {
+    #[cfg(unix)]
+    {
+        let sock = fskit_sock_path(&repo.home, &repo.project);
+        if sock.try_exists()? || sock.with_extension("ctl").try_exists()? {
+            let query = format!("/_host/fsmonitor?line={}&token=0", percent_encode(line));
+            match unix_http_status_json::<(), FsMonitorResponse>(&sock, "GET", &query, None) {
+                Some((200, Some(fm))) => return Ok(Some(fm)),
+                Some((404, _)) => return Ok(None),
+                None => {}
+                _ => bail!("cannot verify FSKit line '{line}', check that the volume is reachable"),
+            }
+        }
+        if mounted_fskit_root(&repo.project_dir)?.is_some() {
+            bail!("cannot verify FSKit line '{line}', check that the volume is reachable");
+        }
+    }
+    Ok(None)
+}
+
 pub fn host_try_fsmonitor(home: &Path, project: &str, line_name: &str, token: &str) -> Option<FsMonitorResponse> {
     let (ep, el, et) = (percent_encode(project), percent_encode(line_name), percent_encode(token));
     fskit_try_json::<(), _>(home, project, "GET", &format!("/_host/fsmonitor?line={el}&token={et}"), None)
@@ -994,25 +1057,36 @@ pub fn host_try_fsmonitor(home: &Path, project: &str, line_name: &str, token: &s
 
 /// Write/update `<home>/projects/<project>/layrfs2-project.json` consumed by `LayrFS2Shim.swift`
 /// on macOS 27 when mounting the single per-project FSKit volume (`mount -F -t layrfs2`).
-pub fn write_macos_fskit_manifest(home: &Path, req: &MountLineRequest) -> Result<()> {
-    let (manifest_path, _lock) = lock_fskit_manifest(home, &req.project)?;
-    let mut manifest: serde_json::Value = if manifest_path.is_file() {
-        serde_json::from_str(&fs::read_to_string(&manifest_path)?).unwrap_or_else(|_| {
-            serde_json::json!({ "objectsRoot": home.join("objects").to_string_lossy(), "baselineMtime": now_unix(), "lines": [], "runs": [] })
-        })
-    } else {
-        serde_json::json!({ "objectsRoot": home.join("objects").to_string_lossy(), "baselineMtime": req.baseline_mtime, "lines": [], "runs": [] })
-    };
-    let layers_json = build_fskit_layers_json(home, &req.project, &req.layer_heads)?;
-    let entry = serde_json::json!({
-        "name": req.line_name, "dir": req.state_dir, "layersJSON": layers_json,
-        "baselineMtime": req.baseline_mtime, "writePolicy": req.write_policy,
-    });
-    if let Some(arr) = manifest.get_mut("lines").and_then(|v| v.as_array_mut()) {
-        arr.retain(|e| e.get("name").and_then(|n| n.as_str()) != Some(req.line_name.as_str()));
-        arr.push(entry);
+#[cfg(any(target_os = "macos", test))]
+pub fn ensure_fskit_manifest(repo: &Repo) -> Result<()> {
+    let (path, _lock) = lock_fskit_manifest(&repo.home, &repo.project)?;
+    if !path.try_exists()? {
+        let empty = serde_json::json!({ "objectsRoot": repo.home.join("objects"), "lines": [], "runs": [] });
+        write_file_atomic(&path, &serde_json::to_vec_pretty(&empty)?)?;
     }
-    write_file_atomic(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)
+    Ok(())
+}
+
+fn line_layers_json(layers: &str, policy: &WritePolicy) -> Result<String> {
+    if policy.is_unrestricted() { return Ok(layers.to_owned()); }
+    let layers: serde_json::Value = serde_json::from_str(layers)?;
+    Ok(serde_json::json!({ "layers": layers, "write_policy": policy }).to_string())
+}
+
+pub fn write_macos_fskit_manifest(home: &Path, req: &MountLineRequest, register: impl FnOnce() -> Result<()>) -> Result<()> {
+    let layers = build_fskit_layers_json(home, &req.project, &req.layer_heads)?;
+    edit_fskit_lines(home, &req.project, |lines| {
+        if lines.iter().any(|entry| entry["name"] == req.line_name) {
+            bail!("FSKit manifest already contains line '{}'", req.line_name);
+        }
+        lines.push(serde_json::json!({
+            "name": req.line_name, "dir": req.state_dir,
+            "layersJSON": line_layers_json(&layers, &req.write_policy)?,
+            // The journal owns managed links, including user removals.
+            "baselineMtime": req.baseline_mtime,
+        }));
+        Ok(true)
+    }, register)
 }
 
 fn build_fskit_layers_json(home: &Path, project: &str, layer_heads: &BTreeMap<String, String>) -> Result<String> {
@@ -1040,3 +1114,6 @@ fn build_fskit_layers_json(home: &Path, project: &str, layer_heads: &BTreeMap<St
     }
     Ok(serde_json::to_string(&specs)?)
 }
+
+#[cfg(all(test, unix))]
+mod fskit_tests;

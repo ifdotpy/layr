@@ -135,8 +135,20 @@ impl ProjectVfs {
 
     /// Dynamically detach `/lines/<name>`, closing cached FDs and unregistering overlap tracking.
     pub fn remove_line(&self, name: &str) -> VfsResult<Option<Arc<LineVfs>>> {
+        self.remove_line_if_unchanged(name, None)
+    }
+
+    /// Do not detach a workspace that changed during the caller's clean scan.
+    pub fn remove_line_if_unchanged(&self, name: &str, token: Option<&str>) -> VfsResult<Option<Arc<LineVfs>>> {
         let removed = {
             let mut g = self.mounts.write().unwrap();
+            if let Some(token) = token && let Some(child) = g.lines.get(name) {
+                // The two mount maps own one reference each. Any other holder
+                // may still be writing after looking up its inode.
+                if Arc::strong_count(&child.vfs) != 2 || child.vfs.fsmonitor_query_v2(token).0 != token {
+                    return Err(VfsError::Stale);
+                }
+            }
             if let Some(child) = g.lines.remove(name) {
                 g.by_mount_id.remove(&child.mount_id);
                 Some(child.vfs)

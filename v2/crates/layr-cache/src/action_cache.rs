@@ -278,9 +278,10 @@ impl ActionCache {
         // resolve to the same executable and report identical versions.
         let version = format!("{compiler}\0{version}");
 
-        // An @file can expand to the same flags as a plain command. Always re-run
-        // preprocessing for @files, even when a plain command has a direct entry.
-        let direct = !ctx.disable_direct && parsed.response_files.is_empty();
+        // Let Clang resolve framework headers. A depfile cannot tell us when a
+        // higher priority Foo.framework starts providing <Foo/Header.h>.
+        let direct = !ctx.disable_direct && parsed.response_files.is_empty()
+            && !parsed.canonical_args.iter().any(|a| a.starts_with("-F") || a.starts_with("-iframework"));
         let source_hash = blake3::hash(&raw_source);
         let direct_key = compute_direct_key(&version, &parsed, &source_hash, ctx);
         if direct {
@@ -576,7 +577,7 @@ fn object_only_flag(arg: &str) -> bool {
         | "-nostdinc" | "-nostdinc++" | "-m32" | "-m64"
         | "-Wall" | "-Wextra" | "-Wpedantic" | "-Werror"
     )
-        || ["-D", "-U", "-I", "-isystem", "-iquote", "-idirafter", "-std=", "-stdlib=",
+        || ["-D", "-U", "-I", "-F", "-iframework", "-isystem", "-iquote", "-idirafter", "-std=", "-stdlib=",
             "--target=", "--sysroot=", "-march=", "-mcpu=", "-mtune=", "-fvisibility=",
             "-fdebug-prefix-map=", "-ffile-prefix-map=", "-fmacro-prefix-map=", "-gdwarf-"]
             .iter().any(|prefix| arg.starts_with(prefix))

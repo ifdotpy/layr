@@ -1070,6 +1070,7 @@ dependencies = [
  "layr-objects",
  "layr-run",
  "layr-vfs-core",
+ "layr-vfs-fskit",
  "layr-vfs-fuse",
  "libc",
  "reqwest",
