@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.4](https://github.com/ifdotpy/layr/compare/v2.9.3...v2.9.4) (2026-12-13)
+
+
+### Performance
+
+* **v2:** Isolate failure-inducing edits and compare compiler diagnostics on frozen inputs ([484c9ab](https://github.com/ifdotpy/layr/commit/484c9ab1fad0e43a5b247b98c181b142135ca119))
+
 ## [2.9.3](https://github.com/ifdotpy/layr/compare/v2.9.2...v2.9.3) (2026-12-13)
 
 
