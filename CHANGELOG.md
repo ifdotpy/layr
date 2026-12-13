@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.2](https://github.com/ifdotpy/layr/compare/v2.9.1...v2.9.2) (2026-12-13)
+
+
+### Features
+
+* **cache:** Validate build inputs and restart the host without interrupting mounts ([261b919](https://github.com/ifdotpy/layr/commit/261b9192f997f55a6d90080473cbbb4a1f2e640f))
+
 ## [2.9.1](https://github.com/ifdotpy/layr/compare/v2.9.0...v2.9.1) (2026-12-12)
 
 
