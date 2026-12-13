@@ -335,10 +335,7 @@ impl WorkspaceProbe {
 impl Repo {
     /// Read a canonical Git tree recursively into lightweight `(mode, oid, symlink)` entries
     /// WITHOUT decompressing any blob objects.
-    pub(crate) fn read_git_tree_entries(
-        &self,
-        tree_oid: &GitOid,
-    ) -> Result<BTreeMap<String, GitTreeLeaf>> {
+    pub(crate) fn read_git_tree_entries(&self, tree_oid: &GitOid) -> Result<BTreeMap<String, GitTreeLeaf>> {
         fn walk(
             pool: &ObjectPool,
             oid: &GitOid,
@@ -368,10 +365,7 @@ impl Repo {
         Ok(out)
     }
 
-    pub(crate) fn read_commit_git_entries(
-        &self,
-        commit_oid: &str,
-    ) -> Result<BTreeMap<String, GitTreeLeaf>> {
+    pub(crate) fn read_commit_git_entries(&self, commit_oid: &str) -> Result<BTreeMap<String, GitTreeLeaf>> {
         let c = self
             .get_commit(commit_oid)?
             .ok_or_else(|| anyhow!("commit '{commit_oid}' not found"))?;
@@ -381,9 +375,9 @@ impl Repo {
 
     /// Build a canonical Git tree hierarchy directly from `GitTreeLeaf` entries without touching
     /// unchanged blobs.
-    pub(crate) fn write_git_tree_from_entries(
+    pub(crate) fn write_git_tree_from_entries<'a>(
         &self,
-        entries: &BTreeMap<String, GitTreeLeaf>,
+        entries: impl IntoIterator<Item = (&'a String, &'a GitTreeLeaf)>,
     ) -> Result<GitOid> {
         #[derive(Default)]
         struct DirNode<'a> {
@@ -415,9 +409,8 @@ impl Repo {
         flush(&self.pool, &root, "")
     }
 
-    fn read_blob_bytes(&self, oid: &GitOid) -> Result<Vec<u8>> {
-        let (_k, bytes) = self.pool.get_git_object(oid)?;
-        Ok(bytes)
+    pub(crate) fn read_blob_bytes(&self, oid: &GitOid) -> Result<Vec<u8>> {
+        Ok(self.pool.get_git_object(oid)?.1)
     }
 
     pub(crate) fn leaf_to_flat_file(&self, leaf: &GitTreeLeaf) -> Result<FlatFile> {

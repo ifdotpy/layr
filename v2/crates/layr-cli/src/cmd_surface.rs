@@ -490,6 +490,7 @@ pub struct UnifiedRunOptions {
 
 impl UnifiedRunOptions {
     pub fn validate(&self) -> Result<()> {
+        crate::experiment::validate(self)?;
         let ctl = &self.control;
         if [&self.rev, &self.check, &self.memo, &self.on_peer, &ctl.id, &ctl.compare]
             .into_iter().flatten().any(|s| s.trim().is_empty())
@@ -503,7 +504,7 @@ impl UnifiedRunOptions {
                 || self.freeze_on_fail || self.no_net || self.no_private {
                 bail!("run ID cannot be combined with a new command");
             }
-        } else if ctl.wait || ctl.cancel || ctl.cursor.is_some() || ctl.artifact.is_some() || ctl.compare.is_some() {
+        } else if ctl.wait || ctl.cancel || ctl.cursor.is_some() || ctl.artifact.is_some() {
             bail!("missing run ID");
         }
         layr_run::resolve_lease_mode(self.exclusive, self.slots, self.no_lease)?;
@@ -580,13 +581,14 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
         }
         return Ok(0);
     }
-    opts.validate()?;
     // Only the positional CLI argument accepts the check:name shorthand.
     if opts.check.is_none() && let Some(name) = opts.rev.as_deref().and_then(|r| r.strip_prefix("check:")) {
         if name.trim().is_empty() { bail!("missing check name"); }
         opts.check = Some(name.into());
         opts.rev = None;
     }
+
+    opts.validate()?;
 
     // 1. Bisect mode: `layr run --bisect good..bad -- <cmd...>`
     if let Some(range) = opts.bisect {
@@ -618,7 +620,7 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
         return Ok(code);
     }
 
-    let emit = ctx.json || opts.control.bg || opts.control.id.is_some();
+    let emit = ctx.json || opts.control.bg || opts.control.id.is_some() || opts.control.experiment();
     let propagate = opts.control.wait || opts.control.id.is_none();
     let reply = crate::jobs::dispatch(ctx, opts)?;
     if emit { ctx.emit_json(&reply)?; }

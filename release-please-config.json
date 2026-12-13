@@ -109,6 +109,11 @@
         {
           "type": "toml",
           "path": "v2/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='layr-run-adapters')].version"
+        },
+        {
+          "type": "toml",
+          "path": "v2/Cargo.lock",
           "jsonpath": "$.package[?(@.name.value=='layr-vfs-core')].version"
         },
         {

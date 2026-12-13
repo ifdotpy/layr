@@ -80,11 +80,12 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                 "revset": { "type": "string" }, "author": { "type": "string" }, "since": { "type": "string" },
                 "until": { "type": "string" }, "grep": { "type": "string" }, "path": { "type": "string" },
                 "layer": { "type": "string" }, "limit": { "type": "integer" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_run", "description": "Check edits with work. Otherwise run rev or HEAD. bg returns id. Read by id and cursor.",
+            { "name": "layr_run", "description": "Check edits with work. bg returns id. Read by id and cursor. compare REV/id. minimize line.",
               "inputSchema": { "type": "object", "properties": {
                 "bg": { "type": "boolean" }, "id": { "type": "string" }, "wait": { "type": "boolean" },
                 "cursor": { "type": "integer" }, "cancel": { "type": "boolean" },
                 "artifact": { "type": "string" }, "compare": { "type": "string" },
+                "minimize": { "type": "string" }, "no_private": { "type": "boolean" },
                 "rev": { "type": "string" }, "work": { "type": "boolean" }, "check": { "type": "string" }, "memo": { "type": "string" }, "on_peer": { "type": "string" },
                 "sandbox": { "type": "boolean" }, "exclusive": { "type": "boolean" },
                 "slots": { "type": "integer" }, "no_lease": { "type": "boolean" },

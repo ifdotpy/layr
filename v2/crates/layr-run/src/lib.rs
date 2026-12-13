@@ -446,29 +446,38 @@ fn run_local(
 ) -> Result<RunResult> {
     let publish = !spec.work && spec.preview.is_none();
     let line = spec.line_context.as_deref();
-    let mut work = spec.work.then(|| repo.capture_work_tree(line.context("--work requires a line")?, commit_oid)).transpose()?;
     let job = spec.job.as_deref();
+    // A differential run supplies an already pinned subset. Never rescan
+    // the live line to reconstruct a probe or switch HEAD between probes.
+    let pinned = job.and_then(|j| j.work.get());
+    let transient = pinned.is_some() && job.is_some_and(|j| j.transient);
+    if let Some(input) = pinned && (!spec.work || input.layer_heads.get("main").map(String::as_str) != Some(commit_oid)) {
+        bail!("input_changed: comparison base moved");
+    }
+    let mut work = (spec.work && pinned.is_none())
+        .then(|| repo.capture_work_tree(line.context("--work requires a line")?, commit_oid)).transpose()?;
+    let frozen = pinned.or(work.as_ref());
     let run_id = job.map(|j| j.id.clone()).unwrap_or_else(|| format!("run-{}", uuid::Uuid::now_v7().simple()));
-    if work.as_ref().is_some_and(|w| w.dirty_paths.iter().any(|p| p == "layr.toml")) {
+    if frozen.is_some_and(|w| w.dirty_paths.iter().any(|p| p == "layr.toml")) {
         bail!("--work requires a saved layr.toml so checks and caches use the same configuration");
     }
-    let tree = match &work {
+    let tree = match frozen {
         Some(w) => w.tree_id.clone(),
         None => repo.get_commit(commit_oid)?.context("missing run commit")?.tree_id,
     };
-    let mut layer_heads = match &work {
+    let mut layer_heads = match frozen {
         Some(w) => w.layer_heads.clone(),
         None => collect_visible_private_heads(repo, spec.sandbox.no_private),
     };
     if spec.sandbox.no_private { layer_heads.clear(); }
     layer_heads.insert("main".into(), commit_oid.into());
-    let _revision = if work.is_none() { Some(repo.pin_run_input(tree.clone(), layer_heads.clone())?) } else { None };
+    let _revision = if frozen.is_none() { Some(repo.pin_run_input(tree.clone(), layer_heads.clone())?) } else { None };
     // A queued job may be cancelled before it ever acquires the machine lease.
     let work = if let Some(job) = job && let Some(mut input) = work.take() {
         input.layer_heads.clone_from(&layer_heads);
         job.work.set(input).map_err(|_| anyhow!("duplicate run input"))?;
         job.work.get()
-    } else { work.as_ref() };
+    } else { pinned.or(work.as_ref()) };
     if let Some(ready) = job.and_then(|j| j.notify) {
         ready(serde_json::json!({"state":"queued", "id":run_id, "tree":tree, "commit_oid":commit_oid}));
     }
@@ -484,6 +493,7 @@ fn run_local(
         Ok(None)
     };
     let finish = |mut result: RunResult, fp: Option<Fingerprints>| -> Result<RunResult> {
+        if transient { return Ok(result); }
         let freshness = match line.filter(|_| !spec.sandbox.no_private)
             .map(|name| repo.matches_work_tree(name, &tree, &layer_heads)) {
             Some(Ok(true)) => "current", Some(Ok(false)) => "stale", _ => "unknown",
@@ -659,7 +669,8 @@ fn run_local(
     if let Some(tid) = lease.ticket_id() {
         cmd.env(LEASE_TICKET_ENV, tid);
     }
-    if let (Some(job), Some(decl)) = (job, declared_check) {
+    let outputs = job.zip(declared_check).filter(|_| !transient);
+    if let Some((job, decl)) = outputs {
         job.prepare_outputs(&run_root, decl);
     }
     let cutoff = now_unix().saturating_sub(1);
@@ -753,10 +764,9 @@ fn run_local(
         check_attachment_id = Some(att.id);
     }
 
-    if let (Some(job), Some(decl)) = (job, declared_check) {
-        if let Err(e) = job.collect(repo, &run_root, decl, lease.capacity()) {
-            eprintln!("warning: cannot collect run outputs: {e:#}");
-        }
+    if let Some((job, decl)) = outputs
+        && let Err(e) = job.collect(repo, &run_root, decl, lease.capacity()) {
+        eprintln!("warning: cannot collect run outputs: {e:#}");
     }
     let workspace_path = if spec.keep_workspace {
         fs::write(runs_dir.join(format!(".{run_id}.keep")), b"1")?;

@@ -1069,6 +1069,7 @@ dependencies = [
  "layr-node",
  "layr-objects",
  "layr-run",
+ "layr-run-adapters",
  "layr-vfs-core",
  "layr-vfs-fskit",
  "layr-vfs-fuse",
@@ -1078,6 +1079,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "similar",
  "tokio",
  "toml",
  "uuid",
@@ -1221,6 +1223,18 @@ dependencies = [
  "serde_json",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "layr-run-adapters"
+version = "2.9.3"
+dependencies = [
+ "anyhow",
+ "layr-core",
+ "proc-macro2",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
 ]
 
 [[package]]

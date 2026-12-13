@@ -1,0 +1,17 @@
+id: v2-no-tools-in-core
+valid:
+  - 'fn store(node: &DirNode) { let go = "git"; }'
+  - 'fn scan(p: &Path) { p.join("target"); }'
+  - '// Move Cargo parsing out of the core.'
+  - '#[cfg(test)] mod tests { fn fixture() { check("Cargo.toml"); } }'
+invalid:
+  - 'fn run() { Command::new("pnpm"); }'
+  - 'fn run() { shell("cd inner && cargo check"); }'
+  - 'const KEY: &str = r#"CARGO_TARGET_DIR"#;'
+  - 'fn run() { root.join("Cargo.toml"); }'
+  - 'fn run() { root.join("pnpm-lock.yaml"); }'
+  - 'fn parse_rustc_json() {}'
+  - 'fn parse() { if v["reason"] == "compiler-message" {} }'
+  - 'fn parse() { if cmd == "clang++" {} }'
+  - 'use layr_run_adapters::compare;'
+  - 'struct CargoDiagnostic;'

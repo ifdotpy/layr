@@ -26,6 +26,7 @@ mod cmd_vcs;
 mod context;
 mod host_vfs;
 mod import_v1;
+mod experiment;
 mod jobs;
 mod mcp;
 mod sync_loop;
@@ -162,6 +163,25 @@ enum Cmd {
     // 2. Compute
     // =========================================================================
     /// Run checks or commands (`--check`, `--memo`, `--sandbox`, `--exclusive`)
+    #[command(override_help = r#"Usage: layr run [REV | --work] [--check NAME | -- COMMAND...]
+       layr run --id ID [--wait | --cancel] [--cursor BYTE | --artifact PATH]
+
+Compare working files (defaults to HEAD)
+  --compare REV    Show new and existing diagnostics
+  --minimize LINE  Isolate edits reproducing one exact failure line (64 runs max)
+
+Jobs
+  --bg             Return a pinned run ID
+  --id ID --compare ID   Compare two recorded runs
+  --bisect GOOD..BAD     Locate a failing revision
+
+Execution
+  --sandbox  --no-net  --no-private  --keep  --save-caches  --freeze-on-fail
+  --exclusive  --slots N  --no-lease  --on PEER  --remote NAME  --socket PATH
+  --memo KEY  --env-key KEY  --exclude PATH  --input PATH  --cache-failures  --no-cache
+
+Global
+  -p, --project NAME  -l, --line NAME  --home DIR  --workspace DIR  --json  -h, --help"#)]
     Run(cmd_surface::UnifiedRunOptions),
 
     // =========================================================================

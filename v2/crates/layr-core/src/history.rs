@@ -391,6 +391,24 @@ impl Repo {
         rel_path: &str,
         range: Option<(usize, usize)>,
     ) -> Result<BlameAtRev> {
+        self.blame_at_until(oid, rel_path, range, None)
+    }
+
+    /// Bound optional history enrichment without attributing lines from a timed-out diff.
+    pub fn blame_at_until(
+        &self,
+        oid: &str,
+        rel_path: &str,
+        range: Option<(usize, usize)>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<BlameAtRev> {
+        let check_deadline = || -> Result<()> {
+            if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+                bail!("history lookup timed out");
+            }
+            Ok(())
+        };
+        check_deadline()?;
         let norm = normalize_repo_path(rel_path)?;
         // Walk one SQLite snapshot. Blame never needs to load or decrypt commit messages.
         struct Step { oid: String, layer: String, parent: Option<String>, tree_id: String, author: String }
@@ -458,6 +476,7 @@ impl Repo {
         let mut seen = HashSet::from([oid.to_owned()]);
         let mut truncated_reason = None;
         while !pending.is_empty() {
+            check_deadline()?;
             let Some(parent_oid) = &current.parent else { break; };
             if !seen.insert(parent_oid.clone()) {
                 truncated_reason = Some(format!("cycle detected at commit {parent_oid}"));
@@ -483,13 +502,19 @@ impl Repo {
                     break;
                 }
             };
+            if deadline.is_some() && (bytes.len() > 2 * 1024 * 1024 || bytes.split(|&b| b == b'\n').take(32_770).count() > 32_769) {
+                bail!("history lookup exceeds text budget");
+            }
             let parent_text = decode(bytes);
             let before: Vec<_> = parent_text.lines().collect();
             let after: Vec<_> = text.lines().collect();
             if before != after {
                 // Both pending positions and equal hunks are sorted. Walk the two together,
                 // without building a hash table for every unchanged line in the file.
-                let diff = TextDiff::from_slices(&before, &after);
+                let mut config = TextDiff::configure();
+                if let Some(end) = deadline { config.deadline(end); }
+                let diff = config.diff_slices(&before, &after);
+                check_deadline()?;
                 let mut equal = diff.ops().iter().filter(|op| op.tag() == DiffTag::Equal).peekable();
                 pending.retain_mut(|(slot, pos)| {
                     while equal.peek().is_some_and(|op| op.new_range().end <= *pos) {

@@ -11,6 +11,7 @@ members = [
   "crates/layr-net",
   "crates/layr-collab",
   "crates/layr-run",
+  "crates/layr-run-adapters",
   "crates/layr-node",
   "crates/layr-cli",
 ]
@@ -31,6 +32,7 @@ layr-cache = { path = "crates/layr-cache" }
 layr-net = { path = "crates/layr-net" }
 layr-collab = { path = "crates/layr-collab" }
 layr-run = { path = "crates/layr-run" }
+layr-run-adapters = { path = "crates/layr-run-adapters" }
 layr-node = { path = "crates/layr-node" }
 
 anyhow = "1"
@@ -93,3 +95,11 @@ opt-level = 1
 [profile.release]
 debug = 0
 strip = "symbols"
+
+# Compare resolved package names, including renamed, optional and target-specific dependencies.
+[workspace.metadata.layers.layr-core]
+dependencies = [
+  "anyhow", "base64", "blake3", "ed25519-dalek", "globset", "hex", "ignore",
+  "layr-api", "layr-objects", "libc", "rand", "rayon", "rusqlite", "serde",
+  "serde_json", "similar", "toml", "uuid", "x25519-dalek",
+]

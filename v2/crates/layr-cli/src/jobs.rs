@@ -29,9 +29,18 @@ pub struct Control {
     /// Read a declared output instead of the log.
     #[arg(long, requires = "id")]
     pub artifact: Option<String>,
-    /// Compare metrics against this baseline run ID.
-    #[arg(long, requires = "id")]
+    /// Compare work against REV or, with --id, metrics against another run.
+    #[arg(long, value_name = "REV_OR_ID")]
     pub compare: Option<String>,
+    /// Isolate edits reproducing this exact failure line (up to 64 runs).
+    #[arg(long, value_name = "LINE")]
+    pub minimize: Option<String>,
+}
+
+impl Control {
+    pub fn experiment(&self) -> bool {
+        (self.compare.is_some() && self.id.is_none()) || self.minimize.is_some()
+    }
 }
 
 fn launch(ctx: &CliCtx, opts: &UnifiedRunOptions) -> Result<Value> {
@@ -53,6 +62,7 @@ fn launch(ctx: &CliCtx, opts: &UnifiedRunOptions) -> Result<Value> {
 }
 
 pub fn dispatch(ctx: &CliCtx, opts: UnifiedRunOptions) -> Result<Value> {
+    if opts.control.experiment() { return Ok(serde_json::to_value(crate::experiment::run(ctx, opts)?)?); }
     let ctl = &opts.control;
     if let Some(id) = &ctl.id {
         let repo = ctx.open_repo()?;
@@ -127,6 +137,7 @@ pub fn finish(repo: &Repo, job: &Job, execution: Result<(layr_run::RunResult, Op
     if let Err(e) = retain() {
         value.as_object_mut().unwrap().remove("log_ref");
         value.as_object_mut().unwrap().remove("artifacts");
+        let _ = job.log_error.set(format!("{e:#}"));
         value["log_error"] = json!(format!("{e:#}"));
         if job.notify.is_some() { job.fallback(&value)?; }
     }

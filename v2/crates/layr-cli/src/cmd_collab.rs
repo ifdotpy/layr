@@ -45,32 +45,38 @@ pub(crate) fn run_host(repo: &Repo) -> Option<&'static dyn RunHost> {
     host_health(&repo.home).filter(|h| h.vfs_backend.starts_with("linux-fuse3")).map(|_| &FuseHost as &dyn RunHost)
 }
 
-pub fn execute_run(ctx: &CliCtx, repo: &Repo, opts: crate::cmd_surface::UnifiedRunOptions, job: Option<std::sync::Arc<layr_run::Job>>) -> Result<(layr_run::RunResult, Option<String>)> {
-    let host = run_host(repo);
-    let state_id = std::cell::OnceCell::new();
-    let freeze = |root: &Path, spec: &RunSpec, code, managed: &BTreeMap<PathBuf, (PathBuf, i64)>| {
-        let capture = layr_node::DebugFreezeSpec {
-            project: repo.project.clone(), pod_id: None, node_socket: None,
-            capture_dir: Some(root.into()), workspace: Some(root.into()),
-            command: Some(spec.command.join(" ")), exit_code: Some(code),
-            notes: Some("Captured failed run before cleanup".into()), remote_url: opts.remote.clone(),
-        };
-        match layr_node::debug::debug_freeze_with_managed(&repo.home, &repo.pool, &capture, managed) {
-            Ok(rep) => { let _ = state_id.set(rep.state_id); }
-            Err(err) => eprintln!("warning: cannot freeze failed run: {err:#}"),
-        }
-    };
-    let spec = RunSpec {
-        job, work: opts.work, rev: opts.rev.unwrap_or_else(|| "@".into()), line_context: Some(ctx.active_line()), command: opts.command,
+pub(crate) fn run_spec(ctx: &CliCtx, opts: crate::cmd_surface::UnifiedRunOptions) -> Result<RunSpec> {
+    Ok(RunSpec {
+        work: opts.work, rev: opts.rev.unwrap_or_else(|| "@".into()), line_context: Some(ctx.active_line()), command: opts.command,
         check_name: opts.check, on_peer: opts.on_peer, save_caches: opts.save_caches, keep_workspace: opts.keep,
         sandbox: SandboxPolicy {
             enabled: opts.sandbox, no_private: opts.no_private, no_network: opts.no_net, ..Default::default()
         },
         lease: resolve_lease_mode(opts.exclusive, opts.slots, opts.no_lease)?,
         ..Default::default()
+    })
+}
+
+pub fn execute_run(ctx: &CliCtx, repo: &Repo, opts: crate::cmd_surface::UnifiedRunOptions, job: Option<std::sync::Arc<layr_run::Job>>) -> Result<(layr_run::RunResult, Option<String>)> {
+    let host = run_host(repo);
+    let freeze_on_fail = opts.freeze_on_fail;
+    let remote = opts.remote.clone();
+    let state_id = std::cell::OnceCell::new();
+    let freeze = |root: &Path, spec: &RunSpec, code, managed: &BTreeMap<PathBuf, (PathBuf, i64)>| {
+        let capture = layr_node::DebugFreezeSpec {
+            project: repo.project.clone(), pod_id: None, node_socket: None,
+            capture_dir: Some(root.into()), workspace: Some(root.into()),
+            command: Some(spec.command.join(" ")), exit_code: Some(code),
+            notes: Some("Captured failed run before cleanup".into()), remote_url: remote.clone(),
+        };
+        match layr_node::debug::debug_freeze_with_managed(&repo.home, &repo.pool, &capture, managed) {
+            Ok(rep) => { let _ = state_id.set(rep.state_id); }
+            Err(err) => eprintln!("warning: cannot freeze failed run: {err:#}"),
+        }
     };
-    let res = layr_run::run_with_host(repo, spec, host, opts.freeze_on_fail.then_some(&freeze))?;
-    if res.exit_code != 0 && opts.freeze_on_fail && res.runner_peer != repo.global_cfg.peer.id {
+    let spec = RunSpec { job, ..run_spec(ctx, opts)? };
+    let res = layr_run::run_with_host(repo, spec, host, freeze_on_fail.then_some(&freeze))?;
+    if res.exit_code != 0 && freeze_on_fail && res.runner_peer != repo.global_cfg.peer.id {
         eprintln!("warning: remote run workspace unavailable for --freeze-on-fail");
     }
     Ok((res, state_id.into_inner()))

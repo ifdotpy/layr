@@ -1,0 +1,25 @@
+id: v2-no-tools-in-core
+language: Rust
+severity: error
+message: Keep tool commands, environment variables, manifests and parsers in adapters.
+files:
+  - v2/crates/layr-core/**/*.rs
+ignores:
+  - v2/crates/layr-core/tests/**/*.rs
+rule:
+  any:
+    - any:
+        - kind: identifier
+        - kind: type_identifier
+      regex: '(?i)(^|_)(cargo|rustc?|rustup|rustdoc|libtest|clang|gcc|pnpm|npm|npx|yarn|pytest|python|cmake|ninja|typescript|golang|gradle|maven|layr_run_adapters|layr_cache)(_|$)|^(Cargo|Rustc?|Clang|Pnpm|Npm|Node|Pytest|Cmake|Ninja)[A-Z]'
+    - any:
+        - kind: string_literal
+        - kind: raw_string_literal
+      regex: '(?i)\b(cargo|rustc?|rustup|rustdoc|rustfmt|rustflags|libtest|clang|gcc|pnpm|npm|npx|yarn|node_modules|package\.json|package-lock\.json|tsconfig\.json|typescript|tsc|python[0-9.]*|pip[0-9]*|pytest|pyproject\.toml|cmake|cmakelists\.txt|ninja|go\.mod|go\.sum|gradle|maven|pom\.xml|compiler-message|build-finished|test:fail|test:pass)\b|\b(cargo|rustc|rustup|npm|pnpm|node)_[A-Z0-9_]+\b|"(node|go)(\s|")'
+  not:
+    inside:
+      kind: mod_item
+      stopBy: end
+      follows:
+        kind: attribute_item
+        regex: '^#\[cfg\(test\)\]'

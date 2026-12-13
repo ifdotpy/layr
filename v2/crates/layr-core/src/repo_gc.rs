@@ -8,6 +8,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+// A probe can release its pin after read_dir, even with the snapshot barrier held.
+// Other I/O errors must still stop collection before anything is swept.
+fn open_run_pin(entry: &fs::DirEntry) -> std::io::Result<Option<fs::File>> {
+    match entry.file_type().and_then(|kind| kind.is_file().then(|| fs::File::open(entry.path())).transpose()) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        result => result,
+    }
+}
+
 impl Repo {
     /// Serialize sweeping with publication of temporary tree roots, not with execution.
     pub fn snapshot_barrier(home: &Path) -> Result<fs::File> {
@@ -166,8 +175,8 @@ impl Repo {
                     let name = entry.file_name();
                     let name = name.to_string_lossy();
                     let cache = name.starts_with(".cache-");
-                    if !(cache || name.starts_with(".tree-")) || !entry.file_type()?.is_file() { continue; }
-                    let file = fs::File::open(entry.path())?;
+                    if !(cache || name.starts_with(".tree-")) { continue; }
+                    let Some(file) = open_run_pin(&entry)? else { continue };
                     if file.try_lock().is_ok() {
                         let _ = fs::remove_file(entry.path()); // Owner exited without dropping the pin.
                         continue;
@@ -546,4 +555,17 @@ fn collect_debug_snapshot_blobs(dir: &Path, pool: &ObjectPool, live_blobs: &mut 
             !pool.has_blob(&id) || collect_cache_tree_oids(pool, &id, live_blobs, &mut visited)
         })
     })
+}
+
+#[test]
+fn a_released_pin_can_disappear_during_enumeration() -> std::io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("pin-{}", uuid::Uuid::now_v7()));
+    fs::create_dir(&dir)?;
+    let path = dir.join(".tree-test");
+    fs::write(&path, "pin")?;
+    let entry = fs::read_dir(&dir)?.next().unwrap()?;
+    assert!(open_run_pin(&entry)?.is_some());
+    fs::remove_file(path)?;
+    assert!(open_run_pin(&entry)?.is_none());
+    fs::remove_dir(dir)
 }

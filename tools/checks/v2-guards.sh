@@ -10,6 +10,19 @@ ast-grep test --skip-snapshot-tests
 
 echo "==> 2. cargo-deny dependency policy (v2/deny.toml: advisories, bans, licenses, sources)"
 (cd v2 && cargo deny --locked check advisories bans licenses sources)
+# cargo-deny restricts incoming edges to adapters. Check all outgoing core
+# dependencies too, including renames and inactive platform dependencies.
+python3 - <<'PYTHON'
+import json, subprocess, sys
+metadata = json.loads(subprocess.check_output([
+    "cargo", "metadata", "--locked", "--no-deps", "--format-version=1", "--manifest-path", "v2/Cargo.toml",
+]))
+core = next(p for p in metadata["packages"] if p["name"] == "layr-core")
+allowed = set(metadata["metadata"]["layers"]["layr-core"]["dependencies"])
+unexpected = {d["name"] for d in core["dependencies"]} - allowed
+if unexpected:
+    sys.exit(f"layr-core: unlisted dependencies {sorted(unexpected)}. Keep tool-specific code in adapters.")
+PYTHON
 
 echo "==> 3. CLI help (-h and --help) compactness budget"
 if [ -x v2/target/release/layr ]; then

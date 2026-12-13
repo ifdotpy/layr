@@ -10,6 +10,7 @@ pub mod repo;
 mod repo_gc;
 mod repo_merge;
 pub mod revset;
+pub mod run_delta;
 
 pub use config::{
     AuthorConfig, CacheDecl, CacheSyncPolicy, CheckDecl, GitDecl, GlobalConfig, LayerDecl, LocalPeerConfig, ProtectDecl,

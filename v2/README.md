@@ -35,6 +35,78 @@ Side-by-side implementation of the Layr v2 architecture (`docs/adr/0001`–`0008
   modification time at command start. GC keeps snapshots while their local
   manifests exist. Checks can keep their own logs longer.
 
+## Diagnose a working change
+
+```sh
+layr run --compare HEAD -- cargo check
+layr run --minimize 'test parser::escapes ... FAILED' --check unit
+```
+
+These local foreground runs freeze the working files once. Each probe runs in
+a fresh work directory at the same HEAD using the same saved `layr.toml`.
+Use repeatable commands without external side effects. Git metadata stays at
+HEAD even when comparing the contents of another revision. Use `--no-private`
+on layered lines. No probe certifies a commit or publishes build caches.
+The JSON includes run IDs for both endpoints. Use `run --id ID --cursor 0`
+to read a full log. Comparisons accept UTF-8 logs up to 16 MiB per command.
+
+- `--compare REV` runs both sides and returns the working command's exit code.
+  It pairs rustc JSON errors by source, code, message, path and columns.
+  The adapter requests JSON for direct Cargo check/build/clippy and rustc
+  commands. Explicit formats and shell commands are left alone. For shell
+  checks use Cargo’s `--message-format=json` or rustc’s `--error-format=json`.
+  Syntax spans distinguish identical methods in different impls. A changed
+  signature or indentation can make an old error appear new. Unmatched
+  errors are shown as new. Old errors absent from the new log
+  are marked `not_seen`, since earlier errors can mask later ones.
+  Unclassified output warrants inspecting the logs. With `--id`,
+  `--compare ID` still compares recorded metrics.
+- `--minimize LINE` defaults to `--compare HEAD`. It returns 0 for a
+  confirmed result and 2 for an inconclusive experiment.
+  Minimization takes up to 64 runs. The base must pass and the failure must
+  print the exact line once with the same nonzero exit code. Choose a line
+  unique to the failure. A generic message can match a different bug.
+  Layr first isolates files, then diff hunks, then individual line edits.
+  A replacement pairs old and new lines in order. Extra lines are separate
+  insertions or deletions. The shared budget includes both endpoints and
+  replays. Search also stops after 256 subset attempts, including duplicates
+  and invalid combinations. A result is 1-minimal when it reproduces the
+  failure and removing any single unit passes on replay. Other, smaller
+  solutions may exist.
+- `minimization.paths` gives the independently verified whole-file set.
+  Finer edits can reproduce the failure with fewer files than that set.
+  `diff` is a unified patch against the base with one context line per side
+  at the confirmed `granularity` (file, hunk or line). Also take any
+  `whole_files` from the frozen work tree. Added, deleted, binary, non-regular,
+  mode-changing and oversized files stay indivisible. Text refinement considers
+  up to 32,768 lines per side and 2 MiB in total. Patches over 16 KiB set
+  `diff_omitted`.
+  If finer probes are inconclusive or the budget runs out, `stopped`
+  explains why the last confirmed level was retained. `unrelated` counts
+  commands with other outcomes, such as a build error during a test search.
+  Inconsistent replays invalidate the result.
+- `locations` uses 1-based inclusive ranges in the original `base` and
+  `work` inputs. These can differ from line numbers in the reduced patch.
+  A missing side is null. For saved content, `origins` uses the same
+  first-parent history as `layr why --rev REV -L START,END -- PATH`.
+  It shows the commit, author, Unix timestamp and UTC time. Use the side's
+  `rev` for that query from the line root. As in `why`, history tracks
+  line text. It cannot identify who deleted it or changed only its line
+  ending. A `merge: true` origin identifies the merge author. With moved or
+  repeated text, the endpoint diff can select a line inherited from the
+  base. Work spans with the same text and first-parent origin on both
+  sides show `ambiguous: true` without an author. This also applies across
+  diverged lines. Other spans retain their origins.
+  A dirty file has `source: "worktree"` on the work side, even if
+  some lines were saved. The base author describes previous
+  code and does not identify who made an unsaved change. History lookup
+  is best effort, limited to eight locations and four spans per side.
+
+Tool-specific commands, formats and syntax belong in `layr-run-adapters`.
+Core provides pinned bytes and paths. The v2 guards restrict adapter imports
+with cargo-deny, check direct core dependencies through Cargo metadata and
+reject tool-specific identifiers and literals in production core code.
+
 ## Moving builds across checkouts
 
 Declare the directory containing the generated graph. The `gn`, `ninja` and

@@ -45,12 +45,15 @@ pub struct FlatFile {
     pub mtime: i64,
 }
 
+pub(crate) type Entries = BTreeMap<String, GitTreeLeaf>;
+
 /// A Git tree over a fixed set of layer heads. The local pin lives only for this attempt.
 #[derive(Debug)]
 pub struct WorkTree {
     pub tree_id: String,
     pub dirty_paths: Vec<String>,
     pub layer_heads: BTreeMap<String, String>,
+    pub(crate) edits: Option<(Entries, Entries)>,
     _pin: RunPin,
 }
 
@@ -2766,9 +2769,10 @@ impl Repo {
         self.pin_tree(tree_id, heads, Vec::new())
     }
 
-    fn pin_tree(&self, tree_id: String, layer_heads: BTreeMap<String, String>, dirty_paths: Vec<String>) -> Result<WorkTree> {
+    /// The caller holds the shared snapshot barrier through object creation and pinning.
+    pub(crate) fn pin_tree(&self, tree_id: String, layer_heads: BTreeMap<String, String>, dirty_paths: Vec<String>) -> Result<WorkTree> {
         let pin = self.pin_run_roots("tree", &(&tree_id, &layer_heads))?;
-        Ok(WorkTree { tree_id, layer_heads, dirty_paths, _pin: pin })
+        Ok(WorkTree { tree_id, layer_heads, dirty_paths, edits: None, _pin: pin })
     }
 
     /// The caller holds the shared snapshot barrier from ingestion through pinning.
@@ -2814,6 +2818,9 @@ impl Repo {
         if run.mount_kind != "ephemeral" || run.layer_heads.get("main") != tree.layer_heads.get("main") {
             bail!("invalid working tree destination or base");
         }
+        if let Some((old, new)) = &tree.edits {
+            return self.apply_work_changes(run, tree, old, new);
+        }
         self.apply_work_entries(run, tree)?;
         Ok(())
     }
@@ -2821,10 +2828,15 @@ impl Repo {
     fn apply_work_entries(&self, run: &LineRecord, tree: &WorkTree) -> Result<BTreeMap<String, GitTreeLeaf>> {
         let old = self.read_commit_git_entries(&tree.layer_heads["main"])?;
         let new = self.read_git_tree_entries(&GitOid::from_hex(&tree.tree_id)?)?;
-        self.apply_git_entries(Path::new(&run.path), &old, &new, None)?;
+        self.apply_work_changes(run, tree, &old, &new)?;
+        Ok(new)
+    }
+
+    fn apply_work_changes(&self, run: &LineRecord, tree: &WorkTree, old: &Entries, new: &Entries) -> Result<()> {
+        self.apply_git_entries(Path::new(&run.path), old, new, None)?;
         // A gitlink's empty directory carries no revision. The isolated run and
         // every fork must expose the same gitlinks, with ordinary edits unstaged.
-        let links: BTreeSet<_> = old.iter().chain(&new)
+        let links: BTreeSet<_> = old.iter().chain(new)
             .filter(|(p, leaf)| leaf.is_gitlink() && old.get(*p) != new.get(*p))
             .map(|(p, _)| p).collect();
         if !links.is_empty() && Path::new(&run.path).join(".git").try_exists()? {
@@ -2832,7 +2844,7 @@ impl Repo {
                 .args(["--literal-pathspecs", "reset", "-q", &tree.tree_id, "--"]).args(links).output()?;
             if !out.status.success() { bail!("restore gitlinks: {}", String::from_utf8_lossy(&out.stderr)); }
         }
-        Ok(new)
+        Ok(())
     }
 
     /// Working-copy-as-commit (`layr commit -m "..."`):

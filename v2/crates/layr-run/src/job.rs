@@ -18,6 +18,8 @@ pub struct Job {
     pub log_error: Arc<OnceLock<String>>,
     pub cache_warnings: Mutex<Vec<String>>,
     absent_outputs: OnceLock<std::collections::BTreeSet<String>>,
+    /// An intermediate comparison only needs the exit status and log.
+    pub transient: bool,
     pub notify: Option<fn(Value)>,
     pub relay: Option<fn(bool, &[u8])>,
     pub outputs: OnceLock<(Value, File)>,
@@ -34,7 +36,7 @@ impl Job {
         barrier.lock_shared()?;
         let owner = File::create_new(&path)?;
         owner.lock()?;
-        Ok(Self { id, path, _owner: owner, stored: OnceLock::new(), notify, relay: None, work: OnceLock::new(),
+        Ok(Self { id, path, _owner: owner, stored: OnceLock::new(), transient: false, notify, relay: None, work: OnceLock::new(),
             outputs: OnceLock::new(), log_error: Arc::default(), cache_warnings: Mutex::default(), absent_outputs: OnceLock::new() })
     }
 
@@ -47,6 +49,8 @@ impl Job {
 
     pub fn writer(&self) -> Result<File> { Ok(File::options().append(true).open(&self.path)?) }
     pub fn reader(&self) -> Result<File> { Ok(File::open(&self.path)?) }
+
+    pub fn log_ref(&self) -> Option<String> { self.stored.get().map(ObjectId::to_hex) }
 
     pub fn store(&self, repo: &Repo) -> Option<ObjectId> {
         if self.log_error.get().is_some() { return None; }
