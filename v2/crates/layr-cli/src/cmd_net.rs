@@ -711,14 +711,16 @@ pub fn cmd_push_branch(ctx: &CliCtx, remote: Option<String>, branch: &str, force
         .ok_or_else(|| anyhow!("line '{line_name}' has no commits on layer 'main'"))?;
     let head = layr_objects::GitOid::from_hex(head_hex)?;
     let remote_ref = format!("refs/heads/{branch}");
-    let current = layr_core::git_ls_remote_oid(&repo.pool, &url, &remote_ref)?;
-    if force {
-        layr_core::git_push_public_replace(&repo.pool, &url, &head, &remote_ref, current.as_ref())?;
-    } else {
-        layr_core::git_push_public(&repo.pool, &url, &head, &remote_ref).map_err(|e| {
-            anyhow!("{e}\nThe remote branch has other commits. Pass --force to replace it.")
-        })?;
-    }
+    let current = repo.sync_git_branch(&rname, branch, |lock| {
+        use layr_core::git::{push_tracked, PushMode};
+        let current = layr_core::git_ls_remote_oid(&repo.pool, &url, &remote_ref)?;
+        let mode = if force { PushMode::Replace(current.as_ref()) } else { PushMode::FastForward(None) };
+        let push = push_tracked(&repo.pool, &url, &head, &remote_ref, mode, lock);
+        if force { push?; } else {
+            push.map_err(|e| anyhow!("{e}\nThe remote branch has other commits. Pass --force to replace it."))?;
+        }
+        Ok((head, current))
+    })?;
     let replaced = current.filter(|c| *c != head).map(|c| c.to_hex());
     if ctx.json {
         return ctx.emit_json(&serde_json::json!({
@@ -1160,9 +1162,13 @@ pub fn cmd_host_status(ctx: &CliCtx) -> Result<()> {
     if let (Some(h), Some(old)) = (&mut live, &draining) {
         h.mounted_lines.extend(old.mounted_lines.iter().cloned());
         h.mounted_lines.sort();
+        h.mounted_lines.dedup();
     }
+    let complete = live.is_some() && (st.predecessor.is_none() || draining.is_some());
+    let mounted = live.as_ref().or(draining.as_ref()).map_or(&[][..], |h| &h.mounted_lines);
+    let recovery = crate::host_vfs::recovery::status(&ctx.home, &st, mounted, complete);
     if ctx.json {
-        return ctx.emit_json(&serde_json::json!({ "state": st, "live": live, "draining": draining }));
+        return ctx.emit_json(&serde_json::json!({ "state": st, "live": live, "draining": draining, "recovery": recovery }));
     }
     if let Some(h) = live {
         let sync_suffix = match h.sync.as_ref() {
@@ -1192,8 +1198,16 @@ pub fn cmd_host_status(ctx: &CliCtx) -> Result<()> {
     if let Some(old) = draining {
         println!("  draining pid={} version={} mounted={:?}", old.pid, old.version.as_deref().unwrap_or("unknown"), old.mounted_lines);
     }
-    for (key, error) in st.recovery_errors {
-        println!("  could not recover {key}: {error}");
+    for (key, state) in recovery {
+        use crate::host_vfs::recovery::Recovery::*;
+        let error = &st.recovery_errors[key];
+        match state {
+            Historical => {}
+            RestartRisk => println!("  {key} is mounted but may not recover on restart: missing or invalid mount state"),
+            Unmounted => println!("  {key} is not mounted. Startup error: {error}"),
+            Unknown => println!("  {key} recovery status unknown. Startup error: {error}"),
+            Startup => println!("  startup error for {key}: {error}"),
+        }
     }
     Ok(())
 }

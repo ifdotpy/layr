@@ -355,10 +355,6 @@ pub fn git_push_public(
     git_push_public_with_lease(pool, remote_url, local_oid, remote_ref, None)
 }
 
-/// Push `Layer("main")` canonical Git commits to a Git remote, optionally enforcing an atomic
-/// server-side expected-target-OID lease (`--force-with-lease=<remote_ref>:<expected_old_oid>`),
-/// a strict fast-forward ancestry check (`git merge-base --is-ancestor`), and a post-push
-/// `git ls-remote --exit-code` readback confirming `remote_ref == local_oid`.
 /// Outcome of pushing a ref to a Git remote, parsed from `git push --porcelain`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitPushOutcome {
@@ -375,38 +371,54 @@ pub fn git_push_public_with_lease(
     remote_ref: &str,
     expected_old_oid: Option<&GitOid>,
 ) -> Result<()> {
-    let _ = git_push_public_with_lease_outcome(pool, remote_url, local_oid, remote_ref, expected_old_oid)?;
-    Ok(())
+    git_push_public_with_lease_outcome(pool, remote_url, local_oid, remote_ref, expected_old_oid).map(drop)
 }
 
 pub fn git_push_public_with_lease_outcome(
-    pool: &ObjectPool,
-    remote_url: &str,
-    local_oid: &GitOid,
-    remote_ref: &str,
-    expected_old_oid: Option<&GitOid>,
+    pool: &ObjectPool, url: &str, oid: &GitOid, name: &str, expected: Option<&GitOid>,
 ) -> Result<GitPushOutcome> {
-    git_push_public_with_lease_impl(pool, remote_url, local_oid, remote_ref, expected_old_oid, None)
+    push_ref(pool, url, oid, name, PushMode::FastForward(expected), None, None)
 }
 
-pub(crate) fn git_push_public_with_lease_impl(
-    pool: &ObjectPool,
-    remote_url: &str,
-    local_oid: &GitOid,
-    remote_ref: &str,
-    expected_old_oid: Option<&GitOid>,
-    after_precheck: Option<&std::sync::Barrier>,
+/// Replace only the observed remote tip (`None` requires an absent ref).
+pub fn git_push_public_replace(
+    pool: &ObjectPool, url: &str, oid: &GitOid, name: &str, expected: Option<&GitOid>,
+) -> Result<()> {
+    push_ref(pool, url, oid, name, PushMode::Replace(expected), None, None).map(drop)
+}
+
+pub enum PushMode<'a> {
+    FastForward(Option<&'a GitOid>),
+    Replace(Option<&'a GitOid>),
+}
+
+pub fn push_tracked(
+    pool: &ObjectPool, url: &str, oid: &GitOid, name: &str, mode: PushMode<'_>, lock: &fs::File,
 ) -> Result<GitPushOutcome> {
+    push_ref(pool, url, oid, name, mode, Some(lock), None)
+}
+
+pub(crate) fn push_ref(
+    pool: &ObjectPool, remote_url: &str, local_oid: &GitOid, remote_ref: &str,
+    mode: PushMode<'_>, lock: Option<&fs::File>, after_precheck: Option<&std::sync::Barrier>,
+) -> Result<GitPushOutcome> {
+    validate_strict_git_ref_name(remote_ref)?;
     let tmp = make_temp_git_bridge(pool)?;
     let _guard = TempDirGuard(tmp.clone());
-
-    validate_strict_git_ref_name(remote_ref)?;
     write_git_ref_checked(&tmp, remote_ref, &local_oid.to_hex())?;
-
     let mut cmd = Command::new("git");
     cmd.arg("--git-dir").arg(&tmp).arg("push");
+    if let Some(lock) = lock {
+        // Noninteractive push reads EOF. Using the empty branch lock as stdin
+        // keeps the lock in Git even if Layr dies before receive-pack finishes.
+        cmd.stdin(lock.try_clone()?);
+    }
 
-    if let Some(expected_old) = expected_old_oid {
+    let (expected, lease) = match mode {
+        PushMode::FastForward(old) => (old, old.map(GitOid::to_hex)),
+        PushMode::Replace(old) => (None, Some(old.map(GitOid::to_hex).unwrap_or_default())),
+    };
+    if let Some(expected_old) = expected {
         // 1. Refuse history rewrites: `expected_old` MUST be an ancestor of `local_oid` before
         //    we ever invoke `--force-with-lease`.
         let anc = clean_git_cmd()
@@ -453,9 +465,9 @@ pub(crate) fn git_push_public_with_lease_impl(
         if let Some(barrier) = after_precheck {
             barrier.wait();
         }
-
-        // 3. Enforce the atomic server-side compare-and-swap inside `receive-pack`'s ref transaction.
-        cmd.arg(format!("--force-with-lease={remote_ref}:{expected_old}"));
+    }
+    if let Some(old) = &lease {
+        cmd.arg(format!("--force-with-lease={remote_ref}:{old}"));
     }
 
     cmd.arg("--porcelain");
@@ -465,7 +477,7 @@ pub(crate) fn git_push_public_with_lease_impl(
         .context("spawn git push")?;
     if !status.status.success() {
         let stderr = String::from_utf8_lossy(&status.stderr).trim().to_string();
-        if let Some(expected_old) = expected_old_oid {
+        if let Some(expected_old) = expected {
             let actual_desc = match git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref) {
                 Ok(Some(a)) => a.to_hex(),
                 Ok(None) => "<missing>".to_string(),
@@ -519,8 +531,8 @@ pub(crate) fn git_push_public_with_lease_impl(
         }
     }
 
-    if let Some(expected_old) = expected_old_oid {
-        // 4. Inspect `--porcelain` ref status when `expected_old != local_oid`: if `git push`
+    if let Some(expected_old) = expected {
+        // Inspect `--porcelain` ref status when `expected_old != local_oid`: if `git push`
         //    reported `=` (up-to-date), another pusher installed `local_oid` between our
         //    `ls-remote` pre-check and `receive-pack`, so this push did NOT install it.
         if expected_old != local_oid && outcome == GitPushOutcome::UpToDate {
@@ -528,7 +540,9 @@ pub(crate) fn git_push_public_with_lease_impl(
                 "git push lease mismatch on {remote_ref}: expected {expected_old}, actual {local_oid} (candidate already installed concurrently; remote was up-to-date)"
             );
         }
-        // 5. Read back the remote ref and verify the installed OID equals `local_oid`.
+    }
+    if lease.is_some() {
+        // Read back both kinds of leased update.
         let installed = git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref)?;
         if installed.as_ref() != Some(local_oid) {
             bail!(
@@ -540,46 +554,6 @@ pub(crate) fn git_push_public_with_lease_impl(
         }
     }
     Ok(outcome)
-}
-
-/// Replace `remote_ref` on a Git remote with `local_oid`, also when it is not a fast-forward.
-/// The update applies only while the remote ref still points at `expected_old_oid`
-/// (`None` = the ref must not exist yet). The installed OID is read back after the push.
-pub fn git_push_public_replace(
-    pool: &ObjectPool,
-    remote_url: &str,
-    local_oid: &GitOid,
-    remote_ref: &str,
-    expected_old_oid: Option<&GitOid>,
-) -> Result<()> {
-    validate_strict_git_ref_name(remote_ref)?;
-    let tmp = make_temp_git_bridge(pool)?;
-    let _guard = TempDirGuard(tmp.clone());
-    write_git_ref_checked(&tmp, remote_ref, &format!("{local_oid}\n"))?;
-    let lease = match expected_old_oid {
-        Some(old) => format!("--force-with-lease={remote_ref}:{old}"),
-        None => format!("--force-with-lease={remote_ref}:"),
-    };
-    let out = Command::new("git")
-        .arg("--git-dir")
-        .arg(&tmp)
-        .args(["push", &lease, remote_url, &format!("{local_oid}:{remote_ref}")])
-        .output()
-        .context("spawn git push")?;
-    if !out.status.success() {
-        bail!(
-            "git push to {remote_url} {remote_ref} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let installed = git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref)?;
-    if installed.as_ref() != Some(local_oid) {
-        bail!(
-            "git push readback mismatch on {remote_ref}: expected installed {local_oid}, actual {}",
-            installed.map(|o| o.to_hex()).unwrap_or_else(|| "<missing>".to_string())
-        );
-    }
-    Ok(())
 }
 
 /// Fetch a ref from a Git remote (local bare repo, SSH, HTTPS/GitHub) and import all
@@ -956,15 +930,42 @@ fn make_temp_git_bridge(pool: &ObjectPool) -> Result<PathBuf> {
     Ok(tmp)
 }
 
-/// Remove specific undone/deleted refs from a line's `.git` (loose + packed-refs) ONLY when the
-/// line's ref still points to `expected_oid`, preserving independently retargeted native refs.
-pub fn prune_git_refs(dot_git_dir: &Path, refs: &[(String, String)]) {
-    if refs.is_empty() || !dot_git_dir.is_dir() { return; }
-    for (rname, exp_oid) in refs {
-        if validate_strict_git_ref_name(rname).is_err() || GitOid::from_hex(exp_oid).is_err() { continue; }
-        let _ = clean_git_cmd().current_dir(dot_git_dir).arg("--git-dir").arg(dot_git_dir)
-            .args(["update-ref", "--no-deref", "-d", rname, exp_oid]).output();
+/// Use Git's ref locks and compare with the observed value, including packed
+/// refs. A zero old OID requires absence. A zero new OID removes the ref.
+pub(crate) fn update_mirrors<'a>(dg: &Path, edits: impl Iterator<Item = (&'a str, Option<&'a str>, &'a str)>) {
+    fn command(dg: &Path, name: &str, new: Option<&str>, old: &str) -> Result<String> {
+        validate_strict_git_ref_name(name)?;
+        for path in [name, &format!("logs/{name}")] {
+            crate::Repo::ensure_no_symlink_ancestors(dg, path)?;
+            if dg.join(path).symlink_metadata().is_ok_and(|m| !m.is_file()) { bail!("invalid Git path {path}"); }
+        }
+        if fs::read_to_string(dg.join(name)).is_ok_and(|v| v.starts_with("ref:")) { bail!("symbolic ref {name}"); }
+        let old = if old.is_empty() && new.is_some() { GitOid::ZERO } else { GitOid::from_hex(old)? };
+        let new = new.map(GitOid::from_hex).transpose()?.unwrap_or(GitOid::ZERO);
+        Ok(format!("update {name} {new} {old}\n"))
     }
+
+    fn apply(dg: &Path, commands: &[String]) -> Result<()> {
+        if commands.is_empty() { return Ok(()); }
+        let mut git = clean_git_cmd().current_dir(dg)
+            .args(["--git-dir", ".", "-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", "--stdin"])
+            .stdin(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let sent = git.stdin.take().unwrap().write_all(commands.concat().as_bytes());
+        let out = git.wait_with_output()?;
+        if sent.is_ok() && out.status.success() { return Ok(()); }
+        // One contended or conflicting ref must not prevent unrelated updates.
+        if commands.len() == 1 { bail!("{}", String::from_utf8_lossy(&out.stderr).trim()); }
+        let (left, right) = commands.split_at(commands.len() / 2);
+        apply(dg, left).and(apply(dg, right))
+    }
+
+    let commands: Vec<_> = edits.filter_map(|(name, new, old)| command(dg, name, new, old)
+        .inspect_err(|e| eprintln!("warning: cannot mirror {name} in {}: {e:#}", dg.display())).ok()).collect();
+    if let Err(e) = apply(dg, &commands) { eprintln!("warning: cannot update refs in {}: {e:#}", dg.display()); }
+}
+
+pub fn prune_git_refs(dot_git_dir: &Path, refs: &[(String, String)]) {
+    update_mirrors(dot_git_dir, refs.iter().map(|(name, old)| (name.as_str(), None, old.as_str())));
 }
 
 struct TempDirGuard(PathBuf);

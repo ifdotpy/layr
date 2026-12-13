@@ -94,11 +94,14 @@ fn check_mount(point: &Path, key: &str) -> Result<()> {
     let Some(row) = mounts.next() else {
         return Ok(());
     };
+    // FUSE can serve cached attributes AND directory entries after a crash.
+    // STATFS requires a live connection. Only ENOTCONN proves it is gone.
+    let cpath = std::ffi::CString::new(point.as_os_str().as_encoded_bytes())?;
+    let mut stat = std::mem::MaybeUninit::uninit();
     if mounts.next().is_some()
         || !row.split_once(" - ").is_some_and(|(_, fs)| fs.starts_with(&source))
-        // The kernel may still cache attributes for a disconnected root.
-        || !fs::read_dir(point).and_then(|mut entries| entries.next().transpose())
-            .is_err_and(|e| e.raw_os_error() == Some(libc::ENOTCONN))
+        || unsafe { libc::statfs(cpath.as_ptr(), stat.as_mut_ptr()) } == 0
+        || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOTCONN)
     {
         bail!("refusing to replace existing mount {}", point.display());
     }
@@ -106,6 +109,69 @@ fn check_mount(point: &Path, key: &str) -> Result<()> {
         bail!("could not unmount disconnected line {}", point.display());
     }
     Ok(())
+}
+
+fn recovery_metadata(root: &Path, storage: &str, key: &str) -> Result<(PathBuf, MountMetadata)> {
+    if !storage.strip_prefix('-').is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
+        bail!("missing or invalid FUSE storage identifier");
+    }
+    let state = root.join(storage);
+    let journal = state.join("journal.bin");
+    if !state.symlink_metadata()?.is_dir()
+        || !journal.symlink_metadata()?.is_file()
+        || !state.join("epochs").symlink_metadata()?.is_dir()
+    {
+        bail!("invalid FUSE state directory or journal");
+    }
+    let meta = read_metadata(&state)?;
+    if meta.key != key {
+        bail!("mount metadata belongs to a different line");
+    }
+    // LineVfs::open would initialize an empty or corrupt journal.
+    if !layr_vfs_core::MetadataJournal::has_records(&journal)? {
+        bail!("no valid records in the FUSE journal");
+    }
+    Ok((state, meta))
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recovery { Startup, Unknown, Unmounted, Historical, RestartRisk }
+
+/// The errors in host.json are a startup snapshot. Inspect only those lines,
+/// without opening a writable Repo or replaying a mounted line's journal.
+pub fn status<'a>(home: &Path, st: &'a HostStateFile, mounted: &[String], complete: bool) -> BTreeMap<&'a str, Recovery> {
+    use rusqlite::OptionalExtension;
+    use Recovery::*;
+
+    let mut projects = BTreeMap::new();
+    let mut classify = |key: &'a str| {
+        let Some((project, name)) = key.split_once('/') else { return Startup };
+        let live = mounted.iter().any(|k| k == key);
+        if (!live && !complete) || Repo::validate_open_project_name(project).is_err() { return Unknown; }
+        let dir = home.join("projects").join(project);
+        let db = projects.entry(project).or_insert_with(|| {
+            // A read-only WAL connection could otherwise create the missing shared-memory file.
+            if dir.join("meta.sqlite-wal").exists() && !dir.join("meta.sqlite-shm").exists() { return None; }
+            layr_core::ProjectDb::open_probe(&dir.join("meta.sqlite"))
+        });
+        let Some(db) = db else { return Unknown };
+        let row = db.query_row(
+            "SELECT storage_id FROM lines WHERE name=?1 AND mount_kind='fuse' AND is_attached=0",
+            [name], |r| r.get::<_, Option<String>>(0),
+        ).optional();
+        match row {
+            Err(_) => Unknown,
+            Ok(None) => Historical,
+            Ok(Some(_)) if !live => Unmounted,
+            Ok(Some(id)) => {
+                let root = dir.join("vfs-state");
+                if root.symlink_metadata().is_ok_and(|m| m.is_dir())
+                    && recovery_metadata(&root, &id.unwrap_or_default(), key).is_ok() { Historical } else { RestartRisk }
+            }
+        }
+    };
+    st.recovery_errors.keys().map(|k| (k.as_str(), classify(k))).collect()
 }
 
 fn recover_line(host: &VfsHostState, repo: &Repo, name: &str) -> Result<()> {
@@ -118,32 +184,13 @@ fn recover_line(host: &VfsHostState, repo: &Repo, name: &str) -> Result<()> {
         return Ok(());
     }
     let key = hub_key(&repo.project, name);
-    let storage = line.storage_key();
-    if !storage.strip_prefix('-').is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
-        bail!("missing or invalid FUSE storage identifier");
-    }
-    let state = repo.validated_project_subdir("vfs-state").context("invalid vfs-state directory")?.join(storage);
-    let journal = state.join("journal.bin");
-    if !state.symlink_metadata()?.is_dir()
-        || !journal.symlink_metadata()?.is_file()
-        || !state.join("epochs").symlink_metadata()?.is_dir()
-    {
-        bail!("invalid FUSE state directory or journal");
-    }
-    let meta = read_metadata(&state)?;
-    if meta.key != key {
-        bail!("mount metadata belongs to a different line");
-    }
+    let root = repo.validated_project_subdir("vfs-state").context("invalid vfs-state directory")?;
+    let (state, meta) = recovery_metadata(&root, line.storage_key(), &key)?;
     let point = repo.validated_project_subdir("lines").context("invalid lines directory")?.join(name);
     #[cfg(target_os = "linux")]
     check_mount(&point, &key)?;
     if empty_mount_inode(&point)? != meta.mount_inode {
         bail!("mount directory has been replaced: {}", point.display());
-    }
-    // LineVfs::open would initialize an empty or corrupt journal. Recovery
-    // must leave it untouched instead of silently abandoning previous edits.
-    if layr_vfs_core::MetadataJournal::read_ops(&journal)?.is_empty() {
-        bail!("no valid records in the FUSE journal");
     }
     let request = MountLineRequest {
         project: repo.project.clone(),

@@ -1248,8 +1248,8 @@ fn normalize_legacy_argv(argv: Vec<String>) -> Vec<String> {
 }
 
 fn run_cli(cli: Cli) -> Result<i32> {
-    let ctx = if let Some(dir) = cli.cwd {
-        let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd = if let Some(dir) = cli.cwd {
         let abs = if dir.is_absolute() { dir } else { base.join(dir) };
         let canon = std::fs::canonicalize(&abs)
             .map_err(|e| anyhow::anyhow!("cannot change directory (-C) to '{}': {e}", abs.display()))?;
@@ -1258,10 +1258,13 @@ fn run_cli(cli: Cli) -> Result<i32> {
         }
         std::env::set_current_dir(&canon)
             .map_err(|e| anyhow::anyhow!("cannot enter directory (-C) '{}': {e}", canon.display()))?;
-        CliCtx::resolve_at(cli.home, cli.project, cli.line, cli.json, canon)?
-    } else {
-        CliCtx::resolve(cli.home, cli.project, cli.line, cli.json)?
+        canon
+    } else { base };
+    let resolve = match cli.cmd {
+        Cmd::Daemon { sub: DaemonCmd::Status { .. } } | Cmd::Host { sub: HostCmd::Status } => CliCtx::explicit,
+        _ => CliCtx::resolve_at,
     };
+    let ctx = resolve(cli.home, cli.project, cli.line, cli.json, cwd)?;
     match cli.cmd {
         // =====================================================================
         // Primary v2.3 Surface

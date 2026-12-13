@@ -613,22 +613,22 @@ mod tests {
         let bare_url = bare.to_str().unwrap();
         let (r1, r2) = std::thread::scope(|s| {
             let h1 = s.spawn(|| {
-                git::git_push_public_with_lease_impl(
+                git::push_ref(
                     &repo.pool,
                     bare_url,
                     &oid1,
                     "refs/heads/main",
-                    Some(&base_oid),
+                    git::PushMode::FastForward(Some(&base_oid)), None,
                     Some(&barrier),
                 )
             });
             let h2 = s.spawn(|| {
-                git::git_push_public_with_lease_impl(
+                git::push_ref(
                     &repo.pool,
                     bare_url,
                     &oid2,
                     "refs/heads/main",
-                    Some(&base_oid),
+                    git::PushMode::FastForward(Some(&base_oid)), None,
                     Some(&barrier),
                 )
             });
@@ -894,22 +894,22 @@ mod tests {
         let bare_url = bare.to_str().unwrap();
         let (p1, p2) = std::thread::scope(|s| {
             let h1 = s.spawn(|| {
-                git::git_push_public_with_lease_impl(
+                git::push_ref(
                     &repo.pool,
                     bare_url,
                     &feat_oid,
                     "refs/heads/main",
-                    Some(&base_oid),
+                    git::PushMode::FastForward(Some(&base_oid)), None,
                     Some(&barrier),
                 )
             });
             let h2 = s.spawn(|| {
-                git::git_push_public_with_lease_impl(
+                git::push_ref(
                     &repo.pool,
                     bare_url,
                     &feat_oid,
                     "refs/heads/main",
-                    Some(&base_oid),
+                    git::PushMode::FastForward(Some(&base_oid)), None,
                     Some(&barrier),
                 )
             });
@@ -2395,10 +2395,36 @@ url = "git://example.com/repo.git"
             "snap must refuse while staged --skip-worktree file exists");
 
         // (6) `write_flat_file` removes nested empty directories cleanly!
+        let mut test_line = r18.get_line(MAIN_LAYER).unwrap().unwrap();
+        test_line.path = r18_home.to_string_lossy().into_owned();
         let empty_nested = r18_home.join("nested-empty-test");
         fs::create_dir_all(empty_nested.join("sub1/sub2")).unwrap();
-        Repo::write_flat_file(&empty_nested, &FlatFile { bytes: b"ok\n".to_vec(), mode: 0o644, mtime: 0, symlink: false }).unwrap();
+        Repo::write_flat_file(&test_line, "nested-empty-test", &FlatFile { bytes: b"ok\n".to_vec(), mode: 0o644, mtime: 0, symlink: false }).unwrap();
         assert_eq!(fs::read_to_string(&empty_nested).unwrap(), "ok\n");
+
+        // A missing Git directory uses the reserved staging area. Never follow
+        // a replaced staging directory or put temporary files in the tree.
+        let staging = r18_home.join(".layr-cache");
+        assert!(!staging.exists());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&r18_main, &staging).unwrap();
+            assert!(Repo::write_flat_file(&test_line, "nested-empty-test", &FlatFile {
+                bytes: b"bad".to_vec(), mode: 0o644, mtime: 0, symlink: false,
+            }).is_err());
+            fs::remove_file(staging).unwrap();
+        }
+
+        // A checkout replaces a complete leaf, even when the previous inode is shared.
+        let prior = r18_home.join("prior");
+        fs::create_dir_all(r18_home.join(".git")).unwrap();
+        fs::hard_link(&empty_nested, &prior).unwrap();
+        Repo::write_flat_file(&test_line, "nested-empty-test", &FlatFile { bytes: b"next".to_vec(), mode: 0o755, mtime: 0, symlink: false }).unwrap();
+        assert_eq!(fs::read(&prior).unwrap(), b"ok\n");
+        assert_eq!(fs::read(&empty_nested).unwrap(), b"next");
+        assert_eq!(FlatFile::mode(&prior.metadata().unwrap()), 0o644);
+        #[cfg(unix)]
+        assert_eq!(FlatFile::mode(&empty_nested.metadata().unwrap()), 0o755);
 
         // Round 23 regressions:
         // (1) `Repo::open` refuses a project while `CloneProjectGuard` is active (even after `init_reserved`)!

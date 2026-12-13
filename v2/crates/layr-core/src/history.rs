@@ -253,7 +253,8 @@ impl Repo {
         self.db.read(|conn| {
             let mut refs = conn.prepare("SELECT target_oid FROM refs WHERE layer=?1 AND name=?2")?;
             for candidate in [rev.to_owned(), format!("refs/heads/{rev}"), format!("refs/tags/{rev}"),
-                              format!("refs/keep/{rev}"), format!("refs/layers/{layer}/heads/{rev}")] {
+                              format!("refs/keep/{rev}"), format!("refs/layers/{layer}/heads/{rev}"),
+                              format!("refs/remotes/{rev}")] {
                 if let Some(oid) = refs.query_row([layer, &candidate], |r| r.get(0)).optional()? {
                     return Ok(Some(oid));
                 }

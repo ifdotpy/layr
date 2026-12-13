@@ -936,13 +936,14 @@ impl Repo {
         let router = self.list_layers().ok().and_then(|ls| LayerRouter::from_layers(&ls).ok());
         // Pre-flight collision & symlink-ancestor checks (covers both deletions and writes)
         self.check_main_entries_transition_safe(line, old_oid, new_oid)?;
-        self.apply_git_entries(root, &old_entries, &new_entries, router)
+        self.apply_git_entries(line, &old_entries, &new_entries, router)
     }
 
     pub(crate) fn apply_git_entries(
-        &self, root: &Path, old_entries: &BTreeMap<String, GitTreeLeaf>,
+        &self, line: &LineRecord, old_entries: &BTreeMap<String, GitTreeLeaf>,
         new_entries: &BTreeMap<String, GitTreeLeaf>, router: Option<LayerRouter>,
     ) -> Result<()> {
+        let root = Path::new(&line.path);
         // Phase 1: remove deleted paths (and regular files/symlinks replaced by a gitlink)
         for (rel, of) in old_entries {
             if new_entries.get(rel).is_some_and(|nf| of.is_gitlink() || !nf.is_gitlink())
@@ -966,7 +967,7 @@ impl Repo {
             Self::validate_workspace_rel_path(root, rel)?;
             if nf.is_gitlink() { fs::create_dir_all(root.join(rel))?; continue; }
             let flat = self.leaf_to_flat_file(nf)?;
-            Self::write_flat_file(&root.join(rel), &flat)?;
+            Self::write_flat_file(line, rel, &flat)?;
         }
         Ok(())
     }

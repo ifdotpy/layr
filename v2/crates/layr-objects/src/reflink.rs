@@ -110,7 +110,14 @@ fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool) -> Result<(
         }
     }
 
-    CopyPlan::default().copy(src, dst)
+    create_tree(dst, || CopyPlan::default().copy(src, dst))
+}
+
+fn create_tree<T>(dst: &Path, fill: impl FnOnce() -> Result<T>) -> Result<T> {
+    fs::create_dir(dst)?;
+    let result = fill();
+    if result.is_err() { let _ = fs::remove_dir_all(dst); }
+    result
 }
 
 /// A fork must substitute managed targets during the walk, before any child
@@ -121,6 +128,11 @@ pub fn reflink_workspace(src: &Path, dst: &Path, caches: &Path, workspace: Optio
 
 /// Return the source links replaced by isolated cache copies, relative to the workspace root.
 pub fn reflink_workspace_with_links(src: &Path, dst: &Path, caches: &Path, workspace: Option<(&Path, &Path)>) -> Result<Vec<(PathBuf, PathBuf)>> {
+    create_tree(dst, || populate_workspace(src, dst, caches, workspace))
+}
+
+/// Fill an empty directory already reserved by the caller.
+pub fn populate_workspace(src: &Path, dst: &Path, caches: &Path, workspace: Option<(&Path, &Path)>) -> Result<Vec<(PathBuf, PathBuf)>> {
     let src = std::path::absolute(src)?;
     let dst = std::path::absolute(dst)?;
     let caches = std::path::absolute(caches)?;
@@ -163,16 +175,10 @@ impl CopyRoot {
 
 impl CopyPlan {
     fn copy(&mut self, src: &Path, dst: &Path) -> Result<()> {
-        fs::create_dir(dst)?; // Only clean up a destination we actually claimed.
-        let result = self.collect(src, dst).and_then(|_| {
-            self.files.par_iter().try_for_each(|(sp, dp)| reflink_file(sp, dp))
-        });
-        if result.is_err() {
-            let _ = fs::remove_dir_all(dst);
-        } else {
-            for (dir, mode) in &self.dirs { let _ = fs::set_permissions(dir, mode.clone()); }
-        }
-        result
+        self.collect(src, dst)?;
+        self.files.par_iter().try_for_each(|(sp, dp)| reflink_file(sp, dp))?;
+        for (dir, mode) in &self.dirs { let _ = fs::set_permissions(dir, mode.clone()); }
+        Ok(())
     }
 
     fn collect(&mut self, src: &Path, dst: &Path) -> Result<()> {

@@ -192,6 +192,19 @@ impl MetadataJournal {
         ))
     }
 
+    /// Recovery needs at least one valid record. Inspect only the first frame,
+    /// without replaying or repairing the live journal.
+    pub fn has_records(path: &Path) -> VfsResult<bool> {
+        let mut file = File::open(path)?;
+        let mut header = [0; 16];
+        file.read_exact(&mut header)?;
+        if &header[..8] != JOURNAL_MAGIC { return Ok(false); }
+        let mut frame = header[8..].to_vec();
+        let len = u32::from_le_bytes(frame[..4].try_into().unwrap());
+        file.take(u64::from(len)).read_to_end(&mut frame)?;
+        Ok(!decode_frames(&frame).0.is_empty())
+    }
+
     /// Read and decode all CRC-valid frames from an existing `journal.bin` WITHOUT modifying or
     /// truncating the file (fail-closed on I/O errors or corrupt headers).
     pub fn read_ops(path: &Path) -> VfsResult<Vec<JournalOp>> {
@@ -654,6 +667,10 @@ mod tests {
             f.write_all(&[0xFF, 0x00, 0x11, 0x22, 0x33]).unwrap();
         }
 
+        assert!(MetadataJournal::has_records(&path).unwrap());
+        let bad = dir.join("bad.bin");
+        fs::write(&bad, [JOURNAL_MAGIC.as_slice(), &[0u8; 8]].concat()).unwrap();
+        assert!(!MetadataJournal::has_records(&bad).unwrap());
         assert_eq!(MetadataJournal::read_ops(&path).unwrap(), ops);
         assert!(MetadataJournal::read_complete_ops(&path).is_err());
         let (mut j, replayed) = MetadataJournal::open_and_replay(&path).unwrap();

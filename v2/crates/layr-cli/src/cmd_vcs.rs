@@ -1779,14 +1779,17 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
 ) -> Result<CreatedLine> {
     let _locks = repo.lock_line_creation(&name, source)?;
     let sid = Repo::new_line_storage_id();
+    let mut owned = OwnedDirsGuard::new();
     let mount = match &volume {
         Some(root) => root.join("lines").join(&name),
-        None => ensure_project_subdir_safe(repo, "lines")?.join(&name),
+        None => {
+            let dir = repo.create_line_dir(&name)?;
+            owned.0.push(dir.clone());
+            dir
+        }
     };
     let state = ensure_project_subdir_safe(repo, "vfs-state")?.join(&sid);
     let git = ensure_project_subdir_safe(repo, "git")?.join(format!("{sid}.git"));
-    let mut owned = OwnedDirsGuard::new();
-    if volume.is_none() { owned.create_fresh(&mount)?; }
     owned.create_fresh(&state)?;
     owned.create_fresh(&git)?;
     let line = layr_core::LineRecord {

@@ -7,6 +7,8 @@ use rusqlite::{Connection, Transaction};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Debug)]
 pub struct ProjectDb {
     path: PathBuf,
@@ -256,6 +258,25 @@ impl ProjectDb {
             Err(_) => return None,
         }
         drop(f);
+        let conn = Self::open_probe(path)?;
+        // Project discovery must tolerate the same WAL contention as open_existing.
+        conn.busy_timeout(BUSY_TIMEOUT).ok()?;
+        match conn.query_row(
+            "SELECT \
+             (SELECT COUNT(*) FROM pragma_table_info('layers') WHERE name IN ('name','visibility','wrapped_keys_json','paths_json')) \
+             + (SELECT COUNT(*) FROM pragma_table_info('lines') WHERE name IN ('name','path','layer_heads_json','change_id')) \
+             + (SELECT COUNT(*) FROM pragma_table_info('commits') WHERE name IN ('oid','layer','tree_id','message_blob'))",
+            [],
+            |r| r.get::<_, i64>(0),
+        ) {
+            Ok(12) => Some(true),
+            Ok(_) => Some(false),
+            Err(_) => None,
+        }
+    }
+
+    /// Short read-only inspection of meta.sqlite. Never initialize or migrate a project.
+    pub fn open_probe(path: &Path) -> Option<Connection> {
         let wal_exists = path.with_file_name("meta.sqlite-wal").symlink_metadata().is_ok();
         let conn = if !wal_exists {
             // Open immutable when no `-wal` exists so probing an unrelated app WAL DB never creates `-wal`/`-shm`.
@@ -273,20 +294,9 @@ impl ProjectDb {
         };
         // Once the 16-byte SQLite header matched, ANY open/query error (including NotADatabase on
         // corrupted header bytes like byte 21, DatabaseCorrupt, Busy, or Locked) fails closed (`None`).
-        let Ok(conn) = conn else { return None; };
-        let _ = conn.busy_timeout(Duration::from_millis(50));
-        match conn.query_row(
-            "SELECT \
-             (SELECT COUNT(*) FROM pragma_table_info('layers') WHERE name IN ('name','visibility','wrapped_keys_json','paths_json')) \
-             + (SELECT COUNT(*) FROM pragma_table_info('lines') WHERE name IN ('name','path','layer_heads_json','change_id')) \
-             + (SELECT COUNT(*) FROM pragma_table_info('commits') WHERE name IN ('oid','layer','tree_id','message_blob'))",
-            [],
-            |r| r.get::<_, i64>(0),
-        ) {
-            Ok(12) => Some(true),
-            Ok(_) => Some(false),
-            Err(_) => None,
-        }
+        let conn = conn.ok()?;
+        conn.busy_timeout(Duration::from_millis(50)).ok()?;
+        Some(conn)
     }
 
     pub fn is_layr_project_db(path: &Path) -> bool {
@@ -300,7 +310,7 @@ impl ProjectDb {
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(&path, flags)
             .with_context(|| format!("open existing sqlite {}", path.display()))?;
-        conn.busy_timeout(Duration::from_millis(5000))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap_or(0);
         drop(conn);
         let db = Self { path };
@@ -317,7 +327,7 @@ impl ProjectDb {
     pub fn connect(&self) -> Result<Connection> {
         let conn = Connection::open(&self.path)
             .with_context(|| format!("open sqlite {}", self.path.display()))?;
-        conn.busy_timeout(Duration::from_millis(5000))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(conn)

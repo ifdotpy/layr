@@ -99,6 +99,24 @@ fn restart_verifies_ownership_and_reports_the_running_version() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn land_respects_exact_write_policy() -> Result<()> {
+    if !std::path::Path::new("/dev/fuse").exists() { return Ok(()); }
+    let mut host = Host::new()?;
+    let lines = layr_core::Repo::init(&host.home, "demo")?.project_dir.join("lines");
+    fs::write(lines.join("main/saved"), "lower")?;
+    host.ok(&["snap", "-m", "initial"])?;
+    host.start()?;
+    host.ok(&["fork", "edit", "--allow-write", "saved"])?;
+    fs::write(lines.join("main/saved"), "updated")?;
+    host.ok(&["snap", "-m", "update"])?;
+    host.ok(&["land", "main", "--target", "edit"])?;
+    assert_eq!(fs::read(lines.join("edit/saved"))?, b"updated");
+    assert!(fs::write(lines.join("edit/other"), "denied").is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn recover_registered_fuse_lines_after_stop_and_crash() -> Result<()> {
     if !std::path::Path::new("/dev/fuse").exists() {
         return Ok(());
@@ -148,6 +166,10 @@ fn recover_registered_fuse_lines_after_stop_and_crash() -> Result<()> {
         assert_eq!(fs::read_link(edit.join("target"))?, link);
         assert_eq!(fs::read_link(fork.join(".git"))?, git);
         if crash {
+            // Prime the kernel readdir cache before disconnecting FUSE.
+            for path in [&edit, &fork] {
+                fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
+            }
             host.child.as_mut().unwrap().kill()?;
             host.child.take().unwrap().wait()?;
         } else {
@@ -160,6 +182,7 @@ fn recover_registered_fuse_lines_after_stop_and_crash() -> Result<()> {
     let status = host.start()?;
     assert_eq!(status["live"]["mounted_lines"], serde_json::json!(["demo/copy"]), "{status}");
     assert!(status["state"]["recovery_errors"]["demo/locked"].as_str().unwrap().contains("write policy"));
+    assert_eq!(status["recovery"]["demo/locked"], "unmounted");
     assert_eq!(fs::read_to_string(edit.join("unrelated"))?, "keep");
     host.stop()?;
 
@@ -207,6 +230,37 @@ fn live_restart_keeps_open_files_and_routes_new_mounts_to_the_successor() -> Res
     let status = host.ok(&["daemon", "status"])?;
     assert_eq!(status["draining"]["mounted_lines"], serde_json::json!(["demo/old"]));
     assert_eq!(status["live"]["mounted_lines"], serde_json::json!(["demo/copied", "demo/fresh", "demo/old"]));
+    // Startup errors outlive a remount. The old line belongs to the draining host.
+    let path = host.home.join("host.json");
+    let original = fs::read(&path)?;
+    let mut state = status["state"].clone();
+    state["recovery_errors"] = serde_json::json!({
+        "demo/old": "past", "demo/fresh": "old error", "demo/removed": "deleted",
+        "projects": "global", "peer": "peer", "demo": "project",
+    });
+    let meta = repo.project_dir.join("vfs-state").join(repo.get_line("fresh")?.unwrap().storage_key()).join("mount.json");
+    let policy = fs::read(&meta)?;
+    fs::remove_file(&meta)?;
+    let bytes = serde_json::to_vec(&state)?;
+    fs::write(&path, &bytes)?;
+    let now = host.ok(&["daemon", "status"])?;
+    assert_eq!(now["state"], state);
+    assert_eq!(now["recovery"], serde_json::json!({
+        "demo/old": "historical", "demo/fresh": "restart_risk", "demo/removed": "historical",
+        "projects": "startup", "peer": "startup", "demo": "startup",
+    }));
+    assert_eq!(fs::read(&path)?, bytes);
+    fs::write(&meta, policy)?;
+    let id = repo.get_line("fresh")?.unwrap().storage_id;
+    repo.db.write(|tx| { tx.execute("UPDATE lines SET storage_id=NULL WHERE name='fresh'", [])?; Ok(()) })?;
+    assert_eq!(host.ok(&["daemon", "status"])?["recovery"]["demo/fresh"], "restart_risk");
+    repo.db.write(|tx| { tx.execute("UPDATE lines SET storage_id=?1 WHERE name='fresh'", [id])?; Ok(()) })?;
+    state["pid"] = serde_json::json!(0);
+    fs::write(&path, serde_json::to_vec(&state)?)?;
+    let partial = host.ok(&["daemon", "status"])?;
+    assert_eq!(partial["recovery"]["demo/old"], "historical");
+    assert_eq!(partial["recovery"]["demo/fresh"], "unknown");
+    fs::write(&path, original)?;
     drop(held);
     host.ok(&["--line", "old", "snap", "-m", "commit on predecessor"])?;
     host.ok(&["close", "old"])?;

@@ -36,56 +36,27 @@ impl CliCtx {
         json: bool,
         cwd: PathBuf,
     ) -> Result<Self> {
-        let raw_home = home_flag.unwrap_or_else(layr_home);
-        let home = Repo::abs_path_at(&cwd, &raw_home)?;
-
-        // Keep explicit flags/env separate from cwd-inferred selections so long-lived servers
-        // (e.g. `layr mcp serve`) can resolve per-request `cwd` overrides accurately.
-        let explicit_project = project_flag.or_else(|| env::var("LAYR_PROJECT").ok());
-        let explicit_line = line_flag.or_else(|| env::var("LAYR_LINE").ok());
-
-        let mut project = explicit_project.clone();
-        let mut line = explicit_line.clone();
-
-        // Auto-detect `<home>/projects/<project>/lines/<line>` (or registered line path) from cwd
-        if project.is_none() || line.is_none() {
-            if let Some((det_p, det_l)) = detect_from_cwd(&home, &cwd) {
-                match (&project, &det_p) {
-                    (None, _) => {
-                        project = Some(det_p);
-                        if line.is_none() {
-                            line = det_l;
-                        }
-                    }
-                    (Some(cur_p), dp) if cur_p == dp => {
-                        if line.is_none() {
-                            line = det_l;
-                        }
-                    }
-                    _ => {}
-                }
-            }
+        let mut ctx = Self::explicit(home_flag, project_flag, line_flag, json, cwd)?;
+        if (ctx.project.is_none() || ctx.line.is_none())
+            && let Some((project, line)) = detect_from_cwd(&ctx.home, &ctx.cwd)
+            && ctx.project.as_ref().is_none_or(|p| *p == project)
+        {
+            ctx.project = Some(project);
+            ctx.line = ctx.line.or(line);
         }
-
-        // Also check `.layr-project` marker walking up from cwd
-        if project.is_none() {
-            if let Some((det_p, det_l)) = detect_from_marker(&cwd) {
-                project = Some(det_p);
-                if line.is_none() {
-                    line = det_l;
-                }
-            }
+        if ctx.project.is_none() && let Some((project, line)) = detect_from_marker(&ctx.cwd) {
+            ctx.project = Some(project);
+            ctx.line = ctx.line.or(line);
         }
+        Ok(ctx)
+    }
 
-        Ok(Self {
-            home,
-            project,
-            line,
-            explicit_project,
-            explicit_line,
-            json,
-            cwd,
-        })
+    /// Home-wide diagnostics must not discover or open workspaces.
+    pub fn explicit(home: Option<PathBuf>, project: Option<String>, line: Option<String>, json: bool, cwd: PathBuf) -> Result<Self> {
+        let home = Repo::abs_path_at(&cwd, &home.unwrap_or_else(layr_home))?;
+        let project = project.or_else(|| env::var("LAYR_PROJECT").ok());
+        let line = line.or_else(|| env::var("LAYR_LINE").ok());
+        Ok(Self { home, explicit_project: project.clone(), explicit_line: line.clone(), project, line, json, cwd })
     }
 
     /// Resolve a request-scoped context for an optional `cwd` override (used by `layr mcp serve`).

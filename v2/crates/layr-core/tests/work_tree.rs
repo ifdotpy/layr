@@ -125,9 +125,92 @@ fn live_fork_checks_both_sides_before_publication() -> anyhow::Result<()> {
         assert!(repo.get_line(name)?.is_none() && !root.with_file_name(name).exists());
         assert!(repo.get_ref("main", &format!("refs/heads/{name}"))?.is_none());
     }
+    let replaced = root.with_file_name("replaced");
+    let result = repo.create_native_line("replaced", None, None, true, Some(&src), |_| -> anyhow::Result<()> {
+        fs::rename(&replaced, root.with_file_name("original"))?;
+        fs::create_dir(&replaced)?;
+        fs::write(replaced.join("draft"), "keep")?;
+        anyhow::bail!("stop before publication")
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read(replaced.join("draft"))?, b"keep");
     let copy = repo.line_fork("main", "copy")?;
     assert_eq!(fs::read(Path::new(&copy.path).join("local"))?, b"unsaved");
     assert!(!repo.pool.has_git(&git_hash(GitObjKind::Blob, b"unsaved")));
+    fs::remove_dir_all(home)?;
+    Ok(())
+}
+
+#[test]
+fn retry_preserves_interrupted_copies_and_refuses_replaced_roots() -> anyhow::Result<()> {
+    let home = std::env::temp_dir().join(format!("claim-{}", uuid::Uuid::now_v7()));
+    let repo = Repo::init(&home, "demo")?;
+    let lines = repo.project_dir.join("lines");
+    let dst = lines.join("copy");
+    let interrupt = || -> anyhow::Result<()> {
+        let _lock = repo.lock_line_creation("copy", None)?;
+        repo.create_line_dir("copy")?;
+        fs::write(dst.join("draft"), "keep")?;
+        // Simulate interruption before DB registration.
+        Ok(())
+    };
+    interrupt()?;
+    fs::rename(&dst, lines.join("moved"))?;
+    fs::create_dir(&dst)?;
+    fs::write(dst.join("other"), "external")?;
+    assert!(repo.line_fork("main", "copy").is_err());
+    assert_eq!(fs::read(dst.join("other"))?, b"external");
+    fs::remove_dir_all(&dst)?;
+    fs::rename(lines.join("moved"), &dst)?; // The failed retry must retain the proof.
+    if dst.metadata()?.created().is_ok() {
+        repo.line_fork("main", "copy")?;
+        let saved = fs::read_dir(&repo.project_dir)?.flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("interrupted-")).unwrap();
+        assert_eq!(fs::read(saved.path().join("draft"))?, b"keep");
+        assert!(!dst.join("draft").exists());
+    } else {
+        assert!(repo.line_fork("main", "copy").is_err());
+    }
+    fs::remove_dir_all(home)?;
+    Ok(())
+}
+
+#[test]
+fn discovery_waits_for_a_busy_project() -> anyhow::Result<()> {
+    let home = std::env::temp_dir().join(format!("busy-{}", uuid::Uuid::now_v7()));
+    let repo = Repo::init(&home, "demo")?;
+    let conn = repo.db.connect()?;
+    conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")?;
+    let path = repo.project_dir.join("lines/main");
+    let probe = std::thread::spawn({
+        let home = home.clone();
+        move || Repo::discover(home, &path)
+    });
+    std::thread::sleep(Duration::from_millis(250));
+    drop(conn);
+    assert_eq!(probe.join().unwrap()?.1, "main");
+    fs::remove_dir_all(home)?;
+    Ok(())
+}
+
+#[test]
+fn empty_attach_and_parallel_restore_leave_no_staging_directories() -> anyhow::Result<()> {
+    let home = std::env::temp_dir().join(format!("attach-{}", uuid::Uuid::now_v7()));
+    let dst = home.with_extension("attached");
+    let repo = Repo::init(&home, "demo")?;
+    fs::create_dir(&dst)?;
+    let dep = repo.project_dir.join("lines/main/dep");
+    fs::create_dir(&dep)?;
+    for i in 0..64 { fs::write(dep.join(format!("file{i}")), "input")?; }
+    repo.commit("main", CommitOptions { message: "baseline".into(), ..Default::default() })?;
+    let copy = repo.line_new("copy", None, Some(&dst))?;
+    assert_eq!(fs::read_dir(dst.join("dep"))?.count(), 64);
+    // Undo and import can populate an existing line before its Git mirror exists.
+    fs::remove_dir_all(&dst)?;
+    repo.materialize_line_layers(&copy)?;
+    assert_eq!(fs::read_dir(dst.join("dep"))?.count(), 64);
+    assert_eq!(fs::read(dst.join("dep/file0"))?, b"input");
+    fs::remove_dir_all(dst)?;
     fs::remove_dir_all(home)?;
     Ok(())
 }

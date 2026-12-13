@@ -14,7 +14,7 @@ use crate::s3_sigv4::SigV4S3Client;
 use anyhow::{anyhow, bail, Context, Result};
 use layr_cache::PlatformKey;
 use layr_core::{
-    git::{git_push_public, git_push_public_with_lease_outcome, GitPushOutcome},
+    git::{git_push_public, push_tracked, GitPushOutcome, PushMode},
     CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo, SyncMode,
 };
 use layr_objects::{
@@ -631,7 +631,10 @@ pub fn sync_push_with_options(
                 if (r.name != "refs/heads/main" && !r.name.starts_with("refs/tags/")) || layr_core::git::validate_strict_git_ref_name(&r.name).is_err() { continue; }
                 let oid = GitOid::from_hex(&r.target_oid)?;
                 if r.name == "refs/heads/main" {
-                    let outcome = git_push_public_with_lease_outcome(&repo.pool, url, &oid, &r.name, expected_git_oid.as_ref())?;
+                    let outcome = repo.sync_git_branch(remote_name, "main", |lock| {
+                        let mode = PushMode::FastForward(expected_git_oid.as_ref());
+                        Ok((oid, push_tracked(&repo.pool, url, &oid, &r.name, mode, lock)?))
+                    })?;
                     pushed_main = true;
                     synced_commits = match outcome { GitPushOutcome::UpToDate => 0, GitPushOutcome::Updated { pushed_commits } => pushed_commits };
                 } else {

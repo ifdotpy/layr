@@ -2302,3 +2302,185 @@ fn work_run_validates_build_against_the_frozen_inputs() {
     assert!(!changed.status.success() && String::from_utf8_lossy(&changed.stderr).contains("layr.toml"));
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> anyhow::Result<()> {
+    let root = tmp_dir("tracking");
+    let home = root.join("home");
+    let repo = layr_core::Repo::init(&home, "app")?;
+    let main = repo.project_dir.join("lines/main");
+    let side = repo.project_dir.join("lines/side");
+    let bare = home.join("origin.git");
+    let git = |dir: &Path, args: &[&str]| {
+        assert_ok(&Command::new("git").current_dir(dir).args(args).output().unwrap(), args[0]).trim().to_owned()
+    };
+    let cli = |args: &[&str]| assert_ok(&run_layr(&home, Some(&main), args), args[0]).trim().to_owned();
+    git(&home, &["init", "--bare", bare.to_str().unwrap()]);
+    cli(&["trust", "remote", "add", "origin", bare.to_str().unwrap()]);
+    fs::write(main.join("file"), "first")?;
+    cli(&["snap", "-m", "initial"]);
+    let old = git(&main, &["rev-parse", "HEAD"]);
+    cli(&["fork", "side"]);
+    fs::write(side.join("file"), "staged")?;
+    git(&side, &["add", "file"]);
+    fs::write(side.join("file"), "unstaged")?;
+    let snapshot = || [".git/index", ".git/HEAD", ".git/config", "file"].map(|p| fs::read(side.join(p)).unwrap());
+    let saved = snapshot();
+    let check = |branch: &str, oid: &str| {
+        let name = format!("refs/remotes/origin/{branch}");
+        assert_eq!(git(&bare, &["rev-parse", &format!("refs/heads/{branch}")]), oid);
+        assert_eq!(cli(&["rev-parse", &name]), oid);
+        for dir in [&main, &side] {
+            assert_eq!(git(dir, &["rev-parse", &name]), oid);
+        }
+        assert_eq!(snapshot(), saved);
+        assert_eq!(git(&side, &["rev-parse", "HEAD"]), old);
+    };
+    cli(&["push", "origin"]);
+    check("main", &old);
+    git(&side, &["pack-refs", "--all"]);
+    fs::write(main.join("file"), "second")?;
+    cli(&["snap", "-m", "second"]);
+    let new = git(&main, &["rev-parse", "HEAD"]);
+    assert!(!run_layr(&home, Some(&main), &["push", "origin", "--expect", &new]).status.success());
+    check("main", &old);
+    #[cfg(unix)]
+    {
+        use std::{os::unix::fs::PermissionsExt, thread::sleep, time::Duration};
+        // Keep receive-pack busy after the CLI dies. A retry must queue behind Git.
+        let hook = bare.join("hooks/pre-receive");
+        fs::create_dir_all(hook.parent().unwrap())?;
+        fs::write(&hook, "#!/bin/sh\ntouch waiting\ni=0\nwhile test ! -f release && test $i -lt 200; do sleep .05; i=$((i+1)); done\n")?;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+        let mut push = Command::new(layr_bin()).current_dir(&main).arg("--home").arg(&home)
+            .args(["push", "origin"]).spawn()?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !bare.join("waiting").exists() {
+            assert!(std::time::Instant::now() < deadline && push.try_wait()?.is_none());
+            sleep(Duration::from_millis(10));
+        }
+        push.kill()?;
+        push.wait()?;
+        let id = layr_objects::ObjectId::hash_bytes(b"refs/remotes/origin/main").to_hex();
+        let lock = fs::File::open(repo.project_dir.join(format!("locks/tracking-{id}")))?;
+        let result = lock.try_lock();
+        fs::write(bare.join("release"), "")?;
+        fs::remove_file(hook)?;
+        assert!(matches!(result, Err(std::fs::TryLockError::WouldBlock)));
+    }
+    cli(&["push", "origin"]);
+    check("main", &new);
+    let name = "refs/remotes/origin/main";
+    assert_eq!(cli(&["log", "origin/main"]), cli(&["log", name]));
+    assert_eq!(cli(&["rev-parse", "origin/main~1"]), old);
+    assert_eq!(cli(&["diff", "origin/main~1..@"]), cli(&["diff", &format!("{name}~1..@")]));
+    let seq = repo.op_log(1)?[0].seq;
+    for op in ["fetch", "pull", "push"] {
+        git(&side, &["update-ref", name, &old]);
+        git(&main, &["update-ref", "-d", name]);
+        cli(&[op, "origin"]);
+        check("main", &new);
+        assert_eq!(repo.op_log(1)?[0].seq, seq);
+    }
+    cli(&["push", "origin", "--branch", "topic/nested"]);
+    check("topic/nested", &new);
+    assert_ok(&run_layr(&home, Some(&side), &["push", "origin", "--branch", "topic/nested", "--force"]), "force");
+    check("topic/nested", &old);
+    check("main", &new);
+    // A peer clone initializes HEAD before importing refs. A refresh must seed
+    // missing tracking refs and repair stale ones, including after a home move.
+    git(&main, &["update-ref", "-d", name]);
+    repo.refresh_line_git("main")?;
+    check("main", &new);
+    let alt = side.join(".git/objects/info/alternates");
+    fs::write(&alt, format!("{}/old/objects/git\n", root.display()))?;
+    git(&main, &["update-ref", name, &old]);
+    repo.refresh_line_git("main")?;
+    cli(&["fetch", "origin"]);
+    assert_eq!(fs::read_to_string(&alt)?.lines().next().unwrap(), repo.pool.git_objects_dir().to_str().unwrap());
+    check("main", &new);
+    // Two transports can finish while a sibling is committing. Both must reach it.
+    let busy = repo.lock_line_workspace("side")?;
+    let push = |b| Command::new(layr_bin()).current_dir(&main).arg("--home").arg(&home)
+        .args(["push", "origin", "--branch", b]).spawn();
+    let mut a = push("a")?;
+    let mut b = push("b")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while ["a", "b"].iter().any(|b| !main.join(".git/refs/remotes/origin").join(b).is_file()) {
+        assert!(std::time::Instant::now() < deadline, "main mirror never updated");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    drop(busy);
+    assert!(a.wait()?.success() && b.wait()?.success());
+    check("a", &new);
+    check("b", &new);
+
+    #[cfg(unix)]
+    {
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&home, &alias)?;
+        git(&side, &["update-ref", name, &old]);
+        assert_ok(&run_layr(&alias, Some(&main), &["--project", "app", "fetch", "origin"]), "aliased home");
+        check("main", &new);
+    }
+    // A transport can finish between preparing a new workspace and publishing it.
+    let (created, _) = repo.create_native_line("during", None, None, true, None, |_| {
+        cli(&["push", "origin", "--branch", "during"]);
+        Ok(())
+    })?;
+    assert_eq!(git(Path::new(&created.path), &["rev-parse", "origin/during"]), new);
+    let native = git(&side, &["-c", "user.name=Local", "-c", "user.email=local@example.org",
+        "commit-tree", "HEAD^{tree}", "-m", "local only"]);
+    git(&side, &["update-ref", name, &native]);
+    cli(&["fetch", "origin"]);
+    repo.refresh_line_git("side")?;
+    assert_eq!(git(&side, &["rev-parse", name]), native);
+
+    // Offline Linux FUSE and macOS FSKit (attached) have a host Git directory but no mount.
+    let attached = root.join("attached");
+    let mut line = repo.line_new("external", Some(&old), Some(&attached))?;
+    assert_eq!(git(&attached, &["rev-parse", name]), new);
+    for (label, attached) in [("offline", false), ("volume", true)] {
+        line.name = label.into();
+        line.is_attached = attached;
+        line.path = root.join(label).to_string_lossy().into_owned();
+        line.mount_kind = "fuse".into();
+        line.storage_id = Some(layr_core::Repo::new_line_storage_id());
+        let dg = repo.line_git_dir(&line);
+        repo.sync_workspace_git(&dg, &dg, "main", Some(&old))?;
+        repo.register_fuse_line(&line)?;
+        git(&dg, &["update-ref", name, &old]);
+        cli(&["fetch", "origin"]);
+        assert_eq!(git(&dg, &["rev-parse", name]), new);
+        assert!(!Path::new(&line.path).exists());
+    }
+    cli(&["trust", "remote", "add", "team/upstream", bare.to_str().unwrap()]);
+    cli(&["push", "team/upstream"]);
+    cli(&["fetch", "team/upstream"]);
+    assert_eq!(cli(&["rev-parse", "team/upstream/main"]), new);
+    fs::rename(&attached, root.join("moved"))?;
+    git(&root, &["clone", "-b", "main", bare.to_str().unwrap(), "attached"]);
+    cli(&["push", "origin", "--branch", "probe"]);
+    let probe = "refs/remotes/origin/probe";
+    assert!(!attached.join(".git").join(probe).exists());
+    let dg = repo.line_git_dir(&line);
+    assert_eq!(git(&dg, &["rev-parse", probe]), new);
+    repo.undo()?;
+    assert!(!dg.join(probe).exists());
+    // A Git mirror may have a file/dir conflict until a stale ref is pruned.
+    // It must not prevent creation of the line or unrelated refs.
+    git(&bare, &["update-ref", "-d", "refs/heads/a"]);
+    cli(&["push", "origin", "--branch", "a/sub"]);
+    let after = repo.line_new("after", None, None)?;
+    assert_eq!(git(Path::new(&after.path), &["rev-parse", name]), new);
+    repo.set_ref("main", "refs/tags/origin/main", &old, false)?;
+    assert_eq!(cli(&["rev-parse", "origin/main"]), old);
+    repo.set_ref("main", "refs/heads/origin/main", &new, false)?;
+    assert_eq!(cli(&["rev-parse", "origin/main"]), new);
+    repo.set_ref("main", name, &old, true)?;
+    let blocked = run_layr(&home, Some(&main), &["fetch", "origin"]);
+    assert!(!blocked.status.success() && String::from_utf8_lossy(&blocked.stderr).contains("immutable"));
+    assert_eq!(cli(&["rev-parse", name]), old);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
