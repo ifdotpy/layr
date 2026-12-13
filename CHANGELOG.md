@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.9.3](https://github.com/ifdotpy/layr/compare/v2.9.2...v2.9.3) (2026-12-13)
+
+
+### Bug Fixes
+
+* **cache:** Isolate compiler daemon sockets by Layr version ([0bcf0ef](https://github.com/ifdotpy/layr/commit/0bcf0ef0ffebef74461fc8ef44300b0a9b761c03))
+* **v2:** Preserve FSKit work and resolve macOS cache inputs consistently ([7dea77a](https://github.com/ifdotpy/layr/commit/7dea77affdc71f7181cf92a886c390480ebe327e))
+
+
+### Performance
+
+* **cache:** Restore direct hits for Clang framework searches ([2f23e43](https://github.com/ifdotpy/layr/commit/2f23e432464188780daa7a01fde0b8ad7983f0df))
+
 ## [2.9.2](https://github.com/ifdotpy/layr/compare/v2.9.1...v2.9.2) (2026-12-13)
 
 
