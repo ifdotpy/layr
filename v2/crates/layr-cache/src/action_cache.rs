@@ -18,6 +18,7 @@
 //! - Passes through transparently on any preprocessor failure, empty/failed `--version`,
 //!   or non-deterministic `__DATE__`/`__TIME__`/`__TIMESTAMP__` macro usage.
 
+use crate::adapters::clang;
 use crate::cache_common::{
     is_native_executable_binary, lookup_action_oid, read_json_counters, run_passthrough,
     update_json_counters, upsert_action_row, write_json_counters, ResponseFiles,
@@ -100,6 +101,7 @@ struct DirectManifest {
     headers: Vec<(String, String)>,
     /// Other possible header paths that must not exist (prevents `#461` Case 3a).
     shadow_probes: Vec<String>,
+    framework_search: Option<Box<clang::Search>>,
     /// The caller's exact dependency output, including targets and -MP phony rules.
     depfile: Option<String>,
 }
@@ -134,6 +136,9 @@ impl Drop for TempFileGuard {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActionExecCtx {
     pub cwd: PathBuf,
+    // A daemon/client pair must agree on capturing the include environment,
+    // including development builds with the same package version.
+    #[serde(rename = "codegen_env_v2")]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub disable_direct: bool,
@@ -149,6 +154,11 @@ pub const CODEGEN_ENV_VARS: &[&str] = &[
     "SOURCE_DATE_EPOCH",
     "GCC_EXEC_PREFIX",
     "COMPILER_PATH",
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH",
+    "OBJC_INCLUDE_PATH",
+    "OBJCPLUS_INCLUDE_PATH",
 ];
 
 impl ActionExecCtx {
@@ -184,6 +194,8 @@ pub struct PreparedCompileMiss {
     pub output_file: PathBuf,
     pub canonical_args: Vec<String>,
     pub dep_paths: Option<Vec<String>>,
+    #[serde(default)]
+    framework_search: Option<Box<clang::Search>>,
     #[serde(default)]
     depfile: Option<String>,
 }
@@ -278,21 +290,21 @@ impl ActionCache {
         // resolve to the same executable and report identical versions.
         let version = format!("{compiler}\0{version}");
 
-        // Let Clang resolve framework headers. A depfile cannot tell us when a
-        // higher priority Foo.framework starts providing <Foo/Header.h>.
+        let frameworks = clang::frameworks(&parsed.canonical_args);
         let direct = !ctx.disable_direct && parsed.response_files.is_empty()
-            && !parsed.canonical_args.iter().any(|a| a.starts_with("-F") || a.starts_with("-iframework"));
+            && (!frameworks || clang::supported(&parsed.canonical_args));
         let source_hash = blake3::hash(&raw_source);
         let direct_key = compute_direct_key(&version, &parsed, &source_hash, ctx);
-        if direct {
-            if let Some(ActionExecOutcome::Hit { key, object_id }) =
-                try_direct_mode_hit(pool, db, &parsed, &direct_key, ctx, remote)?
-            {
-                return Ok(ActionLookupOutcome::Hit { key, object_id });
-            }
+        if direct && let Some(ActionExecOutcome::Hit { key, object_id }) =
+            try_direct_mode_hit(pool, db, &parsed, &direct_key, ctx, remote)?
+        {
+            return Ok(ActionLookupOutcome::Hit { key, object_id });
         }
 
-        let Some(pp) = run_preprocessor(compiler, &parsed, ctx) else {
+        // A depfile cannot list unsuccessful __has_include probes.
+        let eligible = direct && !has_include_probe(&raw_source, frameworks);
+        // Keep the preprocessed key identical for response files and plain argv.
+        let Some(pp) = run_preprocessor(compiler, &parsed, ctx, frameworks) else {
             let _ = bump_counter(db, CounterKind::Passthrough);
             return Ok(ActionLookupOutcome::Passthrough);
         };
@@ -300,8 +312,14 @@ impl ActionCache {
             let _ = bump_counter(db, CounterKind::Passthrough);
             return Ok(ActionLookupOutcome::Passthrough);
         };
-        // A depfile cannot list unsuccessful __has_include probes.
-        let deps = (direct && !has_include_probe(&raw_source)).then_some(pp.dependencies);
+        let framework_search = if eligible && frameworks {
+            clang::trace(
+                &ctx.cwd, &parsed.input_file, &pp.dependencies, &pp.stdout, &pp.stderr, ctx.env.get("SDKROOT").map(String::as_str),
+            ).map(Box::new)
+        } else {
+            None
+        };
+        let deps = (eligible && (!frameworks || framework_search.is_some())).then_some(pp.dependencies);
         let prepared = PreparedCompileMiss {
             response_files: parsed.response_files,
             action_key: key.clone(),
@@ -311,6 +329,7 @@ impl ActionCache {
             output_file: parsed.output_file,
             canonical_args: parsed.canonical_args,
             dep_paths: deps,
+            framework_search,
             depfile: parsed.dep_file.as_ref().map(|_| pp.depfile),
         };
         let restore = |obj_bytes: &[u8]| -> Result<()> {
@@ -508,6 +527,7 @@ struct ParsedCompile {
 
 struct PreprocessResult {
     stdout: Vec<u8>,
+    stderr: Vec<u8>,
     depfile: String,
     dependencies: Vec<String>,
 }
@@ -804,24 +824,29 @@ fn contains_time_macro(bytes: &[u8]) -> bool {
     s.contains("__DATE__") || s.contains("__TIME__") || s.contains("__TIMESTAMP__")
 }
 
-fn has_include_probe(bytes: &[u8]) -> bool {
-    std::str::from_utf8(bytes).map_or(true, |s| s.contains("__has_include"))
+fn has_include_probe(bytes: &[u8], frameworks: bool) -> bool {
+    std::str::from_utf8(bytes).map_or(true, |s| s.contains("__has_include") || (frameworks && clang::hidden_probe(s)))
 }
 
-fn run_preprocessor(compiler: &str, parsed: &ParsedCompile, ctx: &ActionExecCtx) -> Option<PreprocessResult> {
+fn run_preprocessor(
+    compiler: &str, parsed: &ParsedCompile, ctx: &ActionExecCtx, trace: bool,
+) -> Option<PreprocessResult> {
     // Preserve the caller's exact -MMD output, but always use the full list
     // (including system headers) to identify a compilation.
     let filtered = parsed.dep_flags.iter().any(|f| f == "-MMD");
-    let (stdout, depfile) = preprocess(compiler, parsed, ctx, if filtered { "-MMD" } else { "-MD" })?;
+    let mode = if filtered { "-MMD" } else { "-MD" };
+    let (out, depfile) = preprocess(compiler, parsed, ctx, mode, trace)?;
     let dependencies = if filtered {
-        parse_makefile_deps(&preprocess(compiler, parsed, ctx, "-M")?.1)
+        parse_makefile_deps(&preprocess(compiler, parsed, ctx, "-M", false)?.1)
     } else {
         parse_makefile_deps(&depfile)
     };
-    Some(PreprocessResult { stdout, depfile, dependencies })
+    Some(PreprocessResult { stdout: out.stdout, stderr: out.stderr, depfile, dependencies })
 }
 
-fn preprocess(compiler: &str, parsed: &ParsedCompile, ctx: &ActionExecCtx, mode: &str) -> Option<(Vec<u8>, String)> {
+fn preprocess(
+    compiler: &str, parsed: &ParsedCompile, ctx: &ActionExecCtx, mode: &str, trace: bool,
+) -> Option<(std::process::Output, String)> {
     let mut cmd = Command::new(compiler);
     cmd.current_dir(&ctx.cwd);
     for &var in CODEGEN_ENV_VARS {
@@ -832,6 +857,9 @@ fn preprocess(compiler: &str, parsed: &ParsedCompile, ctx: &ActionExecCtx, mode:
         }
     }
     cmd.arg("-E");
+    if trace {
+        cmd.args(clang::TRACE_FLAGS);
+    }
     cmd.args(&parsed.preprocess_args);
 
     let dest = resolve_under(&ctx.cwd, parsed.dep_file.as_ref().unwrap_or(&parsed.output_file));
@@ -858,7 +886,7 @@ fn preprocess(compiler: &str, parsed: &ParsedCompile, ctx: &ActionExecCtx, mode:
     if depfile.is_empty() {
         return None;
     }
-    Some((out.stdout, depfile))
+    Some((out, depfile))
 }
 
 fn compile_key(
@@ -929,7 +957,13 @@ fn compute_direct_key(
     ctx: &ActionExecCtx,
 ) -> String {
     // A manifest names absolute headers, even with remapped debug paths.
-    let mut hasher = compile_key(b"layr-cc-direct-v6\0", version, parsed, ctx, true);
+    // Older framework manifests lack the negative lookups. Keep unrelated hits warm.
+    let domain = if clang::frameworks(&parsed.canonical_args) {
+        b"layr-cc-direct-v7\0"
+    } else {
+        b"layr-cc-direct-v6\0"
+    };
+    let mut hasher = compile_key(domain, version, parsed, ctx, true);
     // Direct hits replay the exact depfile. Object reuse across other target names
     // remains possible through the preprocessed key.
     hasher.update(b"\0deps\0");
@@ -1029,7 +1063,14 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
     let Some(dep_paths) = &prepared.dep_paths else { return Ok(()) };
     let cwd = &prepared.cwd;
     let abs_input = resolve_under(cwd, &prepared.input_file);
-    let search_dirs = extract_include_search_dirs(&prepared.input_file, &prepared.canonical_args, cwd);
+    let search_dirs = if let Some(search) = &prepared.framework_search {
+        if !search.unchanged() {
+            return Ok(());
+        }
+        Vec::new()
+    } else {
+        extract_include_search_dirs(&prepared.input_file, &prepared.canonical_args, cwd)
+    };
 
     let mut headers = Vec::new();
     let mut shadow_set = std::collections::BTreeSet::new();
@@ -1040,7 +1081,7 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
             continue;
         }
         let bytes = fs::read(&abs)?;
-        if has_include_probe(&bytes) || contains_time_macro(&bytes) {
+        if has_include_probe(&bytes, prepared.framework_search.is_some()) || contains_time_macro(&bytes) {
             return Ok(());
         }
         let digest = blake3::hash(&bytes).to_hex().to_string();
@@ -1075,6 +1116,7 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
         action_key: prepared.action_key.clone(),
         headers,
         shadow_probes: shadow_set.into_iter().collect(),
+        framework_search: prepared.framework_search.clone(),
         depfile: prepared.depfile.clone(),
     };
     let bytes = serde_json::to_vec(&manifest)?;
@@ -1102,8 +1144,13 @@ fn try_direct_mode_hit(
     };
 
     // 1. A competing header may now take precedence (`#461` Case 3a).
+    if clang::frameworks(&parsed.canonical_args)
+        && !manifest.framework_search.as_deref().is_some_and(clang::Search::unchanged)
+    {
+        return Ok(None);
+    }
     for probe in &manifest.shadow_probes {
-        if Path::new(probe).exists() {
+        if !matches!(Path::new(probe).try_exists(), Ok(false)) {
             return Ok(None);
         }
     }

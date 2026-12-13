@@ -82,11 +82,16 @@ dependencies or run project hooks.
 
 `layr-cc` and `layr-rustc` accept simple UTF-8 response files (`@args.rsp`).
 C and C++ runs preprocess each response-file invocation before reusing an
-object. The same applies to Clang framework searches (`-F` and `-iframework`),
-so an earlier framework can supply a newly added header. Layr hashes the source and all included headers as well, since
-preprocessing can lose column positions used by the compiler. Layr caches
-only recognized C/C++ options that produce one object and an optional
-dependency file. Other modes such as split DWARF go to the compiler.
+object. For Clang framework searches (`-F`, `-iframework`, or an explicit
+Darwin SDK root), the cache adapter records the search paths and expanded
+includes during preprocessing. On a repeat build, it checks for newly
+available headers and framework bundles,
+changed symlink targets and edits to any dependency before restoring the
+object and its dependency file. Header maps, `__has_include`, token pasting
+and incomplete search traces still require preprocessing. Layr hashes the
+source and all included headers, since preprocessing can lose column
+positions used by the compiler. Layr caches only recognized C/C++ options
+that produce one object and an optional dependency file. Other modes such as split DWARF go to the compiler.
 Rust needs an explicit `--emit=dep-info` alongside the requested outputs. The compiler
 receives the original arguments. Nested files, C/C++ quoting or escapes,
 Rust shell syntax and more than 4 MiB of response text bypass caching.

@@ -5,6 +5,8 @@
 //! state, it returns `Err`, allowing `CacheManager` to degrade cleanly to a cold empty directory
 //! with a single diagnostic rather than corrupting a build.
 
+pub(crate) mod clang;
+
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};

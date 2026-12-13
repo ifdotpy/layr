@@ -1471,35 +1471,169 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
 
     #[cfg(unix)]
     #[test]
-    fn framework_header_precedence_is_resolved_by_clang_on_every_lookup() {
+    fn framework_direct_hits_revalidate_clang_search_order() {
+        use std::os::unix::fs::symlink;
         if !std::process::Command::new("clang").arg("--version").output().is_ok_and(|o| o.status.success()) {
             return;
         }
         let home = tmp_dir("framework");
         let repo = Repo::init(&home, "app").unwrap();
+        let log = home.join("clang.log");
+        let wrapper = home.join("clang");
+        fs::write(&wrapper, format!("#!/bin/sh\necho \"$*\" >> \"{}\"\nexec clang \"$@\"\n", log.display())).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
         let src = home.join("query.c");
         let obj = home.join("query.o");
         let dep = home.join("query.d");
-        write_file_all(&src, b"#include <Foo/Code.h>\nint query(void) { return CODE; }\n");
-        for flag in ["-F", "-iframework"] {
-            let first = home.join(format!("{flag}-first"));
-            let next = home.join(format!("{flag}-next"));
-            fs::create_dir(&first).unwrap();
-            let header = "Foo.framework/Headers/Code.h";
-            write_file_all(&next.join(header), b"#define CODE 1\n");
-            let args = vec!["clang".into(), "--target=arm64-apple-macos11".into(),
-                flag.into(), first.display().to_string(), flag.into(), next.display().to_string(),
-                "-MD".into(), "-MF".into(), dep.display().to_string(),
-                "-c".into(), src.display().to_string(), "-o".into(), obj.display().to_string()];
-            let compile = || ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args).unwrap();
-            assert!(matches!(compile(), ActionExecOutcome::Miss { exit_code: 0, .. }));
-            let old = fs::read(&obj).unwrap();
-            assert!(matches!(compile(), ActionExecOutcome::Hit { .. }));
-            write_file_all(&first.join(header), b"#define CODE 2\n");
-            assert!(matches!(compile(), ActionExecOutcome::Miss { exit_code: 0, .. }));
-            assert_ne!(old, fs::read(&obj).unwrap());
-            assert!(fs::read_to_string(&dep).unwrap().contains(&format!("{flag}-first/{header}")));
+        write_file_all(&src, b"#define HEADER <Foo/Code.h>\n#include HEADER\nint query(void) { return CODE; }\n");
+        let args = |flags: &[&str], mode: &str| {
+            let mut args = vec![wrapper.display().to_string(), "--target=arm64-apple-macos11".into()];
+            for flag in flags {
+                if flag.starts_with('-') {
+                    args.push(flag.to_string());
+                } else {
+                    args.push(home.join(flag).display().to_string());
+                }
+            }
+            args.extend([mode.into(), "-MF".into(), dep.display().to_string(),
+                "-c".into(), src.display().to_string(), "-o".into(), obj.display().to_string()]);
+            args
+        };
+        let build = |argv: &[String], direct: bool| {
+            let count = || ActionCache::stats(&repo.db).unwrap().direct_hits;
+            let before = count();
+            fs::write(&log, "").unwrap();
+            let _ = fs::remove_file(&obj);
+            let _ = fs::remove_file(&dep);
+            let result = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, argv).unwrap();
+            assert_eq!(result.exit_code(), 0, "{argv:?}");
+            let calls = fs::read_to_string(&log).unwrap();
+            assert_eq!(count() - before, u64::from(direct), "{argv:?} {calls}");
+            assert_eq!(calls.split_whitespace().any(|a| a == "-E" || a == "-c"), !direct, "{calls}");
+            (fs::read(&obj).unwrap(), fs::read_to_string(&dep).unwrap())
+        };
+        let check = |argv: &[String], expected: &str| {
+            let result = build(argv, false);
+            assert!(result.1.contains(expected), "{:?}", result.1);
+            assert_eq!(build(argv, true), result);
+            result.0
+        };
+
+        let header = "Foo.framework/Headers/Code.h";
+        for (i, flag) in ["-F", "-iframework", "-F", "-iframework"].iter().enumerate() {
+            let first = format!("first{i}");
+            let last = format!("last{i}");
+            let joined = |name: &str| format!("{flag}{}", home.join(name).display());
+            let argv = if i < 2 {
+                args(&[flag, &first, flag, &last], "-MD")
+            } else {
+                args(&[&joined(&first), &joined(&last)], "-MD")
+            };
+            write_file_all(&home.join(&last).join(header), b"#define CODE 1\n");
+            let old = check(&argv, &format!("{last}/{header}"));
+            // Even *empty* bundles bind the framework and block lower search roots.
+            fs::create_dir_all(home.join(&first).join("Foo.framework")).unwrap();
+            let ctx = ActionExecCtx::from_current_process();
+            let result = ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &argv, &ctx, None).unwrap();
+            assert!(matches!(result, ActionLookupOutcome::Passthrough));
+            write_file_all(&home.join(&first).join(header), b"#define CODE 2\n");
+            assert_ne!(old, check(&argv, &format!("{first}/{header}")));
         }
+
+        let sdk = home.join("sdk/System/Library/Frameworks/Foo.framework");
+        write_file_all(&sdk.join("PrivateHeaders/Code.h"), b"#define CODE 3\n");
+        let argv = args(&["-isysroot", "sdk", "-I", "inc", "-F", "overlay"], "-MD");
+        check(&argv, "PrivateHeaders/Code.h");
+        write_file_all(&sdk.join("Headers/Code.h"), b"#define CODE 4\n");
+        check(&argv, "Frameworks/Foo.framework/Headers/Code.h");
+        let implicit = args(&["-isysroot", "sdk", "-I", "inc"], "-MD");
+        check(&implicit, "Frameworks/Foo.framework/Headers/Code.h");
+        write_file_all(&home.join("overlay").join(header), b"#define CODE 5\n");
+        check(&argv, "overlay/Foo.framework");
+        write_file_all(&home.join("inc/Foo/Code.h"), b"#define CODE 6\n");
+        check(&argv, "inc/Foo/Code.h");
+        check(&implicit, "inc/Foo/Code.h");
+        let argv = args(&["-F", "earlier", "-I", "inc"], "-MD");
+        check(&argv, "inc/Foo/Code.h");
+        write_file_all(&home.join("earlier").join(header), b"#define CODE 7\n");
+        check(&argv, "earlier/Foo.framework");
+
+        let bundle = home.join("versions/Foo.framework");
+        write_file_all(&bundle.join("Versions/A/Headers/Code.h"), b"#define CODE 8\n");
+        write_file_all(&bundle.join("Versions/B/Headers/Code.h"), b"#define CODE 9\n");
+        let link = bundle.join("Versions/Current");
+        symlink("A", &link).unwrap();
+        symlink("Versions/Current/Headers", bundle.join("Headers")).unwrap();
+        let argv = args(&["-F", "versions"], "-MMD");
+        let old = check(&argv, header);
+        fs::remove_file(&link).unwrap();
+        symlink("B", &link).unwrap();
+        assert_ne!(old, check(&argv, header));
+        fs::write(bundle.join(".system_framework"), []).unwrap();
+        assert!(!build(&argv, false).1.contains("Code.h"));
+
+        // A system header omitted from -MMD is still a cache input.
+        let argv = args(&["-iframework", "overlay"], "-MMD");
+        let old = check(&argv, "query.c");
+        write_file_all(&home.join("overlay").join(header), b"#define CODE 10\n");
+        assert_ne!(old, check(&argv, "query.c"));
+        assert!(!build(&argv, true).1.contains("Code.h"));
+
+        let alias = home.join("alias");
+        fs::create_dir(home.join("empty")).unwrap();
+        symlink("empty", &alias).unwrap();
+        let dup = args(&["-F", "empty", "-F", "alias", "-F", "overlay"], "-MD");
+        check(&dup, "overlay/Foo.framework");
+        let mixed = args(&["-F", "alias", "-F", "overlay", "-iframework", "empty"], "-MD");
+        let previous = build(&mixed, false);
+        fs::remove_file(&alias).unwrap();
+        symlink("earlier", &alias).unwrap();
+        check(&dup, "alias/Foo.framework");
+        assert_ne!(previous.0, build(&mixed, false).0);
+
+        // A quoted include searches its includer's directory before -I.
+        write_file_all(&home.join("local").join(header), b"#include \"sibling.h\"\n");
+        write_file_all(&home.join("inc/sibling.h"), b"#define CODE 11\n");
+        let nested = args(&["-F", "local", "-I", "inc"], "-MD");
+        check(&nested, "inc/sibling.h");
+        write_file_all(&home.join("local/Foo.framework/Headers/sibling.h"), b"#define CODE 12\n");
+        check(&nested, "Headers/sibling.h");
+
+        // Clang's presumed filename after #line is not the physical includer.
+        let renamed = home.join("renamed/Foo.framework/Headers");
+        let argv = args(&["-F", "renamed", "-I", "inc"], "-MD");
+        write_file_all(&renamed.join("Code.h"), format!("#line 18 \"{}\"\n#include \"sibling.h\"\n", src.display()).as_bytes());
+        let before = build(&argv, false);
+        assert!(before.1.contains("inc/sibling.h"));
+        write_file_all(&renamed.join("sibling.h"), b"#define CODE 13\n");
+        let after = build(&argv, false);
+        assert!(after.1.contains("Headers/sibling.h"));
+        assert_ne!(before.0, after.0);
+
+        // #import skips an already seen inode, even under a different name.
+        let mut objc = args(&["-F", "imports"], "-MD");
+        let source = src.with_extension("m");
+        let source_index = objc.iter().position(|a| a == "-c").unwrap() + 1;
+        objc[source_index] = source.display().to_string();
+        write_file_all(&source, b"#import <Foo/A.h>\n#import <Foo/B.h>\nint query(void) { return CODE; }\n");
+        let imports = home.join("imports/Foo.framework/Headers");
+        let body = b"#ifdef CODE\n#undef CODE\n#define CODE 2\n#else\n#define CODE 1\n#endif\n";
+        write_file_all(&imports.join("A.h"), body);
+        write_file_all(&imports.join("B.h"), body);
+        let before = check(&objc, "Foo.framework/Headers/A.h");
+        fs::remove_file(imports.join("B.h")).unwrap();
+        fs::hard_link(imports.join("A.h"), imports.join("B.h")).unwrap();
+        assert_ne!(before, build(&objc, false).0);
+
+        // Token pasting can hide __has_include from a literal scan.
+        write_file_all(&src, b"#define PROBE(a,b) a ## b\n#if PROBE(__has_,include)(<Foo/Opt.h>)\n#include <Foo/Opt.h>\n#else\n#define CODE 1\n#endif\nint query(void) { return CODE; }\n");
+        let before = build(&argv, false);
+        write_file_all(&renamed.join("Opt.h"), b"#define CODE 14\n");
+        assert_ne!(before.0, build(&argv, false).0);
+
+        write_file_all(&src, b"#if __has_include(<Foo/Maybe.h>)\n#include <Foo/Maybe.h>\n#endif\n#include <Foo/Code.h>\n");
+        build(&argv, false);
+        build(&argv, false);
         fs::remove_dir_all(home).unwrap();
     }
 
