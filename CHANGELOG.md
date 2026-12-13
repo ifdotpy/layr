@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.5](https://github.com/ifdotpy/layr/compare/v2.9.4...v2.9.5) (2026-12-13)
+
+
+### Bug Fixes
+
+* **v2:** Keep Git tracking refs current and recover interrupted workspace operations ([baa1579](https://github.com/ifdotpy/layr/commit/baa157903ef4909cbe006d29cf669dcafeb94e9e))
+
 ## [2.9.4](https://github.com/ifdotpy/layr/compare/v2.9.3...v2.9.4) (2026-12-13)
 
 
