@@ -118,7 +118,7 @@ struct TroubleshootView: View {
             VStack(alignment: .leading, spacing: 12) {
                 if let d = model.daemonJob {
                     action("Restart daemon (\(d.label))",
-                           "Restarts the LaunchAgent serving LayrFS, PeerServer (:7420), and cc.sock.",
+                           "Restarts the LaunchAgent serving LayrFS, PeerServer (:7420), and the compiler cache.",
                            "arrow.clockwise.circle") {
                         model.perform("Restart \(d.label)", program: "/bin/launchctl", ["kickstart", "-k", "\(Launchd.domain)/\(d.label)"])
                     }

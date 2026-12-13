@@ -106,7 +106,7 @@ pub struct RustcCacheStats {
 }
 
 /// Explicit execution context so `RustcActionCache` can run safely both in-process and inside
-/// a long-lived `layr` daemon (`cc.sock`) serving concurrent `layr-rustc` clients from different
+/// a long-lived `layr` daemon serving concurrent `layr-rustc` clients from different
 /// working directories and environments.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RustcExecCtx {

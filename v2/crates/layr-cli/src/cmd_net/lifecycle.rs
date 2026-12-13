@@ -1,4 +1,4 @@
-//! Exactly one process owns the peer listener, cc.sock and background sync.
+//! Exactly one process owns the peer listener, the compiler socket and background sync.
 //! A replacement publishes its VFS endpoint first and waits for that owner
 //! to finish serving its remaining lines. At most one replacement may wait.
 use super::*;
@@ -26,7 +26,7 @@ pub(super) struct Lease {
 }
 
 impl Lease {
-    // Drop this only after runtime teardown, including the cc.sock cleanup.
+    // Drop this only after runtime teardown, including compiler socket cleanup.
     pub fn claim(home: &Path, replace_pid: Option<u32>) -> Result<Self> {
         let next = open_lock(home, NEXT)?;
         next.try_lock().context("a daemon handoff is already in progress")?;

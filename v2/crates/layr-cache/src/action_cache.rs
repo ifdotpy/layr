@@ -1197,7 +1197,7 @@ struct CachedProfileDigest {
 }
 
 /// Racy-safe BLAKE3 digest for large read-only PGO profile files (`.profdata`, `.afdo`, etc.).
-/// Uses a two-tier memo on Unix: process-local memory cache (instant in `cc.sock` daemon mode)
+/// Uses a two-tier memo on Unix: process-local memory cache (shared across requests in the daemon)
 /// and `profile_digests.json` alongside `meta.sqlite` (avoids re-hashing 300+ MiB `.profdata`
 /// across daemonless `layr-cc` invocations). Keys include kernel `ctime` (`ctime_secs`,
 /// `ctime_nanos`) in addition to `(dev, ino, size, mtime)` so even equal-length in-place

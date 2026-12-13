@@ -734,7 +734,7 @@ pub struct DaemonStartOptions {
     /// Internal handoff, bound to the exact daemon being replaced.
     #[arg(long, hide = true)]
     pub replace_pid: Option<u32>,
-    /// Daemon role: `local` (VFS + PeerServer + cc.sock), `peer` (PeerServer + GC + cc.sock), or `node` (EKS CoW mounts + optional containerd snapshotter)
+    /// Daemon role: `local` (VFS + PeerServer + compiler cache), `peer` (PeerServer + GC + compiler cache), or `node` (EKS CoW mounts + optional containerd snapshotter)
     #[arg(long, default_value = "local")]
     pub role: String,
     #[arg(long, default_value = "0.0.0.0:7420")]

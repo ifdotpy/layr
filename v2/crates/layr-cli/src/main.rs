@@ -1053,7 +1053,7 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
     let compiler_args: Vec<String> = args.collect();
 
     // Fast path: resolve `(home, project)` without opening SQLite when `LAYR_PROJECT` is set,
-    // and dispatch to the local `layr` daemon over Unix Domain Socket (`cc.sock`) if running.
+    // and try the local compiler socket before opening the cache in this process.
     let fast_home = layr_core::layr_home();
     let env_project = env::var("LAYR_PROJECT").ok().filter(|s| !s.trim().is_empty());
     let (home, project_opt) = if let Some(p) = env_project {

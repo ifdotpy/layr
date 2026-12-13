@@ -1,4 +1,4 @@
-//! Ultra-low-latency Unix Domain Socket fast path for `layr-cc` (`cc.sock`).
+//! Local compiler cache socket for `layr-cc` and `layr-rustc`.
 //!
 //! When a local `layr host` or `layr peer serve` daemon is running, `layr-cc` connects over a
 //! local Unix Domain Socket using only `std::os::unix::net::UnixStream` — avoiding per-invocation
@@ -17,16 +17,16 @@
 
 use std::path::{Path, PathBuf};
 
-/// Compute the Unix Domain Socket path for a Layr home directory, respecting the 104-byte
-/// `sun_path` limit on macOS.
+/// The daemon writes cache hits before replying. Select the same Layr release
+/// before connecting, even when shortening the path for macOS's 104-byte limit.
 pub fn cc_socket_path(home: &Path) -> PathBuf {
-    let direct = home.join("cc.sock");
+    let direct = home.join(concat!("cc-", env!("CARGO_PKG_VERSION"), ".sock"));
     if direct.as_os_str().len() <= 96 {
         return direct;
     }
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(home.to_string_lossy().as_bytes());
+    h.update(direct.as_os_str().as_encoded_bytes());
     let tag = hex::encode(&h.finalize()[..8]);
     std::env::temp_dir().join(format!("layr-cc-{tag}.sock"))
 }
@@ -245,7 +245,7 @@ mod imp {
         }
     }
 
-    /// Bind and spawn the local `cc.sock` Unix Domain Socket server on the current Tokio runtime.
+    /// Start the local compiler cache server on the current Tokio runtime.
     /// Returns `(socket_path, shutdown_tx)`.
     pub fn spawn_cc_uds_server(home: PathBuf) -> Result<(PathBuf, oneshot::Sender<()>)> {
         let sock_path = cc_socket_path(&home);
@@ -356,7 +356,7 @@ mod imp {
             .unwrap_or(1)
     }
 
-    /// Connect to the local `cc.sock` ONLY after verifying the socket is owned by the current
+    /// Connect to the local compiler socket only after verifying the socket is owned by the current
     /// effective UID (and on Linux/macOS verifying the connected peer UID matches), so a foreign
     /// user squatting a predictable `/tmp/layr-cc-*.sock` fallback path can never capture client
     /// environment variables.
@@ -523,6 +523,25 @@ mod tests {
     use layr_core::Repo;
     use std::fs;
     use std::process::Command;
+
+    #[test]
+    fn cc_socket_includes_the_layr_release() {
+        let home = Path::new("home");
+        let name = format!("cc-{}.sock", env!("CARGO_PKG_VERSION"));
+        assert_eq!(cc_socket_path(home), home.join(name));
+    }
+
+    #[test]
+    fn cc_socket_shortens_the_versioned_path_for_long_homes() {
+        use sha2::{Digest, Sha256};
+
+        let home = PathBuf::from("a".repeat(100));
+        let full = home.join(format!("cc-{}.sock", env!("CARGO_PKG_VERSION")));
+        let digest = Sha256::digest(full.as_os_str().as_encoded_bytes());
+        let tag = hex::encode(&digest[..8]);
+        let expected = std::env::temp_dir().join(format!("layr-cc-{tag}.sock"));
+        assert_eq!(cc_socket_path(&home), expected);
+    }
 
     #[test]
     fn cc_daemon_uds_roundtrip_miss_store_and_direct_hit() {

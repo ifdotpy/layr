@@ -65,7 +65,7 @@ cd layr/v2 && cargo build --release -p layr-cli
 ### First 3 Minutes
 
 ```sh
-# 1. Start the unified local daemon (LayrFS + PeerServer :7420 + ~/.layr/cc.sock)
+# 1. Start the unified local daemon (LayrFS + PeerServer :7420 + compiler cache)
 layr daemon start --role local
 
 # 2. Import an existing Git repository or lazily open a remote (peer://, git://, s3://)
@@ -127,7 +127,7 @@ flowchart TB
     end
 
     subgraph COMPILE["Compiler & Action Cache Mesh"]
-        CC["layr-cc Direct Mode & layr-rustc (RUSTC_WRAPPER) - Local cc.sock UDS Fast Path + Async HTTP/2 Peer Write-Through"]
+        CC["layr-cc Direct Mode & layr-rustc (RUSTC_WRAPPER) - Local Compiler Socket + Async HTTP/2 Peer Write-Through"]
         MEMO["VFS-Native / seccomp Memoization - Read + ENOENT + readdir Tracing + Ed25519 Attestations"]
     end
 
@@ -240,12 +240,14 @@ layr sys config set git.origin ""   # remove the setting
 
 ---
 
-### 3. Millisecond Compilation Mesh (`layr-cc`, `layr-rustc`, `cc.sock` & Ed25519 Peers)
+### 3. Compiler caching with `layr-cc` and `layr-rustc`
 
-Turn every laptop, Linux workstation, and CI host in your team into a shared compilation cache with zero per-invocation SQLite/Tokio/TLS startup cost. `layr-cc` (Direct Mode) and `layr-rustc` talk to the local daemon over `~/.layr/cc.sock`, return local hits in single-digit milliseconds, and write through asynchronously over HTTP/2 to paired peers or S3:
+Both wrappers use the local daemon only when its Layr version matches theirs.
+Otherwise they access the cache directly. The daemon keeps connections to paired
+peers open across compiler invocations. See [updating the daemon](v2/README.md#updating-the-local-daemon).
 
 ```sh
-# 1. Start the local daemon (serves LayrFS + PeerServer :7420 + ~/.layr/cc.sock)
+# 1. Start the local daemon (serves LayrFS + PeerServer :7420 + compiler cache)
 layr daemon start --role local
 
 # 2. Wrap C/C++ and Rust builds directly — no build-system changes

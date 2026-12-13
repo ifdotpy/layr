@@ -108,6 +108,11 @@ socket and sync move when the old process exits. During that interval
 `draining.mounted_lines` lists the remaining mounts and another restart is
 deferred. An explicit `daemon stop` shuts down both processes.
 
+During an upgrade, `layr-cc` and `layr-rustc` access the cache directly until a
+daemon of the same Layr version takes over the compiler socket. If you still
+use a 2.9.2 wrapper with an older daemon, set `LAYR_CC_NO_DAEMON=1` for the
+build and rebuild any affected targets.
+
 After a stop or crash, startup recovers registered persistent FUSE lines
 with their recorded write policy. A missing policy or occupied mount point
 leaves the line offline with a diagnostic. Daemons without handoff support
