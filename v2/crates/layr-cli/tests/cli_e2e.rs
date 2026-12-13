@@ -2320,12 +2320,16 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     fs::write(main.join("file"), "first")?;
     cli(&["snap", "-m", "initial"]);
     let old = git(&main, &["rev-parse", "HEAD"]);
+    cli(&["ref", "set", "refs/heads/main/nested", "@"]);
     cli(&["fork", "side"]);
+    assert_eq!(git(&side, &["rev-parse", "refs/heads/main"]), old);
     fs::write(side.join("file"), "staged")?;
     git(&side, &["add", "file"]);
     fs::write(side.join("file"), "unstaged")?;
     let snapshot = || [".git/index", ".git/HEAD", ".git/config", "file"].map(|p| fs::read(side.join(p)).unwrap());
     let saved = snapshot();
+    let local = "refs/heads/main";
+    let side_main = || git(&side, &["rev-parse", local]);
     let check = |branch: &str, oid: &str| {
         let name = format!("refs/remotes/origin/{branch}");
         assert_eq!(git(&bare, &["rev-parse", &format!("refs/heads/{branch}")]), oid);
@@ -2342,6 +2346,13 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     fs::write(main.join("file"), "second")?;
     cli(&["snap", "-m", "second"]);
     let new = git(&main, &["rev-parse", "HEAD"]);
+    assert_eq!(side_main(), new);
+    assert_eq!(cli(&["rev-parse", "refs/heads/main/nested"]), old);
+    // A lagging remote cannot rewind the local main mirror, even on a dirty line.
+    git(&side, &["update-ref", local, &old]);
+    assert_ok(&run_layr(&home, Some(&side), &["pull", "origin"]), "dirty pull");
+    assert_eq!(side_main(), new);
+    assert_eq!(cli(&["rev-parse", "origin/main"]), old);
     assert!(!run_layr(&home, Some(&main), &["push", "origin", "--expect", &new]).status.success());
     check("main", &old);
     #[cfg(unix)]
@@ -2376,9 +2387,11 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     assert_eq!(cli(&["diff", "origin/main~1..@"]), cli(&["diff", &format!("{name}~1..@")]));
     let seq = repo.op_log(1)?[0].seq;
     for op in ["fetch", "pull", "push"] {
+        git(&side, &["update-ref", local, &old]);
         git(&side, &["update-ref", name, &old]);
         git(&main, &["update-ref", "-d", name]);
         cli(&[op, "origin"]);
+        assert_eq!(side_main(), new);
         check("main", &new);
         assert_eq!(repo.op_log(1)?[0].seq, seq);
     }
@@ -2431,27 +2444,34 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     assert_eq!(git(Path::new(&created.path), &["rev-parse", "origin/during"]), new);
     let native = git(&side, &["-c", "user.name=Local", "-c", "user.email=local@example.org",
         "commit-tree", "HEAD^{tree}", "-m", "local only"]);
+    git(&side, &["update-ref", local, &native]);
     git(&side, &["update-ref", name, &native]);
     cli(&["fetch", "origin"]);
     repo.refresh_line_git("side")?;
     assert_eq!(git(&side, &["rev-parse", name]), native);
+    assert_eq!(side_main(), native);
 
     // Offline Linux FUSE and macOS FSKit (attached) have a host Git directory but no mount.
     let attached = root.join("attached");
     let mut line = repo.line_new("external", Some(&old), Some(&attached))?;
     assert_eq!(git(&attached, &["rev-parse", name]), new);
-    for (label, attached) in [("offline", false), ("volume", true)] {
+    for (label, attached) in [("offline", false), ("volume", true), ("legacy", false)] {
         line.name = label.into();
         line.is_attached = attached;
         line.path = root.join(label).to_string_lossy().into_owned();
         line.mount_kind = "fuse".into();
         line.storage_id = Some(layr_core::Repo::new_line_storage_id());
         let dg = repo.line_git_dir(&line);
-        repo.sync_workspace_git(&dg, &dg, "main", Some(&old))?;
+        let branch = if label == "legacy" { "main" } else { label };
+        repo.sync_workspace_git(&dg, &dg, branch, Some(&old))?;
         repo.register_fuse_line(&line)?;
+        git(&dg, &["update-ref", local, &old]);
         git(&dg, &["update-ref", name, &old]);
         cli(&["fetch", "origin"]);
         assert_eq!(git(&dg, &["rev-parse", name]), new);
+        assert_eq!(git(&dg, &["symbolic-ref", "HEAD"]), format!("refs/heads/{branch}"));
+        assert_eq!(git(&dg, &["rev-parse", local]), if label == "legacy" { &old } else { &new }.as_str());
+        assert_eq!(git(&dg, &["rev-parse", "HEAD"]), old);
         assert!(!Path::new(&line.path).exists());
     }
     cli(&["trust", "remote", "add", "team/upstream", bare.to_str().unwrap()]);
@@ -2473,6 +2493,16 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     cli(&["push", "origin", "--branch", "a/sub"]);
     let after = repo.line_new("after", None, None)?;
     assert_eq!(git(Path::new(&after.path), &["rev-parse", name]), new);
+    // A single fetch publishes the new local main even when no checkout advances.
+    let upstream = git(&bare, &["-c", "user.name=Remote", "-c", "user.email=remote@example.org",
+        "commit-tree", "refs/heads/main^{tree}", "-p", local, "-m", "remote"]);
+    git(&bare, &["update-ref", local, &upstream]);
+    cli(&["fetch", "origin"]);
+    assert_eq!(cli(&["rev-parse", local]), upstream);
+    assert_eq!(git(Path::new(&after.path), &["rev-parse", local]), upstream);
+    assert_eq!(git(&main, &["rev-parse", "HEAD"]), new);
+    assert_eq!(side_main(), native);
+    assert_eq!(snapshot(), saved);
     repo.set_ref("main", "refs/tags/origin/main", &old, false)?;
     assert_eq!(cli(&["rev-parse", "origin/main"]), old);
     repo.set_ref("main", "refs/heads/origin/main", &new, false)?;

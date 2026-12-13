@@ -838,6 +838,7 @@ pub fn atomic_merge_with_warm_cache_cas(
         Ok(synced_updates)
     })?;
 
+    if change.target_ref == "refs/heads/main" { repo.sync_main_mirrors(); }
     // Sync attached working trees and refresh native `.git` (fail-closed) after CAS commit,
     // clearing each line's pending flag via CAS only after both succeed.
     for (new_line, old_heads) in &synced_updates {
@@ -910,6 +911,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid, c2[0].oid);
+        assert_eq!(fs::read_to_string(Path::new(&feat.path).join(".git/refs/heads/main")).unwrap().trim(), c2[0].oid);
         assert_eq!(get_change(&repo, &ch.id).unwrap().unwrap().status, ChangeStatus::Merged);
         let has_cache: i64 = repo
             .db

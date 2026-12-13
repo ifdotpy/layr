@@ -452,6 +452,8 @@ pub fn execute_commit_and_sync(
             }
         }
     }
+    drop(_ws_lock);
+    if line == "main" { repo.sync_main_mirrors(); }
     Ok(commits)
 }
 
@@ -1798,7 +1800,7 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
         dirty_paths: Vec::new(), unlanded_paths: Vec::new(), storage_id: Some(sid), is_attached: volume.is_some(), created_at: now_unix(),
     };
     let head = line.layer_heads.get("main").map(String::as_str);
-    repo.sync_workspace_git(&git, &git, "main", head)?;
+    repo.sync_workspace_git(&git, &git, &line.name, head)?;
     let mut warm = layr_cache::store::prepare_fuse_caches(repo, &line.name, &mount, head, now_unix(), mounts, source)?;
     let mut managed_links = std::mem::take(&mut warm.managed_links);
     managed_links.insert(".git".into(), git.to_string_lossy().into_owned());

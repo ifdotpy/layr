@@ -106,9 +106,24 @@ fn land_respects_exact_write_policy() -> Result<()> {
     fs::write(lines.join("main/saved"), "lower")?;
     host.ok(&["snap", "-m", "initial"])?;
     host.start()?;
+    host.ok(&["ref", "set", "refs/heads/topic/nested", "@"])?;
+    host.ok(&["fork", "topic", "--allow-write", "saved"])?;
     host.ok(&["fork", "edit", "--allow-write", "saved"])?;
+    let branch = |path: &str| fs::read_to_string(lines.join(path));
+    let before = branch("edit/.git/refs/heads/edit")?;
+    assert_eq!(fs::read_to_string(lines.join("edit/.git/HEAD"))?, "ref: refs/heads/edit\n");
     fs::write(lines.join("main/saved"), "updated")?;
     host.ok(&["snap", "-m", "update"])?;
+    assert_eq!(branch("edit/.git/refs/heads/edit")?, before);
+    for line in ["topic", "edit"] {
+        assert_eq!(branch(&format!("{line}/.git/refs/heads/main"))?, branch("main/.git/refs/heads/main")?);
+    }
+    assert_eq!(branch("topic/.git/HEAD")?, before);
+    assert_eq!(branch("topic/.git/refs/heads/topic/nested")?, before);
+    fs::write(lines.join("topic/saved"), "topic")?;
+    host.ok(&["--line", "topic", "snap", "-m", "topic update"])?;
+    host.ok(&["snap", "--amend", "-m", "update main"])?;
+    assert_eq!(branch("main/.git/refs/heads/topic/nested")?, before);
     host.ok(&["land", "main", "--target", "edit"])?;
     assert_eq!(fs::read(lines.join("edit/saved"))?, b"updated");
     assert!(fs::write(lines.join("edit/other"), "denied").is_err());

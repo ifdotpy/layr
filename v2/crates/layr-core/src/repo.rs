@@ -36,6 +36,8 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 
+const MAIN_REF: &str = "refs/heads/main";
+
 /// A single materialized file entry (path relative to line root).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlatFile {
@@ -1138,7 +1140,9 @@ impl Repo {
         self.write_op("ref_set", &format!("set {layer}:{name} -> {}", short_oid(target_oid)), |tx| {
             Self::mutable_ref_target(tx, layer, name)?;
             Self::upsert_ref_tx(tx, layer, name, target_oid, immutable, now)
-        })
+        })?;
+        if layer == "main" && name == MAIN_REF { self.sync_main_mirrors(); }
+        Ok(())
     }
 
     fn ref_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RefRecord> {
@@ -1178,7 +1182,7 @@ impl Repo {
             Ok(prev)
         })?;
         if layer == crate::layer::MAIN_LAYER && let Some(oid) = old_oid {
-            self.mirror_ref_in_lines(name, &[(name.to_owned(), oid)]);
+            self.mirror_refs_in_lines(&[name], &[(name.to_owned(), oid)]);
         }
         Ok(())
     }
@@ -2555,7 +2559,10 @@ impl Repo {
         // Serialize with any in-flight `finish_prepared_merge` / `refresh_line_git`, then re-check
         // so an active writer finishes cleanly without concurrent `.git/index.lock` contention.
         let _ws_lock = self.lock_line_workspace(line_name)?;
-        self.repair_pending_workspace_unlocked(line_name)
+        let repaired = self.repair_pending_workspace_unlocked(line_name)?;
+        drop(_ws_lock);
+        if repaired && line_name == "main" { self.sync_main_mirrors(); }
+        Ok(repaired)
     }
 
     pub fn repair_pending_workspace_unlocked(&self, line_name: &str) -> Result<bool> {
@@ -2591,16 +2598,26 @@ impl Repo {
 
     fn finish_line_creation(&self, line: &LineRecord) {
         let _ = fs::remove_file(self.line_workspace_lock_path(&line.name).with_extension("creating"));
-        self.sync_tracking(&self.line_git_dir(line));
+        self.sync_shared_refs(&self.line_git_dir(line));
+    }
+
+    // Git cannot represent main as both a branch and a directory. Reserve the
+    // branch even before the first snap. Layr still resolves nested names.
+    fn mirrorable_ref(name: &str) -> bool {
+        !name.starts_with("refs/stash/") && !name.starts_with("refs/heads/main/")
     }
 
     /// Reconcile again under the creation lock *after* registration. A transport
     /// that missed this line in list_lines() has already committed its refs.
-    fn sync_tracking(&self, dg: &Path) {
+    fn sync_shared_refs(&self, dg: &Path) {
         let prefix = "refs/remotes/";
-        if let Err(e) = self.list_refs(Some("main"), Some(prefix))
-            .and_then(|refs| self.mirror_git_refs(dg, prefix, &refs)) {
-            eprintln!("warning: cannot reconcile tracking refs in {}: {e:#}", dg.display());
+        if let Err(e) = self.list_refs(Some("main"), None).and_then(|mut refs| {
+            // At registration even an older host can have initialized HEAD on main.
+            let head = fs::read_to_string(dg.join("HEAD"))?;
+            refs.retain(|r| r.name.starts_with(prefix) || (r.name == MAIN_REF && head.trim() != "ref: refs/heads/main"));
+            self.mirror_git_refs(dg, &[prefix, MAIN_REF], &refs)
+        }) {
+            eprintln!("warning: cannot reconcile shared refs in {}: {e:#}", dg.display());
         }
     }
 
@@ -2609,7 +2626,7 @@ impl Repo {
     pub fn sync_workspace_git(&self, worktree: &Path, git_dir: &Path, branch: &str, head_oid: Option<&str>) -> Result<()> {
         let mut map = BTreeMap::new();
         for r in self.list_refs(Some("main"), None)? {
-            if r.name.starts_with("refs/remotes/") { continue; }
+            if r.name.starts_with("refs/remotes/") || r.name == MAIN_REF || !Self::mirrorable_ref(&r.name) { continue; }
             let oid = GitOid::from_hex(&r.target_oid).with_context(|| format!("invalid main ref OID '{}' for '{}'", r.target_oid, r.name))?;
             map.insert(r.name, oid);
         }
@@ -2620,7 +2637,7 @@ impl Repo {
         let packs_dir = self.git_packs_dir();
         let extra_alts = if packs_dir.is_dir() { vec![packs_dir] } else { Vec::new() };
         sync_line_dot_git_with_alternates(worktree, git_dir, &self.pool, branch, head.as_ref(), &map, &extra_alts)?;
-        self.sync_tracking(git_dir);
+        self.sync_shared_refs(git_dir);
         self.sync_git_dir_remotes(git_dir);
         Ok(())
     }
@@ -2975,7 +2992,10 @@ impl Repo {
     ///   changes under a single commit message unless `--layer <name>` or `--allow-mixed` is passed.
     pub fn commit(&self, line_name: &str, opts: CommitOptions) -> Result<Vec<CommitRecord>> {
         let _ws_lock = self.lock_line_workspace(line_name)?;
-        self.commit_unlocked(line_name, opts)
+        let commits = self.commit_unlocked(line_name, opts)?;
+        drop(_ws_lock);
+        if line_name == "main" { self.sync_main_mirrors(); }
+        Ok(commits)
     }
 
     pub fn commit_unlocked(&self, line_name: &str, opts: CommitOptions) -> Result<Vec<CommitRecord>> {
@@ -3556,6 +3576,7 @@ impl Repo {
         self.refresh_line_git_unlocked(&prep.line_name)?;
         self.clear_workspace_sync_pending(&prep.line_name, &updated_heads)?;
         drop(_ws_lock);
+        if ref_name == MAIN_REF { self.sync_main_mirrors(); }
         Ok(MergeResult {
             commit_oid: prep.candidate_oid,
             base_oid: Some(expected_old.to_string()),
@@ -3814,6 +3835,8 @@ impl Repo {
         self.sync_line_workspace_from_trees(line, old_heads)?;
         self.refresh_line_git_unlocked(&line.name)?;
         self.clear_workspace_sync_pending(&line.name, &cur_heads)?;
+        drop(_ws_lock);
+        if ref_name == MAIN_REF { self.sync_main_mirrors(); }
         Ok(())
     }
 
@@ -3861,15 +3884,15 @@ impl Repo {
     // -------------------------------------------------------------------------
 
     pub fn stash_push(&self, line_name: &str, message: Option<&str>) -> Result<String> {
+        let _ws_lock = self.lock_line_workspace(line_name)?;
         let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         if !line.layer_heads.contains_key("main") {
             bail!("cannot stash on line '{line_name}' before the first commit");
         }
-        let created = self.commit(line_name, CommitOptions { message: message.unwrap_or("WIP stash").to_string(), layer: Some("main".into()), ..Default::default() })?;
+        let created = self.commit_unlocked(line_name, CommitOptions { message: message.unwrap_or("WIP stash").to_string(), layer: Some("main".into()), ..Default::default() })?;
         let stash_oid = created[0].oid.clone();
         let prev = created[0].parents.first().cloned().ok_or_else(|| anyhow!("cannot stash root commit on line '{line_name}'"))?;
         let stash_ref = format!("refs/stash/{line_name}/{}", uuid::Uuid::now_v7().simple());
-        let _ws_lock = self.lock_line_workspace(line_name)?;
         let mut l2 = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         if l2.layer_heads.get("main").map(String::as_str) != Some(stash_oid.as_str()) {
             bail!("line '{line_name}' advanced concurrently during stash_push; stash commit kept at {}", short_oid(&stash_oid));
@@ -3892,6 +3915,9 @@ impl Repo {
         self.sync_line_workspace_from_trees(&l2, &stashed_heads)?;
         self.refresh_line_git_unlocked(line_name)?;
         self.clear_workspace_sync_pending(line_name, &l2.layer_heads)?;
+        // A concurrent workspace refresh could have seen the temporary commit.
+        drop(_ws_lock);
+        if line_ref == MAIN_REF { self.sync_main_mirrors(); }
         Ok(stash_ref)
     }
 
@@ -4620,28 +4646,35 @@ impl Repo {
                 crate::git::prune_git_refs(&Path::new(&l.path).join(".git"), &removed_main_refs);
                 self.clear_workspace_sync_pending(&l.name, &l.layer_heads)?;
             } else if main_refs_changed {
-                let _ = self.sync_line_refs(&l.name, None, &removed_main_refs);
+                let _ = self.sync_line_refs(&l.name, &[], &removed_main_refs);
             }
         }
         drop(ws_locks);
         Ok(entry)
     }
 
-    fn mirror_ref_in_lines(&self, name: &str, removed: &[(String, String)]) {
+    /// Publish only after releasing the writer's workspace lock. Each sibling
+    /// re-reads the current database value under its own lock, even on a retry.
+    pub fn sync_main_mirrors(&self) {
+        self.mirror_refs_in_lines(&[MAIN_REF], &[]);
+    }
+
+    fn mirror_refs_in_lines(&self, names: &[&str], removed: &[(String, String)]) {
         let lines = match self.list_lines() {
             Ok(lines) => lines,
-            Err(e) => { eprintln!("warning: {name} saved but cannot list Git mirrors: {e:#}"); return; }
+            Err(e) => { eprintln!("warning: {names:?} saved but cannot list Git mirrors: {e:#}"); return; }
         };
         for l in lines {
-            if let Err(e) = self.sync_line_refs(&l.name, Some(name), removed) {
-                eprintln!("warning: {name} not updated in line '{}': {e:#}", l.name);
+            if names == [MAIN_REF] && l.name == "main" { continue; }
+            if let Err(e) = self.sync_line_refs(&l.name, names, removed) {
+                eprintln!("warning: {names:?} not updated in line '{}': {e:#}", l.name);
             }
         }
     }
 
-    /// Update one confirmed ref, or reconcile all public refs after undo. Neither
+    /// Update selected refs, or reconcile all public refs after undo. Neither
     /// operation may reset the index, run a sibling's Git hooks, or require a mount.
-    fn sync_line_refs(&self, line_name: &str, only: Option<&str>, removed: &[(String, String)]) -> Result<()> {
+    fn sync_line_refs(&self, line_name: &str, names: &[&str], removed: &[(String, String)]) -> Result<()> {
         let _lock = self.lock_line_workspace(line_name)?;
         let Some(line) = self.get_line(line_name)? else { return Ok(()) };
         Self::validate_line_name(line_name)?;
@@ -4665,26 +4698,35 @@ impl Repo {
         let head = crate::git::clean_git_cmd().current_dir(&dg).args(["--git-dir", ".", "symbolic-ref", "-q", "HEAD"]).output()?;
         if !matches!(head.status.code(), Some(0 | 1)) { bail!("cannot read Git HEAD"); }
         let head = String::from_utf8_lossy(&head.stdout);
-        let owned = |name: &str| !name.starts_with("refs/stash/") && line.attached_ref.as_deref() != Some(name)
+        let owned = |name: &str| Self::mirrorable_ref(name) && line.attached_ref.as_deref() != Some(name)
             && head.trim() != name && crate::git::validate_strict_git_ref_name(name).is_ok();
         if let Some(h) = crate::git::resolve_git_ref_oid(&dg, "HEAD") && self.get_commit(&h)?.is_none() {
             bail!("native Git HEAD");
         }
-        let mut refs: Vec<_> = match only {
-            Some(name) => self.get_ref("main", name)?.into_iter().collect(),
-            None => self.list_refs(Some("main"), None)?,
+        let mut refs = if names.is_empty() {
+            self.list_refs(Some("main"), None)?
+        } else {
+            let mut selected = Vec::new();
+            for name in names { selected.extend(self.get_ref("main", name)?); }
+            selected
         };
+        if head.trim() == MAIN_REF && line.name != "main" && line.mount_kind == "fuse"
+            && refs.iter().any(|r| r.name == MAIN_REF && Some(&r.target_oid) != line.layer_heads.get("main")) {
+            eprintln!("warning: main is checked out in live line '{line_name}', preserving HEAD");
+        }
         refs.retain(|r| owned(&r.name));
-        let prune: Vec<_> = removed.iter().filter(|(name, _)| owned(name) && (only.is_none() || refs.is_empty())).cloned().collect();
+        let prune: Vec<_> = removed.iter().filter(|(name, _)| owned(name) && (names.is_empty() || refs.is_empty())).cloned().collect();
         crate::git::prune_git_refs(&dg, &prune);
-        self.mirror_git_refs(&dg, only.unwrap_or("refs/"), &refs)
+        self.mirror_git_refs(&dg, names, &refs)
     }
 
     /// One Git read per mirror, including packed refs. An old tip outside
     /// Layr's history belongs to native Git. CAS protects concurrent updates.
-    fn mirror_git_refs(&self, dg: &Path, scope: &str, refs: &[RefRecord]) -> Result<()> {
+    fn mirror_git_refs(&self, dg: &Path, scopes: &[&str], refs: &[RefRecord]) -> Result<()> {
         if refs.is_empty() { return Ok(()); }
-        let raw = Self::run_git_stdout("--git-dir", dg, &["for-each-ref", "--format=%(refname) %(objectname)", scope])?;
+        let mut args = vec!["for-each-ref", "--format=%(refname) %(objectname)"];
+        args.extend_from_slice(scopes);
+        let raw = Self::run_git_stdout("--git-dir", dg, &args)?;
         let current: BTreeMap<_, _> = raw.lines().filter_map(|s| s.split_once(' ')).collect();
         let mut edits = Vec::new();
         for r in refs {
@@ -4731,12 +4773,13 @@ impl Repo {
             self.index_git_history(layer_name, &[tip], true)?;
             Ok((tip, tip))
         };
-        let tip = match remote_name {
-            Some(remote) if layer_name == "main" => self.sync_git_branch(remote, short_branch, |_| fetch())?,
-            _ => fetch()?.0,
-        };
+        if layer_name == "main" && let Some(remote) = remote_name {
+            return self.exchange_git_branch(remote, short_branch, Some(&remote_ref), |_| fetch());
+        }
+        let tip = fetch()?.0;
         let local = if layer_name == "main" { remote_ref } else { format!("refs/layers/{layer_name}/heads/{short_branch}") };
         self.record_git_ref(layer_name, &local, &tip.to_hex(), true)?;
+        if layer_name == "main" && local == MAIN_REF { self.sync_main_mirrors(); }
         Ok(tip)
     }
 
@@ -4757,6 +4800,10 @@ impl Repo {
 
     /// Serialize server observations of a branch, never holding SQLite across Git I/O.
     pub fn sync_git_branch<T>(&self, remote: &str, branch: &str, exchange: impl FnOnce(&fs::File) -> Result<(GitOid, T)>) -> Result<T> {
+        self.exchange_git_branch(remote, branch, None, exchange)
+    }
+
+    fn exchange_git_branch<T>(&self, remote: &str, branch: &str, fetch_ref: Option<&str>, exchange: impl FnOnce(&fs::File) -> Result<(GitOid, T)>) -> Result<T> {
         let name = format!("refs/remotes/{remote}/{branch}");
         let mirror = crate::git::validate_strict_git_ref_name(&name).is_ok();
         if !mirror { eprintln!("warning: {name} cannot be mirrored as a Git ref"); }
@@ -4766,10 +4813,16 @@ impl Repo {
         if crate::git::validate_git_ref_name(&name).is_ok() {
             self.record_git_ref("main", &name, &oid.to_hex(), false)
                 .with_context(|| format!("Git confirmed {name} at {oid}, but local tracking failed"))?;
-            // Line locks protect the re-read of the latest target, even on a no-op.
-            drop(lock);
-            if mirror { self.mirror_ref_in_lines(&name, &[]); }
         }
+        // Fetch may advance the local branch, while push only records the server tip.
+        // Reconcile both from SQLite in one Git transaction even on a no-op.
+        let local = fetch_ref.map_or(Ok(()), |r| self.record_git_ref("main", r, &oid.to_hex(), true));
+        drop(lock);
+        let mut names = Vec::new();
+        if mirror { names.push(name.as_str()); }
+        if branch == "main" { names.push(MAIN_REF); }
+        if !names.is_empty() { self.mirror_refs_in_lines(&names, &[]); }
+        local?;
         Ok(result)
     }
 

@@ -58,6 +58,10 @@ pub fn validate_strict_git_ref_name(name: &str) -> Result<()> {
 }
 
 pub fn write_git_ref_checked(dot_git_dir: &Path, ref_name: &str, oid_hex: &str) -> Result<()> {
+    write_ref(dot_git_dir, ref_name, oid_hex, false)
+}
+
+fn write_ref(dot_git_dir: &Path, ref_name: &str, oid_hex: &str, mirror: bool) -> Result<()> {
     if !ref_name.starts_with("refs/") { bail!("invalid Git ref name '{ref_name}': must start with 'refs/'"); }
     validate_git_ref_name(ref_name)?;
     let mut cur = dot_git_dir.to_path_buf();
@@ -65,6 +69,7 @@ pub fn write_git_ref_checked(dot_git_dir: &Path, ref_name: &str, oid_hex: &str) 
     for seg in &parts[..parts.len() - 1] {
         cur.push(seg);
         match fs::symlink_metadata(&cur) {
+            Ok(m) if mirror && m.is_file() => return Ok(()),
             Ok(m) if m.file_type().is_symlink() || !m.is_dir() => bail!("refusing to write ref '{ref_name}' through '{}'", cur.display()),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&cur)?,
@@ -72,8 +77,9 @@ pub fn write_git_ref_checked(dot_git_dir: &Path, ref_name: &str, oid_hex: &str) 
         }
     }
     cur.push(parts[parts.len() - 1]);
-    if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!("refusing to write ref '{ref_name}' through symlink '{}'", cur.display());
+    if let Ok(m) = fs::symlink_metadata(&cur) {
+        if m.is_symlink() { bail!("refusing to write ref '{ref_name}' through symlink '{}'", cur.display()); }
+        if mirror && m.is_dir() { return Ok(()); }
     }
     fs::write(&cur, format!("{oid_hex}\n"))?;
     Ok(())
@@ -147,14 +153,15 @@ pub fn sync_line_dot_git_with_alternates(
     let prev_synced_oid = fs::read_to_string(&synced_marker)
         .ok()
         .map(|s| s.trim().to_string());
-    let prev_oid = resolve_git_ref_oid(dot_git_dir, &branch_ref);
 
     // Write refs for `Layer("main")` ONLY, deferring `branch_ref` until after `.git/index`
     // sync succeeds so a failed `read-tree --reset` never advances `branch_ref` and a same-OID
     // retry always re-runs index synchronization.
-    for (ref_name, oid) in all_main_refs {
+    // Keep an existing file/directory layout. On a fresh mirror prefer topic/nested
+    // over topic if the Layr database contains both.
+    for (ref_name, oid) in all_main_refs.iter().rev() {
         if (head_oid.is_some() && ref_name == &branch_ref) || ref_name.starts_with("refs/stash/") || validate_strict_git_ref_name(ref_name).is_err() { continue; }
-        write_git_ref_checked(dot_git_dir, ref_name, &oid.to_string())?;
+        write_ref(dot_git_dir, ref_name, &oid.to_string(), true)?;
     }
     // Remove any obsolete v2.6.4 Layr-materialized `.git/refs/stash/*` mirrors (never following
     // symlinks and never touching a native `.git/refs/stash` file) so native `git stash` works
@@ -185,14 +192,20 @@ pub fn sync_line_dot_git_with_alternates(
         }
     }
 
+    // A Git ref cannot be both a branch and a namespace (e.g. topic and
+    // topic/nested). Keep the line's commit as detached HEAD in that case.
+    let detached = head_oid.is_some() && (validate_strict_git_ref_name(&branch_ref).is_err()
+        || dot_git_dir.join(&branch_ref).symlink_metadata().is_ok_and(|m| m.is_dir()));
+    let prev_oid = resolve_git_ref_oid(dot_git_dir, if detached { "HEAD" } else { &branch_ref });
+    let head_path = dot_git_dir.join("HEAD");
     if let Some(oid) = head_oid {
         let oid_hex = oid.to_string();
         let index_path = dot_git_dir.join("index");
         let index_exists = index_path.is_file();
-        // Ensure symbolic `HEAD` exists so Git recognizes `dot_git_dir` as a valid repository
-        // before running `read-tree` / `diff-index`, while deferring the `refs/heads/<branch>`
-        // OID write and `layr-index-synced` marker until after `.git/index` sync succeeds.
-        fs::write(dot_git_dir.join("HEAD"), format!("ref: {branch_ref}\n"))?;
+        // Git needs HEAD before read-tree. Advance an existing tip only after index sync.
+        if !detached || !head_path.exists() {
+            fs::write(&head_path, format!("ref: {branch_ref}\n"))?;
+        }
 
         // Upgrade preservation: if an existing line already has `refs/heads/<branch> == oid_hex`
         // and `.git/index` exists, but `.git/layr-index-synced` is absent (first run after
@@ -271,14 +284,17 @@ pub fn sync_line_dot_git_with_alternates(
             }
             fs::write(&synced_marker, format!("{oid_hex}\n"))?;
         }
-        write_git_ref_checked(dot_git_dir, &branch_ref, &oid_hex)?;
-        fs::write(dot_git_dir.join("HEAD"), format!("ref: {branch_ref}\n"))?;
+        if detached {
+            fs::write(&head_path, format!("{oid_hex}\n"))?;
+        } else {
+            write_git_ref_checked(dot_git_dir, &branch_ref, &oid_hex)?;
+        }
     } else {
         if prev_oid.is_some() || prev_synced_oid.is_some() {
             let _ = fs::remove_file(dot_git_dir.join("index"));
             let _ = fs::remove_file(&synced_marker);
         }
-        fs::write(dot_git_dir.join("HEAD"), format!("ref: refs/heads/{branch_name}\n"))?;
+        fs::write(head_path, format!("ref: {branch_ref}\n"))?;
     }
 
     // If dot_git_dir is outside line_dir (e.g. native cache root for LayrFS mount),

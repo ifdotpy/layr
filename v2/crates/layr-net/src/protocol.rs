@@ -1030,6 +1030,9 @@ pub(crate) fn apply_project_meta_checked(
         else if msg.contains("push lease mismatch") { HttpError { status: StatusCode::CONFLICT, message: msg } }
         else { HttpError::internal(e) }
     })?;
+    if req.refs.iter().any(|r| r.layer == "main" && r.name == "refs/heads/main") {
+        repo.sync_main_mirrors();
+    }
     Ok(resp)
 }
 
