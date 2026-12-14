@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.7](https://github.com/ifdotpy/layr/compare/v2.9.6...v2.9.7) (2026-12-14)
+
+
+### Bug Fixes
+
+* **vfs:** make live close, offline recovery, and cache retirement non-blocking ([b8d27b8](https://github.com/ifdotpy/layr/commit/b8d27b82eb46f7812c89e303d5e898dbae6a0a93))
+
 ## [2.9.6](https://github.com/ifdotpy/layr/compare/v2.9.5...v2.9.6) (2026-12-13)
 
 
