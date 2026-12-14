@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.11.0](https://github.com/ifdotpy/layr/compare/v2.10.0...v2.11.0) (2026-12-14)
+
+
+### Features
+
+* Add opt-in cache eviction, run state sweep and per-cache source timestamps ([#486](https://github.com/ifdotpy/layr/issues/486)) ([5a14bb3](https://github.com/ifdotpy/layr/commit/5a14bb349a7acbae03f1bc2b630dd3a6ddb05301))
+
 ## [2.10.0](https://github.com/ifdotpy/layr/compare/v2.9.10...v2.10.0) (2026-12-14)
 
 
