@@ -694,6 +694,7 @@ impl Repo {
         theirs_conflict: Option<(&str, bool)>,
         commit_message: &str,
         author_raw: Option<&str>,
+        stop_at: Option<&str>,
     ) -> Result<MergeResult> {
         let mut line = self
             .get_line(line_name)?
@@ -711,6 +712,11 @@ impl Repo {
         let head_entries = self.read_git_tree_entries(&GitOid::from_hex(&head_c.tree_id)?)?;
         let (merged, mut conflicted, conflict_hunks, auto_resolved_paths, union_merged) =
             self.merge_git_tree_entries(base_entries, &head_entries, theirs_entries)?;
+        // Like rebase: only conflicts this merge creates stop it, not inherited ones.
+        if let Some(at) = stop_at && !conflicted.is_empty() {
+            let subject = commit_message.lines().next().unwrap_or_default();
+            return Err(crate::ConflictStop::new(op_kind, line_name, &crate::repo::short_oid(at), subject, conflicted).into());
+        }
         let mut sources = vec![(head_oid.as_str(), head_c.has_conflicts)];
         if let Some(tc) = theirs_conflict {
             sources.push(tc);
