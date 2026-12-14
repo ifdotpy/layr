@@ -2514,3 +2514,43 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn rebase_stops_on_new_conflicts_only_when_asked() {
+    let home = tmp_dir("rebase-stop");
+    assert_ok(&run_layr(&home, None, &["init", "app"]), "init");
+    let main_dir = home.join("projects/app/lines/main");
+    fs::write(main_dir.join("a.txt"), "base\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "init"]), "init snap");
+    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "new", "feat", "--from", "main"]), "line new");
+    let feat_dir = home.join("projects/app/lines/feat");
+    fs::write(feat_dir.join("a.txt"), "feat\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&feat_dir), &["snap", "-m", "feat: edit a"]), "feat snap");
+    fs::write(main_dir.join("a.txt"), "main\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "main: edit a"]), "main snap");
+
+    let head = || assert_ok(&run_layr(&home, Some(&feat_dir), &["log", "-n", "1"]), "log");
+    let before = head();
+    let assert_stopped = |out: Output, label: &str| {
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(!out.status.success(), "{label} must fail\n{stderr}");
+        assert!(stderr.contains("conflicts in: a.txt") && stderr.contains("is unchanged"), "{label}: {stderr}");
+        assert_eq!(head(), before, "{label} moved the line");
+        assert_eq!(fs::read_to_string(feat_dir.join("a.txt")).unwrap(), "feat\n", "{label} changed the file");
+    };
+
+    assert_stopped(run_layr(&home, Some(&feat_dir), &["git", "rebase", "main", "--stop-on-conflicts"]), "flag");
+
+    // The project setting makes it the default, also for `land --rebase`.
+    let local = home.join("projects/app/layr.toml");
+    fs::write(&local, "[rebase]\nstop_on_conflicts = true\n").unwrap();
+    assert_stopped(run_layr(&home, Some(&feat_dir), &["git", "rebase", "main"]), "setting");
+    assert_stopped(run_layr(&home, Some(&feat_dir), &["land", "--rebase"]), "land --rebase");
+
+    // Without it, ADR-0004 holds: the conflict is recorded in the rebased commit.
+    fs::remove_file(&local).unwrap();
+    let out = assert_ok(&run_layr(&home, Some(&feat_dir), &["git", "rebase", "main"]), "default rebase");
+    assert!(out.contains("with conflicts in: a.txt"), "{out}");
+    assert_ne!(head(), before);
+    let _ = fs::remove_dir_all(&home);
+}

@@ -630,6 +630,8 @@ fn object_only_flag(arg: &str) -> bool {
         | "-fstack-protector" | "-fstack-protector-strong" | "-fstack-protector-all"
         | "-fno-stack-protector" | "-fmerge-all-constants" | "-fno-lifetime-dse"
         | "-fcomplete-member-pointers" | "-fdiagnostics-show-inlining-chain" | "-mno-outline"
+        // Objective-C language and code generation modes. Each flag is in the key as written.
+        | "-fobjc-arc" | "-fno-objc-arc" | "-fobjc-weak" | "-fblocks"
     )
         || ["-D", "-U", "-I", "-F", "-iframework", "-isystem", "-iquote", "-idirafter", "-std=", "-stdlib=",
             "--target=", "--sysroot=", "-march=", "-mcpu=", "-mtune=", "-fvisibility=",
@@ -695,6 +697,11 @@ fn content_flag_prefix(flag: &str) -> Option<(&'static str, &str)> {
     ["--warning-suppression-mappings=", "-fsanitize-ignorelist=", "-fsanitize-blacklist="]
         .into_iter()
         .find_map(|prefix| flag.strip_prefix(prefix).filter(|rest| !rest.is_empty()).map(|rest| (prefix, rest)))
+}
+
+// Languages that compile to one object, as selected by -x.
+fn supported_language(lang: &str) -> bool {
+    matches!(lang, "c" | "c++" | "objective-c" | "objective-c++" | "none")
 }
 
 fn unsupported(flag: &str) -> String {
@@ -890,9 +897,23 @@ fn parse_cacheable_compile(
         if a.starts_with("-M") {
             return Err(unsupported(a)); // Unsupported dependency output mode.
         }
+        // -Xclang passes the next argument to the compiler front end, which can
+        // load plugins or write other files. Name that argument in the reason.
+        if a == "-Xclang" {
+            return Err(unsupported(&format!("-Xclang {}", value(i)?)));
+        }
+        if let Some(lang) = a.strip_prefix("-x").filter(|lang| !lang.is_empty()) {
+            if !supported_language(lang) {
+                return Err(unsupported(a));
+            }
+            canonical_args.push(a.clone());
+            preprocess_args.push(a.clone());
+            i += 1;
+            continue;
+        }
         if flag_takes_separate_arg(a) {
             let next = value(i)?;
-            if a == "-x" && !matches!(next.as_str(), "c" | "c++" | "objective-c" | "objective-c++" | "none") {
+            if a == "-x" && !supported_language(next) {
                 return Err(unsupported(&format!("-x {next}")));
             }
             canonical_args.push(a.clone());

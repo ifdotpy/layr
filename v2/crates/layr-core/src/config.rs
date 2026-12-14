@@ -121,6 +121,22 @@ pub struct RepoConfig {
     /// Git settings for line folders. Read from the project-local `layr.toml` only.
     #[serde(default, skip_serializing_if = "GitDecl::is_empty")]
     pub git: GitDecl,
+    #[serde(default, skip_serializing_if = "RebaseDecl::is_empty")]
+    pub rebase: RebaseDecl,
+}
+
+/// `[rebase]` in `layr.toml`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RebaseDecl {
+    /// `rebase.stop_on_conflicts`: `layr git rebase` and `layr land --rebase` stop at the first
+    /// step with new conflicts and leave the line unchanged, as `--stop-on-conflicts` does.
+    /// Unset or false keeps ADR-0004: conflicts are recorded in the rebased commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_on_conflicts: Option<bool>,
+}
+
+impl RebaseDecl {
+    pub fn is_empty(&self) -> bool { self.stop_on_conflicts.is_none() }
 }
 
 /// `[git]` in the project-local `layr.toml`.

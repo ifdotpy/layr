@@ -173,14 +173,37 @@ lets Layr hash the dependency. For C/C++, `-W` warning flags are supported, but
 `-Wa,`, `-Wl,` and `-Wp,` are not. Each supported flag is part of the cache key
 as written. For `--warning-suppression-mappings=` and `-fsanitize-ignorelist=`,
 the key holds the file contents. `-mllvm` is supported only with LLVM options
-that Layr knows. A compiler invocation can bypass the object cache while the
-build directory stays warm.
+that Layr knows. Objective-C sources (`.m`, `.mm`) are cached with `-fobjc-arc`,
+`-fno-objc-arc`, `-fobjc-weak`, `-fblocks` and `-x objective-c` (also written
+`-xobjective-c`). `-Xclang` is not supported: it can load front-end plugins or
+write other files. The passthrough reason names its argument. A compiler
+invocation can bypass the object cache while the build directory stays warm.
 
 `layr sys stats` shows the number of uncached commands and the most frequent
 reasons, for example `unsupported flag -fexample`. The counts are also in
 `action_cache_stats.json` and in `layr sys stats --json`. Set `LAYR_CC_EXPLAIN=1`
 to make `layr-cc` print `layr-cc: passthrough: <reason>` on stderr for each
 uncached command.
+
+## Rebase conflicts
+
+By default (ADR-0004), `layr git rebase` never stops on a conflict. It records
+the conflicted files, with markers, in the rebased commits, moves the line and
+exits with code 0. The output says `with conflicts in: <files>`, and `--json`
+sets `has_conflicts`.
+
+To stop instead, use `layr git rebase <onto> --stop-on-conflicts`. To make
+this the default for a project, set it in `layr.toml`:
+
+```toml
+[rebase]
+stop_on_conflicts = true
+```
+
+With this setting, `layr git rebase` and `layr land --rebase` stop at the first
+commit with new conflicts. The command exits with a non-zero code and names the
+commit and the files. The line head and its files do not change. Conflicts that
+were already in the target or in the rebased commits do not stop the rebase.
 
 `close` and `land --close` use the same ignore rules as `status` on native and
 FUSE lines. Ignored untracked files, including an ignored `.env`, are discarded
