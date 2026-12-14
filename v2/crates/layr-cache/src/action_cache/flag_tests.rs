@@ -172,6 +172,14 @@ fn chromium_flags_are_accepted_and_keyed_verbatim() {
     ] {
         assert_ne!(key(&command("clang++", &[a])), key(&command("clang++", &[b])), "{a} vs {b}");
     }
+    // A direct hit replays a depfile that names the file, so its spelling is in the
+    // direct key. The object depends only on the contents and stays shared.
+    let copy = checkout.root.join("build/config/copy.txt");
+    fs::copy(checkout.out("A").join(SUPPRESSIONS), &copy).unwrap();
+    let spelled = |path: &str| command("clang++", &[&format!("--warning-suppression-mappings={path}")]);
+    let (original, copied) = (spelled(SUPPRESSIONS), spelled("../../build/config/copy.txt"));
+    assert_ne!(key(&original), key(&copied));
+    assert_eq!(checkout.parse(&original).unwrap().canonical_args, checkout.parse(&copied).unwrap().canonical_args);
     let mllvm = |v: &str| key(&command("clang++", &["-mllvm", v]));
     assert_ne!(mllvm("-split-threshold-for-reg-with-hint=0"), mllvm("-split-threshold-for-reg-with-hint=1"));
 }
@@ -197,6 +205,8 @@ fn unknown_and_unsafe_flags_pass_through_with_the_first_flag() {
         (&["--warning-suppression-mappings=missing.txt"], "unreadable file in --warning-suppression-mappings="),
         (&["-fno-ident", "-fnew-flag", "-fnewer-flag"], "unsupported flag -fnew-flag"),
     ];
+    let gcc = command("g++", &["-no-canonical-prefixes"]);
+    assert_eq!(checkout.parse(&gcc).err().as_deref(), Some("unsupported flag -no-canonical-prefixes"));
     for (flags, reason) in cases {
         assert_eq!(checkout.parse(&command("clang++", flags)).err().as_deref(), Some(*reason), "{flags:?}");
     }
@@ -259,7 +269,8 @@ fn real_flags(sdk: &mut String) -> Vec<&str> {
         "-fcomplete-member-pointers", "-no-canonical-prefixes", "-ftrivial-auto-var-init=pattern",
         "-fsanitize=array-bounds", "-fsanitize=return", "-fsanitize-trap=array-bounds", "-fsanitize-trap=return",
         "-fmodule-name=//src:a", "-ffile-compilation-dir=.", "-Wno-unused-variable", "-Wexit-time-destructors",
-        "-O2", "-g0", "-I../../src",
+        // Full debug info: with -ffile-compilation-dir=. the object must not hold the out-dir.
+        "-O2", "-g", "-I../../src",
     ];
     if cfg!(target_os = "macos")
         && let Ok(out) = Command::new("xcrun").arg("--show-sdk-path").output()
@@ -280,6 +291,7 @@ fn second_out_dir_hits_with_its_own_depfile() {
     let mut sdk = String::new();
     let args = command("clang++", &real_flags(&mut sdk));
     let (a, b) = (checkout.out("A"), checkout.out("B"));
+    // Relative paths make the two depfiles equal, so this compares only content.
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
     assert_eq!(checkout.build(&b, &args), Ok("hit"));
     let restored = (fs::read(b.join("obj/a.o")).unwrap(), fs::read_to_string(b.join("obj/a.o.d")).unwrap());

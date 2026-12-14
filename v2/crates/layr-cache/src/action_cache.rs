@@ -542,6 +542,9 @@ struct ParsedCompile {
     dep_flags: Vec<String>,
     dep_target_flags: Vec<String>,
     explicit_compilation_dir: bool,
+    /// Original spellings of content-keyed file flags. The compiler names these
+    /// files in the depfile, so a direct hit must match them too.
+    content_paths: Vec<String>,
     recorded_args: Option<Vec<String>>,
     canonical_args: Vec<String>,
     preprocess_args: Vec<String>,
@@ -566,6 +569,10 @@ fn is_supported_cc_binary(compiler: &str) -> bool {
         || base.starts_with("clang++-")
         || base.starts_with("gcc-")
         || base.starts_with("g++-")
+}
+
+fn is_clang_driver(compiler: &str) -> bool {
+    Path::new(compiler).file_name().and_then(|s| s.to_str()).is_some_and(|base| base.starts_with("clang"))
 }
 
 fn is_c_cpp_source(path: &Path) -> bool {
@@ -623,9 +630,6 @@ fn object_only_flag(arg: &str) -> bool {
         | "-fstack-protector" | "-fstack-protector-strong" | "-fstack-protector-all"
         | "-fno-stack-protector" | "-fmerge-all-constants" | "-fno-lifetime-dse"
         | "-fcomplete-member-pointers" | "-fdiagnostics-show-inlining-chain" | "-mno-outline"
-        // Changes how the driver spells its own path. Headers in the resource
-        // directory are still in the dependency list.
-        | "-no-canonical-prefixes"
     )
         || ["-D", "-U", "-I", "-F", "-iframework", "-isystem", "-iquote", "-idirafter", "-std=", "-stdlib=",
             "--target=", "--sysroot=", "-march=", "-mcpu=", "-mtune=", "-fvisibility=",
@@ -643,8 +647,9 @@ fn warning_flag(arg: &str) -> bool {
     })
 }
 
-// UBSan checks change only code generation. The driver lists any default
-// ignorelist they load (`ubsan_ignorelist.txt`) in the dependency file.
+// UBSan checks change only code generation. A default ignorelist they load
+// (`ubsan_ignorelist.txt`) is in the full `-M` dependency list, which the key
+// always uses, even when the caller asks for `-MMD`.
 const UBSAN_CHECKS: &[&str] = &[
     "undefined", "integer", "bounds", "nullability", "alignment", "array-bounds", "bool", "builtin",
     "enum", "float-cast-overflow", "float-divide-by-zero", "implicit-conversion",
@@ -759,6 +764,7 @@ fn parse_cacheable_compile(
     let mut input_file = None;
     let mut canonical_args: Vec<String> = Vec::new();
     let mut preprocess_args: Vec<String> = Vec::new();
+    let mut content_paths: Vec<String> = Vec::new();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -778,6 +784,19 @@ fn parse_cacheable_compile(
             let abs = resolve_under(cwd, Path::new(raw_path));
             let digest = profile_input_digest(db, &abs).ok_or_else(|| format!("unreadable file in {prefix}"))?;
             canonical_args.push(format!("{prefix}blake3:{digest}"));
+            preprocess_args.push(a.clone());
+            content_paths.push(a.clone());
+            i += 1;
+            continue;
+        }
+        // Clang runs itself as -cc1 and lists resource headers in the depfile.
+        // GCC finds cc1 and as relative to its own spelling, and only the
+        // driver binary is in the key.
+        if a == "-no-canonical-prefixes" {
+            if !is_clang_driver(compiler) {
+                return Err(unsupported(a));
+            }
+            canonical_args.push(a.clone());
             preprocess_args.push(a.clone());
             i += 1;
             continue;
@@ -935,6 +954,7 @@ fn parse_cacheable_compile(
         dep_flags,
         dep_target_flags,
         explicit_compilation_dir,
+        content_paths,
         canonical_args,
         preprocess_args,
     })
@@ -1097,6 +1117,14 @@ fn compute_direct_key(
     if parsed.dep_file.is_some() && parsed.dep_target_flags.is_empty() {
         hasher.update(parsed.output_spelling.as_bytes());
         hasher.update(b"\0");
+    }
+    // Empty for every command that was cacheable before, so those keys stay the same.
+    if !parsed.content_paths.is_empty() {
+        hasher.update(b"\0content-paths\0");
+        for flag in &parsed.content_paths {
+            hasher.update(flag.as_bytes());
+            hasher.update(b"\0");
+        }
     }
     hasher.update(source_hash.as_bytes());
     format!("dm:{}", hex::encode(hasher.finalize().as_bytes()))
