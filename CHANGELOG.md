@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.8](https://github.com/ifdotpy/layr/compare/v2.9.7...v2.9.8) (2026-12-14)
+
+
+### Bug Fixes
+
+* **cache:** Cache Chromium compile commands in layr-cc and report passthrough reasons ([#478](https://github.com/ifdotpy/layr/issues/478)) ([679f4db](https://github.com/ifdotpy/layr/commit/679f4db2e26ecb74e194cb044ddb7a1ad518a53c))
+
 ## [2.9.7](https://github.com/ifdotpy/layr/compare/v2.9.6...v2.9.7) (2026-12-14)
 
 
