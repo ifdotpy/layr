@@ -669,7 +669,13 @@ enum GitBridgeCmd {
         sub: StashCmd,
     },
     /// Rebase the current workspace onto another revision
-    Rebase { onto: String },
+    Rebase {
+        onto: String,
+        /// Stop at the first commit with new conflicts and leave the line unchanged.
+        /// `[rebase] stop_on_conflicts = true` in `layr.toml` makes this the default.
+        #[arg(long)]
+        stop_on_conflicts: bool,
+    },
     /// Apply a single commit onto the current workspace
     CherryPick { rev: String },
     /// Create a reverse commit undoing a revision
@@ -1548,7 +1554,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 StashCmd::Pop { stash_ref } => cmd_vcs::cmd_stash_pop(&ctx, stash_ref)?,
                 StashCmd::List => cmd_vcs::cmd_stash_list(&ctx)?,
             },
-            GitBridgeCmd::Rebase { onto } => cmd_vcs::cmd_rebase(&ctx, onto)?,
+            GitBridgeCmd::Rebase { onto, stop_on_conflicts } => cmd_vcs::cmd_rebase(&ctx, onto, stop_on_conflicts)?,
             GitBridgeCmd::CherryPick { rev } => cmd_vcs::cmd_cherry_pick(&ctx, rev)?,
             GitBridgeCmd::Revert { rev } => cmd_vcs::cmd_revert(&ctx, rev)?,
         },

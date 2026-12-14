@@ -1197,7 +1197,8 @@ pub(crate) fn execute_land(
     let mut landed_src_oid = String::new();
     for attempt in 0..max_attempts {
         if let Some(ref rb_line) = rebase_source_line {
-            let rb = repo.rebase(rb_line, &merge_dest_line)?;
+            let stop = stop_rebase_on_conflicts(&repo, rb_line, false)?;
+            let rb = repo.rebase_with(rb_line, &merge_dest_line, stop)?;
             if rb.has_conflicts {
                 let detail = if rb.conflicted_paths.is_empty() {
                     format!("rebase onto '{merge_dest_line}' left unresolved conflicts; resolve in '{rb_line}' before landing")
@@ -1377,10 +1378,20 @@ pub fn cmd_merge(
     Ok(0)
 }
 
-pub fn cmd_rebase(ctx: &CliCtx, onto: String) -> Result<()> {
+/// `--stop-on-conflicts`, or `[rebase] stop_on_conflicts` in the line's effective `layr.toml`.
+fn stop_rebase_on_conflicts(repo: &layr_core::Repo, line: &str, flag: bool) -> Result<bool> {
+    if flag {
+        return Ok(true);
+    }
+    let path = repo.get_line(line)?.map(|l| PathBuf::from(l.path));
+    Ok(repo.load_effective_config(path.as_deref())?.rebase.stop_on_conflicts.unwrap_or(false))
+}
+
+pub fn cmd_rebase(ctx: &CliCtx, onto: String, stop_on_conflicts: bool) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
-    let res = repo.rebase(&line, &onto)?;
+    let stop = stop_rebase_on_conflicts(&repo, &line, stop_on_conflicts)?;
+    let res = repo.rebase_with(&line, &onto, stop)?;
     if ctx.json {
         ctx.emit_json(&res)?;
         return Ok(());

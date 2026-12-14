@@ -191,7 +191,9 @@ fn unknown_and_unsafe_flags_pass_through_with_the_first_flag() {
         (&["-fno-new-unknown-flag"], "unsupported flag -fno-new-unknown-flag"),
         (&["-mllvm", "-info-output-file=stats.txt"], "unsupported flag -mllvm -info-output-file=stats.txt"),
         (&["-ivfsoverlay", "overlay.yaml"], "unsupported flag -ivfsoverlay"),
-        (&["-Xclang", "-add-plugin"], "unsupported flag -Xclang"),
+        (&["-Xclang", "-add-plugin"], "unsupported flag -Xclang -add-plugin"),
+        (&["-xassembler-with-cpp"], "unsupported flag -xassembler-with-cpp"),
+        (&["-x", "assembler"], "unsupported flag -x assembler"),
         (&["-Wp,-MD,extra.d"], "unsupported flag -Wp,-MD,extra.d"),
         (&["-Wa,--gdwarf-5"], "unsupported flag -Wa,--gdwarf-5"),
         (&["-Wl,-dead_strip"], "unsupported flag -Wl,-dead_strip"),
@@ -335,4 +337,52 @@ fn sysroot_and_isystem_header_edits_miss() {
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
     assert_ne!(object(), second);
     assert_eq!(checkout.build(&a, &args), Ok("hit"));
+}
+
+const OBJC_FLAGS: &[&str] = &["-fobjc-arc", "-fobjc-weak", "-fblocks", "-xobjective-c"];
+
+fn objc_command(compiler: &str, flags: &[&str]) -> Vec<String> {
+    let mut args = command(compiler, flags);
+    let input = args.iter().position(|a| a == "../../src/a.cc").unwrap();
+    args[input] = "../../src/a.m".into();
+    args
+}
+
+#[test]
+fn objective_c_flags_are_cached_and_keyed() {
+    let checkout = Checkout::new("objc");
+    fs::write(checkout.root.join("src/a.m"), r#"#include "a.h"
+__attribute__((objc_root_class)) @interface Box { id item; } - (int)value; @end
+@implementation Box - (int)value { int (^block)(void) = ^{ return VALUE; }; return block(); } @end
+"#).unwrap();
+    let args = objc_command("clang", OBJC_FLAGS);
+    let parsed = checkout.parse(&args).unwrap();
+    let mut expected: Vec<String> = OBJC_FLAGS.iter().map(|f| f.to_string()).collect();
+    expected.push("../../src/a.m".into());
+    assert_eq!(parsed.canonical_args, expected);
+    assert_eq!(parsed.preprocess_args, expected);
+
+    let version = "clang\0stub";
+    let ctx = ActionExecCtx { cwd: checkout.out("A"), ..ActionExecCtx::from_current_process() };
+    let source = blake3::hash(b"");
+    let key = |args: &[String]| compute_direct_key(version, &checkout.parse(args).unwrap(), &source, &ctx);
+    let full = key(&args);
+    for (index, flag) in OBJC_FLAGS.iter().enumerate() {
+        let mut flags = OBJC_FLAGS.to_vec();
+        flags.remove(index);
+        assert_ne!(key(&objc_command("clang", &flags)), full, "{flag} is not in the key");
+    }
+    assert_ne!(key(&objc_command("clang", &["-fobjc-arc"])), key(&objc_command("clang", &["-fno-objc-arc"])));
+
+    if !cfg!(target_os = "macos") || !system_clang() {
+        return;
+    }
+    let a = checkout.out("A");
+    assert_eq!(checkout.build(&a, &args), Ok("miss"));
+    let object = fs::read(a.join("obj/a.o")).unwrap();
+    fs::remove_file(a.join("obj/a.o")).unwrap();
+    assert_eq!(checkout.build(&a, &args), Ok("hit"));
+    assert_eq!(fs::read(a.join("obj/a.o")).unwrap(), object);
+    let stats = ActionCache::stats(&checkout.repo.db).unwrap();
+    assert_eq!((stats.hits, stats.misses, stats.passthroughs), (1, 1, 0));
 }

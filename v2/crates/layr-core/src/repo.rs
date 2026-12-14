@@ -490,6 +490,7 @@ impl Repo {
             }
             cfg.protect.extend(local.protect);
             cfg.caches.extend(local.caches);
+            if local.rebase.stop_on_conflicts.is_some() { cfg.rebase.stop_on_conflicts = local.rebase.stop_on_conflicts; }
         }
         Ok(())
     }
@@ -3637,6 +3638,12 @@ impl Repo {
     /// Rebase the commits unique to `line_name` onto `onto_rev`. Never aborts mid-rebase:
     /// conflicts are recorded first-class in the rebased commit (ADR-0004).
     pub fn rebase(&self, line_name: &str, onto_rev: &str) -> Result<MergeResult> {
+        self.rebase_with(line_name, onto_rev, false)
+    }
+
+    /// Like `rebase`. With `stop_on_conflicts`, a step whose merge conflicts fails the
+    /// rebase and names the files. The line head and its files do not change.
+    pub fn rebase_with(&self, line_name: &str, onto_rev: &str, stop_on_conflicts: bool) -> Result<MergeResult> {
         let mut line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         self.ensure_line_clean_for_tree_op(line_name, "rebasing")?;
 
@@ -3741,6 +3748,13 @@ impl Repo {
             let c_entries = self.read_git_tree_entries(&GitOid::from_hex(&c.tree_id)?)?;
             let (merged, mut conflicted, _hunks, auto_res) =
                 self.merge_git_tree_entries(&parent_entries, &onto_entries, &c_entries)?;
+            if stop_on_conflicts && !conflicted.is_empty() {
+                let subject = c.message.lines().next().unwrap_or_default();
+                bail!(
+                    "rebase onto {onto_rev} stopped at {} \"{subject}\": conflicts in: {}. Line '{line_name}' is unchanged.",
+                    short_oid(&c.oid), conflicted.join(", ")
+                );
+            }
             // Drop inherited conflicts from `new_tip` that `c` explicitly resolved relative to its parent,
             // while never clearing an independent unscoped v8 conflict that originated on `onto_oid`.
             let mut c_paths = Vec::new();
