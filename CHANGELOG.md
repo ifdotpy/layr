@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.10.0](https://github.com/ifdotpy/layr/compare/v2.9.10...v2.10.0) (2026-12-14)
+
+
+### Features
+
+* Support merge=union from .gitattributes for append-only files ([#484](https://github.com/ifdotpy/layr/issues/484)) ([1f70a6d](https://github.com/ifdotpy/layr/commit/1f70a6d57e5fe538cf515ec4a095757b5bce7b34))
+
 ## [2.9.10](https://github.com/ifdotpy/layr/compare/v2.9.9...v2.9.10) (2026-12-14)
 
 
