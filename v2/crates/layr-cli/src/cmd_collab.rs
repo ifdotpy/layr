@@ -732,6 +732,14 @@ pub fn cmd_cache_stats(ctx: &CliCtx) -> Result<()> {
             cc.misses
         );
     }
+    if cc.passthroughs > 0 {
+        println!("Uncached (layr-cc): {} commands; top reasons:", cc.passthroughs);
+        let mut reasons: Vec<_> = cc.passthrough_reasons.iter().collect();
+        reasons.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        for (reason, count) in reasons.into_iter().take(10) {
+            println!("  {count:>8}  {reason}");
+        }
+    }
     if rc.stored_entries > 0 || rc.hits > 0 || rc.misses > 0 {
         let mut rc_extra = Vec::new();
         if rc.remote_hits > 0 {

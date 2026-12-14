@@ -25,7 +25,7 @@ fn cached_compile(repo: &Repo, cwd: &Path, args: &[String]) -> Result<()> {
             assert!(ActionCache::store_prepared(&repo.pool, &repo.db, &miss)?.is_some());
         }
         ActionLookupOutcome::Hit { .. } => {}
-        ActionLookupOutcome::Passthrough => panic!("expected cacheable response file"),
+        ActionLookupOutcome::Passthrough { reason } => panic!("expected cacheable response file: {reason}"),
     }
     Ok(())
 }
@@ -104,18 +104,18 @@ fn cc_expands_before_flag_values_and_tracks_depfile_mode() -> Result<()> {
 
     for invalid in ["'VALUE=2'", "VALUE=\\2", "@nested", "VALUE=2\0", "\u{feff}VALUE=2", "VALUE=2\x0c"] {
         fs::write(&defines, invalid)?;
-        assert!(matches!(lookup()?, ActionLookupOutcome::Passthrough), "{invalid:?}");
+        assert!(matches!(lookup()?, ActionLookupOutcome::Passthrough { .. }), "{invalid:?}");
     }
     fs::remove_file(&defines)?;
-    assert!(matches!(lookup()?, ActionLookupOutcome::Passthrough));
+    assert!(matches!(lookup()?, ActionLookupOutcome::Passthrough { .. }));
     fs::write(&defines, "VALUE=2")?;
     for invalid in [
         "-MF output.d", "-MMD -MF -", "-MMD -MD", "-MG", "-Wp,-MMD,other.d",
-        "-Wunknown-layr-flag", "-g -gsplit-dwarf", "-gsplit-dwarf=split", "-fsyntax-only", "-fstack-usage",
+        "-Wa,--noexecstack", "-g -gsplit-dwarf", "-gsplit-dwarf=split", "-fsyntax-only", "-fstack-usage",
         "-ftime-trace", "-fsave-optimization-record", "-foptimization-record-file=report.yaml",
     ] {
         fs::write(&rsp, format!("-c main.c -o output.o -isystem sys {invalid}"))?;
-        assert!(matches!(lookup()?, ActionLookupOutcome::Passthrough), "{invalid:?}");
+        assert!(matches!(lookup()?, ActionLookupOutcome::Passthrough { .. }), "{invalid:?}");
     }
     drop(repo);
     fs::remove_dir_all(cwd)?;

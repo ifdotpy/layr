@@ -106,6 +106,9 @@ mod imp {
         Passthrough {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             degraded: Option<String>,
+            /// Why `layr-cc` did not cache the command. Absent for `layr-rustc`.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            reason: Option<String>,
         },
         Stored {
             #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,7 +188,9 @@ mod imp {
                 match outcome {
                     Ok(ActionLookupOutcome::Hit { .. }) => CcResp::Hit { degraded },
                     Ok(ActionLookupOutcome::Miss(prepared)) => CcResp::Miss { prepared, degraded },
-                    Ok(ActionLookupOutcome::Passthrough) => CcResp::Passthrough { degraded },
+                    Ok(ActionLookupOutcome::Passthrough { reason }) => {
+                        CcResp::Passthrough { degraded, reason: Some(reason) }
+                    }
                     Err(e) => CcResp::Error { message: e.to_string() },
                 }
             }
@@ -216,7 +221,7 @@ mod imp {
                 match outcome {
                     Ok(RustcLookupOutcome::Hit { .. }) => CcResp::Hit { degraded },
                     Ok(RustcLookupOutcome::Miss(prepared)) => CcResp::RustcMiss { prepared, degraded },
-                    Ok(RustcLookupOutcome::Passthrough) => CcResp::Passthrough { degraded },
+                    Ok(RustcLookupOutcome::Passthrough) => CcResp::Passthrough { degraded, reason: None },
                     Err(e) => CcResp::Error { message: e.to_string() },
                 }
             }
@@ -456,8 +461,11 @@ mod imp {
                 emit_deg(degraded);
                 return Some(0);
             }
-            CcResp::Passthrough { degraded } => {
+            CcResp::Passthrough { degraded, reason } => {
                 emit_deg(degraded);
+                if let Some(reason) = reason {
+                    layr_cache::explain_passthrough(&reason);
+                }
                 return Some(run_real_compiler(args));
             }
             CcResp::Miss { prepared, degraded } if !is_rustc => {
@@ -606,10 +614,17 @@ mod tests {
         assert_eq!(fs::read(&out).unwrap(), obj1);
         assert!(dep.is_file());
 
+        // An unsupported flag runs the compiler, and the daemon records why.
+        let mut unsupported = args.clone();
+        unsupported.insert(1, "-fno-new-unknown-flag-for-test".into());
+        assert!(try_exec_via_cc_daemon(&home, "demo", &unsupported).is_some());
+
         let stats = ActionCache::stats(&repo.db).unwrap();
         assert_eq!(stats.misses, 1);
         assert_eq!(stats.hits, 1);
         assert_eq!(stats.direct_hits, 1);
+        assert_eq!(stats.passthroughs, 1);
+        assert_eq!(stats.passthrough_reasons.get("unsupported flag -fno-new-unknown-flag-for-test"), Some(&1));
 
         let _ = shutdown_tx.send(());
         drop(rt);
