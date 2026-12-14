@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.10](https://github.com/ifdotpy/layr/compare/v2.9.9...v2.9.10) (2026-12-14)
+
+
+### Bug Fixes
+
+* Add opt-in stop on rebase conflicts and cache Objective-C compiles in layr-cc ([#482](https://github.com/ifdotpy/layr/issues/482)) ([a1fee25](https://github.com/ifdotpy/layr/commit/a1fee25088378d81488cbf38055a64cc629657a4))
+
 ## [2.9.9](https://github.com/ifdotpy/layr/compare/v2.9.8...v2.9.9) (2026-12-14)
 
 
