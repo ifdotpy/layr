@@ -50,14 +50,28 @@ pub fn merge_3way(base: &[u8], ours: &[u8], theirs: &[u8]) -> MergeOutcome {
 }
 
 pub fn merge_3way_for_path(_path: Option<&str>, base: &[u8], ours: &[u8], theirs: &[u8]) -> MergeOutcome {
+    merge_text(base, ours, theirs, false).0
+}
+
+/// Git's `merge=union` for one file, limited to pure insertions: where both sides inserted
+/// lines at the same place, keep ours, then theirs, without markers. Returns the content and
+/// the number of such regions. Returns `None` when any region also changed existing lines, or
+/// for binary content: that stays a normal conflict.
+pub fn merge_3way_union(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let (res, regions) = merge_text(base, ours, theirs, true);
+    (!res.has_conflicts).then_some((res.content, regions))
+}
+
+fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOutcome, usize) {
+    let mut union_regions = 0usize;
     if ours == theirs {
-        return MergeOutcome { content: ours.to_vec(), has_conflicts: false, auto_resolved: false };
+        return (MergeOutcome { content: ours.to_vec(), has_conflicts: false, auto_resolved: false }, 0);
     }
     if ours == base {
-        return MergeOutcome { content: theirs.to_vec(), has_conflicts: false, auto_resolved: false };
+        return (MergeOutcome { content: theirs.to_vec(), has_conflicts: false, auto_resolved: false }, 0);
     }
     if theirs == base {
-        return MergeOutcome { content: ours.to_vec(), has_conflicts: false, auto_resolved: false };
+        return (MergeOutcome { content: ours.to_vec(), has_conflicts: false, auto_resolved: false }, 0);
     }
 
     let (Ok(b_str), Ok(o_str), Ok(t_str)) = (
@@ -72,7 +86,7 @@ pub fn merge_3way_for_path(_path: Option<&str>, base: &[u8], ours: &[u8], theirs
         marker.extend_from_slice(b"\n=======\n");
         marker.extend_from_slice(theirs);
         marker.extend_from_slice(b"\n>>>>>>> theirs (binary)\n");
-        return MergeOutcome { content: marker, has_conflicts: true, auto_resolved: false };
+        return (MergeOutcome { content: marker, has_conflicts: true, auto_resolved: false }, 0);
     };
 
     let base_lines: Vec<&str> = b_str.lines().collect();
@@ -141,6 +155,10 @@ pub fn merge_3way_for_path(_path: Option<&str>, base: &[u8], ours: &[u8], theirs
                     let theirs_span = apply_hunks_in_span(&base_lines, span_start, span_end, &theirs_hunks[t_start_idx..ti]);
                     if ours_span == theirs_span {
                         out.extend(ours_span);
+                    } else if union && span_start == span_end {
+                        union_regions += 1;
+                        out.extend(ours_span);
+                        out.extend(theirs_span);
                     } else {
                         has_conflicts = true;
                         out.push(CONFLICT_START.to_string());
@@ -177,7 +195,7 @@ pub fn merge_3way_for_path(_path: Option<&str>, base: &[u8], ours: &[u8], theirs
     if !joined.is_empty() && (o_str.ends_with('\n') || t_str.ends_with('\n')) {
         joined.push('\n');
     }
-    MergeOutcome { content: joined.into_bytes(), has_conflicts, auto_resolved: false }
+    (MergeOutcome { content: joined.into_bytes(), has_conflicts, auto_resolved: false }, union_regions)
 }
 
 /// Extract compact structured conflict hunks (±2 context lines) from a merged file containing
@@ -439,6 +457,33 @@ mod tests {
         assert_eq!(first.id(), compact.id());
         assert!(first.stat.is_empty() && first.ranges.is_empty());
         assert!(first.patch.contains("first") && !first.patch.contains("second"));
+    }
+
+    #[test]
+    fn union_keeps_both_appends_ours_first_and_refuses_rewrites() {
+        let base = b"# Log\n\n## D001\nfirst\n";
+        let ours = b"# Log\n\n## D001\nfirst\n\n## D002\ntarget entry\n";
+        let theirs = b"# Log\n\n## D001\nfirst\n\n## D003\nreplayed entry\n";
+        // Without union this is a conflict, and the plain merge does not change.
+        let plain = merge_3way(base, ours, theirs);
+        assert!(plain.has_conflicts);
+        assert_eq!(merge_3way_for_path(Some("docs/decision-log.md"), base, ours, theirs), plain);
+        let (content, regions) = merge_3way_union(base, ours, theirs).unwrap();
+        assert_eq!(regions, 1);
+        assert_eq!(content, b"# Log\n\n## D001\nfirst\n\n## D002\ntarget entry\n\n## D003\nreplayed entry\n".to_vec());
+        assert!(!contains_conflict_markers(&content));
+
+        // Two separate insertion points are two regions.
+        let base2 = b"a\nb\n";
+        let (content, regions) = merge_3way_union(base2, b"a\nx\nb\ny\n", b"a\nX\nb\nY\n").unwrap();
+        assert_eq!((content, regions), (b"a\nx\nX\nb\ny\nY\n".to_vec(), 2));
+
+        // Both sides rewrote the same existing line: a real conflict, even with union.
+        assert!(merge_3way_union(base, b"# Log\n\n## D001\nours\n", b"# Log\n\n## D001\ntheirs\n").is_none());
+        // One append plus one rewrite of existing lines in the same file: still a conflict.
+        assert!(merge_3way_union(base2, b"a\nx\nb\nours\n", b"a\nX\ntheirs\n").is_none());
+        // Binary content never takes union.
+        assert!(merge_3way_union(b"\xff", b"\xff\x01", b"\xff\x02").is_none());
     }
 
     #[test]

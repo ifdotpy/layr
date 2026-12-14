@@ -1195,10 +1195,12 @@ pub(crate) fn execute_land(
     };
     let mut final_res = None;
     let mut landed_src_oid = String::new();
+    let mut rebase_union = Vec::new();
     for attempt in 0..max_attempts {
         if let Some(ref rb_line) = rebase_source_line {
             let stop = stop_rebase_on_conflicts(&repo, rb_line, false)?;
             let rb = repo.rebase_with(rb_line, &merge_dest_line, stop)?;
+            rebase_union = rb.union_merged.clone();
             if rb.has_conflicts {
                 let detail = if rb.conflicted_paths.is_empty() {
                     format!("rebase onto '{merge_dest_line}' left unresolved conflicts; resolve in '{rb_line}' before landing")
@@ -1289,7 +1291,10 @@ pub(crate) fn execute_land(
             Err(e) => return Err(e),
         }
     }
-    let res = final_res.expect("land attempt produced result");
+    let mut res: layr_core::MergeResult = final_res.expect("land attempt produced result");
+    let merge_union = std::mem::take(&mut res.union_merged);
+    res.union_merged = rebase_union;
+    layr_core::add_union_merges(&mut res.union_merged, merge_union);
     let close_target = if !extra.close || res.has_conflicts { None }
         else if source != merge_dest_line && source != "main" && repo.get_line(source)?.is_some() { Some(source.to_owned()) }
         else if merge_dest_line != line && line != "main" { Some(line) }
@@ -1360,6 +1365,7 @@ pub fn cmd_merge(
                 ctx.emit_json(&res)?;
                 return Ok(0);
             }
+            print_union_merged(&res.union_merged);
             if res.has_conflicts {
                 println!(
                     "Merged into {} with conflicts in: {}",
@@ -1376,6 +1382,13 @@ pub fn cmd_merge(
         }
     }
     Ok(0)
+}
+
+/// One line per file that `merge=union` merged, so no file changes without a report.
+fn print_union_merged(list: &[layr_core::UnionMerge]) {
+    for u in list {
+        println!("union-merged: {} ({} region{})", u.path, u.regions, if u.regions == 1 { "" } else { "s" });
+    }
 }
 
 /// `--stop-on-conflicts`, or `[rebase] stop_on_conflicts` in the line's effective `layr.toml`.
@@ -1396,6 +1409,7 @@ pub fn cmd_rebase(ctx: &CliCtx, onto: String, stop_on_conflicts: bool) -> Result
         ctx.emit_json(&res)?;
         return Ok(());
     }
+    print_union_merged(&res.union_merged);
     if res.has_conflicts {
         println!(
             "Rebased onto {onto} -> {} with conflicts in: {}",
@@ -1426,6 +1440,7 @@ pub fn cmd_stash_pop(ctx: &CliCtx, stash_ref: Option<String>) -> Result<()> {
     if ctx.json {
         return ctx.emit_json(&res);
     }
+    print_union_merged(&res.union_merged);
     if res.has_conflicts {
         println!(
             "Restored stash into working tree with conflicts ({} file(s)); stash kept",
@@ -1460,6 +1475,7 @@ pub fn cmd_cherry_pick(ctx: &CliCtx, rev: String) -> Result<()> {
     if ctx.json {
         return ctx.emit_json(&res);
     }
+    print_union_merged(&res.union_merged);
     println!(
         "Cherry-picked {rev} -> {} (conflicts={})",
         short_oid(&res.commit_oid),
@@ -1475,6 +1491,7 @@ pub fn cmd_revert(ctx: &CliCtx, rev: String) -> Result<()> {
     if ctx.json {
         return ctx.emit_json(&res);
     }
+    print_union_merged(&res.union_merged);
     println!(
         "Reverted {rev} -> {} (conflicts={})",
         short_oid(&res.commit_oid),

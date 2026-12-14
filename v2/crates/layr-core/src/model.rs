@@ -159,6 +159,26 @@ pub struct MergeResult {
     /// Paths whose pure insert/insert collisions were deterministically auto-resolved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_resolved_paths: Vec<String>,
+    /// Files merged with `merge=union` from `.gitattributes`, with the number of regions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub union_merged: Vec<UnionMerge>,
+}
+
+/// One file where `merge=union` kept both sides' inserted lines instead of a conflict.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnionMerge {
+    pub path: String,
+    pub regions: usize,
+}
+
+/// Add `more` to `list`, summing the regions of the same path.
+pub fn add_union_merges(list: &mut Vec<UnionMerge>, more: impl IntoIterator<Item = UnionMerge>) {
+    for m in more {
+        match list.iter_mut().find(|u| u.path == m.path) {
+            Some(u) => u.regions += m.regions,
+            None => list.push(m),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

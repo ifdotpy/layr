@@ -205,6 +205,26 @@ commit with new conflicts. The command exits with a non-zero code and names the
 commit and the files. The line head and its files do not change. Conflicts that
 were already in the target or in the rebased commits do not stop the rebase.
 
+### Union merge for append-only files
+
+A file with `merge=union` in `.gitattributes` merges like Git's union driver,
+for pure insertions only. Example:
+
+```gitattributes
+docs/decision-log.md merge=union
+```
+
+When both sides inserted lines at the same place, the merge keeps the target's
+lines first, then the incoming lines, without conflict markers. If both sides
+also changed existing lines of the file, the file is a normal conflict. Rebase,
+`land`, `land --rebase`, cherry-pick, revert and stash pop print one line per
+file, for example `union-merged: docs/decision-log.md (1 region)`. With
+`--json`, the result has the same list in `union_merged`. A union-merged file
+is not a conflict, so it does not stop a rebase with `stop_on_conflicts`.
+Layr reads the `merge` attribute from every `.gitattributes` in the target tree.
+Deeper files win over shallower ones, and later lines win over earlier ones.
+Other merge drivers and other attributes are not supported.
+
 `close` and `land --close` use the same ignore rules as `status` on native and
 FUSE lines. Ignored untracked files, including an ignored `.env`, are discarded
 with the line. Unsaved tracked and private changes still prevent closing.

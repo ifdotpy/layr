@@ -125,6 +125,7 @@ pub struct PreparedMerge {
     pub conflicted_paths: Vec<String>,
     pub conflict_hunks: Vec<layr_api::ConflictHunk>,
     pub auto_resolved_paths: Vec<String>,
+    pub union_merged: Vec<UnionMerge>,
     pub op_summary: String,
 }
 
@@ -3516,6 +3517,7 @@ impl Repo {
                 conflicted_paths: Vec::new(),
                 conflict_hunks: Vec::new(),
                 auto_resolved_paths: Vec::new(),
+                union_merged: Vec::new(),
                 op_summary: format!("ff-merge {source_rev} into {line_name}"),
             });
         }
@@ -3525,7 +3527,7 @@ impl Repo {
         let theirs_c = self.get_commit(&theirs_oid)?.ok_or_else(|| anyhow!("commit '{theirs_oid}' not found"))?;
         let ours_entries = self.read_git_tree_entries(&GitOid::from_hex(&ours_c.tree_id)?)?;
         let theirs_entries = self.read_git_tree_entries(&GitOid::from_hex(&theirs_c.tree_id)?)?;
-        let (merged, mut conflicted, conflict_hunks, auto_resolved_paths) = self.merge_git_tree_entries(&base_entries, &ours_entries, &theirs_entries)?;
+        let (merged, mut conflicted, conflict_hunks, auto_resolved_paths, union_merged) = self.merge_git_tree_entries(&base_entries, &ours_entries, &theirs_entries)?;
         self.inherit_parent_conflict_paths(&[(&ours_oid, ours_c.has_conflicts), (&theirs_oid, theirs_c.has_conflicts)], &mut conflicted)?;
         let inherited_conflict = conflicted.is_empty() && (ours_c.has_conflicts || theirs_c.has_conflicts) && self.tree_entries_carry_conflict_markers(&merged, merged.keys())?;
         let msg = format!("Merge {} into {line_name}", short_oid(&theirs_oid));
@@ -3537,7 +3539,7 @@ impl Repo {
         Ok(PreparedMerge {
             line_name: line_name.to_string(), source_rev: source_rev.to_string(), target_ref: line.attached_ref.clone(),
             base_oid: ours_oid, base_ref_oid, expected_target_oid, old_heads, candidate_oid: commit.oid, is_fast_forward: false,
-            has_conflicts: !conflicted.is_empty() || commit.has_conflicts, conflicted_paths: conflicted, conflict_hunks, auto_resolved_paths, op_summary: msg,
+            has_conflicts: !conflicted.is_empty() || commit.has_conflicts, conflicted_paths: conflicted, conflict_hunks, auto_resolved_paths, union_merged, op_summary: msg,
         })
     }
 
@@ -3625,6 +3627,7 @@ impl Repo {
             conflicted_paths: prep.conflicted_paths,
             conflict_hunks: prep.conflict_hunks,
             auto_resolved_paths: prep.auto_resolved_paths,
+            union_merged: prep.union_merged,
         })
     }
 
@@ -3672,6 +3675,7 @@ impl Repo {
                 conflicted_paths: Vec::new(),
                 conflict_hunks: Vec::new(),
                 auto_resolved_paths: Vec::new(),
+                union_merged: Vec::new(),
             });
         }
 
@@ -3718,7 +3722,7 @@ impl Repo {
                         let (p1, p2) = (self.read_commit_git_entries(&c.parents[0])?, self.read_commit_git_entries(&c.parents[1])?);
                         let lca = self.merge_base(&c.parents[0], &c.parents[1])?
                             .map(|b| self.read_commit_git_entries(&b)).transpose()?.unwrap_or_default();
-                        let (auto_merged, _, _, _) = self.merge_git_tree_entries(&lca, &p1, &p2)?;
+                        let (auto_merged, _, _, _, _) = self.merge_git_tree_entries(&lca, &p1, &p2)?;
                         let actual = self.read_git_tree_entries(&GitOid::from_hex(&c.tree_id)?)?;
                         if actual.len() != auto_merged.len()
                             || actual.iter().any(|(k, v)| auto_merged.get(k).is_none_or(|av| !av.same_as(v)))
@@ -3733,6 +3737,7 @@ impl Repo {
         let mut new_tip = onto_oid;
         let mut last_conflicts = Vec::new();
         let mut all_auto = Vec::new();
+        let mut all_union = Vec::new();
         let mut onto_entries = self.read_commit_git_entries(&new_tip)?;
         let mut onto_has_conflicts = self.get_commit(&new_tip)?.map(|c| c.has_conflicts).unwrap_or(false);
         let onto_root_legacy = onto_has_conflicts && {
@@ -3746,7 +3751,7 @@ impl Repo {
                 None => BTreeMap::new(),
             };
             let c_entries = self.read_git_tree_entries(&GitOid::from_hex(&c.tree_id)?)?;
-            let (merged, mut conflicted, _hunks, auto_res) =
+            let (merged, mut conflicted, _hunks, auto_res, union_res) =
                 self.merge_git_tree_entries(&parent_entries, &onto_entries, &c_entries)?;
             if stop_on_conflicts && !conflicted.is_empty() {
                 let subject = c.message.lines().next().unwrap_or_default();
@@ -3778,6 +3783,7 @@ impl Repo {
             for cp in c_paths {
                 if !conflicted.contains(&cp) { conflicted.push(cp); }
             }
+            add_union_merges(&mut all_union, union_res);
             for p in auto_res {
                 if !all_auto.contains(&p) { all_auto.push(p); }
             }
@@ -3817,6 +3823,7 @@ impl Repo {
             conflicted_paths: last_conflicts,
             conflict_hunks: final_hunks,
             auto_resolved_paths: all_auto,
+            union_merged: all_union,
         })
     }
 
@@ -4029,7 +4036,7 @@ impl Repo {
             }
         }
 
-        let (merged, conflicted, conflict_hunks, auto_resolved_paths) =
+        let (merged, conflicted, conflict_hunks, auto_resolved_paths, union_merged) =
             self.merge_git_tree_entries(&base_entries, &head_entries, &stash_entries)?;
 
         let root = Path::new(&line.path);
@@ -4158,6 +4165,7 @@ impl Repo {
             conflicted_paths: conflicted,
             conflict_hunks,
             auto_resolved_paths,
+            union_merged,
         })
     }
 
