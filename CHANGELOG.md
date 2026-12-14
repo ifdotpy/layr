@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.11.1](https://github.com/ifdotpy/layr/compare/v2.11.0...v2.11.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* Stop cherry-pick, revert and stash pop on new conflicts like rebase ([#488](https://github.com/ifdotpy/layr/issues/488)) ([7878d6b](https://github.com/ifdotpy/layr/commit/7878d6b2823541993a35c1f901a9f20d92fa36a2))
+
 ## [2.11.0](https://github.com/ifdotpy/layr/compare/v2.10.0...v2.11.0) (2026-12-14)
 
 
