@@ -851,6 +851,9 @@ impl CacheManager {
                     rep.inherited_from = Some(entry.commit_oid);
                     rep.tree_id = Some(entry.tree_id);
                     rep.baseline_mtime = Some(eff_baseline);
+                    if !reloc.warnings.is_empty() {
+                        rep.diagnostic = Some(reloc.warnings.join("; "));
+                    }
                     rep.relocate_report = Some(reloc);
                     if link {
                         install_managed_symlink(&rep.native_dir, &rep.symlink_path)?;

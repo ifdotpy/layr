@@ -6,6 +6,8 @@
 //! with a single diagnostic rather than corrupting a build.
 
 pub(crate) mod clang;
+#[cfg(test)]
+mod cargo_tests;
 
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -202,6 +204,10 @@ pub struct RelocateReport {
     pub checked_files: usize,
     pub baseline_mtime: Option<i64>,
     pub notes: Vec<String>,
+    /// Problems the restore worked around, such as an invalidated Cargo unit.
+    /// The fork output shows them next to the cache outcome.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -339,24 +345,29 @@ impl CacheAdapter for CargoAdapter {
         };
 
         let mut work: Vec<(PathBuf, CargoFileKind)> = Vec::new();
-        collect_cargo_metadata_files(&ctx.cache_dir, false, false, false, &mut work)?;
+        collect_cargo_metadata_files(&ctx.cache_dir, CargoWalk::default(), &mut work)?;
 
         let rewritten = AtomicUsize::new(0);
         let checked = AtomicUsize::new(0);
         let baseline = clamp_baseline_mtime(ctx.baseline_mtime);
+        let broken = std::sync::Mutex::new(Vec::new());
 
         work.par_iter().try_for_each(|(path, kind)| -> Result<()> {
             checked.fetch_add(1, Ordering::Relaxed);
             match kind {
                 CargoFileKind::DepInfo => {
-                    let changed = relocate_dep_info_file(
+                    match relocate_dep_info_file(
                         path,
                         if need_rewrite { old_prefix.as_deref() } else { None },
                         &new_prefix,
                         baseline,
-                    )?;
-                    if changed {
-                        rewritten.fetch_add(1, Ordering::Relaxed);
+                    )? {
+                        Ok(true) => {
+                            rewritten.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(false) => {}
+                        // Handled per unit below, so one bad file does not drop the cache.
+                        Err(problem) => broken.lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), problem)),
                     }
                     clamp_file_mtime_to_baseline(path, baseline, true)?;
                 }
@@ -421,6 +432,25 @@ impl CacheAdapter for CargoAdapter {
             Ok(())
         })?;
 
+        let mut warnings = Vec::new();
+        let mut broken = broken.into_inner().unwrap_or_else(|e| e.into_inner());
+        broken.sort();
+        let mut invalidated = HashSet::new();
+        for (path, problem) in broken {
+            let file = path.strip_prefix(&ctx.cache_dir).unwrap_or(&path).display().to_string();
+            match cargo_unit_fingerprint(&ctx.cache_dir, &path) {
+                Some(unit) => {
+                    let name = unit.strip_prefix(&ctx.cache_dir).unwrap_or(&unit).display().to_string();
+                    if invalidated.insert(unit.clone()) {
+                        fs::remove_dir_all(&unit).with_context(|| format!("invalidate Cargo unit {}", unit.display()))?;
+                    }
+                    warnings.push(format!("invalidated cargo unit {name}: {problem} in {file}"));
+                }
+                // Cargo reads its own fingerprint files to decide freshness, not this file.
+                None => warnings.push(format!("left {file} unchanged: {problem}")),
+            }
+        }
+
         let mut notes = Vec::new();
         if let Some(old) = old_prefix {
             if need_rewrite {
@@ -433,6 +463,7 @@ impl CacheAdapter for CargoAdapter {
             checked_files: checked.load(Ordering::Relaxed),
             baseline_mtime: Some(baseline),
             notes,
+            warnings,
         })
     }
 
@@ -456,11 +487,58 @@ impl CacheAdapter for CargoAdapter {
     }
 }
 
-fn collect_cargo_metadata_files(
-    dir: &Path,
+/// Position of the walk in a Cargo target directory.
+#[derive(Clone, Copy, Debug, Default)]
+struct CargoWalk {
     in_fingerprint: bool,
     in_run: bool,
     in_build: bool,
+    /// Directory levels below a profile's `build/`.
+    build_depth: Option<usize>,
+    /// Inside a build script's `OUT_DIR`, or below a unit's `out/`. Cargo writes
+    /// no metadata there: the files can be anything, including other `.d` formats.
+    foreign: bool,
+}
+
+impl CargoWalk {
+    fn enter(self, parent: &Path, name: &str) -> Self {
+        let mut next = self;
+        next.in_fingerprint |= name == ".fingerprint" || name == "fingerprint";
+        next.in_run |= name == "run";
+        next.in_build |= name == "build";
+        if self.foreign {
+            return next;
+        }
+        match self.build_depth {
+            None if name == "build" && !self.in_fingerprint => next.build_depth = Some(0),
+            None => {}
+            Some(depth) => {
+                next.build_depth = Some(depth + 1);
+                // `build/<pkg>-<hash>/out` is always a build script's OUT_DIR. In the
+                // Cargo 1.100 layout `build/<pkg>/<hash>/out` holds rustc's own outputs
+                // for a compile unit, and is the OUT_DIR of a unit that has `run/`.
+                let script_out = name == "out"
+                    && (depth == 1 && is_classic_unit(parent) || depth == 2 && parent.join("run").is_dir());
+                next.foreign = script_out || depth >= 3;
+            }
+        }
+        next
+    }
+}
+
+// `<pkg>-<16 hex digits>` as in `build/<pkg>-<hash>` and `.fingerprint/<pkg>-<hash>`.
+fn unit_hash(name: &str) -> Option<&str> {
+    let (_, hash) = name.rsplit_once('-')?;
+    (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash)
+}
+
+fn is_classic_unit(dir: &Path) -> bool {
+    dir.file_name().and_then(|n| n.to_str()).and_then(unit_hash).is_some()
+}
+
+fn collect_cargo_metadata_files(
+    dir: &Path,
+    walk: CargoWalk,
     out: &mut Vec<(PathBuf, CargoFileKind)>,
 ) -> Result<()> {
     for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
@@ -477,29 +555,57 @@ fn collect_cargo_metadata_files(
         if ft.is_dir() {
             // Support both classic Cargo `.fingerprint/` / `build/<crate>-<hash>/`
             // and Cargo 1.100 `build/<crate>/<hash>/fingerprint/` / `run/`.
-            let child_in_fp = in_fingerprint || fname == ".fingerprint" || fname == "fingerprint";
-            let child_in_run = in_run || fname == "run";
-            let child_in_build = in_build || fname == "build";
-            collect_cargo_metadata_files(&path, child_in_fp, child_in_run, child_in_build, out)?;
+            collect_cargo_metadata_files(&path, walk.enter(dir, &fname), out)?;
         } else if ft.is_file() {
-            if path.extension().and_then(|e| e.to_str()) == Some("d") {
-                out.push((path, CargoFileKind::DepInfo));
-            } else if in_fingerprint
-                && path.extension().and_then(|e| e.to_str()) == Some("json")
-            {
-                out.push((path, CargoFileKind::FingerprintJson));
-            } else if (in_run || in_build) && (fname == "root-output" || fname == "output") {
-                out.push((path, CargoFileKind::RootOutput));
-            } else if in_build && fname == "CMakeCache.txt" {
-                out.push((path, CargoFileKind::StaleBuildCache));
-            } else if in_fingerprint || fname == "invoked.timestamp" {
-                out.push((path, CargoFileKind::Timestamp));
+            let kind = if walk.in_build && fname == "CMakeCache.txt" {
+                CargoFileKind::StaleBuildCache
+            } else if walk.foreign {
+                CargoFileKind::Artifact
+            } else if path.extension().and_then(|e| e.to_str()) == Some("d") {
+                CargoFileKind::DepInfo
+            } else if walk.in_fingerprint && path.extension().and_then(|e| e.to_str()) == Some("json") {
+                CargoFileKind::FingerprintJson
+            } else if (walk.in_run || walk.in_build) && (fname == "root-output" || fname == "output") {
+                CargoFileKind::RootOutput
+            } else if walk.in_fingerprint || fname == "invoked.timestamp" {
+                CargoFileKind::Timestamp
             } else {
-                out.push((path, CargoFileKind::Artifact));
-            }
+                CargoFileKind::Artifact
+            };
+            out.push((path, kind));
         }
     }
     Ok(())
+}
+
+/// The fingerprint directory of the Cargo unit that wrote the dep-info file `path`.
+/// Removing it makes Cargo rebuild that unit (and its dependents) and nothing else.
+fn cargo_unit_fingerprint(cache_dir: &Path, path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let parent_name = parent.file_name()?.to_str()?;
+    // Cargo 1.100: build/<pkg>/<hash>/out/<crate>-<hash>.d
+    if parent_name == "out" {
+        let fingerprint = parent.parent()?.join("fingerprint");
+        return fingerprint.is_dir().then_some(fingerprint);
+    }
+    // Classic: build/<pkg>-<hash>/<script>-<hash>.d shares its unit name with .fingerprint/.
+    let grandparent = parent.parent()?;
+    if grandparent.file_name()? == "build" && is_classic_unit(parent) {
+        let fingerprint = grandparent.parent()?.join(".fingerprint").join(parent_name);
+        return fingerprint.is_dir().then_some(fingerprint);
+    }
+    // Classic: deps/<crate>-<hash>.d and examples/<name>-<hash>.d. The unit is the
+    // one fingerprint directory with the same hash.
+    if matches!(parent_name, "deps" | "examples") {
+        let hash = unit_hash(path.file_stem()?.to_str()?)?;
+        let mut units = fs::read_dir(grandparent.join(".fingerprint")).ok()?.filter_map(|e| {
+            let e = e.ok()?;
+            (e.file_name().to_str().and_then(unit_hash) == Some(hash)).then(|| e.path())
+        });
+        let unit = units.next()?;
+        return (units.next().is_none() && unit.starts_with(cache_dir)).then_some(unit);
+    }
+    None
 }
 
 fn relocate_plain_path_file(
@@ -555,26 +661,27 @@ fn relocate_dep_info_file(
     old_prefix: Option<&str>,
     new_prefix: &str,
     baseline_mtime: i64,
-) -> Result<bool> {
+) -> Result<Result<bool, String>> {
     let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
     let orig_mtime = meta.modified().ok();
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     if bytes.contains(&0) {
-        bail!("corrupted Cargo dep-info (NUL byte) in {}", path.display());
+        return Ok(Err("corrupted Cargo dep-info (NUL byte)".into()));
     }
-    let text = std::str::from_utf8(&bytes)
-        .with_context(|| format!("corrupted Cargo dep-info (invalid UTF-8) in {}", path.display()))?;
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(Err("corrupted Cargo dep-info (invalid UTF-8)".into()));
+    };
 
     // Validate basic dep-info structure: non-empty `.d` files must contain a `target: deps` header.
     let first_non_empty = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'));
     if let Some(line) = first_non_empty {
         if !line.contains(':') {
-            bail!("corrupted Cargo dep-info (missing ':' separator) in {}", path.display());
+            return Ok(Err("corrupted Cargo dep-info (missing ':' separator)".into()));
         }
     }
 
     let Some(old) = old_prefix else {
-        return Ok(false);
+        return Ok(Ok(false));
     };
 
     let old_escaped = old.replace(' ', "\\ ");
@@ -588,12 +695,12 @@ fn relocate_dep_info_file(
     updated = updated.replace(old, new_prefix);
 
     if updated == text {
-        return Ok(false);
+        return Ok(Ok(false));
     }
 
     fs::write(path, updated.as_bytes()).with_context(|| format!("write {}", path.display()))?;
     set_clean_mtime(path, orig_mtime, baseline_mtime)?;
-    Ok(true)
+    Ok(Ok(true))
 }
 
 fn relocate_fingerprint_json(
@@ -1194,6 +1301,7 @@ impl CacheAdapter for NodeAdapter {
             checked_files: symlinks.len(),
             baseline_mtime: Some(ctx.baseline_mtime),
             notes: vec!["node_modules symlinks and lockfile verified".to_string()],
+            warnings: Vec::new(),
         })
     }
 }
@@ -1518,6 +1626,7 @@ impl CacheAdapter for NoopAdapter {
             checked_files: 0,
             baseline_mtime: Some(ctx.baseline_mtime),
             notes: Vec::new(),
+            warnings: Vec::new(),
         })
     }
 }
