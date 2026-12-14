@@ -18,7 +18,8 @@ pub mod store;
 
 pub use action_cache::{
     ActionCache, ActionCacheRemote, ActionCacheStats, ActionExecCtx, ActionExecOutcome,
-    ActionLookupOutcome, PreparedCompileMiss, RemoteActionGet, CODEGEN_ENV_VARS,
+    ActionLookupOutcome, PreparedCompileMiss, RemoteActionGet, CODEGEN_ENV_VARS, EXPLAIN_ENV,
+    explain_passthrough,
 };
 pub use adapters::{
     adapter_for_name, clamp_baseline_mtime, CacheAdapter, CacheOriginMeta, CargoAdapter,
@@ -1535,7 +1536,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             fs::create_dir_all(home.join(&first).join("Foo.framework")).unwrap();
             let ctx = ActionExecCtx::from_current_process();
             let result = ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &argv, &ctx, None).unwrap();
-            assert!(matches!(result, ActionLookupOutcome::Passthrough));
+            assert!(matches!(result, ActionLookupOutcome::Passthrough { .. }));
             write_file_all(&home.join(&first).join(header), b"#define CODE 2\n");
             assert_ne!(old, check(&argv, &format!("{first}/{header}")));
         }

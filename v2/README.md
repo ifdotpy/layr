@@ -169,9 +169,18 @@ receives the original arguments. Nested files, C/C++ quoting or escapes,
 Rust shell syntax and more than 4 MiB of response text bypass caching.
 Rustc option groups, unstable `-Z` modes and implicit library searches
 (`-L`, `-l`, bare `--extern`) also run directly. An explicit `--extern name=path`
-lets Layr hash the dependency. For C/C++, only `-Wall`, `-Wextra`, `-Wpedantic`
-and `-Werror` are supported among `-W` flags. A compiler invocation can bypass
-the object cache while the build directory stays warm.
+lets Layr hash the dependency. For C/C++, `-W` warning flags are supported, but
+`-Wa,`, `-Wl,` and `-Wp,` are not. Each supported flag is part of the cache key
+as written. For `--warning-suppression-mappings=` and `-fsanitize-ignorelist=`,
+the key holds the file contents. `-mllvm` is supported only with LLVM options
+that Layr knows. A compiler invocation can bypass the object cache while the
+build directory stays warm.
+
+`layr sys stats` shows the number of uncached commands and the most frequent
+reasons, for example `unsupported flag -fexample`. The counts are also in
+`action_cache_stats.json` and in `layr sys stats --json`. Set `LAYR_CC_EXPLAIN=1`
+to make `layr-cc` print `layr-cc: passthrough: <reason>` on stderr for each
+uncached command.
 
 `close` and `land --close` use the same ignore rules as `status` on native and
 FUSE lines. Ignored untracked files, including an ignored `.env`, are discarded

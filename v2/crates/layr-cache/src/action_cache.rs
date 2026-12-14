@@ -77,7 +77,16 @@ struct PersistedCounters {
     remote_errors: u64,
     misses: u64,
     passthroughs: u64,
+    /// Passthrough count per reason, such as `unsupported flag -fexample`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    passthrough_reasons: BTreeMap<String, u64>,
 }
+
+/// Distinct passthrough reasons kept in the stats file. Later reasons count as `other`.
+const MAX_PASSTHROUGH_REASONS: usize = 100;
+const OTHER_PASSTHROUGH_REASON: &str = "other";
+/// Set to `1` to print `layr-cc: passthrough: <reason>` on stderr for each uncached command.
+pub const EXPLAIN_ENV: &str = "LAYR_CC_EXPLAIN";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActionCacheStats {
@@ -90,8 +99,17 @@ pub struct ActionCacheStats {
     pub remote_errors: u64,
     pub misses: u64,
     pub passthroughs: u64,
+    #[serde(default)]
+    pub passthrough_reasons: BTreeMap<String, u64>,
     pub stored_entries: usize,
     pub stored_bytes: u64,
+}
+
+/// Print the passthrough reason when `LAYR_CC_EXPLAIN=1` is set in the compiler's environment.
+pub fn explain_passthrough(reason: &str) {
+    if std::env::var(EXPLAIN_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+        eprintln!("layr-cc: passthrough: {reason}");
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -204,7 +222,13 @@ pub struct PreparedCompileMiss {
 pub enum ActionLookupOutcome {
     Hit { key: String, object_id: ObjectId },
     Miss(PreparedCompileMiss),
-    Passthrough,
+    /// The command runs uncached. `reason` names the first obstacle, such as an unsupported flag.
+    Passthrough { reason: String },
+}
+
+fn passthrough(db: &ProjectDb, reason: String) -> Result<ActionLookupOutcome> {
+    let _ = bump_counter(db, CounterKind::Passthrough(&reason));
+    Ok(ActionLookupOutcome::Passthrough { reason })
 }
 
 fn resolve_under(cwd: &Path, p: &Path) -> PathBuf {
@@ -268,22 +292,20 @@ impl ActionCache {
         let compiler = &args[0];
         let compiler_args = &args[1..];
 
-        let Some(parsed) = parse_cacheable_compile(db, compiler, compiler_args, &ctx.cwd) else {
-            let _ = bump_counter(db, CounterKind::Passthrough);
-            return Ok(ActionLookupOutcome::Passthrough);
+        let parsed = match parse_cacheable_compile(db, compiler, compiler_args, &ctx.cwd) {
+            Ok(parsed) => parsed,
+            Err(reason) => return passthrough(db, reason),
         };
 
         let abs_input = resolve_under(&ctx.cwd, &parsed.input_file);
         let raw_source = fs::read(&abs_input)
             .with_context(|| format!("read input source {}", abs_input.display()))?;
         if contains_time_macro(&raw_source) {
-            let _ = bump_counter(db, CounterKind::Passthrough);
-            return Ok(ActionLookupOutcome::Passthrough);
+            return passthrough(db, "source uses __DATE__, __TIME__ or __TIMESTAMP__".into());
         }
 
         let Some(version) = compiler_version_fingerprint(db, compiler, &ctx.cwd, &ctx.env) else {
-            let _ = bump_counter(db, CounterKind::Passthrough);
-            return Ok(ActionLookupOutcome::Passthrough);
+            return passthrough(db, "compiler --version failed".into());
         };
 
         // argv[0] selects the language and ABI even when clang and clang++
@@ -305,12 +327,10 @@ impl ActionCache {
         let eligible = direct && !has_include_probe(&raw_source, frameworks);
         // Keep the preprocessed key identical for response files and plain argv.
         let Some(pp) = run_preprocessor(compiler, &parsed, ctx, frameworks) else {
-            let _ = bump_counter(db, CounterKind::Passthrough);
-            return Ok(ActionLookupOutcome::Passthrough);
+            return passthrough(db, "preprocessor failed".into());
         };
         let Some(key) = compute_action_key(&version, &parsed, &pp, &source_hash, ctx) else {
-            let _ = bump_counter(db, CounterKind::Passthrough);
-            return Ok(ActionLookupOutcome::Passthrough);
+            return passthrough(db, "dependency list unreadable".into());
         };
         let framework_search = if eligible && frameworks {
             clang::trace(
@@ -437,7 +457,8 @@ impl ActionCache {
             ActionLookupOutcome::Hit { key, object_id } => {
                 Ok(ActionExecOutcome::Hit { key, object_id })
             }
-            ActionLookupOutcome::Passthrough => {
+            ActionLookupOutcome::Passthrough { reason } => {
+                explain_passthrough(&reason);
                 let code = run_passthrough(compiler, compiler_args)?;
                 Ok(ActionExecOutcome::Passthrough { exit_code: code })
             }
@@ -495,6 +516,7 @@ impl ActionCache {
             remote_errors: counters.remote_errors,
             misses: counters.misses,
             passthroughs: counters.passthroughs,
+            passthrough_reasons: counters.passthrough_reasons,
             stored_entries,
             stored_bytes,
         })
@@ -520,6 +542,9 @@ struct ParsedCompile {
     dep_flags: Vec<String>,
     dep_target_flags: Vec<String>,
     explicit_compilation_dir: bool,
+    /// Original spellings of content-keyed file flags. The compiler names these
+    /// files in the depfile, so a direct hit must match them too.
+    content_paths: Vec<String>,
     recorded_args: Option<Vec<String>>,
     canonical_args: Vec<String>,
     preprocess_args: Vec<String>,
@@ -544,6 +569,10 @@ fn is_supported_cc_binary(compiler: &str) -> bool {
         || base.starts_with("clang++-")
         || base.starts_with("gcc-")
         || base.starts_with("g++-")
+}
+
+fn is_clang_driver(compiler: &str) -> bool {
+    Path::new(compiler).file_name().and_then(|s| s.to_str()).is_some_and(|base| base.starts_with("clang"))
 }
 
 fn is_c_cpp_source(path: &Path) -> bool {
@@ -596,11 +625,83 @@ fn object_only_flag(arg: &str) -> bool {
         | "-pthread" | "-pipe" | "-pedantic" | "-pedantic-errors" | "-w"
         | "-nostdinc" | "-nostdinc++" | "-m32" | "-m64"
         | "-Wall" | "-Wextra" | "-Wpedantic" | "-Werror"
+        // Code generation and diagnostics only. Each flag is in the key as written.
+        | "-fno-delete-null-pointer-checks" | "-fno-strict-overflow" | "-fno-ident"
+        | "-fstack-protector" | "-fstack-protector-strong" | "-fstack-protector-all"
+        | "-fno-stack-protector" | "-fmerge-all-constants" | "-fno-lifetime-dse"
+        | "-fcomplete-member-pointers" | "-fdiagnostics-show-inlining-chain" | "-mno-outline"
     )
         || ["-D", "-U", "-I", "-F", "-iframework", "-isystem", "-iquote", "-idirafter", "-std=", "-stdlib=",
             "--target=", "--sysroot=", "-march=", "-mcpu=", "-mtune=", "-fvisibility=",
             "-fdebug-prefix-map=", "-ffile-prefix-map=", "-fmacro-prefix-map=", "-gdwarf-"]
             .iter().any(|prefix| arg.starts_with(prefix))
+        || warning_flag(arg)
+        || object_only_value_flag(arg)
+}
+
+// `-Wa,`, `-Wl,` and `-Wp,` pass options to other tools and always contain a
+// comma. Other `-W` options only change diagnostics, and errors are never stored.
+fn warning_flag(arg: &str) -> bool {
+    arg.strip_prefix("-W").is_some_and(|name| {
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b'+' | b'#' | b'.'))
+    })
+}
+
+// UBSan checks change only code generation. A default ignorelist they load
+// (`ubsan_ignorelist.txt`) is in the full `-M` dependency list, which the key
+// always uses, even when the caller asks for `-MMD`.
+const UBSAN_CHECKS: &[&str] = &[
+    "undefined", "integer", "bounds", "nullability", "alignment", "array-bounds", "bool", "builtin",
+    "enum", "float-cast-overflow", "float-divide-by-zero", "implicit-conversion",
+    "implicit-integer-truncation", "implicit-integer-sign-change", "integer-divide-by-zero",
+    "local-bounds", "nonnull-attribute", "null", "nullability-arg", "nullability-assign",
+    "nullability-return", "object-size", "pointer-overflow", "return", "returns-nonnull-attribute",
+    "shift", "shift-base", "shift-exponent", "signed-integer-overflow", "unreachable",
+    "unsigned-integer-overflow", "unsigned-shift-base", "vla-bound",
+];
+
+fn object_only_value_flag(arg: &str) -> bool {
+    let Some((flag, value)) = arg.split_once('=') else { return false };
+    match flag {
+        "-ffp-contract" => matches!(value, "on" | "off" | "fast" | "fast-honor-pragmas"),
+        "-ftrivial-auto-var-init" => matches!(value, "uninitialized" | "pattern" | "zero"),
+        "-mmacos-version-min" | "-mmacosx-version-min" => {
+            !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        }
+        "-fsanitize" | "-fsanitize-trap" | "-fsanitize-ignore-for-ubsan-feature" => {
+            value.split(',').all(|check| UBSAN_CHECKS.contains(&check))
+        }
+        // Names the module that the source belongs to. Without -fmodules or a
+        // module map flag (neither is accepted), Clang reads no module maps.
+        "-fmodule-name" => !value.is_empty(),
+        // Used only when the compiler crashes, and a failed compile is never stored.
+        // Still in the key as written; Chromium uses one relative path for every out-dir.
+        "-fcrash-diagnostics-dir" => !value.is_empty(),
+        _ => false,
+    }
+}
+
+// `-mllvm` takes one LLVM option as the next argument. Accept only options that
+// tune code generation. Others can write files or print pass output.
+fn mllvm_option(value: &str) -> bool {
+    ["-instcombine-lower-dbg-declare=", "-split-threshold-for-reg-with-hint="].iter().any(|prefix| {
+        value.strip_prefix(prefix).is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric()))
+    })
+}
+
+// Flags that name a file the compiler reads. The key holds the file's
+// contents, so two checkouts with the same file share objects.
+fn content_flag_prefix(flag: &str) -> Option<(&'static str, &str)> {
+    ["--warning-suppression-mappings=", "-fsanitize-ignorelist=", "-fsanitize-blacklist="]
+        .into_iter()
+        .find_map(|prefix| flag.strip_prefix(prefix).filter(|rest| !rest.is_empty()).map(|rest| (prefix, rest)))
+}
+
+fn unsupported(flag: &str) -> String {
+    const MAX: usize = 120;
+    let end = (0..=MAX.min(flag.len())).rev().find(|&i| flag.is_char_boundary(i)).unwrap_or(0);
+    let tail = if end < flag.len() { "..." } else { "" };
+    format!("unsupported flag {}{tail}", &flag[..end])
 }
 
 fn profile_use_flag_prefix(flag: &str) -> Option<(&'static str, &str)> {
@@ -638,9 +739,9 @@ fn parse_cacheable_compile(
     compiler: &str,
     args: &[String],
     cwd: &Path,
-) -> Option<ParsedCompile> {
+) -> Result<ParsedCompile, String> {
     if !is_supported_cc_binary(compiler) {
-        return None;
+        return Err("not a C/C++ compiler driver".into());
     }
 
     let (args, response_files) = ResponseFiles::expand(args, cwd, |text| {
@@ -649,7 +750,9 @@ fn parse_cacheable_compile(
             return None;
         }
         Some(text.split_ascii_whitespace().collect())
-    })?;
+    })
+    .ok_or("unsupported response file")?;
+    let value = |i: usize| args.get(i + 1).ok_or_else(|| format!("flag {} without a value", args[i]));
     let mut has_c = false;
     let mut explicit_compilation_dir = false;
     let mut output_file: Option<PathBuf> = None;
@@ -661,6 +764,7 @@ fn parse_cacheable_compile(
     let mut input_file = None;
     let mut canonical_args: Vec<String> = Vec::new();
     let mut preprocess_args: Vec<String> = Vec::new();
+    let mut content_paths: Vec<String> = Vec::new();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -669,9 +773,42 @@ fn parse_cacheable_compile(
         // is covered by recorded_args whenever it can appear in the object.
         if let Some((prefix, raw_path)) = profile_use_flag_prefix(a) {
             let abs = resolve_under(cwd, Path::new(raw_path));
-            let digest = profile_input_digest(db, &abs)?;
+            let digest = profile_input_digest(db, &abs).ok_or_else(|| format!("unreadable file in {prefix}"))?;
             canonical_args.push(format!("{prefix}blake3:{digest}"));
             i += 1;
+            continue;
+        }
+        // The compiler also reads these files. Key their contents, and keep the
+        // original spelling for -E so the replayed depfile names the same files.
+        if let Some((prefix, raw_path)) = content_flag_prefix(a) {
+            let abs = resolve_under(cwd, Path::new(raw_path));
+            let digest = profile_input_digest(db, &abs).ok_or_else(|| format!("unreadable file in {prefix}"))?;
+            canonical_args.push(format!("{prefix}blake3:{digest}"));
+            preprocess_args.push(a.clone());
+            content_paths.push(a.clone());
+            i += 1;
+            continue;
+        }
+        // Clang runs itself as -cc1 and lists resource headers in the depfile.
+        // GCC finds cc1 and as relative to its own spelling, and only the
+        // driver binary is in the key.
+        if a == "-no-canonical-prefixes" {
+            if !is_clang_driver(compiler) {
+                return Err(unsupported(a));
+            }
+            canonical_args.push(a.clone());
+            preprocess_args.push(a.clone());
+            i += 1;
+            continue;
+        }
+        if a == "-mllvm" {
+            let next = value(i)?;
+            if !mllvm_option(next) {
+                return Err(unsupported(&format!("-mllvm {next}")));
+            }
+            canonical_args.extend([a.clone(), next.clone()]);
+            preprocess_args.extend([a.clone(), next.clone()]);
+            i += 2;
             continue;
         }
         if a == "-c" {
@@ -682,10 +819,10 @@ fn parse_cacheable_compile(
         if (output_file.is_some() && a.starts_with("-o"))
             || (dep_file.is_some() && a.starts_with("-MF"))
         {
-            return None;
+            return Err("repeated -o or -MF".into());
         }
         if a == "-o" {
-            let next = args.get(i + 1)?;
+            let next = value(i)?;
             output_file = Some(PathBuf::from(next));
             output_spelling = Some(next.clone());
             i += 2;
@@ -700,7 +837,7 @@ fn parse_cacheable_compile(
             }
         }
         if a == "-MF" {
-            let next = args.get(i + 1)?;
+            let next = value(i)?;
             dep_file = Some(PathBuf::from(next));
             i += 2;
             continue;
@@ -713,7 +850,7 @@ fn parse_cacheable_compile(
             }
         }
         if a == "-MT" || a == "-MQ" {
-            let next = args.get(i + 1)?;
+            let next = value(i)?;
             dep_target_flags.push(a.clone());
             dep_target_flags.push(next.clone());
             i += 2;
@@ -737,7 +874,7 @@ fn parse_cacheable_compile(
         }
         if a == "-MD" || a == "-MMD" {
             if has_md {
-                return None;
+                return Err("repeated -MD or -MMD".into());
             }
             has_md = true;
             dep_flags.push(a.clone());
@@ -751,12 +888,12 @@ fn parse_cacheable_compile(
         }
 
         if a.starts_with("-M") {
-            return None; // Unsupported dependency output mode.
+            return Err(unsupported(a)); // Unsupported dependency output mode.
         }
         if flag_takes_separate_arg(a) {
-            let next = args.get(i + 1)?;
+            let next = value(i)?;
             if a == "-x" && !matches!(next.as_str(), "c" | "c++" | "objective-c" | "objective-c++" | "none") {
-                return None;
+                return Err(unsupported(&format!("-x {next}")));
             }
             canonical_args.push(a.clone());
             canonical_args.push(next.clone());
@@ -769,29 +906,34 @@ fn parse_cacheable_compile(
         // A language switch such as -x only affects subsequent inputs.
         // Keep the source in place in both the compiler key and the -E command.
         if !a.starts_with('-') {
-            if input_file.replace(PathBuf::from(a)).is_some() { return None; }
+            if input_file.replace(PathBuf::from(a)).is_some() { return Err("more than one input file".into()); }
         } else if let Some(("-fdebug-compilation-dir" | "-ffile-compilation-dir", dir)) = a.split_once('=') {
             explicit_compilation_dir = !dir.is_empty();
         } else if !object_only_flag(a) {
-            return None;
+            return Err(unsupported(a));
         }
         canonical_args.push(a.clone());
         preprocess_args.push(a.clone());
         i += 1;
     }
 
-    if !has_c { return None; }
-    let input_file = input_file?;
-    if !is_c_cpp_source(&input_file) || !resolve_under(cwd, &input_file).is_file() {
-        return None;
+    if !has_c { return Err("no -c".into()); }
+    let input_file = input_file.ok_or("no input file")?;
+    if !is_c_cpp_source(&input_file) {
+        let ext = input_file.extension().map(|e| e.to_string_lossy()).unwrap_or_default();
+        return Err(format!("input is not a C/C++ source (.{ext})"));
     }
-    let output_file = output_file?;
-    let output_spelling = output_spelling?;
+    if !resolve_under(cwd, &input_file).is_file() {
+        return Err("input file not found".into());
+    }
+    let (Some(output_file), Some(output_spelling)) = (output_file, output_spelling) else {
+        return Err("no -o".into());
+    };
     if !has_md && (dep_file.is_some() || !dep_flags.is_empty() || !dep_target_flags.is_empty()) {
-        return None;
+        return Err("dependency flags without -MD or -MMD".into());
     }
     if output_file == Path::new("-") || dep_file.as_deref() == Some(Path::new("-")) {
-        return None;
+        return Err("output to stdout".into());
     }
     if dep_file.is_none() && has_md {
         let mut d = output_file.clone();
@@ -799,10 +941,10 @@ fn parse_cacheable_compile(
         dep_file = Some(d);
     }
     if dep_file.as_ref().is_some_and(|p| resolve_under(cwd, p) == resolve_under(cwd, &output_file)) {
-        return None;
+        return Err("depfile is the object file".into());
     }
 
-    Some(ParsedCompile {
+    Ok(ParsedCompile {
         recorded_args: records_command_line(&args).then(|| args.into_owned()),
         response_files,
         input_file,
@@ -812,6 +954,7 @@ fn parse_cacheable_compile(
         dep_flags,
         dep_target_flags,
         explicit_compilation_dir,
+        content_paths,
         canonical_args,
         preprocess_args,
     })
@@ -975,6 +1118,14 @@ fn compute_direct_key(
         hasher.update(parsed.output_spelling.as_bytes());
         hasher.update(b"\0");
     }
+    // Empty for every command that was cacheable before, so those keys stay the same.
+    if !parsed.content_paths.is_empty() {
+        hasher.update(b"\0content-paths\0");
+        for flag in &parsed.content_paths {
+            hasher.update(flag.as_bytes());
+            hasher.update(b"\0");
+        }
+    }
     hasher.update(source_hash.as_bytes());
     format!("dm:{}", hex::encode(hasher.finalize().as_bytes()))
 }
@@ -985,7 +1136,7 @@ fn extract_include_search_dirs(input_file: &Path, canonical_args: &[String], cwd
     while let Some(arg) = args.next() {
         let Some(rest) = ["-I", "-isystem", "-iquote", "-idirafter"]
             .iter().find_map(|prefix| arg.strip_prefix(prefix)) else {
-            if flag_takes_separate_arg(arg) {
+            if flag_takes_separate_arg(arg) || arg == "-mllvm" {
                 args.next();
             }
             continue;
@@ -1520,14 +1671,14 @@ fn decode_artifact(raw: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[derive(Clone, Copy)]
-enum CounterKind {
+enum CounterKind<'a> {
     Hit,
     DirectHit,
     RemoteHit,
     DirectRemoteHit,
     RemoteError,
     Miss,
-    Passthrough,
+    Passthrough(&'a str),
 }
 
 fn read_counters(db: &ProjectDb) -> PersistedCounters {
@@ -1538,7 +1689,7 @@ fn write_counters(db: &ProjectDb, c: &PersistedCounters) -> Result<()> {
     write_json_counters(db, STATS_FILE_NAME, c)
 }
 
-fn bump_counter(db: &ProjectDb, kind: CounterKind) -> Result<()> {
+fn bump_counter(db: &ProjectDb, kind: CounterKind<'_>) -> Result<()> {
     update_json_counters(db, STATS_FILE_NAME, |c: &mut PersistedCounters| match kind {
         CounterKind::Hit => c.hits += 1,
         CounterKind::DirectHit => {
@@ -1556,6 +1707,18 @@ fn bump_counter(db: &ProjectDb, kind: CounterKind) -> Result<()> {
         }
         CounterKind::RemoteError => c.remote_errors += 1,
         CounterKind::Miss => c.misses += 1,
-        CounterKind::Passthrough => c.passthroughs += 1,
+        CounterKind::Passthrough(reason) => {
+            c.passthroughs += 1;
+            let reasons = &mut c.passthrough_reasons;
+            let key = if reasons.contains_key(reason) || reasons.len() < MAX_PASSTHROUGH_REASONS {
+                reason
+            } else {
+                OTHER_PASSTHROUGH_REASON
+            };
+            *reasons.entry(key.to_string()).or_default() += 1;
+        }
     })
 }
+
+#[cfg(all(test, unix))]
+mod flag_tests;
