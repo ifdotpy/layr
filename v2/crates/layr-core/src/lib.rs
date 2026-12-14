@@ -17,7 +17,7 @@ pub use config::{
     RemotePolicyConfig, RepoConfig, SyncMode, layr_home, verify_peer_signature,
 };
 pub use conflict::{
-    contains_conflict_markers, extract_conflict_hunks, merge_3way, merge_3way_for_path, unified_diff, MergeOutcome,
+    contains_conflict_markers, extract_conflict_hunks, merge_3way, merge_3way_for_path, merge_3way_union, unified_diff, MergeOutcome,
 };
 pub use db::ProjectDb;
 pub use git::{

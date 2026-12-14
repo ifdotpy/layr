@@ -1,10 +1,10 @@
 //! Lazy Git tree-OID operations, unified 3-way merge/commit engine, fast workspace sync,
 //! and racy-safe `stat_cache` for native `status()` (avoids decompressing unchanged blobs).
 
-use crate::conflict::{contains_conflict_markers, extract_conflict_hunks, merge_3way_for_path};
+use crate::conflict::{contains_conflict_markers, extract_conflict_hunks, merge_3way_for_path, merge_3way_union};
 use crate::layer::LayerRouter;
 use crate::model::{
-    now_unix, CommitRecord, FileChangeKind, FileStatus, LayerRecord, LineRecord, MergeResult,
+    now_unix, CommitRecord, FileChangeKind, FileStatus, LayerRecord, LineRecord, MergeResult, UnionMerge,
 };
 use crate::repo::{parse_author_name_email, FlatFile, Repo};
 use anyhow::{anyhow, bail, Context, Result};
@@ -434,11 +434,27 @@ impl Repo {
         Vec<String>,
         Vec<layr_api::ConflictHunk>,
         Vec<String>,
+        Vec<UnionMerge>,
     )> {
         let mut out = BTreeMap::new();
         let mut conflicted = Vec::new();
         let mut hunks = Vec::new();
         let mut auto_resolved = Vec::new();
+        let mut union_merged = Vec::new();
+        // Read `.gitattributes` from ours only when a text conflict needs it.
+        let mut union_attrs: Option<UnionAttrs> = None;
+        let mut try_union = |p: &str, bb: &[u8], ob: &[u8], tb: &[u8]| -> Result<Option<Vec<u8>>> {
+            if union_attrs.is_none() {
+                union_attrs = Some(UnionAttrs::load(self, ours)?);
+            }
+            if !union_attrs.as_ref().is_some_and(|a| a.is_union(p)) {
+                return Ok(None);
+            }
+            Ok(merge_3way_union(bb, ob, tb).map(|(content, regions)| {
+                union_merged.push(UnionMerge { path: p.to_string(), regions });
+                content
+            }))
+        };
         let paths: BTreeSet<&String> = base.keys().chain(ours.keys()).chain(theirs.keys()).collect();
 
         for p in paths {
@@ -471,7 +487,10 @@ impl Repo {
                         let bb = self.read_blob_bytes(&b.oid)?;
                         let ob = self.read_blob_bytes(&o.oid)?;
                         let tb = self.read_blob_bytes(&t.oid)?;
-                        let res = merge_3way_for_path(Some(p), &bb, &ob, &tb);
+                        let mut res = merge_3way_for_path(Some(p), &bb, &ob, &tb);
+                        if res.has_conflicts && let Some(content) = try_union(p, &bb, &ob, &tb)? {
+                            res = crate::conflict::MergeOutcome { content, has_conflicts: false, auto_resolved: false };
+                        }
                         if res.has_conflicts {
                             conflicted.push(p.clone());
                             hunks.extend(extract_conflict_hunks(p, &res.content));
@@ -495,7 +514,10 @@ impl Repo {
                     } else {
                         let ob = self.read_blob_bytes(&o.oid)?;
                         let tb = self.read_blob_bytes(&t.oid)?;
-                        let res = merge_3way_for_path(Some(p), &[], &ob, &tb);
+                        let mut res = merge_3way_for_path(Some(p), &[], &ob, &tb);
+                        if res.has_conflicts && let Some(content) = try_union(p, &[], &ob, &tb)? {
+                            res = crate::conflict::MergeOutcome { content, has_conflicts: false, auto_resolved: false };
+                        }
                         if res.has_conflicts {
                             conflicted.push(p.clone());
                             hunks.extend(extract_conflict_hunks(p, &res.content));
@@ -572,7 +594,8 @@ impl Repo {
         for drop_path in to_remove {
             out.remove(&drop_path);
         }
-        Ok((out, conflicted, hunks, auto_resolved))
+        drop(try_union);
+        Ok((out, conflicted, hunks, auto_resolved, union_merged))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -686,7 +709,7 @@ impl Repo {
             .ok_or_else(|| anyhow!("commit '{head_oid}' not found"))?;
         let old_heads = line.layer_heads.clone();
         let head_entries = self.read_git_tree_entries(&GitOid::from_hex(&head_c.tree_id)?)?;
-        let (merged, mut conflicted, conflict_hunks, auto_resolved_paths) =
+        let (merged, mut conflicted, conflict_hunks, auto_resolved_paths, union_merged) =
             self.merge_git_tree_entries(base_entries, &head_entries, theirs_entries)?;
         let mut sources = vec![(head_oid.as_str(), head_c.has_conflicts)];
         if let Some(tc) = theirs_conflict {
@@ -740,6 +763,7 @@ impl Repo {
             conflicted_paths: conflicted,
             conflict_hunks,
             auto_resolved_paths,
+            union_merged,
         })
     }
 
@@ -1286,5 +1310,57 @@ mod tests {
             "2000-file benchmark: status={status_ms}ms, ff-merge={m1_ms}ms, rebase={rb_ms}ms, merge={m2_ms}ms"
         );
         let _ = fs::remove_dir_all(&home);
+    }
+}
+
+/// The `merge` attribute of `.gitattributes` files in one tree, as far as it selects
+/// `merge=union`. Deeper files win over shallower ones, and later lines over earlier ones.
+pub(crate) struct UnionAttrs {
+    rules: Vec<(String, ignore::gitignore::Gitignore, bool)>,
+}
+
+impl UnionAttrs {
+    pub(crate) fn load(repo: &Repo, tree: &BTreeMap<String, GitTreeLeaf>) -> Result<Self> {
+        let mut files: Vec<(&String, &GitTreeLeaf)> = tree
+            .iter()
+            .filter(|(p, leaf)| (p.as_str() == ".gitattributes" || p.ends_with("/.gitattributes")) && !leaf.is_gitlink() && !leaf.is_symlink())
+            .collect();
+        files.sort_by_key(|(p, _)| (p.matches('/').count(), p.to_string()));
+        let mut rules = Vec::new();
+        for (path, leaf) in files {
+            let dir = path.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+            let bytes = repo.read_blob_bytes(&leaf.oid)?;
+            for line in String::from_utf8_lossy(&bytes).lines() {
+                let mut words = line.split_whitespace();
+                let Some(pattern) = words.next().filter(|w| !w.starts_with('#') && !w.starts_with('"')) else { continue };
+                let mut union = None;
+                for attr in words {
+                    match attr {
+                        "merge=union" => union = Some(true),
+                        "merge" | "-merge" | "!merge" | "binary" => union = Some(false),
+                        a if a.starts_with("merge=") => union = Some(false),
+                        _ => {}
+                    }
+                }
+                let Some(union) = union else { continue };
+                let mut builder = ignore::gitignore::GitignoreBuilder::new(Path::new("/").join(&dir));
+                if builder.add_line(None, pattern).is_ok() && let Ok(matcher) = builder.build() {
+                    rules.push((dir.clone(), matcher, union));
+                }
+            }
+        }
+        Ok(Self { rules })
+    }
+
+    pub(crate) fn is_union(&self, path: &str) -> bool {
+        let abs = Path::new("/").join(path);
+        let mut union = false;
+        for (dir, matcher, value) in &self.rules {
+            let inside = dir.is_empty() || path.strip_prefix(dir.as_str()).is_some_and(|rest| rest.starts_with('/'));
+            if inside && matcher.matched(&abs, false).is_ignore() {
+                union = *value;
+            }
+        }
+        union
     }
 }
