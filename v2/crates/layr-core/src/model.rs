@@ -146,6 +146,42 @@ pub struct CommitOptions {
     pub author: Option<String>,
 }
 
+/// An operation stopped before it changed anything because of new conflicts
+/// (`--stop-on-conflicts` or `[rebase] stop_on_conflicts`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConflictStop {
+    /// `rebase`, `cherry-pick`, `revert` or `stash pop`.
+    pub operation: String,
+    pub line: String,
+    /// The commit (or stash) that conflicted.
+    pub at: String,
+    pub subject: String,
+    pub conflicted_paths: Vec<String>,
+    /// Always true: with `--json` this is the `has_conflicts` of the stopped operation.
+    pub has_conflicts: bool,
+    /// Always true: the operation changed no commit, file or ref.
+    pub stopped: bool,
+}
+
+impl ConflictStop {
+    pub fn new(operation: &str, line: &str, at: &str, subject: &str, conflicted_paths: Vec<String>) -> Self {
+        Self {
+            operation: operation.into(), line: line.into(), at: at.into(), subject: subject.into(),
+            conflicted_paths, has_conflicts: true, stopped: true,
+        }
+    }
+}
+
+impl std::fmt::Display for ConflictStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} stopped at {}", self.operation, self.at)?;
+        if !self.subject.is_empty() { write!(f, " \"{}\"", self.subject)?; }
+        write!(f, ": conflicts in: {}. Line '{}' is unchanged.", self.conflicted_paths.join(", "), self.line)
+    }
+}
+
+impl std::error::Error for ConflictStop {}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MergeResult {
     pub commit_oid: String,

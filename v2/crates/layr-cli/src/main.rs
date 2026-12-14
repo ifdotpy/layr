@@ -685,9 +685,19 @@ enum GitBridgeCmd {
         stop_on_conflicts: bool,
     },
     /// Apply a single commit onto the current workspace
-    CherryPick { rev: String },
+    CherryPick {
+        rev: String,
+        /// Stop on new conflicts and change nothing (default: `[rebase] stop_on_conflicts`)
+        #[arg(long)]
+        stop_on_conflicts: bool,
+    },
     /// Create a reverse commit undoing a revision
-    Revert { rev: String },
+    Revert {
+        rev: String,
+        /// Stop on new conflicts and change nothing (default: `[rebase] stop_on_conflicts`)
+        #[arg(long)]
+        stop_on_conflicts: bool,
+    },
 }
 
 // =============================================================================
@@ -702,6 +712,9 @@ enum StashCmd {
     },
     Pop {
         stash_ref: Option<String>,
+        /// Stop on new conflicts, write nothing and keep the stash (default: `[rebase] stop_on_conflicts`)
+        #[arg(long)]
+        stop_on_conflicts: bool,
     },
     List,
 }
@@ -1568,12 +1581,12 @@ fn run_cli(cli: Cli) -> Result<i32> {
             GitBridgeCmd::Tag { name, rev } => cmd_vcs::cmd_tag(&ctx, name, rev)?,
             GitBridgeCmd::Stash { sub } => match sub {
                 StashCmd::Push { message } => cmd_vcs::cmd_stash_push(&ctx, message)?,
-                StashCmd::Pop { stash_ref } => cmd_vcs::cmd_stash_pop(&ctx, stash_ref)?,
+                StashCmd::Pop { stash_ref, stop_on_conflicts } => cmd_vcs::cmd_stash_pop(&ctx, stash_ref, stop_on_conflicts)?,
                 StashCmd::List => cmd_vcs::cmd_stash_list(&ctx)?,
             },
             GitBridgeCmd::Rebase { onto, stop_on_conflicts } => cmd_vcs::cmd_rebase(&ctx, onto, stop_on_conflicts)?,
-            GitBridgeCmd::CherryPick { rev } => cmd_vcs::cmd_cherry_pick(&ctx, rev)?,
-            GitBridgeCmd::Revert { rev } => cmd_vcs::cmd_revert(&ctx, rev)?,
+            GitBridgeCmd::CherryPick { rev, stop_on_conflicts } => cmd_vcs::cmd_cherry_pick(&ctx, rev, stop_on_conflicts)?,
+            GitBridgeCmd::Revert { rev, stop_on_conflicts } => cmd_vcs::cmd_revert(&ctx, rev, stop_on_conflicts)?,
         },
         Cmd::Why {
             path,

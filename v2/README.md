@@ -260,6 +260,12 @@ commit with new conflicts. The command exits with a non-zero code and names the
 commit and the files. The line head and its files do not change. Conflicts that
 were already in the target or in the rebased commits do not stop the rebase.
 
+`layr git cherry-pick`, `layr git revert` and `layr git stash pop` use the same
+setting, and accept `--stop-on-conflicts` too. When they stop, they create no
+commit and write no file, and stash pop keeps the stash. With `--json`, a stop
+prints an object with `stopped`, `has_conflicts` and `conflicted_paths`, and
+the command still exits with a non-zero code.
+
 ### Union merge for append-only files
 
 A file with `merge=union` in `.gitattributes` merges like Git's union driver,

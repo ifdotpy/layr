@@ -1392,6 +1392,14 @@ pub(crate) fn print_union_merged(list: &[layr_core::UnionMerge]) {
 }
 
 /// `--stop-on-conflicts`, or `[rebase] stop_on_conflicts` in the line's effective `layr.toml`.
+/// With `--json`, print a stop as JSON on stdout. The command still fails with exit code 1.
+fn emit_conflict_stop(ctx: &CliCtx, err: anyhow::Error) -> anyhow::Error {
+    if ctx.json && let Some(stop) = err.downcast_ref::<layr_core::ConflictStop>() {
+        let _ = ctx.emit_json(stop);
+    }
+    err
+}
+
 fn stop_rebase_on_conflicts(repo: &layr_core::Repo, line: &str, flag: bool) -> Result<bool> {
     if flag {
         return Ok(true);
@@ -1404,7 +1412,7 @@ pub fn cmd_rebase(ctx: &CliCtx, onto: String, stop_on_conflicts: bool) -> Result
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
     let stop = stop_rebase_on_conflicts(&repo, &line, stop_on_conflicts)?;
-    let res = repo.rebase_with(&line, &onto, stop)?;
+    let res = repo.rebase_with(&line, &onto, stop).map_err(|e| emit_conflict_stop(ctx, e))?;
     if ctx.json {
         ctx.emit_json(&res)?;
         return Ok(());
@@ -1433,10 +1441,11 @@ pub fn cmd_stash_push(ctx: &CliCtx, message: Option<String>) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_stash_pop(ctx: &CliCtx, stash_ref: Option<String>) -> Result<()> {
+pub fn cmd_stash_pop(ctx: &CliCtx, stash_ref: Option<String>, stop_on_conflicts: bool) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
-    let res = repo.stash_pop(&line, stash_ref.as_deref())?;
+    let stop = stop_rebase_on_conflicts(&repo, &line, stop_on_conflicts)?;
+    let res = repo.stash_pop_with(&line, stash_ref.as_deref(), stop).map_err(|e| emit_conflict_stop(ctx, e))?;
     if ctx.json {
         return ctx.emit_json(&res);
     }
@@ -1468,10 +1477,11 @@ pub fn cmd_stash_list(ctx: &CliCtx) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_cherry_pick(ctx: &CliCtx, rev: String) -> Result<()> {
+pub fn cmd_cherry_pick(ctx: &CliCtx, rev: String, stop_on_conflicts: bool) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
-    let res = repo.cherry_pick(&line, &rev)?;
+    let stop = stop_rebase_on_conflicts(&repo, &line, stop_on_conflicts)?;
+    let res = repo.cherry_pick_with(&line, &rev, stop).map_err(|e| emit_conflict_stop(ctx, e))?;
     if ctx.json {
         return ctx.emit_json(&res);
     }
@@ -1484,10 +1494,11 @@ pub fn cmd_cherry_pick(ctx: &CliCtx, rev: String) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_revert(ctx: &CliCtx, rev: String) -> Result<()> {
+pub fn cmd_revert(ctx: &CliCtx, rev: String, stop_on_conflicts: bool) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
-    let res = repo.revert(&line, &rev)?;
+    let stop = stop_rebase_on_conflicts(&repo, &line, stop_on_conflicts)?;
+    let res = repo.revert_with(&line, &rev, stop).map_err(|e| emit_conflict_stop(ctx, e))?;
     if ctx.json {
         return ctx.emit_json(&res);
     }

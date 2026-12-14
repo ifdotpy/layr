@@ -2547,6 +2547,37 @@ fn rebase_stops_on_new_conflicts_only_when_asked() {
     assert_stopped(run_layr(&home, Some(&feat_dir), &["git", "rebase", "main"]), "setting");
     assert_stopped(run_layr(&home, Some(&feat_dir), &["land", "--rebase"]), "land --rebase");
 
+    // Cherry-pick, revert and stash pop follow the same setting.
+    let main_head = assert_ok(&run_layr(&home, Some(&main_dir), &["rev-parse", "@"]), "main head").trim().to_string();
+    assert_stopped(run_layr(&home, Some(&feat_dir), &["git", "cherry-pick", &main_head]), "cherry-pick");
+    let out = run_layr(&home, Some(&feat_dir), &["--json", "git", "cherry-pick", &main_head]);
+    assert!(!out.status.success(), "cherry-pick --json must fail");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((v["has_conflicts"].as_bool(), v["stopped"].as_bool()), (Some(true), Some(true)), "{v}");
+    assert_eq!(v["conflicted_paths"], serde_json::json!(["a.txt"]), "{v}");
+    assert_eq!(head(), before);
+
+    fs::write(main_dir.join("a.txt"), "main2\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "main: edit a again"]), "main snap 2");
+    let main_before = assert_ok(&run_layr(&home, Some(&main_dir), &["rev-parse", "@"]), "main head 2");
+    let out = run_layr(&home, Some(&main_dir), &["git", "revert", &main_head]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(!out.status.success() && stderr.contains("revert stopped") && stderr.contains("conflicts in: a.txt"), "{stderr}");
+    assert_eq!(assert_ok(&run_layr(&home, Some(&main_dir), &["rev-parse", "@"]), "main head 3"), main_before);
+    assert_eq!(fs::read_to_string(main_dir.join("a.txt")).unwrap(), "main2\n");
+
+    fs::write(feat_dir.join("a.txt"), "wip\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&feat_dir), &["git", "stash", "push", "-m", "wip"]), "stash push");
+    fs::write(feat_dir.join("a.txt"), "feat2\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&feat_dir), &["snap", "-m", "feat: edit a again"]), "feat snap 2");
+    let out = run_layr(&home, Some(&feat_dir), &["git", "stash", "pop"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(!out.status.success() && stderr.contains("stash pop stopped") && stderr.contains("conflicts in: a.txt"), "{stderr}");
+    assert_eq!(fs::read_to_string(feat_dir.join("a.txt")).unwrap(), "feat2\n");
+    let stashes = assert_ok(&run_layr(&home, Some(&feat_dir), &["git", "stash", "list"]), "stash list");
+    assert!(stashes.contains("refs/stash/"), "the stash must be kept: {stashes}");
+    let before = head();
+
     // Without it, ADR-0004 holds: the conflict is recorded in the rebased commit.
     fs::remove_file(&local).unwrap();
     let out = assert_ok(&run_layr(&home, Some(&feat_dir), &["git", "rebase", "main"]), "default rebase");

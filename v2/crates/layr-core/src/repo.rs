@@ -3766,10 +3766,7 @@ impl Repo {
                 self.merge_git_tree_entries(&parent_entries, &onto_entries, &c_entries)?;
             if stop_on_conflicts && !conflicted.is_empty() {
                 let subject = c.message.lines().next().unwrap_or_default();
-                bail!(
-                    "rebase onto {onto_rev} stopped at {} \"{subject}\": conflicts in: {}. Line '{line_name}' is unchanged.",
-                    short_oid(&c.oid), conflicted.join(", ")
-                );
+                return Err(crate::ConflictStop::new(&format!("rebase onto {onto_rev}"), line_name, &short_oid(&c.oid), subject, conflicted).into());
             }
             // Drop inherited conflicts from `new_tip` that `c` explicitly resolved relative to its parent,
             // while never clearing an independent unscoped v8 conflict that originated on `onto_oid`.
@@ -3839,6 +3836,11 @@ impl Repo {
     }
 
     pub fn cherry_pick(&self, line_name: &str, rev: &str) -> Result<MergeResult> {
+        self.cherry_pick_with(line_name, rev, false)
+    }
+
+    /// With `stop_on_conflicts`, new conflicts return [`crate::ConflictStop`] and change nothing.
+    pub fn cherry_pick_with(&self, line_name: &str, rev: &str, stop_on_conflicts: bool) -> Result<MergeResult> {
         let pick_oid = self
             .resolve_single_rev(Some(line_name), "main", rev)?
             .ok_or_else(|| anyhow!("cannot resolve '{rev}'"))?;
@@ -3851,10 +3853,16 @@ impl Repo {
         self.apply_three_way_main_op(
             line_name, "cherry-picking", "cherry-pick", &format!("cherry-pick {rev} onto {line_name}"),
             &parent_entries, &pick_entries, Some((&pick_oid, pick_c.has_conflicts)), &pick_c.message, Some(&pick_c.author),
+            stop_on_conflicts.then_some(&pick_oid),
         )
     }
 
     pub fn revert(&self, line_name: &str, rev: &str) -> Result<MergeResult> {
+        self.revert_with(line_name, rev, false)
+    }
+
+    /// With `stop_on_conflicts`, new conflicts return [`crate::ConflictStop`] and change nothing.
+    pub fn revert_with(&self, line_name: &str, rev: &str, stop_on_conflicts: bool) -> Result<MergeResult> {
         let rev_oid = self.resolve_single_rev(Some(line_name), "main", rev)?
             .ok_or_else(|| anyhow!("cannot resolve '{rev}'"))?;
         let rev_c = self.get_commit(&rev_oid)?.ok_or_else(|| anyhow!("commit not found"))?;
@@ -3869,6 +3877,7 @@ impl Repo {
         self.apply_three_way_main_op(
             line_name, "reverting", "revert", &msg, &rev_entries, &parent_entries,
             parent_c.as_ref().map(|p| (p.oid.as_str(), p.has_conflicts)), &msg, None,
+            stop_on_conflicts.then_some(&rev_oid),
         )
     }
 
@@ -3994,6 +4003,12 @@ impl Repo {
     }
 
     pub fn stash_pop(&self, line_name: &str, stash_ref: Option<&str>) -> Result<MergeResult> {
+        self.stash_pop_with(line_name, stash_ref, false)
+    }
+
+    /// With `stop_on_conflicts`, new conflicts return [`crate::ConflictStop`]: no file is
+    /// written and the stash is kept.
+    pub fn stash_pop_with(&self, line_name: &str, stash_ref: Option<&str>, stop_on_conflicts: bool) -> Result<MergeResult> {
         let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         let line_prefix = format!("refs/stash/{line_name}/");
         let stashes = match stash_ref {
@@ -4049,6 +4064,9 @@ impl Repo {
 
         let (merged, conflicted, conflict_hunks, auto_resolved_paths, union_merged) =
             self.merge_git_tree_entries(&base_entries, &head_entries, &stash_entries)?;
+        if stop_on_conflicts && !conflicted.is_empty() {
+            return Err(crate::ConflictStop::new("stash pop", line_name, &chosen.name, "", conflicted).into());
+        }
 
         let root = Path::new(&line.path);
         fs::create_dir_all(root)?;
