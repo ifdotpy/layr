@@ -546,8 +546,8 @@ fn migrate_one_target(
                         rcfg.caches.entry(cname).or_insert_with(|| CacheDecl {
                             path: clean,
                             adapter: adapter.to_string(),
-                            history: 3,
-                            limit_gb: 100,
+                            history: None,
+                            limit_gb: None,
                         });
                     }
                 }
@@ -565,8 +565,8 @@ fn migrate_one_target(
                         rcfg.caches.entry(cname.to_string()).or_insert_with(|| CacheDecl {
                             path: clean,
                             adapter: adapter.to_string(),
-                            history: 3,
-                            limit_gb: 100,
+                            history: None,
+                            limit_gb: None,
                         });
                     }
                 }
@@ -610,8 +610,8 @@ fn migrate_one_target(
                         .or_insert_with(|| CacheDecl {
                             path: rel_path.to_string(),
                             adapter: adapter.to_string(),
-                            history: 3,
-                            limit_gb: 100,
+                            history: None,
+                            limit_gb: None,
                         });
                     let plat = PlatformKey::for_workspace(adapter, &v1_main);
                     if CacheManager::save_cache(&repo, &main_hex, cname, &candidate, adapter, &plat)

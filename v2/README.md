@@ -144,6 +144,14 @@ Rebuild it on the new line.
 A manual `cache warm` fails and leaves that directory in place. The write
 policy stays in force.
 
+A fork can restore several caches from different commits. Each tracked source
+file then gets the oldest timestamp that is correct for all of them: older than
+the outputs of each cache whose commit has the same file, and newer than the
+outputs of each cache whose commit has a different file. When no timestamp meets
+both conditions, the file keeps its new timestamp and the affected caches
+rebuild. Dirty files and files that differ from the commit keep their new
+timestamps.
+
 Probes run from the selected checkout. Graph adapters include all available
 C and C++ drivers (`clang`, `clang++`, `cc`, `c++`, `gcc`, `g++`) and Chromium's
 Clang and Rust revision files. Updating an unused driver can cause a cold
@@ -185,6 +193,53 @@ reasons, for example `unsupported flag -fexample`. The counts are also in
 to make `layr-cc` print `layr-cc: passthrough: <reason>` on stderr for each
 uncached command.
 
+## Cache limits and cleanup
+
+Saved cache entries are not evicted automatically unless you set a limit for
+that cache:
+
+```toml
+[caches.cargo]
+path = "target"
+adapter = "cargo"
+history = 3     # keep the 3 most recently used entries per platform
+limit_gb = 50   # keep this cache's entries under 50 GiB
+```
+
+The project-local `<home>/projects/<project>/layr.toml` can set the limits
+alone for a cache that the tracked `layr.toml` declares. Such a table without
+`path` may contain only `history` and `limit_gb`:
+
+```toml
+[caches.cargo]
+limit_gb = 50
+```
+
+After a successful `layr cache save <name>`, Layr applies the limits of that
+cache to its entries. It never evicts the entry just saved or an entry used in
+the last 10 minutes (by `last_used_at`, which a restore sets when it starts).
+Other caches, the action cache and the live caches of lines are not changed.
+Each evicted entry is printed with its reason (`history` or `limit_gb`).
+`--json` has the same data in `eviction`. Stored objects are freed by the next
+`layr sys gc`.
+
+A restore holds a shared lock on `caches/_unpacked/<tree>.lock` while it reads
+the unpacked tree. Eviction, `layr cache gc` and `layr sys gc --max-cache-gb`
+skip a tree in use and print `in use, skipped: _unpacked/<tree>`. A later run
+removes it.
+
+`layr cache sweep` and `layr sys gc` also remove state that finished runs left
+behind: `caches/run-X`, `vfs-state/run-X` and `git/run-X.git`. A directory is
+removed only when all of these are true:
+- `runs/run-X` does not exist;
+- no process holds the run lock `runs/.run-X.lock`;
+- the directory is older than the grace period (`--grace-secs`, default 3600);
+- no visible process has its current directory, its executable or an open file
+  in it (on Linux, also a mapped file).
+
+Each removed or skipped directory is printed with its size or its reason.
+`layr cache sweep --dry-run` lists them and removes nothing.
+
 ## Rebase conflicts
 
 By default (ADR-0004), `layr git rebase` never stops on a conflict. It records
@@ -218,10 +273,13 @@ When both sides inserted lines at the same place, the merge keeps the target's
 lines first, then the incoming lines, without conflict markers. If both sides
 also changed existing lines of the file, the file is a normal conflict. Rebase,
 `land`, `land --rebase`, cherry-pick, revert and stash pop print one line per
-file, for example `union-merged: docs/decision-log.md (1 region)`. With
-`--json`, the result has the same list in `union_merged`. A union-merged file
-is not a conflict, so it does not stop a rebase with `stop_on_conflicts`.
-Layr reads the `merge` attribute from every `.gitattributes` in the target tree.
+file, for example `union-merged: docs/decision-log.md (1 region)`. The merge
+queue prints the same lines for each merged change. With `--json`, the result
+has the same list in `union_merged`. A union-merged file is not a conflict, so
+it does not stop a rebase with `stop_on_conflicts`.
+Layr reads the `merge` attribute from every `.gitattributes` in the target tree
+(rebase, `land`, merge queue), or in the line's own tree (cherry-pick, revert
+and stash pop).
 Deeper files win over shallower ones, and later lines win over earlier ones.
 Other merge drivers and other attributes are not supported.
 

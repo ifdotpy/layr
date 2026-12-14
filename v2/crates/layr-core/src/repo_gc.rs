@@ -109,6 +109,86 @@ impl Repo {
         }
     }
 
+    /// Remove state that a finished run left behind after its `runs/run-X` dir is gone:
+    /// `caches/run-X`, `vfs-state/run-X` and `git/run-X.git`. A dir is removed only when
+    /// `runs/run-X` does not exist, nobody holds `runs/.run-X.lock`, no line uses the name,
+    /// the dir is older than `grace`, and no visible process has its current directory,
+    /// executable or an open file under it. With `dry_run`, nothing is removed.
+    pub fn sweep_orphan_run_state(&self, grace: Duration, dry_run: bool) -> Result<RunStateSweep> {
+        let mut report = RunStateSweep { dry_run, ..Default::default() };
+        let Ok(canon_proj) = fs::canonicalize(&self.project_dir) else { return Ok(report) };
+        let mut candidates = Vec::new();
+        for (sub, suffix) in [("caches", ""), ("vfs-state", ""), ("git", ".git")] {
+            let Some(root) = self.validated_project_subdir(sub) else { continue };
+            let Ok(rd) = fs::read_dir(&root) else { continue };
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Some(run) = name.strip_suffix(suffix).filter(|r| r.starts_with("run-") && r.len() > 4) else { continue };
+                candidates.push((root.clone(), format!("{sub}/{name}"), entry.path(), run.to_owned()));
+            }
+        }
+        if candidates.is_empty() { return Ok(report); }
+        let referenced = self.referenced_cache_scopes()?;
+        let mut storage_keys: HashSet<String> = HashSet::new();
+        for line in self.list_lines()? {
+            storage_keys.insert(line.storage_key().to_owned());
+            storage_keys.insert(line.name);
+        }
+        let runs = canon_proj.join("runs");
+        let Some(mount_points) = read_active_mount_points() else { bail!("cannot read active mount points") };
+        let held = crate::proc_paths::held_paths();
+        let now = std::time::SystemTime::now();
+        for (root, rel, path, run) in candidates {
+            let skip = |report: &mut RunStateSweep, reason: String| report.skipped.push(RunStateSkip { path: rel.clone(), reason });
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if meta.file_type().is_symlink() || !meta.is_dir() { skip(&mut report, "not a plain directory".into()); continue; }
+            match fs::symlink_metadata(runs.join(&run)) {
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => { skip(&mut report, format!("cannot check runs/{run}: {e}")); continue; }
+            }
+            if referenced.contains(&run) || storage_keys.contains(&run) { skip(&mut report, format!("line '{run}' uses this name")); continue; }
+            let lock_path = runs.join(format!(".{run}.lock"));
+            let _lock = match fs::OpenOptions::new().read(true).write(true).open(&lock_path) {
+                Ok(f) => {
+                    if f.try_lock().is_err() { skip(&mut report, format!("run lock runs/.{run}.lock is held")); continue; }
+                    Some(f)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => { skip(&mut report, format!("cannot open runs/.{run}.lock: {e}")); continue; }
+            };
+            let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok());
+            if age.is_none_or(|a| a < grace) { skip(&mut report, "newer than the grace period".into()); continue; }
+            let Some(held) = held.as_deref() else { skip(&mut report, "cannot list process paths on this platform".into()); continue; };
+            if let Some(h) = crate::proc_paths::first_held_under(held, &path) {
+                skip(&mut report, format!("in use: pid {} has {} {}", h.pid, h.kind, h.path.display()));
+                continue;
+            }
+            if dir_contains_project_db(&path) { skip(&mut report, "contains a project database".into()); continue; }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let dev = fs::symlink_metadata(&root).map(|m| m.dev()).unwrap_or(0);
+                if dir_contains_mount_or_other_dev(&path, dev, &mount_points) { skip(&mut report, "contains a mount point".into()); continue; }
+            }
+            let bytes = dir_apparent_bytes(&path);
+            if !dry_run {
+                #[cfg(unix)]
+                let removed = {
+                    use std::os::unix::fs::MetadataExt;
+                    let dev = fs::symlink_metadata(&root).map(|m| m.dev()).unwrap_or(0);
+                    remove_dir_same_dev(&path, dev, &mount_points)
+                };
+                #[cfg(not(unix))]
+                let removed = fs::remove_dir_all(&path).map_err(anyhow::Error::from);
+                if let Err(e) = removed { skip(&mut report, format!("remove failed: {e:#}")); continue; }
+            }
+            report.freed_bytes += bytes;
+            report.removed.push(RunStateRemoved { path: rel, bytes });
+        }
+        Ok(report)
+    }
+
     /// Remove queued `<project_dir>/.layr-trash/*` entries one at a time in a single bottom-up
     /// pass, preserving any mount point, unrelated file, or nested Layr project database.
     pub fn sweep_trash(&self) -> usize {
@@ -284,6 +364,41 @@ impl Repo {
         })?;
         Ok((complete_blob_mark, complete_git_mark))
     }
+}
+
+/// Result of [`Repo::sweep_orphan_run_state`]. Paths are relative to the project dir.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct RunStateSweep {
+    pub dry_run: bool,
+    pub removed: Vec<RunStateRemoved>,
+    pub skipped: Vec<RunStateSkip>,
+    pub freed_bytes: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RunStateRemoved {
+    pub path: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RunStateSkip {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Apparent size of the files under `dir` (symlinks are not followed).
+fn dir_apparent_bytes(dir: &Path) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let Ok(m) = fs::symlink_metadata(e.path()) else { continue };
+            if m.is_dir() { stack.push(e.path()); } else { total += m.len(); }
+        }
+    }
+    total
 }
 
 fn read_active_mount_points() -> Option<HashSet<PathBuf>> {

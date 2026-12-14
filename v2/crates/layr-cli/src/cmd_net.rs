@@ -1340,12 +1340,20 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
             if let Some(gb) = max_cache_gb {
                 let rep = CacheManager::evict_lru(&repo, 3usize, gb * 1024 * 1024 * 1024)?;
                 if !ctx.json {
+                    for p in &rep.in_use_skipped {
+                        println!("in use, skipped [{proj}]: {p}");
+                    }
                     println!(
                         "Cache LRU [{proj}]: evicted {} entries, freed {:.2} MiB",
                         rep.evicted_cache_entries,
                         rep.freed_bytes as f64 / (1024.0 * 1024.0)
                     );
                 }
+            }
+            let runs = repo.sweep_orphan_run_state(grace, false)?;
+            if !ctx.json && (!runs.removed.is_empty() || !runs.skipped.is_empty()) {
+                println!("Run state [{proj}]:");
+                crate::cmd_collab::print_run_state_sweep(&runs);
             }
             let orphan = CacheManager::clean_orphaned_cache_dirs(&repo, grace)?;
             if !ctx.json && orphan.removed_dirs > 0 {

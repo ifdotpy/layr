@@ -6,6 +6,7 @@ pub mod git_remotes;
 pub mod history;
 pub mod layer;
 pub mod model;
+pub mod proc_paths;
 pub mod repo;
 mod repo_gc;
 mod repo_merge;
@@ -30,7 +31,7 @@ pub use history::{normalize_repo_path, RawFileAtRev};
 pub use layer::{unlock_peer_layers, LayerRouter, MAIN_LAYER};
 pub use model::*;
 pub use repo::{short_oid, CloneProjectGuard, FlatFile, PreparedMerge, Repo};
-pub use repo_gc::{dir_contains_project_db, discover_project_dirs};
+pub use repo_gc::{dir_contains_project_db, discover_project_dirs, RunStateRemoved, RunStateSkip, RunStateSweep};
 pub use revset::{eval_revset, RevsetContext};
 
 #[cfg(test)]
@@ -332,8 +333,8 @@ mod tests {
             CacheDecl {
                 path: "target".to_string(),
                 adapter: "example".to_string(),
-                history: 3,
-                limit_gb: 20,
+                history: None,
+                limit_gb: None,
             },
         );
         repo.save_repo_config(&rcfg).unwrap();
@@ -3527,6 +3528,82 @@ url = "git://example.com/repo.git"
         repo.sync_all_line_git_remotes().unwrap();
         assert_eq!(git(&main_dir, &["remote", "-v"]).1, "");
         assert_eq!(git(&main_dir, &["config", "user.name"]).1.trim(), "Line Owner");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn orphan_run_state_sweep_checks_run_lock_and_processes() {
+        let home = tmp_home("run-state-sweep");
+        let repo = Repo::init(&home, "p").unwrap();
+        let pd = repo.project_dir.clone();
+        for d in ["caches/run-gone/target", "vfs-state/run-gone", "git/run-gone.git", "caches/run-live/target",
+            "caches/run-locked/target", "caches/run-busy/target", "runs/run-live"] {
+            fs::create_dir_all(pd.join(d)).unwrap();
+        }
+        fs::write(pd.join("caches/run-gone/target/a.o"), b"12345").unwrap();
+        let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+            .open(pd.join("runs/.run-locked.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let mut busy = std::process::Command::new("sleep").arg("30").current_dir(pd.join("caches/run-busy/target")).spawn().unwrap();
+        let paths = |list: &[RunStateRemoved]| list.iter().map(|r| r.path.clone()).collect::<Vec<_>>();
+        let gone = ["caches/run-gone", "git/run-gone.git", "vfs-state/run-gone"];
+
+        // Inside the grace period nothing is a candidate for removal.
+        let young = repo.sweep_orphan_run_state(std::time::Duration::from_secs(3600), false).unwrap();
+        assert!(young.removed.is_empty());
+
+        let dry = repo.sweep_orphan_run_state(std::time::Duration::ZERO, true).unwrap();
+        let mut listed = paths(&dry.removed);
+        listed.sort();
+        assert_eq!(listed, gone);
+        assert_eq!(dry.freed_bytes, 5);
+        assert!(pd.join("caches/run-gone/target/a.o").is_file(), "dry run removes nothing");
+
+        let rep = repo.sweep_orphan_run_state(std::time::Duration::ZERO, false).unwrap();
+        let mut removed = paths(&rep.removed);
+        removed.sort();
+        assert_eq!(removed, gone);
+        for p in gone { assert!(!pd.join(p).exists(), "{p} must be removed"); }
+        assert!(pd.join("caches/run-live/target").is_dir(), "a run that still exists is kept");
+        let reason = |p: &str| rep.skipped.iter().find(|s| s.path == p).map(|s| s.reason.clone()).unwrap_or_default();
+        assert!(reason("caches/run-locked").contains("run lock"), "{:?}", rep.skipped);
+        assert!(pd.join("caches/run-locked/target").is_dir());
+        assert!(reason("caches/run-busy").contains("in use: pid"), "{:?}", rep.skipped);
+        assert!(pd.join("caches/run-busy/target").is_dir());
+
+        let _ = busy.kill();
+        let _ = busy.wait();
+        drop(lock);
+        let after = repo.sweep_orphan_run_state(std::time::Duration::ZERO, false).unwrap();
+        let mut removed = paths(&after.removed);
+        removed.sort();
+        assert_eq!(removed, ["caches/run-busy", "caches/run-locked"]);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn project_local_cache_limits_overlay_tracked_caches() {
+        let home = tmp_home("cache-limits");
+        let repo = Repo::init(&home, "p").unwrap();
+        let main = repo.project_dir.join("lines/main");
+        fs::write(main.join("layr.toml"), "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n").unwrap();
+        let cfg = repo.load_effective_config(Some(&main)).unwrap();
+        assert_eq!((cfg.caches["cargo"].history, cfg.caches["cargo"].limit_gb), (None, None));
+        fs::write(repo.project_dir.join("layr.toml"), "[caches.cargo]\nlimit_gb = 50\n[caches.absent]\nhistory = 2\n").unwrap();
+        let cfg = repo.load_effective_config(Some(&main)).unwrap();
+        assert_eq!(cfg.caches["cargo"].path, "target");
+        assert_eq!((cfg.caches["cargo"].history, cfg.caches["cargo"].limit_gb), (None, Some(50)));
+        assert!(!cfg.caches.contains_key("absent"));
+        // Writers keep the limits-only tables.
+        let local = repo.load_project_local_config().unwrap();
+        repo.save_repo_config(&local).unwrap();
+        let text = fs::read_to_string(repo.project_dir.join("layr.toml")).unwrap();
+        assert!(text.contains("limit_gb = 50") && text.contains("history = 2"), "{text}");
+        assert!(!text.contains("path"), "{text}");
+        // A limits-only table may not set anything else.
+        fs::write(repo.project_dir.join("layr.toml"), "[caches.cargo]\nadapter = \"cargo\"\n").unwrap();
+        let err = repo.load_effective_config(Some(&main)).unwrap_err();
+        assert!(format!("{err:#}").contains("may only set `history` and `limit_gb`"), "{err:#}");
         let _ = fs::remove_dir_all(&home);
     }
 }

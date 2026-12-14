@@ -337,6 +337,9 @@ pub struct EvictReport {
     pub freed_bytes: u64,
     pub remaining_bytes: u64,
     pub cleaned_unpacked_dirs: usize,
+    /// `_unpacked/<tree>` dirs kept because a restore holds their lock.
+    #[serde(default)]
+    pub in_use_skipped: Vec<String>,
 }
 
 /// Result of cleaning a line's local materialized cache directories.
@@ -1134,6 +1137,7 @@ impl CacheManager {
 
         // Remove orphaned `_unpacked/<tree_id>` directories no longer referenced by any cache_entries row
         let mut cleaned_unpacked_dirs = 0usize;
+        let mut in_use_skipped = Vec::new();
         let unpacked_root = repo.project_dir.join("caches").join("_unpacked");
         if unpacked_root.is_dir() {
             if let Ok(entries) = fs::read_dir(&unpacked_root) {
@@ -1142,11 +1146,12 @@ impl CacheManager {
                     if fname.starts_with(".tmp-") {
                         continue;
                     }
-                    if !remaining_tree_ids.contains(&fname)
-                        && e.path().is_dir()
-                        && fs::remove_dir_all(e.path()).is_ok()
-                    {
-                        cleaned_unpacked_dirs += 1;
+                    if !remaining_tree_ids.contains(&fname) && e.path().is_dir() {
+                        match remove_unpacked_if_unused(repo, &fname) {
+                            Ok(true) => cleaned_unpacked_dirs += 1,
+                            Ok(false) => in_use_skipped.push(format!("_unpacked/{fname}")),
+                            Err(_) => {}
+                        }
                     }
                 }
             }
@@ -1158,6 +1163,7 @@ impl CacheManager {
             freed_bytes,
             remaining_bytes: total_bytes,
             cleaned_unpacked_dirs,
+            in_use_skipped,
         })
     }
 
@@ -1200,7 +1206,6 @@ impl CacheManager {
         };
 
         let referenced = repo.referenced_cache_scopes()?;
-        let runs_root = repo.project_dir.join("runs");
         let now = SystemTime::now();
 
         let is_older_than_grace = |meta: &fs::Metadata| -> bool {
@@ -1231,7 +1236,8 @@ impl CacheManager {
             if referenced.contains(&name) {
                 continue;
             }
-            if name.starts_with("run-") && runs_root.join(&name).exists() {
+            // `Repo::sweep_orphan_run_state` owns run state. It also checks the run lock and processes.
+            if name.starts_with("run-") {
                 continue;
             }
             if !is_older_than_grace(&meta) {
@@ -1372,6 +1378,20 @@ fn tmp_sibling(dir: &Path, tag: &str) -> Result<PathBuf> {
 
 /// Unpack and relocate `entry` in a staging sibling of `native_dir`, then swap it in.
 /// On any error the staging copy is removed and `native_dir` is left as it was.
+/// Mark an entry as used when a restore starts, so eviction treats it as recent.
+fn touch_entry(repo: &Repo, entry: &CacheEntryRecord) -> Result<()> {
+    let now = now_unix();
+    if entry.last_used_at >= now { return Ok(()); }
+    repo.db.write(|tx| {
+        tx.execute(
+            "UPDATE cache_entries SET last_used_at = MAX(last_used_at, ?1)
+             WHERE commit_oid = ?2 AND cache_name = ?3 AND os = ?4 AND arch = ?5 AND toolchain = ?6",
+            params![now, entry.commit_oid, entry.cache_name, entry.os, entry.arch, entry.toolchain],
+        )?;
+        Ok(())
+    })
+}
+
 fn stage_warm_entry(
     repo: &Repo,
     entry: &CacheEntryRecord,
@@ -1381,6 +1401,9 @@ fn stage_warm_entry(
     direct_unpack: bool,
     check_sources: impl FnOnce(i64) -> Result<()>,
 ) -> Result<(RelocateReport, i64)> {
+    touch_entry(repo, entry)?;
+    // Hold the tree for the whole copy so an eviction cannot remove it under us.
+    let _lease = lock_unpacked_shared(repo, &entry.tree_id.to_hex())?;
     let staging = tmp_sibling(native_dir, "restore")?;
     let res = (|| {
         let unpacked = repo.project_dir.join("caches/_unpacked").join(entry.tree_id.to_hex());
@@ -1450,6 +1473,182 @@ fn replace_dir<T>(staged: &Path, dst: &Path, validate: impl FnOnce() -> Result<T
         let _ = remove_path_any(&old);
     }
     result
+}
+
+/// A lock on `caches/_unpacked/<tree>`. A restore holds it shared while it reads the dir.
+/// Eviction holds it exclusive while it removes the dir.
+pub struct UnpackedLock(#[allow(dead_code)] fs::File);
+
+/// Take the shared lock for a restore. Waits while an eviction removes the dir.
+pub fn lock_unpacked_shared(repo: &Repo, tree_hex: &str) -> Result<UnpackedLock> {
+    lock_unpacked(repo, tree_hex, false).map(|l| l.expect("a shared lock waits"))
+}
+
+/// Take the exclusive lock for an eviction without waiting. `None` means a restore uses the tree.
+fn try_lock_unpacked_exclusive(repo: &Repo, tree_hex: &str) -> Result<Option<UnpackedLock>> {
+    lock_unpacked(repo, tree_hex, true)
+}
+
+fn unpacked_lock_path(repo: &Repo, tree_hex: &str) -> PathBuf {
+    repo.project_dir.join("caches/_unpacked").join(format!("{tree_hex}.lock"))
+}
+
+fn lock_unpacked(repo: &Repo, tree_hex: &str, exclusive: bool) -> Result<Option<UnpackedLock>> {
+    let path = unpacked_lock_path(repo, tree_hex);
+    fs::create_dir_all(path.parent().unwrap())?;
+    loop {
+        let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        if exclusive {
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("lock {}", path.display())),
+            }
+        } else {
+            file.lock_shared().with_context(|| format!("lock {}", path.display()))?;
+        }
+        // An eviction removes the lock file with the dir. A lock on a removed file protects nothing.
+        if same_file(&file, &path) {
+            return Ok(Some(UnpackedLock(file)));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn same_file(file: &fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), fs::metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &fs::File, path: &Path) -> bool {
+    path.is_file()
+}
+
+/// Remove `_unpacked/<tree>` unless a restore holds its lock. Returns false when in use.
+fn remove_unpacked_if_unused(repo: &Repo, tree_hex: &str) -> Result<bool> {
+    let dir = repo.project_dir.join("caches/_unpacked").join(tree_hex);
+    if !dir.is_dir() {
+        return Ok(true);
+    }
+    let Some(_lock) = try_lock_unpacked_exclusive(repo, tree_hex)? else { return Ok(false) };
+    fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
+    let _ = fs::remove_file(unpacked_lock_path(repo, tree_hex));
+    Ok(true)
+}
+
+/// Do not evict an entry used this recently by `last_used_at`.
+pub const EVICT_PROTECT_RECENT_SECS: i64 = 600;
+
+/// One cache entry removed by eviction after a save.
+#[derive(Clone, Debug, Serialize)]
+pub struct EvictedEntry {
+    pub cache_name: String,
+    pub commit_oid: String,
+    pub os: String,
+    pub arch: String,
+    pub toolchain: String,
+    pub bytes: u64,
+    /// `history` or `limit_gb`.
+    pub reason: &'static str,
+}
+
+/// Result of [`CacheManager::evict_after_save`].
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SaveEviction {
+    pub evicted: Vec<EvictedEntry>,
+    /// `_unpacked/<tree>` dirs kept because a restore uses them.
+    pub in_use_skipped: Vec<String>,
+    pub freed_bytes: u64,
+}
+
+impl CacheManager {
+    /// Apply `[caches.<name>] history` and `limit_gb` to the entries of `saved.cache_name`
+    /// after `saved` was stored. Never evicts `saved` or an entry used in the last
+    /// [`EVICT_PROTECT_RECENT_SECS`]. Other cache names, the action cache and live line
+    /// caches are not touched. Pool objects are freed later by `sys gc`.
+    pub fn evict_after_save(repo: &Repo, saved: &CacheEntryRecord, history: Option<usize>, limit_gb: Option<u64>) -> Result<SaveEviction> {
+        let mut out = SaveEviction::default();
+        if history.is_none() && limit_gb.is_none() {
+            return Ok(out);
+        }
+        let rows: Vec<CacheEntryRecord> = repo.db.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at
+                 FROM cache_entries WHERE cache_name = ?1",
+            )?;
+            let rows = stmt.query_map(params![saved.cache_name], cache_entry_from_row)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        let now = now_unix();
+        let key = |r: &CacheEntryRecord| (r.commit_oid.clone(), r.os.clone(), r.arch.clone(), r.toolchain.clone());
+        let protected = |r: &CacheEntryRecord| key(r) == key(saved) || r.last_used_at >= now - EVICT_PROTECT_RECENT_SECS;
+        let mut evict: BTreeMap<(String, String, String, String), (&CacheEntryRecord, &'static str)> = BTreeMap::new();
+        if let Some(keep) = history {
+            let mut groups: BTreeMap<(String, String, String), Vec<&CacheEntryRecord>> = BTreeMap::new();
+            for r in &rows {
+                groups.entry((r.os.clone(), r.arch.clone(), r.toolchain.clone())).or_default().push(r);
+            }
+            for list in groups.values_mut() {
+                list.sort_by(|a, b| b.last_used_at.cmp(&a.last_used_at)
+                    .then_with(|| b.created_at.cmp(&a.created_at))
+                    .then_with(|| b.commit_oid.cmp(&a.commit_oid)));
+                for r in list.iter().skip(keep).filter(|r| !protected(r)) {
+                    evict.insert(key(r), (r, "history"));
+                }
+            }
+        }
+        if let Some(gb) = limit_gb {
+            let limit = gb.saturating_mul(1024 * 1024 * 1024);
+            let mut left: Vec<&CacheEntryRecord> = rows.iter().filter(|r| !evict.contains_key(&key(r))).collect();
+            let mut total: u64 = left.iter().map(|r| r.bytes).sum();
+            left.sort_by(|a, b| a.last_used_at.cmp(&b.last_used_at).then_with(|| a.created_at.cmp(&b.created_at)));
+            for r in left {
+                if total <= limit { break; }
+                if protected(r) { continue; }
+                total -= r.bytes;
+                evict.insert(key(r), (r, "limit_gb"));
+            }
+        }
+        if evict.is_empty() {
+            return Ok(out);
+        }
+        let trees: HashSet<String> = evict.values().map(|(r, _)| r.tree_id.to_hex()).collect();
+        let still_used: HashSet<String> = repo.db.write(|tx| {
+            for (r, _) in evict.values() {
+                tx.execute(
+                    "DELETE FROM cache_entries
+                     WHERE commit_oid = ?1 AND cache_name = ?2 AND os = ?3 AND arch = ?4 AND toolchain = ?5",
+                    params![r.commit_oid, r.cache_name, r.os, r.arch, r.toolchain],
+                )?;
+            }
+            let mut used = HashSet::new();
+            for t in &trees {
+                let any: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM cache_entries WHERE tree_id = ?1)", params![t], |r| r.get(0))?;
+                if any { used.insert(t.clone()); }
+            }
+            Ok(used)
+        })?;
+        for (r, reason) in evict.into_values() {
+            out.freed_bytes += r.bytes;
+            out.evicted.push(EvictedEntry {
+                cache_name: r.cache_name.clone(), commit_oid: r.commit_oid.clone(), os: r.os.clone(),
+                arch: r.arch.clone(), toolchain: r.toolchain.clone(), bytes: r.bytes, reason,
+            });
+        }
+        let mut trees: Vec<_> = trees.difference(&still_used).cloned().collect();
+        trees.sort();
+        for t in trees {
+            if !remove_unpacked_if_unused(repo, &t)? {
+                out.in_use_skipped.push(format!("_unpacked/{t}"));
+            }
+        }
+        Ok(out)
+    }
 }
 
 pub fn ensure_unpacked_tree(repo: &Repo, tree_id: &ObjectId) -> Result<PathBuf> {
@@ -1540,6 +1739,25 @@ fn infer_origin_root(repo: &Repo, src_dir: &Path, real_src: &Path) -> Result<Opt
 }
 
 /// Oldest live output, ignoring cache metadata.
+/// Newest modification time under `dir`, rounded up to whole seconds. Symlinks are not followed.
+fn newest_mtime(dir: &Path) -> Option<i64> {
+    let mut acc: Option<i64> = None;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            if e.file_name() == CACHE_META_FILE { continue; }
+            let Ok(meta) = e.path().symlink_metadata() else { continue };
+            if let Some(t) = meta.modified().ok().and_then(|m| m.duration_since(UNIX_EPOCH).ok()) {
+                let secs = t.as_secs() as i64 + i64::from(t.subsec_nanos() > 0);
+                acc = Some(acc.map_or(secs, |cur| cur.max(secs)));
+            }
+            if meta.is_dir() { stack.push(e.path()); }
+        }
+    }
+    acc
+}
+
 fn oldest_mtime(dir: &Path) -> Option<i64> {
     fn walk(d: &Path, acc: &mut Option<i64>) {
         let Ok(entries) = fs::read_dir(d) else { return };
@@ -1665,6 +1883,14 @@ pub struct RestoreBatch {
     baseline: Option<i64>,
     live_floor: Option<i64>,
     lower: Option<i64>,
+    /// Paths that must stay newer than every output: dirty, edited, or changed for a live graph.
+    fixed: HashSet<String>,
+    /// Paths changed between each restored entry's commit and HEAD.
+    diffs: BTreeMap<String, HashSet<String>>,
+    /// `(entry commit, baseline, newest output second)` of each restored mtime-based cache.
+    restored: Vec<(String, i64, Option<i64>)>,
+    /// Timestamps this batch gave to changed paths.
+    bumped: BTreeMap<String, SystemTime>,
 }
 
 impl RestoreBatch {
@@ -1702,6 +1928,9 @@ impl RestoreBatch {
     fn mark_changed(&mut self, root: &Path, mut paths: HashSet<String>, time: SystemTime) -> Result<()> {
         paths.retain(|p| !self.changed.contains(p));
         bump_changed(root, &paths, time)?;
+        for p in &paths {
+            self.bumped.insert(p.clone(), time);
+        }
         self.changed.extend(paths);
         self.dirty.clear();
         Ok(())
@@ -1709,6 +1938,7 @@ impl RestoreBatch {
 
     fn prepare_live(&mut self, repo: &Repo, root: &Path, origin: Option<&str>) -> Result<()> {
         let paths = self.changed_inputs(repo, origin, self.head.as_deref())?;
+        self.fixed.extend(paths.iter().cloned());
         self.mark_changed(root, paths, SystemTime::now())
     }
 
@@ -1719,11 +1949,19 @@ impl RestoreBatch {
         // walk, hashing, or copy-up is needed for unchanged paths.
         let scan = self.clean.is_none() && self.lower.is_none_or(|ts| ts >= baseline);
         if !scan && self.commits.contains(warm) { return Ok(()); }
-        let mut changed = self.changed_inputs(repo, Some(warm), Some(head))?;
+        let mut fixed: HashSet<String> = self.dirty.iter().cloned().collect();
+        let diff = match self.diffs.get(warm) {
+            Some(d) => d.clone(),
+            None if warm == head => HashSet::new(),
+            None => repo.changed_paths_between(warm, head)?.context("missing source history")?.into_iter().collect(),
+        };
+        self.diffs.insert(warm.to_owned(), diff.clone());
+        // Classify every tracked file. A file changed for one cache can be unchanged for another.
         let clean = if scan {
-            Some(classify_sources(root, repo.committed_source_blobs(head)?, &mut changed))
+            Some(classify_sources(root, repo.committed_source_blobs(head)?, &mut fixed))
         } else { None };
-        self.mark_changed(root, changed, changed_mtime(baseline))?;
+        self.fixed.extend(fixed.iter().cloned());
+        self.mark_changed(root, fixed.into_iter().chain(diff).collect(), changed_mtime(baseline))?;
         if scan { self.clean = clean; }
         Ok(())
     }
@@ -1736,6 +1974,8 @@ impl RestoreBatch {
         {
             self.commits.insert(from.clone());
             self.baseline = Some(self.baseline.map_or(ts, |old| old.min(ts)));
+            // The baseline can be the oldest output. A changed input must beat the newest one.
+            self.restored.push((from.clone(), ts, newest_mtime(&report.native_dir)));
         }
     }
 
@@ -1749,10 +1989,34 @@ impl RestoreBatch {
         }
     }
 
+    /// Give each clean source the oldest time that is correct for every restored cache:
+    /// older than the outputs of each cache whose commit has the same file, and newer
+    /// than the outputs of each cache whose commit has a different file. When no time
+    /// meets both, the file keeps its newer time and the affected caches rebuild.
     pub fn finish(&self, root: &Path) {
-        if let (Some(baseline), Some(clean)) = (self.baseline, &self.clean) {
-            clamp_clean(root, clean, &self.changed, baseline, self.live_floor);
-        }
+        let Some(clean) = &self.clean else { return };
+        if self.restored.is_empty() { return; }
+        clean.par_iter().for_each(|(rel, time)| {
+            if self.fixed.contains(rel) { return; }
+            let (mut lower, mut upper) = (None::<i64>, self.live_floor);
+            for (commit, baseline, newest) in &self.restored {
+                if self.diffs.get(commit).is_none_or(|d| d.contains(rel)) {
+                    let Some(newest) = newest else { return };
+                    let newest = (*newest).max(*baseline);
+                    lower = Some(lower.map_or(newest, |l| l.max(newest)));
+                } else {
+                    upper = Some(upper.map_or(*baseline, |u| u.min(*baseline)));
+                }
+            }
+            let Some(target) = upper.map(|u| u.saturating_sub(1).max(1)) else { return };
+            // A changed input must be at least 2 s newer than every output of that cache.
+            if lower.is_some_and(|l| l.saturating_add(2) > target) { return; }
+            // Never lower an input that may already be newer than a live graph's oldest output.
+            if self.live_floor.is_some_and(|ts| *time >= UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64)) { return; }
+            if Repo::validate_workspace_rel_path(root, rel).is_err() { return; }
+            let expected = self.bumped.get(rel).copied().unwrap_or(*time);
+            let _ = set_regular_file_mtime(&root.join(rel), UNIX_EPOCH + Duration::from_secs(target as u64), Some(expected));
+        });
     }
 }
 
