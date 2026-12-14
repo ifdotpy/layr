@@ -14,7 +14,7 @@ use hyper_util::rt::TokioIo;
 use layr_core::Repo;
 use layr_objects::{GitOid, ObjectId, ObjectPool};
 use layr_vfs_core::{LayerSpec, LineConfig, LineVfs, OverlapRegistry, TreeCache, WritePolicy};
-use layr_vfs_fuse::{fuse_uring_available, FuseHub, FuseMountConfig};
+use layr_vfs_fuse::{fuse_uring_available, FuseHub, FuseMountConfig, UnmountStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -63,6 +63,14 @@ fn default_true() -> bool {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UnmountLineRequest {
+    pub project: String,
+    pub line_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_token: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RecoverLineRequest {
     pub project: String,
     pub line_name: String,
 }
@@ -116,6 +124,10 @@ pub struct HostHealthResponse {
     pub sync: Option<crate::sync_loop::SyncStatusSnapshot>,
     #[serde(default)]
     pub partial_switch_base: bool,
+    #[serde(default)]
+    pub checked_unmount: bool,
+    #[serde(default)]
+    pub trash_reaper: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,12 +215,47 @@ pub fn resolve_layer_specs(
     Ok(specs)
 }
 
+/// Dedicated OS-thread signal for `<project>/.layr-trash` reaping (avoids renicing Tokio workers).
+pub struct TrashReaperSignal {
+    woken: std::sync::Mutex<bool>,
+    cvar: std::sync::Condvar,
+    stop: std::sync::atomic::AtomicBool,
+    active: std::sync::atomic::AtomicBool,
+}
+
+impl TrashReaperSignal {
+    fn new() -> Self {
+        Self {
+            woken: std::sync::Mutex::new(false),
+            cvar: std::sync::Condvar::new(),
+            stop: std::sync::atomic::AtomicBool::new(false),
+            active: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn notify(&self) {
+        *self.woken.lock().unwrap() = true;
+        self.cvar.notify_one();
+    }
+
+    fn shutdown(&self) {
+        let _g = self.woken.lock().unwrap();
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.cvar.notify_all();
+    }
+}
+
 /// Shared state held in-memory by the thin `layr2 host` control server (ZERO SQLite write locks!).
 pub struct VfsHostState {
     pub home: PathBuf,
     pub hub: Arc<FuseHub>,
     pub vfs_backend: String,
     pub sync: Arc<crate::sync_loop::SyncCoordinator>,
+    pub trash_reaper: Arc<TrashReaperSignal>,
 }
 
 impl VfsHostState {
@@ -235,9 +282,24 @@ impl VfsHostState {
             hub,
             vfs_backend,
             sync,
+            trash_reaper: Arc::new(TrashReaperSignal::new()),
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+fn lower_reaper_thread_priority() {
+    // SAFETY: runs once on the dedicated `trash-reaper` OS thread (per-thread nice/ioprio on Linux).
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+        const IOPRIO_CLASS_IDLE: libc::c_int = 3 << 13;
+        libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_CLASS_IDLE);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lower_reaper_thread_priority() {}
 
 /// Bind and run the local-only VFS host control server (`127.0.0.1:<port>`).
 pub async fn bind_host_control_server(
@@ -249,10 +311,37 @@ pub async fn bind_host_control_server(
     let local_addr = listener.local_addr()?;
     let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
 
+    // Dedicated low-priority OS thread draining `<project>/.layr-trash/*` (never touches Tokio
+    // worker threads and cancels cleanly without blocking host shutdown).
+    let (r_home, r_sig) = (state.home.clone(), state.trash_reaper.clone());
+    state.trash_reaper.active.store(true, std::sync::atomic::Ordering::Release);
+    if std::thread::Builder::new().name("trash-reaper".into()).spawn(move || {
+        struct ActiveGuard(Arc<TrashReaperSignal>);
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) { self.0.active.store(false, std::sync::atomic::Ordering::Release); }
+        }
+        let _guard = ActiveGuard(r_sig.clone());
+        lower_reaper_thread_priority();
+        let mut failed = std::collections::HashSet::new();
+        loop {
+            let mut woken = r_sig.woken.lock().unwrap();
+            if !*woken && !r_sig.stop.load(std::sync::atomic::Ordering::Acquire) {
+                (woken, _) = r_sig.cvar.wait_timeout(woken, std::time::Duration::from_secs(5)).unwrap();
+            }
+            if r_sig.stop.load(std::sync::atomic::Ordering::Acquire) { break; }
+            if *woken { *woken = false; failed.clear(); }
+            drop(woken);
+            let _ = Repo::sweep_all_projects_trash(&r_home, Some(&r_sig.stop), Some(&mut failed));
+        }
+    }).is_err() {
+        state.trash_reaper.active.store(false, std::sync::atomic::Ordering::Release);
+    }
+
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = &mut rx => {
+                    state.trash_reaper.shutdown();
                     let _ = state.hub.unmount_all();
                     break;
                 }
@@ -319,6 +408,7 @@ async fn handle_control_req(
                 pid: std::process::id(), vfs_backend: state.vfs_backend.clone(),
                 uring_available: fuse_uring_available(), mounted_lines: state.hub.list_mounted(),
                 sync: Some(state.sync.snapshot()), partial_switch_base: true,
+                checked_unmount: true, trash_reaper: state.trash_reaper.is_active(),
             },
         ),
         (Method::POST, "/_host/mount") => match serde_json::from_slice::<MountLineRequest>(&body_bytes) {
@@ -328,14 +418,33 @@ async fn handle_control_req(
         (Method::POST, "/_host/unmount") => match serde_json::from_slice::<UnmountLineRequest>(&body_bytes) {
             Ok(r) => {
                 let key = hub_key(&r.project, &r.line_name);
-                blocking_ok(tokio::task::spawn_blocking(move || {
+                match tokio::task::spawn_blocking(move || -> Result<UnmountStatus> {
                     let gate = mount_gate(&state.home)?;
                     gate.lock_shared()?;
-                    state.hub.unmount_line(&key)
-                }).await)
+                    state.hub.unmount_line_checked(&key, r.expected_token.as_deref())
+                }).await {
+                    Ok(Ok(UnmountStatus::Detached { token_checked })) => {
+                        json_resp(StatusCode::OK, &serde_json::json!({ "ok": true, "token_checked": token_checked }))
+                    }
+                    Ok(Ok(UnmountStatus::NotMounted)) => err_resp(StatusCode::NOT_FOUND, format!("line '{}' not mounted", r.line_name)),
+                    Ok(Ok(UnmountStatus::Stale)) => err_resp(StatusCode::CONFLICT, format!("line '{}' changed concurrently while closing", r.line_name)),
+                    Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+                    Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+                }
             }
             Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
         },
+        (Method::POST, "/_host/recover") => match serde_json::from_slice::<RecoverLineRequest>(&body_bytes) {
+            Ok(r) => blocking_ok(tokio::task::spawn_blocking(move || {
+                let repo = Repo::open(&state.home, &r.project)?;
+                recovery::recover_line(&state, &repo, &r.line_name, true)
+            }).await),
+            Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+        },
+        (Method::POST, "/_host/reap") => {
+            state.trash_reaper.notify();
+            ok_json()
+        }
         (Method::POST, "/_host/checkpoint") => match serde_json::from_slice::<CheckpointRequest>(&body_bytes) {
             Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
             Ok(r) => {
@@ -508,7 +617,6 @@ fn mount_line_blocking(state: &VfsHostState, req: MountLineRequest, recovery_ino
         layers,
         req.baseline_mtime,
     )
-    .with_overlap_registry(state.hub.overlap_registry().clone())
     .with_write_policy(req.write_policy);
     let vfs = Arc::new(LineVfs::open(cfg)?);
     for (rel, target) in &req.managed_links {
@@ -551,7 +659,6 @@ fn fork_line_blocking(state: &VfsHostState, req: ForkLineRequest) -> Result<()> 
         if !host_try_mount_line(&state.home, &mount)? { bail!("successor declined fork"); }
         return Ok(());
     }
-    forked.attach_overlap_registry(state.hub.overlap_registry().clone());
     for (rel, target) in &req.dst_managed_links {
         forked.set_managed_link(rel, target)?;
     }
@@ -782,6 +889,22 @@ pub fn host_try_unmount_line(home: &Path, project: &str, line_name: &str) -> Res
 #[derive(Debug, PartialEq, Eq)]
 pub enum Detach { Absent, Unchecked, Checked }
 
+fn map_detach_reply(line_name: &str, status: u16, body: Option<&serde_json::Value>) -> Result<Detach> {
+    match (status, body) {
+        (200, Some(v)) if v["ok"] == true => Ok(if v["token_checked"] == true {
+            Detach::Checked
+        } else {
+            Detach::Unchecked
+        }),
+        (404, _) => Ok(Detach::Absent),
+        (409, _) => bail!("line '{line_name}' changed concurrently while closing; retry"),
+        _ => {
+            let detail = body.and_then(|v| v["error"].as_str()).unwrap_or("unmount failed");
+            bail!("could not safely detach LayrFS line '{line_name}': {detail}")
+        }
+    }
+}
+
 pub fn host_unmount_checked(home: &Path, project: &str, line_name: &str, expected_token: Option<&str>) -> Result<Detach> {
     #[cfg(unix)]
     {
@@ -789,11 +912,9 @@ pub fn host_unmount_checked(home: &Path, project: &str, line_name: &str, expecte
         if fskit_control_exists(&sock) {
             let body = serde_json::json!({ "line_name": line_name, "expected_token": expected_token });
             return match unix_http_status_json::<_, serde_json::Value>(&sock, "POST", "/_host/remove-line", Some(&body)) {
-                Some((200, Some(v))) if v["ok"] == true =>
-                    Ok(if v["token_checked"] == true { Detach::Checked } else { Detach::Unchecked }),
-                Some((404, _)) => Ok(Detach::Absent),
+                Some((code, v)) => map_detach_reply(line_name, code, v.as_ref()),
                 None if expected_token.is_none() && mounted_fskit_root(&home.join("projects").join(project))?.is_none() => Ok(Detach::Absent),
-                _ => bail!("could not safely detach FSKit line '{line_name}', check for concurrent writes and retry"),
+                None => bail!("could not safely detach FSKit line '{line_name}', check for concurrent writes and retry"),
             };
         }
         if mounted_fskit_root(&home.join("projects").join(project))?.is_some() {
@@ -806,18 +927,64 @@ pub fn host_unmount_checked(home: &Path, project: &str, line_name: &str, expecte
     if !st.vfs_backend.starts_with("linux-fuse3") {
         return Ok(Detach::Absent);
     }
+    let Some(health) = health_at(&st) else {
+        return Ok(Detach::Absent);
+    };
+    if !health.checked_unmount {
+        if expected_token.is_some() {
+            bail!("running layr host does not support checked unmount; restart `layr host` or pass --force");
+        }
+        // Preserve legacy forced-close semantics against an older host (500 on absent line).
+        let resp = blocking_client()?.post(format!("http://{}/_host/unmount", st.control_addr))
+            .json(&UnmountLineRequest { project: project.to_string(), line_name: line_name.to_string(), expected_token: None })
+            .send();
+        return Ok(if resp.is_ok_and(|r| r.status().is_success()) { Detach::Unchecked } else { Detach::Absent });
+    }
     let cli = blocking_client()?;
     let url = format!("http://{}/_host/unmount", st.control_addr);
-    let resp = cli
+    let resp = match cli
         .post(url)
         .json(&UnmountLineRequest {
             project: project.to_string(),
             line_name: line_name.to_string(),
+            expected_token: expected_token.map(ToOwned::to_owned),
         })
-        .send();
-    // A crashed Linux host can leave host.json behind. The caller still
-    // requires a successful detach for a line observed to be live.
-    Ok(if resp.is_ok_and(|r| r.status().is_success()) { Detach::Unchecked } else { Detach::Absent })
+        .send()
+    {
+        Ok(r) => r,
+        Err(e) if e.is_connect() => return Ok(Detach::Absent),
+        Err(e) => bail!("failed to reach layr host to unmount '{line_name}': {e}"),
+    };
+    let status = resp.status().as_u16();
+    let body = resp.json::<serde_json::Value>().ok();
+    map_detach_reply(line_name, status, body.as_ref())
+}
+
+/// Ask a running Linux FUSE3 host to strictly recover (remount) an offline line before close.
+pub fn host_try_recover_line(home: &Path, project: &str, line_name: &str) -> Result<bool> {
+    let Some(st) = load_host_state(home).filter(|s| s.vfs_backend.starts_with("linux-fuse3")) else { return Ok(false); };
+    if health_at(&st).is_none() { return Ok(false); }
+    let resp = match blocking_client()?.post(format!("http://{}/_host/recover", st.control_addr))
+        .json(&RecoverLineRequest { project: project.to_string(), line_name: line_name.to_string() }).send()
+    {
+        Ok(r) => r,
+        Err(e) if e.is_connect() => return Ok(false),
+        Err(e) => bail!("failed to reach layr host to recover '{line_name}': {e}"),
+    };
+    if resp.status().is_success() { return Ok(true); }
+    if resp.status() == reqwest::StatusCode::NOT_FOUND { return Ok(false); }
+    let detail = resp.json::<serde_json::Value>().ok()
+        .and_then(|v| v["error"].as_str().map(ToOwned::to_owned)).unwrap_or_else(|| "recovery failed".into());
+    bail!("could not recover offline LayrFS line '{line_name}': {detail}");
+}
+
+/// Best-effort wake of the host's dedicated trash reaper after deferred `line_delete_with`.
+pub fn host_notify_reap(home: &Path) {
+    let Some(st) = load_host_state(home) else { return; };
+    if st.control_addr.parse::<std::net::SocketAddr>().ok().is_none_or(|a| !a.ip().is_loopback()) { return; }
+    if let Ok(cli) = blocking_client() {
+        let _ = cli.post(format!("http://{}/_host/reap", st.control_addr)).send();
+    }
 }
 
 fn fskit_try_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
@@ -941,8 +1108,8 @@ fn update_macos_fskit_manifest_heads(
     }, || Ok(()))
 }
 
-pub fn delete_with_fskit_manifest(repo: &Repo, line_name: &str) -> Result<()> {
-    let delete = || repo.line_delete(line_name, true);
+pub fn delete_with_fskit_manifest(repo: &Repo, line_name: &str, defer_trash: bool) -> Result<()> {
+    let delete = || repo.line_delete_with(line_name, true, defer_trash);
     if !repo.project_dir.join("layrfs2-project.json").try_exists()? { return delete(); }
     edit_fskit_lines(&repo.home, &repo.project, |lines| {
         let before = lines.len();

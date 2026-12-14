@@ -262,8 +262,19 @@ struct FsMonitorInner {
 
 /// Per-line native `git fsmonitor` v2 change tracker (`O(dirty)` query time).
 pub struct FsMonitorLog {
+    generation: u64,
     clock: AtomicU64,
     inner: Mutex<FsMonitorInner>,
+}
+
+fn next_fsmonitor_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    (nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (seq << 1)) | 1
 }
 
 impl std::fmt::Debug for FsMonitorLog {
@@ -283,12 +294,20 @@ impl Default for FsMonitorLog {
 impl FsMonitorLog {
     pub fn new() -> Self {
         Self {
+            generation: next_fsmonitor_generation(),
             clock: AtomicU64::new(1),
             inner: Mutex::new(FsMonitorInner {
                 changes: HashMap::new(),
                 reset_clock: 0,
             }),
         }
+    }
+
+    /// Advance the monotonic clock without adding a user-visible dirty path
+    /// (used for managed-link mutations that must still invalidate close tokens).
+    #[inline]
+    pub fn bump_clock(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::AcqRel).saturating_add(1)
     }
 
     #[inline]
@@ -365,16 +384,21 @@ impl FsMonitorLog {
         (now, out)
     }
 
-    /// Git `fsmonitor--daemon` / hook v2 string token wrapper (`"layr:<u64>"`).
+    /// Git `fsmonitor--daemon` / hook v2 string token wrapper (`"layr:<gen>:<clock>"`).
+    /// Legacy `"0"` or `"layr:<clock>"` tokens (or tokens from another mount generation)
+    /// trigger a full rescan so a restarted mount can never match an older token.
     pub fn fsmonitor_query_v2(&self, token: &str) -> (String, Vec<String>) {
-        let parsed = token
-            .trim()
+        let trimmed = token.trim();
+        let parsed = trimmed
             .strip_prefix("layr:")
-            .unwrap_or(token.trim())
-            .parse::<u64>()
+            .and_then(|rest| rest.split_once(':'))
+            .and_then(|(g, c)| {
+                let gen_id = g.parse::<u64>().ok()?;
+                (gen_id == self.generation).then(|| c.parse::<u64>().ok()).flatten()
+            })
             .unwrap_or(0);
         let (new_tok, paths) = self.fsmonitor_since(parsed);
-        (format!("layr:{new_tok}"), paths)
+        (format!("layr:{}:{new_tok}", self.generation), paths)
     }
 }
 
@@ -412,6 +436,12 @@ mod tests {
         log.record_changes(["src/a.rs", "src/b.rs"]);
         let (_t3, changed3) = log.fsmonitor_since(t2);
         assert_eq!(changed3, vec!["src/a.rs", "src/b.rs"]);
+
+        // Consecutive FsMonitorLogs get distinct non-zero generations even within the same nanosecond.
+        let other = FsMonitorLog::new();
+        assert_ne!(log.generation, other.generation);
+        let (tok, _) = other.fsmonitor_query_v2(&format!("layr:{}:0", log.generation));
+        assert!(tok.starts_with(&format!("layr:{}:", other.generation)));
     }
 
     #[test]

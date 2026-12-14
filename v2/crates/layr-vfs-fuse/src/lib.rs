@@ -75,6 +75,17 @@ impl FuseMountConfig {
     }
 }
 
+/// Outcome of a transactional [`FuseHub::unmount_line_checked`] call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnmountStatus {
+    /// Mount was detached from the namespace and its `LineVfs` was closed & synced.
+    Detached { token_checked: bool },
+    /// Line was not mounted in this hub.
+    NotMounted,
+    /// `expected_token` no longer matched (concurrent writes occurred); mount stays live.
+    Stale,
+}
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -197,6 +208,8 @@ mod tests {
             err.to_string().contains("Unsupported on this OS"),
             "unexpected error: {err}"
         );
+        let err = hub.unmount_line_checked("stub-line", None).unwrap_err();
+        assert!(err.to_string().contains("Unsupported on this OS"), "unexpected error: {err}");
 
         let err = hub.fsmonitor_since("stub-line", 0).unwrap_err();
         assert!(

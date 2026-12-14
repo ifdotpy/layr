@@ -33,8 +33,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+
+const LIFECYCLE_OPEN: u8 = 0;
+const LIFECYCLE_FREEZING: u8 = 1;
+const LIFECYCLE_CLOSED: u8 = 2;
 
 /// Configuration for opening or creating a [`LineVfs`].
 #[derive(Clone)]
@@ -113,6 +117,7 @@ pub struct LineVfs {
     fsmonitor: FsMonitorLog,
     has_write_policy: AtomicBool,
     write_policy: RwLock<CompiledWritePolicy>,
+    lifecycle: AtomicU8,
     access_recorder: Arc<VfsAccessRecorder>,
 }
 
@@ -163,6 +168,7 @@ impl LineVfs {
             fsmonitor: FsMonitorLog::new(),
             has_write_policy: AtomicBool::new(has_write_policy),
             write_policy: RwLock::new(compiled_policy),
+            lifecycle: AtomicU8::new(LIFECYCLE_OPEN),
             access_recorder: Arc::new(VfsAccessRecorder::new()),
         };
 
@@ -224,6 +230,46 @@ impl LineVfs {
         self.write_policy.read().unwrap().policy().clone()
     }
 
+    #[inline]
+    fn ensure_open(&self) -> VfsResult<()> {
+        if self.lifecycle.load(Ordering::Acquire) == LIFECYCLE_CLOSED { Err(VfsError::Stale) } else { Ok(()) }
+    }
+
+    #[inline]
+    fn ensure_writable(&self) -> VfsResult<()> {
+        match self.lifecycle.load(Ordering::Acquire) {
+            LIFECYCLE_OPEN => Ok(()),
+            LIFECYCLE_FREEZING => Err(VfsError::ReadOnly),
+            _ => Err(VfsError::Stale),
+        }
+    }
+
+    /// Acquire the `epoch_lock` barrier, verify `expected_token`, and atomically freeze new writes.
+    /// Taking the write lock first ensures a rejected token never causes concurrent writes to see `EROFS`.
+    pub fn freeze_for_detach(&self, expected_token: Option<&str>) -> VfsResult<()> {
+        let _eg = self.epoch_lock.write().unwrap();
+        if self.lifecycle.load(Ordering::Acquire) != LIFECYCLE_OPEN {
+            return Err(VfsError::Stale);
+        }
+        if let Some(tok) = expected_token && self.fsmonitor_query_v2(tok).0 != tok {
+            return Err(VfsError::Stale);
+        }
+        self.lifecycle.store(LIFECYCLE_FREEZING, Ordering::Release);
+        Ok(())
+    }
+
+    /// Roll back [`Self::freeze_for_detach`] when an OS detach fails.
+    pub fn unfreeze_detach(&self) {
+        let _ = self.lifecycle.compare_exchange(LIFECYCLE_FREEZING, LIFECYCLE_OPEN, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// Permanently close this VFS after confirmed OS detach, draining readers and syncing the journal.
+    pub fn mark_closed_and_unmount(&self) {
+        let _eg = self.epoch_lock.write().unwrap();
+        self.lifecycle.store(LIFECYCLE_CLOSED, Ordering::Release);
+        self.unmount();
+    }
+
     /// Dynamically update the VFS-level [`WritePolicy`] for this line.
     pub fn set_write_policy(&self, policy: WritePolicy) {
         let active = !policy.is_unrestricted();
@@ -234,6 +280,9 @@ impl LineVfs {
 
     /// Attach or swap the shared [`OverlapRegistry`] (used by [`ProjectVfs`]).
     pub fn attach_overlap_registry(&self, registry: Arc<OverlapRegistry>) {
+        // Serialize with in-flight writers so no concurrent dirty mutation is missed between
+        // installing the registry and snapshotting `dirty_paths`.
+        let _ep = self.epoch_lock.write().unwrap();
         *self.overlap_registry.write().unwrap() = Some(registry);
         self.sync_overlap_registry();
     }
@@ -251,6 +300,7 @@ impl LineVfs {
 
     /// Return the host path of the active upper file backing `ino`, if any (useful for diagnostics/tests).
     pub fn upper_file_path_for_ino(&self, ino: u64) -> Option<PathBuf> {
+        self.ensure_open().ok()?;
         let node = self.slab.get(ino)?;
         let rel = node.state.lock().unwrap().upper_rel_path.clone()?;
         Some(self.epochs.read().unwrap().resolve_upper_path(&rel))
@@ -274,6 +324,7 @@ impl LineVfs {
     pub fn lookup(&self, parent: u64, name: &str) -> VfsResult<FileAttr> {
         validate_name(name)?;
         let _eg = self.epoch_lock.read().unwrap();
+        self.ensure_open()?;
         match self.resolve_child(parent, name, true) {
             Ok(child) => Ok(child.attr(self.uid, self.gid, &self.mtime_policy)),
             Err(VfsError::NotFound) => {
@@ -296,6 +347,7 @@ impl LineVfs {
     /// 2. `getattr`: return attributes of `ino` using lock-free per-inode atomics.
     pub fn getattr(&self, ino: u64) -> VfsResult<FileAttr> {
         let _eg = self.epoch_lock.read().unwrap();
+        self.ensure_open()?;
         let node = self.slab.get(ino).ok_or(VfsError::NotFound)?;
         Ok(node.attr(self.uid, self.gid, &self.mtime_policy))
     }
@@ -384,6 +436,7 @@ impl LineVfs {
         max_entries: usize,
     ) -> VfsResult<ReaddirPage> {
         let _eg = self.epoch_lock.read().unwrap();
+        self.ensure_open()?;
         if cookie > 0 {
             let page = self
                 .readdir_cache
@@ -477,6 +530,7 @@ impl LineVfs {
     /// Executes zero-lock on `InodeSlab` and never holds per-inode mutex across disk I/O.
     pub fn read(&self, ino: u64, offset: u64, size: u32) -> VfsResult<Vec<u8>> {
         let _eg = self.epoch_lock.read().unwrap();
+        self.ensure_open()?;
         let node = self.slab.get(ino).ok_or(VfsError::NotFound)?;
         if node.kind != FileType::Regular {
             return Err(if node.kind == FileType::Directory {
@@ -733,6 +787,7 @@ impl LineVfs {
         if let Some(p) = rel_path {
             if is_managed {
                 self.managed_links.write().unwrap().remove(&p);
+                self.fsmonitor.bump_clock();
                 self.append_journal(&JournalOp::RemoveManagedLink { path: p })?;
             } else {
                 self.mark_dirty_path(&p);
@@ -982,6 +1037,7 @@ impl LineVfs {
     /// 13. `readlink`: read the target of symlink `ino`.
     pub fn readlink(&self, ino: u64) -> VfsResult<String> {
         let _eg = self.epoch_lock.read().unwrap();
+        self.ensure_open()?;
         let node = self.slab.get(ino).ok_or(VfsError::NotFound)?;
         self.readlink_node(&node)
     }
@@ -1009,7 +1065,7 @@ impl LineVfs {
     /// AND `!is_attached(ino)` (and the file's epoch is not frozen by a checkpoint).
     pub fn forget(&self, ino: u64, nlookup: u64) {
         let _eg = self.epoch_lock.read().unwrap();
-        if ino == ROOT_INO || ino == 0 || nlookup == 0 {
+        if self.ensure_open().is_err() || ino == ROOT_INO || ino == 0 || nlookup == 0 {
             return;
         }
         let Some(node) = self.slab.get(ino) else {
@@ -1023,6 +1079,7 @@ impl LineVfs {
 
     /// 15. `statfs`: return filesystem capacity stats with zero unsigned underflow traps.
     pub fn statfs(&self) -> VfsResult<StatFs> {
+        self.ensure_open()?;
         #[cfg(unix)]
         {
             use std::ffi::CString;
@@ -1060,11 +1117,13 @@ impl LineVfs {
     pub fn set_managed_link(&self, rel_path: &str, target: &str) -> VfsResult<FileAttr> {
         let rel_path = normalize_rel_path(rel_path)?;
         let _eg = self.epoch_lock.read().unwrap();
+        self.ensure_writable()?;
         let attr = self.materialize_managed_link(&rel_path, target)?;
         self.managed_links
             .write()
             .unwrap()
             .insert(rel_path.clone(), target.to_string());
+        self.fsmonitor.bump_clock();
         self.append_journal(&JournalOp::ManagedLink {
             path: rel_path,
             target: target.to_string(),
@@ -1075,10 +1134,12 @@ impl LineVfs {
     pub fn remove_managed_link(&self, rel_path: &str) -> VfsResult<()> {
         let rel_path = normalize_rel_path(rel_path)?;
         let _eg = self.epoch_lock.read().unwrap();
+        self.ensure_writable()?;
         self.managed_links.write().unwrap().remove(&rel_path);
         if let Ok((parent_ino, base)) = self.resolve_parent_dir(&rel_path, false) {
             let _ = self.detach_child_by_name(parent_ino, &base);
         }
+        self.fsmonitor.bump_clock();
         self.append_journal(&JournalOp::RemoveManagedLink { path: rel_path })?;
         Ok(())
     }
@@ -1099,7 +1160,7 @@ impl LineVfs {
         self.fsmonitor.fsmonitor_since(token)
     }
 
-    /// Native `git fsmonitor` v2 string-token query (`"layr:<n>"`) in `O(dirty)`.
+    /// Native `git fsmonitor` v2 string-token query (`"layr:<gen>:<clock>"`) in `O(dirty)`.
     pub fn fsmonitor_query_v2(&self, token: &str) -> (String, Vec<String>) {
         self.fsmonitor.fsmonitor_query_v2(token)
     }
@@ -1108,6 +1169,7 @@ impl LineVfs {
     /// writable epoch on top with zero file copies.
     pub fn checkpoint(&self, label: &str) -> VfsResult<u64> {
         let _eg = self.epoch_lock.write().unwrap();
+        self.ensure_writable()?;
         let (ts, _) = wall_clock_now();
         let snapshot = self.capture_overlay_snapshot(label, ts);
         let frozen_epoch = self.epochs.write().unwrap().push_checkpoint(snapshot)?;
@@ -1131,6 +1193,7 @@ impl LineVfs {
     /// purge cached dentries and pagecache.
     pub fn rollback_with_invalidations(&self, epoch: u64) -> VfsResult<Vec<InvalidationTarget>> {
         let _eg = self.epoch_lock.write().unwrap();
+        self.ensure_writable()?;
         let (snap, new_active) = self.epochs.write().unwrap().rollback(epoch)?;
 
         let mut extra_paths: HashSet<String> = self.dirty_paths.read().unwrap().clone();
@@ -1161,6 +1224,7 @@ impl LineVfs {
         new_line_name: impl Into<String>,
     ) -> VfsResult<LineVfs> {
         let _eg = self.epoch_lock.write().unwrap();
+        self.ensure_open()?;
         let dst_state_dir = dst_state_dir.as_ref().to_path_buf();
         ensure_owner_dir(&dst_state_dir)?;
 
@@ -1208,6 +1272,7 @@ impl LineVfs {
             fsmonitor: FsMonitorLog::new(),
             has_write_policy: AtomicBool::new(has_write_policy),
             write_policy: RwLock::new(write_policy),
+            lifecycle: AtomicU8::new(LIFECYCLE_OPEN),
             access_recorder: Arc::new(VfsAccessRecorder::new()),
         };
 
@@ -1252,6 +1317,7 @@ impl LineVfs {
         clear_paths: &[String],
     ) -> VfsResult<Vec<InvalidationTarget>> {
         let _eg = self.epoch_lock.write().unwrap();
+        self.ensure_writable()?;
         let old_dirty: HashSet<String> = self.dirty_paths.read().unwrap().clone();
         let old_root_bindings = layers_to_root_bindings(&self.layers.read().unwrap());
 
@@ -1344,15 +1410,17 @@ impl LineVfs {
     /// Compact the metadata journal atomically via temp+rename (always retaining `ManagedLink`s!).
     pub fn compact_journal(&self) -> VfsResult<()> {
         let _eg = self.epoch_lock.write().unwrap();
+        self.ensure_writable()?;
         self.compact_journal_locked()
     }
 
-    /// Explicitly close all cached FDs, clear cursors, and unregister from `OverlapRegistry`.
+    /// Explicitly close all cached FDs, clear cursors, and unregister from `OverlapRegistry`
+    /// (idempotent: takes the registry reference so a late `Drop` never unregisters a replacement line).
     pub fn unmount(&self) {
         self.fd_cache.clear();
         self.readdir_cache.clear();
         let _ = self.journal.lock().unwrap().sync();
-        if let Some(reg) = self.overlap_registry.read().unwrap().as_ref() {
+        if let Some(reg) = self.overlap_registry.write().unwrap().take() {
             reg.remove_line(&self.line_name());
         }
     }
@@ -1885,6 +1953,7 @@ impl LineVfs {
     }
 
     fn check_inode_write_allowed(&self, rel_path: Option<&str>) -> VfsResult<()> {
+        self.ensure_writable()?;
         if !self.has_write_policy.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -1901,6 +1970,7 @@ impl LineVfs {
     }
 
     fn check_child_write_allowed(&self, parent: u64, name: &str, is_mkdir: bool) -> VfsResult<()> {
+        self.ensure_writable()?;
         if !self.has_write_policy.load(Ordering::Acquire) {
             return Ok(());
         }

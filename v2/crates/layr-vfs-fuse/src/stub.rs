@@ -64,6 +64,14 @@ impl FuseHub {
         Err(anyhow!(UNSUPPORTED_MSG))
     }
 
+    pub fn unmount_line_checked(
+        &self,
+        _name: &str,
+        _expected_token: Option<&str>,
+    ) -> Result<crate::UnmountStatus> {
+        Err(anyhow!(UNSUPPORTED_MSG))
+    }
+
     pub fn unmount_all(&self) -> Result<()> {
         Ok(())
     }

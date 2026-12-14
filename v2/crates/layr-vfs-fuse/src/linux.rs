@@ -22,8 +22,8 @@
 //!   `FUSE_WRITE_KILL_SUIDGID` (`FUSE_HANDLE_KILLPRIV_V2`).
 //! - NO `.git/index` stat spoofing, NO global `SIGUSR2`, NO `FUSE_PASSTHROUGH`.
 //! - [`FuseHub`] manages multiple mounted lines in one unprivileged `layr-host` process
-//!   sharing ONE `Arc<TreeCache>` and ONE `Arc<OverlapRegistry>`, joining each FUSE
-//!   session thread BEFORE invoking `LineVfs::unmount()`.
+//!   sharing ONE `Arc<TreeCache>` and ONE `Arc<OverlapRegistry>`, using transactional
+//!   freeze + verified lazy detach + `fusectl` abort so busy CWDs never deadlock.
 
 use crate::{parse_fuse_conf_allow_other, FuseMountConfig};
 use anyhow::{anyhow, Context, Result};
@@ -1273,6 +1273,9 @@ impl Filesystem for LayrFuseFs {
 struct MountedLine {
     vfs: Arc<LineVfs>,
     mount_point: PathBuf,
+    mount_id: u64,
+    mount_dev: u64,
+    abort_fd: Option<fs::File>,
     notifier: Notifier,
     session: Option<BackgroundSession>,
 }
@@ -1280,12 +1283,14 @@ struct MountedLine {
 /// Multi-line Linux FUSE session hub inside one unprivileged `layr-host` process.
 ///
 /// Shares ONE [`Arc<TreeCache>`] and ONE [`Arc<OverlapRegistry>`] across all mounted
-/// lines, and guarantees clean unmount + thread join BEFORE `LineVfs::unmount()`.
+/// lines, and guarantees transactional token-checked detach without blocking on busy CWDs.
 pub struct FuseHub {
     tree_cache: Arc<TreeCache>,
     overlap_registry: Arc<OverlapRegistry>,
     /// Serializes `fuser::set_uring` + `Session::new` + `Session::spawn` readiness probe.
     mount_lock: Mutex<()>,
+    /// Serializes detaches so `unmount_all` / concurrent unmounts never race past `FREEZING`.
+    detach_lock: Mutex<()>,
     mounted: RwLock<HashMap<String, MountedLine>>,
 }
 
@@ -1310,6 +1315,7 @@ impl FuseHub {
             tree_cache,
             overlap_registry,
             mount_lock: Mutex::new(()),
+            detach_lock: Mutex::new(()),
             mounted: RwLock::new(HashMap::new()),
         }
     }
@@ -1360,83 +1366,104 @@ impl FuseHub {
             )
         })?;
 
-        // Attach the hub's shared OverlapRegistry so cross-line overlap queries stay live.
-        vfs.attach_overlap_registry(self.overlap_registry.clone());
-
         let try_allow_other = cfg.allow_other || fuse_allow_other_enabled();
 
-        // Serialize global `fuser::set_uring` + session handshake + readiness probe so
-        // concurrent `mount_line` calls never race on `fuser`'s static `PAYLOAD`.
-        let (notifier, bg) = {
-            let _ml = self.mount_lock.lock().unwrap();
-            let want_uring = cfg.use_uring && fuse_uring_available();
-            fuser::set_uring(if want_uring { URING_PAYLOAD_SIZE } else { 0 });
+        // Serialize duplicate check + global `fuser::set_uring` + session handshake + mount
+        // identity verification + hub registration so two mounts of the same name never race.
+        let _ml = self.mount_lock.lock().unwrap();
+        if self.mounted.read().unwrap().contains_key(&name) {
+            return Err(anyhow!("line '{name}' is already mounted"));
+        }
+        let want_uring = cfg.use_uring && fuse_uring_available();
+        fuser::set_uring(if want_uring { URING_PAYLOAD_SIZE } else { 0 });
 
-            let mut mount_cfg = cfg.clone();
-            mount_cfg.allow_other = try_allow_other;
-            let fuser_cfg = build_fuser_config(&name, try_allow_other);
-            let fs_adapter = LayrFuseFs::new(vfs.clone(), mount_cfg, want_uring);
-            let session = match Session::new(fs_adapter, &cfg.mount_point, &fuser_cfg) {
-                Ok(session) => session,
-                Err(err) if try_allow_other && is_permission_denied(&err) => {
-                    // Graceful fallback for unprivileged hosts without `user_allow_other`:
-                    // retry cleanly without `allow_other` / `default_permissions`.
-                    fuser::set_uring(if want_uring { URING_PAYLOAD_SIZE } else { 0 });
-                    let mut fallback_cfg = cfg.clone();
-                    fallback_cfg.allow_other = false;
-                    let fallback_fuser_cfg = build_fuser_config(&name, false);
-                    let fallback_adapter = LayrFuseFs::new(vfs.clone(), fallback_cfg, want_uring);
-                    Session::new(fallback_adapter, &cfg.mount_point, &fallback_fuser_cfg)
-                        .with_context(|| {
-                            format!(
-                                "failed to mount FUSE line '{name}' at {} (fallback without allow_other after: {err})",
-                                cfg.mount_point.display()
-                            )
-                        })?
-                }
-                Err(err) => {
-                    return Err(anyhow::Error::from(err).context(format!(
-                        "failed to mount FUSE line '{name}' at {}",
-                        cfg.mount_point.display()
-                    )));
-                }
-            };
-            let notifier = session.notifier();
-            let mut bg = session.spawn().with_context(|| {
-                format!(
-                    "failed to spawn FUSE session thread for line '{name}' at {}",
-                    cfg.mount_point.display()
-                )
-            })?;
-
-            // Wait until the kernel mount is actively answering `getattr(ROOT_INO)` before
-            // returning to the caller.
-            if let Err(err) = wait_until_mount_ready(&cfg.mount_point) {
-                let _ = bg.umount();
-                let _ = bg.join();
-                return Err(err).with_context(|| {
-                    format!(
-                        "FUSE mount for line '{name}' at {} did not become ready",
-                        cfg.mount_point.display()
-                    )
-                });
+        let mut mount_cfg = cfg.clone();
+        mount_cfg.allow_other = try_allow_other;
+        let fuser_cfg = build_fuser_config(&name, try_allow_other);
+        let fs_adapter = LayrFuseFs::new(vfs.clone(), mount_cfg, want_uring);
+        let session = match Session::new(fs_adapter, &cfg.mount_point, &fuser_cfg) {
+            Ok(session) => session,
+            Err(err) if try_allow_other && is_permission_denied(&err) => {
+                // Graceful fallback for unprivileged hosts without `user_allow_other`:
+                // retry cleanly without `allow_other` / `default_permissions`.
+                fuser::set_uring(if want_uring { URING_PAYLOAD_SIZE } else { 0 });
+                let mut fallback_cfg = cfg.clone();
+                fallback_cfg.allow_other = false;
+                let fallback_fuser_cfg = build_fuser_config(&name, false);
+                let fallback_adapter = LayrFuseFs::new(vfs.clone(), fallback_cfg, want_uring);
+                Session::new(fallback_adapter, &cfg.mount_point, &fallback_fuser_cfg)
+                    .with_context(|| {
+                        format!(
+                            "failed to mount FUSE line '{name}' at {} (fallback without allow_other after: {err})",
+                            cfg.mount_point.display()
+                        )
+                    })?
             }
-            (notifier, bg)
+            Err(err) => {
+                return Err(anyhow::Error::from(err).context(format!(
+                    "failed to mount FUSE line '{name}' at {}",
+                    cfg.mount_point.display()
+                )));
+            }
         };
+        let notifier = session.notifier();
+        let mut bg = session.spawn().with_context(|| {
+            format!(
+                "failed to spawn FUSE session thread for line '{name}' at {}",
+                cfg.mount_point.display()
+            )
+        })?;
 
-        let mut g = self.mounted.write().unwrap();
-        if g.contains_key(&name) {
-            drop(g);
-            let mut bg = bg;
+        // Wait until the kernel mount is actively answering `getattr(ROOT_INO)` before
+        // returning to the caller.
+        if let Err(err) = wait_until_mount_ready(&cfg.mount_point) {
             let _ = bg.umount();
             let _ = bg.join();
-            return Err(anyhow!("line '{name}' was concurrently mounted"));
+            return Err(err).with_context(|| {
+                format!(
+                    "FUSE mount for line '{name}' at {} did not become ready",
+                    cfg.mount_point.display()
+                )
+            });
         }
-        g.insert(
+
+        let mount_point = fs::canonicalize(&cfg.mount_point).unwrap_or(cfg.mount_point);
+        let mount_dev = {
+            use std::os::unix::fs::MetadataExt;
+            fs::symlink_metadata(&mount_point).map(|m| m.dev()).unwrap_or(0)
+        };
+        let mount_id = if mount_dev != 0 {
+            lookup_mount_id(&mount_point, mount_dev, &name).unwrap_or(0)
+        } else {
+            0
+        };
+        // Open fusectl abort fd while our exact mount_id is live, then re-verify ownership so
+        // `abort_fd` is guaranteed bound to this session's kernel `fuse_conn` (immune to minor reuse).
+        let abort_fd = if mount_id != 0 { open_fusectl_abort(mount_dev) } else { None };
+        let verified = mount_id != 0
+            && check_mount_ownership(&mount_point, mount_id, mount_dev) == MountOwnership::Owned;
+        if !verified {
+            drop(abort_fd);
+            // Permanently close VFS so an unverified session can never stay writable outside the hub.
+            vfs.mark_closed_and_unmount();
+            bg.disarm_mount();
+            let _ = std::thread::Builder::new().name("fuse-reap".into()).spawn(move || { let _ = bg.join(); });
+            return Err(anyhow!(
+                "failed to verify LayrFS mount identity for line '{name}' at {}",
+                mount_point.display()
+            ));
+        }
+        // Attach the hub's shared OverlapRegistry only after verification succeeds (under `mount_lock`)
+        // so a failed or losing concurrent mount can never overwrite or unregister a live line.
+        vfs.attach_overlap_registry(self.overlap_registry.clone());
+        self.mounted.write().unwrap().insert(
             name,
             MountedLine {
                 vfs,
-                mount_point: cfg.mount_point,
+                mount_point,
+                mount_id,
+                mount_dev,
+                abort_fd,
                 notifier,
                 session: Some(bg),
             },
@@ -1444,37 +1471,85 @@ impl FuseHub {
         Ok(())
     }
 
-    /// Cleanly unmount line `name`, join its FUSE session thread BEFORE returning,
-    /// and then invoke `LineVfs::unmount()` (preventing premature-delete/use-after-unmount races).
+    /// Cleanly detach line `name` without a token guard.
     pub fn unmount_line(&self, name: &str) -> Result<()> {
-        let entry = {
-            let mut g = self.mounted.write().unwrap();
-            g.remove(name)
-        };
-        let Some(mut mounted) = entry else {
-            return Err(anyhow!("line '{name}' is not mounted"));
-        };
-        teardown_mounted_line(&mut mounted)
+        match self.unmount_line_checked(name, None)? {
+            crate::UnmountStatus::Detached { .. } => Ok(()),
+            crate::UnmountStatus::NotMounted => Err(anyhow!("line '{name}' is not mounted")),
+            crate::UnmountStatus::Stale => Err(anyhow!("line '{name}' changed concurrently")),
+        }
     }
 
-    /// Cleanly unmount and join all currently mounted lines.
-    pub fn unmount_all(&self) -> Result<()> {
-        let entries: Vec<(String, MountedLine)> = {
-            let mut g = self.mounted.write().unwrap();
-            g.drain().collect()
+    /// Transactionally freeze, verify `expected_token` (if any), detach from the VFS namespace,
+    /// close & sync `LineVfs`, and reap the FUSE session without deadlocking on lingering CWDs.
+    pub fn unmount_line_checked(
+        &self,
+        name: &str,
+        expected_token: Option<&str>,
+    ) -> Result<crate::UnmountStatus> {
+        let (status, reap) = self.detach_inner(name, expected_token)?;
+        if let Some(handle) = reap {
+            wait_reap(handle, std::time::Instant::now() + Duration::from_millis(200));
+        }
+        Ok(status)
+    }
+
+    fn detach_inner(
+        &self,
+        name: &str,
+        expected_token: Option<&str>,
+    ) -> Result<(crate::UnmountStatus, Option<std::thread::JoinHandle<()>>)> {
+        let _detach_guard = self.detach_lock.lock().unwrap();
+        let Some((vfs, mount_point, mount_id, mount_dev)) = self
+            .mounted
+            .read()
+            .unwrap()
+            .get(name)
+            .map(|m| (m.vfs.clone(), m.mount_point.clone(), m.mount_id, m.mount_dev))
+        else {
+            return Ok((crate::UnmountStatus::NotMounted, None));
         };
-        let mut first_err: Option<anyhow::Error> = None;
-        for (name, mut mounted) in entries {
-            if let Err(err) = teardown_mounted_line(&mut mounted) {
-                if first_err.is_none() {
-                    first_err = Some(err.context(format!("unmounting line '{name}'")));
-                }
+
+        match vfs.freeze_for_detach(expected_token) {
+            Ok(()) => {}
+            Err(VfsError::Stale) => return Ok((crate::UnmountStatus::Stale, None)),
+            Err(e) => return Err(e.into()),
+        }
+
+        if let Err(err) = detach_mount_point(&mount_point, mount_id, mount_dev) {
+            vfs.unfreeze_detach();
+            return Err(err);
+        }
+
+        // Permanently close & sync VFS BEFORE removing from `mounted` so a concurrent mount
+        // of the same name can never open `journal.bin` while the old VFS is still syncing.
+        vfs.mark_closed_and_unmount();
+        let mounted = self.mounted.write().unwrap().remove(name);
+        let reap = mounted.and_then(|mut m| {
+            let mut session = m.session.take()?;
+            let abort_fd = m.abort_fd.take();
+            session.disarm_mount();
+            drop(m);
+            if let Some(mut f) = abort_fd { let _ = std::io::Write::write_all(&mut f, b"1"); }
+            std::thread::Builder::new().name("fuse-reap".into()).spawn(move || { let _ = session.join(); }).ok()
+        });
+        Ok((crate::UnmountStatus::Detached { token_checked: expected_token.is_some() }, reap))
+    }
+
+    /// Cleanly detach all currently mounted lines with a bounded join wait on shutdown.
+    pub fn unmount_all(&self) -> Result<()> {
+        let (mut first_err, mut reaps) = (None, Vec::new());
+        for name in self.list_mounted() {
+            match self.detach_inner(&name, None) {
+                Ok((_, Some(h))) => reaps.push(h),
+                Ok((_, None)) => {}
+                Err(err) if first_err.is_none() => first_err = Some(err.context(format!("unmounting line '{name}'"))),
+                Err(_) => {}
             }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        for h in reaps { wait_reap(h, deadline); }
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Return deterministically sorted names of all currently mounted lines.
@@ -1506,7 +1581,7 @@ impl FuseHub {
         Ok(vfs.fsmonitor_since(token))
     }
 
-    /// Query native `git fsmonitor` v2 string-token (`"layr:<n>"`) for mounted line `name`.
+    /// Query native `git fsmonitor` v2 string-token (`"layr:<gen>:<clock>"`) for mounted line `name`.
     pub fn fsmonitor_query_v2(&self, name: &str, token: &str) -> Result<(String, Vec<String>)> {
         let vfs = self
             .get_line(name)
@@ -1593,6 +1668,11 @@ fn invalidate_kernel_caches(notifier: &Notifier, targets: &[InvalidationTarget])
 impl Drop for FuseHub {
     fn drop(&mut self) {
         let _ = self.unmount_all();
+        // Never let `Mount::drop` perform an unverified pathname unmount on a line whose
+        // ownership-checked detach failed (for example, an overmounted path).
+        for m in self.mounted.write().unwrap().values_mut() {
+            if let Some(s) = m.session.as_mut() { s.disarm_mount(); }
+        }
     }
 }
 
@@ -1617,58 +1697,117 @@ fn wait_until_mount_ready(mount_point: &Path) -> Result<()> {
     }
 }
 
-fn teardown_mounted_line(mounted: &mut MountedLine) -> Result<()> {
-    if let Some(mut session) = mounted.session.take() {
-        if let Err(err) = session.umount() {
-            unmount_fallback(&mounted.mount_point, err)?;
-        }
-        session.join().with_context(|| {
-            format!(
-                "joining FUSE session thread for {}",
-                mounted.mount_point.display()
-            )
-        })?;
+fn wait_reap(handle: std::thread::JoinHandle<()>, deadline: std::time::Instant) {
+    while !handle.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
     }
-    // Only invoke `LineVfs::unmount()` AFTER the FUSE session thread has completely exited!
-    mounted.vfs.unmount();
-    Ok(())
+    if handle.is_finished() { let _ = handle.join(); }
 }
 
-fn unmount_fallback(mount_point: &Path, initial_err: io::Error) -> Result<()> {
-    // Retry normal unmount briefly for transient kernel reference releases (avoiding EBUSY).
-    for _ in 0..5 {
-        std::thread::sleep(Duration::from_millis(10));
-        match rustix::mount::unmount(mount_point, rustix::mount::UnmountFlags::empty()) {
-            Ok(()) => return Ok(()),
-            Err(rustix::io::Errno::INVAL) | Err(rustix::io::Errno::NOENT) => return Ok(()),
-            Err(rustix::io::Errno::PERM) => break,
-            Err(_) => continue,
+#[derive(Debug, PartialEq, Eq)]
+enum MountOwnership {
+    /// Confirmed our recorded FUSE device is the topmost mount at `mount_point`.
+    Owned,
+    /// Confirmed our recorded FUSE mount_id is no longer mounted at `mount_point`.
+    Detached,
+    /// Overmounted, unreadable mountinfo, or unexpected stat error: refuse pathname unmount.
+    Ambiguous,
+}
+
+fn escape_mountinfo_path(p: &Path) -> String {
+    p.to_string_lossy()
+        .replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011").replace('\n', "\\012")
+}
+
+fn lookup_mount_id(mount_point: &Path, expected_dev: u64, line_name: &str) -> Option<u64> {
+    let bytes = fs::read("/proc/self/mountinfo").ok()?;
+    let raw = String::from_utf8_lossy(&bytes);
+    let dev_col = format!("{}:{}", libc::major(expected_dev), libc::minor(expected_dev));
+    let escaped = escape_mountinfo_path(mount_point);
+    let escaped_name = escape_mountinfo_path(Path::new(line_name));
+    // fusermount3 reports `fuse.layrfs layr:<name> `, whereas direct Linux mount() (`fuse_pure.rs`)
+    // mounts with fstype `fuse` and source `layr:<name>`. Accept both.
+    let fs_subtyped = format!("fuse.layrfs layr:{escaped_name} ");
+    let fs_direct = format!("fuse layr:{escaped_name} ");
+    raw.lines().rev().find_map(|row| {
+        let mut cols = row.split_ascii_whitespace();
+        let (id, _, dev, _, mp) = (cols.next()?, cols.next()?, cols.next()?, cols.next()?, cols.next()?);
+        let fs_matches = row.split_once(" - ")
+            .is_some_and(|(_, fs)| fs.starts_with(&fs_subtyped) || fs.starts_with(&fs_direct));
+        (mp == escaped && dev == dev_col && fs_matches)
+            .then(|| id.parse::<u64>().ok())
+            .flatten()
+    })
+}
+
+fn check_mount_ownership(mount_point: &Path, mount_id: u64, expected_dev: u64) -> MountOwnership {
+    use std::os::unix::fs::MetadataExt;
+    if mount_id == 0 || expected_dev == 0 { return MountOwnership::Ambiguous; }
+    let Ok(bytes) = fs::read("/proc/self/mountinfo") else { return MountOwnership::Ambiguous; };
+    let raw = String::from_utf8_lossy(&bytes);
+    let id_col = mount_id.to_string();
+    let dev_col = format!("{}:{}", libc::major(expected_dev), libc::minor(expected_dev));
+    let escaped = escape_mountinfo_path(mount_point);
+    let (mut ours_present, mut last_at_mp) = (false, None);
+    for row in raw.lines() {
+        let mut cols = row.split_ascii_whitespace();
+        let (Some(id), Some(_), Some(dev), Some(_), Some(mp)) =
+            (cols.next(), cols.next(), cols.next(), cols.next(), cols.next())
+        else { continue; };
+        if mp == escaped {
+            last_at_mp = Some((id, dev));
+            if id == id_col && dev == dev_col { ours_present = true; }
         }
     }
-
-    // Privileged lazy detach fallback.
-    match rustix::mount::unmount(mount_point, rustix::mount::UnmountFlags::DETACH) {
-        Ok(()) | Err(rustix::io::Errno::INVAL) | Err(rustix::io::Errno::NOENT) => return Ok(()),
-        Err(_) => {}
+    if !ours_present {
+        return MountOwnership::Detached;
     }
+    // Our exact mount_id is still mounted at `mount_point`; confirm it is the topmost mount
+    // (not covered by an unrelated overmount) before permitting pathname-based detach.
+    if last_at_mp != Some((id_col.as_str(), dev_col.as_str())) {
+        return MountOwnership::Ambiguous;
+    }
+    match fs::symlink_metadata(mount_point) {
+        Ok(meta) if meta.dev() == expected_dev => MountOwnership::Owned,
+        _ => MountOwnership::Ambiguous,
+    }
+}
 
-    // Unprivileged fusermount3/fusermount fallback.
+fn open_fusectl_abort(mount_dev: u64) -> Option<fs::File> {
+    if mount_dev == 0 || libc::major(mount_dev) != 0 { return None; }
+    fs::OpenOptions::new().write(true).open(format!("/sys/fs/fuse/connections/{}/abort", libc::minor(mount_dev))).ok()
+}
+
+/// Detach `mount_point` from the VFS namespace and verify detachment without ever detaching an overmount.
+fn detach_mount_point(mount_point: &Path, mount_id: u64, expected_dev: u64) -> Result<()> {
+    let verify = || match check_mount_ownership(mount_point, mount_id, expected_dev) {
+        MountOwnership::Detached => Ok(true),
+        MountOwnership::Owned => Ok(false),
+        MountOwnership::Ambiguous => Err(anyhow!(
+            "refusing to detach {}: mount ownership is ambiguous or overmounted",
+            mount_point.display()
+        )),
+    };
+    if verify()? { return Ok(()); }
+    if matches!(
+        rustix::mount::unmount(mount_point, rustix::mount::UnmountFlags::DETACH),
+        Ok(()) | Err(rustix::io::Errno::INVAL) | Err(rustix::io::Errno::NOENT)
+    ) && verify()? {
+        return Ok(());
+    }
+    let mut last_err = String::new();
     for bin in ["fusermount3", "fusermount"] {
-        if let Ok(status) = std::process::Command::new(bin)
-            .args(["-u", "-q", "-z", "--"])
-            .arg(mount_point)
-            .status()
-        {
-            if status.success() {
-                return Ok(());
+        if verify()? { return Ok(()); }
+        match std::process::Command::new(bin).args(["-u", "-q", "-z", "--"]).arg(mount_point).output() {
+            Ok(out) if out.status.success() => {
+                if verify()? { return Ok(()); }
+                last_err = format!("{bin} succeeded but mount remained active");
             }
+            Ok(out) => last_err = format!("{bin} exited {:?}: {}", out.status.code(), String::from_utf8_lossy(&out.stderr).trim()),
+            Err(e) => last_err = format!("{bin}: {e}"),
         }
     }
-
-    Err(anyhow!(
-        "failed to unmount FUSE mount point {}: {initial_err}",
-        mount_point.display()
-    ))
+    if verify()? { Ok(()) } else { Err(anyhow!("failed to detach FUSE mount point {}: {last_err}", mount_point.display())) }
 }
 
 #[cfg(test)]
@@ -2372,6 +2511,85 @@ mod tests {
 
         hub.unmount_line("policy-line").unwrap();
         assert!(hub.list_mounted().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_fuse_unmount_checked_from_busy_cwd_and_token_conflict() {
+        if !fuse_mount_available() {
+            eprintln!("skipping live FUSE test: /dev/fuse or fusermount3 unavailable");
+            return;
+        }
+
+        let dir = tmp_dir("busy-unmount");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let root_tree = build_sample_git_main(&pool);
+        let hub = FuseHub::with_defaults();
+        let mnt = dir.join("mnt/busy");
+        let cfg = LineConfig::new(
+            "busy-line",
+            dir.join("state/busy"),
+            pool,
+            hub.tree_cache().clone(),
+            vec![LayerSpec::git("main", root_tree, 1_700_000_000)],
+            1_700_000_000,
+        );
+        let vfs = Arc::new(LineVfs::open(cfg).unwrap());
+        hub.mount_line("busy-line", vfs.clone(), FuseMountConfig::new(&mnt)).unwrap();
+
+        // Hold CWD inside the live mount via a child process (simulating `dev land` / shell).
+        let mut holder = Command::new("sleep")
+            .arg("30")
+            .current_dir(&mnt)
+            .spawn()
+            .unwrap();
+
+        // Capture token, then mutate concurrently: checked unmount must return Stale and keep mount live.
+        let (stale_tok, _) = hub.fsmonitor_query_v2("busy-line", "0").unwrap();
+        fs::write(mnt.join("concurrent.txt"), b"must-not-lose\n").unwrap();
+        assert_eq!(
+            hub.unmount_line_checked("busy-line", Some(&stale_tok)).unwrap(),
+            crate::UnmountStatus::Stale
+        );
+        assert_eq!(hub.list_mounted(), vec!["busy-line".to_string()]);
+        assert_eq!(fs::read_to_string(mnt.join("concurrent.txt")).unwrap(), "must-not-lose\n");
+
+        // Fresh token succeeds fast even while `holder` retains CWD inside `mnt`.
+        let (fresh_tok, _) = hub.fsmonitor_query_v2("busy-line", "0").unwrap();
+        let mount_dev = fs::symlink_metadata(&mnt).unwrap().dev();
+        let mount_id = lookup_mount_id(&mnt, mount_dev, "busy-line").unwrap();
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            hub.unmount_line_checked("busy-line", Some(&fresh_tok)).unwrap(),
+            crate::UnmountStatus::Detached { token_checked: true }
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2), "busy detach took {:?}", t0.elapsed());
+        assert!(hub.list_mounted().is_empty());
+        assert_eq!(check_mount_ownership(&mnt, mount_id, mount_dev), MountOwnership::Detached);
+        assert!(matches!(vfs.lookup(ROOT_INO, "README.md"), Err(VfsError::Stale)));
+
+        // Mount a replacement under the same name, mark a dirty file, then drop the old `Arc<LineVfs>`:
+        // dropping the old VFS must NOT unregister the replacement from `OverlapRegistry`!
+        let cfg2 = LineConfig::new(
+            "busy-line",
+            dir.join("state/busy2"),
+            ObjectPool::open(dir.join("objects")).unwrap(),
+            hub.tree_cache().clone(),
+            vec![LayerSpec::git("main", root_tree, 1_700_000_000)],
+            1_700_000_000,
+        );
+        let vfs2 = Arc::new(LineVfs::open(cfg2).unwrap());
+        hub.mount_line("busy-line", vfs2, FuseMountConfig::new(&mnt)).unwrap();
+        fs::write(mnt.join("new.txt"), b"replacement\n").unwrap();
+        drop(vfs);
+        assert_eq!(
+            hub.overlap_registry().lines_for_path("new.txt", None),
+            vec!["busy-line".to_string()]
+        );
+        hub.unmount_line("busy-line").unwrap();
+
+        let _ = holder.kill();
+        let _ = holder.wait();
         let _ = fs::remove_dir_all(&dir);
     }
 }

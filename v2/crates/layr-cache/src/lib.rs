@@ -2376,7 +2376,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         assert!(repo.project_dir.join("caches/_unpacked/deadbeef/file.o").is_file());
 
         // Old releases could leave shared links in deeply nested directories.
-        // GC must protect such links, even though new forks isolate them.
+        // Both `line_delete` (for unmarked legacy caches) and GC must protect such links.
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
@@ -2391,7 +2391,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             repo.line_delete("parent-src", true).unwrap();
             assert!(
                 parent_cache.join("shared.o").is_file(),
-                "closing parent-src must NOT delete caches/parent-src while child-fork symlinks into it"
+                "closing parent-src must NOT delete unmarked legacy caches/parent-src while child-fork symlinks into it"
             );
             let rep_ref =
                 CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();

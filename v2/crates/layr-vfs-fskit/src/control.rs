@@ -384,7 +384,7 @@ impl HttpResponse {
     fn from_vfs_error(err: VfsError) -> Self {
         let status = match &err {
             VfsError::NotFound => 404,
-            VfsError::AlreadyExists => 409,
+            VfsError::AlreadyExists | VfsError::Stale => 409,
             VfsError::InvalidInput(_) | VfsError::InvalidCookie => 400,
             VfsError::ReadOnly | VfsError::PermissionDenied => 403,
             _ => 500,

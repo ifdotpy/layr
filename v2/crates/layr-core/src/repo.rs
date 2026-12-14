@@ -1783,10 +1783,15 @@ impl Repo {
     }
 
     fn line_git_dirs(&self, line: &LineRecord) -> Vec<PathBuf> {
-        let mut dirs = vec![Path::new(&line.path).join(".git")];
+        let mut dirs = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push = |p: PathBuf| {
+            let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if seen.insert(key) { dirs.push(p); }
+        };
+        push(Path::new(&line.path).join(".git"));
         if line.mount_kind == "fuse" {
-            let ext = self.project_dir.join("git").join(format!("{}.git", line.storage_key()));
-            if !dirs.contains(&ext) { dirs.push(ext); }
+            push(self.project_dir.join("git").join(format!("{}.git", line.storage_key())));
         }
         dirs
     }
@@ -1816,7 +1821,7 @@ impl Repo {
             if !dg.is_dir() { continue; }
             self.sync_git_alternates_if_stale(&dg);
             if include_stash
-                && crate::git::clean_git_cmd().arg("--git-dir").arg(&dg).args(["rev-parse", "--verify", "-q", "refs/stash"]).status().is_ok_and(|s| s.success())
+                && crate::git::clean_git_cmd().current_dir(&dg).arg("--git-dir").arg(&dg).args(["rev-parse", "--verify", "-q", "refs/stash"]).status().is_ok_and(|s| s.success())
             {
                 bail!("line '{}' has native Git stashes; pop or drop them or pass --force", line.name);
             }
@@ -1832,13 +1837,13 @@ impl Repo {
                 if !ok { continue; }
             }
             if let Some(head) = head_oid {
-                match crate::git::clean_git_cmd().arg("--no-replace-objects").arg("--git-dir").arg(&dg).args(["diff-index", "--cached", "--quiet", head]).status() {
+                match crate::git::clean_git_cmd().current_dir(&dg).arg("--no-replace-objects").arg("--git-dir").arg(&dg).args(["diff-index", "--cached", "--quiet", head]).status() {
                     Ok(s) if s.code() == Some(0) => {}
                     Ok(s) if s.code() == Some(1) => bail!("line '{}' has staged native Git changes in .git/index; commit, unstage, or pass --force", line.name),
                     _ => bail!("cannot verify staged native Git index for line '{}'; fix .git/index or pass --force", line.name),
                 }
             } else {
-                match crate::git::clean_git_cmd().arg("--git-dir").arg(&dg).args(["ls-files", "--cached"]).output() {
+                match crate::git::clean_git_cmd().current_dir(&dg).arg("--git-dir").arg(&dg).args(["ls-files", "--cached"]).output() {
                     Ok(o) if o.status.success() && o.stdout.is_empty() => {}
                     Ok(o) if o.status.success() => bail!("line '{}' has staged native Git changes in .git/index; commit, unstage, or pass --force", line.name),
                     _ => bail!("cannot verify staged native Git index for line '{}'; fix .git/index or pass --force", line.name),
@@ -1902,30 +1907,23 @@ impl Repo {
         }
     }
 
-    pub fn check_line_clean_for_delete_unlocked(&self, name: &str) -> Result<()> {
-        if name == crate::layer::MAIN_LAYER { bail!("cannot delete primary line 'main'"); }
-        let line = self.get_line(name)?.ok_or_else(|| anyhow!("line '{name}' not found"))?;
-        let (changes, _) = self.status_fast_native(&line)?;
-        if changes.values().any(|v| !v.is_empty()) {
-            bail!("line '{name}' has uncommitted changes; commit or pass --force");
-        }
-        let root = Path::new(&line.path);
-        let gl_leaf = crate::repo_merge::GitTreeLeaf { mode: 0o160000, oid: GitOid::ZERO };
-        for gl in self.main_gitlink_dirs(&line)? {
-            if !Self::disk_matches_tree_leaf(&root.join(&gl), &gl_leaf) {
-                bail!("line '{name}' has local files in submodule '{gl}'; remove them or pass --force");
+    /// Verify native Git state (staged index, stash, native-only refs, detached HEAD, and
+    /// managed `.git` link integrity) for `line` without rescanning working-tree files.
+    pub fn check_line_git_clean_unlocked(&self, line: &LineRecord) -> Result<()> {
+        let name = &line.name;
+        let root_git = Path::new(&line.path).join(".git");
+        if let Ok(meta) = fs::symlink_metadata(&root_git) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                bail!("line '{name}' has an unsupported .git gitfile; resolve it or pass --force");
+            }
+            if line.mount_kind == "fuse" && !self.vfs_offline(line) && !self.is_valid_line_git_dir(line, &root_git) {
+                bail!("line '{name}' has a modified .git link; restore it or pass --force");
             }
         }
-        if let Some(nested) = find_nested_git_dir(root, root) {
-            bail!("line '{name}' contains nested git repository '{nested}'; remove it or pass --force");
-        }
-        if root.exists() && crate::repo_gc::dir_contains_project_db(root) {
-            bail!("line '{name}' contains a nested Layr project database; move it out or pass --force");
-        }
-        self.check_no_staged_git_index_edits(&line, line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), true, false)?;
-        for dg in self.line_git_dirs(&line) {
+        self.check_no_staged_git_index_edits(line, line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), true, false)?;
+        for dg in self.line_git_dirs(line) {
             if !dg.is_dir() { continue; }
-            let out = crate::git::clean_git_cmd().arg("--git-dir").arg(&dg)
+            let out = crate::git::clean_git_cmd().current_dir(&dg).arg("--git-dir").arg(&dg)
                 .args(["for-each-ref", "--format=%(refname) %(*objectname) %(objectname)", "refs/"]).output()?;
             if !out.status.success() { bail!("failed to inspect native Git refs in line '{name}'"); }
             for row in String::from_utf8_lossy(&out.stdout).lines() {
@@ -1947,7 +1945,44 @@ impl Repo {
         Ok(())
     }
 
+    pub fn check_line_clean_for_delete_unlocked(&self, name: &str) -> Result<()> {
+        if name == crate::layer::MAIN_LAYER { bail!("cannot delete primary line 'main'"); }
+        let line = self.get_line(name)?.ok_or_else(|| anyhow!("line '{name}' not found"))?;
+        let (changes, _) = self.status_fast_native(&line)?;
+        if changes.values().any(|v| !v.is_empty()) {
+            bail!("line '{name}' has uncommitted changes; commit or pass --force");
+        }
+        let root = Path::new(&line.path);
+        let gl_leaf = crate::repo_merge::GitTreeLeaf { mode: 0o160000, oid: GitOid::ZERO };
+        for gl in self.main_gitlink_dirs(&line)? {
+            if !Self::disk_matches_tree_leaf(&root.join(&gl), &gl_leaf) {
+                bail!("line '{name}' has local files in submodule '{gl}'; remove them or pass --force");
+            }
+        }
+        if root.exists() {
+            match find_nested_git_or_project_db(root) {
+                NestedHazard::None => {}
+                NestedHazard::GitRepo(nested) => {
+                    bail!("line '{name}' contains nested git repository '{nested}'; remove it or pass --force");
+                }
+                NestedHazard::ProjectDb => {
+                    bail!("line '{name}' contains a nested Layr project database; move it out or pass --force");
+                }
+                NestedHazard::Unreadable(dir) => {
+                    bail!("cannot scan '{dir}' while checking line '{name}' for nested repos/databases; fix permissions or pass --force");
+                }
+            }
+        }
+        self.check_line_git_clean_unlocked(&line)
+    }
+
     pub fn line_delete(&self, name: &str, force: bool) -> Result<()> {
+        self.line_delete_with(name, force, false)
+    }
+
+    /// Delete line `name`; when `defer_trash` is true, retire owned directories via O(1) rename
+    /// into `<project_dir>/.layr-trash/` for asynchronous background sweeping by a live `layr host`.
+    pub fn line_delete_with(&self, name: &str, force: bool, defer_trash: bool) -> Result<()> {
         if name == crate::layer::MAIN_LAYER { bail!("cannot delete primary line 'main'"); }
         let line = self.get_line(name)?.ok_or_else(|| anyhow!("line '{name}' not found"))?;
         if !force && !Path::new(&line.path).is_absolute() { bail!("line '{name}' has an ambiguous relative path '{}'; pass --force to remove metadata", line.path); }
@@ -1965,11 +2000,17 @@ impl Repo {
             tx.execute("DELETE FROM refs WHERE layer != 'main' AND name = ('refs/layers/' || layer || '/heads/' || ?1) AND immutable = 0", params![name])?;
             Ok(())
         })?;
+        let retire = |target: &Path, kind: &str| {
+            if !(defer_trash && crate::repo_gc::move_to_trash(&self.project_dir, target, kind)) {
+                let _ = crate::repo_gc::remove_dir_safe_preserving_dbs(target);
+            }
+        };
         if !line.is_attached && let Some((lines_dir, managed)) = managed_opt && same_fs_dev(&lines_dir, &managed)
             && fs::symlink_metadata(&managed).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-            && fs::canonicalize(&line.path).ok().as_deref() == fs::canonicalize(&managed).ok().as_deref()
+            && let Ok(canon_managed) = fs::canonicalize(&managed)
+            && fs::canonicalize(&line.path).ok().as_deref() == Some(canon_managed.as_path())
         {
-            let _ = fs::remove_dir_all(&managed);
+            retire(&canon_managed, "line");
         }
         if let Some(ref sid) = line.storage_id {
             let mut owned_subdirs = vec![("checkpoints", sid.clone())];
@@ -1978,33 +2019,62 @@ impl Repo {
             for (sub, entry) in owned_subdirs {
                 if let Some(dir) = self.validated_project_subdir(sub) {
                     let target = dir.join(&entry);
-                    if fs::symlink_metadata(&target).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) && !crate::repo_gc::dir_contains_project_db(&target) { let _ = fs::remove_dir_all(&target); }
+                    if fs::symlink_metadata(&target).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                        && !crate::repo_gc::dir_contains_project_db(&target)
+                    {
+                        retire(&target, sub);
+                    }
                 }
             }
         }
-        // Remove the closed line's materialized native caches (`<project_dir>/caches/<name>`)
-        // only when `caches/` is strictly contained within `project_dir` (never following a
-        // symlinked caches root) and no surviving line (e.g. a fork whose symlinks still point
-        // into this line's cache directory) references it.
+        // Retire the closed line's materialized native caches (`<project_dir>/caches/<name>`):
+        // modern isolated caches carry `.layr-owner == storage_id` and need only a fast declared-link
+        // check before O(1) rename; legacy unmarked caches keep the full deep symlink scan.
         let mut name_components = Path::new(name).components();
         if name != "_unpacked" && !name.starts_with('.')
             && matches!(name_components.next(), Some(std::path::Component::Normal(_)))
             && name_components.next().is_none()
             && let Some(canon_caches) = self.validated_caches_root()
-            && let Ok(referenced) = self.referenced_cache_scopes()
-            && !referenced.contains(name)
         {
             let cache_dir = canon_caches.join(name);
             if let Ok(meta) = fs::symlink_metadata(&cache_dir)
                 && !meta.file_type().is_symlink() && meta.is_dir()
                 && let Ok(canon_target) = fs::canonicalize(&cache_dir)
                 && canon_target.parent() == Some(canon_caches.as_path())
-                && !crate::repo_gc::dir_contains_project_db(&canon_target)
+                && !crate::repo_gc::dir_has_direct_project_db(&canon_target)
             {
-                let _ = fs::remove_dir_all(&canon_target);
+                let owned_isolated = line.storage_id.as_deref().is_some_and(|sid| {
+                    let marker = canon_target.join(".layr-owner");
+                    let Ok(mm) = fs::symlink_metadata(&marker) else { return false; };
+                    if mm.file_type().is_symlink() || !mm.is_file() { return false; }
+                    #[cfg(unix)]
+                    if std::os::unix::fs::MetadataExt::nlink(&mm) != 1 { return false; }
+                    fs::read_to_string(&marker).ok().is_some_and(|s| s.trim() == sid)
+                });
+                if (owned_isolated || !crate::repo_gc::dir_contains_project_db(&canon_target))
+                    && let Ok(referenced) = self.collect_referenced_cache_scopes(!owned_isolated)
+                    && !referenced.contains(name)
+                {
+                    retire(&canon_target, "cache");
+                }
             }
         }
         Ok(())
+    }
+
+    /// Exclusively stamp a freshly created `<project_dir>/caches/<line>/.layr-owner` with this
+    /// line's `storage_id` so isolated modern caches retire without scanning sibling workspaces
+    /// for pre-2.6.3 undeclared links. Never overwrites an existing file or follows a symlink.
+    pub fn mark_line_cache_owner(&self, line: &LineRecord) {
+        let Some(ref sid) = line.storage_id else { return; };
+        let Some(caches) = self.validated_caches_root() else { return; };
+        let dir = caches.join(&line.name);
+        if fs::symlink_metadata(&dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            && !crate::repo_gc::dir_has_direct_project_db(&dir)
+            && let Ok(mut f) = fs::OpenOptions::new().write(true).create_new(true).open(dir.join(".layr-owner"))
+        {
+            let _ = std::io::Write::write_all(&mut f, sid.as_bytes());
+        }
     }
 
     pub fn validated_project_subdir(&self, sub: &str) -> Option<PathBuf> {
@@ -2021,6 +2091,10 @@ impl Repo {
 
     /// Collect `<project_dir>/caches/<scope>` names still used by any surviving line or workspace symlink.
     pub fn referenced_cache_scopes(&self) -> Result<HashSet<String>> {
+        self.collect_referenced_cache_scopes(true)
+    }
+
+    fn collect_referenced_cache_scopes(&self, deep_scan: bool) -> Result<HashSet<String>> {
         let (mut referenced, mut workspaces, mut seen_ws) = (HashSet::new(), Vec::new(), HashSet::new());
         let mut push_ws = |p: PathBuf, label: &str| -> Result<bool> {
             match fs::symlink_metadata(&p) {
@@ -2046,13 +2120,20 @@ impl Repo {
             Err(e) => return Err(e).with_context(|| format!("stat lines root {}", lines_root.display())),
         }
         let Some(canon_caches) = self.validated_caches_root() else { return Ok(referenced); };
-        let (raw_caches, project_cfg) = (self.project_dir.join("caches"), RepoConfig::load(&self.project_dir).unwrap_or_default());
+        let raw_caches = self.project_dir.join("caches");
+        let project_cfg_res = RepoConfig::load(&self.project_dir);
+        let malformed_project_cfg = project_cfg_res.is_err();
+        let project_cfg = project_cfg_res.unwrap_or_default();
         for ws in workspaces {
-            let ws_cfg = RepoConfig::load(&ws).unwrap_or_default();
+            let ws_cfg_res = RepoConfig::load(&ws);
+            let malformed_cfg = ws_cfg_res.is_err();
+            let ws_cfg = ws_cfg_res.unwrap_or_default();
             for decl in ws_cfg.caches.values().chain(project_cfg.caches.values()) {
                 record_symlink_cache_scope(&ws.join(&decl.path), &raw_caches, &canon_caches, &mut referenced)?;
             }
-            scan_workspace_cache_symlinks(&ws, &raw_caches, &canon_caches, &mut referenced)?;
+            if deep_scan || malformed_cfg || malformed_project_cfg {
+                scan_workspace_cache_symlinks(&ws, &raw_caches, &canon_caches, &mut referenced)?;
+            }
         }
         Ok(referenced)
     }
@@ -5031,18 +5112,42 @@ fn git_history_repairs_legacy_index_and_preserves_original_oid() -> Result<()> {
     Ok(())
 }
 
-fn find_nested_git_dir(root: &Path, dir: &Path) -> Option<String> {
-    for e in fs::read_dir(dir).ok()?.flatten() {
-        let fname = e.file_name();
-        if fname.to_string_lossy().eq_ignore_ascii_case(".git") || fname == ".layr-cache" { continue; }
-        let p = e.path();
-        if !fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) { continue; }
-        if p.join(".git").symlink_metadata().is_ok() {
-            return Some(p.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/"));
+enum NestedHazard {
+    None,
+    GitRepo(String),
+    ProjectDb,
+    Unreadable(String),
+}
+
+/// Single-pass fail-closed scan for nested Git repositories or nested Layr project DBs.
+fn find_nested_git_or_project_db(root: &Path) -> NestedHazard {
+    let mut stack = vec![(root.to_path_buf(), false)];
+    while let Some((dir, skip_git)) = stack.pop() {
+        if crate::repo_gc::dir_has_direct_project_db(&dir) {
+            return NestedHazard::ProjectDb;
         }
-        if let Some(found) = find_nested_git_dir(root, &p) { return Some(found); }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return NestedHazard::Unreadable(dir.display().to_string());
+        };
+        for entry in rd {
+            let Ok(e) = entry else { return NestedHazard::Unreadable(dir.display().to_string()); };
+            let Ok(ft) = e.file_type() else { return NestedHazard::Unreadable(e.path().display().to_string()); };
+            if ft.is_symlink() || !ft.is_dir() { continue; }
+            let fname = e.file_name();
+            let is_git_dir = fname.to_string_lossy().eq_ignore_ascii_case(".git");
+            let p = e.path();
+            // Continue descending into `.git` and `.layr-cache` to catch nested Layr DBs,
+            // while suppressing nested Git repository detection inside them.
+            let next_skip_git = skip_git || is_git_dir || fname == ".layr-cache";
+            if !next_skip_git && p.join(".git").symlink_metadata().is_ok() {
+                if let Ok(rel) = p.strip_prefix(root) {
+                    return NestedHazard::GitRepo(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+            stack.push((p, next_skip_git));
+        }
     }
-    None
+    NestedHazard::None
 }
 
 fn extract_layr_base_trailer(message: &str) -> Option<String> {

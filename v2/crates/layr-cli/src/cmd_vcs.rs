@@ -1296,18 +1296,15 @@ pub(crate) fn execute_land(
     let mut closed_line = None;
     let mut kept_open_reason = None;
     if let Some(target_to_close) = close_target {
-        let cur_tip = repo
-            .get_line(&target_to_close)?
-            .and_then(|l| l.layer_heads.get("main").cloned());
-        if cur_tip.as_deref() == Some(landed_src_oid.as_str()) {
-            close_line_checked(ctx, &repo, &target_to_close, false)?;
-            closed_line = Some(target_to_close);
-        } else {
-            kept_open_reason = Some(format!(
-                "kept '{target_to_close}' open: tip ({}) differs from landed revision ({})",
-                cur_tip.as_deref().map(short_oid).unwrap_or_else(|| "<none>".to_string()),
-                short_oid(&landed_src_oid)
-            ));
+        match close_line_checked_at_tip(ctx, &repo, &target_to_close, false, Some(&landed_src_oid))? {
+            CloseOutcome::Closed => closed_line = Some(target_to_close),
+            CloseOutcome::TipMoved(cur_tip) => {
+                kept_open_reason = Some(format!(
+                    "kept '{target_to_close}' open: tip ({}) differs from landed revision ({})",
+                    cur_tip.as_deref().map(short_oid).unwrap_or_else(|| "<none>".to_string()),
+                    short_oid(&landed_src_oid)
+                ));
+            }
         }
     }
     Ok(LandOutcome::Merged {
@@ -1662,7 +1659,12 @@ pub(crate) fn create_line_with_policy(
         bail!("write policy requires a live LayrFS host (Linux FUSE3 or a mounted macOS FSKit project)");
     }
     let (line, mut caches) = repo.create_native_line(&name, from.as_deref(), attach_path.as_deref(), !no_private, None,
-        |line| crate::cmd_collab::warm_line(repo, line, mounts, None, false))?;
+        |line| {
+            let cache_existed = repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
+            let outcomes = crate::cmd_collab::warm_line(repo, line, mounts, None, false)?;
+            if !cache_existed { repo.mark_line_cache_owner(line); }
+            Ok(outcomes)
+        })?;
     crate::cmd_collab::report_missing(&mut caches, mounts);
     Ok(CreatedLine { line, caches })
 }
@@ -1729,18 +1731,40 @@ fn check_native_view(repo: &Repo, line: &layr_core::LineRecord) -> Result<Option
     Ok(Some(fm.token))
 }
 
+enum CloseOutcome {
+    Closed,
+    TipMoved(Option<String>),
+}
+
 pub(crate) fn close_line_checked(ctx: &CliCtx, repo: &Repo, name: &str, force: bool) -> Result<()> {
-    if name == layr_core::MAIN_LAYER {
-        bail!("cannot delete primary line 'main'");
-    }
-    let _ws_lock = repo.lock_line_workspace(name)?;
-    let Some(lr) = repo.get_line(name)? else {
-        bail!("line '{name}' not found");
+    let _ = close_line_checked_at_tip(ctx, repo, name, force, None)?;
+    Ok(())
+}
+
+/// Close line `name` cleanly. When `expected_tip` is `Some`, verifies `main` head matches
+/// under the workspace lock; returns `TipMoved` without closing if it moved.
+fn close_line_checked_at_tip(
+    ctx: &CliCtx, repo: &Repo, name: &str, force: bool, expected_tip: Option<&str>,
+) -> Result<CloseOutcome> {
+    if name == layr_core::MAIN_LAYER { bail!("cannot delete primary line 'main'"); }
+    let tip_moved = |lr: &layr_core::LineRecord| -> Option<CloseOutcome> {
+        let exp = expected_tip?;
+        let cur = lr.layer_heads.get("main").cloned();
+        (cur.as_deref() != Some(exp)).then_some(CloseOutcome::TipMoved(cur))
     };
+    let mut ws_lock = repo.lock_line_workspace(name)?;
+    let mut lr = repo.get_line(name)?.ok_or_else(|| anyhow!("line '{name}' not found"))?;
+    if let Some(moved) = tip_moved(&lr) { return Ok(moved); }
     let native = lr.mount_kind != "fuse";
     if native && !has_legacy_view(repo, &lr)? {
+        // Probe reaper availability BEFORE the cleanliness check so no blocking HTTP wait widens
+        // the window between checking cleanliness and deleting the line.
+        let defer = host_health(&ctx.home).is_some_and(|h| h.trash_reaper);
         if !force { repo.check_line_clean_for_delete_unlocked(name)?; }
-        return repo.line_delete(name, true);
+        repo.line_delete_with(name, true, defer)?;
+        drop(ws_lock);
+        if defer { crate::host_vfs::host_notify_reap(&ctx.home); }
+        return Ok(CloseOutcome::Closed);
     }
     let token = if native {
         if force { None } else { check_native_view(repo, &lr)? }
@@ -1749,10 +1773,27 @@ pub(crate) fn close_line_checked(ctx: &CliCtx, repo: &Repo, name: &str, force: b
         if token.is_none() && !force { bail!("mount the FSKit project before closing '{name}'"); }
         token
     } else {
-        host_try_fsmonitor(&ctx.home, &repo.project, name, "0").map(|fm| fm.token)
+        let mut tok = host_try_fsmonitor(&ctx.home, &repo.project, name, "0").map(|fm| fm.token);
+        if !force && tok.is_none() {
+            let orig_id = (lr.storage_id.clone(), lr.mount_kind.clone(), lr.is_attached);
+            drop(ws_lock);
+            let recovered = crate::host_vfs::host_try_recover_line(&ctx.home, &repo.project, name)?;
+            ws_lock = repo.lock_line_workspace(name)?;
+            lr = repo.get_line(name)?.ok_or_else(|| anyhow!("line '{name}' not found"))?;
+            if (lr.storage_id.clone(), lr.mount_kind.clone(), lr.is_attached) != orig_id {
+                bail!("line '{name}' was replaced concurrently while recovering; retry");
+            }
+            if let Some(moved) = tip_moved(&lr) { return Ok(moved); }
+            if recovered { tok = host_try_fsmonitor(&ctx.home, &repo.project, name, "0").map(|fm| fm.token); }
+        }
+        tok
     };
+    // Probe reaper availability BEFORE the final cleanliness check (no HTTP wait after detach).
+    let defer = host_health(&ctx.home).is_some_and(|h| h.trash_reaper);
     if !force {
-        if !native && token.is_none() { check_offline_state(repo, &lr)?; }
+        if !native && token.is_none() {
+            bail!("line '{name}' is an offline LayrFS line; start or restart `layr host` to verify cleanliness or pass --force");
+        }
         // On a mounted line the scan sees ignored files and reverted edits.
         repo.check_line_clean_for_delete_unlocked(name)?;
     }
@@ -1761,9 +1802,22 @@ pub(crate) fn close_line_checked(ctx: &CliCtx, repo: &Repo, name: &str, force: b
     if detached == Detach::Absent && token.is_some() {
         bail!("failed to unmount live LayrFS line '{name}', refusing to delete active mount");
     }
-    // Older extensions ignored expected_token. Recheck their detached journal.
-    if native && !force && detached != Detach::Checked { check_offline_state(repo, &lr)?; }
-    crate::host_vfs::delete_with_fskit_manifest(repo, name)
+    if !force && detached != Detach::Checked {
+        if native {
+            // Legacy native FSKit close: always recheck detached journal when detach was not
+            // token-verified (including when the view started offline and mounted mid-scan).
+            check_offline_state(repo, &lr)?;
+        } else if token.is_some() {
+            let hint = if lr.is_attached { "update the FSKit extension" } else { "restart host" };
+            bail!("detached live LayrFS line '{name}' without verifying token; {hint} or pass --force");
+        }
+    }
+    // Re-check external native Git state after detach (Git writes bypass FUSE fsmonitor).
+    if !force && !native { repo.check_line_git_clean_unlocked(&lr)?; }
+    crate::host_vfs::delete_with_fskit_manifest(repo, name, defer)?;
+    drop(ws_lock);
+    if defer { crate::host_vfs::host_notify_reap(&ctx.home); }
+    Ok(CloseOutcome::Closed)
 }
 
 pub fn cmd_line_delete(ctx: &CliCtx, name: String, force: bool, reason: Option<&str>) -> Result<()> {
@@ -1801,6 +1855,7 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
     };
     let head = line.layer_heads.get("main").map(String::as_str);
     repo.sync_workspace_git(&git, &git, &line.name, head)?;
+    let cache_existed = repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
     let mut warm = layr_cache::store::prepare_fuse_caches(repo, &line.name, &mount, head, now_unix(), mounts, source)?;
     let mut managed_links = std::mem::take(&mut warm.managed_links);
     managed_links.insert(".git".into(), git.to_string_lossy().into_owned());
@@ -1833,6 +1888,7 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
             bail!("FSKit did not expose '{}' at {}", line.name, line.path);
         }
         warm.finish_line(repo, &line)?;
+        if !cache_existed { repo.mark_line_cache_owner(&line); }
         let register = || repo.register_fuse_line(&line);
         if volume.is_some() {
             crate::host_vfs::write_macos_fskit_manifest(&repo.home, &req, register)
@@ -1871,7 +1927,9 @@ pub(crate) fn fork_line(repo: &Repo, dst: String, name: String, mounts: &[String
     } else {
         let token = check_native_view(repo, &src)?;
         let (line, mut caches) = repo.create_native_line(&dst, None, None, true, Some(&src), |line| {
+            let cache_existed = repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
             let caches = crate::cmd_collab::warm_line(repo, line, mounts, Some(Path::new(&src.path)), false)?;
+            if !cache_existed { repo.mark_line_cache_owner(line); }
             if token != check_native_view(repo, &src)? { bail!("input_changed: FSKit source changed while forking"); }
             Ok(caches)
         })?;
@@ -2388,15 +2446,23 @@ pub fn cmd_watch(ctx: &CliCtx, once: bool, interval_ms: u64) -> Result<()> {
 pub fn cmd_fsmonitor(ctx: &CliCtx, _version: u32, token: String) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
-    let (token, paths) = if let Some(live) = host_try_fsmonitor(&ctx.home, &repo.project, &line, &token) {
-        (live.token, live.paths)
+    let (new_token, paths) = if let Some(live) = host_try_fsmonitor(&ctx.home, &repo.project, &line, &token) {
+        // On generation mismatch (remount/restart), emit Git's `/` full-invalidation marker.
+        let req_gen = token.trim().strip_prefix("layr:").and_then(|r| r.split_once(':')).map(|(g, _)| g);
+        let cur_gen = live.token.strip_prefix("layr:").and_then(|r| r.split_once(':')).map(|(g, _)| g);
+        let paths = if !token.trim().is_empty() && token.trim() != "0" && req_gen != cur_gen {
+            vec!["/".into()]
+        } else {
+            live.paths
+        };
+        (live.token, paths)
     } else {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         let changes = repo.workspace_changes(&line)?;
         (now.as_nanos().to_string(), changes.into_values().flatten().map(|e| e.path).collect())
     };
     crate::output(|out| {
-        write!(out, "{token}\0")?;
+        write!(out, "{new_token}\0")?;
         for p in paths { write!(out, "{p}\0")?; }
         out.flush()
     });

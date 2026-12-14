@@ -4,23 +4,32 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-struct Host(std::process::Child);
+struct Host(Option<std::process::Child>);
 
 impl Host {
     fn start(mut cmd: Command, home: &Path) -> anyhow::Result<Self> {
-        let host = Host(cmd.args(["host", "start", "--listen", "127.0.0.1:0"]).spawn()?);
+        let host = Host(Some(cmd.args(["host", "start", "--listen", "127.0.0.1:0"]).spawn()?));
         for _ in 0..100 {
             if home.join("host.json").exists() { return Ok(host); }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         anyhow::bail!("test host did not start")
     }
+
+    fn kill_and_disarm(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
-        let _ = Command::new("kill").args(["-TERM", &self.0.id().to_string()]).status();
-        let _ = self.0.wait();
+        if let Some(mut child) = self.0.take() {
+            let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -513,6 +522,227 @@ def init(ctx):
         let _host = Host::start(command(), &home)?;
         exercise("fuse")?;
     }
+    fs::remove_dir_all(home)?;
+    Ok(())
+}
+
+#[test]
+fn close_from_inside_cwd_recovers_offline_and_retires_cache_fast() -> anyhow::Result<()> {
+    let home = std::env::temp_dir().join(format!("close-root-{}", uuid::Uuid::now_v7()));
+    let repo = layr_core::Repo::init(&home, "demo")?;
+    let main = repo.project_dir.join("lines/main");
+    fs::write(main.join(".gitignore"), "*.ign\ntarget/\n")?;
+    fs::write(main.join("layr.toml"), "[caches.target]\npath = \"target\"\n")?;
+    fs::write(main.join("src.txt"), "base\n")?;
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_layr"));
+        cmd.current_dir(&main).env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"));
+        cmd
+    };
+    let run = |dir: &Path, args: &[&str]| {
+        let out = command().current_dir(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        out
+    };
+    run(&main, &["snap", "-m", "base"]);
+
+    if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() {
+        let mut host = Host::start(command(), &home)?;
+
+        // 1. Land + close from INSIDE the live FUSE line CWD while another process holds CWD too.
+        run(&main, &["fork", "topic"]);
+        let topic = repo.project_dir.join("lines/topic");
+        assert_eq!(repo.get_line("topic")?.unwrap().mount_kind, "fuse");
+        fs::write(topic.join("src.txt"), "updated\n")?;
+        fs::write(topic.join("scratch.ign"), "ignored\n")?;
+        run(&topic, &["snap", "-m", "topic edit"]);
+        let mut holder = Command::new("sleep").arg("30").current_dir(&topic).spawn()?;
+        let t0 = std::time::Instant::now();
+        run(&topic, &["land", "--close"]);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(10), "land --close took {:?}", t0.elapsed());
+        assert!(repo.get_line("topic")?.is_none());
+        let _ = holder.kill();
+        let _ = holder.wait();
+
+        // 2a. Clean offline FUSE line with non-ManagedLink journal ops auto-recovers and closes without --force.
+        run(&main, &["fork", "offline-clean"]);
+        let off = repo.project_dir.join("lines/offline-clean");
+        fs::write(off.join("temp.ign"), "ignored-op\n")?;
+        let host_json: serde_json::Value = serde_json::from_slice(&fs::read(home.join("host.json"))?)?;
+        let addr = host_json["control_addr"].as_str().unwrap();
+        let resp = reqwest::blocking::Client::new()
+            .post(format!("http://{addr}/_host/unmount"))
+            .json(&serde_json::json!({ "project": "demo", "line_name": "offline-clean" }))
+            .send()?;
+        assert!(resp.status().is_success());
+        assert!(repo.vfs_offline(&repo.get_line("offline-clean")?.unwrap()));
+        run(&main, &["close", "offline-clean"]);
+        assert!(repo.get_line("offline-clean")?.is_none());
+
+        // 2b. Dirty offline FUSE line auto-recovers, refuses close without --force, and preserves the edit.
+        run(&main, &["fork", "offline-dirty"]);
+        let off_dirty = repo.project_dir.join("lines/offline-dirty");
+        fs::write(off_dirty.join("keep.txt"), "unsaved-work\n")?;
+        let resp = reqwest::blocking::Client::new()
+            .post(format!("http://{addr}/_host/unmount"))
+            .json(&serde_json::json!({ "project": "demo", "line_name": "offline-dirty" }))
+            .send()?;
+        assert!(resp.status().is_success());
+        let refused = command().current_dir(&main).args(["close", "offline-dirty"]).output()?;
+        assert!(!refused.status.success(), "dirty offline line must refuse close without --force");
+        assert_eq!(fs::read_to_string(off_dirty.join("keep.txt"))?, "unsaved-work\n");
+        run(&main, &["close", "--force", "offline-dirty"]);
+
+        // 3. Production line creation stamps `.layr-owner` automatically and retires caches/<line> to
+        // `.layr-trash/` in O(1), while unrelated files and matching regular files in `.layr-trash/` survive.
+        let trash_dir = repo.project_dir.join(".layr-trash");
+        fs::create_dir_all(&trash_dir)?;
+        fs::write(trash_dir.join("unrelated.keep"), b"preserve")?;
+        fs::write(trash_dir.join("0123456789abcdef0123456789abcdef-cache"), b"not-a-dir")?;
+        run(&main, &["fork", "fast-close"]);
+        assert!(repo.project_dir.join("caches/fast-close/.layr-owner").is_file());
+        let cache_dir = repo.project_dir.join("caches/fast-close/target/sub");
+        fs::create_dir_all(&cache_dir)?;
+        for i in 0..50 { fs::write(cache_dir.join(format!("obj-{i}.o")), b"data")?; }
+        run(&main, &["close", "--force", "fast-close"]);
+        assert!(!repo.project_dir.join("caches/fast-close").exists());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let expected_kept = vec![
+            std::ffi::OsString::from("0123456789abcdef0123456789abcdef-cache"),
+            std::ffi::OsString::from("unrelated.keep"),
+        ];
+        while std::time::Instant::now() < deadline {
+            let mut names: Vec<_> = fs::read_dir(&trash_dir)?.flatten().map(|e| e.file_name()).collect();
+            names.sort();
+            if names == expected_kept { break; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let mut remaining: Vec<_> = fs::read_dir(&trash_dir)?.flatten().map(|e| e.file_name()).collect();
+        remaining.sort();
+        assert_eq!(remaining, expected_kept);
+        for name in expected_kept { fs::remove_file(trash_dir.join(name))?; }
+
+        // 4. Crashed host (`SIGKILL`) with a busy CWD inside the disconnected mount still recovers cleanly.
+        run(&main, &["fork", "crash-busy"]);
+        let crash_dir = repo.project_dir.join("lines/crash-busy");
+        fs::write(crash_dir.join("temp.ign"), "ignored-before-crash\n")?;
+        let mut crash_holder = Command::new("sleep").arg("30").current_dir(&crash_dir).spawn()?;
+        host.kill_and_disarm();
+        let _ = fs::remove_file(home.join("host.json"));
+        let _host2 = Host::start(command(), &home)?;
+        run(&main, &["close", "crash-busy"]);
+        assert!(repo.get_line("crash-busy")?.is_none());
+        let _ = crash_holder.kill();
+        let _ = crash_holder.wait();
+    }
+
+    fs::remove_dir_all(home)?;
+    Ok(())
+}
+
+#[test]
+fn close_cache_owner_and_trash_safety_invariants() -> anyhow::Result<()> {
+    let home = std::env::temp_dir().join(format!("close-safety-{}", uuid::Uuid::now_v7()));
+    let repo = layr_core::Repo::init(&home, "demo")?;
+    let main = repo.project_dir.join("lines/main");
+    fs::write(main.join(".gitignore"), "target/\n")?;
+    fs::write(main.join("layr.toml"), "[caches.target]\npath = \"target\"\n")?;
+    fs::write(main.join("src.txt"), "base\n")?;
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_layr"));
+        cmd.current_dir(&main).env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"));
+        cmd
+    };
+    let run = |dir: &Path, args: &[&str]| {
+        let out = command().current_dir(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        out
+    };
+    run(&main, &["snap", "-m", "base"]);
+
+    // 1. Daemonless close cleans synchronously and leaves no `.layr-trash` behind.
+    run(&main, &["fork", "daemonless-close"]);
+    let dcache = repo.project_dir.join("caches/daemonless-close/target");
+    fs::create_dir_all(&dcache)?;
+    fs::write(dcache.join("a.o"), b"data")?;
+    run(&main, &["close", "--force", "daemonless-close"]);
+    assert!(!repo.project_dir.join("caches/daemonless-close").exists());
+    let trash_dir = repo.project_dir.join(".layr-trash");
+    assert!(trash_dir.read_dir().map(|mut it| it.next().is_none()).unwrap_or(true));
+
+    // 2. Legacy project DB at `.layr-trash/meta.sqlite` blocks sweeping completely.
+    fs::create_dir_all(&trash_dir)?;
+    fs::copy(repo.project_dir.join("meta.sqlite"), trash_dir.join("meta.sqlite"))?;
+    let fake_entry = trash_dir.join("0123456789abcdef0123456789abcdef-cache");
+    fs::create_dir_all(&fake_entry)?;
+    assert_eq!(layr_core::Repo::sweep_all_projects_trash(&home, None, None), 0);
+    assert!(fake_entry.is_dir() && trash_dir.join("meta.sqlite").is_file());
+
+    // 3. A non-project directory (even reachable via `projects/` symlink) is never swept.
+    let outside = home.join("outside-app");
+    let outside_entry = outside.join(".layr-trash/0123456789abcdef0123456789abcdef-cache");
+    fs::create_dir_all(&outside_entry)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, home.join("projects/not-a-project"))?;
+    assert_eq!(layr_core::Repo::sweep_all_projects_trash(&home, None, None), 0);
+    assert!(outside_entry.is_dir());
+
+    // 4. Explicit `layr cache warm` on a legacy unmarked line never stamps `.layr-owner`, symlinked
+    // `.layr-owner` is never overwritten, and malformed project `layr.toml` falls back to deep scan.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        repo.line_new("legacy-parent", None, None)?;
+        let legacy_child = repo.line_fork("legacy-parent", "legacy-child")?;
+        let pcache = repo.project_dir.join("caches/legacy-parent/target");
+        fs::create_dir_all(&pcache)?;
+        fs::write(pcache.join("shared.o"), b"shared")?;
+        let deep = Path::new(&legacy_child.path).join("target/a/b/c/nested");
+        fs::create_dir_all(&deep)?;
+        symlink(&pcache, deep.join("link"))?;
+        run(&repo.project_dir.join("lines/legacy-parent"), &["cache", "warm", "target"]);
+        assert!(!repo.project_dir.join("caches/legacy-parent/.layr-owner").exists());
+        run(&main, &["close", "--force", "legacy-parent"]);
+        assert!(pcache.join("shared.o").is_file(), "legacy warm must not break deep child symlink");
+
+        let victim = home.join("victim.txt");
+        fs::write(&victim, "untouched")?;
+        let cdir = repo.project_dir.join("caches/legacy-child");
+        fs::create_dir_all(&cdir)?;
+        symlink(&victim, cdir.join(".layr-owner"))?;
+        repo.mark_line_cache_owner(&repo.get_line("legacy-child")?.unwrap());
+        assert_eq!(fs::read_to_string(&victim)?, "untouched");
+
+        run(&main, &["fork", "stamped-parent"]);
+        let sp = repo.project_dir.join("caches/stamped-parent/target");
+        fs::create_dir_all(&sp)?;
+        fs::write(sp.join("keep.o"), b"keep")?;
+        assert!(repo.project_dir.join("caches/stamped-parent/.layr-owner").is_file());
+        let deep2 = Path::new(&legacy_child.path).join("other/x/y/z");
+        fs::create_dir_all(&deep2)?;
+        symlink(&sp, deep2.join("deep-link"))?;
+        fs::write(repo.project_dir.join("layr.toml"), "[[[ malformed toml")?;
+        run(&main, &["close", "--force", "stamped-parent"]);
+        assert!(sp.join("keep.o").is_file(), "malformed project layr.toml must fall back to deep scan");
+        fs::remove_file(repo.project_dir.join("layr.toml"))?;
+    }
+
+    // 5. Deferred deletion preserves nested legacy `checkpoints/<sid>/child/meta.sqlite` in place,
+    // and nested Layr DBs inside `.layr-cache/.git/team/` are caught on non-forced close.
+    let ck_line = repo.line_new("ck-deferred", None, None)?;
+    let ck_child = repo.project_dir.join("checkpoints").join(ck_line.storage_key()).join("child");
+    fs::create_dir_all(&ck_child)?;
+    fs::copy(repo.project_dir.join("meta.sqlite"), ck_child.join("meta.sqlite"))?;
+    repo.line_delete_with("ck-deferred", false, true)?;
+    assert!(ck_child.join("meta.sqlite").is_file(), "deferred close must not relocate nested checkpoint DB");
+
+    let db_in_git = repo.line_new("db-in-git", None, None)?;
+    let hidden_db = Path::new(&db_in_git.path).join(".layr-cache/.git/team");
+    fs::create_dir_all(&hidden_db)?;
+    fs::copy(repo.project_dir.join("meta.sqlite"), hidden_db.join("meta.sqlite"))?;
+    assert!(repo.check_line_clean_for_delete("db-in-git").is_err(), "nested DB inside .git must block close");
+    repo.line_delete("db-in-git", true)?;
+
     fs::remove_dir_all(home)?;
     Ok(())
 }

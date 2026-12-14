@@ -6,7 +6,11 @@ use layr_objects::{git_codec::git_tree_entries, EntryKind, GcReport, GitObjKind,
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+/// Dedicated per-project staging directory for O(1) deferred deletion by `layr host` / `layr gc`.
+pub const TRASH_DIR: &str = ".layr-trash";
 
 // A probe can release its pin after read_dir, even with the snapshot barrier held.
 // Other I/O errors must still stop collection before anything is swept.
@@ -41,6 +45,7 @@ impl Repo {
             match Self::open_dir(home, pdir, pname).and_then(|r| {
                 let res = r.collect_live_objects(&mut live_blobs, &mut live_git);
                 r.sweep_orphan_run_dirs(grace);
+                let _ = r.sweep_trash();
                 res
             }) {
                 Ok((b_ok, g_ok)) => { complete_blob_mark &= b_ok; complete_git_mark &= g_ok; }
@@ -102,6 +107,42 @@ impl Repo {
                 if removed { let _ = fs::remove_file(&lock_path); }
             }
         }
+    }
+
+    /// Remove queued `<project_dir>/.layr-trash/*` entries one at a time in a single bottom-up
+    /// pass, preserving any mount point, unrelated file, or nested Layr project database.
+    pub fn sweep_trash(&self) -> usize {
+        let Ok(canon_proj) = fs::canonicalize(&self.project_dir) else { return 0; };
+        let Some(trash) = self.validated_project_subdir(TRASH_DIR) else { return 0; };
+        sweep_trash_dir(&canon_proj, &trash, None, None)
+    }
+
+    /// Sweep `<home>/projects/*/.layr-trash` across validated Layr projects without opening SQLite.
+    /// Checks `stop` between entries and directories so host shutdown never blocks, and tracks
+    /// persistently undeletable entries in `failed` to avoid busy-looping.
+    pub fn sweep_all_projects_trash(
+        home: impl AsRef<Path>,
+        stop: Option<&AtomicBool>,
+        mut failed: Option<&mut HashSet<PathBuf>>,
+    ) -> usize {
+        let projects = home.as_ref().join("projects");
+        let Ok(rd) = fs::read_dir(&projects) else { return 0; };
+        let mut removed = 0;
+        for entry in rd.flatten() {
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) { break; }
+            let pdir = entry.path();
+            // Follow symlinked project roots (matching `discover_project_dirs`), never a symlinked
+            // trash dir. Project DB validation happens lazily inside `sweep_trash_dir` only when
+            // nonempty trash entries exist, keeping idle sweeps free of SQLite and mountinfo I/O.
+            let Ok(canon_pdir) = fs::canonicalize(&pdir) else { continue; };
+            if !canon_pdir.is_dir() { continue; }
+            let trash = canon_pdir.join(TRASH_DIR);
+            if !fs::symlink_metadata(&trash).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) { continue; }
+            let Ok(canon_trash) = fs::canonicalize(&trash) else { continue; };
+            if canon_trash.parent() != Some(canon_pdir.as_path()) { continue; }
+            removed += sweep_trash_dir(&canon_pdir, &canon_trash, stop, failed.as_deref_mut());
+        }
+        removed
     }
 
     /// Collect all live blob and Git OIDs reachable from refs, lines, open/queued changes,
@@ -278,19 +319,154 @@ fn dir_contains_mount_or_other_dev(dir: &Path, expected_dev: u64, mounts: &HashS
 
 #[cfg(unix)]
 fn remove_dir_same_dev(dir: &Path, expected_dev: u64, mounts: &HashSet<PathBuf>) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = fs::symlink_metadata(dir)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        if !meta.file_type().is_symlink() && (meta.dev() != expected_dev || mounts.contains(dir)) {
-            bail!("refusing to remove mount point {}", dir.display());
-        }
-        return Ok(fs::remove_file(dir)?);
-    }
-    if meta.dev() != expected_dev || mounts.contains(dir) {
+    if !remove_dir_safe_inner(dir, Some(expected_dev), mounts, false, None)? {
         bail!("refusing to remove mount point {}", dir.display());
     }
-    for entry in fs::read_dir(dir)? { remove_dir_same_dev(&entry?.path(), expected_dev, mounts)?; }
-    Ok(fs::remove_dir(dir)?)
+    Ok(())
+}
+
+fn is_trash_entry_name(name: &str) -> bool {
+    let Some((hex, kind)) = name.split_once('-') else { return false; };
+    hex.len() == 32
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && matches!(kind, "line" | "cache" | "vfs-state" | "git" | "checkpoints")
+}
+
+/// Atomically move `target` into `<project_dir>/.layr-trash/<uuid7>-<kind>` in O(1).
+pub(crate) fn move_to_trash(project_dir: &Path, target: &Path, kind: &str) -> bool {
+    let trash = project_dir.join(TRASH_DIR);
+    let _ = fs::create_dir(&trash);
+    let (Ok(cp), Ok(tm)) = (fs::canonicalize(project_dir), fs::symlink_metadata(&trash)) else { return false; };
+    if tm.file_type().is_symlink() || !tm.is_dir() { return false; }
+    let Ok(ct) = fs::canonicalize(&trash) else { return false; };
+    #[cfg(unix)]
+    if path_dev(&cp).is_none_or(|d| path_dev(&ct) != Some(d)) { return false; }
+    ct.parent() == Some(cp.as_path())
+        && !dir_has_direct_project_db(&ct)
+        && fs::rename(target, ct.join(format!("{}-{kind}", uuid::Uuid::now_v7().simple()))).is_ok()
+}
+
+/// Remove `target` synchronously in one bottom-up pass, failing closed on unreadable mount tables
+/// or cross-device / mounted roots while preserving nested Layr project DBs.
+pub(crate) fn remove_dir_safe_preserving_dbs(target: &Path) -> bool {
+    let Some(mounts) = read_active_mount_points() else { return false; };
+    #[cfg(unix)]
+    let expected_dev = {
+        let Some(parent) = target.parent() else { return false; };
+        let Some(dev) = path_dev(parent) else { return false; };
+        Some(dev)
+    };
+    #[cfg(not(unix))]
+    let expected_dev = None;
+    remove_dir_safe_inner(target, expected_dev, &mounts, true, None).unwrap_or(false)
+}
+
+fn path_dev(p: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    { use std::os::unix::fs::MetadataExt; fs::symlink_metadata(p).ok().map(|m| m.dev()) }
+    #[cfg(not(unix))]
+    { let _ = p; None }
+}
+
+fn sweep_trash_dir(
+    project_dir: &Path,
+    trash: &Path,
+    stop: Option<&AtomicBool>,
+    mut failed: Option<&mut HashSet<PathBuf>>,
+) -> usize {
+    if dir_has_direct_project_db(trash) { return 0; }
+    let Ok(rd) = fs::read_dir(trash) else { return 0; };
+    let entries: Vec<PathBuf> = rd.flatten().filter_map(|e| {
+        let name = e.file_name();
+        let p = e.path();
+        let is_dir = e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir());
+        (is_dir && is_trash_entry_name(&name.to_string_lossy()) && !failed.as_ref().is_some_and(|f| f.contains(&p))).then_some(p)
+    }).collect();
+    if entries.is_empty() { return 0; }
+    // Verify the owning root is a genuine Layr project before deleting anything.
+    let db = project_dir.join("meta.sqlite");
+    if !fs::symlink_metadata(&db).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        || crate::db::ProjectDb::probe_layr_project_db(&db) != Some(true)
+    {
+        return 0;
+    }
+    // Only parse /proc/self/mountinfo when there are actual trash directories to sweep.
+    let Some(mounts) = read_active_mount_points() else { return 0; };
+    if mounts.contains(trash) { return 0; }
+    #[cfg(unix)]
+    let expected_dev = {
+        let Some(dev) = path_dev(project_dir) else { return 0; };
+        if path_dev(trash) != Some(dev) { return 0; }
+        Some(dev)
+    };
+    #[cfg(not(unix))]
+    let expected_dev = { let _ = project_dir; None };
+    let mut removed = 0;
+    for p in entries {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) { break; }
+        if remove_dir_safe_inner(&p, expected_dev, &mounts, true, stop).unwrap_or(false) {
+            removed += 1;
+        } else if !stop.is_some_and(|s| s.load(Ordering::Relaxed)) && let Some(ref mut f) = failed {
+            f.insert(p);
+        }
+        std::thread::yield_now();
+    }
+    removed
+}
+
+pub(crate) fn dir_has_direct_project_db(dir: &Path) -> bool {
+    let db = dir.join("meta.sqlite");
+    fs::symlink_metadata(&db).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        && !matches!(crate::db::ProjectDb::probe_layr_project_db(&db), Some(false))
+}
+
+/// Single-pass bottom-up safe remover. Returns `Ok(true)` if removed, `Ok(false)` if preserved or cancelled.
+fn remove_dir_safe_inner(
+    path: &Path,
+    expected_dev: Option<u64>,
+    mounts: &HashSet<PathBuf>,
+    keep_dbs: bool,
+    stop: Option<&AtomicBool>,
+) -> Result<bool> {
+    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) { return Ok(false); }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e.into()),
+    };
+    #[cfg(unix)]
+    if !meta.file_type().is_symlink() && (mounts.contains(path) || (meta.is_dir() && { use std::os::unix::fs::MetadataExt; expected_dev.is_some_and(|d| meta.dev() != d) })) {
+        return Ok(false);
+    }
+    #[cfg(not(unix))]
+    let _ = (expected_dev, mounts);
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e.into()),
+        };
+    }
+    if keep_dbs && dir_has_direct_project_db(path) { return Ok(false); }
+    let Ok(rd) = fs::read_dir(path) else { return if keep_dbs { Ok(false) } else { Err(anyhow::anyhow!("read_dir {}", path.display())) }; };
+    let mut kept = false;
+    for entry in rd {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) { return Ok(false); }
+        let Ok(e) = entry else { if keep_dbs { kept = true; continue; } return Err(anyhow::anyhow!("read entry {}", path.display())); };
+        match remove_dir_safe_inner(&e.path(), expected_dev, mounts, keep_dbs, stop) {
+            Ok(true) => {}
+            Ok(false) => kept = true,
+            Err(_) if keep_dbs => kept = true,
+            Err(err) => return Err(err),
+        }
+    }
+    if kept { return Ok(false); }
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(_) if keep_dbs => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Returns `true` if `dir` or any non-symlink descendant directory contains a Layr `meta.sqlite`
@@ -298,20 +474,12 @@ fn remove_dir_same_dev(dir: &Path, expected_dev: u64, mounts: &HashSet<PathBuf>)
 pub fn dir_contains_project_db(dir: &Path) -> bool {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let db = d.join("meta.sqlite");
-        if fs::symlink_metadata(&db).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
-            match crate::db::ProjectDb::probe_layr_project_db(&db) {
-                Some(true) | None => return true,
-                Some(false) => {}
-            }
-        }
+        if dir_has_direct_project_db(&d) { return true; }
         let Ok(rd) = fs::read_dir(&d) else { return true; };
         for entry in rd {
             let Ok(e) = entry else { return true; };
             let Ok(ft) = e.file_type() else { return true; };
-            if !ft.is_symlink() && ft.is_dir() {
-                stack.push(e.path());
-            }
+            if !ft.is_symlink() && ft.is_dir() { stack.push(e.path()); }
         }
     }
     false

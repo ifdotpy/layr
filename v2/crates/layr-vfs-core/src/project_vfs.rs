@@ -140,25 +140,21 @@ impl ProjectVfs {
 
     /// Do not detach a workspace that changed during the caller's clean scan.
     pub fn remove_line_if_unchanged(&self, name: &str, token: Option<&str>) -> VfsResult<Option<Arc<LineVfs>>> {
-        let removed = {
-            let mut g = self.mounts.write().unwrap();
-            if let Some(token) = token && let Some(child) = g.lines.get(name) {
-                // The two mount maps own one reference each. Any other holder
-                // may still be writing after looking up its inode.
-                if Arc::strong_count(&child.vfs) != 2 || child.vfs.fsmonitor_query_v2(token).0 != token {
-                    return Err(VfsError::Stale);
-                }
+        let mut g = self.mounts.write().unwrap();
+        if let Some(token) = token && let Some(child) = g.lines.get(name) {
+            // The two mount maps own one reference each. Any other holder
+            // may still be writing after looking up its inode.
+            if Arc::strong_count(&child.vfs) != 2 || child.vfs.fsmonitor_query_v2(token).0 != token {
+                return Err(VfsError::Stale);
             }
-            if let Some(child) = g.lines.remove(name) {
-                g.by_mount_id.remove(&child.mount_id);
-                Some(child.vfs)
-            } else {
-                None
-            }
-        };
-        if let Some(ref vfs) = removed {
-            vfs.unmount();
         }
+        let removed = if let Some(child) = g.lines.remove(name) {
+            g.by_mount_id.remove(&child.mount_id);
+            child.vfs.mark_closed_and_unmount();
+            Some(child.vfs)
+        } else {
+            None
+        };
         Ok(removed)
     }
 
@@ -195,18 +191,14 @@ impl ProjectVfs {
 
     /// Dynamically detach `/runs/<id>` and close its cached FDs.
     pub fn remove_run(&self, id: &str) -> VfsResult<Option<Arc<LineVfs>>> {
-        let removed = {
-            let mut g = self.mounts.write().unwrap();
-            if let Some(child) = g.runs.remove(id) {
-                g.by_mount_id.remove(&child.mount_id);
-                Some(child.vfs)
-            } else {
-                None
-            }
+        let mut g = self.mounts.write().unwrap();
+        let removed = if let Some(child) = g.runs.remove(id) {
+            g.by_mount_id.remove(&child.mount_id);
+            child.vfs.mark_closed_and_unmount();
+            Some(child.vfs)
+        } else {
+            None
         };
-        if let Some(ref vfs) = removed {
-            vfs.unmount();
-        }
         Ok(removed)
     }
 
@@ -268,7 +260,7 @@ impl ProjectVfs {
         };
         self.readdir_cache.clear();
         for vfs in all {
-            vfs.unmount();
+            vfs.mark_closed_and_unmount();
         }
     }
 

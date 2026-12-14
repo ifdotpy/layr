@@ -105,13 +105,30 @@ fn check_mount(point: &Path, key: &str) -> Result<()> {
     {
         bail!("refusing to replace existing mount {}", point.display());
     }
-    if !std::process::Command::new("fusermount3").arg("-u").arg(point).status()?.success() {
+    let stale_dev = row.split_ascii_whitespace().nth(2).map(str::to_owned);
+    // Lazy detach (`-z`) handles disconnected mounts even when a shell still holds CWD inside them.
+    let mut detached = false;
+    for bin in ["fusermount3", "fusermount"] {
+        if std::process::Command::new(bin).args(["-u", "-q", "-z", "--"]).arg(point).status().is_ok_and(|s| s.success()) {
+            detached = true;
+            break;
+        }
+    }
+    let after_bytes = fs::read("/proc/self/mountinfo")?;
+    let after = String::from_utf8_lossy(&after_bytes);
+    let still_present = after.lines().any(|r| {
+        let mut cols = r.split_ascii_whitespace();
+        let dev = cols.nth(2);
+        let mp = cols.nth(1);
+        mp == Some(path.as_str()) || (stale_dev.is_some() && dev == stale_dev.as_deref())
+    });
+    if !detached || still_present {
         bail!("could not unmount disconnected line {}", point.display());
     }
     Ok(())
 }
 
-fn recovery_metadata(root: &Path, storage: &str, key: &str) -> Result<(PathBuf, MountMetadata)> {
+fn recovery_metadata(root: &Path, storage: &str, key: &str, strict_journal: bool) -> Result<(PathBuf, MountMetadata)> {
     if !storage.strip_prefix('-').is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
         bail!("missing or invalid FUSE storage identifier");
     }
@@ -127,8 +144,14 @@ fn recovery_metadata(root: &Path, storage: &str, key: &str) -> Result<(PathBuf, 
     if meta.key != key {
         bail!("mount metadata belongs to a different line");
     }
-    // LineVfs::open would initialize an empty or corrupt journal.
-    if !layr_vfs_core::MetadataJournal::has_records(&journal)? {
+    // LineVfs::open would initialize an empty or corrupt journal. Destructive close recovery
+    // validates every frame (`read_complete_ops`) so a truncated tail is never silently dropped.
+    let valid = if strict_journal {
+        !layr_vfs_core::MetadataJournal::read_complete_ops(&journal)?.is_empty()
+    } else {
+        layr_vfs_core::MetadataJournal::has_records(&journal)?
+    };
+    if !valid {
         bail!("no valid records in the FUSE journal");
     }
     Ok((state, meta))
@@ -167,14 +190,14 @@ pub fn status<'a>(home: &Path, st: &'a HostStateFile, mounted: &[String], comple
             Ok(Some(id)) => {
                 let root = dir.join("vfs-state");
                 if root.symlink_metadata().is_ok_and(|m| m.is_dir())
-                    && recovery_metadata(&root, &id.unwrap_or_default(), key).is_ok() { Historical } else { RestartRisk }
+                    && recovery_metadata(&root, &id.unwrap_or_default(), key, false).is_ok() { Historical } else { RestartRisk }
             }
         }
     };
     st.recovery_errors.keys().map(|k| (k.as_str(), classify(k))).collect()
 }
 
-fn recover_line(host: &VfsHostState, repo: &Repo, name: &str) -> Result<()> {
+pub(super) fn recover_line(host: &VfsHostState, repo: &Repo, name: &str, strict_journal: bool) -> Result<()> {
     Repo::validate_line_name(name)?;
     let _lock = repo.try_lock_line_workspace(name)?;
     let Some(line) = repo.get_line(name)? else {
@@ -184,8 +207,11 @@ fn recover_line(host: &VfsHostState, repo: &Repo, name: &str) -> Result<()> {
         return Ok(());
     }
     let key = hub_key(&repo.project, name);
+    if host.hub.get_line(&key).is_some() {
+        return Ok(());
+    }
     let root = repo.validated_project_subdir("vfs-state").context("invalid vfs-state directory")?;
-    let (state, meta) = recovery_metadata(&root, line.storage_key(), &key)?;
+    let (state, meta) = recovery_metadata(&root, line.storage_key(), &key, strict_journal)?;
     let point = repo.validated_project_subdir("lines").context("invalid lines directory")?.join(name);
     #[cfg(target_os = "linux")]
     check_mount(&point, &key)?;
@@ -230,7 +256,7 @@ pub fn recover(host: &VfsHostState) -> BTreeMap<String, String> {
                     if line.mount_kind == "fuse"
                         && !line.is_attached
                         && host.hub.get_line(&hub_key(&project, &line.name)).is_none()
-                        && let Err(e) = recover_line(host, &repo, &line.name)
+                        && let Err(e) = recover_line(host, &repo, &line.name, false)
                     {
                         errors.insert(hub_key(&project, &line.name), format!("{e:#}"));
                     }
