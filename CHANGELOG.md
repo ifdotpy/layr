@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.9](https://github.com/ifdotpy/layr/compare/v2.9.8...v2.9.9) (2026-12-14)
+
+
+### Bug Fixes
+
+* **cache:** Relocate only Cargo's own dep-info and invalidate one unit on a bad file ([#480](https://github.com/ifdotpy/layr/issues/480)) ([626c140](https://github.com/ifdotpy/layr/commit/626c1406f049ab64e84fb76024780cfb6d3f8df8))
+
 ## [2.9.8](https://github.com/ifdotpy/layr/compare/v2.9.7...v2.9.8) (2026-12-14)
 
 
