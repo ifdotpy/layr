@@ -123,6 +123,37 @@ pub struct RepoConfig {
     pub git: GitDecl,
     #[serde(default, skip_serializing_if = "RebaseDecl::is_empty")]
     pub rebase: RebaseDecl,
+    /// Project-local `[caches.<name>]` tables without `path`. They set only the eviction
+    /// limits of a cache that the tracked `layr.toml` declares.
+    #[serde(skip)]
+    pub cache_limits: BTreeMap<String, CacheLimits>,
+}
+
+/// `history` and `limit_gb` for a cache declared elsewhere.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CacheLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_gb: Option<u64>,
+}
+
+/// Move `[caches.<name>]` tables without `path` out of `tbl`.
+pub fn take_cache_limits(tbl: &mut toml::Table) -> Result<BTreeMap<String, CacheLimits>> {
+    let mut out = BTreeMap::new();
+    let Some(caches) = tbl.get_mut("caches").and_then(|v| v.as_table_mut()) else { return Ok(out) };
+    let partial: Vec<String> = caches.iter()
+        .filter(|(_, v)| v.as_table().is_some_and(|t| !t.contains_key("path")))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for name in partial {
+        let value = caches.remove(&name).expect("listed above");
+        let limits: CacheLimits = value.try_into()
+            .with_context(|| format!("[caches.{name}] without `path` may only set `history` and `limit_gb`"))?;
+        out.insert(name, limits);
+    }
+    Ok(out)
 }
 
 /// `[rebase]` in `layr.toml`.
@@ -182,10 +213,12 @@ pub struct CacheDecl {
     /// Opaque relocation adapter identifier.
     #[serde(default = "default_adapter")]
     pub adapter: String,
-    #[serde(default = "default_cache_history")]
-    pub history: usize,
-    #[serde(default = "default_cache_limit_gb")]
-    pub limit_gb: u64,
+    /// Keep this many most recently used entries per platform. Unset: no automatic eviction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<usize>,
+    /// Keep the entries of this cache under this size. Unset: no automatic eviction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_gb: Option<u64>,
 }
 
 fn default_adapter() -> String {
@@ -396,8 +429,30 @@ impl RepoConfig {
         Self::parse(&text).with_context(|| format!("parse {}", path.display()))
     }
 
+    /// Parse a project-local `layr.toml`, which may set limits for tracked caches.
+    pub fn parse_project_local(text: &str) -> Result<Self> {
+        let mut tbl: toml::Table = toml::from_str(text)?;
+        let limits = take_cache_limits(&mut tbl)?;
+        let mut cfg = Self::parse(&toml::to_string(&tbl)?)?;
+        cfg.cache_limits = limits;
+        Ok(cfg)
+    }
+
+    /// Render as a TOML table, with `cache_limits` back under `[caches]`.
+    pub fn to_table(&self) -> Result<toml::Table> {
+        let mut tbl: toml::Table = toml::from_str(&toml::to_string_pretty(self)?)?;
+        if !self.cache_limits.is_empty() {
+            let caches = tbl.entry("caches").or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            let caches = caches.as_table_mut().context("[caches] is not a table")?;
+            for (name, limits) in &self.cache_limits {
+                caches.entry(name.clone()).or_insert(toml::Value::try_from(limits)?);
+            }
+        }
+        Ok(tbl)
+    }
+
     pub fn save(&self, line_root: &Path) -> Result<()> {
-        let text = toml::to_string_pretty(self)?;
+        let text = toml::to_string_pretty(&self.to_table()?)?;
         fs::write(line_root.join("layr.toml"), text)?;
         Ok(())
     }

@@ -1151,7 +1151,7 @@ pub fn drain_merge_queue_speculative(repo: &Repo, opts: SpeculativeQueueOptions)
 fn blocked(ch: &layr_collab::ChangeRecord, oid: Option<&str>, reason: String) -> QueueDrainOutcome {
     QueueDrainOutcome {
         change_id: ch.id.clone(), result_oid: oid.map(str::to_owned), reason,
-        merged: false, warm_caches_attached: 0,
+        merged: false, warm_caches_attached: 0, union_merged: Vec::new(),
     }
 }
 
@@ -1159,6 +1159,7 @@ struct QueueCandidate {
     change: layr_collab::ChangeRecord,
     base: Option<String>,
     oid: String,
+    union_merged: Vec<layr_core::UnionMerge>,
 }
 
 enum Checks {
@@ -1218,6 +1219,7 @@ impl QueueCandidate {
         Ok(QueueDrainOutcome {
             change_id: ch.id.clone(), result_oid: Some(self.oid.clone()), merged: true,
             warm_caches_attached: caches.len(), reason: format!("{prefix}merged atomically with warm caches"),
+            union_merged: self.union_merged.clone(),
         })
     }
 }
@@ -1276,9 +1278,9 @@ fn drain_queue(repo: &Repo, options: Option<SpeculativeQueueOptions>) -> Result<
                 let line = QueueTempLineGuard::create(repo, name, &ch.head_oid)?;
                 let action = if speculative { "speculative rebase" } else { "rebase" };
                 let result = match &base {
-                    None => Ok(ch.head_oid.clone()),
+                    None => Ok((ch.head_oid.clone(), Vec::new())),
                     Some(oid) => match repo.rebase(&line.name, oid) {
-                        Ok(rb) if !rb.has_conflicts => Ok(rb.commit_oid),
+                        Ok(rb) if !rb.has_conflicts => Ok((rb.commit_oid, rb.union_merged)),
                         Ok(rb) => Err(format!("{action} conflict in {:?}", rb.conflicted_paths)),
                         Err(e) => Err(format!("{action} failed: {e}")),
                     },
@@ -1287,9 +1289,9 @@ fn drain_queue(repo: &Repo, options: Option<SpeculativeQueueOptions>) -> Result<
                 result
             };
             match result {
-                Ok(oid) => {
+                Ok((oid, union_merged)) => {
                     let previous = base.replace(oid.clone());
-                    wave.push(QueueCandidate { change: ch, base: previous, oid });
+                    wave.push(QueueCandidate { change: ch, base: previous, oid, union_merged });
                 }
                 Err(reason) => {
                     // A tentative base may not land. Retry this change after resolving the prefix.
@@ -1378,7 +1380,7 @@ mod tests {
         let mut rcfg = RepoConfig::default();
         rcfg.caches.insert(
             "target".into(),
-            CacheDecl { path: "target".into(), adapter: "none".into(), history: 3, limit_gb: 10 },
+            CacheDecl { path: "target".into(), adapter: "none".into(), history: None, limit_gb: None },
         );
         rcfg.checks.insert(
             "fast".into(),

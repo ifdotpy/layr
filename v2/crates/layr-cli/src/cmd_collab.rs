@@ -278,6 +278,9 @@ pub fn cmd_queue_run(
             o.warm_caches_attached,
             o.reason
         );
+        if o.merged {
+            crate::cmd_vcs::print_union_merged(&o.union_merged);
+        }
     }
     Ok(())
 }
@@ -481,6 +484,7 @@ pub fn cmd_cache_save(
     let scope = (!external).then(|| ctx.active_line());
     check_cache_source(&repo, &root, scope.as_deref(), &rcfg, name.as_deref())?;
     let mut saved = 0usize;
+    let mut results = Vec::new();
     for (cname, decl) in &rcfg.caches {
         if let Some(ref filter) = name {
             if filter != cname {
@@ -503,14 +507,18 @@ pub fn cmd_cache_save(
                     srep.freed_bytes as f64 / (1024.0 * 1024.0)
                 );
             }
+            let mut entry = None;
             if !erofs_only {
-                let entry = CacheManager::save_declared(&repo, &root, scope.as_deref(), &head, cname, decl, &platform)?;
-                println!(
-                    "Saved cache '{cname}' for {} ({} bytes, tree {})",
-                    short_oid(&head),
-                    entry.bytes,
-                    short_oid(&entry.tree_id.to_hex())
-                );
+                let e = CacheManager::save_declared(&repo, &root, scope.as_deref(), &head, cname, decl, &platform)?;
+                if !ctx.json {
+                    println!(
+                        "Saved cache '{cname}' for {} ({} bytes, tree {})",
+                        short_oid(&head),
+                        e.bytes,
+                        short_oid(&e.tree_id.to_hex())
+                    );
+                }
+                entry = Some(e);
             }
             if erofs || erofs_only {
                 let erofs_name = format!("{cname}-erofs");
@@ -524,13 +532,38 @@ pub fn cmd_cache_save(
                     None,
                 )?;
             }
+            // Evict only after every part of this save succeeded.
+            if let Some(e) = entry {
+                let eviction = CacheManager::evict_after_save(&repo, &e, decl.history, decl.limit_gb)?;
+                if !ctx.json {
+                    print_save_eviction(&eviction);
+                }
+                results.push(serde_json::json!({
+                    "cache": cname, "commit": head, "bytes": e.bytes, "tree": e.tree_id.to_hex(), "eviction": eviction,
+                }));
+            }
             saved += 1;
         }
+    }
+    if ctx.json {
+        return ctx.emit_json(&serde_json::json!({ "saved": results }));
     }
     if saved == 0 {
         println!("No matching cache directories found in layr.toml / workspace '{}'.", root.display());
     }
     Ok(())
+}
+
+fn print_save_eviction(ev: &layr_cache::SaveEviction) {
+    for e in &ev.evicted {
+        println!(
+            "evicted: {} {} ({} {}, {:.2} MiB): {}",
+            e.cache_name, short_oid(&e.commit_oid), e.os, e.arch, e.bytes as f64 / (1024.0 * 1024.0), e.reason
+        );
+    }
+    for p in &ev.in_use_skipped {
+        println!("in use, skipped: {p}");
+    }
 }
 
 pub fn cmd_cache_fetch_warm(
@@ -766,26 +799,33 @@ pub fn cmd_cache_stats(ctx: &CliCtx) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_cache_sweep(ctx: &CliCtx, name: Option<String>) -> Result<()> {
+pub fn cmd_cache_sweep(ctx: &CliCtx, name: Option<String>, dry_run: bool, grace_secs: u64) -> Result<()> {
     let repo = ctx.open_repo()?;
-    let line_name = ctx.active_line();
-    let line = repo
-        .get_line(&line_name)?
-        .ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
-    let rcfg = repo.load_effective_config(Some(Path::new(&line.path)))?;
-    for (cname, decl) in &rcfg.caches {
-        if let Some(ref filter) = name {
-            if filter != cname {
+    let runs = repo.sweep_orphan_run_state(std::time::Duration::from_secs(grace_secs), dry_run)?;
+    let mut swept = Vec::new();
+    // Line cache sweeps have no dry run, so `--dry-run` only lists run state.
+    if !dry_run {
+        let line_name = ctx.active_line();
+        let line = repo
+            .get_line(&line_name)?
+            .ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+        let rcfg = repo.load_effective_config(Some(Path::new(&line.path)))?;
+        for (cname, decl) in &rcfg.caches {
+            if name.as_ref().is_some_and(|filter| filter != cname) {
                 continue;
             }
+            let rep = CacheManager::sweep_line_cache_path(&repo, &line_name, cname, &decl.path, &decl.adapter)?;
+            swept.push((cname.clone(), rep));
         }
-        let rep = CacheManager::sweep_line_cache_path(
-            &repo,
-            &line_name,
-            cname,
-            &decl.path,
-            &decl.adapter,
-        )?;
+    }
+    if ctx.json {
+        let caches: Vec<_> = swept.iter().map(|(cname, rep)| serde_json::json!({
+            "cache": cname, "removed_files": rep.removed_files, "freed_bytes": rep.freed_bytes,
+        })).collect();
+        return ctx.emit_json(&serde_json::json!({ "run_state": runs, "caches": caches }));
+    }
+    print_run_state_sweep(&runs);
+    for (cname, rep) in swept {
         println!(
             "Swept '{cname}': removed {} files, freed {:.2} MiB",
             rep.removed_files,
@@ -793,6 +833,19 @@ pub fn cmd_cache_sweep(ctx: &CliCtx, name: Option<String>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+pub(crate) fn print_run_state_sweep(rep: &layr_core::RunStateSweep) {
+    let verb = if rep.dry_run { "would remove" } else { "removed" };
+    for r in &rep.removed {
+        println!("run state {verb}: {} ({:.2} MiB)", r.path, r.bytes as f64 / (1024.0 * 1024.0));
+    }
+    for s in &rep.skipped {
+        println!("run state skipped: {} ({})", s.path, s.reason);
+    }
+    if !rep.removed.is_empty() {
+        println!("Run state: {verb} {} dirs, {:.2} MiB", rep.removed.len(), rep.freed_bytes as f64 / (1024.0 * 1024.0));
+    }
 }
 
 pub fn cmd_cache_clean(ctx: &CliCtx) -> Result<()> {
@@ -810,6 +863,12 @@ pub fn cmd_cache_clean(ctx: &CliCtx) -> Result<()> {
 pub fn cmd_cache_gc(ctx: &CliCtx, max_gb: u64) -> Result<()> {
     let repo = ctx.open_repo()?;
     let rep = CacheManager::evict_lru(&repo, 3usize, max_gb * 1024 * 1024 * 1024)?;
+    if ctx.json {
+        return ctx.emit_json(&rep);
+    }
+    for p in &rep.in_use_skipped {
+        println!("in use, skipped: {p}");
+    }
     println!(
         "Cache GC: evicted {} entries, removed {} unpacked trees, freed {:.2} MiB",
         rep.evicted_cache_entries,

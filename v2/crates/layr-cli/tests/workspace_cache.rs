@@ -746,3 +746,66 @@ fn close_cache_owner_and_trash_safety_invariants() -> anyhow::Result<()> {
     fs::remove_dir_all(home)?;
     Ok(())
 }
+
+/// Two caches restored from two commits in one fork. A source that changed since one
+/// cache's commit but not since the other's must look clean to the second graph and
+/// changed to the first, when both baselines allow one timestamp for it.
+#[test]
+fn each_restored_graph_sees_its_own_unchanged_sources() -> anyhow::Result<()> {
+    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipping: ninja unavailable");
+        return Ok(());
+    }
+    // `older` is the cache whose commit is older; `age` is how old its outputs are.
+    for (older_age, newer_age) in [(300u64, 100u64), (100, 300)] {
+        let home = std::env::temp_dir().join(format!("per-cache-clock-{}", uuid::Uuid::now_v7()));
+        let repo = layr_core::Repo::init(&home, "demo")?;
+        let main = repo.project_dir.join("lines/main");
+        let run = |cwd: &Path, args: &[&str]| {
+            let out = Command::new(env!("CARGO_BIN_EXE_layr")).current_dir(cwd).env("LAYR_HOME", &home)
+                .env("LAYR_ROOT", home.join("root")).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?} {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let build = |line: &Path, dir: &str| {
+            let out = Command::new("ninja").arg("-C").arg(line.join("out").join(dir)).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        fs::write(main.join("layr.toml"), "[caches.a]\npath = \"out/one\"\nadapter = \"gn\"\n[caches.b]\npath = \"out/two\"\nadapter = \"gn\"\n")?;
+        fs::write(main.join("extra"), "base")?;
+        for (name, dir, value, age) in [("a", "one", "first", older_age), ("b", "two", "second", newer_age)] {
+            fs::write(main.join("input"), value)?;
+            run(&main, &["snap", "-m", value]);
+            let cache = main.join("out").join(dir);
+            fs::create_dir_all(&cache)?;
+            fs::write(cache.join("build.ninja"), "rule copy\n  command = cp $in $out\nbuild result: copy ../../input\nbuild extra: copy ../../extra\n")?;
+            build(&main, dir);
+            // Give the saved outputs a known baseline (the oldest output time).
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            for e in fs::read_dir(&cache)? {
+                let e = e?;
+                if e.file_type()?.is_file() { fs::File::options().write(true).open(e.path())?.set_modified(when)?; }
+            }
+            run(&main, &["cache", "save", name]);
+        }
+        let report = run(&main, &["fork", "f", "--mount", "all"]);
+        assert!(report.contains("Cache 'a': ancestor") && report.contains("Cache 'b': exact"), "{report}");
+        let line = repo.project_dir.join("lines/f");
+        let two = build(&line, "two");
+        if older_age > newer_age {
+            // `input` is unchanged since b's commit and newer than a's outputs: b stays fresh.
+            assert!(two.contains("no work to do"), "{two}");
+        } else {
+            // a's outputs are newer than b's: no single time fits, so b rebuilds (fail-closed).
+            assert!(!two.contains("no work to do"), "{two}");
+        }
+        assert_eq!(fs::read_to_string(line.join("out/two/result"))?, "second");
+        let one = build(&line, "one");
+        assert!(!one.contains("no work to do"), "a must rebuild its changed input: {one}");
+        assert_eq!(fs::read_to_string(line.join("out/one/result"))?, "second");
+        assert!(build(&line, "one").contains("no work to do"));
+        fs::remove_dir_all(&home)?;
+    }
+    Ok(())
+}

@@ -587,8 +587,16 @@ enum SysCmd {
         #[arg(long)]
         max_cache_gb: Option<u64>,
     },
-    /// Sweep stale build-cache artifacts
-    Sweep { name: Option<String> },
+    /// Sweep stale build-cache artifacts and state left by finished runs
+    Sweep {
+        name: Option<String>,
+        /// List what would be removed; remove nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Keep run state younger than this many seconds
+        #[arg(long, default_value_t = 3600)]
+        grace_secs: u64,
+    },
     /// Show build-cache and action-cache stats
     Stats,
     /// Diagnose storage, identity, Git interop, and VFS
@@ -835,7 +843,16 @@ enum CacheCmd {
         no_fallback_latest: bool,
     },
     Stats,
-    Sweep { name: Option<String> },
+    /// Sweep stale build-cache artifacts and state left by finished runs
+    Sweep {
+        name: Option<String>,
+        /// List what would be removed; remove nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Keep run state younger than this many seconds
+        #[arg(long, default_value_t = 3600)]
+        grace_secs: u64,
+    },
     Clean,
     Gc {
         #[arg(long, default_value_t = 20)]
@@ -1519,7 +1536,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 grace_secs,
                 max_cache_gb,
             } => cmd_net::cmd_gc(&ctx, stats, grace_secs, max_cache_gb)?,
-            SysCmd::Sweep { name } => cmd_collab::cmd_cache_sweep(&ctx, name)?,
+            SysCmd::Sweep { name, dry_run, grace_secs } => cmd_collab::cmd_cache_sweep(&ctx, name, dry_run, grace_secs)?,
             SysCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
             SysCmd::Doctor => cmd_net::cmd_doctor(&ctx)?,
             SysCmd::Config { sub } => match sub {
@@ -1643,7 +1660,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 !no_fallback_latest,
             )?,
             CacheCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
-            CacheCmd::Sweep { name } => cmd_collab::cmd_cache_sweep(&ctx, name)?,
+            CacheCmd::Sweep { name, dry_run, grace_secs } => cmd_collab::cmd_cache_sweep(&ctx, name, dry_run, grace_secs)?,
             CacheCmd::Clean => cmd_collab::cmd_cache_clean(&ctx)?,
             CacheCmd::Gc { max_gb } => cmd_collab::cmd_cache_gc(&ctx, max_gb)?,
             CacheCmd::Cc { args } => return cmd_collab::cmd_cache_cc(&ctx, args),

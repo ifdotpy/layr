@@ -61,7 +61,7 @@ impl PlatformKey {
 /// Compatibility default for Git workspaces without a cache declaration.
 pub fn workspace_cache(name: Option<&str>) -> layr_core::CacheDecl {
     layr_core::CacheDecl {
-        path: name.unwrap_or("target").into(), adapter: "cargo".into(), history: 3, limit_gb: 20,
+        path: name.unwrap_or("target").into(), adapter: "cargo".into(), history: None, limit_gb: None,
     }
 }
 

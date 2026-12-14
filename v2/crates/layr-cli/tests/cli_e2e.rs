@@ -2600,6 +2600,23 @@ fn union_merge_attribute_resolves_appends_and_reports_them() {
     let landed = fs::read_to_string(main_dir.join("docs/decision-log.md")).unwrap();
     assert!(landed.ends_with("## D002\nmain entry\n\n## D005\nline c entry\n"), "{landed}");
 
+    // The merge queue rebases b onto the new main and reports the union, in text and JSON.
+    let b_head = assert_ok(&run_layr(&home, Some(&b), &["rev-parse", "@"]), "b head").trim().to_string();
+    assert_ok(&run_layr(&home, Some(&main_dir), &["merge", &b_head, "--queue", "--title", "b"]), "queue b");
+    let out = assert_ok(&run_layr(&home, Some(&main_dir), &["queue", "run"]), "queue run");
+    assert!(out.contains("MERGED") && out.contains("union-merged: docs/decision-log.md (1 region)"), "{out}");
+    let e_head = {
+        let e = new_line("e");
+        fs::write(e.join("docs/decision-log.md"), format!("{}\n## D006\ne entry\n", fs::read_to_string(e.join("docs/decision-log.md")).unwrap())).unwrap();
+        assert_ok(&run_layr(&home, Some(&e), &["snap", "-m", "e: D006"]), "e snap");
+        append(&main_dir, "## D007\nmain entry 2", "main: D007");
+        assert_ok(&run_layr(&home, Some(&e), &["rev-parse", "@"]), "e head").trim().to_string()
+    };
+    assert_ok(&run_layr(&home, Some(&main_dir), &["merge", &e_head, "--queue", "--title", "e"]), "queue e");
+    let json = assert_ok(&run_layr(&home, Some(&main_dir), &["--json", "queue", "run"]), "queue run --json");
+    let v: serde_json::Value = serde_json::from_str(json.trim()).unwrap();
+    assert_eq!(v[0]["union_merged"], serde_json::json!([{ "path": "docs/decision-log.md", "regions": 1 }]), "{json}");
+
     // Rewrites of the same existing lines still conflict, and a path without the
     // attribute merges exactly as before.
     fs::remove_file(home.join("projects/app/layr.toml")).unwrap();

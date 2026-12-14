@@ -35,7 +35,8 @@ pub use store::{
     adapter_is_mtime_based, cache_native_dir, diff_commit_changed_paths, ensure_unpacked_tree,
     prepare_fuse_warm_caches, relocate_warm_native_dir, restore_selected, sync_workspace_source_mtimes,
     sync_workspace_source_mtimes_from_git, CacheEntryRecord, CacheManager, CacheStats, CleanReport,
-    EvictReport, FuseWarmCaches, MaterializeReport, PlatformKey, SourceMtimeSyncReport,
+    EvictReport, EvictedEntry, FuseWarmCaches, MaterializeReport, PlatformKey, SaveEviction, SourceMtimeSyncReport,
+    lock_unpacked_shared, UnpackedLock, EVICT_PROTECT_RECENT_SECS,
 };
 
 #[cfg(test)]
@@ -194,8 +195,8 @@ mod tests {
         let decl = CacheDecl {
             path: "target".to_string(),
             adapter: "cargo".to_string(),
-            history: 3,
-            limit_gb: 10,
+            history: None,
+            limit_gb: None,
         };
 
         // Materialize into agent-1 (inherits warm cache from c1, reflinks from _unpacked, relocates paths)
@@ -1200,8 +1201,8 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let decl = CacheDecl {
             path: "target".to_string(),
             adapter: "cargo".to_string(),
-            history: 3,
-            limit_gb: 10,
+            history: None,
+            limit_gb: None,
         };
 
         let rep = CacheManager::materialize_into_line_with_options(
@@ -2309,6 +2310,74 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let _ = fs::remove_dir_all(&work);
     }
 
+        #[test]
+    fn eviction_after_save_is_opt_in_and_skips_trees_in_use() {
+        let home = tmp_dir("evict-after-save");
+        let repo = Repo::init(&home, "evict").unwrap();
+        let src = home.join("build_out");
+        let platform = PlatformKey::current("rustc-evict-test");
+        let now = layr_core::now_unix();
+        let mut recs = Vec::new();
+        // Entry 0 and 1 are old, entry 2 was used 5 minutes ago, entry 3 is the save.
+        for (i, used) in [now - 7200, now - 3600, now - 300, now].into_iter().enumerate() {
+            write_file_all(&src.join("artifact.bin"), &vec![b'A' + i as u8; 1000]);
+            let commit = format!("{:040x}", i + 1);
+            let rec = CacheManager::save_cache(&repo, &commit, "target", &src, "none", &platform).unwrap();
+            repo.db.write(|tx| {
+                tx.execute("UPDATE cache_entries SET created_at = ?1, last_used_at = ?1 WHERE commit_oid = ?2", params![used, commit])?;
+                Ok(())
+            }).unwrap();
+            recs.push(rec);
+        }
+        // Another cache name is never touched.
+        CacheManager::save_cache(&repo, &format!("{:040x}", 9), "other", &src, "none", &platform).unwrap();
+        let saved = &recs[3];
+        let count = |name: &str| repo.db.read(|c| Ok(c.query_row(
+            "SELECT COUNT(*) FROM cache_entries WHERE cache_name = ?1", params![name], |r| r.get::<_, i64>(0))?)).unwrap();
+
+        // Unset limits: nothing happens.
+        let none = CacheManager::evict_after_save(&repo, saved, None, None).unwrap();
+        assert!(none.evicted.is_empty());
+        assert_eq!(count("target"), 4);
+
+        // Entry 1's tree is unpacked and a restore holds it.
+        let tree1 = recs[1].tree_id.to_hex();
+        ensure_unpacked_tree(&repo, &recs[1].tree_id).unwrap();
+        let lease = lock_unpacked_shared(&repo, &tree1).unwrap();
+
+        // history = 1 keeps the save and the entry used 5 minutes ago.
+        let ev = CacheManager::evict_after_save(&repo, saved, Some(1), None).unwrap();
+        let mut gone: Vec<_> = ev.evicted.iter().map(|e| (e.commit_oid.clone(), e.reason)).collect();
+        gone.sort();
+        assert_eq!(gone, [(format!("{:040x}", 1), "history"), (format!("{:040x}", 2), "history")]);
+        assert_eq!(ev.in_use_skipped, [format!("_unpacked/{tree1}")]);
+        assert!(repo.project_dir.join("caches/_unpacked").join(&tree1).is_dir());
+        assert_eq!(count("target"), 2);
+        assert_eq!(count("other"), 1);
+
+        // `cache gc` also skips a tree in use, and removes it once the restore ends.
+        let gc = CacheManager::evict_lru(&repo, 10, u64::MAX).unwrap();
+        assert_eq!(gc.in_use_skipped, [format!("_unpacked/{tree1}")]);
+        drop(lease);
+        let gc = CacheManager::evict_lru(&repo, 10, u64::MAX).unwrap();
+        assert!(gc.in_use_skipped.is_empty());
+        assert!(!repo.project_dir.join("caches/_unpacked").join(&tree1).exists());
+
+        // limit_gb = 0 still keeps the save and the recently used entry.
+        let ev = CacheManager::evict_after_save(&repo, saved, None, Some(0)).unwrap();
+        assert!(ev.evicted.is_empty(), "{ev:?}");
+        repo.db.write(|tx| {
+            tx.execute("UPDATE cache_entries SET last_used_at = ?1 WHERE commit_oid = ?2", params![now - 3600, recs[2].commit_oid])?;
+            Ok(())
+        }).unwrap();
+        let ev = CacheManager::evict_after_save(&repo, saved, None, Some(0)).unwrap();
+        assert_eq!(ev.evicted.len(), 1);
+        assert_eq!(ev.evicted[0].reason, "limit_gb");
+        assert_eq!(ev.freed_bytes, recs[2].bytes);
+        assert_eq!(count("target"), 1);
+        let _ = fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn line_delete_and_gc_clean_orphaned_cache_dirs() {
         let home = tmp_dir("orphan-cache-gc");
@@ -2367,9 +2436,13 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         // staging dirs survive (staging dirs have no shared GC lease).
         let rep =
             CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
-        assert_eq!(rep.removed_dirs, 2);
+        assert_eq!(rep.removed_dirs, 1);
         assert!(rep.freed_bytes > 0);
         assert!(!repo.project_dir.join("caches/stale-closed").exists());
+        // Run state is removed only by the run-state sweep, which also checks the run lock.
+        assert!(repo.project_dir.join("caches/run-crashed").is_dir());
+        let runs = repo.sweep_orphan_run_state(std::time::Duration::ZERO, false).unwrap();
+        assert_eq!(runs.removed.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["caches/run-crashed"]);
         assert!(!repo.project_dir.join("caches/run-crashed").exists());
         assert!(repo.project_dir.join("caches/_unpacked/.tmp-abandoned/file.o").is_file());
         assert!(repo.project_dir.join("caches/keep-me/target/live.o").is_file());
@@ -2644,7 +2717,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
     }
 
     fn decl(path: &str, adapter: &str) -> CacheDecl {
-        CacheDecl { path: path.to_string(), adapter: adapter.to_string(), history: 3, limit_gb: 10 }
+        CacheDecl { path: path.to_string(), adapter: adapter.to_string(), history: None, limit_gb: None }
     }
 
     fn no_tmp_leftovers(dir: &Path) -> bool {

@@ -453,8 +453,10 @@ impl Repo {
         let local_path = self.project_dir.join("layr.toml");
         if local_path.is_file() {
             let raw = fs::read_to_string(&local_path)?;
-            let raw_tbl: toml::Table = toml::from_str(&raw)?;
-            let local: RepoConfig = toml::from_str(&raw)?;
+            let mut raw_tbl: toml::Table = toml::from_str(&raw)?;
+            let limits = crate::config::take_cache_limits(&mut raw_tbl)
+                .with_context(|| format!("parse {}", local_path.display()))?;
+            let local: RepoConfig = toml::Value::Table(raw_tbl.clone()).try_into()?;
             for (k, mut v) in local.layers {
                 let lt = raw_tbl.get("layers").and_then(|x| x.get(&k)).and_then(|x| x.as_table());
                 let has_paths = lt.is_some_and(|m| m.contains_key("paths"));
@@ -491,6 +493,13 @@ impl Repo {
             }
             cfg.protect.extend(local.protect);
             cfg.caches.extend(local.caches);
+            // Limits for a cache this line does not declare have nothing to limit.
+            for (name, limits) in limits {
+                if let Some(decl) = cfg.caches.get_mut(&name) {
+                    if limits.history.is_some() { decl.history = limits.history; }
+                    if limits.limit_gb.is_some() { decl.limit_gb = limits.limit_gb; }
+                }
+            }
             if local.rebase.stop_on_conflicts.is_some() { cfg.rebase.stop_on_conflicts = local.rebase.stop_on_conflicts; }
         }
         Ok(())
@@ -535,13 +544,15 @@ impl Repo {
     /// Load ONLY `<project_dir>/layr.toml` (never committed `main/layr.toml`), so local config
     /// writers never promote committed remotes/checks into trusted project-local config.
     pub fn load_project_local_config(&self) -> Result<RepoConfig> {
-        if self.project_dir.join("layr.toml").is_file() { RepoConfig::load(&self.project_dir) } else { Ok(RepoConfig::default()) }
+        let path = self.project_dir.join("layr.toml");
+        if !path.is_file() { return Ok(RepoConfig::default()); }
+        RepoConfig::parse_project_local(&fs::read_to_string(&path)?).with_context(|| format!("parse {}", path.display()))
     }
 
     pub fn save_repo_config(&self, cfg: &RepoConfig) -> Result<()> {
         fs::create_dir_all(&self.project_dir)?;
         let dst = self.project_dir.join("layr.toml");
-        let mut rendered_tbl: toml::Table = toml::from_str(&toml::to_string_pretty(cfg)?)?;
+        let mut rendered_tbl: toml::Table = cfg.to_table()?;
         // Preserve explicit empty `inputs = []` overrides in existing local `[checks.<k>]`
         // tables across unrelated `load_project_local_config -> save_repo_config` round-trips.
         if let Ok(prev_raw) = fs::read_to_string(&dst)
@@ -2123,7 +2134,7 @@ impl Repo {
         }
         let Some(canon_caches) = self.validated_caches_root() else { return Ok(referenced); };
         let raw_caches = self.project_dir.join("caches");
-        let project_cfg_res = RepoConfig::load(&self.project_dir);
+        let project_cfg_res = self.load_project_local_config();
         let malformed_project_cfg = project_cfg_res.is_err();
         let project_cfg = project_cfg_res.unwrap_or_default();
         for ws in workspaces {

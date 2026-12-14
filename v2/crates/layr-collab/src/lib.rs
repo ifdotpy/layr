@@ -655,6 +655,9 @@ pub struct QueueDrainOutcome {
     pub result_oid: Option<String>,
     pub warm_caches_attached: usize,
     pub reason: String,
+    /// Files the queue rebase resolved with `merge=union`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub union_merged: Vec<layr_core::UnionMerge>,
 }
 
 /// Atomically advance `target_ref` together with freshly built warm `Cache` entries

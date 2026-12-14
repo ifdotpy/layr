@@ -1385,7 +1385,7 @@ pub fn cmd_merge(
 }
 
 /// One line per file that `merge=union` merged, so no file changes without a report.
-fn print_union_merged(list: &[layr_core::UnionMerge]) {
+pub(crate) fn print_union_merged(list: &[layr_core::UnionMerge]) {
     for u in list {
         println!("union-merged: {} ({} region{})", u.path, u.regions, if u.regions == 1 { "" } else { "s" });
     }
@@ -2518,7 +2518,11 @@ pub fn cmd_config_list(ctx: &CliCtx) -> Result<()> {
     if ctx.json { return ctx.emit_json(&cfg); }
     for (name, c) in &cfg.checks { println!("check.{name}={}", c.command); }
     for (branch, p) in &cfg.protect { println!("protect.{branch}=checks:{:?},require_approval:{}", p.checks, p.require_approval); }
-    for (name, cache) in &cfg.caches { println!("cache.{name}=path:{},adapter:{},history:{},limit_gb:{}", cache.path, cache.adapter, cache.history, cache.limit_gb); }
+    for (name, cache) in &cfg.caches { 
+        let or_unset = |v: Option<String>| v.unwrap_or_else(|| "unset".into());
+        println!("cache.{name}=path:{},adapter:{},history:{},limit_gb:{}", cache.path, cache.adapter,
+            or_unset(cache.history.map(|h| h.to_string())), or_unset(cache.limit_gb.map(|g| g.to_string())));
+    }
     if let Some(url) = &cfg.git.origin { println!("{GIT_ORIGIN_KEY}={url}"); }
     Ok(())
 }
