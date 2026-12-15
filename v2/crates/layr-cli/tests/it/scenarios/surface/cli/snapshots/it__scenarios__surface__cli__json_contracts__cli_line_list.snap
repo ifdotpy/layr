@@ -1,0 +1,38 @@
+---
+source: crates/layr-cli/tests/it/scenarios/surface/cli/json_contracts.rs
+expression: list_val
+---
+[
+  {
+    "active_epoch": 0,
+    "attached_ref": "refs/heads/main",
+    "change_id": "[change_id]",
+    "created_at": "[ts]",
+    "dirty_paths": [],
+    "is_attached": false,
+    "layer_heads": {
+      "main": "[oid]"
+    },
+    "mount_kind": "native",
+    "name": "main",
+    "path": "[path]",
+    "storage_id": "[storage_id]",
+    "unlanded_paths": []
+  },
+  {
+    "active_epoch": 0,
+    "attached_ref": "refs/heads/topic",
+    "change_id": "[change_id]",
+    "created_at": "[ts]",
+    "dirty_paths": [],
+    "is_attached": false,
+    "layer_heads": {
+      "main": "[oid]"
+    },
+    "mount_kind": "native",
+    "name": "topic",
+    "path": "[path]",
+    "storage_id": "[storage_id]",
+    "unlanded_paths": []
+  }
+]

@@ -146,6 +146,7 @@
       "format_versions": [],
       "formats": [
         "future-unknown",
+        "npm-10",
         "pnpm-12"
       ],
       "id": "node",

@@ -14,9 +14,15 @@
 | Module | Test | Description |
 |---|---|---|
 | `amend_guard` | `amend_refuses_to_rewrite_held_history` | #496: `--amend` (also as `layr commit --amend`) refuses with exit 2 when the head is |
+| `cost_contracts` | `clean_merge_scales_as_o_changed_not_o_tree` | Clean 3-way `merge` scales in O(changed) objects and transactions, independent of tree size |
 | `cost_contracts` | `clean_status_reads_zero_file_contents_after_stat_cache_warm` | Clean `status` on a warmed workspace reads zero file contents and writes zero objects or txns. |
+| `cost_contracts` | `diff_working_and_rev_scale_as_o_changed_not_o_tree` | Clean `diff`, 1-file dirty `diff`, and revision `diff @^..@` scale as O(dirty/changed), not O(tree). |
+| `cost_contracts` | `dirty_status_scales_as_o_dirty_not_o_tree` | Dirty `status` with 1 modified file hashes O(1) files as tree size doubles (100 -> 200). |
+| `cost_contracts` | `fork_and_close_scale_as_o_1_db_work_with_zero_hashing` | `fork` and `close` do zero content hashing on a warmed workspace, O(1) SQL write transactions, |
 | `cost_contracts` | `measure_places_cost_out_before_double_dash_and_rejects_non_layr_cmd` | `--cost-out` is injected before subcommands and `--` so child arguments never swallow it, |
+| `cost_contracts` | `noop_snap_and_amend_obey_cost_contracts_and_golden` | Clean no-op `snap` writes zero objects/txns, and `snap --amend` after 1 edit hashes O(1) files. |
 | `cost_contracts` | `single_file_snap_scales_as_o_dirty_not_o_tree` | Single-file `snap` hashes O(1) files and runs O(1) write transactions as tree size doubles (100 -> 200). |
+| `lifecycle` | `native_line_fork_and_close_enforce_dirty_guard_and_cleanup` | `fork` and legacy `line fork` inherit exact head & content; `close` and legacy `line delete` |
 | `path_snap` | `e2e_p2_path_snap_private_layer_rebase_and_readonly_gate_inspect` | e2e p2 path snap private layer rebase and readonly gate inspect |
 <!-- tests:end -->
 

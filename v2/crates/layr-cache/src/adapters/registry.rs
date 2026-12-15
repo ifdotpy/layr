@@ -816,23 +816,34 @@ mod tests {
                 fs::create_dir_all(&work).unwrap();
                 layr_objects::reflink_dir_no_replace(&src, &cache).unwrap();
 
+                const NPM_CORPUS_LOCKFILE: &str = "{\"name\":\"root\",\"lockfileVersion\":3,\"requires\":true,\"packages\":{\"\":{\"name\":\"root\",\"version\":\"1.0.0\"},\"node_modules/demo\":{\"version\":\"1.0.0\"}}}\n";
                 // Seed realistic workspace inputs per adapter so corpus tests exercise real code paths
                 if a.id == "node" {
-                    fs::write(work.join("pnpm-lock.yaml"), NODE_CORPUS_LOCKFILE).unwrap();
                     fs::create_dir_all(work.join("packages/app")).unwrap();
                     fs::write(work.join("packages/app/package.json"), r#"{"name":"app"}"#).unwrap();
-                    #[cfg(unix)]
-                    if case != "future-unknown" {
-                        std::os::unix::fs::symlink(
-                            ".pnpm/demo@1.0.0/node_modules/demo",
-                            cache.join("demo"),
-                        )
-                        .unwrap();
-                        std::os::unix::fs::symlink(
-                            "/old/root/packages/app",
-                            cache.join("app"),
-                        )
-                        .unwrap();
+                    if case == "npm-10" {
+                        fs::write(work.join("package-lock.json"), NPM_CORPUS_LOCKFILE).unwrap();
+                        #[cfg(unix)]
+                        {
+                            fs::create_dir_all(cache.join(".bin")).unwrap();
+                            std::os::unix::fs::symlink("../demo/index.js", cache.join(".bin/demo")).unwrap();
+                            std::os::unix::fs::symlink("/old/root/packages/app", cache.join("app")).unwrap();
+                        }
+                    } else {
+                        fs::write(work.join("pnpm-lock.yaml"), NODE_CORPUS_LOCKFILE).unwrap();
+                        #[cfg(unix)]
+                        if case != "future-unknown" {
+                            std::os::unix::fs::symlink(
+                                ".pnpm/demo@1.0.0/node_modules/demo",
+                                cache.join("demo"),
+                            )
+                            .unwrap();
+                            std::os::unix::fs::symlink(
+                                "/old/root/packages/app",
+                                cache.join("app"),
+                            )
+                            .unwrap();
+                        }
                     }
                 }
 
@@ -909,7 +920,16 @@ mod tests {
                             .unwrap()
                             .trim()
                             .to_string();
-                        assert_eq!(recorded_lock, expected_lock, "pnpm-12 .layr-lockfile.blake3 mismatch");
+                        assert_eq!(recorded_lock, expected_lock, "{case} .layr-lockfile.blake3 mismatch");
+                        if case == "npm-10" {
+                            // Verify corpus hidden `.package-lock.json` is valid JSON matching the installed demo package.
+                            let hidden: serde_json::Value = serde_json::from_str(
+                                &fs::read_to_string(cache.join(".package-lock.json")).unwrap(),
+                            )
+                            .expect("npm-10 .package-lock.json must be valid JSON");
+                            assert_eq!(hidden["lockfileVersion"], 3);
+                            assert_eq!(hidden["packages"]["node_modules/demo"]["version"], "1.0.0");
+                        }
                         let rep = adapter_impl.relocate(&ctx).unwrap_or_else(|e| {
                             panic!("node failed on valid fixture formats/{case}/: {e:#}")
                         });
@@ -920,6 +940,22 @@ mod tests {
                             let rewritten_target = fs::read_link(cache.join("app")).unwrap();
                             assert_eq!(rewritten_target, work.join("packages/app"));
                         }
+                        // Negative lockfile-staleness test: mutating the workspace lockfile must fail closed.
+                        let lock_file = if case == "npm-10" {
+                            work.join("package-lock.json")
+                        } else {
+                            work.join("pnpm-lock.yaml")
+                        };
+                        let mut mutated = fs::read_to_string(&lock_file).unwrap();
+                        mutated.push_str("\n");
+                        fs::write(&lock_file, mutated).unwrap();
+                        let stale_err = adapter_impl.relocate(&ctx).expect_err(&format!(
+                            "node formats/{case}/ MUST reject stale lockfile after workspace mutation"
+                        ));
+                        assert!(
+                            format!("{stale_err:#}").contains("lockfile stale"),
+                            "expected lockfile stale error for {case}, got: {stale_err:#}"
+                        );
                     }
                     ("ninja", _) => {
                         let deps_path = cache.join("Default/.ninja_deps");

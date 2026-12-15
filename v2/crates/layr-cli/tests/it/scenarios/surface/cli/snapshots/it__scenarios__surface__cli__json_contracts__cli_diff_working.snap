@@ -1,0 +1,13 @@
+---
+source: crates/layr-cli/tests/it/scenarios/surface/cli/json_contracts.rs
+expression: diff_work
+---
+{
+  "diff": "--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n line1\n-line2\n+line2-topic\n",
+  "files": 1,
+  "layer": null,
+  "paths": [],
+  "rev1": null,
+  "rev2": null,
+  "truncated": false
+}

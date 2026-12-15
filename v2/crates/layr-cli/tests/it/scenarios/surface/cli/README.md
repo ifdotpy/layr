@@ -13,6 +13,8 @@
 |---|---|---|
 | `closed_stdout` | `closed_stdout_is_normal_for_text_and_json` | closed stdout is normal for text and json |
 | `cutover_regressions` | `cli_regression_attar_164_cutover_defects` | cli regression attar 164 cutover defects |
+| `json_contracts` | `canonical_dirty_private_and_overlap_status_json_match_insta_contracts` | Dirty `status --json` (added, modified, deleted, ignored, private layer) and `status <path> --json` |
+| `json_contracts` | `canonical_fork_snap_diff_merge_and_close_json_match_insta_contracts` | `fork --json`, `line list --json`, `snap --json`, `diff --json`, `merge --json`, and `close --json` |
 | `json_contracts` | `canonical_status_and_log_json_match_insta_contracts` | Canonical `layr status --json` and `layr log --json` shapes remain backward-compatible. |
 | `testkit_contracts` | `clean_status_strict_json_contract::apfs` | clean status strict json contract apfs |
 | `testkit_contracts` | `clean_status_strict_json_contract::btrfs` | clean status strict json contract btrfs |

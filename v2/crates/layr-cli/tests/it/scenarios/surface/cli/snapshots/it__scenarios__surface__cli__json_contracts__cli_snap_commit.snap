@@ -1,0 +1,18 @@
+---
+source: crates/layr-cli/tests/it/scenarios/surface/cli/json_contracts.rs
+expression: snap_val
+---
+[
+  {
+    "author": "[author]",
+    "change_id": "[change_id]",
+    "has_conflicts": false,
+    "layer": "main",
+    "message": "base",
+    "oid": "[oid]",
+    "on_base": null,
+    "parents": [],
+    "timestamp": "[ts]",
+    "tree_id": "[tree_id]"
+  }
+]

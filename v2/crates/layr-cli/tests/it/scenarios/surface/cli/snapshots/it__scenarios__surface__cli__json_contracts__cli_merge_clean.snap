@@ -1,0 +1,10 @@
+---
+source: crates/layr-cli/tests/it/scenarios/surface/cli/json_contracts.rs
+expression: merge_val
+---
+{
+  "base_oid": "[oid]",
+  "commit_oid": "[oid]",
+  "conflicted_paths": [],
+  "has_conflicts": false
+}

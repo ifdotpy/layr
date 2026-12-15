@@ -595,9 +595,11 @@ fn close_from_inside_cwd_recovers_offline_and_retires_cache_fast() -> anyhow::Re
         fs::write(topic.join("scratch.ign"), "ignored\n")?;
         run(&topic, &["snap", "-m", "topic edit"]);
         let mut holder = Command::new("sleep").arg("30").current_dir(&topic).spawn()?;
-        let t0 = std::time::Instant::now();
         run(&topic, &["land", "--close"]);
-        assert!(t0.elapsed() < std::time::Duration::from_secs(10), "land --close took {:?}", t0.elapsed());
+        assert!(
+            holder.try_wait()?.is_none(),
+            "land --close must return without blocking on CWD holder"
+        );
         assert!(repo.get_line("topic")?.is_none());
         let _ = holder.kill();
         let _ = holder.wait();

@@ -12,6 +12,7 @@
 <!-- tests:begin -->
 | Module | Test | Description |
 |---|---|---|
+| `direct_merge_conflicts` | `direct_merge_materializes_conflicts_resolves_and_preserves_layer_isolation` | Direct `layr merge <line>` on divergent edits materializes diff3 conflict markers with both |
 | `rebase_conflicts` | `attached_line_out_of_step_with_its_ref_rebases_back` | #496: the `main` line and `refs/heads/main` hold sibling commits with the same change |
 | `rebase_conflicts` | `no_stop_on_conflicts_overrides_the_project_setting` | no stop on conflicts overrides the project setting |
 | `rebase_conflicts` | `rebase_drops_a_change_that_the_target_edited_again` | The target holds the line's change and a later edit of the same lines. The rebase drops |

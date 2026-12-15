@@ -1,0 +1,45 @@
+---
+source: crates/layr-cli/tests/it/scenarios/surface/cli/json_contracts.rs
+expression: dirty_val
+---
+{
+  "changes_by_layer": {
+    "main": [
+      {
+        "kind": "Added",
+        "layer": "main",
+        "path": "added.txt"
+      },
+      {
+        "kind": "Deleted",
+        "layer": "main",
+        "path": "drop.txt"
+      },
+      {
+        "kind": "Modified",
+        "layer": "main",
+        "path": "keep.txt"
+      }
+    ],
+    "private": [
+      {
+        "kind": "Added",
+        "layer": "private",
+        "path": ".secret/api.env"
+      }
+    ]
+  },
+  "layer_heads": {
+    "main": "[oid]"
+  },
+  "line": "main",
+  "next": [
+    "layr snap --layer main \"<message>\"",
+    "layr snap --layer private \"<message>\""
+  ],
+  "overlaps": {
+    "keep.txt": [
+      "peer"
+    ]
+  }
+}

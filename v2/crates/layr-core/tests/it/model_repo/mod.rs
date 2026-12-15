@@ -5,13 +5,66 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use layr_core::{CommitOptions, Repo};
+use layr_core::{CommitOptions, FileChangeKind, Repo};
 use layr_objects::{GitObjKind, git_hash};
 use proptest::prelude::*;
 
 use crate::{CleanupDir, isolated_git_cmd};
 
 type Files = BTreeMap<String, Vec<u8>>;
+
+fn expected_layer_status(working: &Files, committed: &Files) -> BTreeMap<String, FileChangeKind> {
+    let mut out = BTreeMap::new();
+    for k in working.keys().chain(committed.keys()) {
+        match (committed.get(k), working.get(k)) {
+            (None, Some(_)) => {
+                out.insert(k.clone(), FileChangeKind::Added);
+            }
+            (Some(_), None) => {
+                out.insert(k.clone(), FileChangeKind::Deleted);
+            }
+            (Some(a), Some(b)) if a != b => {
+                out.insert(k.clone(), FileChangeKind::Modified);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn assert_status_matches_oracle(
+    repo: &Repo,
+    main_working: &Files,
+    main_committed: &Files,
+    priv_working: &Files,
+    priv_committed: &Files,
+    label: &str,
+) -> Result<(), TestCaseError> {
+    let st = repo.status("main").unwrap();
+    let got_main: BTreeMap<String, FileChangeKind> = st
+        .changes_by_layer
+        .get("main")
+        .map(|v| v.iter().map(|c| (c.path.clone(), c.kind.clone())).collect())
+        .unwrap_or_default();
+    let got_priv: BTreeMap<String, FileChangeKind> = st
+        .changes_by_layer
+        .get("secrets")
+        .map(|v| v.iter().map(|c| (c.path.clone(), c.kind.clone())).collect())
+        .unwrap_or_default();
+    prop_assert_eq!(
+        got_main,
+        expected_layer_status(main_working, main_committed),
+        "{} main status (paths + kinds) mismatch",
+        label
+    );
+    prop_assert_eq!(
+        got_priv,
+        expected_layer_status(priv_working, priv_committed),
+        "{} secrets status (paths + kinds) mismatch",
+        label
+    );
+    Ok(())
+}
 
 #[derive(Clone)]
 struct CommittedState {
@@ -166,6 +219,8 @@ proptest! {
         }];
         let mut undo_executed = 0usize;
 
+        assert_status_matches_oracle(&repo, &main_working, &main_committed, &priv_working, &priv_committed, "initial")?;
+
         for (step, op) in ops.into_iter().enumerate() {
             match op {
                 RepoOp::WriteMain { file, payload } => {
@@ -260,6 +315,14 @@ proptest! {
                     }
                 }
             }
+            assert_status_matches_oracle(
+                &repo,
+                &main_working,
+                &main_committed,
+                &priv_working,
+                &priv_committed,
+                &format!("after step {step}"),
+            )?;
         }
 
         // Guarantee EVERY proptest case executes at least one real `Repo::undo()` with full
@@ -301,6 +364,18 @@ proptest! {
             repo.undo().expect("guaranteed undo of sentinel commit must succeed");
             undo_executed += 1;
             assert_restored_state(&repo, &main_dir, &expected, "guaranteed undo");
+            main_committed = expected.main;
+            priv_committed = expected.priv_;
+            main_working = main_committed.clone();
+            priv_working = priv_committed.clone();
+            assert_status_matches_oracle(
+                &repo,
+                &main_working,
+                &main_committed,
+                &priv_working,
+                &priv_committed,
+                "after guaranteed undo",
+            )?;
         }
         prop_assert!(undo_executed >= 1);
 

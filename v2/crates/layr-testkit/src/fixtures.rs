@@ -18,23 +18,30 @@ fn write_rel(root: &Path, rel: &str, content: &str) -> Result<()> {
     Ok(())
 }
 
-/// Seed a synthetic Rust-like tree with `count` files across 10 `pkg_00..pkg_09` packages
-/// into an existing directory `dst` (used by O(dirty) vs O(tree) cost/scaling contracts).
+/// Seed a synthetic Rust-like tree with `count` files across `ceil(count / 10)` packages
+/// (`pkg_00..`, 10 files per directory) so doubling `count` doubles both files AND Git tree
+/// objects (used by O(dirty) vs O(tree) cost/scaling contracts).
 pub fn seed_synthetic_rs_tree(dst: &Path, count: usize) -> Result<Template> {
     Template::ensure_and_clone_into_existing(
         "synthetic-rs-tree",
-        1,
+        2,
         &count.to_string(),
         dst,
         move |dir| {
-            for d in 0..10 {
-                for f in 0..(count / 10) {
+            let per_dir = 10usize;
+            let mut remaining = count;
+            let mut d = 0usize;
+            while remaining > 0 {
+                let take = remaining.min(per_dir);
+                for f in 0..take {
                     write_rel(
                         dir,
                         &format!("pkg_{d:02}/f_{f:03}.rs"),
                         &format!("pub const V_{d}_{f}: usize = {f};\n"),
                     )?;
                 }
+                remaining -= take;
+                d += 1;
             }
             Ok(())
         },

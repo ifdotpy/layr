@@ -1,0 +1,8 @@
+---
+source: crates/layr-cli/tests/it/scenarios/surface/cli/json_contracts.rs
+expression: close_val
+---
+{
+  "closed": "topic",
+  "force": false
+}

@@ -1,0 +1,14 @@
+---
+source: crates/layr-cli/tests/it/scenarios/surface/cli/json_contracts.rs
+expression: who_val
+---
+{
+  "active_line": "main",
+  "matches": [
+    {
+      "line": "peer",
+      "source": "working_tree"
+    }
+  ],
+  "path": "keep.txt"
+}
