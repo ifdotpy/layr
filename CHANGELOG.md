@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.13.3](https://github.com/ifdotpy/layr/compare/v2.13.2...v2.13.3) (2026-12-15)
+
+
+### Bug Fixes
+
+* **cache:** Keep an exact cache fresh when an ancestor cache has folders ([#506](https://github.com/ifdotpy/layr/issues/506)) ([8e0c269](https://github.com/ifdotpy/layr/commit/8e0c269535fe7da52b0cb5301baa5c165b96accc))
+
 ## [2.13.2](https://github.com/ifdotpy/layr/compare/v2.13.1...v2.13.2) (2026-12-15)
 
 
