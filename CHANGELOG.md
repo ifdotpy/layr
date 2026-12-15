@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.13.0](https://github.com/ifdotpy/layr/compare/v2.12.0...v2.13.0) (2026-12-15)
+
+
+### Features
+
+* Guard branch refs against received pushes and refuse amends of held commits ([#498](https://github.com/ifdotpy/layr/issues/498)) ([1811428](https://github.com/ifdotpy/layr/commit/181142850e717dd02455f16259e529f34ea51907))
+
 ## [2.12.0](https://github.com/ifdotpy/layr/compare/v2.11.3...v2.12.0) (2026-12-15)
 
 
