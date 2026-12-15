@@ -182,16 +182,21 @@ lets Layr hash the dependency. For C/C++, `-W` warning flags are supported, but
 as written. For `--warning-suppression-mappings=` and `-fsanitize-ignorelist=`,
 the key holds the file contents. `-mllvm` is supported only with LLVM options
 that Layr knows. Objective-C sources (`.m`, `.mm`) are cached with `-fobjc-arc`,
-`-fno-objc-arc`, `-fobjc-weak`, `-fblocks` and `-x objective-c` (also written
-`-xobjective-c`). `-Xclang` is not supported: it can load front-end plugins or
-write other files. The passthrough reason names its argument. A compiler
+`-fno-objc-arc`, `-fobjc-arc-exceptions`, `-fno-objc-arc-exceptions`,
+`-fobjc-weak`, `-fblocks` and `-x objective-c` (also written
+`-xobjective-c`). `-Xclang` is supported only with `-sys-header-deps` (GN
+`system_headers_in_deps`). With it, the stored depfile also lists system
+headers, and an edit of a system header misses as always. Other `-Xclang`
+arguments are not supported: they can load front-end plugins or write other
+files. The passthrough reason names the argument. A compiler
 invocation can bypass the object cache while the build directory stays warm.
 
 `layr sys stats` shows the number of uncached commands and the most frequent
 reasons, for example `unsupported flag -fexample`. The counts are also in
 `action_cache_stats.json` and in `layr sys stats --json`. Set `LAYR_CC_EXPLAIN=1`
 to make `layr-cc` print `layr-cc: passthrough: <reason>` on stderr for each
-uncached command.
+uncached command. `layr-cc --version` prints the Layr version, and
+`layr-cc --help` prints the usage.
 
 ## Cache limits and cleanup
 

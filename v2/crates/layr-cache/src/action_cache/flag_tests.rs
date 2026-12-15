@@ -20,8 +20,10 @@ const CHROMIUM_FLAGS: &[&str] = &[
     "-isystem../../third_party/libc++/src/include", "-fvisibility-inlines-hidden",
     "-fmodule-name=//third_party/blink/renderer/core:core_hot_Private",
     "-Wall", "-Wno-unused-variable", "-Wexit-time-destructors", "-Wno-#warnings", "-Werror=return-type",
-    "-I../..", "-DNDEBUG",
+    "-Xclang", "-sys-header-deps", "-I../..", "-DNDEBUG",
 ];
+// Flags whose value is the next argument.
+const PAIRS: &[&str] = &["-mllvm", "-Xclang"];
 const SUPPRESSIONS: &str = "../../build/config/warning_suppression.txt";
 
 struct Checkout {
@@ -86,7 +88,7 @@ fn command(compiler: &str, flags: &[&str]) -> Vec<String> {
 fn without(flags: &[&str], index: usize) -> Vec<String> {
     let mut args = command("clang++", flags);
     let at = 4 + index;
-    let pair = flags[index] == "-mllvm";
+    let pair = PAIRS.contains(&flags[index]);
     args.drain(at..at + if pair { 2 } else { 1 });
     args
 }
@@ -138,7 +140,7 @@ fn chromium_flags_are_accepted_and_keyed_verbatim() {
     let checkout = Checkout::new("parse");
     let args = command("clang++", CHROMIUM_FLAGS);
     let parsed = checkout.parse(&args).unwrap();
-    // -mllvm values are flag arguments, never inputs.
+    // -mllvm and -Xclang values are flag arguments, never inputs.
     assert_eq!(parsed.input_file, Path::new("../../src/a.cc"));
     let digest = blake3::hash(&fs::read(checkout.out("A").join(SUPPRESSIONS)).unwrap()).to_hex();
     let mut expected: Vec<String> = CHROMIUM_FLAGS.iter().map(|f| f.to_string()).collect();
@@ -156,7 +158,7 @@ fn chromium_flags_are_accepted_and_keyed_verbatim() {
     let key = |args: &[String]| compute_direct_key(version, &checkout.parse(args).unwrap(), &source, &ctx);
     let full = key(&args);
     for (index, flag) in CHROMIUM_FLAGS.iter().enumerate() {
-        if CHROMIUM_FLAGS.get(index.wrapping_sub(1)) == Some(&"-mllvm") {
+        if CHROMIUM_FLAGS.get(index.wrapping_sub(1)).is_some_and(|prev| PAIRS.contains(prev)) {
             continue;
         }
         assert_ne!(key(&without(CHROMIUM_FLAGS, index)), full, "{flag} is not in the key");
@@ -192,6 +194,7 @@ fn unknown_and_unsafe_flags_pass_through_with_the_first_flag() {
         (&["-mllvm", "-info-output-file=stats.txt"], "unsupported flag -mllvm -info-output-file=stats.txt"),
         (&["-ivfsoverlay", "overlay.yaml"], "unsupported flag -ivfsoverlay"),
         (&["-Xclang", "-add-plugin"], "unsupported flag -Xclang -add-plugin"),
+        (&["-Xclang", "-sys-header-deps=1"], "unsupported flag -Xclang -sys-header-deps=1"),
         (&["-xassembler-with-cpp"], "unsupported flag -xassembler-with-cpp"),
         (&["-x", "assembler"], "unsupported flag -x assembler"),
         (&["-Wp,-MD,extra.d"], "unsupported flag -Wp,-MD,extra.d"),
@@ -339,7 +342,51 @@ fn sysroot_and_isystem_header_edits_miss() {
     assert_eq!(checkout.build(&a, &args), Ok("hit"));
 }
 
-const OBJC_FLAGS: &[&str] = &["-fobjc-arc", "-fobjc-weak", "-fblocks", "-xobjective-c"];
+// GN system_headers_in_deps: the depfile also lists system headers. A hit must
+// replay that depfile, and the flag must not share entries with commands without it.
+#[test]
+fn sys_header_deps_depfile_is_cached_and_keyed() {
+    if !system_clang() {
+        return;
+    }
+    let checkout = Checkout::new("sysdeps");
+    let root = &checkout.root;
+    fs::create_dir_all(root.join("sys")).unwrap();
+    fs::write(root.join("sys/sys_value.h"), "#define SYS_VALUE 2\n").unwrap();
+    fs::write(root.join("src/a.c"), "#include <sys_value.h>\n#include \"a.h\"\nint value(void) { return SYS_VALUE + VALUE; }\n").unwrap();
+    let c_command = |flags: &[&str]| {
+        let mut args = command("clang", &[&["-isystem", "../../sys", "-fno-ident", "-ffile-compilation-dir=."], flags].concat());
+        let input = args.iter().position(|a| a == "../../src/a.cc").unwrap();
+        args[input] = "../../src/a.c".into();
+        args
+    };
+    let with = c_command(&["-Xclang", "-sys-header-deps"]);
+    let (a, b) = (checkout.out("A"), checkout.out("B"));
+    let outputs = |dir: &Path| (fs::read(dir.join("obj/a.o")).unwrap(), fs::read_to_string(dir.join("obj/a.o.d")).unwrap());
+
+    assert_eq!(checkout.build(&a, &with), Ok("miss"));
+    assert_eq!(checkout.build(&b, &with), Ok("hit"));
+    let restored = outputs(&b);
+    assert!(restored.1.contains("sys_value.h") && restored.1.contains("a.h"), "{}", restored.1);
+    compile(&b, &with);
+    assert_eq!(restored, outputs(&b));
+    // An edit of the system header misses, then hits again.
+    fs::write(root.join("sys/sys_value.h"), "#define SYS_VALUE 20\n").unwrap();
+    assert_eq!(checkout.build(&a, &with), Ok("miss"));
+    assert_ne!(outputs(&a).0, restored.0);
+    assert_eq!(checkout.build(&b, &with), Ok("hit"));
+
+    // Without the flag -MMD leaves the system header out. That is a separate entry.
+    let without_flag = c_command(&[]);
+    assert_eq!(checkout.build(&b, &without_flag), Ok("miss"));
+    assert!(!outputs(&b).1.contains("sys_value.h"), "{}", outputs(&b).1);
+    assert_eq!(checkout.build(&a, &without_flag), Ok("hit"));
+    assert!(!outputs(&a).1.contains("sys_value.h"), "{}", outputs(&a).1);
+    let stats = ActionCache::stats(&checkout.repo.db).unwrap();
+    assert_eq!((stats.hits, stats.misses, stats.passthroughs), (3, 3, 0));
+}
+
+const OBJC_FLAGS: &[&str] = &["-fobjc-arc", "-fno-objc-arc-exceptions", "-fobjc-weak", "-fblocks", "-xobjective-c"];
 
 fn objc_command(compiler: &str, flags: &[&str]) -> Vec<String> {
     let mut args = command(compiler, flags);

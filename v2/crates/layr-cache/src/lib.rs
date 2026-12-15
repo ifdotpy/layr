@@ -2359,7 +2359,14 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let gc = CacheManager::evict_lru(&repo, 10, u64::MAX).unwrap();
         assert_eq!(gc.in_use_skipped, [format!("_unpacked/{tree1}")]);
         drop(lease);
-        let gc = CacheManager::evict_lru(&repo, 10, u64::MAX).unwrap();
+        // A process that another test thread spawns at this moment holds a copy of the
+        // lock until its exec. That only delays the removal, so retry briefly.
+        let mut gc = CacheManager::evict_lru(&repo, 10, u64::MAX).unwrap();
+        for _ in 0..200 {
+            if gc.in_use_skipped.is_empty() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            gc = CacheManager::evict_lru(&repo, 10, u64::MAX).unwrap();
+        }
         assert!(gc.in_use_skipped.is_empty());
         assert!(!repo.project_dir.join("caches/_unpacked").join(&tree1).exists());
 
