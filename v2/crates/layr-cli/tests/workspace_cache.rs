@@ -809,3 +809,59 @@ fn each_restored_graph_sees_its_own_unchanged_sources() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// #486 follow-up: an inherited cache entry with no output files must not keep changed
+/// sources at the checkout time. The graph saved at the fork commit must stay fresh, and
+/// no unchanged source may be newer than its baseline.
+#[test]
+fn empty_ancestor_cache_does_not_dirty_an_exact_graph() -> anyhow::Result<()> {
+    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipping: ninja unavailable");
+        return Ok(());
+    }
+    let home = std::env::temp_dir().join(format!("empty-ancestor-{}", uuid::Uuid::now_v7()));
+    let repo = layr_core::Repo::init(&home, "demo")?;
+    let main = repo.project_dir.join("lines/main");
+    let run = |cwd: &Path, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_layr")).current_dir(cwd).env("LAYR_HOME", &home)
+            .env("LAYR_ROOT", home.join("root")).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let build = |line: &Path| {
+        let out = Command::new("ninja").arg("-C").arg(line.join("out/two")).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    fs::write(main.join("layr.toml"), "[caches.a]\npath = \"out/one\"\nadapter = \"cargo\"\n[caches.b]\npath = \"out/two\"\nadapter = \"gn\"\n")?;
+    fs::write(main.join("extra"), "base")?;
+    fs::write(main.join("input"), "first")?;
+    run(&main, &["snap", "-m", "first"]);
+    fs::create_dir_all(main.join("out/one"))?;
+    run(&main, &["cache", "save", "a"]);
+
+    fs::write(main.join("input"), "second")?;
+    run(&main, &["snap", "-m", "second"]);
+    let two = main.join("out/two");
+    fs::create_dir_all(&two)?;
+    fs::write(two.join("build.ninja"), "rule copy\n  command = cp $in $out\nbuild result: copy ../../input\nbuild extra: copy ../../extra\n")?;
+    build(&main);
+    let baseline = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+    for e in fs::read_dir(&two)? {
+        let e = e?;
+        if e.file_type()?.is_file() { fs::File::options().write(true).open(e.path())?.set_modified(baseline)?; }
+    }
+    run(&main, &["cache", "save", "b"]);
+
+    let report = run(&main, &["fork", "f", "--mount", "all"]);
+    assert!(report.contains("Cache 'a': ancestor") && report.contains("Cache 'b': exact"), "{report}");
+    let line = repo.project_dir.join("lines/f");
+    for source in ["input", "extra", "layr.toml"] {
+        let time = fs::metadata(line.join(source))?.modified()?;
+        assert!(time < baseline, "{source} is newer than the exact entry's baseline");
+    }
+    let out = build(&line);
+    assert!(out.contains("no work to do"), "{out}");
+    fs::remove_dir_all(&home)?;
+    Ok(())
+}

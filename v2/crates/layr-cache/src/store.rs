@@ -1740,22 +1740,24 @@ fn infer_origin_root(repo: &Repo, src_dir: &Path, real_src: &Path) -> Result<Opt
 
 /// Oldest live output, ignoring cache metadata.
 /// Newest modification time under `dir`, rounded up to whole seconds. Symlinks are not followed.
-fn newest_mtime(dir: &Path) -> Option<i64> {
+/// `Ok(None)` means that the directory holds no outputs. An unreadable entry is an error:
+/// its age is unknown, so the caller must not treat the directory as empty.
+fn newest_mtime(dir: &Path) -> std::io::Result<Option<i64>> {
     let mut acc: Option<i64> = None;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&d) else { continue };
-        for e in entries.flatten() {
+        for e in fs::read_dir(&d)? {
+            let e = e?;
             if e.file_name() == CACHE_META_FILE { continue; }
-            let Ok(meta) = e.path().symlink_metadata() else { continue };
-            if let Some(t) = meta.modified().ok().and_then(|m| m.duration_since(UNIX_EPOCH).ok()) {
+            let meta = e.path().symlink_metadata()?;
+            if let Ok(t) = meta.modified()?.duration_since(UNIX_EPOCH) {
                 let secs = t.as_secs() as i64 + i64::from(t.subsec_nanos() > 0);
                 acc = Some(acc.map_or(secs, |cur| cur.max(secs)));
             }
             if meta.is_dir() { stack.push(e.path()); }
         }
     }
-    acc
+    Ok(acc)
 }
 
 fn oldest_mtime(dir: &Path) -> Option<i64> {
@@ -1888,6 +1890,7 @@ pub struct RestoreBatch {
     /// Paths changed between each restored entry's commit and HEAD.
     diffs: BTreeMap<String, HashSet<String>>,
     /// `(entry commit, baseline, newest output second)` of each restored mtime-based cache.
+    /// `None` when the cache has no outputs.
     restored: Vec<(String, i64, Option<i64>)>,
     /// Timestamps this batch gave to changed paths.
     bumped: BTreeMap<String, SystemTime>,
@@ -1975,7 +1978,9 @@ impl RestoreBatch {
             self.commits.insert(from.clone());
             self.baseline = Some(self.baseline.map_or(ts, |old| old.min(ts)));
             // The baseline can be the oldest output. A changed input must beat the newest one.
-            self.restored.push((from.clone(), ts, newest_mtime(&report.native_dir)));
+            // An unreadable graph counts as newer than every source, so it rebuilds.
+            let newest = newest_mtime(&report.native_dir).unwrap_or(Some(i64::MAX));
+            self.restored.push((from.clone(), ts, newest));
         }
     }
 
@@ -2001,7 +2006,8 @@ impl RestoreBatch {
             let (mut lower, mut upper) = (None::<i64>, self.live_floor);
             for (commit, baseline, newest) in &self.restored {
                 if self.diffs.get(commit).is_none_or(|d| d.contains(rel)) {
-                    let Some(newest) = newest else { return };
+                    // No outputs: nothing in this cache can be stale.
+                    let Some(newest) = newest else { continue };
                     let newest = (*newest).max(*baseline);
                     lower = Some(lower.map_or(newest, |l| l.max(newest)));
                 } else {
