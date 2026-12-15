@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.11.3](https://github.com/ifdotpy/layr/compare/v2.11.2...v2.11.3) (2026-12-15)
+
+
+### Bug Fixes
+
+* Add --no-stop-on-conflicts to rebase, cherry-pick, revert and stash pop ([#492](https://github.com/ifdotpy/layr/issues/492)) ([4b04413](https://github.com/ifdotpy/layr/commit/4b04413c9bb0844127bb5b628162f488eddce747))
+
 ## [2.11.2](https://github.com/ifdotpy/layr/compare/v2.11.1...v2.11.2) (2026-12-15)
 
 
