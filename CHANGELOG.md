@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.13.2](https://github.com/ifdotpy/layr/compare/v2.13.1...v2.13.2) (2026-12-15)
+
+
+### Bug Fixes
+
+* **cache:** Cache compiles with -frtti, -fstrict-aliasing and other opposite flags in layr-cc ([#502](https://github.com/ifdotpy/layr/issues/502)) ([0ae688f](https://github.com/ifdotpy/layr/commit/0ae688f9ce381eafe4b0aa37d851af2c7036680b))
+* Drop a duplicate commit in rebase when the target edited the same lines again ([#503](https://github.com/ifdotpy/layr/issues/503)) ([cd5659c](https://github.com/ifdotpy/layr/commit/cd5659cc2f4ca7ffd3d0b8088ac92a32c33b79f0))
+
 ## [2.13.1](https://github.com/ifdotpy/layr/compare/v2.13.0...v2.13.1) (2026-12-15)
 
 
