@@ -1738,28 +1738,52 @@ fn infer_origin_root(repo: &Repo, src_dir: &Path, real_src: &Path) -> Result<Opt
     Ok(abs_src.parent().map(|p| p.to_string_lossy().to_string()))
 }
 
-/// Oldest live output, ignoring cache metadata.
-/// Newest modification time under `dir`, rounded up to whole seconds. Symlinks are not followed.
-/// `Ok(None)` means that the directory holds no outputs. An unreadable entry is an error:
-/// its age is unknown, so the caller must not treat the directory as empty.
-fn newest_mtime(dir: &Path) -> std::io::Result<Option<i64>> {
-    let mut acc: Option<i64> = None;
+/// Newest output time under `dir`, rounded up to whole seconds. `Ok(None)` means no outputs.
+/// A restore creates directories, so their times say nothing about the build. Each one gets
+/// the time of the newest output: a directory can itself be a Ninja output. A link counts
+/// with the time of its target, as build tools read it. An unreadable entry is an error:
+/// its age is unknown, so the caller must not treat the graph as old.
+fn settle_restored_outputs(dir: &Path) -> std::io::Result<Option<i64>> {
+    let root = dir.canonicalize()?;
+    let mut newest: Option<i64> = None;
+    let mut dirs = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for e in fs::read_dir(&d)? {
             let e = e?;
             if e.file_name() == CACHE_META_FILE { continue; }
-            let meta = e.path().symlink_metadata()?;
+            let path = e.path();
+            let mut meta = path.symlink_metadata()?;
+            if meta.is_dir() {
+                dirs.push(path.clone());
+                stack.push(path);
+                continue;
+            }
+            if meta.is_symlink() {
+                meta = match path.metadata() {
+                    // The walk reaches a directory inside the cache on its own.
+                    Ok(m) if m.is_dir() && path.canonicalize()?.starts_with(&root) => continue,
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+            }
             if let Ok(t) = meta.modified()?.duration_since(UNIX_EPOCH) {
                 let secs = t.as_secs() as i64 + i64::from(t.subsec_nanos() > 0);
-                acc = Some(acc.map_or(secs, |cur| cur.max(secs)));
+                newest = Some(newest.map_or(secs, |cur| cur.max(secs)));
             }
-            if meta.is_dir() { stack.push(e.path()); }
         }
     }
-    Ok(acc)
+    if let Some(secs) = newest {
+        let time = UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64);
+        for d in dirs {
+            fs::File::open(&d)?.set_modified(time)?;
+        }
+    }
+    Ok(newest)
 }
 
+/// Oldest live output, ignoring cache metadata.
 fn oldest_mtime(dir: &Path) -> Option<i64> {
     fn walk(d: &Path, acc: &mut Option<i64>) {
         let Ok(entries) = fs::read_dir(d) else { return };
@@ -1979,7 +2003,7 @@ impl RestoreBatch {
             self.baseline = Some(self.baseline.map_or(ts, |old| old.min(ts)));
             // The baseline can be the oldest output. A changed input must beat the newest one.
             // An unreadable graph counts as newer than every source, so it rebuilds.
-            let newest = newest_mtime(&report.native_dir).unwrap_or(Some(i64::MAX));
+            let newest = settle_restored_outputs(&report.native_dir).unwrap_or(Some(i64::MAX));
             self.restored.push((from.clone(), ts, newest));
         }
     }
