@@ -760,7 +760,43 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+fn open_hosted_vfs(
+    state: &ProjectState,
+    name: &str,
+    state_dir: &str,
+    baseline_mtime: i64,
+    layers_json: Option<&serde_json::Value>,
+    write_policy: Option<layr_vfs_core::WritePolicy>,
+    managed_links: &std::collections::BTreeMap<String, String>,
+) -> Result<Arc<LineVfs>, HttpResponse> {
+    let bm = state.effective_baseline(baseline_mtime);
+    let layers = parse_optional_layers(layers_json, bm)?;
+    let mut cfg = LineConfig::new(name, Path::new(state_dir), state.pool.clone(), state.project.tree_cache(), layers, bm);
+    if let Some(wp) = write_policy { cfg = cfg.with_write_policy(wp); }
+    let vfs = LineVfs::open(cfg).map(Arc::new).map_err(HttpResponse::from_vfs_error)?;
+    for (rel, target) in managed_links {
+        vfs.set_managed_link(rel, target).map_err(HttpResponse::from_vfs_error)?;
+    }
+    Ok(vfs)
+}
+
 fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
+    macro_rules! body_json {
+        ($ty:ty) => {
+            match serde_json::from_slice::<$ty>(&req.body) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::error(400, e),
+            }
+        };
+    }
+    macro_rules! mounted_line {
+        ($name:expr) => {
+            match state.project.line($name) {
+                Some(v) => v,
+                None => return HttpResponse::error(404, format!("line '{}' not mounted", $name)),
+            }
+        };
+    }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/_host/health") => HttpResponse::json(
             200,
@@ -774,78 +810,36 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             },
         ),
         ("POST", "/_host/add-line") => {
-            let r: AddLineRequest = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => return HttpResponse::error(400, e),
-            };
+            let r = body_json!(AddLineRequest);
             if r.line_name.is_empty() || r.state_dir.is_empty() {
                 return HttpResponse::error(400, "line_name and state_dir are required");
             }
-            let bm = state.effective_baseline(r.baseline_mtime);
-            let layers = match parse_optional_layers(r.layers_json.as_ref(), bm) {
-                Ok(l) => l,
+            let vfs = match open_hosted_vfs(state, &r.line_name, &r.state_dir, r.baseline_mtime, r.layers_json.as_ref(), r.write_policy, &r.managed_links) {
+                Ok(v) => v,
                 Err(resp) => return resp,
             };
-            let mut cfg = LineConfig::new(
-                &r.line_name,
-                Path::new(&r.state_dir),
-                state.pool.clone(),
-                state.project.tree_cache(),
-                layers,
-                bm,
-            );
-            if let Some(wp) = r.write_policy {
-                cfg = cfg.with_write_policy(wp);
-            }
-            let vfs = match LineVfs::open(cfg) {
-                Ok(v) => Arc::new(v),
-                Err(e) => return HttpResponse::from_vfs_error(e),
-            };
-            for (rel, target) in &r.managed_links {
-                if let Err(e) = vfs.set_managed_link(rel, target) {
-                    return HttpResponse::from_vfs_error(e);
-                }
-            }
             match state.project.add_line(&r.line_name, vfs) {
-                Ok(root_ino) => HttpResponse::json(
-                    200,
-                    &serde_json::json!({
-                        "ok": true,
-                        "line_name": r.line_name,
-                        "root_ino": root_ino,
-                    }),
-                ),
+                Ok(root_ino) => HttpResponse::json(200, &serde_json::json!({ "ok": true, "line_name": r.line_name, "root_ino": root_ino })),
                 Err(e) => HttpResponse::from_vfs_error(e),
             }
         }
         ("POST", "/_host/remove-line") => {
-            let r: RemoveLineRequest = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => return HttpResponse::error(400, e),
-            };
+            let r = body_json!(RemoveLineRequest);
             match state.project.remove_line_if_unchanged(&r.line_name, r.expected_token.as_deref()) {
                 Ok(Some(_)) => {
                     state.clear_eof_tails();
                     HttpResponse::json(200, &serde_json::json!({ "ok": true, "token_checked": r.expected_token.is_some() }))
                 }
-                Ok(None) => {
-                    HttpResponse::error(404, format!("line '{}' not mounted", r.line_name))
-                }
+                Ok(None) => HttpResponse::error(404, format!("line '{}' not mounted", r.line_name)),
                 Err(e) => HttpResponse::from_vfs_error(e),
             }
         }
         ("POST", "/_host/fork-line") => {
-            let r: ForkLineRequest = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => return HttpResponse::error(400, e),
-            };
+            let r = body_json!(ForkLineRequest);
             if r.src_line.is_empty() || r.dst_line.is_empty() || r.dst_state_dir.is_empty() {
                 return HttpResponse::error(400, "src_line, dst_line, and dst_state_dir are required");
             }
-            match state
-                .project
-                .fork_line(&r.src_line, &r.dst_line, Path::new(&r.dst_state_dir))
-            {
+            match state.project.fork_line(&r.src_line, &r.dst_line, Path::new(&r.dst_state_dir)) {
                 Ok(forked) => {
                     for (rel, target) in &r.managed_links {
                         if let Err(e) = forked.set_managed_link(rel, target) {
@@ -861,125 +855,56 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             }
         }
         ("POST", "/_host/add-run") => {
-            let r: AddRunRequest = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => return HttpResponse::error(400, e),
-            };
+            let r = body_json!(AddRunRequest);
             if r.run_name.is_empty() || r.state_dir.is_empty() {
                 return HttpResponse::error(400, "run_name and state_dir are required");
             }
-            let bm = state.effective_baseline(r.baseline_mtime);
-            let layers = match parse_optional_layers(r.layers_json.as_ref(), bm) {
-                Ok(l) => l,
+            let vfs = match open_hosted_vfs(state, &r.run_name, &r.state_dir, r.baseline_mtime, r.layers_json.as_ref(), r.write_policy, &r.managed_links) {
+                Ok(v) => v,
                 Err(resp) => return resp,
             };
-            let mut cfg = LineConfig::new(
-                &r.run_name,
-                Path::new(&r.state_dir),
-                state.pool.clone(),
-                state.project.tree_cache(),
-                layers,
-                bm,
-            );
-            if let Some(wp) = r.write_policy {
-                cfg = cfg.with_write_policy(wp);
-            }
-            let vfs = match LineVfs::open(cfg) {
-                Ok(v) => Arc::new(v),
-                Err(e) => return HttpResponse::from_vfs_error(e),
-            };
-            for (rel, target) in &r.managed_links {
-                if let Err(e) = vfs.set_managed_link(rel, target) {
-                    return HttpResponse::from_vfs_error(e);
-                }
-            }
             match state.project.add_run(&r.run_name, vfs) {
-                Ok(root_ino) => HttpResponse::json(
-                    200,
-                    &serde_json::json!({
-                        "ok": true,
-                        "run_name": r.run_name,
-                        "root_ino": root_ino,
-                    }),
-                ),
+                Ok(root_ino) => HttpResponse::json(200, &serde_json::json!({ "ok": true, "run_name": r.run_name, "root_ino": root_ino })),
                 Err(e) => HttpResponse::from_vfs_error(e),
             }
         }
         ("POST", "/_host/remove-run") => {
-            let r: RemoveRunRequest = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => return HttpResponse::error(400, e),
-            };
+            let r = body_json!(RemoveRunRequest);
             match state.project.remove_run(&r.run_name) {
-                Ok(Some(_)) => {
-                    state.clear_eof_tails();
-                    HttpResponse::json(200, &serde_json::json!({ "ok": true }))
-                }
+                Ok(Some(_)) => { state.clear_eof_tails(); HttpResponse::json(200, &serde_json::json!({ "ok": true })) }
                 Ok(None) => HttpResponse::error(404, format!("run '{}' not mounted", r.run_name)),
                 Err(e) => HttpResponse::from_vfs_error(e),
             }
         }
         ("POST", "/_host/checkpoint") => {
-            let r: CheckpointRequest = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => return HttpResponse::error(400, e),
-            };
-            let Some(vfs) = state.project.line(&r.line_name) else {
-                return HttpResponse::error(404, format!("line '{}' not mounted", r.line_name));
-            };
+            let r = body_json!(CheckpointRequest);
+            let vfs = mounted_line!(&r.line_name);
             match vfs.checkpoint(&r.label) {
                 Ok(epoch) => HttpResponse::json(200, &EpochResponse { epoch }),
                 Err(e) => HttpResponse::from_vfs_error(e),
             }
         }
         ("POST", "/_host/rollback") => {
-            let r: RollbackRequest = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => return HttpResponse::error(400, e),
-            };
-            let Some(vfs) = state.project.line(&r.line_name) else {
-                return HttpResponse::error(404, format!("line '{}' not mounted", r.line_name));
-            };
-            let target = match r.epoch {
-                Some(ep) => ep,
-                None => {
-                    let eps = vfs.epochs();
-                    if let Some(last) = eps.iter().rev().find(|e| e.frozen) {
-                        last.epoch_id
-                    } else {
-                        return HttpResponse::error(400, "no checkpoints saved on live mount");
-                    }
-                }
+            let r = body_json!(RollbackRequest);
+            let vfs = mounted_line!(&r.line_name);
+            let Some(target) = r.epoch.or_else(|| vfs.epochs().iter().rev().find(|e| e.frozen).map(|e| e.epoch_id)) else {
+                return HttpResponse::error(400, "no checkpoints saved on live mount");
             };
             match vfs.rollback(target) {
-                Ok(()) => {
-                    state.clear_eof_tails();
-                    HttpResponse::json(200, &EpochResponse { epoch: target })
-                }
+                Ok(()) => { state.clear_eof_tails(); HttpResponse::json(200, &EpochResponse { epoch: target }) }
                 Err(e) => HttpResponse::from_vfs_error(e),
             }
         }
         ("POST", "/_host/switch-base") => {
-            let r: SwitchBaseRequest = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => return HttpResponse::error(400, e),
-            };
-            let Some(vfs) = state.project.line(&r.line_name) else {
-                return HttpResponse::error(404, format!("line '{}' not mounted", r.line_name));
-            };
-            let bm = r
-                .baseline_mtime
-                .map(|m| state.effective_baseline(m))
-                .unwrap_or(state.default_baseline_mtime);
+            let r = body_json!(SwitchBaseRequest);
+            let vfs = mounted_line!(&r.line_name);
+            let bm = r.baseline_mtime.map(|m| state.effective_baseline(m)).unwrap_or(state.default_baseline_mtime);
             let layers = match parse_optional_layers(r.layers_json.as_ref(), bm) {
                 Ok(l) => l,
                 Err(resp) => return resp,
             };
             match vfs.switch_base_clearing_paths(layers, r.baseline_mtime, r.reset_upper, &r.clear_paths) {
-                Ok(_targets) => {
-                    state.clear_eof_tails();
-                    HttpResponse::json(200, &serde_json::json!({ "ok": true }))
-                }
+                Ok(_) => { state.clear_eof_tails(); HttpResponse::json(200, &serde_json::json!({ "ok": true })) }
                 Err(e) => HttpResponse::from_vfs_error(e),
             }
         }

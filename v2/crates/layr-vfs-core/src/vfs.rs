@@ -617,44 +617,28 @@ impl LineVfs {
         Ok(written)
     }
 
-    /// 7. `create`: create a new regular file in `parent` (`nlookup = 1`).
-    pub fn create(&self, parent: u64, name: &str, mode: u32) -> VfsResult<FileAttr> {
+    fn create_child_entry(
+        &self,
+        parent: u64,
+        name: &str,
+        is_dir: bool,
+        init: impl FnOnce(i64, u32) -> VfsResult<(InodeInit, Option<PathBuf>, Box<dyn FnOnce(String) -> JournalOp>)>,
+    ) -> VfsResult<FileAttr> {
         validate_name(name)?;
         let _eg = self.epoch_lock.read().unwrap();
         let parent_node = self.slab.get(parent).ok_or(VfsError::NotFound)?;
-        if parent_node.kind != FileType::Directory {
-            return Err(VfsError::NotDir);
-        }
-        self.check_child_write_allowed(parent, name, false)?;
-
-        // Ensure no existing live entry with this name (upper or lower).
-        if self.entry_exists_in_dir(parent, name)? {
-            return Err(VfsError::AlreadyExists);
-        }
-
-        let (epoch, upper_rel, upper_abs) = self.epochs.read().unwrap().alloc_upper_rel_path()?;
-        File::create(&upper_abs)?;
-        ensure_owner_rw_file(&upper_abs)?;
-
+        if parent_node.kind != FileType::Directory { return Err(VfsError::NotDir); }
+        self.check_child_write_allowed(parent, name, is_dir)?;
+        if self.entry_exists_in_dir(parent, name)? { return Err(VfsError::AlreadyExists); }
         let (mtime_s, mtime_ns) = self.mtime_policy.upper_mtime();
-        let perm = if mode & 0o7777 != 0 {
-            mode & 0o7777
-        } else {
-            0o644
-        };
-
-        let child = self.slab.alloc(InodeInit {
-            mtime_nsec: mtime_ns, in_upper: true, initial_nlookup: 1,
-            upper_rel_path: Some(upper_rel.clone()), upper_epoch: Some(epoch),
-            ..InodeInit::new(FileType::Regular, parent, name.to_string(), perm, mtime_s)
-        });
-
+        let (inode_init, cleanup_file, make_op) = init(mtime_s, mtime_ns)?;
+        let child = self.slab.alloc(inode_init);
         {
             let mut pst = parent_node.state.lock().unwrap();
             let dir = pst.dir.as_mut().ok_or(VfsError::NotDir)?;
             if dir.children.contains_key(name) {
                 drop(pst);
-                let _ = fs::remove_file(&upper_abs);
+                if let Some(p) = cleanup_file { let _ = fs::remove_file(p); }
                 self.slab.free(child.ino);
                 return Err(VfsError::AlreadyExists);
             }
@@ -662,192 +646,104 @@ impl LineVfs {
             dir.children.insert(name.to_string(), child.ino);
             dir.version = dir.version.saturating_add(1);
         }
-
         if let Some(rel_path) = self.slab.path_of(child.ino) {
             self.mark_dirty_path(&rel_path);
-            self.append_journal(&JournalOp::Create {
-                path: rel_path,
-                upper_file: upper_rel,
-                epoch,
-                mode: perm,
-                mtime: mtime_s,
-            })?;
+            self.append_journal(&make_op(rel_path))?;
         }
-
         Ok(child.attr(self.uid, self.gid, &self.mtime_policy))
+    }
+
+    /// 7. `create`: create a new regular file in `parent` (`nlookup = 1`).
+    pub fn create(&self, parent: u64, name: &str, mode: u32) -> VfsResult<FileAttr> {
+        let perm = if mode & 0o7777 != 0 { mode & 0o7777 } else { 0o644 };
+        self.create_child_entry(parent, name, false, |mtime_s, mtime_ns| {
+            let (epoch, upper_rel, upper_abs) = self.epochs.read().unwrap().alloc_upper_rel_path()?;
+            File::create(&upper_abs)?;
+            ensure_owner_rw_file(&upper_abs)?;
+            let init = InodeInit {
+                mtime_nsec: mtime_ns, in_upper: true, initial_nlookup: 1,
+                upper_rel_path: Some(upper_rel.clone()), upper_epoch: Some(epoch),
+                ..InodeInit::new(FileType::Regular, parent, name.to_string(), perm, mtime_s)
+            };
+            Ok((init, Some(upper_abs), Box::new(move |path| JournalOp::Create { path, upper_file: upper_rel, epoch, mode: perm, mtime: mtime_s })))
+        })
     }
 
     /// 8. `mkdir`: create a new directory in `parent` (`nlookup = 1`).
-    ///
-    /// If `name` previously shadowed a deleted lower directory (whiteout), the newly
-    /// created directory is marked `opaque = true` so deleted lower children never resurface.
+    /// Invariant A: `mkdir` always creates an empty, opaque upper directory.
     pub fn mkdir(&self, parent: u64, name: &str, mode: u32) -> VfsResult<FileAttr> {
-        validate_name(name)?;
-        let _eg = self.epoch_lock.read().unwrap();
-        let parent_node = self.slab.get(parent).ok_or(VfsError::NotFound)?;
-        if parent_node.kind != FileType::Directory {
-            return Err(VfsError::NotDir);
-        }
-        self.check_child_write_allowed(parent, name, true)?;
-
-        if self.entry_exists_in_dir(parent, name)? {
-            return Err(VfsError::AlreadyExists);
-        }
-
-        let (mtime_s, mtime_ns) = self.mtime_policy.upper_mtime();
-        let perm = if mode & 0o7777 != 0 {
-            mode & 0o7777
-        } else {
-            0o755
-        };
-
-        // Invariant A: `mkdir` always creates an empty, opaque upper directory so it never
-        // implicitly merges with lower entries that existed or appear later at this path.
-        let child = self.slab.alloc(InodeInit {
-            mtime_nsec: mtime_ns, in_upper: true, initial_nlookup: 1, opaque: true,
-            ..InodeInit::new(FileType::Directory, parent, name.to_string(), perm, mtime_s)
-        });
-
-        {
-            let mut pst = parent_node.state.lock().unwrap();
-            let dir = pst.dir.as_mut().ok_or(VfsError::NotDir)?;
-            if dir.children.contains_key(name) {
-                drop(pst);
-                self.slab.free(child.ino);
-                return Err(VfsError::AlreadyExists);
-            }
-            dir.whiteouts.remove(name);
-            dir.children.insert(name.to_string(), child.ino);
-            dir.version = dir.version.saturating_add(1);
-        }
-
-        if let Some(rel_path) = self.slab.path_of(child.ino) {
-            self.mark_dirty_path(&rel_path);
-            self.append_journal(&JournalOp::Mkdir {
-                path: rel_path,
-                mode: perm,
-                mtime: mtime_s,
-                opaque: true,
-            })?;
-        }
-
-        Ok(child.attr(self.uid, self.gid, &self.mtime_policy))
+        let perm = if mode & 0o7777 != 0 { mode & 0o7777 } else { 0o755 };
+        self.create_child_entry(parent, name, true, |mtime_s, mtime_ns| {
+            let init = InodeInit {
+                mtime_nsec: mtime_ns, in_upper: true, initial_nlookup: 1, opaque: true,
+                ..InodeInit::new(FileType::Directory, parent, name.to_string(), perm, mtime_s)
+            };
+            Ok((init, None, Box::new(move |path| JournalOp::Mkdir { path, mode: perm, mtime: mtime_s, opaque: true })))
+        })
     }
 
-    /// 9. `unlink`: detach a non-directory entry from `parent`.
-    ///
-    /// - NEVER deletes the backing upper file while `nlookup > 0` (open-unlinked files
-    ///   survive until final `forget`).
-    /// - NEVER invalidates active `readdir` snapshots (`rm -rf` deletes 100% of files cleanly).
-    pub fn unlink(&self, parent: u64, name: &str) -> VfsResult<()> {
+    fn detach_child(
+        &self,
+        parent: u64,
+        name: &str,
+        expect_dir: bool,
+        on_detached: impl FnOnce(String, bool) -> VfsResult<()>,
+    ) -> VfsResult<()> {
         validate_name(name)?;
         let _eg = self.epoch_lock.read().unwrap();
         let parent_node = self.slab.get(parent).ok_or(VfsError::NotFound)?;
-        if parent_node.kind != FileType::Directory {
-            return Err(VfsError::NotDir);
-        }
+        if parent_node.kind != FileType::Directory { return Err(VfsError::NotDir); }
         self.check_child_write_allowed(parent, name, false)?;
-
-        // Materialize if lower-only so we verify kind (IsDir check) and capture path cleanly.
         let child = self.resolve_child(parent, name, false)?;
-        if child.kind == FileType::Directory {
+        if expect_dir {
+            if child.kind != FileType::Directory { return Err(VfsError::NotDir); }
+            if !self.is_dir_empty(&child)? { return Err(VfsError::NotEmpty); }
+        } else if child.kind == FileType::Directory {
             return Err(VfsError::IsDir);
         }
-
         let rel_path = self.slab.path_of(child.ino);
-        let is_managed = child.state.lock().unwrap().is_managed_link;
+        let is_managed = !expect_dir && child.state.lock().unwrap().is_managed_link;
         let shadows_lower = self.has_lower_entry(&parent_node, name)?;
-
         {
             let mut pst = parent_node.state.lock().unwrap();
             let dir = pst.dir.as_mut().ok_or(VfsError::NotDir)?;
-            if dir.children.get(name).copied() != Some(child.ino) {
-                return Err(VfsError::NotFound);
-            }
+            if dir.children.get(name).copied() != Some(child.ino) { return Err(VfsError::NotFound); }
             dir.children.remove(name);
-            if shadows_lower {
-                dir.whiteouts.insert(name.to_string());
-            }
+            if shadows_lower { dir.whiteouts.insert(name.to_string()); }
             dir.version = dir.version.saturating_add(1);
         }
-
-        // Detach child inode; reclaim ONLY if nlookup == 0!
         {
             let mut cst = child.state.lock().unwrap();
             cst.attached = false;
             cst.detached_parent_ino = parent;
         }
         child.parent_ino.store(0, Ordering::Release);
-        child.nlink.store(0, Ordering::Release);
+        if !expect_dir { child.nlink.store(0, Ordering::Release); }
+        if child.lookup_count() == 0 { self.reclaim_inode(&child); }
+        if let Some(p) = rel_path { on_detached(p, is_managed)?; }
+        Ok(())
+    }
 
-        if child.lookup_count() == 0 {
-            self.reclaim_inode(&child);
-        }
-
-        if let Some(p) = rel_path {
+    /// 9. `unlink`: detach a non-directory entry from `parent`.
+    pub fn unlink(&self, parent: u64, name: &str) -> VfsResult<()> {
+        self.detach_child(parent, name, false, |p, is_managed| {
             if is_managed {
                 self.managed_links.write().unwrap().remove(&p);
                 self.fsmonitor.bump_clock();
-                self.append_journal(&JournalOp::RemoveManagedLink { path: p })?;
+                self.append_journal(&JournalOp::RemoveManagedLink { path: p })
             } else {
                 self.mark_dirty_path(&p);
-                self.append_journal(&JournalOp::Unlink { path: p })?;
+                self.append_journal(&JournalOp::Unlink { path: p })
             }
-        }
-        Ok(())
+        })
     }
 
     /// 10. `rmdir`: remove an empty directory (checking BOTH upper children and unmasked lower entries).
     pub fn rmdir(&self, parent: u64, name: &str) -> VfsResult<()> {
-        validate_name(name)?;
-        let _eg = self.epoch_lock.read().unwrap();
-        let parent_node = self.slab.get(parent).ok_or(VfsError::NotFound)?;
-        if parent_node.kind != FileType::Directory {
-            return Err(VfsError::NotDir);
-        }
-        self.check_child_write_allowed(parent, name, false)?;
-
-        let child = self.resolve_child(parent, name, false)?;
-        if child.kind != FileType::Directory {
-            return Err(VfsError::NotDir);
-        }
-
-        if !self.is_dir_empty(&child)? {
-            return Err(VfsError::NotEmpty);
-        }
-
-        let rel_path = self.slab.path_of(child.ino);
-        let shadows_lower = self.has_lower_entry(&parent_node, name)?;
-
-        {
-            let mut pst = parent_node.state.lock().unwrap();
-            let dir = pst.dir.as_mut().ok_or(VfsError::NotDir)?;
-            if dir.children.get(name).copied() != Some(child.ino) {
-                return Err(VfsError::NotFound);
-            }
-            dir.children.remove(name);
-            if shadows_lower {
-                dir.whiteouts.insert(name.to_string());
-            }
-            dir.version = dir.version.saturating_add(1);
-        }
-
-        {
-            let mut cst = child.state.lock().unwrap();
-            cst.attached = false;
-            cst.detached_parent_ino = parent;
-        }
-        child.parent_ino.store(0, Ordering::Release);
-
-        if child.lookup_count() == 0 {
-            self.reclaim_inode(&child);
-        }
-
-        if let Some(p) = rel_path {
+        self.detach_child(parent, name, true, |p, _| {
             self.mark_dirty_path(&p);
-            self.append_journal(&JournalOp::Rmdir { path: p })?;
-        }
-        Ok(())
+            self.append_journal(&JournalOp::Rmdir { path: p })
+        })
     }
 
     /// 11. `rename`: move/replace an entry atomically (supporting case-only renames even on macOS APFS!).
@@ -990,48 +886,15 @@ impl LineVfs {
 
     /// 12. `symlink`: create a user symlink in `parent` (`nlookup = 1`).
     pub fn symlink(&self, parent: u64, name: &str, target: &str) -> VfsResult<FileAttr> {
-        validate_name(name)?;
-        let _eg = self.epoch_lock.read().unwrap();
-        let parent_node = self.slab.get(parent).ok_or(VfsError::NotFound)?;
-        if parent_node.kind != FileType::Directory {
-            return Err(VfsError::NotDir);
-        }
-        self.check_child_write_allowed(parent, name, false)?;
-
-        if self.entry_exists_in_dir(parent, name)? {
-            return Err(VfsError::AlreadyExists);
-        }
-
-        let (mtime_s, mtime_ns) = self.mtime_policy.upper_mtime();
-        let child = self.slab.alloc(InodeInit {
-            size: target.len() as u64, mtime_nsec: mtime_ns, in_upper: true,
-            initial_nlookup: 1, symlink_target: Some(target.to_string()),
-            ..InodeInit::new(FileType::Symlink, parent, name.to_string(), 0o777, mtime_s)
-        });
-
-        {
-            let mut pst = parent_node.state.lock().unwrap();
-            let dir = pst.dir.as_mut().ok_or(VfsError::NotDir)?;
-            if dir.children.contains_key(name) {
-                drop(pst);
-                self.slab.free(child.ino);
-                return Err(VfsError::AlreadyExists);
-            }
-            dir.whiteouts.remove(name);
-            dir.children.insert(name.to_string(), child.ino);
-            dir.version = dir.version.saturating_add(1);
-        }
-
-        if let Some(rel_path) = self.slab.path_of(child.ino) {
-            self.mark_dirty_path(&rel_path);
-            self.append_journal(&JournalOp::Symlink {
-                path: rel_path,
-                target: target.to_string(),
-                mtime: mtime_s,
-            })?;
-        }
-
-        Ok(child.attr(self.uid, self.gid, &self.mtime_policy))
+        let target = target.to_string();
+        self.create_child_entry(parent, name, false, |mtime_s, mtime_ns| {
+            let init = InodeInit {
+                size: target.len() as u64, mtime_nsec: mtime_ns, in_upper: true,
+                initial_nlookup: 1, symlink_target: Some(target.clone()),
+                ..InodeInit::new(FileType::Symlink, parent, name.to_string(), 0o777, mtime_s)
+            };
+            Ok((init, None, Box::new(move |path| JournalOp::Symlink { path, target, mtime: mtime_s })))
+        })
     }
 
     /// 13. `readlink`: read the target of symlink `ino`.

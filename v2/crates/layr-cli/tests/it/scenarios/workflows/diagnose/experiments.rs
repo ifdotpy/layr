@@ -77,13 +77,26 @@ fn isolate_only_the_requested_failure_and_preserve_inputs() {
         "if test -f added; then if test -f gone; then echo decoy; else echo target; fi; exit 7; fi",
     ]);
     assert_eq!(partial["minimization"]["status"], "unresolved");
-    for command in [
-        "exit 0",
-        "echo target; exit 7",
-        "if test -f added; then echo other; exit 7; fi",
-        "if test -f added; then echo target; echo target; exit 7; fi",
+    for (command, want_base_exit, want_base_matches, want_work_exit, want_work_matches) in [
+        ("exit 0", 0, 0, 0, 0),
+        ("echo target; exit 7", 7, 1, 7, 1),
+        ("if test -f added; then echo other; exit 7; fi", 0, 0, 7, 0),
     ] {
-        assert_eq!(t.run(&["--minimize", "target", "--", "sh", "-c", command])["minimization"]["status"], "invalid_endpoints");
+        let min = &t.run(&["--minimize", "target", "--", "sh", "-c", command])["minimization"];
+        assert_eq!(min["status"], "invalid_endpoints", "{min}");
+        assert_eq!(min["base_exit"], want_base_exit, "{min}");
+        assert_eq!(min["base_matches"], want_base_matches, "{min}");
+        assert_eq!(min["work_exit"], want_work_exit, "{min}");
+        assert_eq!(min["work_matches"], want_work_matches, "{min}");
+    }
+    // Duplicate matching lines and substring matches both minimize cleanly (`>= 1` contract).
+    for command in [
+        "if test -f added; then echo target; echo target; exit 7; fi",
+        "if test -f added; then echo 'FAIL: target panic'; echo 'summary: target'; exit 7; fi",
+    ] {
+        let min = &t.run(&["--minimize", "target", "--", "sh", "-c", command])["minimization"];
+        assert_eq!(min["status"], "one_minimal", "{min}");
+        assert_eq!(min["paths"], json!(["added"]), "{min}");
     }
     for flag in ["--bg", "--keep", "--save-caches", "--no-cache"] {
         assert!(!t.cli().args(["run", "--minimize", "target", flag, "--check", "pair"]).output().unwrap().status.success());

@@ -153,3 +153,97 @@ fn direct_merge_materializes_conflicts_resolves_and_preserves_layer_isolation() 
         "main's private working file must remain untouched"
     );
 }
+
+/// `layr land` and `layr land --preview` refuse to land a branch whose `base..head` range contains
+/// an intermediate commit marked `has_conflicts = true`, even if the tip commit is clean.
+#[test]
+fn land_refuses_intermediate_conflicted_commit_in_range() {
+    let fx = RepoFixture::init("land-range-conflict", "app");
+    fs::write(fx.main.join("f.txt"), "base\n").unwrap();
+    fx.layr(&fx.main, ["snap", "-m", "base"]).ok().unwrap();
+
+    fx.layr(&fx.main, ["fork", "topic"]).ok().unwrap();
+    let topic = fx.line("topic");
+    fs::write(topic.join("f.txt"), "topic\n").unwrap();
+    fx.layr(&topic, ["snap", "-m", "topic edit"]).ok().unwrap();
+
+    fs::write(fx.main.join("f.txt"), "main\n").unwrap();
+    fx.layr(&fx.main, ["snap", "-m", "main edit"]).ok().unwrap();
+
+    // Create a conflicted merge commit on `topic`, then add a clean follow-up commit WITHOUT amending.
+    let merge = fx.layr(&topic, ["merge", "main", "--json"]).run().unwrap();
+    let merge_v: serde_json::Value = serde_json::from_str(&merge.stdout).unwrap();
+    assert_eq!(merge_v["has_conflicts"], true, "{merge_v}");
+    fs::write(topic.join("f.txt"), "resolved\n").unwrap();
+    fx.layr(&topic, ["snap", "-m", "resolve as follow-up"]).ok().unwrap();
+
+    let preview = fx.layr(&topic, ["land", "--target", "main", "--preview", "--json"]).run().unwrap();
+    let pv: serde_json::Value = serde_json::from_str(&preview.stdout).unwrap();
+    assert_eq!(pv["status"], "conflict", "{pv}");
+    assert!(pv["conflicted_commit"].as_str().is_some(), "{pv}");
+    assert!(pv["apply"].is_null(), "{pv}");
+
+    let land_err = fx.layr(&topic, ["land", "--target", "main"]).run().unwrap();
+    assert!(!land_err.success, "land must fail when range contains conflicted commit");
+    assert!(
+        land_err.stderr.contains("unresolved conflicts"),
+        "unexpected stderr: {}",
+        land_err.stderr
+    );
+
+    // `land --queue` must also reject the conflicted range (Opus B3 / Astra #9).
+    let queue_err = fx.layr(&topic, ["land", "--queue", "--target", "main"]).run().unwrap();
+    assert!(!queue_err.success, "land --queue must fail when range contains conflicted commit");
+    assert!(
+        queue_err.stderr.contains("unresolved conflicts"),
+        "unexpected queue stderr: {}",
+        queue_err.stderr
+    );
+
+    // Direct `layr land` from unprotected `main` must refuse newly generated conflicts (Astra #10).
+    fx.layr(&fx.main, ["fork", "div"]).ok().unwrap();
+    let div = fx.line("div");
+    fs::write(div.join("f.txt"), "div\n").unwrap();
+    fx.layr(&div, ["snap", "-m", "div edit"]).ok().unwrap();
+    fs::write(fx.main.join("f.txt"), "main2\n").unwrap();
+    fx.layr(&fx.main, ["snap", "-m", "main2 edit"]).ok().unwrap();
+    let direct_land = fx.layr(&fx.main, ["land", "div"]).run().unwrap();
+    assert!(!direct_land.success, "layr land from unprotected main must refuse conflicts");
+}
+
+/// `layr log` displays UTC `YYYY-MM-DD` dates in human output and `-S` / `--pickaxe` filters to
+/// commits that change the occurrence count of a substring across files, directories, and ranges.
+#[test]
+fn log_pickaxe_and_utc_date_output() {
+    let fx = RepoFixture::init("log-pickaxe-date", "app");
+    fs::create_dir_all(fx.main.join("sub")).unwrap();
+    fs::write(fx.main.join("sub/a.rs"), "const V: u32 = 1;\n").unwrap();
+    fx.layr(&fx.main, ["snap", "-m", "init"]).ok().unwrap();
+    let c0 = fx.layr(&fx.main, ["rev-parse", "@"]).ok().unwrap().stdout.trim().to_string();
+
+    fs::write(fx.main.join("sub/a.rs"), "const PROTO_VER: u32 = 20;\n").unwrap();
+    fx.layr(&fx.main, ["snap", "-m", "add proto"]).ok().unwrap();
+    let c1 = fx.layr(&fx.main, ["rev-parse", "@"]).ok().unwrap().stdout.trim().to_string();
+
+    fs::write(fx.main.join("sub/a.rs"), "const PROTO_VER: u32 = 21;\n").unwrap();
+    fx.layr(&fx.main, ["snap", "-m", "bump proto value"]).ok().unwrap();
+
+    fs::write(fx.main.join("other.txt"), "noise\n").unwrap();
+    fx.layr(&fx.main, ["snap", "-m", "unrelated"]).ok().unwrap();
+    let c3 = fx.layr(&fx.main, ["rev-parse", "@"]).ok().unwrap().stdout.trim().to_string();
+
+    let human = fx.layr(&fx.main, ["log", "-n", "1"]).ok().unwrap().stdout;
+    assert!(
+        human.split_whitespace().nth(1).is_some_and(|d| d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-'),
+        "expected YYYY-MM-DD date in human log: {human}"
+    );
+
+    let hits = fx.layr(&fx.main, ["log", "-S", "PROTO_VER", "--json"]).ok().unwrap().json_value().unwrap();
+    let oids: Vec<&str> = hits.as_array().unwrap().iter().map(|c| c["oid"].as_str().unwrap()).collect();
+    assert_eq!(oids, vec![c1.as_str()], "pickaxe must match exact occurrence-count changes: {hits}");
+
+    let dir_hits = fx.layr(&fx.main, ["log", "-S", "PROTO_VER", "--path", "sub", "--json"]).ok().unwrap().json_value().unwrap();
+    assert_eq!(dir_hits.as_array().unwrap().len(), 1);
+    let range_hits = fx.layr(&fx.main, ["log", &format!("{c0}..{c3}"), "-S", "PROTO_VER", "--json"]).ok().unwrap().json_value().unwrap();
+    assert_eq!(range_hits.as_array().unwrap()[0]["oid"], c1);
+}

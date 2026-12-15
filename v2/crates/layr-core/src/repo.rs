@@ -1519,6 +1519,7 @@ impl Repo {
         if name.is_empty()
             || name == "."
             || name == ".."
+            || name == ".work-slots"
             || name.starts_with('-')
             || name.contains('/')
             || name.contains('\\')
@@ -1643,26 +1644,6 @@ impl Repo {
         Ok(locks)
     }
 
-    /// Compare all visible files, including private edits, without storing private data in Git.
-    fn fork_files(&self, line: &LineRecord, isolated: &[String]) -> Result<BTreeMap<String, (u32, blake3::Hash)>> {
-        let root = Path::new(&line.path);
-        let layers = self.effective_layers_for_line(root)?;
-        let mut files = BTreeMap::new();
-        let links = self.walk_workspace(line, &layers, isolated, |rel, _, path, meta| {
-            let hash = if meta.is_symlink() {
-                blake3::hash(fs::read_link(path)?.as_os_str().as_encoded_bytes())
-            } else {
-                blake3::Hasher::new().update_reader(fs::File::open(path)?)?.finalize()
-            };
-            files.insert(rel, (FlatFile::mode(meta), hash));
-            Ok(())
-        })?;
-        for (p, oid) in links {
-            files.insert(p, (0o160000, blake3::hash(&oid.0)));
-        }
-        Ok(files)
-    }
-
     fn directory_id(path: &Path) -> Option<(u64, u64, Option<std::time::SystemTime>)> {
         let m = path.symlink_metadata().ok()?;
         if !m.is_dir() { return None; }
@@ -1772,7 +1753,7 @@ impl Repo {
                 for (path, target) in links {
                     let path = path.to_string_lossy().replace('\\', "/");
                     if let Some(link) = before.remove(&path)
-                        && link != (0o120000, blake3::hash(target.as_os_str().as_encoded_bytes()))
+                        && link != (0o120000, layr_objects::git_hash(GitObjKind::Blob, target.as_os_str().as_encoded_bytes()))
                     {
                         bail!("input_changed: managed link changed while forking");
                     }
@@ -4428,11 +4409,61 @@ impl Repo {
         )
     }
 
-    /// Return true iff `commit` modified, added, or deleted any path equal to or under `norm_prefix`.
-    /// Fast path for Git layers: walks only the target directory/file tree entry OIDs vs first parent!
-    /// Fast single-connection first-parent commit walk with metadata & path-prefix filters.
-    /// Avoids reopening SQLite per commit and caches `resolve_git_path_oid` per `(tree_id, path)`
-    /// so `layr log --path` runs in ~15ms instead of 600ms+ on 1,000+ commit histories.
+    /// Return the first commit OID reachable from `head_oid` and not from any commit in `bases`
+    /// that has `has_conflicts = 1` (single SQLite read; O(branch) fast path when `head` descends
+    /// directly from `bases`, failing closed on missing rows or malformed `parents_json`).
+    pub fn first_conflicted_in_range(&self, bases: &[&str], head_oid: &str) -> Result<Option<String>> {
+        if bases.contains(&head_oid) { return Ok(None); }
+        self.db.read(|conn| {
+            let mut stmt = conn.prepare("SELECT parents_json, has_conflicts FROM commits WHERE oid = ?1")?;
+            let mut load = |oid: &str| -> Result<(Vec<String>, bool)> {
+                let (ps, hc): (String, i64) = stmt
+                    .query_row(params![oid], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?
+                    .ok_or_else(|| anyhow!("cannot verify conflict history: missing commit '{oid}'"))?;
+                let parents: Vec<String> = serde_json::from_str(&ps)
+                    .with_context(|| format!("cannot verify conflict history: malformed parents_json on '{oid}'"))?;
+                Ok((parents, hc != 0))
+            };
+            // Fast path: walk `head_oid` stopping at `bases` (O(branch length) for fast-forward/rebased ranges).
+            let mut fast_seen = HashSet::new();
+            let mut fast_stack = vec![head_oid.to_string()];
+            let mut fast_conflicted: Option<String> = None;
+            let mut diverged = false;
+            const FAST_LIMIT: usize = 4096;
+            while let Some(o) = fast_stack.pop() {
+                if bases.iter().any(|b| *b == o) || !fast_seen.insert(o.clone()) { continue; }
+                let (ps, hc) = load(&o)?;
+                if hc && fast_conflicted.is_none() { fast_conflicted = Some(o.clone()); }
+                if !bases.is_empty() && (ps.is_empty() || fast_seen.len() > FAST_LIMIT) {
+                    diverged = true;
+                    break;
+                }
+                fast_stack.extend(ps);
+            }
+            if !diverged { return Ok(fast_conflicted); }
+
+            // General DAG fallback: mark full `bases` ancestry, then walk `head_oid \ base_ancestors`.
+            let mut stop = HashSet::new();
+            let mut base_stack: Vec<String> = bases.iter().map(|s| (*s).to_string()).collect();
+            while let Some(o) = base_stack.pop() {
+                if !stop.insert(o.clone()) { continue; }
+                let (ps, _) = load(&o)?;
+                base_stack.extend(ps);
+            }
+            let mut seen = HashSet::new();
+            let mut stack = vec![head_oid.to_string()];
+            while let Some(o) = stack.pop() {
+                if stop.contains(&o) || !seen.insert(o.clone()) { continue; }
+                let (ps, hc) = load(&o)?;
+                if hc { return Ok(Some(o)); }
+                stack.extend(ps);
+            }
+            Ok(None)
+        })
+    }
+
+    /// Fast single-connection commit walk with metadata, path-prefix, and pickaxe (`-S`) filters.
     #[allow(clippy::too_many_arguments)]
     pub fn log_first_parent_filtered(
         &self,
@@ -4444,22 +4475,20 @@ impl Repo {
         author_lc: Option<&str>,
         grep_lc: Option<&str>,
         norm_paths: &[String],
+        pickaxe: Option<&str>,
     ) -> Result<Vec<CommitRecord>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let is_git_layer = self.layer_uses_git_objects(layer);
         let (git_layers, keys) = self.commit_decode_ctx();
-        // Walk reachable ancestors from `start_oid` in reverse-timestamp order (matching `git log`
-        // so side-branch commits merged via 2-parent merges are included!) in ONE single SQLite
-        // read connection. For Git-backed layers (or unfiltered logs), filter & stop lazily as
-        // soon as `limit` commits match so `-n 10` never scans the full history.
         let mut step_cache = std::collections::HashMap::new();
-        let mut resolve_path = |tree: &str, pi: usize| self.resolve_git_path_cached(tree, &norm_paths[pi], &mut step_cache);
-        let inline_filter = is_git_layer || norm_paths.is_empty();
+        let needle = pickaxe.filter(|s| !s.is_empty());
+        let inline_filter = is_git_layer || (norm_paths.is_empty() && needle.is_none());
         let mut by_oid: std::collections::HashMap<String, CommitRecord> = std::collections::HashMap::new();
         let mut deferred: Vec<CommitRecord> = Vec::new();
         let mut out = Vec::with_capacity(limit.min(64));
+        let mut blob_count_cache: std::collections::HashMap<GitOid, usize> = std::collections::HashMap::new();
         self.db.read(|conn| {
             let mut stmt = conn.prepare(&format!("SELECT {} FROM commits WHERE oid = ?1", Self::COMMIT_COLS))?;
             let mut load = |oid: &str| -> Result<Option<CommitRecord>> {
@@ -4487,9 +4516,13 @@ impl Repo {
                             by_oid.insert(p.clone(), pc);
                             heap.push((pts, seq, p.clone()));
                             seq = seq.saturating_sub(1);
+                        } else if needle.is_some() {
+                            bail!("missing parent commit '{p}'");
                         }
                     } else if let Some(pc) = by_oid.get(p) {
                         parent_trees.push(pc.tree_id.clone());
+                    } else if needle.is_some() {
+                        bail!("missing parent commit '{p}'");
                     }
                 }
                 if since_ts.is_some_and(|s| c.timestamp < s) {
@@ -4514,34 +4547,31 @@ impl Repo {
                         continue;
                     }
                     let mut cur_entries = Vec::with_capacity(norm_paths.len());
-                    for pi in 0..norm_paths.len() {
-                        cur_entries.push(resolve_path(&c.tree_id, pi)?);
+                    for p in norm_paths {
+                        cur_entries.push(self.resolve_git_path_cached(&c.tree_id, p, &mut step_cache)?);
                     }
-                    // Git multi-path TREESAME: a commit matches parent `pt` only if ALL requested
-                    // paths are identical in `pt`; a merge combining path A from p1 and path B from
-                    // p2 differs from every parent and is therefore kept.
                     let hit = if parent_trees.is_empty() {
                         cur_entries.iter().any(|e| e.is_some())
                     } else {
                         let mut differs_from_all = true;
                         for pt in &parent_trees {
                             let mut same_all = true;
-                            for (pi, cur_e) in cur_entries.iter().enumerate() {
-                                if &resolve_path(pt, pi)? != cur_e {
+                            for (p, cur_e) in norm_paths.iter().zip(&cur_entries) {
+                                if &self.resolve_git_path_cached(pt, p, &mut step_cache)? != cur_e {
                                     same_all = false;
                                     break;
                                 }
                             }
-                            if same_all {
-                                differs_from_all = false;
-                                break;
-                            }
+                            if same_all { differs_from_all = false; break; }
                         }
                         differs_from_all
                     };
-                    if !hit {
-                        continue;
-                    }
+                    if !hit { continue; }
+                }
+                if let Some(needle) = needle
+                    && !self.git_commit_matches_pickaxe(&c.tree_id, &parent_trees, needle.as_bytes(), norm_paths, &mut step_cache, &mut blob_count_cache)?
+                {
+                    continue;
                 }
                 out.push(c);
                 if out.len() >= limit {
@@ -4553,19 +4583,18 @@ impl Repo {
 
         if !inline_filter {
             for c in deferred {
-                let mut hit = false;
-                for p in norm_paths {
-                    if self.commit_touches_path_prefix(&c, p)? {
-                        hit = true;
-                        break;
+                if !norm_paths.is_empty() {
+                    let mut hit = false;
+                    for p in norm_paths {
+                        if self.commit_touches_path_prefix(&c, p)? { hit = true; break; }
                     }
+                    if !hit { continue; }
                 }
-                if hit {
-                    out.push(c);
-                    if out.len() >= limit {
-                        break;
-                    }
+                if let Some(n) = needle && !self.commit_matches_pickaxe(&c, n, norm_paths)? {
+                    continue;
                 }
+                out.push(c);
+                if out.len() >= limit { break; }
             }
         }
         Ok(out)
@@ -4606,7 +4635,7 @@ impl Repo {
         let Some(start) = self.resolve_single_rev(line_name, layer, "@")? else {
             return Ok(Vec::new());
         };
-        self.log_first_parent_filtered(&start, layer, limit, None, None, None, None, &[])
+        self.log_first_parent_filtered(&start, layer, limit, None, None, None, None, &[], None)
     }
 
     pub fn blame(&self, line_name: &str, rel_path: &str) -> Result<Vec<(String, String, usize, String)>> {

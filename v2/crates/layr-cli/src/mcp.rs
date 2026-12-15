@@ -48,6 +48,10 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
               "inputSchema": { "type": "object", "required": ["path"], "properties": {
                 "path": { "type": "string" }, "rev": { "type": "string" }, "start_line": { "type": "integer" },
                 "end_line": { "type": "integer" }, "layer": { "type": "string" }, "cwd": { "type": "string" } } } },
+            { "name": "layr_blame", "description": "Compact deduplicated line blame (use start_line/end_line).",
+              "inputSchema": { "type": "object", "required": ["path"], "properties": {
+                "path": { "type": "string" }, "rev": { "type": "string" }, "start_line": { "type": "integer" },
+                "end_line": { "type": "integer" }, "layer": { "type": "string" }, "cwd": { "type": "string" } } } },
             { "name": "layr_show", "description": "Read a file, log_ref or commit.",
               "inputSchema": { "type": "object", "properties": {
                 "rev": { "type": "string" }, "path": { "type": "string" }, "log_ref": { "type": "string" },
@@ -62,10 +66,10 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
             { "name": "layr_close", "description": "Drop workspace. force discards edits, reason records why.",
               "inputSchema": { "type": "object", "required": ["name"], "properties": {
                 "name": { "type": "string" }, "force": { "type": "boolean" }, "reason": { "type": "string" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_snap", "description": "Commit with message, checkpoint without, or save artifact.",
+            { "name": "layr_snap", "description": "Commit with message (amend to rewrite tip), checkpoint without, or save artifact.",
               "inputSchema": { "type": "object", "properties": {
                 "message": { "type": "string" }, "layer": { "type": "string" }, "paths": { "type": "array", "items": { "type": "string" } },
-                "checkpoint": { "type": "boolean" }, "artifact": { "type": "string" }, "cwd": { "type": "string" } } } },
+                "amend": { "type": "boolean" }, "checkpoint": { "type": "boolean" }, "artifact": { "type": "string" }, "cwd": { "type": "string" } } } },
             { "name": "layr_undo", "description": "Undo with expected_op_id, list log or restore checkpoint.",
               "inputSchema": { "type": "object", "properties": {
                 "log": { "type": "boolean" }, "checkpoint": { "type": "integer" }, "expected_op_id": { "type": "string" },
@@ -75,17 +79,17 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
                 "rev1": { "type": "string" }, "rev2": { "type": "string" }, "path": { "type": "string" },
                 "compact": { "type": "boolean" }, "hunk": { "type": "string" }, "full": { "type": "boolean" }, "stat": { "type": "boolean" },
                 "layer": { "type": "string" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_log", "description": "Filtered commit log.",
+            { "name": "layr_log", "description": "Filtered commit log (supports pickaxe substring).",
               "inputSchema": { "type": "object", "properties": {
                 "revset": { "type": "string" }, "author": { "type": "string" }, "since": { "type": "string" },
-                "until": { "type": "string" }, "grep": { "type": "string" }, "path": { "type": "string" },
+                "until": { "type": "string" }, "grep": { "type": "string" }, "pickaxe": { "type": "string" }, "path": { "type": "string" },
                 "layer": { "type": "string" }, "limit": { "type": "integer" }, "cwd": { "type": "string" } } } },
-            { "name": "layr_run", "description": "Check edits with work. bg returns id. Read by id and cursor. compare REV/id. minimize line.",
+            { "name": "layr_run", "description": "Check edits with work. bg returns id. Read by id and cursor. compare REV/id. minimize substr. bisect GOOD..BAD.",
               "inputSchema": { "type": "object", "properties": {
                 "bg": { "type": "boolean" }, "id": { "type": "string" }, "wait": { "type": "boolean" },
                 "cursor": { "type": "integer" }, "cancel": { "type": "boolean" },
                 "artifact": { "type": "string" }, "compare": { "type": "string" },
-                "minimize": { "type": "string" }, "no_private": { "type": "boolean" },
+                "minimize": { "type": "string" }, "bisect": { "type": "string" }, "no_private": { "type": "boolean" },
                 "rev": { "type": "string" }, "work": { "type": "boolean" }, "check": { "type": "string" }, "memo": { "type": "string" }, "on_peer": { "type": "string" },
                 "sandbox": { "type": "boolean" }, "exclusive": { "type": "boolean" },
                 "slots": { "type": "integer" }, "no_lease": { "type": "boolean" },
@@ -94,7 +98,9 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
               "inputSchema": { "type": "object", "properties": {
                 "rev": { "type": "string" }, "target": { "type": "string" }, "message": { "type": "string" },
                 "preview": { "type": "boolean" }, "rebase": { "type": "boolean" }, "close": { "type": "boolean" }, "expect": { "type": "string" },
-                "queue": { "type": "boolean" }, "cwd": { "type": "string" } } } }
+                "queue": { "type": "boolean" }, "cwd": { "type": "string" } } } },
+            { "name": "layr_sys_stats", "description": "Cache and action-cache storage stats.",
+              "inputSchema": { "type": "object", "properties": { "cwd": { "type": "string" } } } }
         ]
     })
 });
@@ -182,6 +188,7 @@ struct LogArgs {
     since: Option<String>,
     until: Option<String>,
     grep: Option<String>,
+    pickaxe: Option<String>,
     path: Option<String>,
 }
 
@@ -192,6 +199,7 @@ struct SnapArgs {
     message: Option<String>,
     layer: Option<String>,
     paths: Option<Vec<String>>,
+    amend: bool,
     checkpoint: bool,
 }
 
@@ -237,19 +245,17 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
         return InProcessDispatch::InvalidParams("tool arguments must be a JSON object".into());
     };
     // Only the advertised subset reaches the shared CLI types, including flattened fields.
-    let schema = if name == "layr_blame" { "layr_why" } else { name };
-    let tool = TOOLS["tools"].as_array().unwrap().iter().find(|t| t["name"] == schema);
-    if tool.is_none() && name != "layr_sys_stats" {
+    let Some(tool) = TOOLS["tools"].as_array().unwrap().iter().find(|t| t["name"] == name) else {
         return InProcessDispatch::InvalidParams(format!("unknown MCP tool '{name}'"));
-    }
+    };
     for key in fields.keys() {
-        if key != "cwd" && !tool.is_some_and(|t| t["inputSchema"]["properties"].get(key).is_some()) {
+        if key != "cwd" && tool["inputSchema"]["properties"].get(key).is_none() {
             return InProcessDispatch::InvalidParams(format!("unknown parameter `{key}` for {name}"));
         }
     }
     // Older MCP clients send null for omitted optional booleans and mounts.
     fields.retain(|key, value| !value.is_null() || !(key == "mount" ||
-        tool.is_some_and(|t| t["inputSchema"]["properties"][key]["type"] == "boolean")));
+        tool["inputSchema"]["properties"][key]["type"] == "boolean"));
     let args = &arguments;
     let cwd_override = match args.get("cwd") {
         None | Some(Value::Null) => None,
@@ -289,7 +295,18 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                     Ok(serde_json::to_string(&rep)?)
                 } else {
                     let rep = cmd_vcs::query_blame_at(&req_ctx, rev.as_deref(), &a.path, layer.as_deref(), range)?;
-                    Ok(serde_json::to_string(&rep)?)
+                    let mut commits = serde_json::Map::new();
+                    let lines: Vec<Value> = rep.rows.into_iter().map(|r| {
+                        let short = if r.oid == "unknown" { r.oid.clone() } else { layr_core::short_oid(&r.oid).to_string() };
+                        let key = if commits.get(&short).is_some_and(|v| v["oid"] != r.oid) { r.oid.clone() } else { short };
+                        commits.entry(key.clone()).or_insert_with(|| json!({ "oid": r.oid, "author": r.author }));
+                        let mut row = json!({ "line": r.line, "oid": key, "text": r.text });
+                        if r.unresolved { row["unresolved"] = Value::Bool(true); }
+                        row
+                    }).collect();
+                    let mut out = json!({ "oid": rep.oid, "layer": rep.layer, "path": rep.path, "commits": commits, "lines": lines });
+                    if let Some(reason) = rep.truncated_reason { out["truncated_reason"] = Value::String(reason); }
+                    Ok(serde_json::to_string(&out)?)
                 }
             }
             "layr_show" => {
@@ -377,6 +394,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                     since: non_empty(a.since),
                     until: non_empty(a.until),
                     grep: non_empty(a.grep),
+                    pickaxe: non_empty(a.pickaxe),
                     paths: non_empty(a.path).into_iter().collect(),
                 };
                 let commits = cmd_vcs::query_log(
@@ -436,6 +454,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                 let repo = req_ctx.open_repo()?;
                 let line = req_ctx.active_line();
                 if let Some(artifact) = non_empty(a.artifact) {
+                    if a.amend { anyhow::bail!("cannot combine `amend` with `artifact`"); }
                     let line_rec = repo.get_line(&line)?.ok_or_else(|| anyhow!("line '{line}' not found"))?;
                     let head = line_rec.layer_heads.get("main").ok_or_else(|| anyhow!("line '{line}' has no commits"))?;
                     let cfg = repo.load_effective_config(Some(std::path::Path::new(&line_rec.path)))?;
@@ -462,15 +481,26 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                         }
                     }
                 }
-                if a.checkpoint || (message.is_none() && layer.is_none() && paths.is_empty()) {
+                if a.checkpoint || (!a.amend && message.is_none() && layer.is_none() && paths.is_empty()) {
+                    if a.amend { anyhow::bail!("cannot combine `amend` with `checkpoint`"); }
                     return Ok(serde_json::to_string(&cmd_vcs::execute_checkpoint_save(&req_ctx, message)?)?);
                 }
-                let msg = message.ok_or_else(|| anyhow!("missing `message` for snapshot"))?;
+                let msg = match message {
+                    Some(m) => m,
+                    None if a.amend => {
+                        let lname = layer.as_deref().unwrap_or("main");
+                        let head = repo.resolve_single_rev(Some(&line), lname, "@")?
+                            .ok_or_else(|| anyhow!("cannot amend: line '{line}' has no commit on layer '{lname}'"))?;
+                        repo.get_commit(&head)?.map(|c| c.message)
+                            .ok_or_else(|| anyhow!("cannot amend: commit {head} not found"))?
+                    }
+                    None => anyhow::bail!("missing `message` for snapshot"),
+                };
                 let commits = cmd_vcs::execute_commit_and_sync(
                     &req_ctx,
                     &repo,
                     &line,
-                    CommitOptions { message: msg, layer, paths, ..Default::default() },
+                    CommitOptions { message: msg, layer, paths, amend: a.amend, ..Default::default() },
                 )?;
                 Ok(serde_json::to_string(&commits)?)
             }
@@ -514,6 +544,10 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                 require_explicit_cwd_in_line(cwd_override, &req_ctx)?;
                 let mut opts: cmd_surface::UnifiedRunOptions = de_args(args)?;
                 opts.validate()?;
+                if let Some(range) = opts.bisect {
+                    let res = crate::cmd_collab::execute_bisect_range(&req_ctx, &range, opts.on_peer, opts.command)?;
+                    return Ok(serde_json::to_string(&res)?);
+                }
                 if let Some(name) = opts.memo {
                     let lease = layr_run::resolve_lease_mode(opts.exclusive, opts.slots, opts.no_lease)?;
                     opts.memo_options.workspace = req_ctx.cwd.clone();
@@ -526,7 +560,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
             "layr_land" => {
                 require_explicit_cwd_in_line(cwd_override, &req_ctx)?;
                 let a: LandArgs = de_args(args)?;
-                let extra = cmd_vcs::LandExtra { preview: a.preview, message: non_empty(a.message), rebase: a.rebase, close: a.close };
+                let extra = cmd_vcs::LandExtra { preview: a.preview, message: non_empty(a.message), rebase: a.rebase, close: a.close, allow_conflicts: false };
                 match cmd_vcs::execute_land(&req_ctx, non_empty(a.rev), a.queue, non_empty(a.target), None, a.expect, extra)? {
                     cmd_vcs::LandOutcome::Preview(report, _) => Ok(report.to_string()),
                     cmd_vcs::LandOutcome::Queued(ch) => Ok(serde_json::to_string(&ch)?),
@@ -738,8 +772,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            list_raw.len() < 4_200,
-            "tools/list schema must stay compact (<4.2 KB), got {} bytes",
+            list_raw.len() < 5_000,
+            "tools/list schema must stay compact (<5.0 KB), got {} bytes",
             list_raw.len()
         );
         let list: Value = serde_json::from_str(&list_raw).unwrap();
@@ -748,6 +782,7 @@ mod tests {
         for required in [
             "layr_status",
             "layr_why",
+            "layr_blame",
             "layr_show",
             "layr_review",
             "layr_fork",
@@ -758,12 +793,11 @@ mod tests {
             "layr_log",
             "layr_run",
             "layr_land",
+            "layr_sys_stats",
         ] {
             assert!(names.contains(&required), "missing MCP tool {required}");
         }
         assert!(!names.contains(&"layr_who_else"), "who-else is folded into layr_status(path)");
-        assert!(!names.contains(&"layr_blame"), "layr_blame is folded into layr_why");
-        assert!(!names.contains(&"layr_sys_stats"), "layr_sys_stats is CLI-only");
 
         insta::assert_json_snapshot!("mcp_tools_list", list["result"]);
 
@@ -1289,5 +1323,75 @@ mod tests {
             missing.is_empty(),
             "MCP tools declared in TOOLS have no `tools/call` test exercising them: {missing:?}"
         );
+    }
+
+    #[test]
+    fn mcp_blame_sys_stats_amend_bisect_and_pickaxe() {
+        let home = std::env::temp_dir().join(format!("mcp-parity-{}", uuid::Uuid::now_v7()));
+        let repo = Repo::init(&home, "demo").unwrap();
+        let cwd = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        let ctx = CliCtx {
+            home: home.clone(), project: Some("demo".into()), line: Some("main".into()),
+            explicit_project: None, explicit_line: None, json: true, cwd: cwd.clone(),
+        };
+        let send = |req: Value| -> Value {
+            let raw = handle_mcp_line(&ctx, &req.to_string()).unwrap();
+            let resp: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(resp["result"]["isError"], false, "MCP call failed: {resp}");
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        std::fs::write(cwd.join("a.txt"), "line1\nMAGIC_NEEDLE\nline3\n").unwrap();
+        let c1 = send(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"layr_snap","arguments":{"message":"initial"}}}))[0]["oid"]
+            .as_str().unwrap().to_string();
+
+        // Amend tip commit via MCP `layr_snap(amend=true)` (first with new message, then reusing message).
+        std::fs::write(cwd.join("a.txt"), "line1\nMAGIC_NEEDLE\nline3 amended\n").unwrap();
+        let c1_amended = send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"layr_snap","arguments":{"message":"initial amended","amend":true}}}))[0]["oid"]
+            .as_str().unwrap().to_string();
+        assert_ne!(c1_amended, c1);
+        assert!(repo.get_commit(&c1_amended).unwrap().unwrap().parents.is_empty());
+        std::fs::write(cwd.join("a.txt"), "line1\nMAGIC_NEEDLE\nline3 amended 2\n").unwrap();
+        let c1_reused = send(json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"layr_snap","arguments":{"amend":true}}}))[0]["oid"]
+            .as_str().unwrap().to_string();
+        assert_eq!(repo.get_commit(&c1_reused).unwrap().unwrap().message, "initial amended");
+        let c1_amended = c1_reused;
+
+        // Add a broken commit for bisect and a third commit that does not change MAGIC_NEEDLE count.
+        std::fs::write(cwd.join("flag.txt"), "bad\n").unwrap();
+        let c2 = send(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"layr_snap","arguments":{"message":"introduce bad"}}}))[0]["oid"]
+            .as_str().unwrap().to_string();
+        std::fs::write(cwd.join("other.txt"), "noise\n").unwrap();
+        let c3 = send(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"layr_snap","arguments":{"message":"noise"}}}))[0]["oid"]
+            .as_str().unwrap().to_string();
+
+        // `layr_blame`: compact deduplicated commits map + line range.
+        let blame = send(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"layr_blame","arguments":{"path":"a.txt","start_line":2,"end_line":3}}}));
+        assert_eq!(blame["lines"].as_array().unwrap().len(), 2, "{blame}");
+        assert_eq!(blame["commits"].as_object().unwrap().len(), 1, "expected deduplicated commits map: {blame}");
+
+        // `layr_sys_stats`: returns cache stats object.
+        let stats = send(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"layr_sys_stats","arguments":{}}}));
+        assert!(stats.get("caches").is_some() && stats.get("action_cache").is_some(), "{stats}");
+
+        // `layr_log(pickaxe=...)`: returns only the commit changing MAGIC_NEEDLE count.
+        let picked = send(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"layr_log","arguments":{"pickaxe":"MAGIC_NEEDLE"}}}));
+        let picked_arr = picked.as_array().unwrap();
+        assert_eq!(picked_arr.len(), 1, "{picked}");
+        assert_eq!(picked_arr[0]["oid"], c1_amended);
+
+        // `layr_run(bisect=...)`: locates c2 as first bad commit, and rejects incompatible `rev`.
+        let bis = send(json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"layr_run","arguments":{
+            "bisect": format!("{c1_amended}..{c3}"),
+            "command": ["sh", "-c", "test ! -f flag.txt"]
+        }}}));
+        assert_eq!(bis["first_bad_oid"], c2, "{bis}");
+        let bad_bis_raw = handle_mcp_line(&ctx, &json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"layr_run","arguments":{
+            "bisect": format!("{c1_amended}..{c3}"), "rev": "@", "command": ["true"]
+        }}}).to_string()).unwrap();
+        let bad_bis: Value = serde_json::from_str(&bad_bis_raw).unwrap();
+        assert_eq!(bad_bis["result"]["isError"], true, "bisect+rev must fail: {bad_bis}");
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

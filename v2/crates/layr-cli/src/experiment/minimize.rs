@@ -20,11 +20,15 @@ struct Target<'a> {
     code: i32,
 }
 impl Target<'_> {
+    fn count(&self, log: &str) -> usize {
+        log.lines().filter(|line| line.contains(self.marker)).count()
+    }
+
     fn classify(&self, code: i32, log: &str) -> Outcome {
-        let matches = log.lines().filter(|line| *line == self.marker).take(2).count();
+        let matches = self.count(log);
         match (code, matches) {
             (0, 0) => Outcome::Pass,
-            (n, 1) if n > 0 && n == self.code => Outcome::Target,
+            (n, m) if n > 0 && n == self.code && m >= 1 => Outcome::Target,
             _ => Outcome::Other,
         }
     }
@@ -38,7 +42,12 @@ impl Target<'_> {
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(super) enum Minimization {
-    InvalidEndpoints,
+    InvalidEndpoints {
+        base_exit: i32,
+        base_matches: usize,
+        work_exit: i32,
+        work_matches: usize,
+    },
     Unstable,
     BudgetExhausted {
         candidate: Vec<String>,
@@ -172,11 +181,13 @@ fn expand(groups: &[Range<usize>], chosen: &[usize]) -> Vec<usize> {
 pub(super) fn search(s: &mut Series, all: &[String], base: Output, current: Output, marker: &str) -> Result<Minimization> {
     use Minimization::*;
     let target = Target { marker, code: current.code };
+    let base_matches = target.count(&base.log);
+    let work_matches = target.count(&current.log);
     if all.is_empty()
         || target.classify(base.code, &base.log) != Outcome::Pass
         || target.classify(current.code, &current.log) != Outcome::Target
     {
-        return Ok(InvalidEndpoints);
+        return Ok(InvalidEndpoints { base_exit: base.code, base_matches, work_exit: current.code, work_matches });
     }
     drop((base, current));
     let mut search = Search::default();

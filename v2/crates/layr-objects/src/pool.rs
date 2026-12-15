@@ -345,36 +345,16 @@ impl ObjectPool {
             crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
             return Ok(());
         }
-        if frame.len() < 12 {
-            bail!("truncated object frame for {expected_id}");
-        }
-        let magic = &frame[..4];
-        let raw_len = u64::from_le_bytes(frame[4..12].try_into()?) as usize;
-        let payload = zstd_decompress(&frame[12..], raw_len)?;
-        let actual = ObjectId::hash_tagged(magic, &payload);
-        if actual != *expected_id {
-            bail!("object hash mismatch: expected {expected_id}, got {actual}");
-        }
+        decode_and_verify_blob_frame(expected_id, frame)?;
         self.atomic_write(&dst, frame, private, MIN_BLOB_FRAME_LEN)
     }
 
     /// Read and reassemble a blob (transparently invoking `ReadThroughFetcher` on local miss).
     pub fn get_blob(&self, id: &ObjectId) -> Result<Vec<u8>> {
         let frame = self.get_blob_raw_frame(id)?;
-        if frame.len() < 12 {
-            bail!("corrupt object frame {id}");
-        }
-        let magic = &frame[..4];
-        let raw_len = u64::from_le_bytes(frame[4..12].try_into()?) as usize;
-        let payload = zstd_decompress(&frame[12..], raw_len)?;
-        let actual = ObjectId::hash_tagged(magic, &payload);
-        if actual != *id {
-            bail!("object integrity check failed for {id}");
-        }
-        match magic {
-            b"RAW1" => Ok(payload),
-            b"CHK1" => {
-                let manifest: ChunkManifest = serde_json::from_slice(&payload)?;
+        match decode_and_verify_blob_frame(id, &frame)? {
+            DecodedBlobFrame::Raw(payload) => Ok(payload),
+            DecodedBlobFrame::Chunked(manifest) => {
                 if let Some(f) = &self.fetcher {
                     let missing: Vec<ObjectId> =
                         manifest.chunks.iter().copied().filter(|c| !self.has_blob(c)).collect();
@@ -389,7 +369,6 @@ impl ObjectPool {
                 }
                 Ok(out)
             }
-            _ => bail!("unknown object magic in {id}"),
         }
     }
 
@@ -916,66 +895,36 @@ impl ObjectPool {
             }
         }
 
-        // Sweep blobs/
-        if complete_blob_mark && let Ok(buckets) = fs::read_dir(self.root.join("blobs")) {
-            for b in buckets.flatten() {
-                if let Ok(files) = fs::read_dir(b.path()) {
-                    for f in files.flatten() {
-                        let name = f.file_name().to_string_lossy().to_string();
-                        if let Ok(id) = ObjectId::from_hex(&name) {
-                            let meta = match f.metadata() {
-                                Ok(m) => m,
-                                Err(_) => continue,
-                            };
-                            report.scanned_objects += 1;
-                            if expanded.contains(&id) {
-                                report.kept_bytes += meta.len();
-                                continue;
-                            }
-                            let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).unwrap_or_default();
-                            if age >= grace && fs::remove_file(f.path()).is_ok() {
-                                report.deleted_objects += 1;
-                                report.freed_bytes += meta.len();
-                            } else {
-                                report.kept_bytes += meta.len();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Sweep git/
-        if sweep_git && let Ok(buckets) = fs::read_dir(self.root.join("git")) {
+        let mut sweep_bucket_dir = |subdir: &str, require_prefix2: bool, is_live: &dyn Fn(&str, &str) -> Option<bool>| {
+            let Ok(buckets) = fs::read_dir(self.root.join(subdir)) else { return };
             for b in buckets.flatten() {
                 let prefix = b.file_name().to_string_lossy().to_string();
-                if prefix.len() != 2 {
-                    continue;
-                }
-                if let Ok(files) = fs::read_dir(b.path()) {
-                    for f in files.flatten() {
-                        let full = format!("{prefix}{}", f.file_name().to_string_lossy());
-                        if let Ok(oid) = GitOid::from_hex(&full) {
-                            let meta = match f.metadata() {
-                                Ok(m) => m,
-                                Err(_) => continue,
-                            };
-                            report.scanned_objects += 1;
-                            if live_git.contains(&oid) {
-                                report.kept_bytes += meta.len();
-                                continue;
-                            }
-                            let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).unwrap_or_default();
-                            if age >= grace && fs::remove_file(f.path()).is_ok() {
-                                report.deleted_objects += 1;
-                                report.freed_bytes += meta.len();
-                            } else {
-                                report.kept_bytes += meta.len();
-                            }
-                        }
+                if require_prefix2 && prefix.len() != 2 { continue; }
+                let Ok(files) = fs::read_dir(b.path()) else { continue };
+                for f in files.flatten() {
+                    let fname = f.file_name().to_string_lossy().to_string();
+                    let Some(live) = is_live(&prefix, &fname) else { continue };
+                    let Ok(meta) = f.metadata() else { continue };
+                    report.scanned_objects += 1;
+                    if live {
+                        report.kept_bytes += meta.len();
+                        continue;
+                    }
+                    let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).unwrap_or_default();
+                    if age >= grace && fs::remove_file(f.path()).is_ok() {
+                        report.deleted_objects += 1;
+                        report.freed_bytes += meta.len();
+                    } else {
+                        report.kept_bytes += meta.len();
                     }
                 }
             }
+        };
+        if complete_blob_mark {
+            sweep_bucket_dir("blobs", false, &|_, name| ObjectId::from_hex(name).ok().map(|id| expanded.contains(&id)));
+        }
+        if sweep_git {
+            sweep_bucket_dir("git", true, &|pfx, name| GitOid::from_hex(&format!("{pfx}{name}")).ok().map(|oid| live_git.contains(&oid)));
         }
         Ok(report)
     }

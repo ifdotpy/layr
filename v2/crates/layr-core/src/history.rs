@@ -19,7 +19,16 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
-type GitStep = Option<(GitOid, u32)>;
+pub(crate) type GitStep = Option<(GitOid, u32)>;
+
+fn count_bytes_needle(hay: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() || hay.len() < needle.len() { return 0; }
+    let (mut n, mut i) = (0, 0);
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle { n += 1; i += needle.len(); } else { i += 1; }
+    }
+    n
+}
 type StepCache<'a> = HashMap<(GitOid, &'a str), GitStep>;
 
 fn walk_git_path<'p>(mut dir: GitOid, path: &'p str, mut lookup: impl FnMut(GitOid, &'p str) -> Result<GitStep>) -> Result<GitStep> {
@@ -384,6 +393,98 @@ impl Repo {
 
     pub(crate) fn resolve_git_path_oid(&self, root: &str, path: &str) -> Result<GitStep> {
         self.resolve_git_path_cached(root, path, &mut HashMap::new())
+    }
+
+    pub(crate) fn git_commit_matches_pickaxe<'p>(
+        &self,
+        tree_id: &str,
+        parent_trees: &[String],
+        nb: &[u8],
+        norm_paths: &'p [String],
+        step_cache: &mut StepCache<'p>,
+        blob_cache: &mut HashMap<GitOid, usize>,
+    ) -> Result<bool> {
+        if parent_trees.iter().any(|pt| pt == tree_id) { return Ok(false); }
+        let mut differs = |pt: Option<&str>| -> Result<bool> {
+            if !norm_paths.is_empty() {
+                for p in norm_paths {
+                    let ce = self.resolve_git_path_cached(tree_id, p, step_cache)?;
+                    let oe = match pt { Some(t) => self.resolve_git_path_cached(t, p, step_cache)?, None => None };
+                    if self.git_entry_pickaxe_diff(ce, oe, nb, blob_cache)? { return Ok(true); }
+                }
+                Ok(false)
+            } else {
+                let ce = Some((GitOid::from_hex(tree_id)?, 0o040000));
+                let oe = pt.map(GitOid::from_hex).transpose()?.map(|id| (id, 0o040000));
+                self.git_entry_pickaxe_diff(ce, oe, nb, blob_cache)
+            }
+        };
+        if parent_trees.is_empty() { return differs(None); }
+        for pt in parent_trees { if !differs(Some(pt))? { return Ok(false); } }
+        Ok(true)
+    }
+
+    fn git_entry_pickaxe_diff(&self, cur: GitStep, old: GitStep, nb: &[u8], cache: &mut HashMap<GitOid, usize>) -> Result<bool> {
+        if cur == old { return Ok(false); }
+        let mut count_blob = |oid: GitOid| -> Result<usize> {
+            if let Some(&n) = cache.get(&oid) { return Ok(n); }
+            let (kind, bytes) = self.pool.get_git_object(&oid)?;
+            if kind != GitObjKind::Blob { bail!("expected Git blob {oid}, got {kind:?}"); }
+            let n = count_bytes_needle(&bytes, nb);
+            cache.insert(oid, n);
+            Ok(n)
+        };
+        let is_dir = |e: GitStep| matches!(e, Some((_, 0o040000)));
+        if !is_dir(cur) && !is_dir(old) {
+            let cn = match cur.filter(|&(_, m)| m != 0o160000) { Some((id, _)) => count_blob(id)?, None => 0 };
+            let on = match old.filter(|&(_, m)| m != 0o160000) { Some((id, _)) => count_blob(id)?, None => 0 };
+            return Ok(cn != on);
+        }
+        if let Some((id, _)) = cur.filter(|&(_, m)| m != 0o040000 && m != 0o160000) && count_blob(id)? > 0 { return Ok(true); }
+        if let Some((id, _)) = old.filter(|&(_, m)| m != 0o040000 && m != 0o160000) && count_blob(id)? > 0 { return Ok(true); }
+        let load_dir = |e: GitStep| -> Result<HashMap<Vec<u8>, (GitOid, u32)>> {
+            let Some((id, _)) = e.filter(|&(_, m)| m == 0o040000) else { return Ok(HashMap::new()); };
+            let (kind, raw) = self.pool.get_git_object(&id)?;
+            if kind != GitObjKind::Tree { bail!("expected Git tree {id}, got {kind:?}"); }
+            let mut map = HashMap::new();
+            for entry in layr_objects::git_tree_entries(&raw) {
+                let (name, oid, mode) = entry?;
+                map.insert(name.to_vec(), (oid, mode));
+            }
+            Ok(map)
+        };
+        let (cm, om) = (load_dir(cur)?, load_dir(old)?);
+        for (n, &ce) in &cm {
+            if self.git_entry_pickaxe_diff(Some(ce), om.get(n).copied(), nb, cache)? { return Ok(true); }
+        }
+        for (n, &oe) in &om {
+            if !cm.contains_key(n) && self.git_entry_pickaxe_diff(None, Some(oe), nb, cache)? { return Ok(true); }
+        }
+        Ok(false)
+    }
+
+    pub fn commit_matches_pickaxe(&self, commit: &CommitRecord, needle: &str, norm_paths: &[String]) -> Result<bool> {
+        if needle.is_empty() { return Ok(true); }
+        let nb = needle.as_bytes();
+        let mut parents = Vec::with_capacity(commit.parents.len());
+        for p in &commit.parents {
+            parents.push(self.get_commit(p)?.ok_or_else(|| anyhow!("missing parent commit '{p}'"))?);
+        }
+        if self.layer_uses_git_objects(&commit.layer) {
+            let ptrees: Vec<String> = parents.iter().map(|p| p.tree_id.clone()).collect();
+            return self.git_commit_matches_pickaxe(&commit.tree_id, &ptrees, nb, norm_paths, &mut HashMap::new(), &mut HashMap::new());
+        }
+        if parents.iter().any(|p| p.tree_id == commit.tree_id) { return Ok(false); }
+        let cur = self.read_commit_files(commit)?;
+        let matches_path = |p: &str| norm_paths.is_empty() || norm_paths.iter().any(|np| p == np || p.starts_with(&format!("{np}/")));
+        let differs = |old: &BTreeMap<String, crate::FlatFile>| {
+            cur.iter().any(|(p, f)| matches_path(p) && old.get(p).map(|o| &o.bytes) != Some(&f.bytes)
+                && count_bytes_needle(&f.bytes, nb) != old.get(p).map(|o| count_bytes_needle(&o.bytes, nb)).unwrap_or(0))
+                || old.iter().any(|(p, o)| matches_path(p) && !cur.contains_key(p) && count_bytes_needle(&o.bytes, nb) > 0)
+        };
+        if parents.is_empty() { return Ok(differs(&BTreeMap::new())); }
+        for p in &parents { if !differs(&self.read_commit_files(p)?) { return Ok(false); } }
+        Ok(true)
     }
 
     pub(crate) fn resolve_git_entry_in_commit(&self, commit: &CommitRecord, path: &str) -> Result<GitStep> {

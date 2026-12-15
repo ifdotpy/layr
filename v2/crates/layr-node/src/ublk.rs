@@ -941,34 +941,23 @@ mod linux_ublk {
                     .map(|_| vec![0u8; max_io_buf_bytes as usize])
                     .collect();
 
-                for (tag, buf) in io_bufs.iter().enumerate() {
-                    let io_cmd = UblksrvIoCmd {
-                        q_id: 0,
-                        tag: tag as u16,
-                        result: 0,
-                        addr: buf.as_ptr() as u64,
-                    };
+                let push_cmd = |ring: &mut RawRing, op: u32, tag: usize, result: i32, buf: &[u8]| {
+                    let io_cmd = UblksrvIoCmd { q_id: 0, tag: tag as u16, result, addr: buf.as_ptr() as u64 };
                     let cmd_bytes = unsafe {
-                        std::slice::from_raw_parts(
-                            &io_cmd as *const UblksrvIoCmd as *const u8,
-                            std::mem::size_of::<UblksrvIoCmd>(),
-                        )
+                        std::slice::from_raw_parts(&io_cmd as *const UblksrvIoCmd as *const u8, std::mem::size_of::<UblksrvIoCmd>())
                     };
-                    if let Err(e) =
-                        io_ring.push_uring_cmd(char_file.as_raw_fd(), fetch_op, tag as u64, cmd_bytes)
-                    {
-                        unsafe {
-                            libc::munmap(desc_ptr, desc_map_len);
-                        }
+                    ring.push_uring_cmd(char_file.as_raw_fd(), op, tag as u64, cmd_bytes)
+                };
+                for (tag, buf) in io_bufs.iter().enumerate() {
+                    if let Err(e) = push_cmd(&mut io_ring, fetch_op, tag, 0, buf) {
+                        unsafe { libc::munmap(desc_ptr, desc_map_len); }
                         let _ = ready_tx.send(Err(e));
                         return;
                     }
                 }
 
                 if let Err(e) = io_ring.enter(queue_depth as u32, 0, 0) {
-                    unsafe {
-                        libc::munmap(desc_ptr, desc_map_len);
-                    }
+                    unsafe { libc::munmap(desc_ptr, desc_map_len); }
                     let _ = ready_tx.send(Err(e));
                     return;
                 }
@@ -978,46 +967,23 @@ mod linux_ublk {
                 let mut to_submit: u32 = 0;
 
                 loop {
-                    if io_ring.enter(to_submit, 1, IORING_ENTER_GETEVENTS).is_err() {
-                        break;
-                    }
+                    if io_ring.enter(to_submit, 1, IORING_ENTER_GETEVENTS).is_err() { break; }
                     to_submit = 0;
                     let mut aborted = false;
-
                     while let Some(cqe) = io_ring.pop_cqe() {
                         if cqe.res == UBLK_IO_RES_ABORT || cqe.res < 0 || stop_for_io.load(Ordering::Relaxed) {
                             aborted = true;
                             continue;
                         }
                         let tag = cqe.user_data as usize;
-                        if tag >= io_bufs.len() {
-                            continue;
-                        }
+                        if tag >= io_bufs.len() { continue; }
                         let desc = unsafe { *descs.add(tag) };
                         let result = handle_ublk_io_request(backend.as_ref(), &desc, &mut io_bufs[tag]);
-                        let io_cmd = UblksrvIoCmd {
-                            q_id: 0,
-                            tag: tag as u16,
-                            result,
-                            addr: io_bufs[tag].as_ptr() as u64,
-                        };
-                        let cmd_bytes = unsafe {
-                            std::slice::from_raw_parts(
-                                &io_cmd as *const UblksrvIoCmd as *const u8,
-                                std::mem::size_of::<UblksrvIoCmd>(),
-                            )
-                        };
-                        if io_ring
-                            .push_uring_cmd(char_file.as_raw_fd(), commit_op, tag as u64, cmd_bytes)
-                            .is_ok()
-                        {
+                        if push_cmd(&mut io_ring, commit_op, tag, result, &io_bufs[tag]).is_ok() {
                             to_submit += 1;
                         }
                     }
-
-                    if aborted {
-                        break;
-                    }
+                    if aborted { break; }
                 }
 
                 unsafe {

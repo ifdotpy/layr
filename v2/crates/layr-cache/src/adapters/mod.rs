@@ -297,6 +297,7 @@ pub trait CacheAdapter: Send + Sync {
     fn hotness_tier(&self, _ancestors: &[&str], _name: &str) -> u8 { 3 }
 
     fn uses_mtime(&self) -> bool { false }
+    fn allows_partial_work_cache(&self) -> bool { false }
     fn in_workspace(&self) -> bool { false }
 
     /// Some adapters verify dependencies in the destination checkout after mount.

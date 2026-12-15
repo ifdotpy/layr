@@ -77,6 +77,35 @@ pub fn decode_loose_git(compressed: &[u8]) -> Result<(GitObjKind, GitOid, Vec<u8
     Ok((kind, oid, body))
 }
 
+/// Stream a regular file in 64 KiB chunks to compute its canonical Git blob SHA-1 without
+/// buffering the entire file in memory. Retries streaming if the file size changes mid-read.
+pub fn hash_git_blob_file(path: &std::path::Path, expected_len: u64) -> Result<(GitOid, u64)> {
+    let mut len = expected_len;
+    let mut buf = [0u8; 64 * 1024];
+    for attempt in 0..3 {
+        let mut f = std::fs::File::open(path)?;
+        if attempt > 0 { len = f.metadata()?.len(); }
+        let mut hasher = Sha1::new();
+        hasher.update(format!("blob {len}\0").as_bytes());
+        let mut total = 0u64;
+        let mut mismatch = false;
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 { break; }
+            total += n as u64;
+            if total > len { mismatch = true; break; }
+            hasher.update(&buf[..n]);
+        }
+        if !mismatch && total == len {
+            let digest = hasher.finalize();
+            let mut out = [0u8; 20];
+            out.copy_from_slice(&digest);
+            return Ok((GitOid(out), total));
+        }
+    }
+    bail!("file '{}' changed size repeatedly while hashing", path.display())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitTreeEntry {
     /// Canonical Git mode: `0o100644`, `0o100755`, `0o120000`, `0o040000`, or `0o160000`.

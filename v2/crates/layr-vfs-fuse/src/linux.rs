@@ -486,6 +486,27 @@ impl LayrFuseFs {
         };
         Ok(Some((new_cursor_id, start_idx, snapshot, false)))
     }
+
+    fn send_entry(&self, res: Result<layr_vfs_core::FileAttr, VfsError>, reply: ReplyEntry) {
+        match res {
+            Ok(attr) => reply.entry(&self.attr_ttl, &self.to_fuse_attr(&attr), Generation(attr.generation)),
+            Err(e) => reply.error(vfs_err_to_errno(e)),
+        }
+    }
+
+    fn send_attr(&self, res: Result<layr_vfs_core::FileAttr, VfsError>, reply: ReplyAttr) {
+        match res {
+            Ok(attr) => reply.attr(&self.attr_ttl, &self.to_fuse_attr(&attr)),
+            Err(e) => reply.error(vfs_err_to_errno(e)),
+        }
+    }
+
+    fn send_empty(res: Result<(), VfsError>, reply: ReplyEmpty) {
+        match res {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(vfs_err_to_errno(e)),
+        }
+    }
 }
 
 impl Filesystem for LayrFuseFs {
@@ -535,19 +556,9 @@ impl Filesystem for LayrFuseFs {
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let name = match os_str_to_str(name) {
-            Ok(s) => s,
-            Err(e) => {
-                reply.error(e);
-                return;
-            }
-        };
-        match self.vfs.lookup(parent.0, name) {
-            Ok(attr) => {
-                let fuse_attr = self.to_fuse_attr(&attr);
-                reply.entry(&self.attr_ttl, &fuse_attr, Generation(attr.generation));
-            }
-            Err(e) => reply.error(vfs_err_to_errno(e)),
+        match os_str_to_str(name) {
+            Ok(s) => self.send_entry(self.vfs.lookup(parent.0, s), reply),
+            Err(e) => reply.error(e),
         }
     }
 
@@ -558,13 +569,7 @@ impl Filesystem for LayrFuseFs {
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        match self.vfs.getattr(ino.0) {
-            Ok(attr) => {
-                let fuse_attr = self.to_fuse_attr(&attr);
-                reply.attr(&self.attr_ttl, &fuse_attr);
-            }
-            Err(e) => reply.error(vfs_err_to_errno(e)),
-        }
+        self.send_attr(self.vfs.getattr(ino.0), reply);
     }
 
     fn setattr(
@@ -624,13 +629,7 @@ impl Filesystem for LayrFuseFs {
             set.atime = Some(secs);
         }
 
-        match self.vfs.setattr(ino.0, set) {
-            Ok(attr) => {
-                let fuse_attr = self.to_fuse_attr(&attr);
-                reply.attr(&self.attr_ttl, &fuse_attr);
-            }
-            Err(e) => reply.error(vfs_err_to_errno(e)),
-        }
+        self.send_attr(self.vfs.setattr(ino.0, set), reply);
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
@@ -640,162 +639,63 @@ impl Filesystem for LayrFuseFs {
         }
     }
 
-    fn mknod(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
-        name: &OsStr,
-        mode: u32,
-        _umask: u32,
-        _rdev: u32,
-        reply: ReplyEntry,
-    ) {
+    fn mknod(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, _rdev: u32, reply: ReplyEntry) {
         let ftype = mode & libc::S_IFMT;
-        if ftype != 0 && ftype != libc::S_IFREG {
-            reply.error(Errno::EPERM);
-            return;
-        }
-        let name = match os_str_to_str(name) {
-            Ok(s) => s,
-            Err(e) => {
-                reply.error(e);
-                return;
-            }
-        };
-        match self.vfs.create(parent.0, name, mode & 0o7777) {
-            Ok(attr) => {
-                let fuse_attr = self.to_fuse_attr(&attr);
-                reply.entry(&self.attr_ttl, &fuse_attr, Generation(attr.generation));
-            }
-            Err(e) => reply.error(vfs_err_to_errno(e)),
+        if ftype != 0 && ftype != libc::S_IFREG { reply.error(Errno::EPERM); return; }
+        match os_str_to_str(name) {
+            Ok(s) => self.send_entry(self.vfs.create(parent.0, s, mode & 0o7777), reply),
+            Err(e) => reply.error(e),
         }
     }
 
-    fn mkdir(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
-        name: &OsStr,
-        mode: u32,
-        _umask: u32,
-        reply: ReplyEntry,
-    ) {
-        let name = match os_str_to_str(name) {
-            Ok(s) => s,
-            Err(e) => {
-                reply.error(e);
-                return;
-            }
-        };
-        match self.vfs.mkdir(parent.0, name, mode & 0o7777) {
-            Ok(attr) => {
-                let fuse_attr = self.to_fuse_attr(&attr);
-                reply.entry(&self.attr_ttl, &fuse_attr, Generation(attr.generation));
-            }
-            Err(e) => reply.error(vfs_err_to_errno(e)),
+    fn mkdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, reply: ReplyEntry) {
+        match os_str_to_str(name) {
+            Ok(s) => self.send_entry(self.vfs.mkdir(parent.0, s, mode & 0o7777), reply),
+            Err(e) => reply.error(e),
         }
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let name = match os_str_to_str(name) {
-            Ok(s) => s,
-            Err(e) => {
-                reply.error(e);
-                return;
-            }
-        };
-        match self.vfs.unlink(parent.0, name) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(vfs_err_to_errno(e)),
+        match os_str_to_str(name) {
+            Ok(s) => Self::send_empty(self.vfs.unlink(parent.0, s), reply),
+            Err(e) => reply.error(e),
         }
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let name = match os_str_to_str(name) {
-            Ok(s) => s,
-            Err(e) => {
-                reply.error(e);
-                return;
-            }
-        };
-        match self.vfs.rmdir(parent.0, name) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(vfs_err_to_errno(e)),
+        match os_str_to_str(name) {
+            Ok(s) => Self::send_empty(self.vfs.rmdir(parent.0, s), reply),
+            Err(e) => reply.error(e),
         }
     }
 
-    fn symlink(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
-        link_name: &OsStr,
-        target: &Path,
-        reply: ReplyEntry,
-    ) {
-        let name = match os_str_to_str(link_name) {
-            Ok(s) => s,
-            Err(e) => {
-                reply.error(e);
-                return;
-            }
-        };
-        let target_str = match os_str_to_str(target.as_os_str()) {
-            Ok(s) => s,
-            Err(e) => {
-                reply.error(e);
-                return;
-            }
-        };
-        match self.vfs.symlink(parent.0, name, target_str) {
-            Ok(attr) => {
-                let fuse_attr = self.to_fuse_attr(&attr);
-                reply.entry(&self.attr_ttl, &fuse_attr, Generation(attr.generation));
-            }
-            Err(e) => reply.error(vfs_err_to_errno(e)),
+    fn symlink(&self, _req: &Request, parent: INodeNo, link_name: &OsStr, target: &Path, reply: ReplyEntry) {
+        match (os_str_to_str(link_name), os_str_to_str(target.as_os_str())) {
+            (Ok(name), Ok(target_str)) => self.send_entry(self.vfs.symlink(parent.0, name, target_str), reply),
+            (Err(e), _) | (_, Err(e)) => reply.error(e),
         }
     }
 
     fn rename(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
-        name: &OsStr,
-        newparent: INodeNo,
-        newname: &OsStr,
-        flags: RenameFlags,
-        reply: ReplyEmpty,
+        &self, _req: &Request, parent: INodeNo, name: &OsStr,
+        newparent: INodeNo, newname: &OsStr, flags: RenameFlags, reply: ReplyEmpty,
     ) {
         if flags.intersects(RenameFlags::RENAME_EXCHANGE | RenameFlags::RENAME_WHITEOUT) {
             reply.error(Errno::EINVAL);
             return;
         }
-        let old_name = match os_str_to_str(name) {
-            Ok(s) => s,
-            Err(e) => {
-                reply.error(e);
-                return;
-            }
+        let (old_name, new_name) = match (os_str_to_str(name), os_str_to_str(newname)) {
+            (Ok(o), Ok(n)) => (o, n),
+            (Err(e), _) | (_, Err(e)) => { reply.error(e); return; }
         };
-        let new_name = match os_str_to_str(newname) {
-            Ok(s) => s,
-            Err(e) => {
-                reply.error(e);
-                return;
-            }
-        };
-
-        if flags.contains(RenameFlags::RENAME_NOREPLACE) {
-            if let Ok(existing) = self.vfs.lookup(newparent.0, new_name) {
-                self.vfs.forget(existing.ino, 1);
-                reply.error(Errno::EEXIST);
-                return;
-            }
+        if flags.contains(RenameFlags::RENAME_NOREPLACE)
+            && let Ok(existing) = self.vfs.lookup(newparent.0, new_name)
+        {
+            self.vfs.forget(existing.ino, 1);
+            reply.error(Errno::EEXIST);
+            return;
         }
-
-        match self.vfs.rename(parent.0, old_name, newparent.0, new_name) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(vfs_err_to_errno(e)),
-        }
+        Self::send_empty(self.vfs.rename(parent.0, old_name, newparent.0, new_name), reply);
     }
 
     fn open(&self, _req: &Request, _ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
@@ -1053,107 +953,30 @@ impl Filesystem for LayrFuseFs {
         let mut added_any = false;
 
         for idx in start_idx..total_len {
-            let next_off = if idx + 1 >= total_len {
-                EOF_OFFSET
-            } else {
-                encode_dir_offset(cursor_id, (idx + 1) as u32)
-            };
-
-            match idx {
-                0 => {
-                    // Kernel ignores `entry_out` and does NOT increment `nlookup` for `.`.
-                    let attr = match self.vfs.getattr(dir_ino) {
-                        Ok(a) => a,
-                        Err(e) => {
-                            if !added_any {
-                                reply.error(vfs_err_to_errno(e));
-                                return;
-                            }
-                            finished = false;
-                            break;
-                        }
-                    };
-                    let fuse_attr = self.to_fuse_attr(&attr);
-                    if reply.add(
-                        INodeNo(attr.ino),
-                        next_off,
-                        ".",
-                        &self.attr_ttl,
-                        &fuse_attr,
-                        Generation(attr.generation),
-                    ) {
-                        finished = false;
-                        break;
-                    }
-                    added_any = true;
-                }
-                1 => {
-                    // Kernel ignores `entry_out` and does NOT increment `nlookup` for `..`.
-                    let attr = match self
-                        .vfs
-                        .getattr(snapshot.parent_ino)
-                        .or_else(|_| self.vfs.getattr(dir_ino))
-                    {
-                        Ok(a) => a,
-                        Err(e) => {
-                            if !added_any {
-                                reply.error(vfs_err_to_errno(e));
-                                return;
-                            }
-                            finished = false;
-                            break;
-                        }
-                    };
-                    let fuse_attr = self.to_fuse_attr(&attr);
-                    if reply.add(
-                        INodeNo(attr.ino),
-                        next_off,
-                        "..",
-                        &self.attr_ttl,
-                        &fuse_attr,
-                        Generation(attr.generation),
-                    ) {
-                        finished = false;
-                        break;
-                    }
-                    added_any = true;
-                }
+            let next_off = if idx + 1 >= total_len { EOF_OFFSET } else { encode_dir_offset(cursor_id, (idx + 1) as u32) };
+            let (name, res, is_lookup): (&str, Result<layr_vfs_core::FileAttr, VfsError>, bool) = match idx {
+                0 => (".", self.vfs.getattr(dir_ino), false),
+                1 => ("..", self.vfs.getattr(snapshot.parent_ino).or_else(|_| self.vfs.getattr(dir_ino)), false),
                 _ => {
                     let entry = &snapshot.entries[idx - 2];
-                    // Every non-dot entry returned via READDIRPLUS increments kernel `nlookup`
-                    // by 1 (matching `LineVfs::lookup`).
-                    match self.vfs.lookup(dir_ino, &entry.name) {
-                        Ok(attr) => {
-                            let fuse_attr = self.to_fuse_attr(&attr);
-                            let full = reply.add(
-                                INodeNo(attr.ino),
-                                next_off,
-                                &entry.name,
-                                &self.attr_ttl,
-                                &fuse_attr,
-                                Generation(attr.generation),
-                            );
-                            if full {
-                                // Buffer full: kernel never received this entry, so undo the lookup!
-                                self.vfs.forget(attr.ino, 1);
-                                finished = false;
-                                break;
-                            }
-                            added_any = true;
-                        }
-                        Err(VfsError::NotFound) => {
-                            // Concurrently unlinked after snapshot capture; skip cleanly.
-                            continue;
-                        }
-                        Err(e) => {
-                            if !added_any {
-                                reply.error(vfs_err_to_errno(e));
-                                return;
-                            }
-                            finished = false;
-                            break;
-                        }
+                    (&entry.name, self.vfs.lookup(dir_ino, &entry.name), true)
+                }
+            };
+            match res {
+                Ok(attr) => {
+                    let fuse_attr = self.to_fuse_attr(&attr);
+                    if reply.add(INodeNo(attr.ino), next_off, name, &self.attr_ttl, &fuse_attr, Generation(attr.generation)) {
+                        if is_lookup { self.vfs.forget(attr.ino, 1); }
+                        finished = false;
+                        break;
                     }
+                    added_any = true;
+                }
+                Err(VfsError::NotFound) if is_lookup => continue,
+                Err(e) => {
+                    if !added_any { reply.error(vfs_err_to_errno(e)); return; }
+                    finished = false;
+                    break;
                 }
             }
         }

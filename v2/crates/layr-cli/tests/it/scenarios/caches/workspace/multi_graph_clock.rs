@@ -1044,3 +1044,54 @@ fn five_cargo_caches_stay_warm_after_unrelated_workspace_symlink_is_committed() 
     fs::remove_dir_all(&home)?;
     Ok(())
 }
+
+/// Repeated `layr run --work` reuses its isolated per-line `run-work` cache slot (even across
+/// Cargo exit-101 iterations) without mutating the source line's workspace cache, and keeps
+/// previously dirty files fresh if reverted on a subsequent run.
+#[test]
+fn run_work_slot_warms_repeats_without_touching_source_cache() -> anyhow::Result<()> {
+    let fx = crate::support::RepoFixture::init("run-work-slot", "app");
+    fs::write(fx.main.join("layr.toml"), "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n")?;
+    fs::write(fx.main.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")?;
+    fs::create_dir_all(fx.main.join("src"))?;
+    fs::write(fx.main.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n")?;
+    fx.layr(&fx.main, ["snap", "-m", "init"]).ok()?;
+
+    // Dirty `src/lib.rs` and run a simulated Cargo exit-101 build that populates `target/dep.rlib`.
+    fs::write(fx.main.join("src/lib.rs"), "pub fn v() -> i32 { 2 }\n")?;
+    let r1 = fx.layr(&fx.main, [
+        "run", "--work", "--", "sh", "-c",
+        "mkdir -p target/debug && echo dep > target/debug/dep.rlib && exit 101",
+    ]).run()?;
+    assert_eq!(r1.status_code, Some(101));
+    assert!(!fx.main.join("target/debug/dep.rlib").exists(), "run --work must never mutate source line target/");
+
+    // Second `run --work` sees the warmed `dep.rlib` from the isolated `.work-slots` slot AND keeps
+    // clean untouched `Cargo.toml` strictly older than `dep.rlib` (not falsely marked dirty on cold start!).
+    let r2 = fx.layr(&fx.main, [
+        "run", "--work", "--", "sh", "-c",
+        "test -f target/debug/dep.rlib && test target/debug/dep.rlib -nt Cargo.toml && cat target/debug/dep.rlib",
+    ]).ok()?;
+    assert!(r2.stdout.contains("dep"), "expected warmed run-work slot artifact, got: {}", r2.stdout);
+
+    // Reverting `src/lib.rs` back to HEAD must keep `src/lib.rs` newer than `dep.rlib` (`D_1 ∪ D_2`).
+    fs::write(fx.main.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n")?;
+    let r3 = fx.layr(&fx.main, [
+        "run", "--work", "--", "sh", "-c",
+        "test src/lib.rs -nt target/debug/dep.rlib",
+    ]).run()?;
+    assert!(r3.success, "reverted previously-dirty file must stay newer than cached output: {}", r3.stderr);
+
+    // Closing a line and running `sys gc` with no `run-*` dirs prunes its `.work-slots` entry.
+    fx.layr(&fx.main, ["fork", "temp"]).ok()?;
+    let temp = fx.line("temp");
+    fx.layr(&temp, ["run", "--work", "--", "sh", "-c", "mkdir -p target/debug && echo t > target/debug/t.rlib"]).ok()?;
+    let slots_root = fx.sb.home().join("projects/app/caches/.work-slots");
+    let before = fs::read_dir(&slots_root)?.count();
+    assert_eq!(before, 2, "expected 2 line work-slot dirs (main + temp)");
+    fx.layr(&fx.main, ["close", "temp"]).ok()?;
+    fx.layr(&fx.main, ["sys", "gc", "--grace-secs", "0"]).ok()?;
+    let after = fs::read_dir(&slots_root)?.count();
+    assert_eq!(after, 1, "sys gc must prune deleted line's .work-slots dir even with no run-* dirs");
+    Ok(())
+}

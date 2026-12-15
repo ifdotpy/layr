@@ -381,29 +381,8 @@ impl ActionCache {
         }
 
         // 1b. Local L1 miss -> check configured Layr peer remote(s) read-through.
-        if let Some(rem) = remote {
-            match rem.get_action(&key) {
-                RemoteActionGet::Hit(expected_oid, raw) => {
-                    if let Ok(obj_bytes) = decode_artifact(&raw) {
-                        if let Ok(stored_oid) = pool.put_blob(&raw) {
-                            if stored_oid == expected_oid {
-                                restore(&obj_bytes)?;
-                                upsert_action_row(db, &key, &stored_oid, raw.len() as i64)?;
-                                let _ = bump_counter(db, CounterKind::RemoteHit);
-                                return Ok(ActionLookupOutcome::Hit {
-                                    key,
-                                    object_id: stored_oid,
-                                });
-                            }
-                        }
-                    }
-                    let _ = bump_counter(db, CounterKind::RemoteError);
-                }
-                RemoteActionGet::Error => {
-                    let _ = bump_counter(db, CounterKind::RemoteError);
-                }
-                RemoteActionGet::Miss => {}
-            }
+        if let Some(oid) = fetch_remote_artifact(pool, db, remote, &key, CounterKind::RemoteHit, &restore)? {
+            return Ok(ActionLookupOutcome::Hit { key, object_id: oid });
         }
 
         Ok(ActionLookupOutcome::Miss(prepared))
@@ -1389,31 +1368,38 @@ fn try_direct_mode_hit(
         }
     }
 
-    if let Some(rem) = remote {
-        match rem.get_action(&key) {
-            RemoteActionGet::Hit(expected_oid, raw) => {
-                if let Ok(obj_bytes) = decode_artifact(&raw) {
-                    if let Ok(stored_oid) = pool.put_blob(&raw) {
-                        if stored_oid == expected_oid {
-                            restore(&obj_bytes)?;
-                            upsert_action_row(db, &key, &stored_oid, raw.len() as i64)?;
-                            let _ = bump_counter(db, CounterKind::DirectRemoteHit);
-                            return Ok(Some(ActionExecOutcome::Hit {
-                                key,
-                                object_id: stored_oid,
-                            }));
-                        }
-                    }
-                }
-                let _ = bump_counter(db, CounterKind::RemoteError);
-            }
-            RemoteActionGet::Error => {
-                let _ = bump_counter(db, CounterKind::RemoteError);
-            }
-            RemoteActionGet::Miss => {}
-        }
+    if let Some(oid) = fetch_remote_artifact(pool, db, remote, &key, CounterKind::DirectRemoteHit, &restore)? {
+        return Ok(Some(ActionExecOutcome::Hit { key, object_id: oid }));
     }
 
+    Ok(None)
+}
+
+fn fetch_remote_artifact(
+    pool: &ObjectPool,
+    db: &ProjectDb,
+    remote: Option<&dyn ActionCacheRemote>,
+    key: &str,
+    hit_counter: CounterKind,
+    restore: &dyn Fn(&[u8]) -> Result<()>,
+) -> Result<Option<ObjectId>> {
+    let Some(rem) = remote else { return Ok(None); };
+    match rem.get_action(key) {
+        RemoteActionGet::Hit(expected_oid, raw) => {
+            if let Ok(obj_bytes) = decode_artifact(&raw)
+                && let Ok(stored_oid) = pool.put_blob(&raw)
+                && stored_oid == expected_oid
+            {
+                restore(&obj_bytes)?;
+                upsert_action_row(db, key, &stored_oid, raw.len() as i64)?;
+                let _ = bump_counter(db, hit_counter);
+                return Ok(Some(stored_oid));
+            }
+            let _ = bump_counter(db, CounterKind::RemoteError);
+        }
+        RemoteActionGet::Error => { let _ = bump_counter(db, CounterKind::RemoteError); }
+        RemoteActionGet::Miss => {}
+    }
     Ok(None)
 }
 

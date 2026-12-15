@@ -426,61 +426,35 @@ impl Repo {
                 (_, Some(o), Some(t)) if o.same_as(t) => {
                     out.insert(p.clone(), o.clone());
                 }
-                // Divergent modification on both sides -> decompress only these 3 blobs
-                (Some(b), Some(o), Some(t)) => {
-                    if o.is_symlink() != t.is_symlink() || o.is_gitlink() || t.is_gitlink() || b.is_gitlink() {
+                // Divergent modification or add/add on both sides -> decompress only these blobs
+                (base_opt, Some(o), Some(t)) => {
+                    if o.is_symlink() != t.is_symlink() || o.is_gitlink() || t.is_gitlink() || base_opt.is_some_and(GitTreeLeaf::is_gitlink) {
                         conflicted.push(p.clone());
                         out.insert(p.clone(), o.clone());
-                    } else if o.oid == t.oid {
-                        let mode = if (o.mode & 0o111) == (b.mode & 0o111) {
-                            t.mode
-                        } else {
-                            o.mode
-                        };
-                        out.insert(p.clone(), GitTreeLeaf { mode, oid: o.oid });
                     } else {
-                        let bb = self.read_blob_bytes(&b.oid)?;
-                        let ob = self.read_blob_bytes(&o.oid)?;
-                        let tb = self.read_blob_bytes(&t.oid)?;
-                        let mut res = merge_3way_for_path(Some(p), &bb, &ob, &tb);
-                        if res.has_conflicts && let Some(content) = try_union(p, &bb, &ob, &tb)? {
-                            res = crate::conflict::MergeOutcome { content, has_conflicts: false, auto_resolved: false };
-                        }
-                        if res.has_conflicts {
-                            conflicted.push(p.clone());
-                            hunks.extend(extract_conflict_hunks(p, &res.content));
-                        } else if res.auto_resolved {
-                            auto_resolved.push(p.clone());
-                        }
-                        let new_oid = self.pool.put_git_object(GitObjKind::Blob, &res.content)?;
-                        let mode = if (o.mode & 0o111) == (b.mode & 0o111) {
-                            t.mode
+                        let mode = match base_opt {
+                            Some(b) if (o.mode & 0o111) == (b.mode & 0o111) => t.mode,
+                            _ => o.mode,
+                        };
+                        let new_oid = if o.oid == t.oid {
+                            o.oid
                         } else {
-                            o.mode
+                            let bb = match base_opt { Some(b) => self.read_blob_bytes(&b.oid)?, None => Vec::new() };
+                            let ob = self.read_blob_bytes(&o.oid)?;
+                            let tb = self.read_blob_bytes(&t.oid)?;
+                            let mut res = merge_3way_for_path(Some(p), &bb, &ob, &tb);
+                            if res.has_conflicts && let Some(content) = try_union(p, &bb, &ob, &tb)? {
+                                res = crate::conflict::MergeOutcome { content, has_conflicts: false, auto_resolved: false };
+                            }
+                            if res.has_conflicts {
+                                conflicted.push(p.clone());
+                                hunks.extend(extract_conflict_hunks(p, &res.content));
+                            } else if res.auto_resolved {
+                                auto_resolved.push(p.clone());
+                            }
+                            self.pool.put_git_object(GitObjKind::Blob, &res.content)?
                         };
                         out.insert(p.clone(), GitTreeLeaf { mode, oid: new_oid });
-                    }
-                }
-                // Both sides added the same path with different contents
-                (None, Some(o), Some(t)) => {
-                    if o.is_symlink() != t.is_symlink() || o.is_gitlink() || t.is_gitlink() {
-                        conflicted.push(p.clone());
-                        out.insert(p.clone(), o.clone());
-                    } else {
-                        let ob = self.read_blob_bytes(&o.oid)?;
-                        let tb = self.read_blob_bytes(&t.oid)?;
-                        let mut res = merge_3way_for_path(Some(p), &[], &ob, &tb);
-                        if res.has_conflicts && let Some(content) = try_union(p, &[], &ob, &tb)? {
-                            res = crate::conflict::MergeOutcome { content, has_conflicts: false, auto_resolved: false };
-                        }
-                        if res.has_conflicts {
-                            conflicted.push(p.clone());
-                            hunks.extend(extract_conflict_hunks(p, &res.content));
-                        } else if res.auto_resolved {
-                            auto_resolved.push(p.clone());
-                        }
-                        let new_oid = self.pool.put_git_object(GitObjKind::Blob, &res.content)?;
-                        out.insert(p.clone(), GitTreeLeaf { mode: o.mode, oid: new_oid });
                     }
                 }
                 (None, Some(o), None) => {
@@ -1032,6 +1006,69 @@ impl Repo {
         Ok((scan.changes, scan.dirty))
     }
 
+    fn load_stat_cache(&self, line_name: &str, trusted: bool) -> HashMap<String, StatEntry> {
+        if !trusted { return HashMap::new(); }
+        self.db
+            .query_vec(
+                "SELECT path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid FROM stat_cache WHERE line_name = ?1",
+                params![line_name],
+                StatEntry::from_row,
+            )
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    }
+
+    fn stat_hash_file(
+        path: &Path,
+        meta: &fs::Metadata,
+        rel: &str,
+        stat_map: &HashMap<String, StatEntry>,
+        root_dev: Option<i64>,
+        now_sec: i64,
+        keep_bytes: bool,
+    ) -> Result<(u32, GitOid, Option<Vec<u8>>, Option<StatEntry>)> {
+        let stat = StatEntry::from_meta(meta, String::new());
+        let reusable = meta.is_file() && stat.reusable(root_dev, now_sec);
+        if reusable && let Some(e) = stat_map.get(rel).filter(|e| e.matches(&stat))
+            && let Ok(oid) = GitOid::from_hex(&e.git_oid)
+        {
+            layr_objects::cost::inc(layr_objects::cost::Cost::StatCacheHits);
+            return Ok((stat.mode as u32, oid, None, None));
+        }
+        if !keep_bytes && meta.is_file() {
+            // Stream file bytes in 64 KiB chunks so multi-GB files never spike RAM during `fork --from-line`.
+            let (oid, len) = layr_objects::hash_git_blob_file(path, meta.len())?;
+            layr_objects::cost::inc(layr_objects::cost::Cost::FilesHashed);
+            layr_objects::cost::add(layr_objects::cost::Cost::BytesHashed, len);
+            let update = reusable.then(|| StatEntry { git_oid: oid.to_hex(), ..stat });
+            return Ok((FlatFile::mode(meta), oid, None, update));
+        }
+        let file = FlatFile::read(path, meta)?;
+        layr_objects::cost::inc(layr_objects::cost::Cost::FilesHashed);
+        layr_objects::cost::add(layr_objects::cost::Cost::BytesHashed, file.bytes.len() as u64);
+        let oid = git_hash(GitObjKind::Blob, &file.bytes);
+        let update = reusable.then(|| StatEntry { git_oid: oid.to_hex(), ..stat });
+        Ok((file.mode, oid, keep_bytes.then_some(file.bytes), update))
+    }
+
+    /// Compare all visible files, including private edits, without storing private data in Git.
+    pub(crate) fn fork_files(&self, line: &LineRecord, isolated: &[String]) -> Result<BTreeMap<String, (u32, GitOid)>> {
+        let root = Path::new(&line.path);
+        let layers = self.effective_layers_for_line(root)?;
+        let root_dev = trusted_device(root);
+        let stat_map = self.load_stat_cache(&line.name, root_dev.is_some());
+        let now_sec = now_unix();
+        let mut files = BTreeMap::new();
+        let links = self.walk_workspace(line, &layers, isolated, |rel, _, path, meta| {
+            let (mode, oid, _, _) = Self::stat_hash_file(path, meta, &rel, &stat_map, root_dev, now_sec, false)?;
+            files.insert(rel, (mode, oid));
+            Ok(())
+        })?;
+        for (p, oid) in links { files.insert(p, (0o160000, oid)); }
+        Ok(files)
+    }
+
     pub(crate) fn scan_layers(&self, line: &LineRecord, layers: &[LayerRecord]) -> Result<WorkspaceScan> {
         self.scan_layers_against(line, layers, None)
     }
@@ -1050,23 +1087,9 @@ impl Repo {
         }
         self.sync_git_alternates_if_stale(&root.join(".git"));
 
-        // Load existing stat_cache for this line in one fast SQLite read.
         let root_dev = trusted_device(root);
         let trusted_ctime = root_dev.is_some();
-        let stat_map: HashMap<String, StatEntry> = if trusted_ctime {
-            self.db
-                .query_vec(
-                    "SELECT path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid
-                     FROM stat_cache WHERE line_name = ?1",
-                    params![line.name],
-                    StatEntry::from_row,
-                )
-                .unwrap_or_default()
-                .into_iter()
-                .collect()
-        } else {
-            HashMap::new()
-        };
+        let stat_map = self.load_stat_cache(&line.name, trusted_ctime);
 
         let now_sec = now_unix();
         let mut scan = WorkspaceScan::default();
@@ -1087,24 +1110,9 @@ impl Repo {
                 return Ok(());
             };
             seen_git_paths.insert(rel.clone());
-            // Only reuse regular files on the root device outside the racy timestamp window.
-            let stat = StatEntry::from_meta(meta, String::new());
-            let reusable = meta.is_file() && stat.reusable(root_dev, now_sec);
-            if reusable && let Some(entry) = stat_map.get(&rel).filter(|e| e.matches(&stat))
-                && let Ok(oid) = GitOid::from_hex(&entry.git_oid)
-            {
-                layr_objects::cost::inc(layr_objects::cost::Cost::StatCacheHits);
-                files.insert(rel, (GitTreeLeaf::from_git_mode(stat.mode as u32, oid), None));
-            } else {
-                let file = FlatFile::read(path, meta)?;
-                layr_objects::cost::inc(layr_objects::cost::Cost::FilesHashed);
-                layr_objects::cost::add(layr_objects::cost::Cost::BytesHashed, file.bytes.len() as u64);
-                let oid = git_hash(GitObjKind::Blob, &file.bytes);
-                if reusable {
-                    stat_updates.push((rel.clone(), StatEntry { git_oid: oid.to_hex(), ..stat }));
-                }
-                files.insert(rel, (GitTreeLeaf::from_git_mode(file.mode, oid), Some(file.bytes)));
-            }
+            let (mode, oid, bytes, update) = Self::stat_hash_file(path, meta, &rel, &stat_map, root_dev, now_sec, true)?;
+            if let Some(u) = update { stat_updates.push((rel.clone(), u)); }
+            files.insert(rel, (GitTreeLeaf::from_git_mode(mode, oid), bytes));
             Ok(())
         })?;
 

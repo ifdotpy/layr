@@ -642,84 +642,65 @@ impl DaemonState {
         Ok(())
     }
 
+    fn clean_state_id(state_id: &str) -> Result<&str> {
+        let clean = state_id.trim();
+        if clean.is_empty() || clean.contains('/') || clean.contains('\\') || clean.contains("..") {
+            bail!("invalid from_state identifier '{state_id}'");
+        }
+        Ok(clean)
+    }
+
+    fn resolve_from_state_target(
+        &self,
+        state_id: &str,
+        peer_url: Option<&str>,
+        s3_url: Option<&str>,
+    ) -> Result<(String, ObjectId, RemoteChunkFetcher)> {
+        let clean_id = Self::clean_state_id(state_id)?;
+        let state_oid = ObjectId::from_hex(clean_id)
+            .with_context(|| format!("invalid from_state ObjectId '{clean_id}'"))?;
+        let fetcher = RemoteChunkFetcher::from_urls(&self.cfg.layr_home, peer_url, s3_url)?;
+        self.ensure_blob_local(state_oid, &fetcher)?;
+        let raw = self.pool.get_blob(&state_oid)?;
+        let target_tree_id = if Tree::decode(&raw).is_ok() {
+            state_oid
+        } else if let Ok(snap) = serde_json::from_slice::<crate::debug::DebugSnapshotManifest>(&raw) {
+            let hex = snap.body.overlay_tree_id.as_deref().or(snap.body.capture_tree_id.as_deref())
+                .ok_or_else(|| anyhow!("debug snapshot '{clean_id}' contains no artifact tree"))?;
+            ObjectId::from_hex(hex)?
+        } else {
+            bail!("state '{clean_id}' is neither a Layr tree nor a debug snapshot manifest");
+        };
+        Ok((clean_id.to_string(), target_tree_id, fetcher))
+    }
+
     /// Resolve a frozen PR `state_id` into an immutable local directory under
     /// `<data_root>/states/<state_id>` for zero-copy read-only `lowerdir` composition.
-    ///
-    /// Checks `<data_root>/states/<state_id>` first; if absent, fetches its blobs from local
-    /// `ObjectPool` or configured `peer`/`s3` and materializes them atomically via staging rename.
     pub fn resolve_from_state_dir(
         &self,
         state_id: &str,
         peer_url: Option<&str>,
         s3_url: Option<&str>,
     ) -> Result<PathBuf> {
-        let clean_id = state_id.trim();
-        if clean_id.is_empty()
-            || clean_id.contains('/')
-            || clean_id.contains('\\')
-            || clean_id.contains("..")
-        {
-            bail!("invalid from_state identifier '{state_id}'");
-        }
-
+        let clean_id = Self::clean_state_id(state_id)?;
         let states_root = self.cfg.data_root.join("states");
         let state_dir = states_root.join(clean_id);
-        if state_dir.is_dir() {
-            return Ok(state_dir);
-        }
-
-        // Serialize concurrent pod mounts referencing the same state_id so it materializes once.
+        if state_dir.is_dir() { return Ok(state_dir); }
         let _guard = self.state_materialize_lock.lock().unwrap();
-        if state_dir.is_dir() {
-            return Ok(state_dir);
-        }
-
+        if state_dir.is_dir() { return Ok(state_dir); }
         fs::create_dir_all(&states_root)?;
-        let state_oid = ObjectId::from_hex(clean_id)
-            .with_context(|| format!("invalid from_state ObjectId '{clean_id}'"))?;
-        let fetcher = RemoteChunkFetcher::from_urls(&self.cfg.layr_home, peer_url, s3_url)?;
-        self.ensure_blob_local(state_oid, &fetcher)?;
-
-        let raw = self.pool.get_blob(&state_oid)?;
-        let target_tree_id = if Tree::decode(&raw).is_ok() {
-            state_oid
-        } else if let Ok(snap) = serde_json::from_slice::<crate::debug::DebugSnapshotManifest>(&raw)
-        {
-            let hex = snap
-                .body
-                .overlay_tree_id
-                .as_deref()
-                .or(snap.body.capture_tree_id.as_deref())
-                .ok_or_else(|| anyhow!("debug snapshot '{clean_id}' contains no artifact tree"))?;
-            ObjectId::from_hex(hex)?
-        } else {
-            bail!("state '{clean_id}' is neither a Layr tree nor a debug snapshot manifest");
-        };
-
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let (clean_id, target_tree_id, fetcher) = self.resolve_from_state_target(clean_id, peer_url, s3_url)?;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let staging_dir = states_root.join(format!(".tmp-{clean_id}-{}-{nonce}", std::process::id()));
         fs::create_dir_all(&staging_dir)?;
-
         if let Err(err) = self.materialize_tree_to_dir(target_tree_id, &fetcher, &staging_dir) {
             let _ = fs::remove_dir_all(&staging_dir);
             return Err(err);
         }
-
         if let Err(err) = fs::rename(&staging_dir, &state_dir) {
             let _ = fs::remove_dir_all(&staging_dir);
-            if state_dir.is_dir() {
-                return Ok(state_dir);
-            }
-            return Err(err).with_context(|| {
-                format!(
-                    "publish materialized state {} -> {}",
-                    staging_dir.display(),
-                    state_dir.display()
-                )
-            });
+            if state_dir.is_dir() { return Ok(state_dir); }
+            return Err(err).with_context(|| format!("publish materialized state {} -> {}", staging_dir.display(), state_dir.display()));
         }
         prune_old_state_dirs(&states_root, MAX_CACHED_STATE_DIRS);
         Ok(state_dir)
@@ -734,45 +715,11 @@ impl DaemonState {
         peer_url: Option<&str>,
         s3_url: Option<&str>,
     ) -> Result<Option<ObjectId>> {
-        let clean_id = state_id.trim();
-        if clean_id.is_empty()
-            || clean_id.contains('/')
-            || clean_id.contains('\\')
-            || clean_id.contains("..")
-        {
-            bail!("invalid from_state identifier '{state_id}'");
-        }
-        let state_oid = ObjectId::from_hex(clean_id)
-            .with_context(|| format!("invalid from_state ObjectId '{clean_id}'"))?;
-        let fetcher = RemoteChunkFetcher::from_urls(&self.cfg.layr_home, peer_url, s3_url)?;
-        self.ensure_blob_local(state_oid, &fetcher)?;
-
-        let raw = self.pool.get_blob(&state_oid)?;
-        let target_tree_id = if Tree::decode(&raw).is_ok() {
-            state_oid
-        } else if let Ok(snap) = serde_json::from_slice::<crate::debug::DebugSnapshotManifest>(&raw)
-        {
-            let hex = snap
-                .body
-                .overlay_tree_id
-                .as_deref()
-                .or(snap.body.capture_tree_id.as_deref())
-                .ok_or_else(|| anyhow!("debug snapshot '{clean_id}' contains no artifact tree"))?;
-            ObjectId::from_hex(hex)?
-        } else {
-            bail!("state '{clean_id}' is neither a Layr tree nor a debug snapshot manifest");
-        };
-
+        let (_, target_tree_id, fetcher) = self.resolve_from_state_target(state_id, peer_url, s3_url)?;
         self.ensure_blob_local(target_tree_id, &fetcher)?;
         let tree_raw = self.pool.get_blob(&target_tree_id)?;
         let tree = Tree::decode(&tree_raw)?;
-        if tree.entries.contains_key(IMAGE_ENTRY_MANIFEST)
-            && tree.entries.contains_key(IMAGE_ENTRY_EROFS)
-        {
-            Ok(Some(target_tree_id))
-        } else {
-            Ok(None)
-        }
+        Ok((tree.entries.contains_key(IMAGE_ENTRY_MANIFEST) && tree.entries.contains_key(IMAGE_ENTRY_EROFS)).then_some(target_tree_id))
     }
 
     /// Evict least-recently-used RO EROFS mounts not referenced by any active pod when idle RO

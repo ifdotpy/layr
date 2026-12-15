@@ -26,6 +26,7 @@
 | `multi_graph_clock` | `five_cargo_caches_stay_warm_after_unrelated_workspace_symlink_is_committed` | five cargo caches stay warm after unrelated workspace symlink is committed |
 | `multi_graph_clock` | `folders_of_an_ancestor_cache_do_not_dirty_an_exact_graph` | An ancestor graph with outputs in folders, and an exact graph. The restore creates the |
 | `multi_graph_clock` | `relative_build_graph_survives_restore_and_fork` | relative build graph survives restore and fork |
+| `multi_graph_clock` | `run_work_slot_warms_repeats_without_touching_source_cache` | Repeated `layr run --work` reuses its isolated per-line `run-work` cache slot (even across |
 | `multi_graph_clock` | `siso_relocates_its_own_state_in_the_final_directory` | siso relocates its own state in the final directory |
 | `toolchains` | `a_build_from_a_clock_ahead_cannot_hide_source_edits` | a build from a clock ahead cannot hide source edits |
 | `toolchains` | `cache_stats_count_parallel_compiler_processes` | cache stats count parallel compiler processes |

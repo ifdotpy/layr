@@ -879,12 +879,18 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
     if ctx.json {
         ctx.emit_json(&report)?;
     } else {
-        println!("Pulled from '{rname}': {} blobs, {} git objects, {} commits, {} refs",
-            report.transferred_blobs, report.transferred_git, report.synced_commits, report.synced_refs);
-        if !report.synced_git_layers.is_empty() { println!("  git layers mounted: {}", report.synced_git_layers.join(", ")); }
-        for (lname, _) in &report.skipped_unauthorized_layers {
-            println!("  skipped unauthorized git layer '{lname}' (access denied / unreachable — mounted authorized layers only)");
-        }
+        emit_pull_git_layers_summary(ctx, &format!("Pulled from '{rname}'"), &report)?;
+    }
+    Ok(())
+}
+
+fn emit_pull_git_layers_summary(ctx: &CliCtx, headline: &str, report: &layr_net::SyncReport) -> Result<()> {
+    if ctx.json { return ctx.emit_json(report); }
+    println!("{headline}: {} blobs, {} git objects, {} commits, {} refs",
+        report.transferred_blobs, report.transferred_git, report.synced_commits, report.synced_refs);
+    if !report.synced_git_layers.is_empty() { println!("  git layers mounted: {}", report.synced_git_layers.join(", ")); }
+    for (lname, _) in &report.skipped_unauthorized_layers {
+        println!("  skipped unauthorized git layer '{lname}' (access denied / unreachable — mounted authorized layers only)");
     }
     Ok(())
 }
@@ -943,17 +949,7 @@ pub fn cmd_clone(
     rep.synced_git_layers = gl_rep.synced.iter().map(|(l, _)| l.clone()).collect();
     rep.skipped_unauthorized_layers = gl_rep.skipped_unauthorized;
     clone_guard.commit();
-    if ctx.json {
-        ctx.emit_json(&rep)?;
-    } else {
-        println!("Cloned '{}' from '{}': {} blobs, {} git objects, {} commits, {} refs",
-            project, rname, rep.transferred_blobs, rep.transferred_git, rep.synced_commits, rep.synced_refs);
-        if !rep.synced_git_layers.is_empty() { println!("  git layers mounted: {}", rep.synced_git_layers.join(", ")); }
-        for (lname, _) in &rep.skipped_unauthorized_layers {
-            println!("  skipped unauthorized git layer '{lname}' (access denied / unreachable — mounted authorized layers only)");
-        }
-    }
-    Ok(())
+    emit_pull_git_layers_summary(ctx, &format!("Cloned '{project}' from '{rname}'"), &rep)
 }
 
 pub fn cmd_host_start(

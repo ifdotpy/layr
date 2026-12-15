@@ -134,7 +134,9 @@ pub fn run(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<Report> {
     if marker.is_none() {
         opts.command = adapters::command(&opts.command);
     }
-    let mut series = Series { repo: &repo, delta, spec: cmd_collab::run_spec(ctx, opts)?, runs: 0 };
+    let mut spec = cmd_collab::run_spec(ctx, opts)?;
+    spec.isolate_work_cache = true;
+    let mut series = Series { repo: &repo, delta, spec, runs: 0 };
     let (base, a) = series.endpoint(&[], false)?;
     let (mut current, b) = series.endpoint(&all, true)?;
     let (finding, exit_code) = if let Some(marker) = marker {

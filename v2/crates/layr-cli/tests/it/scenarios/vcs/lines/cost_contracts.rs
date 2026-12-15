@@ -311,3 +311,38 @@ fn clean_merge_scales_as_o_changed_not_o_tree() {
         SqlWriteTxns: Scaling::Const,
     });
 }
+
+/// `sys gc` opens the SQLite DB a bounded constant number of times independent of commit history
+/// depth (no per-commit `DbOpens` N+1).
+#[test]
+fn sys_gc_db_opens_stay_constant_across_history_depth() {
+    let setup_depth = |label: &str, commits: usize| -> RepoFixture {
+        let fx = RepoFixture::init(label, "app");
+        for i in 0..commits {
+            fs::write(fx.main.join("counter.txt"), format!("{i}\n")).unwrap();
+            fx.layr(&fx.main, ["snap", "-m", &format!("c{i}")]).ok().unwrap();
+        }
+        fx
+    };
+    let fx20 = setup_depth("cost-gc-20", 20);
+    let fx40 = setup_depth("cost-gc-40", 40);
+    let (_, m20) = fx20.layr(&fx20.main, ["sys", "gc", "--json"]).measure().unwrap();
+    let (_, m40) = fx40.layr(&fx40.main, ["sys", "gc", "--json"]).measure().unwrap();
+    assert_cost!(m20, { DbOpens <= 25 });
+    assert_cost!(m40, { DbOpens <= 25 });
+    assert_scaling!(m20, m40, { DbOpens: Scaling::Const });
+}
+
+/// `fork --from-line` reuses the source line's warm `stat_cache` for pre/post source checks and
+/// hashes only the newly copied destination tree once to verify copy integrity.
+#[test]
+fn fork_from_line_reuses_warm_stat_cache() {
+    let (fx, settled_sec) = setup_seeded_repo("cost-fork-from-line", 100);
+    if !has_trusted_ctime(&fx) {
+        return;
+    }
+    wait_past_racy_ctime_window(settled_sec);
+    fx.layr(&fx.main, ["status", "--json"]).ok().unwrap();
+    let (_, m) = fx.layr(&fx.main, ["fork", "child", "--from-line", "main", "--json"]).measure().unwrap();
+    assert_cost!(m, { FilesHashed == 100, StatCacheHits >= 200 });
+}

@@ -708,6 +708,130 @@ impl CacheManager {
         Ok(Some(rep))
     }
 
+    /// Compute a prefix-grouped slot key (`<scope_prefix>-<commit_hash>`) for an isolated per-line
+    /// `run --work` build cache so saving a new commit's slot prunes obsolete commits for the same
+    /// `(line_instance, cache_name, no_private)`.
+    pub fn work_slot_key(commit_oid: &str, no_private: bool, cache_name: &str) -> (String, String) {
+        let mut scope = blake3::Hasher::new();
+        scope.update(if no_private { b"1\0" } else { b"0\0" });
+        scope.update(cache_name.as_bytes());
+        let pfx = scope.finalize().to_hex()[..16].to_string();
+        let ch = blake3::hash(commit_oid.as_bytes()).to_hex()[..16].to_string();
+        (pfx.clone(), format!("{pfx}-{ch}"))
+    }
+
+    /// Restore an isolated per-line `run --work` build cache slot into `ephemeral_line`'s managed
+    /// backing directory (mounted as a symlink at `run_root/<decl.path>`), preserving full source
+    /// line isolation and marking `prev_dirty ∪ current_dirty` fresh in `batch`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_work_slot(
+        repo: &Repo, src_storage_key: &str, slot_key: &str, ephemeral_line: &LineRecord, name: &str,
+        decl: &CacheDecl, commit_oid: &str, run_root: &Path, batch: &mut RestoreBatch,
+        accumulated_dirty: &mut std::collections::BTreeSet<String>,
+    ) -> Result<Option<MaterializeReport>> {
+        let handler = adapter_for_name(&decl.adapter);
+        if handler.in_workspace() || !handler.uses_mtime() { return Ok(None); }
+        Repo::validate_workspace_rel_path(run_root, &decl.path)?;
+        let slots_root = repo.project_dir.join("caches").join(".work-slots").join(src_storage_key);
+        let (slot_dir, lock_path) = (slots_root.join(slot_key), slots_root.join(format!("{slot_key}.lock")));
+        if !lock_path.exists() { return Ok(None); }
+        let lock = fs::OpenOptions::new().read(true).write(true).open(&lock_path)?;
+        lock.lock_shared()?;
+        if !fs::symlink_metadata(&slot_dir).is_ok_and(|m| m.is_dir()) { return Ok(None); }
+        let Ok(meta_raw) = fs::read(slot_dir.join(".layr-work-slot.json")) else { return Ok(None); };
+        let Ok(meta) = serde_json::from_slice::<WorkSlotMeta>(&meta_raw) else { return Ok(None); };
+        let platform = PlatformKey::for_workspace(&decl.adapter, run_root);
+        if meta.commit_oid != commit_oid || !platform.known() || meta.platform != platform { return Ok(None); }
+        let backing = cache_native_dir(&repo.project_dir, &ephemeral_line.name, name, &decl.path);
+        validate_cache_dir(repo, &backing)?;
+        let tmp = tmp_sibling(&backing, "wslot")?;
+        let res = (|| -> Result<MaterializeReport> {
+            copy_slot_dir_contained(&slot_dir, &tmp, Some(".layr-work-slot.json"))?;
+            let (reloc, eff) = relocate_dir(&tmp, run_root, &decl.path, &decl.adapter, meta.baseline_mtime, true, true)?;
+            accumulated_dirty.extend(meta.dirty_paths.iter().cloned());
+            batch.dirty.extend(meta.dirty_paths);
+            batch.prepare(repo, run_root, commit_oid, commit_oid, eff)?;
+            if backing.exists() { remove_path_any(&backing)?; }
+            fs::rename(&tmp, &backing)?;
+            let link = run_root.join(decl.path.trim_end_matches('/'));
+            if let Some(p) = link.parent() { fs::create_dir_all(p)?; }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&backing, &link)?;
+            let mut rep = MaterializeReport::empty(&ephemeral_line.name, name, backing, link);
+            (rep.exact_hit, rep.warm_hit, rep.inherited_from, rep.baseline_mtime, rep.relocate_report) =
+                (true, true, Some(commit_oid.to_string()), Some(eff), Some(reloc));
+            Ok(rep)
+        })();
+        if res.is_err() { let _ = remove_path_any(&tmp); }
+        Ok(res.ok())
+    }
+
+    /// Best-effort publish of a warmed ephemeral `run --work` build cache into its isolated per-line
+    /// `.work-slots/<storage_key>/` slot under an exclusive non-blocking lock, pruning stale commit
+    /// slots for the same `(line_instance, cache_name, no_private)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_work_slot(
+        repo: &Repo, scope_prefix: &str, slot_key: &str, src_name: &str, src_storage_key: &str,
+        commit_oid: &str, decl: &CacheDecl, run_cache: &Path, run_root: &Path,
+        dirty_paths: &std::collections::BTreeSet<String>, exit_code: i32,
+    ) -> Result<bool> {
+        let handler = adapter_for_name(&decl.adapter);
+        if handler.in_workspace() || !handler.uses_mtime()
+            || (exit_code != 0 && !(exit_code > 0 && exit_code < 128 && handler.allows_partial_work_cache()))
+        {
+            return Ok(false);
+        }
+        let Some(cur_src) = repo.get_line(src_name)? else { return Ok(false); };
+        if cur_src.storage_key() != src_storage_key || cur_src.layer_heads.get("main").map(String::as_str) != Some(commit_oid)
+            || !fs::symlink_metadata(run_cache).is_ok_and(|m| m.is_dir()) || fs::read_dir(run_cache)?.next().is_none()
+        {
+            return Ok(false);
+        }
+        let platform = PlatformKey::for_workspace(&decl.adapter, run_root);
+        if !platform.known() { return Ok(false); }
+        CacheOriginMeta::check_save(run_cache, None, &platform)?;
+        let slots_root = repo.project_dir.join("caches").join(".work-slots").join(src_storage_key);
+        fs::create_dir_all(&slots_root)?;
+        let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+            .open(slots_root.join(format!("{slot_key}.lock")))?;
+        if lock.try_lock().is_err() { return Ok(false); }
+        let slot_dir = slots_root.join(slot_key);
+        let tmp = tmp_sibling(&slot_dir, "save")?;
+        let res = (|| -> Result<()> {
+            copy_slot_dir_contained(run_cache, &tmp, Some(".layr-work-slot.json"))?;
+            let baseline_mtime = oldest_mtime(&tmp).unwrap_or_else(now_unix);
+            let mut origin = CacheOriginMeta::load(&tmp)?.unwrap_or_default();
+            origin.origin_root = Some(run_root.to_string_lossy().into_owned());
+            origin.source_commit = Some(commit_oid.to_string());
+            origin.platform = Some(platform.clone());
+            origin.baseline_mtime = baseline_mtime;
+            handler.capture_inputs(run_root, &mut origin)?;
+            origin.save(&tmp)?;
+            let slot_meta = WorkSlotMeta {
+                commit_oid: commit_oid.to_string(), platform, dirty_paths: dirty_paths.iter().cloned().collect(), baseline_mtime,
+            };
+            fs::write(tmp.join(".layr-work-slot.json"), serde_json::to_vec(&slot_meta)?)?;
+            let old = slot_dir.exists().then(|| tmp_sibling(&slot_dir, "old")).transpose()?;
+            if let Some(ref old_dir) = old { fs::rename(&slot_dir, old_dir)?; }
+            if let Err(e) = fs::rename(&tmp, &slot_dir) {
+                if let Some(ref old_dir) = old { fs::rename(old_dir, &slot_dir)?; }
+                return Err(e.into());
+            }
+            if let Some(old_dir) = old { let _ = remove_path_any(&old_dir); }
+            let prefix_dash = format!("{scope_prefix}-");
+            if let Ok(rd) = fs::read_dir(&slots_root) {
+                for e in rd.flatten() {
+                    let fname = e.file_name().to_string_lossy().into_owned();
+                    let stem = fname.strip_suffix(".lock").unwrap_or(&fname);
+                    if stem.starts_with(&prefix_dash) && stem != slot_key { let _ = remove_path_any(&e.path()); }
+                }
+            }
+            Ok(())
+        })();
+        if res.is_err() { let _ = remove_path_any(&tmp); }
+        res.map(|()| true)
+    }
+
     /// Check a live copy at `dir` with the declared adapter as if it had been saved in `from`,
     /// relocating it in place for `to`. Its oldest output is the baseline, so a source edited
     /// after any output stays newer than every clamped output. A rejected copy is moved to
@@ -1381,6 +1505,45 @@ fn direct_unpack_enabled() -> bool {
 }
 
 /// Unique hidden sibling path of `dir` for staging or swapping (`.tmp-<tag>-<leaf>-<pid>-<ns>`).
+#[derive(Serialize, Deserialize)]
+struct WorkSlotMeta {
+    commit_oid: String,
+    platform: PlatformKey,
+    dirty_paths: Vec<String>,
+    baseline_mtime: i64,
+}
+
+/// Clone `src` into fresh `dst` via reflinks while refusing any symlink escaping `src`.
+fn copy_slot_dir_contained(src: &Path, dst: &Path, skip_root_file: Option<&str>) -> Result<()> {
+    fn walk(cur: &Path, dst: &Path, depth: usize, skip: Option<&str>) -> Result<()> {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(cur)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if depth == 0 && skip.is_some_and(|s| name == s) { continue; }
+            let sp = entry.path();
+            let dp = dst.join(&name);
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                walk(&sp, &dp, depth + 1, None)?;
+            } else if ft.is_file() {
+                layr_objects::reflink_file(&sp, &dp)?;
+            } else if ft.is_symlink() {
+                let target = fs::read_link(&sp)?;
+                // Forbid absolute or `..` symlink targets so chained symlinks can never escape the slot.
+                if target.is_absolute() || target.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                    bail!("unsafe symlink in cache slot: {}", sp.display());
+                }
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&target, &dp)?;
+            }
+        }
+        Ok(())
+    }
+    if dst.symlink_metadata().is_ok() { bail!("destination already exists: {}", dst.display()); }
+    walk(src, dst, 0, skip_root_file)
+}
+
 fn tmp_sibling(dir: &Path, tag: &str) -> Result<PathBuf> {
     let parent = dir
         .parent()
@@ -2009,7 +2172,14 @@ impl RestoreBatch {
         // Fresh FUSE lower files already predate the outputs. No source tree
         // walk, hashing, or copy-up is needed for unchanged paths.
         let scan = self.clean.is_none() && self.lower.is_none_or(|ts| ts >= baseline);
-        if !scan && self.commits.contains(warm) { return Ok(()); }
+        if !scan && self.commits.contains(warm) {
+            if !self.dirty.is_empty() {
+                let extra: HashSet<String> = self.dirty.iter().cloned().collect();
+                self.fixed.extend(extra.iter().cloned());
+                self.mark_changed(repo, root, Some(head), extra, changed_mtime(baseline))?;
+            }
+            return Ok(());
+        }
         let mut fixed: HashSet<String> = self.dirty.iter().cloned().collect();
         let diff = match self.diffs.get(warm) {
             Some(d) => d.clone(),

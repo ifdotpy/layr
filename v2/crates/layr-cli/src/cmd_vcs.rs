@@ -516,6 +516,7 @@ pub struct LogFilter {
     pub since: Option<String>,
     pub until: Option<String>,
     pub grep: Option<String>,
+    pub pickaxe: Option<String>,
     pub paths: Vec<String>,
 }
 
@@ -525,6 +526,7 @@ impl LogFilter {
             && self.since.is_none()
             && self.until.is_none()
             && self.grep.is_none()
+            && self.pickaxe.as_deref().is_none_or(str::is_empty)
             && self.paths.is_empty()
     }
 }
@@ -623,6 +625,11 @@ pub fn query_log(
                 return Ok(false);
             }
         }
+        if let Some(needle) = filter.pickaxe.as_deref().filter(|s| !s.is_empty())
+            && !repo.commit_matches_pickaxe(&c, needle, &norm_paths)?
+        {
+            return Ok(false);
+        }
         out.push(c);
         Ok(out.len() >= limit)
     };
@@ -637,37 +644,17 @@ pub fn query_log(
         if !is_compound_revset {
             let start = repo.resolve_exact_rev(Some(&line), layer, trimmed)?;
             return repo.log_first_parent_filtered(
-                &start,
-                layer,
-                limit,
-                since_ts,
-                until_ts,
-                author_lc.as_deref(),
-                grep_lc.as_deref(),
-                &norm_paths,
+                &start, layer, limit, since_ts, until_ts, author_lc.as_deref(), grep_lc.as_deref(), &norm_paths, filter.pickaxe.as_deref(),
             );
         }
         for oid in repo.eval_revset(Some(&line), layer, expr)? {
-            if let Some(c) = repo.get_commit(&oid)? {
-                if check_commit(c)? {
-                    break;
-                }
-            }
+            if let Some(c) = repo.get_commit(&oid)? && check_commit(c)? { break; }
         }
-    } else {
+    } else if let Some(start) = repo.resolve_single_rev(Some(&line), layer, "@")? {
         // Fast single-connection first-parent walk with tree-path OID caching.
-        if let Some(start) = repo.resolve_single_rev(Some(&line), layer, "@")? {
-            return repo.log_first_parent_filtered(
-                &start,
-                layer,
-                limit,
-                since_ts,
-                until_ts,
-                author_lc.as_deref(),
-                grep_lc.as_deref(),
-                &norm_paths,
-            );
-        }
+        return repo.log_first_parent_filtered(
+            &start, layer, limit, since_ts, until_ts, author_lc.as_deref(), grep_lc.as_deref(), &norm_paths, filter.pickaxe.as_deref(),
+        );
     }
     Ok(out)
 }
@@ -690,14 +677,8 @@ pub fn cmd_log(
     }
     for c in &commits {
         let conf = if c.has_conflicts { " [CONFLICT]" } else { "" };
-        println!(
-            "{}  [{}] ({}) {}{}",
-            short_oid(&c.oid),
-            c.layer,
-            c.author,
-            c.message.lines().next().unwrap_or(""),
-            conf
-        );
+        let date = jiff::Timestamp::from_second(c.timestamp).map(|t| t.strftime("%Y-%m-%d").to_string()).unwrap_or_default();
+        println!("{}  {} [{}] ({}) {}{}", short_oid(&c.oid), date, c.layer, c.author, c.message.lines().next().unwrap_or(""), conf);
     }
     Ok(())
 }
@@ -1067,6 +1048,8 @@ pub struct LandExtra {
     pub message: Option<String>,
     pub rebase: bool,
     pub close: bool,
+    /// True only for legacy `layr merge`, which may materialize ADR-0004 conflicts on an unprotected active line.
+    pub allow_conflicts: bool,
 }
 
 pub(crate) enum LandOutcome {
@@ -1154,8 +1137,17 @@ pub(crate) fn execute_land(
     }
     let rev_expr = rev.as_deref().unwrap_or("@");
     if queue {
+        let check_queue_range = |target_ref_name: &str, head_oid: &str| -> Result<()> {
+            let target_oid = repo.get_ref("main", target_ref_name)?.map(|r| r.target_oid);
+            let bases: Vec<&str> = target_oid.iter().map(String::as_str).collect();
+            if let Some(bad) = repo.first_conflicted_in_range(&bases, head_oid)? {
+                bail!("cannot queue into '{target_ref_name}' — commit {} in the landed range has unresolved conflicts; rewrite/squash or rebase cleanly first", short_oid(&bad));
+            }
+            Ok(())
+        };
         if let Some(ref r) = rev {
-            if r.starts_with("ch-") && layr_collab::get_change(&repo, r)?.is_some() {
+            if r.starts_with("ch-") && let Some(existing) = layr_collab::get_change(&repo, r)? {
+                check_queue_range(&existing.target_ref, &existing.head_oid)?;
                 let ch = layr_collab::queue_change_with_expect(&repo, r, expect.as_deref())?;
                 return Ok(LandOutcome::Queued(ch));
             }
@@ -1170,6 +1162,7 @@ pub(crate) fn execute_land(
             format!("refs/heads/{raw_target}")
         };
         let oid = repo.resolve_exact_rev(Some(&line), "main", rev_expr)?;
+        check_queue_range(&q_target, &oid)?;
         let ttl = title.unwrap_or_else(|| format!("Merge {} into {q_target}", short_oid(&oid)));
         let ch = layr_collab::open_change_with_expect(
             &repo,
@@ -1236,17 +1229,44 @@ pub(crate) fn execute_land(
             expect.as_deref(),
         )?;
         let protection = prep.target_ref.as_deref().map(|r| repo.get_protection(r)).transpose()?.flatten();
-        if !extra.preview && prep.has_conflicts && (merge_dest_line != line || protection.is_some()) {
-            let detail = if prep.conflicted_paths.is_empty() { "unresolved conflict markers".into() }
-                else { format!("conflicts in: {}", prep.conflicted_paths.join(", ")) };
-            bail!("cannot land into '{merge_dest_line}' cleanly — {detail}. '{merge_dest_line}' left untouched. Resolve in '{line}' before landing.");
+        let allow_merge_conflicts = extra.allow_conflicts && merge_dest_line == line && protection.is_none();
+        let range_conflict = if allow_merge_conflicts {
+            None
+        } else {
+            let ref_base = prep.base_ref_oid.as_deref().unwrap_or(&prep.base_oid);
+            // When syncing `main` into an unprotected feature line, ignore historical conflicted
+            // commits that already live on `main` (Opus F3).
+            let main_head = (merge_dest_line != "main" && protection.is_none())
+                .then(|| repo.get_line("main").ok().flatten().and_then(|l| l.layer_heads.get("main").cloned()))
+                .flatten();
+            let mut bases = vec![prep.base_oid.as_str()];
+            if let Some(ref mh) = main_head { bases.push(mh.as_str()); }
+            let mut found = repo.first_conflicted_in_range(&bases, &merge_src_rev)?;
+            if found.is_none() && ref_base != prep.base_oid {
+                found = repo.first_conflicted_in_range(&[ref_base], &prep.base_oid)?;
+            }
+            found
+        };
+        if !extra.preview {
+            if prep.has_conflicts && !allow_merge_conflicts {
+                let detail = if prep.conflicted_paths.is_empty() { "unresolved conflict markers".into() }
+                    else { format!("conflicts in: {}", prep.conflicted_paths.join(", ")) };
+                bail!("cannot land into '{merge_dest_line}' cleanly — {detail}. '{merge_dest_line}' left untouched. Resolve in '{line}' before landing.");
+            }
+            if let Some(ref bad) = range_conflict {
+                bail!(
+                    "cannot land into '{merge_dest_line}' — commit {} in the landed range has unresolved conflicts; rewrite/squash or rebase cleanly before landing",
+                    short_oid(bad)
+                );
+            }
         }
         let mut checks = BTreeMap::new();
         let mut caches = layr_run::GateCaches::default();
-        let mut failed = prep.has_conflicts;
+        let has_conflict = prep.has_conflicts || range_conflict.is_some();
+        let mut failed = has_conflict;
         // A partial gate has no published cache outputs. Run it in order so
         // later checks see what their predecessors produced.
-        if !prep.has_conflicts && let Some(prot) = &protection
+        if !has_conflict && let Some(prot) = &protection
             && (extra.preview || !repo.missing_required_checks(&prot.ref_name, &prep.candidate_oid)?.is_empty())
         {
             if extra.preview && prep.base_ref_oid.as_ref() != Some(&prep.base_oid) {
@@ -1274,14 +1294,14 @@ pub(crate) fn execute_land(
             }
         }
         if extra.preview {
-            let status = if prep.has_conflicts { "conflict" } else if failed { "failed" }
+            let status = if has_conflict { "conflict" } else if failed { "failed" }
                 else if checks.is_empty() { "unchecked" } else { "passed" };
             let candidate = repo.get_commit(&prep.candidate_oid)?.ok_or_else(|| anyhow!("preview candidate missing"))?;
             let apply = (!failed).then_some(["land", &merge_src_rev, "--target", &merge_dest_line, "--expect", &prep.base_oid]);
             return Ok(LandOutcome::Preview(serde_json::json!({
                 "status": status, "source_oid": merge_src_rev, "target_oid": prep.base_oid, "candidate_oid": prep.candidate_oid,
                 "tree": candidate.tree_id, "target": merge_dest_line,
-                "conflicts": prep.conflicted_paths, "checks": checks, "apply": apply,
+                "conflicts": prep.conflicted_paths, "conflicted_commit": range_conflict, "checks": checks, "apply": apply,
                 "requires_approval": protection.is_some_and(|p| p.require_approval)
             }), failed));
         }
@@ -1517,40 +1537,30 @@ pub fn cmd_stash_list(ctx: &CliCtx) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_cherry_pick(ctx: &CliCtx, rev: String, stop_on_conflicts: Option<bool>) -> Result<()> {
+fn run_single_commit_op(
+    ctx: &CliCtx,
+    rev: &str,
+    verb: &str,
+    stop_on_conflicts: Option<bool>,
+    op: impl FnOnce(&Repo, &str, &str, bool) -> Result<layr_core::MergeResult>,
+) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
     let stop = stop_rebase_on_conflicts(&repo, &line, stop_on_conflicts)?;
-    let res = repo.cherry_pick_with(&line, &rev, stop).map_err(|e| emit_conflict_stop(ctx, e))?;
-    if ctx.json {
-        return emit_unstopped_json(ctx, &res);
-    }
+    let res = op(&repo, &line, rev, stop).map_err(|e| emit_conflict_stop(ctx, e))?;
+    if ctx.json { return emit_unstopped_json(ctx, &res); }
     print_union_merged(&res.union_merged);
     print_conflicts_kept("committed", &res.conflicted_paths, res.has_conflicts);
-    println!(
-        "Cherry-picked {rev} -> {} (conflicts={})",
-        short_oid(&res.commit_oid),
-        res.has_conflicts
-    );
+    println!("{verb} {rev} -> {} (conflicts={})", short_oid(&res.commit_oid), res.has_conflicts);
     Ok(())
 }
 
+pub fn cmd_cherry_pick(ctx: &CliCtx, rev: String, stop_on_conflicts: Option<bool>) -> Result<()> {
+    run_single_commit_op(ctx, &rev, "Cherry-picked", stop_on_conflicts, Repo::cherry_pick_with)
+}
+
 pub fn cmd_revert(ctx: &CliCtx, rev: String, stop_on_conflicts: Option<bool>) -> Result<()> {
-    let repo = ctx.open_repo()?;
-    let line = ctx.active_line();
-    let stop = stop_rebase_on_conflicts(&repo, &line, stop_on_conflicts)?;
-    let res = repo.revert_with(&line, &rev, stop).map_err(|e| emit_conflict_stop(ctx, e))?;
-    if ctx.json {
-        return emit_unstopped_json(ctx, &res);
-    }
-    print_union_merged(&res.union_merged);
-    print_conflicts_kept("committed", &res.conflicted_paths, res.has_conflicts);
-    println!(
-        "Reverted {rev} -> {} (conflicts={})",
-        short_oid(&res.commit_oid),
-        res.has_conflicts
-    );
-    Ok(())
+    run_single_commit_op(ctx, &rev, "Reverted", stop_on_conflicts, Repo::revert_with)
 }
 
 // Only public paths may be included in signed notes sent to peers.
@@ -2052,7 +2062,7 @@ pub(crate) fn fork_line(repo: &Repo, dst: String, name: String, mounts: &[String
         let token = check_native_view(repo, &src)?;
         let (line, mut caches) = repo.create_native_line(&dst, None, None, true, Some(&src), |line| {
             let cache_existed = repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
-            let caches = crate::cmd_collab::warm_line(repo, line, mounts, Some(Path::new(&src.path)), false)?;
+            let caches = crate::cmd_collab::warm_line(repo, line, mounts, Some(&src), false)?;
             if !cache_existed { repo.mark_line_cache_owner(line); }
             if token != check_native_view(repo, &src)? { bail!("input_changed: FSKit source changed while forking"); }
             Ok(caches)

@@ -122,32 +122,44 @@ pub fn print_run(repo: &Repo, res: &layr_run::RunResult, state_id: Option<&str>)
     }
 }
 
-pub fn cmd_bisect(
+pub fn execute_bisect(
     ctx: &CliCtx,
-    good: String,
-    bad: String,
+    good: &str,
+    bad: &str,
     on_peer: Option<String>,
     command: Vec<String>,
-) -> Result<()> {
+) -> Result<layr_run::BisectResult> {
     let repo = ctx.open_repo()?;
-    if command.is_empty() {
-        bail!("bisect requires a test command after `--`");
-    }
+    if command.is_empty() { bail!("bisect requires a test command after `--`"); }
     let line = ctx.active_line();
     let resolve = |rev: &str| repo.resolve_exact_rev(Some(&line), "main", rev);
-    let res = bisect(&repo, &resolve(&good)?, &resolve(&bad)?, command, on_peer)?;
+    bisect(&repo, &resolve(good)?, &resolve(bad)?, command, on_peer)
+}
+
+pub fn execute_bisect_range(
+    ctx: &CliCtx,
+    range: &str,
+    on_peer: Option<String>,
+    command: Vec<String>,
+) -> Result<layr_run::BisectResult> {
+    let (good, bad) = range
+        .split_once("..")
+        .ok_or_else(|| anyhow!("--bisect expects `<good>..<bad>`, got '{range}'"))?;
+    execute_bisect(ctx, good, bad, on_peer, command)
+}
+
+pub fn print_bisect(ctx: &CliCtx, res: &layr_run::BisectResult) -> Result<()> {
     if ctx.json {
-        ctx.emit_json(&res)?;
+        ctx.emit_json(res)?;
     } else {
-        println!(
-            "First bad commit: {} (found in {} steps)",
-            res.first_bad_oid, res.steps
-        );
-        for (oid, code) in &res.tested {
-            println!("  {} -> exit {code}", short_oid(oid));
-        }
+        println!("First bad commit: {} (found in {} steps)", res.first_bad_oid, res.steps);
+        for (oid, code) in &res.tested { println!("  {} -> exit {code}", short_oid(oid)); }
     }
     Ok(())
+}
+
+pub fn cmd_bisect(ctx: &CliCtx, good: String, bad: String, on_peer: Option<String>, command: Vec<String>) -> Result<()> {
+    print_bisect(ctx, &execute_bisect(ctx, &good, &bad, on_peer, command)?)
 }
 
 pub fn cmd_change_open(
@@ -666,13 +678,13 @@ pub(crate) fn cache_outcome(rep: &layr_cache::MaterializeReport) -> String {
 /// the root of a fork's source line, live copies are checked by their adapter and kept or
 /// rejected, and only caches named in `names` are restored.
 pub(crate) fn warm_line(
-    repo: &layr_core::Repo, line: &layr_core::LineRecord, names: &[String], source: Option<&Path>,
+    repo: &layr_core::Repo, line: &layr_core::LineRecord, names: &[String], source: Option<&layr_core::LineRecord>,
     explicit: bool,
 ) -> Result<CacheOutcomes> {
     let root = Path::new(&line.path);
     let config = repo.load_effective_config(Some(root))?;
     let mut outcomes = BTreeMap::new();
-    let mut batch = layr_cache::store::RestoreBatch::for_workspace(line);
+    let mut batch = layr_cache::store::RestoreBatch::for_workspace(source.unwrap_or(line));
     batch.explicit = explicit;
     for (name, decl) in config.caches {
         let selected = layr_cache::restore_selected(names, &name, source.is_some());
@@ -680,7 +692,7 @@ pub(crate) fn warm_line(
         let path = root.join(decl.path.trim_end_matches('/'));
         let has_head = line.layer_heads.contains_key("main");
         let restore = (selected && has_head).then_some(|batch: &mut _| CacheManager::restore_for_batch(repo, line, &name, &decl, &[], batch));
-        let live = source.map(|from| (path.as_path(), from));
+        let live = source.map(|from| (path.as_path(), Path::new(&from.path)));
         match CacheManager::adopt_or_restore(repo, &line.name, &name, &decl, live, root, &mut batch, restore)? {
             Some(rep) => {
                 batch.include(&decl, &rep);

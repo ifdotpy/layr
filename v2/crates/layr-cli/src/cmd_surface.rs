@@ -505,13 +505,19 @@ impl UnifiedRunOptions {
                 bail!("run ID cannot be combined with a new command");
             }
         } else if ctl.wait || ctl.cancel || ctl.cursor.is_some() || ctl.artifact.is_some() {
-            bail!("missing run ID");
+            bail!("missing run ID (use wait/cancel/cursor/artifact only with id; foreground runs wait automatically)");
         }
         layr_run::resolve_lease_mode(self.exclusive, self.slots, self.no_lease)?;
         if self.work && (self.rev.is_some() || self.on_peer.is_some() || self.save_caches || self.bisect.is_some()) {
             bail!("--work requires a local line without a revision, --on, --bisect or --save-caches");
         }
         if ctl.bg && (self.on_peer.is_some() || self.bisect.is_some()) { bail!("--bg requires a local run"); }
+        if self.bisect.is_some()
+            && (self.rev.is_some() || self.check.is_some() || self.sandbox || self.no_private
+                || self.no_net || self.exclusive || self.slots.is_some() || self.no_lease)
+        {
+            bail!("--bisect cannot be combined with rev, --check, --sandbox, --no-private, --no-net, or lease flags");
+        }
         if self.memo.is_some() && (self.sandbox || self.no_private || self.no_net || self.on_peer.is_some()
             || self.check.is_some() || self.rev.is_some() || self.work || ctl.bg || self.bisect.is_some()) {
             bail!("--memo cannot be combined with sandbox, revision, peer, check, work, bg or bisect options");
@@ -592,19 +598,8 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
 
     // 1. Bisect mode: `layr run --bisect good..bad -- <cmd...>`
     if let Some(range) = opts.bisect {
-        if opts.sandbox || opts.no_private || opts.no_net || opts.exclusive || opts.slots.is_some() || opts.no_lease {
-            bail!("--bisect does not support --sandbox, --no-private, --no-net, or lease flags");
-        }
-        let (good, bad) = range
-            .split_once("..")
-            .ok_or_else(|| anyhow!("--bisect expects `<good>..<bad>`, got '{range}'"))?;
-        cmd_collab::cmd_bisect(
-            ctx,
-            good.to_string(),
-            bad.to_string(),
-            opts.on_peer,
-            opts.command,
-        )?;
+        let res = cmd_collab::execute_bisect_range(ctx, &range, opts.on_peer, opts.command)?;
+        cmd_collab::print_bisect(ctx, &res)?;
         return Ok(0);
     }
 
@@ -677,7 +672,7 @@ impl LandOptions {
             return cmd_collab::cmd_queue_run(ctx, speculative, max_parallel, peers).map(|_| 0);
         }
         let message = (!message.is_empty()).then(|| message.join("\n\n"));
-        let extra = cmd_vcs::LandExtra { message, rebase, close, preview };
+        let extra = cmd_vcs::LandExtra { message, rebase, close, preview, allow_conflicts: false };
         let code = cmd_vcs::cmd_merge(ctx, rev, queue, target, title, expect, extra)?;
         if queue && dispatch { cmd_collab::cmd_queue_run(ctx, speculative, max_parallel, peers)?; }
         Ok(code)

@@ -75,6 +75,7 @@ impl CacheAdapter for CargoAdapter {
     }
 
     fn uses_mtime(&self) -> bool { true }
+    fn allows_partial_work_cache(&self) -> bool { true }
     fn needs_workspace(&self) -> bool { true }
 
     fn name(&self) -> &'static str {

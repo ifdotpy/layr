@@ -127,13 +127,24 @@ impl Repo {
                 candidates.push((root.clone(), format!("{sub}/{name}"), entry.path(), run.to_owned()));
             }
         }
-        if candidates.is_empty() { return Ok(report); }
-        let referenced = self.referenced_cache_scopes()?;
         let mut storage_keys: HashSet<String> = HashSet::new();
         for line in self.list_lines()? {
             storage_keys.insert(line.storage_key().to_owned());
             storage_keys.insert(line.name);
         }
+        // Prune `.work-slots/<storage_key>` directories belonging to deleted lines even when no `run-*` dirs exist.
+        if let Some(caches) = self.validated_project_subdir("caches")
+            && let Ok(rd) = fs::read_dir(caches.join(".work-slots"))
+        {
+            for entry in rd.flatten() {
+                let sk = entry.file_name().to_string_lossy().into_owned();
+                if !storage_keys.contains(&sk) && entry.file_type().is_ok_and(|ft| ft.is_dir()) && !dry_run {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        if candidates.is_empty() { return Ok(report); }
+        let referenced = self.referenced_cache_scopes()?;
         let runs = canon_proj.join("runs");
         let Some(mount_points) = read_active_mount_points() else { bail!("cannot read active mount points") };
         let held = crate::proc_paths::held_paths();
@@ -239,6 +250,12 @@ impl Repo {
         };
         self.db.read(|conn| {
             let mut roots: Vec<(String, String)> = Vec::new();
+            let mut git_layers: HashSet<String> = HashSet::from([crate::layer::MAIN_LAYER.to_string()]);
+            let mut ql = conn.prepare("SELECT name, visibility FROM layers")?;
+            for row in ql.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (name, vis) = row?;
+                if crate::LayerVisibility::from_str(&vis).is_git_backed() { git_layers.insert(name); }
+            }
             let mut q1 = conn.prepare("SELECT layer, target_oid FROM refs")?;
             for row in q1.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? { roots.push(row?); }
             let mut line_paths: Vec<PathBuf> = Vec::new();
@@ -246,12 +263,8 @@ impl Repo {
             for row in q2.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)? != 0, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?)))? {
                 let (name, p, sid, is_att, h, pending) = row?;
                 line_paths.push(if self.is_managed_line_parts(&name, &p, sid.as_deref(), is_att) { self.project_dir.join("lines").join(&name) } else { PathBuf::from(p) });
-                match serde_json::from_str::<BTreeMap<String, String>>(&h) {
-                    Ok(map) => roots.extend(map),
-                    Err(_) => { complete_blob_mark = false; complete_git_mark = false; }
-                }
-                if let Some(p) = pending {
-                    match serde_json::from_str::<BTreeMap<String, String>>(&p) {
+                for raw in [Some(h), pending].into_iter().flatten() {
+                    match serde_json::from_str::<BTreeMap<String, String>>(&raw) {
                         Ok(map) => roots.extend(map),
                         Err(_) => { complete_blob_mark = false; complete_git_mark = false; }
                     }
@@ -311,23 +324,33 @@ impl Repo {
                     }
                 }
             }
+            let mut q_commit = conn.prepare("SELECT tree_id, parents_json FROM commits WHERE oid = ?1")?;
             let mut visited = HashSet::new();
             while let Some((layer, oid)) = roots.pop() {
                 if !visited.insert((layer.clone(), oid.clone())) { continue; }
-                let Some(c) = self.get_commit(&oid)? else {
-                    if self.layer_uses_git_objects(&layer) || oid.len() == 40 { complete_git_mark = false; } else { complete_blob_mark = false; }
+                let is_git = git_layers.contains(&layer) || oid.len() == 40;
+                let row: Option<(String, String)> = match q_commit.query_row([&oid], |r| Ok((r.get(0)?, r.get(1)?))) {
+                    Ok(r) => Some(r),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                    Err(e) => return Err(e.into()),
+                };
+                let Some((tree_id, parents_s)) = row else {
+                    if is_git { complete_git_mark = false; } else { complete_blob_mark = false; }
                     continue;
                 };
-                for p in &c.parents { roots.push((layer.clone(), p.clone())); }
-                if self.layer_uses_git_objects(&layer) || c.oid.len() == 40 {
-                    if let Ok(go) = GitOid::from_hex(&c.oid) { live_git.insert(go); } else { complete_git_mark = false; }
-                    match GitOid::from_hex(&c.tree_id) {
+                match serde_json::from_str::<Vec<String>>(&parents_s) {
+                    Ok(parents) => for p in parents { roots.push((layer.clone(), p)); },
+                    Err(_) => { complete_git_mark = false; complete_blob_mark = false; }
+                }
+                if is_git {
+                    if let Ok(go) = GitOid::from_hex(&oid) { live_git.insert(go); } else { complete_git_mark = false; }
+                    match GitOid::from_hex(&tree_id) {
                         Ok(gt) => if !collect_git_tree_oids(&self.pool, &gt, live_git) { complete_git_mark = false; },
                         Err(_) => complete_git_mark = false,
                     }
                 } else {
-                    if let Ok(po) = ObjectId::from_hex(&c.oid) { live_blobs.insert(po); }
-                    if let Ok(pt) = ObjectId::from_hex(&c.tree_id) {
+                    if let Ok(po) = ObjectId::from_hex(&oid) { live_blobs.insert(po); }
+                    if let Ok(pt) = ObjectId::from_hex(&tree_id) {
                         live_blobs.insert(pt);
                         let ok = self.get_private_object_any_key(&layer, "tree", &pt, keys.get(&layer)).ok()
                             .and_then(|raw| Tree::decode(&raw).ok())

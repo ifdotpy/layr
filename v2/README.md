@@ -84,11 +84,12 @@ to read a full log. Comparisons accept UTF-8 logs up to 16 MiB per command.
   are marked `not_seen`, since earlier errors can mask later ones.
   Unclassified output warrants inspecting the logs. With `--id`,
   `--compare ID` still compares recorded metrics.
-- `--minimize LINE` defaults to `--compare HEAD`. It returns 0 for a
+- `--minimize SUBSTR` defaults to `--compare HEAD`. It returns 0 for a
   confirmed result and 2 for an inconclusive experiment.
-  Minimization takes up to 64 runs. The base must pass and the failure must
-  print the exact line once with the same nonzero exit code. Choose a line
-  unique to the failure. A generic message can match a different bug.
+  Minimization takes up to 64 runs. The base must pass with zero matches and
+  the failure must print at least one line containing `SUBSTR` with the same
+  nonzero exit code. Choose a substring unique to the failure. A generic
+  message can match a different bug.
   Layr first isolates files, then diff hunks, then individual line edits.
   A replacement pairs old and new lines in order. Extra lines are separate
   insertions or deletions. The shared budget includes both endpoints and

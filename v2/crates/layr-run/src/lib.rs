@@ -48,6 +48,8 @@ pub struct RunSpec {
     pub env: BTreeMap<String, String>,
     pub sandbox: SandboxPolicy,
     pub lease: LeaseMode,
+    /// Disable per-line `run --work` scratch cache reuse (used by `--compare` / `--minimize`).
+    pub isolate_work_cache: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,6 +76,17 @@ pub struct BisectResult {
     pub first_bad_oid: String,
     pub steps: usize,
     pub tested: Vec<(String, i32)>,
+}
+
+#[cfg(unix)]
+fn file_stat_tuple(m: fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+}
+#[cfg(not(unix))]
+fn file_stat_tuple(m: fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
+    let mt = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
+    (0, 0, m.len(), mt.as_secs() as i64, mt.subsec_nanos() as i64, 0, 0)
 }
 
 /// Checks and compact run digests must refer to the same log object.
@@ -456,6 +469,9 @@ fn run_local(
     }
     let mut work = (spec.work && pinned.is_none())
         .then(|| repo.capture_work_tree(line.context("--work requires a line")?, commit_oid)).transpose()?;
+    let work_slot_src = if spec.work && spec.preview.is_none() && !transient && !spec.isolate_work_cache && host.is_none() {
+        line.and_then(|n| repo.get_line(n).ok().flatten()).map(|l| (l.name.clone(), l.storage_key().to_string()))
+    } else { None };
     let frozen = pinned.or(work.as_ref());
     let run_id = job.map(|j| j.id.clone()).unwrap_or_else(|| format!("run-{}", uuid::Uuid::now_v7().simple()));
     if frozen.is_some_and(|w| w.dirty_paths.iter().any(|p| p == "layr.toml")) {
@@ -561,6 +577,7 @@ fn run_local(
             cache_warning(job, format!("cache '{}': {reason}", report.cache_name));
         }
     };
+    let mut slot_dirty: std::collections::BTreeSet<String> = ephemeral_line.dirty_paths.iter().cloned().collect();
     let materialized_caches = if let Some(host) = host {
         let git = repo.project_dir.join("git").join(format!("{run_id}.git"));
         let state = repo.project_dir.join("vfs-state").join(&run_id);
@@ -607,7 +624,14 @@ fn run_local(
         let mut batch = layr_cache::store::RestoreBatch::for_snapshot(&ephemeral_line);
         for (name, decl) in config.caches {
             let staged = gate.as_ref().map_or(&[][..], |g| g.entries.as_slice());
-            let report = CacheManager::restore_for_batch(repo, &ephemeral_line, &name, &decl, staged, &mut batch)?;
+            let slot_rep = if let Some((_, ref sk)) = work_slot_src {
+                let (_, key) = CacheManager::work_slot_key(commit_oid, spec.sandbox.no_private, &name);
+                CacheManager::restore_work_slot(repo, sk, &key, &ephemeral_line, &name, &decl, commit_oid, &run_root, &mut batch, &mut slot_dirty)?
+            } else { None };
+            let report = match slot_rep {
+                Some(r) => r,
+                None => CacheManager::restore_for_batch(repo, &ephemeral_line, &name, &decl, staged, &mut batch)?,
+            };
             batch.include(&decl, &report);
             warn_restore(&report);
             dirs.push((name, decl, report.native_dir));
@@ -630,6 +654,19 @@ fn run_local(
         std::io::Write::write_all(&mut fs::File::create_new(info.join("exclude"))?, rules.as_bytes())?;
     }
 
+    // Capture pre-exec file metadata of clean tracked files before invoking the command so
+    // post-exec mutation detection has zero false positives on cold starts and catches `touch -r` / deletes.
+    let pre_exec_tracked: Option<Vec<(String, layr_objects::GitOid, Option<(u64, u64, u64, i64, i64, i64, i64)>)>> =
+        if work_slot_src.is_some() && !spec.keep_workspace && !materialized_caches.is_empty() {
+            repo.committed_source_blobs(commit_oid).ok().map(|blobs| {
+                blobs.into_iter().filter(|(rel, _)| !slot_dirty.contains(rel)).map(|(rel, oid)| {
+                    let st = fs::symlink_metadata(run_root.join(&rel)).ok().filter(|m| m.is_file()).map(file_stat_tuple);
+                    (rel, oid, st)
+                }).collect()
+            })
+        } else { None };
+
+    let pre_exec_sec = now_unix();
     let started = Instant::now();
     if effective_sandbox.enabled {
         // Allow writes into materialized native cache directories linked into the workspace
@@ -699,6 +736,32 @@ fn run_local(
             managed.insert(run_root.join(".git"), (repo.project_dir.join("git").join(format!("{run_id}.git")), 0));
         }
         hook(&run_root, spec, exit_code, &managed);
+    }
+
+    if let Some((ref src_name, ref src_sk)) = work_slot_src
+        && !spec.keep_workspace
+        && !materialized_caches.is_empty()
+        && let Some(tracked) = pre_exec_tracked
+    {
+        for (rel, expected_oid, pre) in tracked {
+            let p = run_root.join(&rel);
+            let post = fs::symlink_metadata(&p).ok().filter(|m| m.is_file()).map(file_stat_tuple);
+            let unchanged = match (pre, post) {
+                (Some(a), Some(b)) if a == b => {
+                    // Anchor ctime window to pre-exec time so an early same-second edit + `touch -r`
+                    // followed by a long build still verifies its blob hash.
+                    pre_exec_sec > a.5 + 1 || layr_objects::hash_git_blob_file(&p, b.2).is_ok_and(|(o, _)| o == expected_oid)
+                }
+                _ => false,
+            };
+            if !unchanged { slot_dirty.insert(rel); }
+        }
+        for (name, decl, dir) in &materialized_caches {
+            let (pfx, key) = CacheManager::work_slot_key(commit_oid, spec.sandbox.no_private, name);
+            let _ = CacheManager::save_work_slot(
+                repo, &pfx, &key, src_name, src_sk, commit_oid, decl, dir, &run_root, &slot_dirty, exit_code,
+            );
+        }
     }
 
     let mut saved_caches = Vec::new();
@@ -918,6 +981,7 @@ pub fn build_remote_run_handler(home: PathBuf) -> RemoteRunHandler {
             env: clean_env,
             sandbox: SandboxPolicy::default(),
             lease: LeaseMode::default(),
+            isolate_work_cache: false,
         };
         let res = run_local(&repo, &req.commit_oid, &spec, None, false, None, None, None)?;
         let check_attachment = if let Some(ref att_id) = res.check_attachment_id {
@@ -1278,9 +1342,17 @@ fn drain_queue(repo: &Repo, options: Option<SpeculativeQueueOptions>) -> Result<
                 let line = QueueTempLineGuard::create(repo, name, &ch.head_oid)?;
                 let action = if speculative { "speculative rebase" } else { "rebase" };
                 let result = match &base {
-                    None => Ok((ch.head_oid.clone(), Vec::new())),
+                    None => match repo.first_conflicted_in_range(&[], &ch.head_oid) {
+                        Ok(None) => Ok((ch.head_oid.clone(), Vec::new())),
+                        Ok(Some(bad)) => Err(format!("conflicted commit {} in landed range", layr_core::short_oid(&bad))),
+                        Err(e) => Err(format!("conflict-range check failed: {e}")),
+                    },
                     Some(oid) => match repo.rebase(&line.name, oid) {
-                        Ok(rb) if !rb.has_conflicts => Ok((rb.commit_oid, rb.union_merged)),
+                        Ok(rb) if !rb.has_conflicts => match repo.first_conflicted_in_range(&[oid.as_str()], &rb.commit_oid) {
+                            Ok(None) => Ok((rb.commit_oid, rb.union_merged)),
+                            Ok(Some(bad)) => Err(format!("conflicted commit {} in landed range", layr_core::short_oid(&bad))),
+                            Err(e) => Err(format!("conflict-range check failed: {e}")),
+                        },
                         Ok(rb) => Err(format!("{action} conflict in {:?}", rb.conflicted_paths)),
                         Err(e) => Err(format!("{action} failed: {e}")),
                     },

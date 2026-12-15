@@ -134,10 +134,13 @@ enum Cmd {
         /// On/before date
         #[arg(long)]
         until: Option<String>,
-        /// Substring match in commit message
+        /// Substring in commit message
         #[arg(long)]
         grep: Option<String>,
-        /// Filter by file or folder prefix
+        /// Commits changing string occurrences
+        #[arg(short = 'S', long = "pickaxe")]
+        pickaxe: Option<String>,
+        /// File or folder prefix
         #[arg(long = "path", alias = "dir")]
         path: Option<String>,
         /// Accepted for Git muscle memory (compact one-line format is already the default)
@@ -176,7 +179,7 @@ enum Cmd {
 
 Compare working files (defaults to HEAD)
   --compare REV    Show new and existing diagnostics
-  --minimize LINE  Isolate edits reproducing one exact failure line (64 runs max)
+  --minimize SUBSTR Isolate edits reproducing a failure substring (64 runs max)
 
 Jobs
   --bg             Return a pinned run ID
@@ -1395,6 +1398,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             since,
             until,
             grep,
+            pickaxe,
             path,
             oneline: _,
             mut paths,
@@ -1412,6 +1416,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                     since,
                     until,
                     grep,
+                    pickaxe,
                     paths,
                 },
             )?
@@ -1673,7 +1678,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             if queue { Some(target) } else { None },
             title,
             expect,
-            cmd_vcs::LandExtra::default(),
+            cmd_vcs::LandExtra { allow_conflicts: true, ..Default::default() },
         ),
         Cmd::Line { sub } => match sub {
             LineCmd::New {

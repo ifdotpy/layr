@@ -62,7 +62,7 @@ pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {
     crate::cost::add(crate::cost::Cost::CopyFallbackBytes, copied);
     if let Some(meta) = src_meta {
         if let Ok(mtime) = meta.modified() {
-            if let Ok(f) = fs::OpenOptions::new().write(true).open(dst) {
+            if let Ok(f) = fs::File::open(dst).or_else(|_| fs::OpenOptions::new().write(true).open(dst)) {
                 let _ = f.set_modified(mtime);
             }
         }

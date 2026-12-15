@@ -32,8 +32,8 @@ pub struct Control {
     /// Compare work against REV or, with --id, metrics against another run.
     #[arg(long, value_name = "REV_OR_ID")]
     pub compare: Option<String>,
-    /// Isolate edits reproducing this exact failure line (up to 64 runs).
-    #[arg(long, value_name = "LINE")]
+    /// Isolate edits reproducing a line containing this failure substring (up to 64 runs).
+    #[arg(long, value_name = "SUBSTR")]
     pub minimize: Option<String>,
 }
 

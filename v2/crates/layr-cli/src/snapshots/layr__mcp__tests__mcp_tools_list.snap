@@ -50,6 +50,36 @@ expression: "list[\"result\"]"
       "name": "layr_why"
     },
     {
+      "description": "Compact deduplicated line blame (use start_line/end_line).",
+      "inputSchema": {
+        "properties": {
+          "cwd": {
+            "type": "string"
+          },
+          "end_line": {
+            "type": "integer"
+          },
+          "layer": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "rev": {
+            "type": "string"
+          },
+          "start_line": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "layr_blame"
+    },
+    {
       "description": "Read a file, log_ref or commit.",
       "inputSchema": {
         "properties": {
@@ -158,9 +188,12 @@ expression: "list[\"result\"]"
       "name": "layr_close"
     },
     {
-      "description": "Commit with message, checkpoint without, or save artifact.",
+      "description": "Commit with message (amend to rewrite tip), checkpoint without, or save artifact.",
       "inputSchema": {
         "properties": {
+          "amend": {
+            "type": "boolean"
+          },
           "artifact": {
             "type": "string"
           },
@@ -248,7 +281,7 @@ expression: "list[\"result\"]"
       "name": "layr_diff"
     },
     {
-      "description": "Filtered commit log.",
+      "description": "Filtered commit log (supports pickaxe substring).",
       "inputSchema": {
         "properties": {
           "author": {
@@ -269,6 +302,9 @@ expression: "list[\"result\"]"
           "path": {
             "type": "string"
           },
+          "pickaxe": {
+            "type": "string"
+          },
           "revset": {
             "type": "string"
           },
@@ -284,7 +320,7 @@ expression: "list[\"result\"]"
       "name": "layr_log"
     },
     {
-      "description": "Check edits with work. bg returns id. Read by id and cursor. compare REV/id. minimize line.",
+      "description": "Check edits with work. bg returns id. Read by id and cursor. compare REV/id. minimize substr. bisect GOOD..BAD.",
       "inputSchema": {
         "properties": {
           "artifact": {
@@ -292,6 +328,9 @@ expression: "list[\"result\"]"
           },
           "bg": {
             "type": "boolean"
+          },
+          "bisect": {
+            "type": "string"
           },
           "cancel": {
             "type": "boolean"
@@ -390,6 +429,18 @@ expression: "list[\"result\"]"
         "type": "object"
       },
       "name": "layr_land"
+    },
+    {
+      "description": "Cache and action-cache storage stats.",
+      "inputSchema": {
+        "properties": {
+          "cwd": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "layr_sys_stats"
     }
   ]
 }
