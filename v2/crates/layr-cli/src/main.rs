@@ -1928,3 +1928,324 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+    use clap::CommandFactory;
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use syn::visit::{self, Visit};
+    use syn::{Expr, ExprArray, ExprCall, ExprLit, ExprMacro, ExprMethodCall, Lit};
+
+    /// Exact leaf CLI commands intentionally excluded from local offline `tests/it/scenarios/`
+    /// (interactive TTY, external cloud/SSH/daemon lifecycle, or self-updater).
+    /// Checked bidirectionally with EXACT leaf equality (never prefixes) so any newly added
+    /// command or newly covered command immediately fails CI.
+    const UNCOVERED_ALLOWLIST: &[(&str, &str)] = &[
+        ("daemon restart", "Daemon restart lifecycle covered via daemon_lifecycle.rs"),
+        ("daemon start", "Daemon start lifecycle covered via daemon_lifecycle.rs"),
+        ("daemon stop", "Daemon stop lifecycle covered via daemon_lifecycle.rs"),
+        ("git fsmonitor", "Git fsmonitor v2 protocol helper invoked by git daemon"),
+        ("git import-v1", "Legacy Layr v1 migration helper"),
+        ("layer grant", "Multi-peer encrypted layer grant covered by layr-core/layr-net tests"),
+        ("release", "Release/version bump workflow (covered by unit/release tests)"),
+        ("sys config list", "Global config listing command"),
+        ("sys sweep", "Duplicate umbrella alias of `cache sweep`"),
+        ("sys update", "Self-updater fetches GitHub releases over the network"),
+        ("sys watch", "Long-running file watcher daemon"),
+        ("trust grant", "Multi-peer encrypted trust grant requires peer key exchange"),
+        ("trust invite", "Multi-peer invite token requires peer key exchange"),
+        ("trust join", "Multi-peer join requires peer key exchange"),
+        ("trust pair", "Multi-peer pairing requires live peer exchange"),
+        ("trust peers", "Peer listing requires paired peers"),
+        ("trust revoke", "Multi-peer revocation requires peer key exchange"),
+    ];
+
+    fn manifest_dir() -> PathBuf {
+        std::env::var_os("CARGO_MANIFEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+    }
+
+    fn collect_visible_commands(cmd: &clap::Command, prefix: &[String], out: &mut BTreeSet<String>) {
+        for sub in cmd.get_subcommands() {
+            if sub.is_hide_set() || sub.get_name() == "help" {
+                continue;
+            }
+            let mut path = prefix.to_vec();
+            path.push(sub.get_name().to_string());
+            let has_visible_children = sub
+                .get_subcommands()
+                .any(|c| !c.is_hide_set() && c.get_name() != "help");
+            if has_visible_children {
+                collect_visible_commands(sub, &path, out);
+            } else {
+                out.insert(path.join(" "));
+            }
+        }
+    }
+
+    struct CliInvocationCollector {
+        /// Leading command paths extracted strictly from CLI invocation arg positions
+        /// (after skipping leading global flags like `--home <v>`, `--json`, `-p <v>`, `-l <v>`).
+        commands: BTreeSet<String>,
+        /// Local variable names bound to a `layr` command in the current function scope.
+        layr_vars: BTreeSet<String>,
+    }
+
+    impl CliInvocationCollector {
+        fn receiver_is_layr_cmd(&self, expr: &Expr) -> bool {
+            match expr {
+                Expr::MethodCall(mc) => {
+                    let m = mc.method.to_string();
+                    if m == "layr" {
+                        return true;
+                    }
+                    if m == "cmd" {
+                        return false;
+                    }
+                    self.receiver_is_layr_cmd(&mc.receiver)
+                }
+                Expr::Call(call) => {
+                    let is_cmd_new = matches!(&*call.func, Expr::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "new"));
+                    if is_cmd_new && let Some(first) = call.args.first() {
+                        return expr_mentions_layr_bin(first);
+                    }
+                    callee_name(&call.func)
+                        .is_some_and(|n| matches!(n.as_str(), "layr_cmd" | "layr"))
+                }
+                Expr::Path(p) => p
+                    .path
+                    .get_ident()
+                    .is_some_and(|id| self.layr_vars.contains(&id.to_string())),
+                Expr::Reference(r) => self.receiver_is_layr_cmd(&r.expr),
+                Expr::Paren(p) => self.receiver_is_layr_cmd(&p.expr),
+                Expr::Group(g) => self.receiver_is_layr_cmd(&g.expr),
+                _ => false,
+            }
+        }
+
+        fn record_argv(&mut self, argv: &[Option<String>]) {
+            // Walk leading tokens, skipping global flags that may precede the subcommand.
+            let mut idx = 0usize;
+            while idx < argv.len() {
+                match argv[idx].as_deref() {
+                    Some("--json") => idx += 1,
+                    Some("--home" | "-p" | "--project" | "-l" | "--line" | "--cost-out" | "-C" | "--cwd") => {
+                        idx += 2;
+                    }
+                    Some(s) if s.starts_with('-') => idx += 1,
+                    _ => break,
+                }
+            }
+            // Collect up to 3 consecutive non-flag literal tokens as candidate command path prefixes.
+            let mut cmd_tokens: Vec<&str> = Vec::new();
+            for item in &argv[idx..] {
+                match item.as_deref() {
+                    Some(s) if !s.is_empty() && !s.starts_with('-') => {
+                        cmd_tokens.push(s);
+                        if cmd_tokens.len() == 3 {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            for len in 1..=cmd_tokens.len() {
+                self.commands.insert(cmd_tokens[..len].join(" "));
+            }
+        }
+
+        fn inspect_args_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Reference(r) => self.inspect_args_expr(&r.expr),
+                Expr::Group(g) => self.inspect_args_expr(&g.expr),
+                Expr::Paren(p) => self.inspect_args_expr(&p.expr),
+                Expr::Array(ExprArray { elems, .. }) => {
+                    let argv: Vec<Option<String>> = elems.iter().map(lit_str).collect();
+                    self.record_argv(&argv);
+                }
+                Expr::Macro(ExprMacro { mac, .. }) if mac.path.is_ident("vec") => {
+                    use syn::parse::Parser;
+                    let parser =
+                        syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated;
+                    if let Ok(elems) = parser.parse2(mac.tokens.clone()) {
+                        let argv: Vec<Option<String>> = elems.iter().map(lit_str).collect();
+                        self.record_argv(&argv);
+                    }
+                }
+                Expr::MethodCall(mc) if mc.method == "concat" => {
+                    // Handles `[&["fork", name, ...][..], opts].concat()`
+                    if let Expr::Array(ExprArray { elems, .. }) = &*mc.receiver
+                        && let Some(first) = elems.first()
+                    {
+                        self.inspect_args_expr(first);
+                    }
+                }
+                Expr::Index(ix) => self.inspect_args_expr(&ix.expr),
+                _ => {}
+            }
+        }
+    }
+
+    fn lit_str(expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Lit(ExprLit { lit: Lit::Str(s), .. }) => Some(s.value()),
+            Expr::Reference(r) => lit_str(&r.expr),
+            Expr::Group(g) => lit_str(&g.expr),
+            _ => None,
+        }
+    }
+
+    fn callee_name(func: &Expr) -> Option<String> {
+        match func {
+            Expr::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+            Expr::Paren(p) => callee_name(&p.expr),
+            _ => None,
+        }
+    }
+
+    fn pat_ident_name(pat: &syn::Pat) -> Option<String> {
+        match pat {
+            syn::Pat::Ident(pi) => Some(pi.ident.to_string()),
+            syn::Pat::Type(pt) => pat_ident_name(&pt.pat),
+            _ => None,
+        }
+    }
+
+    fn expr_mentions_layr_bin(expr: &Expr) -> bool {
+        match expr {
+            Expr::Call(c) => callee_name(&c.func).is_some_and(|n| n == "layr_bin"),
+            Expr::Macro(m) => {
+                m.mac.path.is_ident("layr_bin")
+                    || (m.mac.path.is_ident("env")
+                        && m.mac.tokens.to_string().contains("CARGO_BIN_EXE_layr"))
+            }
+            Expr::Path(p) => p
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| matches!(s.ident.to_string().as_str(), "layr" | "bin" | "layr_bin")),
+            Expr::Reference(r) => expr_mentions_layr_bin(&r.expr),
+            Expr::Paren(p) => expr_mentions_layr_bin(&p.expr),
+            _ => false,
+        }
+    }
+
+    impl<'ast> Visit<'ast> for CliInvocationCollector {
+        fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+            let saved = std::mem::take(&mut self.layr_vars);
+            visit::visit_item_fn(self, node);
+            self.layr_vars = saved;
+        }
+
+        fn visit_local(&mut self, node: &'ast syn::Local) {
+            if let Some(init) = &node.init
+                && let Some(name) = pat_ident_name(&node.pat)
+            {
+                if self.receiver_is_layr_cmd(&init.expr) {
+                    self.layr_vars.insert(name);
+                } else {
+                    self.layr_vars.remove(&name);
+                }
+            }
+            visit::visit_local(self, node);
+        }
+
+        fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
+            let m = node.method.to_string();
+            if m == "layr" {
+                // `sb.layr(bin, cwd, ["sub", ...])`
+                if let Some(arg) = node.args.iter().nth(2) {
+                    self.inspect_args_expr(arg);
+                }
+            } else if m == "args" && self.receiver_is_layr_cmd(&node.receiver) {
+                // `Command::new(layr_bin()).args(["sub", ...])` or `sb.layr(...).args(...)`
+                if let Some(arg) = node.args.first() {
+                    self.inspect_args_expr(arg);
+                }
+            }
+            visit::visit_expr_method_call(self, node);
+        }
+
+        fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+            if let Some(name) = callee_name(&node.func)
+                && matches!(
+                    name.as_str(),
+                    "run_layr" | "run_layr_in" | "run" | "cli" | "layr" | "layr_json" | "layr_ok" | "layr_err"
+                )
+            {
+                for arg in &node.args {
+                    self.inspect_args_expr(arg);
+                }
+            }
+            visit::visit_expr_call(self, node);
+        }
+    }
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.file_name().and_then(|n| n.to_str()) == Some("_template") {
+                continue;
+            }
+            if p.is_dir() {
+                collect_rs_files(&p, out);
+            } else if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    #[test]
+    fn every_public_cli_subcommand_is_covered_or_explicitly_allowlisted() {
+        let cmd = Cli::command();
+        let mut visible = BTreeSet::new();
+        collect_visible_commands(&cmd, &[], &mut visible);
+        assert!(!visible.is_empty(), "Cli::command() returned no visible subcommands");
+
+        let scenarios_dir = manifest_dir().join("tests/it/scenarios");
+        let mut files = Vec::new();
+        collect_rs_files(&scenarios_dir, &mut files);
+        let mut collector = CliInvocationCollector {
+            commands: BTreeSet::new(),
+            layr_vars: BTreeSet::new(),
+        };
+        for f in files {
+            let src = fs::read_to_string(&f).unwrap();
+            let parsed = syn::parse_file(&src)
+                .unwrap_or_else(|e| panic!("syn parse {}: {e}", f.display()));
+            collector.visit_file(&parsed);
+        }
+
+        let allowlist: BTreeSet<&str> = UNCOVERED_ALLOWLIST.iter().map(|&(k, _)| k).collect();
+
+        let mut uncovered = Vec::new();
+        for c in &visible {
+            if !collector.commands.contains(c) && !allowlist.contains(c.as_str()) {
+                uncovered.push(c.clone());
+            }
+        }
+        assert!(
+            uncovered.is_empty(),
+            "Public CLI commands have no CLI-invocation coverage in tests/it/scenarios/ (add a test or exact leaf allowlist entry):\n  - {}",
+            uncovered.join("\n  - ")
+        );
+
+        // Exact bidirectional allowlist hygiene: every entry must exist as a visible leaf
+        // command AND must not already be covered by tests/it/scenarios/.
+        let mut stale = Vec::new();
+        for &(leaf, _) in UNCOVERED_ALLOWLIST {
+            if !visible.contains(leaf) || collector.commands.contains(leaf) {
+                stale.push(leaf);
+            }
+        }
+        assert!(
+            stale.is_empty(),
+            "Stale or already-covered exact leaf entries in UNCOVERED_ALLOWLIST: {stale:?}"
+        );
+    }
+}

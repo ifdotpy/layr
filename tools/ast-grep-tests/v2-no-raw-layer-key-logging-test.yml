@@ -1,0 +1,47 @@
+id: v2-no-raw-layer-key-logging
+valid:
+  - |
+    fn log_layer(layer_id: &str) {
+        eprintln!("opened layer {layer_id}");
+    }
+  - |
+    fn log_key_meta(layer_key: &Key) {
+        eprintln!("id={} len={}", layer_key.key_id(), layer_key.len());
+    }
+  - |
+    fn log_redacted() {
+        tracing::info!(layer_key = "<redacted>", "loaded");
+    }
+invalid:
+  - |
+    fn leak(layer_key: &[u8; 32]) {
+        eprintln!("key={layer_key:?}");
+    }
+  - |
+    fn leak_raw(layer_key: &[u8; 32]) {
+        std::eprintln!(r#"key={layer_key:?}"#);
+    }
+  - |
+    fn leak2(master_key: &[u8; 32]) {
+        std::println!("{:?}", master_key);
+    }
+  - |
+    fn leak3(raw_key: &[u8; 32]) {
+        dbg!(raw_key);
+    }
+  - |
+    fn leak4(secret_key: &[u8; 32]) {
+        tracing::info!(?secret_key, "oops");
+    }
+  - |
+    fn leak5(layer_key: &[u8; 32]) {
+        eprintln!("{:?}", layer_key.as_slice());
+    }
+  - |
+    fn leak6(layer_key: &[u8; 32]) {
+        dbg!(layer_key.clone());
+    }
+  - |
+    fn leak7(ctx: &Ctx) {
+        eprintln!("{:?}", ctx.layer_key);
+    }

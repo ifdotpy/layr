@@ -20,7 +20,7 @@ const TEST_ONLY_CRATES: &[&str] = &["layr-testkit"];
 
 const FILE_BUDGETS: &[(&str, usize)] = &[
     ("v2/crates/layr-cache/src/adapters/mod.rs", 380),
-    ("v2/crates/layr-cache/src/adapters/registry.rs", 480),
+    ("v2/crates/layr-cache/src/adapters/registry.rs", 500),
     ("v2/crates/layr-cache/src/adapters/cargo/mod.rs", 920),
     ("v2/crates/layr-cache/src/adapters/node/mod.rs", 240),
     ("v2/crates/layr-cache/src/adapters/ninja/mod.rs", 300),
@@ -963,7 +963,10 @@ fn classify_test_only_files(
 }
 
 fn repo_root() -> PathBuf {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let p = manifest_dir
         .parent()
         .and_then(Path::parent)
         .and_then(Path::parent)

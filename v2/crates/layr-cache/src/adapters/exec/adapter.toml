@@ -10,4 +10,11 @@ op = "identity"
 program = "clang"
 from = [18, 0, 0]
 except = []
-notes = "Hashes tool binary and checkout revision markers; cache dir itself is opaque."
+notes = "Upstream LLVM clang/clang++ (and cc/c++ when backed by clang); hashes tool binary and checkout revision markers."
+
+[[ops]]
+op = "identity"
+program = "apple-clang"
+from = [16, 0, 0]
+except = []
+notes = "Xcode Apple clang (version numbering differs from upstream LLVM; Apple clang 16+ corresponds to Xcode 16+)."

@@ -11,10 +11,11 @@
 <!-- tests:begin -->
 | Module | Test | Description |
 |---|---|---|
-| `dot_git_index` | `e2e_native_line_and_run_expose_dot_git_and_index` | e2e native line and run expose dot git and index |
 | `dot_git_index` | `e2e_git_index_sync_fails_closed_on_git_error` | e2e git index sync fails closed on git error |
+| `dot_git_index` | `e2e_native_line_and_run_expose_dot_git_and_index` | e2e native line and run expose dot git and index |
 | `push_and_config` | `e2e_commit_author_config_and_git_branch_push` | e2e commit author config and git branch push |
 | `push_and_config` | `e2e_line_git_config_shows_project_remotes_and_git_origin` | e2e line git config shows project remotes and git origin |
+| `refs_and_tags` | `git_ref_and_tag_lifecycle` | Create, list, and delete mutable refs while verifying tags remain immutable. |
 | `tracking_refs` | `git_tracking_refs_follow_confirmed_branches_without_touching_workspaces` | git tracking refs follow confirmed branches without touching workspaces |
 <!-- tests:end -->
 

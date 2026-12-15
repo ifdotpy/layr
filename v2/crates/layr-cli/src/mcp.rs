@@ -1105,6 +1105,244 @@ mod tests {
         assert_eq!(memo_sb_resp["result"]["isError"], true);
         assert!(memo_sb_resp["result"]["content"][0]["text"].as_str().unwrap().contains("sandbox"));
 
+        // 9. layr_snap commits a change via MCP and advances the main head revision.
+        let head_before = repo.get_line("main").unwrap().unwrap().layer_heads["main"].clone();
+        std::fs::write(main_dir.join("notes.txt"), "hello mcp snap\n").unwrap();
+        let snap_req = json!({
+            "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+            "params": { "name": "layr_snap", "arguments": { "cwd": main_dir.to_string_lossy(), "message": "mcp snap test" } }
+        });
+        let snap_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &snap_req.to_string()).unwrap()).unwrap();
+        assert_eq!(snap_resp["result"]["isError"], false, "layr_snap failed: {snap_resp}");
+        let head_after = repo.get_line("main").unwrap().unwrap().layer_heads["main"].clone();
+        assert_ne!(head_after, head_before, "layr_snap did not advance main head revision");
+
+        // 10. layr_undo inspects the undo log via MCP and restores the previous head revision.
+        let undo_log_req = json!({
+            "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+            "params": { "name": "layr_undo", "arguments": { "cwd": main_dir.to_string_lossy(), "log": true } }
+        });
+        let undo_log_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &undo_log_req.to_string()).unwrap()).unwrap();
+        assert_eq!(undo_log_resp["result"]["isError"], false, "layr_undo(log=true) failed: {undo_log_resp}");
+        let undo_text = undo_log_resp["result"]["content"][0]["text"].as_str().unwrap();
+        let undo_val: Value = serde_json::from_str(undo_text).unwrap();
+        let op = undo_val["ops"][0]["op_id"]
+            .as_str()
+            .or_else(|| undo_val["entries"][0]["op_id"].as_str())
+            .or_else(|| undo_val[0]["op_id"].as_str())
+            .or_else(|| undo_val["ops"][0]["id"].as_str())
+            .or_else(|| undo_val[0]["id"].as_str())
+            .unwrap_or_else(|| panic!("layr_undo(log=true) returned no op id: {undo_val}"));
+        let undo_req = json!({
+            "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+            "params": { "name": "layr_undo", "arguments": { "cwd": main_dir.to_string_lossy(), "expected_op_id": op } }
+        });
+        let undo_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &undo_req.to_string()).unwrap()).unwrap();
+        assert_eq!(undo_resp["result"]["isError"], false, "layr_undo failed: {undo_resp}");
+        let head_undone = repo.get_line("main").unwrap().unwrap().layer_heads["main"].clone();
+        assert_eq!(head_undone, head_before, "layr_undo did not restore head_before");
+
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn every_declared_mcp_tool_is_exercised_by_tests() {
+        use std::collections::BTreeSet;
+        use syn::visit::{self, Visit};
+        use syn::{ExprLit, ExprMacro, Lit};
+
+        /// Collects tool names ONLY when paired inside a real JSON object (`{ ... }`)
+        /// representing an MCP `tools/call` invocation (`"method": "tools/call"` + `"name": "layr_..."`,
+        /// or a params object with `"name": "layr_..."` AND `"arguments": ...`).
+        /// Rejects arrays (`json!(["name", "layr_snap"])`), `tools/list` schemas (`inputSchema`),
+        /// and stray literals (`let _ = "layr_snap";`).
+        struct ToolCallCollector {
+            dispatched: BTreeSet<String>,
+        }
+        impl ToolCallCollector {
+            fn scan_object(input: syn::parse::ParseStream<'_>, out: &mut BTreeSet<String>) -> syn::Result<()> {
+                let mut pairs: Vec<(String, Option<String>)> = Vec::new();
+                while !input.is_empty() {
+                    if input.peek(syn::LitStr) {
+                        let key: syn::LitStr = input.parse()?;
+                        if input.peek(syn::Token![:]) {
+                            let _: syn::Token![:] = input.parse()?;
+                            let val_str = if input.peek(syn::LitStr) {
+                                Some(input.parse::<syn::LitStr>()?.value())
+                            } else if input.peek(syn::token::Brace) {
+                                let nested;
+                                syn::braced!(nested in input);
+                                Self::scan_object(&nested, out)?;
+                                None
+                            } else {
+                                // Skip arbitrary value expression tokens until `,` or end of object.
+                                while !input.is_empty() && !input.peek(syn::Token![,]) {
+                                    if input.peek(syn::token::Brace) {
+                                        let nested;
+                                        syn::braced!(nested in input);
+                                        Self::scan_object(&nested, out)?;
+                                    } else if input.peek(syn::token::Bracket) {
+                                        let inner;
+                                        syn::bracketed!(inner in input);
+                                        Self::scan_nested_objects(&inner, out)?;
+                                    } else if input.peek(syn::token::Paren) {
+                                        let inner;
+                                        syn::parenthesized!(inner in input);
+                                        Self::scan_nested_objects(&inner, out)?;
+                                    } else {
+                                        let _ = input.step(|c| c.token_tree().map(|(_, n)| ((), n)).ok_or_else(|| c.error("eof")));
+                                    }
+                                }
+                                None
+                            };
+                            pairs.push((key.value(), val_str));
+                            let _ = input.parse::<syn::Token![,]>();
+                            continue;
+                        }
+                    }
+                    if input.peek(syn::token::Brace) {
+                        let nested;
+                        syn::braced!(nested in input);
+                        Self::scan_object(&nested, out)?;
+                    } else if input.peek(syn::token::Bracket) {
+                        let inner;
+                        syn::bracketed!(inner in input);
+                        Self::scan_nested_objects(&inner, out)?;
+                    } else if input.peek(syn::token::Paren) {
+                        let inner;
+                        syn::parenthesized!(inner in input);
+                        Self::scan_nested_objects(&inner, out)?;
+                    } else {
+                        let _ = input.step(|c| c.token_tree().map(|(_, n)| ((), n)).ok_or_else(|| c.error("eof")));
+                    }
+                }
+                let has_arguments = pairs.iter().any(|(k, _)| k == "arguments");
+                let is_schema = pairs.iter().any(|(k, _)| k == "inputSchema");
+                if has_arguments && !is_schema {
+                    for (k, v) in &pairs {
+                        if k == "name"
+                            && let Some(tool) = v
+                            && tool.starts_with("layr_")
+                        {
+                            out.insert(tool.clone());
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            fn scan_nested_objects(input: syn::parse::ParseStream<'_>, out: &mut BTreeSet<String>) -> syn::Result<()> {
+                while !input.is_empty() {
+                    if input.peek(syn::token::Brace) {
+                        let inner;
+                        syn::braced!(inner in input);
+                        Self::scan_object(&inner, out)?;
+                    } else if input.peek(syn::token::Bracket) {
+                        let inner;
+                        syn::bracketed!(inner in input);
+                        Self::scan_nested_objects(&inner, out)?;
+                    } else if input.peek(syn::token::Paren) {
+                        let inner;
+                        syn::parenthesized!(inner in input);
+                        Self::scan_nested_objects(&inner, out)?;
+                    } else {
+                        let _ = input.step(|c| c.token_tree().map(|(_, n)| ((), n)).ok_or_else(|| c.error("eof")));
+                    }
+                }
+                Ok(())
+            }
+
+            fn record_json_str(&mut self, s: &str) {
+                if let Ok(val) = serde_json::from_str::<Value>(s)
+                    && val.get("method").and_then(Value::as_str) == Some("tools/call")
+                    && let Some(params) = val.get("params")
+                    && params.get("arguments").is_some()
+                    && params.get("inputSchema").is_none()
+                    && let Some(name) = params.get("name").and_then(Value::as_str)
+                    && name.starts_with("layr_")
+                {
+                    self.dispatched.insert(name.to_string());
+                }
+            }
+        }
+        impl<'ast> Visit<'ast> for ToolCallCollector {
+            fn visit_expr_lit(&mut self, node: &'ast ExprLit) {
+                if let Lit::Str(s) = &node.lit {
+                    self.record_json_str(&s.value());
+                }
+                visit::visit_expr_lit(self, node);
+            }
+            fn visit_expr_macro(&mut self, node: &'ast ExprMacro) {
+                if node.mac.path.is_ident("json") {
+                    let _ = syn::parse::Parser::parse2(
+                        |input: syn::parse::ParseStream<'_>| {
+                            Self::scan_nested_objects(input, &mut self.dispatched)
+                        },
+                        node.mac.tokens.clone(),
+                    );
+                }
+                visit::visit_expr_macro(self, node);
+            }
+        }
+
+        let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+
+        let mut collector = ToolCallCollector { dispatched: BTreeSet::new() };
+        let mcp_src = std::fs::read_to_string(manifest_dir.join("src/mcp.rs")).unwrap();
+        let mcp_ast = syn::parse_file(&mcp_src).unwrap();
+        for item in &mcp_ast.items {
+            if let syn::Item::Mod(m) = item
+                && m.ident == "tests"
+                && let Some((_, items)) = &m.content
+            {
+                for sub in items {
+                    if let syn::Item::Fn(f) = sub {
+                        let name = f.sig.ident.to_string();
+                        if name != "mcp_initialize_and_tools_list_return_valid_schema"
+                            && name != "every_declared_mcp_tool_is_exercised_by_tests"
+                        {
+                            collector.visit_item_fn(f);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn walk_rs(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.file_name().and_then(|n| n.to_str()) == Some("_template") {
+                    continue;
+                }
+                if p.is_dir() {
+                    walk_rs(&p, out);
+                } else if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut scenario_files = Vec::new();
+        walk_rs(&manifest_dir.join("tests/it/scenarios"), &mut scenario_files);
+        for f in scenario_files {
+            let src = std::fs::read_to_string(&f).unwrap();
+            let ast = syn::parse_file(&src).unwrap();
+            collector.visit_file(&ast);
+        }
+
+        let tools = TOOLS["tools"].as_array().expect("TOOLS.tools array");
+        let mut missing = Vec::new();
+        for tool in tools {
+            let name = tool["name"].as_str().expect("tool name");
+            if !collector.dispatched.contains(name) {
+                missing.push(name.to_string());
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "MCP tools declared in TOOLS have no `tools/call` test exercising them: {missing:?}"
+        );
     }
 }

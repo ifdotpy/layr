@@ -8,8 +8,9 @@ use crate::Backend;
 
 /// Single typed configuration for Layr v2 test suites.
 ///
-/// Loaded once from `v2/.config/testkit.toml` (located relative to the compile-time
-/// workspace path, never hijacked by runtime env vars). Standard Rust/nextest signals:
+/// Loaded once from `v2/.config/testkit.toml` (located via runtime `CARGO_MANIFEST_DIR`
+/// for `cargo-nextest --workspace-remap` support, falling back to the compile-time path).
+/// Standard Rust/nextest signals:
 /// - `cargo nextest run --profile ci` (`NEXTEST_PROFILE=ci`) -> strict mode.
 /// - `cargo nextest run --profile ci-<backend>` -> strict mode + requires `<backend>`.
 /// - `UPDATE_EXPECT=1` -> update golden files and generated README tables.
@@ -71,8 +72,11 @@ impl TestConfig {
 }
 
 fn load_toml_from_workspace() -> TestConfig {
-    // Compile-time path (`v2/crates/layr-testkit`) -> `v2/.config/testkit.toml`.
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // Prefer runtime `CARGO_MANIFEST_DIR` (remapped by `cargo-nextest --workspace-remap`),
+    // falling back to the compile-time path (`v2/crates/layr-testkit` -> `v2/.config/testkit.toml`).
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     let candidate = manifest_dir
         .parent()
         .and_then(Path::parent)

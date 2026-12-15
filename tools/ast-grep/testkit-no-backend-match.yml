@@ -1,0 +1,42 @@
+id: testkit-no-backend-match
+language: Rust
+severity: error
+message: Do not branch on concrete `Backend::*` variants inside `scenarios/`. Gate behavior on `Caps` capabilities instead.
+files:
+  - v2/crates/layr-cli/tests/it/scenarios/**/*.rs
+rule:
+  any:
+    - kind: match_arm
+      has:
+        field: pattern
+        regex: '(^|::|\W)Backend::'
+    - kind: let_condition
+      has:
+        field: pattern
+        regex: '(^|::|\W)Backend::'
+    - kind: let_declaration
+      has:
+        field: pattern
+        regex: '(^|::|\W)Backend::'
+    - kind: binary_expression
+      all:
+        - has:
+            field: operator
+            regex: '^(==|!=)$'
+        - any:
+            - has:
+                field: left
+                kind: scoped_identifier
+                regex: '(^|::)Backend::'
+            - has:
+                field: right
+                kind: scoped_identifier
+                regex: '(^|::)Backend::'
+    - kind: macro_invocation
+      all:
+        - has:
+            field: macro
+            regex: '^(std::|core::)?matches$'
+        - has:
+            kind: token_tree
+            regex: '(^|::|\W)Backend::'

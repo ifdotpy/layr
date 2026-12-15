@@ -11,6 +11,7 @@
 <!-- tests:begin -->
 | Module | Test | Description |
 |---|---|---|
+| — | — | No scenarios yet |
 <!-- tests:end -->
 
 ## Code

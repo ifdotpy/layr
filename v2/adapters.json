@@ -71,9 +71,20 @@
             0,
             0
           ],
-          "notes": "Hashes tool binary and checkout revision markers; cache dir itself is opaque.",
+          "notes": "Upstream LLVM clang/clang++ (and cc/c++ when backed by clang); hashes tool binary and checkout revision markers.",
           "op": "identity",
           "program": "clang"
+        },
+        {
+          "except": [],
+          "from": [
+            16,
+            0,
+            0
+          ],
+          "notes": "Xcode Apple clang (version numbering differs from upstream LLVM; Apple clang 16+ corresponds to Xcode 16+).",
+          "op": "identity",
+          "program": "apple-clang"
         }
       ],
       "parses_formats": false
@@ -155,6 +166,7 @@
     }
   ],
   "floor": {
+    "apple-clang": "16.0.0",
     "cargo": "1.85.0",
     "clang": "18.0.0",
     "ninja": "1.11.0",
@@ -164,6 +176,7 @@
   "floor_by_op": {
     "cargo:relocate:cargo": "1.85.0",
     "cargo:sweep:cargo": "1.100.0",
+    "exec:identity:apple-clang": "16.0.0",
     "exec:identity:clang": "18.0.0",
     "ninja:relocate:ninja": "1.11.0",
     "node:relocate:npm": "10.5.1",

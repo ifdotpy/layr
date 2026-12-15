@@ -1,0 +1,52 @@
+id: testkit-no-backend-match
+valid:
+  - |
+    fn run(backend: Backend) {
+        if backend.caps().contains(Caps::REFLINK) {
+            do_check();
+        }
+    }
+  - |
+    fn pick(flag: bool) -> Backend {
+        match flag {
+            true => Backend::Plain,
+            false => Backend::Btrfs,
+        }
+    }
+  - |
+    fn unrelated_eq(x: i32, flag: bool) -> Backend {
+        if x == 1 && flag {
+            match flag {
+                true => Backend::Plain,
+                false => Backend::Btrfs,
+            }
+        } else {
+            Backend::Plain
+        }
+    }
+invalid:
+  - |
+    fn run(backend: Backend) {
+        match backend {
+            Backend::Btrfs => fast_check(),
+            _ => slow_check(),
+        }
+    }
+  - |
+    fn run(backend: layr_testkit::Backend) {
+        if let layr_testkit::Backend::OverlayFs = backend {
+            skip();
+        }
+    }
+  - |
+    fn run(backend: Backend) {
+        if backend == Backend::Btrfs {
+            fast_check();
+        }
+    }
+  - |
+    fn run(backend: Backend) {
+        if matches!(backend, Backend::Fuse | Backend::Apfs) {
+            skip();
+        }
+    }

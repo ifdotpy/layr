@@ -215,6 +215,44 @@ pub fn resolve_gates(
         ("cargo", "rust") => "cargo",
         (_, alias) => alias,
     };
+    if adapter_id == "node" && op == "relocate" {
+        let mut matched: Vec<&'static VersionGate> = Vec::new();
+        if let Some(g) = manifest
+            .ops
+            .iter()
+            .find(|g| g.op == op && g.program == program_hint)
+        {
+            matched.push(g);
+        }
+        if let Some(root) = workspace_root {
+            for (lockfile, prog) in [("pnpm-lock.yaml", "pnpm"), ("package-lock.json", "npm")] {
+                if root.join(lockfile).is_file()
+                    && let Some(g) = manifest.ops.iter().find(|g| g.op == op && g.program == prog)
+                    && !matched.iter().any(|m| m.program == g.program)
+                {
+                    matched.push(g);
+                }
+            }
+            if !matched.is_empty() {
+                return Ok(matched);
+            }
+            if ["yarn.lock", "bun.lock", "bun.lockb"]
+                .iter()
+                .any(|lf| root.join(lf).is_file())
+            {
+                return Ok(Vec::new());
+            }
+            if canonical_alias == "node" {
+                bail!(
+                    "unsupported_version: adapter 'node' cannot resolve package-manager gate without a recognized lockfile in {}",
+                    root.display()
+                );
+            }
+        } else if canonical_alias == "node" {
+            bail!("unsupported_version: adapter 'node' requires workspace context to resolve package-manager gate");
+        }
+        return Ok(matched);
+    }
     if let Some(g) = manifest
         .ops
         .iter()
@@ -225,37 +263,8 @@ pub fn resolve_gates(
     if adapter_id == "exec" {
         return Ok(Vec::new());
     }
-    if adapter_id == "node" && canonical_alias == "node" && op == "relocate" {
-        let Some(root) = workspace_root else {
-            bail!("unsupported_version: adapter 'node' requires workspace context to resolve package-manager gate");
-        };
-        let mut matched = Vec::new();
-        if root.join("pnpm-lock.yaml").is_file()
-            && let Some(g) = manifest.ops.iter().find(|g| g.op == op && g.program == "pnpm")
-        {
-            matched.push(g);
-        }
-        if root.join("package-lock.json").is_file()
-            && let Some(g) = manifest.ops.iter().find(|g| g.op == op && g.program == "npm")
-        {
-            matched.push(g);
-        }
-        if !matched.is_empty() {
-            return Ok(matched);
-        }
-        if ["yarn.lock", "bun.lock", "bun.lockb"]
-            .iter()
-            .any(|lf| root.join(lf).is_file())
-        {
-            return Ok(Vec::new());
-        }
-        bail!(
-            "unsupported_version: adapter 'node' cannot resolve package-manager gate without a recognized lockfile in {}",
-            root.display()
-        );
-    }
-    // Distinct binaries under the same adapter (e.g. `siso`/`gn` under `ninja`, or
-    // `yarn`/`bun` under `node`) must not inherit another binary's version gate.
+    // Distinct binaries under the same adapter (e.g. `siso`/`gn` under `ninja`) must not
+    // inherit another binary's version gate.
     Ok(Vec::new())
 }
 
@@ -315,34 +324,51 @@ pub fn extract_semver(text: &str) -> Option<Semver> {
 /// `(adapter_name, op)`. Fails closed when a gate applies and the version string is
 /// unparseable or outside `[from, until)` / in `except`.
 ///
-/// Apple Clang uses Xcode's version numbering (e.g. Apple clang 17 ~= LLVM 19) rather than
-/// upstream LLVM numbering, so Apple Clang is gated at `>= 15.0.0` rather than LLVM `18.0.0`.
+/// For `exec`, if `version_output` identifies Apple clang (`Apple clang version ...`) or
+/// upstream LLVM clang (`clang version ...`, even when invoked as `cc`/`c++`), the matching
+/// gate from `exec/adapter.toml` (`apple-clang` or `clang`) is enforced.
 pub fn check_version_output(adapter_name: &str, op: &str, version_output: &str) -> Result<()> {
     let lower = adapter_name.to_ascii_lowercase();
     let Some((adapter_id, canonical)) = resolve_alias(&lower) else {
         return Ok(());
     };
-    let gates = resolve_gates(adapter_id, canonical, op, None)?;
+    let trimmed = version_output.trim_start();
+    let gates = if adapter_id == "exec" && op == "identity" {
+        let manifest = builtin_manifests().get("exec");
+        let prog = if trimmed.starts_with("Apple clang version ") {
+            Some("apple-clang")
+        } else if trimmed.contains("clang version ") || matches!(canonical, "clang" | "clang++") {
+            Some("clang")
+        } else {
+            None
+        };
+        match (manifest, prog) {
+            (Some(m), Some(p)) => m
+                .ops
+                .iter()
+                .filter(|g| g.op == op && g.program == p)
+                .collect(),
+            _ => Vec::new(),
+        }
+    } else {
+        resolve_gates(adapter_id, canonical, op, None)?
+    };
     if gates.is_empty() {
         return Ok(());
     }
-    let Some(ver) = extract_semver(version_output) else {
+    // Extract version from the portion after `version ` when present (avoids matching distro
+    // prefixes like `Ubuntu 24.04 clang version 17.0.6`).
+    let parse_slice = trimmed
+        .split_once("version ")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let Some(ver) = extract_semver(parse_slice) else {
         bail!(
             "unsupported_version: unparseable version output '{}' for adapter '{adapter_id}' op '{op}'",
             version_output.trim()
         );
     };
-    let is_apple_clang = adapter_id == "exec" && version_output.contains("Apple clang");
     for gate in gates {
-        if is_apple_clang && gate.program == "clang" {
-            if ver < [15, 0, 0] {
-                bail!(
-                    "unsupported_version: adapter 'exec' op 'identity' rejects Apple clang {} (requires >=15.0.0)",
-                    fmt_ver(ver)
-                );
-            }
-            continue;
-        }
         gate.check(adapter_id, ver)?;
     }
     Ok(())
@@ -463,12 +489,18 @@ mod tests {
 
     const NODE_CORPUS_LOCKFILE: &[u8] = b"lockfileVersion: '9.0'\npackages: {}\n";
 
+    fn manifest_dir() -> PathBuf {
+        std::env::var_os("CARGO_MANIFEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+    }
+
     fn adapters_src_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/adapters")
+        manifest_dir().join("src/adapters")
     }
 
     fn v2_root() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        manifest_dir()
             .parent()
             .and_then(Path::parent)
             .expect("v2 root")
@@ -659,17 +691,23 @@ mod tests {
         assert!(check_version_output("pnpm", "relocate", "12.14.9").is_err());
         assert!(check_version_output("npm", "relocate", "10.5.1").is_ok());
         assert!(check_version_output("npm", "relocate", "10.5.0").is_err());
-        // Exec: LLVM clang >= 18.0.0, Chromium 21.0.0git ok, Apple clang >= 15.0.0, python3 ungated
+        // Exec: LLVM clang >= 18.0.0 (including cc/c++ backed by clang), Chromium 21.0.0git ok,
+        // Apple clang >= 16.0.0 (from exec/adapter.toml), spoofed substring rejected, python3 ungated
         assert!(check_version_output("clang", "identity", "clang version 17.0.6").is_err());
+        assert!(check_version_output("clang", "identity", "Ubuntu 24.04 clang version 17.0.6").is_err());
+        assert!(check_version_output("cc", "identity", "clang version 17.0.6").is_err());
+        assert!(check_version_output("clang", "identity", "clang version 17.0.6 (Apple clang compatible)").is_err());
         assert!(check_version_output("clang", "identity", "clang version 21.0.0git (chromium)").is_ok());
         assert!(check_version_output("clang", "identity", "Apple clang version 17.0.0 (clang-1700.0.13.3)").is_ok());
-        assert!(check_version_output("clang", "identity", "Apple clang version 14.0.3 (clang-1403.0.22)").is_err());
+        assert!(check_version_output("clang", "identity", "Apple clang version 15.0.0 (clang-1500.0.40)").is_err());
         assert!(check_version_output("clang", "identity", "garbage-version").is_err());
         assert!(check_version_output("cargo", "relocate", "garbage-version").is_err());
         assert!(check_version_output("clang++", "identity", "clang version 18.0.0").is_ok());
         assert!(check_version_output("python3", "identity", "Python 3.12.4").is_ok());
 
-        // Generic `adapter = "node"` disambiguates via workspace lockfiles and fails closed without one.
+        // Generic `adapter = "node"` requires workspace context and disambiguates via lockfiles;
+        // explicit `npm`/`pnpm` aliases ALSO pick up co-present lockfile gates.
+        assert!(resolve_gates("node", "node", "relocate", None).is_err());
         let tmp_ws = std::env::temp_dir().join(format!("layr-node-gate-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_ws);
         fs::create_dir_all(&tmp_ws).unwrap();
@@ -678,6 +716,8 @@ mod tests {
         let g_pnpm = resolve_gates("node", "node", "relocate", Some(&tmp_ws)).unwrap();
         assert_eq!(g_pnpm.len(), 1);
         assert_eq!(g_pnpm[0].program, "pnpm");
+        let g_npm_with_pnpm = resolve_gates("node", "npm", "relocate", Some(&tmp_ws)).unwrap();
+        assert_eq!(g_npm_with_pnpm.len(), 2);
         fs::write(tmp_ws.join("package-lock.json"), b"{}").unwrap();
         let g_both = resolve_gates("node", "node", "relocate", Some(&tmp_ws)).unwrap();
         assert_eq!(g_both.len(), 2);
@@ -704,9 +744,15 @@ mod tests {
     fn l0_format_corpus_auto_discovers_and_verifies_real_postconditions() {
         let dir = adapters_src_dir();
         let all = load_all_from_dir(&dir).unwrap();
-        // Verify no symlinked entries exist directly under `formats/` (not just inside dirs).
+        // Verify neither `formats/` itself nor any entry inside it is a symlink.
         for a in &all {
             let fmt_dir = dir.join(&a.id).join("formats");
+            let fmt_meta = fs::symlink_metadata(&fmt_dir).unwrap();
+            assert!(
+                !fmt_meta.file_type().is_symlink() && fmt_meta.is_dir(),
+                "L0 format corpus dir must not be a symlink: {}",
+                fmt_dir.display()
+            );
             for entry in fs::read_dir(&fmt_dir).unwrap() {
                 let entry = entry.unwrap();
                 let meta = fs::symlink_metadata(entry.path()).unwrap();
@@ -817,7 +863,10 @@ mod tests {
                         match a.id.as_str() {
                             "cargo" => assert!(msg.contains("corrupted Cargo fingerprint JSON"), "got: {msg}"),
                             "node" => assert!(msg.contains("lockfile stale"), "got: {msg}"),
-                            "ninja" => assert!(msg.contains("unsupported_format"), "got: {msg}"),
+                            "ninja" => assert!(
+                                msg.contains("unsupported .ninja_deps version"),
+                                "ninja future-unknown must specifically reject version, got: {msg}"
+                            ),
                             _ => {}
                         }
                     }
@@ -873,6 +922,35 @@ mod tests {
                         assert!(
                             raw_deps.len() > 16,
                             "ninja formats/{case}/.ninja_deps must contain path/deps records, not just a 16-byte header"
+                        );
+                        if let Some(expected_ver) = case.strip_prefix('v').and_then(|s| s.parse::<u32>().ok()) {
+                            let actual_ver = u32::from_le_bytes(raw_deps[12..16].try_into().unwrap());
+                            assert_eq!(
+                                actual_ver, expected_ver,
+                                "ninja formats/{case}/.ninja_deps header version mismatch"
+                            );
+                        }
+                        // Ensure at least one non-empty path record (bit 31 == 0, path bytes before 4-byte checksum) exists.
+                        let mut pos = 16usize;
+                        let mut path_records = 0usize;
+                        while pos + 4 <= raw_deps.len() {
+                            let hdr = u32::from_le_bytes(raw_deps[pos..pos + 4].try_into().unwrap());
+                            pos += 4;
+                            let size = (hdr & 0x7fff_ffff) as usize;
+                            if pos + size > raw_deps.len() {
+                                break;
+                            }
+                            if (hdr & 0x8000_0000) == 0 && size > 4 {
+                                let path_slice = &raw_deps[pos..pos + size - 4];
+                                if path_slice.iter().any(|&b| b != 0) {
+                                    path_records += 1;
+                                }
+                            }
+                            pos += size;
+                        }
+                        assert!(
+                            path_records >= 1,
+                            "ninja formats/{case}/.ninja_deps must include at least one non-empty path record"
                         );
                         let rep = adapter_impl.relocate(&ctx).unwrap_or_else(|e| {
                             panic!("ninja failed on valid fixture formats/{case}/: {e:#}")

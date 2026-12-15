@@ -1,0 +1,439 @@
+//! Scenario hierarchy & Cost-counter hygiene guards (real `syn` AST, zero regexes).
+//!
+//! Enforces:
+//! 1. Closed 6-pillar list under `tests/it/scenarios/` (`caches`, `fs`, `network`, `surface`,
+//!    `vcs`, `workflows`) — no ad-hoc top-level folders.
+//! 2. Max directory depth `<= 3` under `scenarios/` (`pillar/area/complex_scenario`).
+//! 3. Zero orphan `.rs` files or unmounted subdirectories (1:1 unconditional `mod <name>;`
+//!    bijection parsed via `syn`, rejecting `#[path]` and `#[cfg(...)]` smuggling).
+//! 4. Every `layr_objects::cost::Cost::ALL` counter is actively incremented in production
+//!    code (`cost::inc` / `cost::add` outside `#[cfg(test)]`).
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use layr_objects::cost::Cost;
+use syn::visit::{self, Visit};
+use syn::{Attribute, Expr, ExprCall, ExprPath, Item, ItemFn, ItemImpl, ItemMod};
+
+const CLOSED_PILLARS: &[&str] = &["caches", "fs", "network", "surface", "vcs", "workflows"];
+const MAX_SCENARIO_DIR_DEPTH: usize = 3;
+
+fn manifest_dir() -> PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+}
+
+fn scenarios_root() -> PathBuf {
+    manifest_dir().join("tests/it/scenarios")
+}
+
+fn v2_crates_root() -> PathBuf {
+    manifest_dir()
+        .parent()
+        .expect("v2/crates")
+        .to_path_buf()
+}
+
+fn declared_child_mods(mod_rs: &Path, errors: &mut Vec<String>) -> BTreeSet<String> {
+    let src = fs::read_to_string(mod_rs)
+        .unwrap_or_else(|e| panic!("read {}: {e}", mod_rs.display()));
+    let file = syn::parse_file(&src)
+        .unwrap_or_else(|e| panic!("syn parse {}: {e}", mod_rs.display()));
+    if file.attrs.iter().any(is_permanently_disabled_cfg) {
+        errors.push(format!(
+            "{}: permanently-disabled `#![cfg(any())]` on mod.rs is forbidden",
+            mod_rs.display()
+        ));
+    }
+    let mut mods = BTreeSet::new();
+    for item in file.items {
+        if let Item::Mod(m) = item
+            && m.content.is_none()
+        {
+            for attr in &m.attrs {
+                if attr.path().is_ident("path") {
+                    errors.push(format!(
+                        "{}: `#[path]` on scenario module `{}` is forbidden (directory hierarchy is SSOT)",
+                        mod_rs.display(),
+                        m.ident
+                    ));
+                }
+                if attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr") {
+                    errors.push(format!(
+                        "{}: conditional `#[cfg]` on scenario module `{}` is forbidden (gate inside the test instead)",
+                        mod_rs.display(),
+                        m.ident
+                    ));
+                }
+            }
+            mods.insert(m.ident.to_string());
+        }
+    }
+    mods
+}
+
+fn check_dir_depth_and_orphans(dir: &Path, depth: usize, errors: &mut Vec<String>) {
+    if depth > MAX_SCENARIO_DIR_DEPTH {
+        errors.push(format!(
+            "scenario directory exceeds max depth {MAX_SCENARIO_DIR_DEPTH}: {}",
+            dir.display()
+        ));
+    }
+
+    let mod_rs = dir.join("mod.rs");
+    if !mod_rs.is_file() {
+        errors.push(format!("missing mod.rs in {}", dir.display()));
+        return;
+    }
+    let declared = declared_child_mods(&mod_rs, errors);
+    let mut on_disk = BTreeSet::new();
+
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if (depth == 0 && name == "_template") || name == "mod.rs" || name == "README.md" {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path).unwrap();
+        if meta.file_type().is_symlink() {
+            errors.push(format!("unexpected symlink under scenarios/: {}", path.display()));
+            continue;
+        }
+        if meta.is_dir() {
+            on_disk.insert(name);
+            check_dir_depth_and_orphans(&path, depth + 1, errors);
+        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let src = fs::read_to_string(&path).unwrap();
+            if let Ok(parsed) = syn::parse_file(&src)
+                && parsed.attrs.iter().any(is_permanently_disabled_cfg)
+            {
+                errors.push(format!(
+                    "{}: permanently-disabled `#![cfg(any())]` on scenario file is forbidden",
+                    path.display()
+                ));
+            }
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            on_disk.insert(stem);
+        }
+    }
+
+    for orphan in on_disk.difference(&declared) {
+        errors.push(format!(
+            "orphan module '{orphan}' in {} not declared in mod.rs",
+            dir.display()
+        ));
+    }
+    for missing in declared.difference(&on_disk) {
+        errors.push(format!(
+            "mod.rs in {} declares missing module '{missing}'",
+            dir.display()
+        ));
+    }
+}
+
+#[test]
+fn closed_pillar_list_depth_cap_and_no_orphan_scenario_files() {
+    // Also guard the top-level `tests/it/` directory so no 7th pillar can bypass `scenarios/`.
+    let it_dir = manifest_dir().join("tests/it");
+    let mut top_entries = Vec::new();
+    for entry in fs::read_dir(&it_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        top_entries.push(name);
+    }
+    top_entries.sort();
+    assert_eq!(
+        top_entries,
+        vec!["README.md", "main.rs", "meta", "scenarios", "support.rs"],
+        "tests/it/ must only contain README.md, main.rs, meta/, scenarios/, support.rs"
+    );
+
+    let root = scenarios_root();
+    let mut actual_pillars = Vec::new();
+    for entry in fs::read_dir(&root).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "_template" || name == "mod.rs" || name == "README.md" {
+            continue;
+        }
+        assert!(
+            entry.path().is_dir(),
+            "unexpected non-directory entry directly under scenarios/: {}",
+            entry.path().display()
+        );
+        actual_pillars.push(name);
+    }
+    actual_pillars.sort();
+    let expected: Vec<String> = CLOSED_PILLARS.iter().map(|s| s.to_string()).collect();
+    assert_eq!(
+        actual_pillars, expected,
+        "scenarios/ must contain ONLY the closed 6-pillar set"
+    );
+
+    let mut errors = Vec::new();
+    check_dir_depth_and_orphans(&root, 0, &mut errors);
+    assert!(
+        errors.is_empty(),
+        "scenario hierarchy hygiene check failed:\n  - {}",
+        errors.join("\n  - ")
+    );
+}
+
+fn is_permanently_disabled_cfg(attr: &Attribute) -> bool {
+    if !attr.path().is_ident("cfg") {
+        return false;
+    }
+    let mut disabled = false;
+    let _ = attr.parse_nested_meta(|meta| {
+        if meta.path.is_ident("any") && meta.input.peek(syn::token::Paren) {
+            let inner;
+            syn::parenthesized!(inner in meta.input);
+            if inner.is_empty() {
+                disabled = true;
+            }
+        }
+        Ok(())
+    });
+    disabled
+}
+
+fn is_test_attr(attr: &Attribute) -> bool {
+    if attr.path().is_ident("test") {
+        return true;
+    }
+    if !attr.path().is_ident("cfg") {
+        return false;
+    }
+    fn check_meta(meta: syn::meta::ParseNestedMeta<'_>) -> syn::Result<bool> {
+        if meta.path.is_ident("test") {
+            return Ok(true);
+        }
+        if meta.path.is_ident("all") {
+            let mut found = false;
+            meta.parse_nested_meta(|nested| {
+                if check_meta(nested)? {
+                    found = true;
+                }
+                Ok(())
+            })?;
+            return Ok(found);
+        }
+        if meta.input.peek(syn::token::Paren) {
+            let _content;
+            syn::parenthesized!(_content in meta.input);
+            let _: syn::Expr = _content.parse().unwrap_or_else(|_| syn::parse_quote!(()));
+        } else if meta.input.peek(syn::Token![=]) {
+            let _: syn::Expr = meta.value()?.parse()?;
+        }
+        Ok(false)
+    }
+    let mut matched = false;
+    let _ = attr.parse_nested_meta(|meta| {
+        if check_meta(meta)? {
+            matched = true;
+        }
+        Ok(())
+    });
+    matched
+}
+
+fn has_test_attr(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(is_test_attr)
+}
+
+struct CostCallCollector {
+    seen: BTreeSet<String>,
+}
+
+impl CostCallCollector {
+    fn collect_variants_from_arg(expr: &Expr, out: &mut BTreeSet<String>) {
+        match expr {
+            Expr::Path(ExprPath { path, .. }) => {
+                let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+                if let Some(w) = segs.windows(2).find(|w| w[0] == "Cost") {
+                    out.insert(w[1].clone());
+                }
+            }
+            Expr::Group(g) => Self::collect_variants_from_arg(&g.expr, out),
+            Expr::Paren(p) => Self::collect_variants_from_arg(&p.expr, out),
+            Expr::Block(b) => {
+                if let Some(syn::Stmt::Expr(e, None)) = b.block.stmts.last() {
+                    Self::collect_variants_from_arg(e, out);
+                }
+            }
+            Expr::If(i) => {
+                if let Some(syn::Stmt::Expr(e, None)) = i.then_branch.stmts.last() {
+                    Self::collect_variants_from_arg(e, out);
+                }
+                if let Some((_, else_expr)) = &i.else_branch {
+                    Self::collect_variants_from_arg(else_expr, out);
+                }
+            }
+            Expr::Match(m) => {
+                for arm in &m.arms {
+                    Self::collect_variants_from_arg(&arm.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_cost_record_callee(func: &Expr) -> bool {
+        let Expr::Path(ExprPath { path, .. }) = func else {
+            return false;
+        };
+        let Some(last) = path.segments.last() else {
+            return false;
+        };
+        matches!(last.ident.to_string().as_str(), "inc" | "add")
+    }
+}
+
+impl<'ast> Visit<'ast> for CostCallCollector {
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if has_test_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        if has_test_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
+        if has_test_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_item_impl(self, node);
+    }
+
+    fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
+        let is_test = match node {
+            syn::Stmt::Local(l) => has_test_attr(&l.attrs),
+            syn::Stmt::Expr(e, _) => expr_has_test_attr(e),
+            syn::Stmt::Macro(m) => has_test_attr(&m.attrs),
+            syn::Stmt::Item(_) => false,
+        };
+        if is_test {
+            return;
+        }
+        visit::visit_stmt(self, node);
+    }
+
+    fn visit_expr(&mut self, node: &'ast Expr) {
+        if expr_has_test_attr(node) {
+            return;
+        }
+        visit::visit_expr(self, node);
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+        if has_test_attr(&node.attrs) {
+            return;
+        }
+        if Self::is_cost_record_callee(&node.func)
+            && let Some(first_arg) = node.args.first()
+        {
+            Self::collect_variants_from_arg(first_arg, &mut self.seen);
+        }
+        visit::visit_expr_call(self, node);
+    }
+}
+
+fn expr_has_test_attr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Assign(e) => has_test_attr(&e.attrs),
+        Expr::Async(e) => has_test_attr(&e.attrs),
+        Expr::Await(e) => has_test_attr(&e.attrs),
+        Expr::Binary(e) => has_test_attr(&e.attrs),
+        Expr::Block(e) => has_test_attr(&e.attrs),
+        Expr::Call(e) => has_test_attr(&e.attrs),
+        Expr::Closure(e) => has_test_attr(&e.attrs),
+        Expr::ForLoop(e) => has_test_attr(&e.attrs),
+        Expr::Group(e) => has_test_attr(&e.attrs),
+        Expr::If(e) => has_test_attr(&e.attrs),
+        Expr::Let(e) => has_test_attr(&e.attrs),
+        Expr::Loop(e) => has_test_attr(&e.attrs),
+        Expr::Macro(e) => has_test_attr(&e.attrs),
+        Expr::Match(e) => has_test_attr(&e.attrs),
+        Expr::MethodCall(e) => has_test_attr(&e.attrs),
+        Expr::Paren(e) => has_test_attr(&e.attrs),
+        Expr::Path(e) => has_test_attr(&e.attrs),
+        Expr::Return(e) => has_test_attr(&e.attrs),
+        Expr::Try(e) => has_test_attr(&e.attrs),
+        Expr::TryBlock(e) => has_test_attr(&e.attrs),
+        Expr::Unsafe(e) => has_test_attr(&e.attrs),
+        Expr::While(e) => has_test_attr(&e.attrs),
+        _ => false,
+    }
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_rs_files(&path, out);
+        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn every_cost_counter_is_instrumented_in_production_code() {
+    let crates_dir = v2_crates_root();
+    let mut prod_files = Vec::new();
+    for entry in fs::read_dir(&crates_dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "layr-testkit" {
+            continue;
+        }
+        let src_dir = entry.path().join("src");
+        if src_dir.is_dir() {
+            collect_rs_files(&src_dir, &mut prod_files);
+        }
+    }
+
+    let mut collector = CostCallCollector { seen: BTreeSet::new() };
+    for path in prod_files {
+        // Skip the definition file itself (`layr-objects/src/cost.rs`) and `*_tests.rs` test modules.
+        if path.ends_with("layr-objects/src/cost.rs")
+            || path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with("_tests.rs"))
+        {
+            continue;
+        }
+        let src = fs::read_to_string(&path).unwrap();
+        if let Ok(parsed) = syn::parse_file(&src) {
+            if has_test_attr(&parsed.attrs) {
+                continue;
+            }
+            collector.visit_file(&parsed);
+        }
+    }
+
+    let missing: Vec<String> = Cost::ALL
+        .iter()
+        .map(|c| format!("{c:?}"))
+        .filter(|variant| !collector.seen.contains(variant))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "Cost counters defined in layr-objects/src/cost.rs have no production inc()/add() call site: {missing:?}"
+    );
+}

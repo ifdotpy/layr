@@ -1,0 +1,38 @@
+id: v2-no-raw-layer-key-logging
+language: Rust
+severity: error
+message: Never log or print raw key material (`layer_key`, `master_key`, `raw_key`, `secret_key`) in production code.
+files:
+  - v2/crates/*/src/**/*.rs
+ignores:
+  - v2/crates/layr-testkit/**
+rule:
+  kind: macro_invocation
+  all:
+    - has:
+        field: macro
+        regex: '^((std::|core::)?(e?println|e?print|dbg|writeln|write|panic)|((tracing|log)::)?(trace|debug|info|warn|error|event)|(anyhow::)?bail)$'
+    - has:
+        kind: token_tree
+        any:
+          - has:
+              stopBy: end
+              kind: string_literal
+              regex: '\{[^}]*\b(layer_key|master_key|raw_key|secret_key)\b'
+          - has:
+              stopBy: end
+              kind: raw_string_literal
+              regex: '\{[^}]*\b(layer_key|master_key|raw_key|secret_key)\b'
+          - has:
+              stopBy: end
+              kind: identifier
+              regex: '^(layer_key|master_key|raw_key|secret_key)$'
+              not:
+                any:
+                  - precedes:
+                      regex: '^=$'
+                  - precedes:
+                      all:
+                        - regex: '^\.$'
+                        - precedes:
+                            regex: '^(key_id|len|is_empty|fingerprint)$'
