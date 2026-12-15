@@ -46,7 +46,9 @@ Side-by-side implementation of the Layr v2 architecture (`docs/adr/0001`–`0008
 - If the `main` line and `refs/heads/main` hold different commits, run
   `layr git rebase refs/heads/main` on the `main` line. A commit whose change is
   already in the target is dropped (`dropped <oid>: its change is already in ...`,
-  and `dropped_commits` in `--json`). The rest is replayed on the ref.
+  and `dropped_commits` in `--json`), also when the target edited the same lines
+  again later. The rest is replayed on the ref. With `--stop-on-conflicts`, a
+  real conflict leaves the line and the ref unchanged.
 
 ## Diagnose a working change
 

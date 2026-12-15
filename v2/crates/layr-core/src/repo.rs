@@ -3450,6 +3450,25 @@ impl Repo {
         self.db.read(|conn| Self::is_ancestor_conn(conn, ancestor_oid, descendant_oid))
     }
 
+    /// True when `target` has a commit, not in the history of `head_oid`, that turns
+    /// `parent_tree` into `tree`. This reads the whole commits table, so call it only on a conflict.
+    fn has_same_change(&self, target: &HashSet<String>, head_oid: &str, parent_tree: &str, tree: &str) -> Result<bool> {
+        self.db.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT c.oid FROM commits c JOIN commits p ON p.oid = json_extract(c.parents_json, '$[0]')
+                 WHERE c.layer = 'main' AND c.tree_id = ?1 AND p.tree_id = ?2
+                   AND c.has_conflicts = 0 AND json_array_length(c.parents_json) = 1",
+            )?;
+            let found = stmt.query_map([tree, parent_tree], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for oid in found {
+                if target.contains(&oid) && !Self::is_ancestor_conn(conn, &oid, head_oid)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
     pub fn ancestors_of(&self, start_oid: &str) -> Result<HashSet<String>> {
         self.db.read(|conn| {
             let mut anc = HashSet::new();
@@ -3781,6 +3800,17 @@ impl Repo {
             let c_entries = self.read_git_tree_entries(&GitOid::from_hex(&c.tree_id)?)?;
             let (merged, mut conflicted, _hunks, auto_res, union_res) =
                 self.merge_git_tree_entries(&parent_entries, &onto_entries, &c_entries)?;
+            // The target can hold the same change and later edits of the same lines. The
+            // merge then conflicts, but there is nothing to replay.
+            if !conflicted.is_empty()
+                && !c.has_conflicts
+                && let Some(p) = &parent_c
+                && p.tree_id != c.tree_id
+                && self.has_same_change(&onto_ancestors, &head_oid, &p.tree_id, &c.tree_id)?
+            {
+                dropped.push(c.oid.clone());
+                continue;
+            }
             if stop_on_conflicts && !conflicted.is_empty() {
                 let subject = c.message.lines().next().unwrap_or_default();
                 return Err(crate::ConflictStop::new(&format!("rebase onto {onto_rev}"), line_name, &short_oid(&c.oid), subject, conflicted).into());
