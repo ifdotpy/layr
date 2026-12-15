@@ -8,7 +8,7 @@ fn cache_roots_publish_as_one_after_the_last_check() -> anyhow::Result<()> {
     let repo = layr_core::Repo::init(&home, "demo")?;
     let line = |name| repo.project_dir.join("lines").join(name);
     let run = |name, args: &[&str], success| {
-        let out = Command::new(env!("CARGO_BIN_EXE_layr")).current_dir(line(name))
+        let out = Command::new(crate::support::layr_bin()).current_dir(line(name))
             .arg("--home").arg(&home).args(args).output().unwrap();
         assert_eq!(out.status.success(), success, "{args:?} {out:?}");
         String::from_utf8(out.stdout).unwrap()

@@ -23,9 +23,13 @@ pub use sandbox::{Cmd, Outcome, Sandbox};
 pub use template::Template;
 
 /// Resolve the `layr` binary built by the calling crate's integration tests.
+/// Prefers the runtime `CARGO_BIN_EXE_layr` set by `cargo-nextest --archive-file`
+/// so archived tests run cleanly on machines without the original build target dir.
 #[macro_export]
 macro_rules! layr_bin {
     () => {
-        ::std::path::PathBuf::from(env!("CARGO_BIN_EXE_layr"))
+        ::std::env::var_os("CARGO_BIN_EXE_layr")
+            .map(::std::path::PathBuf::from)
+            .unwrap_or_else(|| ::std::path::PathBuf::from(env!("CARGO_BIN_EXE_layr")))
     };
 }

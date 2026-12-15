@@ -1,0 +1,173 @@
+{
+  "adapters": [
+    {
+      "aliases": [
+        "cargo",
+        "rust"
+      ],
+      "canary_channel": "rustup",
+      "display": "Cargo / rustc",
+      "format_versions": [],
+      "formats": [
+        "1.100-build-dir",
+        "1.85-classic",
+        "future-unknown"
+      ],
+      "id": "cargo",
+      "ops": [
+        {
+          "except": [],
+          "from": [
+            1,
+            85,
+            0
+          ],
+          "notes": "Relocates classic `.fingerprint/` and 1.100+ `build/<crate>/<hash>/fingerprint/` metadata.",
+          "op": "relocate",
+          "program": "cargo"
+        },
+        {
+          "except": [],
+          "from": [
+            1,
+            100,
+            0
+          ],
+          "notes": "Sweeps stale Cargo unit artifacts while keeping live fingerprints.",
+          "op": "sweep",
+          "program": "cargo"
+        }
+      ],
+      "parses_formats": true
+    },
+    {
+      "aliases": [
+        "clang",
+        "clang++",
+        "cc",
+        "c++",
+        "gcc",
+        "g++",
+        "python",
+        "python3",
+        "vpython3",
+        "rustc",
+        "tsc",
+        "autoninja",
+        "gclient"
+      ],
+      "canary_channel": "system",
+      "display": "Executable-hashed tools (clang, rustc, python, tsc)",
+      "format_versions": [],
+      "formats": [
+        "basic"
+      ],
+      "id": "exec",
+      "ops": [
+        {
+          "except": [],
+          "from": [
+            18,
+            0,
+            0
+          ],
+          "notes": "Hashes tool binary and checkout revision markers; cache dir itself is opaque.",
+          "op": "identity",
+          "program": "clang"
+        }
+      ],
+      "parses_formats": false
+    },
+    {
+      "aliases": [
+        "ninja",
+        "gn",
+        "siso"
+      ],
+      "canary_channel": "ninja",
+      "display": "Ninja / GN / Siso",
+      "format_versions": [
+        3,
+        4
+      ],
+      "formats": [
+        "future-unknown",
+        "v3",
+        "v4"
+      ],
+      "id": "ninja",
+      "ops": [
+        {
+          "except": [],
+          "from": [
+            1,
+            11,
+            0
+          ],
+          "notes": "Verifies `.ninja_deps` (v3/v4), `.ninja_log`, and relative build graph paths.",
+          "op": "relocate",
+          "program": "ninja"
+        }
+      ],
+      "parses_formats": true
+    },
+    {
+      "aliases": [
+        "npm",
+        "pnpm",
+        "yarn",
+        "bun",
+        "node"
+      ],
+      "canary_channel": "pnpm",
+      "display": "Node / pnpm / npm / yarn / bun",
+      "format_versions": [],
+      "formats": [
+        "future-unknown",
+        "pnpm-12"
+      ],
+      "id": "node",
+      "ops": [
+        {
+          "except": [],
+          "from": [
+            12,
+            15,
+            0
+          ],
+          "notes": "Verifies lockfile BLAKE3 hash and rejects symlink escapes out of workspace.",
+          "op": "relocate",
+          "program": "pnpm"
+        },
+        {
+          "except": [],
+          "from": [
+            10,
+            5,
+            1
+          ],
+          "notes": "Verifies package-lock.json freshness and internal symlinks.",
+          "op": "relocate",
+          "program": "npm"
+        }
+      ],
+      "parses_formats": true
+    }
+  ],
+  "floor": {
+    "cargo": "1.85.0",
+    "clang": "18.0.0",
+    "ninja": "1.11.0",
+    "npm": "10.5.1",
+    "pnpm": "12.15.0"
+  },
+  "floor_by_op": {
+    "cargo:relocate:cargo": "1.85.0",
+    "cargo:sweep:cargo": "1.100.0",
+    "exec:identity:clang": "18.0.0",
+    "ninja:relocate:ninja": "1.11.0",
+    "node:relocate:npm": "10.5.1",
+    "node:relocate:pnpm": "12.15.0"
+  },
+  "generated_from": "v2/crates/layr-cache/src/adapters/*/adapter.toml"
+}

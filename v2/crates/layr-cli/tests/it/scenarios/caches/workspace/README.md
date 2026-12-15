@@ -14,6 +14,9 @@
 | Module | Test | Description |
 |---|---|---|
 | `cache_publication` | `cache_roots_publish_as_one_after_the_last_check` | cache roots publish as one after the last check |
+| `canary_tools` | `real_pnpm_and_npm_lockfile_warm_cache_relocates_across_lines` | real pnpm and npm lockfile warm cache relocates across lines |
+| `canary_tools` | `real_cargo_and_ninja_warm_cache_relocates_across_lines` | real cargo and ninja warm cache relocates across lines |
+| `canary_tools` | `version_gate_rejects_below_floor_cargo_on_relocate_and_sweep` | version gate rejects below-floor tools, broken probes, generic node and clang check reuse |
 | `multi_graph_clock` | `close_after_land_uses_status_ignore_rules` | close after land uses status ignore rules |
 | `multi_graph_clock` | `all_restored_graphs_share_one_source_clock` | all restored graphs share one source clock |
 | `multi_graph_clock` | `relative_build_graph_survives_restore_and_fork` | relative build graph survives restore and fork |
@@ -36,4 +39,5 @@
 ## Code
 
 - `v2/crates/layr-cache/src/store.rs`
-- `v2/crates/layr-cache/src/adapters.rs`
+- `v2/crates/layr-cache/src/adapters/mod.rs`
+- `v2/crates/layr-cache/src/adapters/registry.rs`

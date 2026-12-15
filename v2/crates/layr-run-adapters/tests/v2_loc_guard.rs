@@ -19,7 +19,12 @@ use syn::{
 const TEST_ONLY_CRATES: &[&str] = &["layr-testkit"];
 
 const FILE_BUDGETS: &[(&str, usize)] = &[
-    ("v2/crates/layr-cache/src/adapters.rs", 1700),
+    ("v2/crates/layr-cache/src/adapters/mod.rs", 380),
+    ("v2/crates/layr-cache/src/adapters/registry.rs", 480),
+    ("v2/crates/layr-cache/src/adapters/cargo/mod.rs", 920),
+    ("v2/crates/layr-cache/src/adapters/node/mod.rs", 240),
+    ("v2/crates/layr-cache/src/adapters/ninja/mod.rs", 300),
+    ("v2/crates/layr-cache/src/adapters/exec/mod.rs", 80),
     ("v2/crates/layr-cli/src/cc_daemon.rs", 560),
     ("v2/crates/layr-cli/src/cmd_vcs.rs", 2800),
     ("v2/crates/layr-cli/src/main.rs", 1950),

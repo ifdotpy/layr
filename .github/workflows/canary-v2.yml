@@ -1,0 +1,112 @@
+name: canary-v2
+
+# Runs Layr v2 cache adapter tests across tool version matrices derived dynamically
+# from `v2/adapters.json` (generated from `v2/crates/layr-cache/src/adapters/*/adapter.toml`).
+# No tool version numbers are duplicated in this workflow.
+#
+# Layr v2 itself is compiled ONCE using the repo's pinned `rust-toolchain.toml` via
+# `cargo nextest archive`, then the archived test binaries are executed against each
+# matrix toolchain (`floor` / `latest` / `next`) on PATH so floor versions like
+# Cargo 1.85.0 test user-workspace relocation without needing to compile v2 itself.
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.emit.outputs.matrix }}
+      ninja_floor: ${{ steps.emit.outputs.ninja_floor }}
+      clang_floor: ${{ steps.emit.outputs.clang_floor }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dynamic toolchain matrix from v2/adapters.json
+        id: emit
+        run: |
+          MATRIX="$(jq -c '{
+            include: [
+              {row: "floor-relocate", rust: .floor_by_op["cargo:relocate:cargo"], pnpm: .floor.pnpm, npm: .floor.npm},
+              {row: "floor-sweep",    rust: .floor_by_op["cargo:sweep:cargo"],    pnpm: .floor.pnpm, npm: .floor.npm},
+              {row: "latest",         rust: "stable",                             pnpm: "latest",    npm: "latest"},
+              {row: "next",           rust: "beta",                               pnpm: "latest",    npm: "latest"},
+              {row: "next",           rust: "nightly",                            pnpm: "latest",    npm: "latest"}
+            ]
+          }' v2/adapters.json)"
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+          echo "ninja_floor=$(jq -r '.floor.ninja' v2/adapters.json)" >> "$GITHUB_OUTPUT"
+          echo "clang_floor=$(jq -r '.floor.clang' v2/adapters.json)" >> "$GITHUB_OUTPUT"
+          echo "Matrix: ${MATRIX}"
+
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@nextest
+      - name: Build Layr v2 and archive adapter test binaries with pinned rust-toolchain.toml
+        run: |
+          rustc -vV && cargo -V
+          cargo nextest archive \
+            --manifest-path v2/Cargo.toml \
+            --locked \
+            --archive-file /tmp/canary-v2-tests.tar.zst \
+            -p layr-cache --lib \
+            -p layr-cli --test it
+      - uses: actions/upload-artifact@v4
+        with:
+          name: canary-v2-tests
+          path: /tmp/canary-v2-tests.tar.zst
+          retention-days: 1
+
+  tools:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@nextest
+      - uses: actions/download-artifact@v4
+        with:
+          name: canary-v2-tests
+          path: /tmp
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061
+        with:
+          version: ${{ matrix.pnpm }}
+      - name: Install matrix toolchains (user-workspace tools only)
+        run: |
+          rustup toolchain install "${{ matrix.rust }}" --profile minimal
+          npm install -g "npm@${{ matrix.npm }}"
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build clang
+          # Verify system ninja/clang meet declared floor versions from v2/adapters.json
+          python3 - "${{ needs.plan.outputs.ninja_floor }}" "${{ needs.plan.outputs.clang_floor }}" <<'PY'
+          import re, subprocess, sys
+          def ver(cmd):
+              out = subprocess.check_output(cmd, text=True)
+              m = re.search(r'(\d+)\.(\d+)\.(\d+)', out)
+              assert m, f"no semver in {cmd}: {out}"
+              return tuple(int(x) for x in m.groups())
+          def parse(s): return tuple(int(x) for x in s.split('.'))
+          n_got, n_min = ver(["ninja", "--version"]), parse(sys.argv[1])
+          c_got, c_min = ver(["clang", "--version"]), parse(sys.argv[2])
+          print(f"ninja {n_got} >= floor {n_min}; clang {c_got} >= floor {c_min}")
+          assert n_got >= n_min, f"ninja {n_got} < floor {n_min}"
+          assert c_got >= c_min, f"clang {c_got} < floor {c_min}"
+          PY
+      - name: Run archived v2 adapter registry, format corpus, and real-tool cache scenarios
+        run: |
+          RUST_BIN_DIR="$(dirname "$(rustup which --toolchain "${{ matrix.rust }}" cargo)")"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export PATH="${RUST_BIN_DIR}:${PATH}"
+          cargo -V && rustc -V && pnpm --version && npm --version && ninja --version && clang --version
+          cargo-nextest nextest run \
+            --archive-file /tmp/canary-v2-tests.tar.zst \
+            --extract-to "${GITHUB_WORKSPACE}/v2" \
+            --workspace-remap v2 \
+            --profile ci \
+            -E 'package(layr-cache) | (package(layr-cli) & test(/::caches::/))'

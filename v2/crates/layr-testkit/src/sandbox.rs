@@ -110,6 +110,16 @@ impl Sandbox {
 
     fn apply_isolated_env(&self, cmd: &mut Command) {
         scrub_hostile_env(cmd);
+        // Preserve host rustup toolchain lookup when isolating HOME so rustup proxies
+        // still find the installed toolchain under standalone `cargo-nextest --archive-file`.
+        if std::env::var_os("RUSTUP_HOME").is_none()
+            && let Some(host_home) = std::env::var_os("HOME")
+        {
+            let rustup = PathBuf::from(host_home).join(".rustup");
+            if rustup.is_dir() {
+                cmd.env("RUSTUP_HOME", rustup);
+            }
+        }
         cmd.env("HOME", &self.home);
         cmd.env("LAYR_HOME", &self.home);
         cmd.env("LAYR_ROOT", &self.layr_root);

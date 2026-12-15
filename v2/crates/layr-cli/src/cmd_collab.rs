@@ -500,6 +500,7 @@ pub fn cmd_cache_save(
                 layr_cache::CacheOriginMeta::check_save(&dir, Some(Path::new(&decl.path)), &platform)?;
             }
             if sweep {
+                layr_cache::adapters::registry::check_runtime_gate(&decl.adapter, "sweep", &root)?;
                 let srep = layr_cache::adapter_for_name(&decl.adapter).sweep(&dir)?;
                 println!(
                     "Swept '{cname}': removed {} files, freed {:.2} MiB",

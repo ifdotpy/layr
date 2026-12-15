@@ -9,7 +9,7 @@ use std::process::Command;
 fn run(home: &Path, cwd: &Path, args: &[&str], success: bool) -> String {
     let path = std::env::join_paths(std::iter::once(home.join("bin"))
         .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_layr")).current_dir(cwd)
+    let out = Command::new(crate::support::layr_bin()).current_dir(cwd)
         .env("LAYR_HOME", home).env("LAYR_ROOT", home.join("root")).env("PATH", path)
         .args(args).output().unwrap();
     assert_eq!(out.status.success(), success, "{args:?} {out:?}");
@@ -49,7 +49,7 @@ inputs = ["source"]
     fs::create_dir_all(&graph)?;
     fs::write(graph.join("build.ninja"), "build x: phony\n")?;
     fs::write(graph.join("x"), "built by A")?;
-    for name in ["clang", "clang++", "python3"] { tool(&bin.join(name), "A")?; }
+    for name in ["clang", "clang++", "python3"] { tool(&bin.join(name), "18.0.0-A")?; }
     let fork = |name, live| -> String {
         let opts = if live { &["--from-line", "main"][..] } else { &[][..] };
         let report: Value = serde_json::from_str(&cli(&[&["fork", name, "--mount", "build", "--json"][..], opts].concat())).unwrap();
@@ -58,7 +58,7 @@ inputs = ["source"]
     assert!(fork("unmarked", true).contains("unverified_toolchain"));
     assert_eq!(fs::read(lines.join("unmarked/out/Default/x"))?, b"built by A");
     cli(&["cache", "save", "build"]);
-    tool(&bin.join("clang"), "B")?;
+    tool(&bin.join("clang"), "18.0.1-B")?;
     for opts in [&["--erofs-only"][..], &["--sweep"][..], &[][..]] {
         let args = [&["cache", "save", "build"][..], opts].concat();
         assert!(run(&home, &root, &args, false).contains("toolchain_changed"));
@@ -69,7 +69,7 @@ inputs = ["source"]
         assert!(!lines.join(name).join("out/Default/x").exists());
     }
     assert_eq!(fs::read(graph.join("x"))?, b"built by A");
-    tool(&bin.join("clang"), "A")?;
+    tool(&bin.join("clang"), "18.0.0-A")?;
     assert_eq!(fork("again", false), "exact");
     let check = || -> Value { serde_json::from_str(&cli(&["run", "--check", "unit", "--json"])).unwrap() };
     let a = check();
@@ -116,7 +116,7 @@ path = "target"
 adapter = "cargo"
 "#)?;
     run(&root, &["snap", "-m", "base"], true);
-    for name in ["clang", "clang++", "python3", "rustc"] { tool(&bin.join(name), "A")?; }
+    for name in ["clang", "clang++", "python3", "rustc"] { tool(&bin.join(name), "18.0.0-A")?; }
     let caches = [("py", "python-build"), ("rs", "target"), ("graph", "out")];
     for (_, path) in caches {
         fs::create_dir_all(root.join(path))?;
@@ -130,7 +130,7 @@ adapter = "cargo"
         assert_eq!(fs::read(restored.join(path).join("result"))?, b"A", "{name}");
     }
     // Only the C++ driver changes. C and C++ need not be aliases.
-    for name in ["clang++", "python3", "rustc"] { tool(&bin.join(name), "B")?; }
+    for name in ["clang++", "python3", "rustc"] { tool(&bin.join(name), "18.0.1-B")?; }
     let live: Value = serde_json::from_str(&run(&root,
         &["fork", "live", "--from-line", "main", "--mount", "all", "--json"], true))?;
     for (name, path) in caches {
@@ -147,7 +147,7 @@ adapter = "cargo"
     }
 
     // An older Layr created this link. Only this line's own backing is writable.
-    tool(&bin.join("clang++"), "A")?;
+    tool(&bin.join("clang++"), "18.0.0-A")?;
     let backing = layr_cache::cache_native_dir(&repo.project_dir, "main", "graph", "out");
     fs::create_dir_all(backing.parent().unwrap())?;
     fs::rename(root.join("out"), &backing)?;
@@ -275,7 +275,7 @@ fn cache_stats_count_parallel_compiler_processes() -> Result<()> {
     let repo = layr_core::Repo::init(&home, "demo")?;
     let root = repo.project_dir.join("lines/main");
     let wrapper = home.join("layr-cc");
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_layr"), &wrapper)?;
+    std::os::unix::fs::symlink(crate::support::layr_bin(), &wrapper)?;
     let compiler = home.join("compiler");
     tool(&compiler, "test")?;
     let mut children = Vec::new();

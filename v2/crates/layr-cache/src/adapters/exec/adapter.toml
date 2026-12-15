@@ -1,0 +1,13 @@
+# Sharded adapter specification for `exec` (folder name is the adapter ID).
+display = "Executable-hashed tools (clang, rustc, python, tsc)"
+aliases = ["clang", "clang++", "cc", "c++", "gcc", "g++", "python", "python3", "vpython3", "rustc", "tsc", "autoninja", "gclient"]
+canary_channel = "system"
+parses_formats = false
+format_versions = []
+
+[[ops]]
+op = "identity"
+program = "clang"
+from = [18, 0, 0]
+except = []
+notes = "Hashes tool binary and checkout revision markers; cache dir itself is opaque."

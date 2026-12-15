@@ -1,0 +1,20 @@
+# Sharded adapter specification for `cargo` (folder name is the adapter ID).
+display = "Cargo / rustc"
+aliases = ["cargo", "rust"]
+canary_channel = "rustup"
+parses_formats = true
+format_versions = []
+
+[[ops]]
+op = "relocate"
+program = "cargo"
+from = [1, 85, 0]
+except = []
+notes = "Relocates classic `.fingerprint/` and 1.100+ `build/<crate>/<hash>/fingerprint/` metadata."
+
+[[ops]]
+op = "sweep"
+program = "cargo"
+from = [1, 100, 0]
+except = []
+notes = "Sweeps stale Cargo unit artifacts while keeping live fingerprints."

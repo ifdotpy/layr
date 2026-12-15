@@ -1,0 +1,917 @@
+//! Sharded adapter registry: directory hierarchy `src/adapters/<tool>/` is the
+//! single source of truth for version gates, L0 format corpora, `v2/SUPPORTED_ADAPTERS.md`,
+//! and `v2/adapters.json` (which drives `.github/workflows/canary-v2.yml`).
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::OnceLock;
+
+/// Canonical sorted list of adapter directories under `src/adapters/`.
+/// Verified against the real filesystem in `registry::tests` so no folder can drift.
+pub const ADAPTER_FOLDERS: &[&str] = &["cargo", "exec", "ninja", "node"];
+
+pub type Semver = [u32; 3];
+
+/// Version gate for one adapter operation:
+/// - `from`: inclusive lower bound (`version >= from`)
+/// - `until`: optional exclusive upper bound (`version < until`)
+/// - `except`: exact denied versions
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionGate {
+    pub op: String,
+    pub program: String,
+    pub from: Semver,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Semver>,
+    #[serde(default)]
+    pub except: Vec<Semver>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
+}
+
+impl VersionGate {
+    /// Return true iff `version` is admitted by this gate (`>= from`, `< until`, not in `except`).
+    pub fn admits(&self, version: Semver) -> bool {
+        if version < self.from {
+            return false;
+        }
+        if let Some(until) = self.until
+            && version >= until
+        {
+            return false;
+        }
+        !self.except.contains(&version)
+    }
+
+    pub fn check(&self, adapter_id: &str, version: Semver) -> Result<()> {
+        if self.admits(version) {
+            return Ok(());
+        }
+        let until = self
+            .until
+            .map(fmt_ver)
+            .unwrap_or_else(|| "none".to_string());
+        bail!(
+            "unsupported_version: adapter '{adapter_id}' op '{}' rejects {} {} (requires >={}, <{}, except {:?})",
+            self.op,
+            self.program,
+            fmt_ver(version),
+            fmt_ver(self.from),
+            until,
+            self.except.iter().copied().map(fmt_ver).collect::<Vec<_>>(),
+        );
+    }
+}
+
+/// Deserialized from `src/adapters/<folder>/adapter.toml`.
+/// Intentionally omits `id`, `name`, and `formats_dir` (`deny_unknown_fields`):
+/// the enclosing directory name IS the adapter ID and `<folder>/formats/` IS the corpus.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterManifest {
+    pub display: String,
+    pub aliases: Vec<String>,
+    pub canary_channel: String,
+    pub parses_formats: bool,
+    #[serde(default)]
+    pub format_versions: Vec<u32>,
+    pub ops: Vec<VersionGate>,
+}
+
+/// Complete resolved record for one adapter directory (id derived from folder name).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedAdapter {
+    pub id: String,
+    pub display: String,
+    pub aliases: Vec<String>,
+    pub canary_channel: String,
+    pub parses_formats: bool,
+    pub format_versions: Vec<u32>,
+    pub formats: Vec<String>,
+    pub ops: Vec<VersionGate>,
+}
+
+/// Load a single adapter manifest from `<adapters_dir>/<id>/adapter.toml` and discover its `formats/*/`.
+pub fn load_adapter_dir(adapters_dir: &Path, id: &str) -> Result<ResolvedAdapter> {
+    let dir = adapters_dir.join(id);
+    let toml_path = dir.join("adapter.toml");
+    let raw = fs::read_to_string(&toml_path)
+        .with_context(|| format!("read {}", toml_path.display()))?;
+    let manifest: AdapterManifest = toml::from_str(&raw)
+        .with_context(|| format!("parse {}", toml_path.display()))?;
+
+    let formats_dir = dir.join("formats");
+    let mut formats = Vec::new();
+    if formats_dir.is_dir() {
+        for entry in fs::read_dir(&formats_dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                formats.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    formats.sort();
+
+    Ok(ResolvedAdapter {
+        id: id.to_string(),
+        display: manifest.display,
+        aliases: manifest.aliases,
+        canary_channel: manifest.canary_channel,
+        parses_formats: manifest.parses_formats,
+        format_versions: manifest.format_versions,
+        formats,
+        ops: manifest.ops,
+    })
+}
+
+/// Discover and load all adapter folders directly from `adapters_dir` (sorted by folder name).
+pub fn load_all_from_dir(adapters_dir: &Path) -> Result<Vec<ResolvedAdapter>> {
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(adapters_dir)
+        .with_context(|| format!("read adapters dir {}", adapters_dir.display()))?
+    {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            ids.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    ids.sort();
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        out.push(load_adapter_dir(adapters_dir, &id)?);
+    }
+    Ok(out)
+}
+
+/// Built-in manifests embedded at compile time directly from each adapter's `adapter.toml`,
+/// parsed once per process.
+pub fn builtin_manifests() -> &'static BTreeMap<&'static str, AdapterManifest> {
+    static CACHE: OnceLock<BTreeMap<&'static str, AdapterManifest>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        const EMBEDDED: &[(&str, &str)] = &[
+            ("cargo", include_str!("cargo/adapter.toml")),
+            ("exec", include_str!("exec/adapter.toml")),
+            ("ninja", include_str!("ninja/adapter.toml")),
+            ("node", include_str!("node/adapter.toml")),
+        ];
+        let mut map = BTreeMap::new();
+        for &(id, src) in EMBEDDED {
+            let m: AdapterManifest = toml::from_str(src)
+                .unwrap_or_else(|e| panic!("invalid embedded adapters/{id}/adapter.toml: {e}"));
+            map.insert(id, m);
+        }
+        map
+    })
+}
+
+/// Resolve a lowercase adapter alias directly from the embedded `adapter.toml` manifests.
+/// Returns `(adapter_id, canonical_alias)`. Panics during first init if any alias is duplicated.
+pub fn resolve_alias(lower_name: &str) -> Option<(&'static str, &'static str)> {
+    static ALIASES: OnceLock<BTreeMap<&'static str, (&'static str, &'static str)>> =
+        OnceLock::new();
+    let table = ALIASES.get_or_init(|| {
+        let mut map = BTreeMap::new();
+        for (&id, manifest) in builtin_manifests() {
+            for alias in &manifest.aliases {
+                let a = alias.as_str();
+                if let Some((prev_id, _)) = map.insert(a, (id, a)) {
+                    panic!(
+                        "duplicate adapter alias '{a}' declared in both '{prev_id}' and '{id}'"
+                    );
+                }
+            }
+        }
+        map
+    });
+    table.get(lower_name).copied()
+}
+
+/// Return declared supported binary format versions (e.g. `.ninja_deps` `[3, 4]`) for an adapter.
+pub fn format_versions(adapter_id: &str) -> &'static [u32] {
+    builtin_manifests()
+        .get(adapter_id)
+        .map(|m| m.format_versions.as_slice())
+        .unwrap_or(&[])
+}
+
+/// Resolve all applicable `VersionGate`s for `(adapter_id, canonical_alias, op)`.
+/// For generic `adapter = "node"`, disambiguates via workspace lockfiles (`pnpm-lock.yaml`,
+/// `package-lock.json`) and fails closed if no recognized lockfile is present.
+pub fn resolve_gates(
+    adapter_id: &str,
+    canonical_alias: &str,
+    op: &str,
+    workspace_root: Option<&Path>,
+) -> Result<Vec<&'static VersionGate>> {
+    let Some(manifest) = builtin_manifests().get(adapter_id) else {
+        return Ok(Vec::new());
+    };
+    let program_hint = match (adapter_id, canonical_alias) {
+        ("exec", "clang++") => "clang",
+        ("cargo", "rust") => "cargo",
+        (_, alias) => alias,
+    };
+    if let Some(g) = manifest
+        .ops
+        .iter()
+        .find(|g| g.op == op && g.program == program_hint)
+    {
+        return Ok(vec![g]);
+    }
+    if adapter_id == "exec" {
+        return Ok(Vec::new());
+    }
+    if adapter_id == "node" && canonical_alias == "node" && op == "relocate" {
+        let Some(root) = workspace_root else {
+            bail!("unsupported_version: adapter 'node' requires workspace context to resolve package-manager gate");
+        };
+        let mut matched = Vec::new();
+        if root.join("pnpm-lock.yaml").is_file()
+            && let Some(g) = manifest.ops.iter().find(|g| g.op == op && g.program == "pnpm")
+        {
+            matched.push(g);
+        }
+        if root.join("package-lock.json").is_file()
+            && let Some(g) = manifest.ops.iter().find(|g| g.op == op && g.program == "npm")
+        {
+            matched.push(g);
+        }
+        if !matched.is_empty() {
+            return Ok(matched);
+        }
+        if ["yarn.lock", "bun.lock", "bun.lockb"]
+            .iter()
+            .any(|lf| root.join(lf).is_file())
+        {
+            return Ok(Vec::new());
+        }
+        bail!(
+            "unsupported_version: adapter 'node' cannot resolve package-manager gate without a recognized lockfile in {}",
+            root.display()
+        );
+    }
+    // Distinct binaries under the same adapter (e.g. `siso`/`gn` under `ninja`, or
+    // `yarn`/`bun` under `node`) must not inherit another binary's version gate.
+    Ok(Vec::new())
+}
+
+/// Extract the first `MAJOR.MINOR[.PATCH]` semantic version from a tool's `--version` line.
+/// Handles real-world dev/distribution suffixes like Chromium `21.0.0git`, Ninja `1.13.0.git`,
+/// Kitware `1.11.1.git.kitware.jobserver-1`, and `1.100.1-nightly`, while ignoring 4-part
+/// all-numeric tokens (e.g. IP addresses) and overflowing integers.
+pub fn extract_semver(text: &str) -> Option<Semver> {
+    for raw_tok in text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')) {
+        let tok = raw_tok.trim_start_matches('v').trim_end_matches(':');
+        let core = tok.split(['-', '+']).next().unwrap_or(tok);
+        let parts: Vec<&str> = core.split('.').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        // Reject 4+ all-numeric dotted strings (e.g. IPv4 addresses `1.2.3.4`).
+        if parts.len() >= 4 && parts[3].bytes().all(|b| b.is_ascii_digit()) && !parts[3].is_empty() {
+            continue;
+        }
+        if parts[0].is_empty()
+            || !parts[0].bytes().all(|b| b.is_ascii_digit())
+            || parts[1].is_empty()
+            || !parts[1].bytes().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        let patch_str = parts.get(2).copied().unwrap_or("0");
+        let patch_digits_len = patch_str
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if parts.len() >= 3 && patch_digits_len == 0 {
+            continue;
+        }
+        // Allow trailing dev marker on patch (e.g. `21.0.0git`), reject random punctuation.
+        let patch_tail = &patch_str[patch_digits_len..];
+        if !patch_tail.is_empty() && !patch_tail.bytes().all(|b| b.is_ascii_alphabetic()) {
+            continue;
+        }
+        let (Ok(major), Ok(minor), Ok(patch)) = (
+            parts[0].parse::<u32>(),
+            parts[1].parse::<u32>(),
+            if patch_digits_len == 0 {
+                Ok(0)
+            } else {
+                patch_str[..patch_digits_len].parse::<u32>()
+            },
+        ) else {
+            continue;
+        };
+        return Some([major, minor, patch]);
+    }
+    None
+}
+
+/// Check an already-observed `--version` output against the built-in version gate for
+/// `(adapter_name, op)`. Fails closed when a gate applies and the version string is
+/// unparseable or outside `[from, until)` / in `except`.
+///
+/// Apple Clang uses Xcode's version numbering (e.g. Apple clang 17 ~= LLVM 19) rather than
+/// upstream LLVM numbering, so Apple Clang is gated at `>= 15.0.0` rather than LLVM `18.0.0`.
+pub fn check_version_output(adapter_name: &str, op: &str, version_output: &str) -> Result<()> {
+    let lower = adapter_name.to_ascii_lowercase();
+    let Some((adapter_id, canonical)) = resolve_alias(&lower) else {
+        return Ok(());
+    };
+    let gates = resolve_gates(adapter_id, canonical, op, None)?;
+    if gates.is_empty() {
+        return Ok(());
+    }
+    let Some(ver) = extract_semver(version_output) else {
+        bail!(
+            "unsupported_version: unparseable version output '{}' for adapter '{adapter_id}' op '{op}'",
+            version_output.trim()
+        );
+    };
+    let is_apple_clang = adapter_id == "exec" && version_output.contains("Apple clang");
+    for gate in gates {
+        if is_apple_clang && gate.program == "clang" {
+            if ver < [15, 0, 0] {
+                bail!(
+                    "unsupported_version: adapter 'exec' op 'identity' rejects Apple clang {} (requires >=15.0.0)",
+                    fmt_ver(ver)
+                );
+            }
+            continue;
+        }
+        gate.check(adapter_id, ver)?;
+    }
+    Ok(())
+}
+
+/// Runtime enforcement of `adapter.toml` version gates: probes the workspace's tool
+/// version for `(adapter_name, op)` and fails closed if probing fails, returns an
+/// unparseable version, or falls outside `[from, until)` / hits `except`.
+pub fn check_runtime_gate(adapter_name: &str, op: &str, workspace_root: &Path) -> Result<()> {
+    let lower = adapter_name.to_ascii_lowercase();
+    let Some((adapter_id, canonical)) = resolve_alias(&lower) else {
+        return Ok(());
+    };
+    let gates = resolve_gates(adapter_id, canonical, op, Some(workspace_root))?;
+    for gate in gates {
+        let Some(raw) = super::workspace_version(&gate.program, workspace_root) else {
+            bail!(
+                "unsupported_version: failed to probe '{}' version for adapter '{adapter_id}' op '{op}'",
+                gate.program
+            );
+        };
+        let Some(ver) = extract_semver(&raw) else {
+            bail!(
+                "unsupported_version: unparseable '{}' version '{}' for adapter '{adapter_id}' op '{op}'",
+                gate.program,
+                raw.trim()
+            );
+        };
+        gate.check(adapter_id, ver)?;
+    }
+    Ok(())
+}
+
+fn fmt_ver(v: Semver) -> String {
+    format!("{}.{}.{}", v[0], v[1], v[2])
+}
+
+/// Render `v2/SUPPORTED_ADAPTERS.md` deterministically from the sharded adapter hierarchy.
+pub fn render_supported_markdown(adapters: &[ResolvedAdapter]) -> String {
+    let mut out = String::new();
+    out.push_str("<!-- GENERATED from v2/crates/layr-cache/src/adapters/*/adapter.toml — do not edit by hand. -->\n");
+    out.push_str("<!-- Update with: UPDATE_EXPECT=1 cargo test --manifest-path v2/Cargo.toml -p layr-cache adapters::registry -->\n\n");
+    out.push_str("# Supported Layr v2 Build-Cache Adapters\n\n");
+    out.push_str("Directory hierarchy under `v2/crates/layr-cache/src/adapters/<id>/` is the single source of truth.\n");
+    out.push_str("Version bounds: `from` is inclusive (`>=`), `until` is exclusive (`<`), `except` lists exact denied versions.\n\n");
+    out.push_str("| Adapter | Aliases | Operation | Program | From | Until | Except | L0 Format Corpus |\n");
+    out.push_str("|---|---|---|---|---|---|---|---|\n");
+    for a in adapters {
+        let aliases = a.aliases.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ");
+        let formats = if a.formats.is_empty() {
+            "—".to_string()
+        } else {
+            a.formats.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")
+        };
+        for op in &a.ops {
+            let until = op.until.map(fmt_ver).unwrap_or_else(|| "—".to_string());
+            let except = if op.except.is_empty() {
+                "—".to_string()
+            } else {
+                op.except.iter().copied().map(fmt_ver).collect::<Vec<_>>().join(", ")
+            };
+            out.push_str(&format!(
+                "| `{}` ({}) | {} | `{}` | `{}` | `{}` | {} | {} | {} |\n",
+                a.id,
+                a.display,
+                aliases,
+                op.op,
+                op.program,
+                fmt_ver(op.from),
+                until,
+                except,
+                formats,
+            ));
+        }
+    }
+    out
+}
+
+/// Render `v2/adapters.json` (consumed by `.github/workflows/canary-v2.yml` via `jq`/`fromJSON`).
+pub fn render_adapters_json(adapters: &[ResolvedAdapter]) -> Result<String> {
+    let mut floor_semvers: BTreeMap<String, Semver> = BTreeMap::new();
+    let mut floor_by_op: BTreeMap<String, String> = BTreeMap::new();
+    for a in adapters {
+        for op in &a.ops {
+            floor_semvers
+                .entry(op.program.clone())
+                .and_modify(|cur| {
+                    if *cur > op.from {
+                        *cur = op.from;
+                    }
+                })
+                .or_insert(op.from);
+            floor_by_op.insert(
+                format!("{}:{}:{}", a.id, op.op, op.program),
+                fmt_ver(op.from),
+            );
+        }
+    }
+    let floor_tools: BTreeMap<String, String> = floor_semvers
+        .into_iter()
+        .map(|(k, v)| (k, fmt_ver(v)))
+        .collect();
+    let payload = serde_json::json!({
+        "generated_from": "v2/crates/layr-cache/src/adapters/*/adapter.toml",
+        "floor": floor_tools,
+        "floor_by_op": floor_by_op,
+        "adapters": adapters,
+    });
+    Ok(format!("{}\n", serde_json::to_string_pretty(&payload)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::{RelocateContext, adapter_for_name};
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    const NODE_CORPUS_LOCKFILE: &[u8] = b"lockfileVersion: '9.0'\npackages: {}\n";
+
+    fn adapters_src_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/adapters")
+    }
+
+    fn v2_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("v2 root")
+            .to_path_buf()
+    }
+
+    fn sync_file(path: &Path, expected: &str) {
+        if std::env::var("UPDATE_EXPECT").ok().as_deref() == Some("1") {
+            let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+            if let Err(e) = fs::write(&tmp, expected).and_then(|()| fs::rename(&tmp, path)) {
+                let _ = fs::remove_file(&tmp);
+                panic!("write {}: {e}", path.display());
+            }
+            return;
+        }
+        let actual = fs::read_to_string(path).unwrap_or_else(|e| {
+            panic!(
+                "missing generated file {} ({e}); run with UPDATE_EXPECT=1",
+                path.display()
+            )
+        });
+        assert_eq!(
+            actual, expected,
+            "{} is out of sync with src/adapters/*/adapter.toml (run with UPDATE_EXPECT=1)",
+            path.display()
+        );
+    }
+
+    fn audit_fixture_tree(dir: &Path) -> usize {
+        let root_meta = fs::symlink_metadata(dir).unwrap();
+        assert!(
+            !root_meta.file_type().is_symlink() && root_meta.is_dir(),
+            "L0 format corpus root must be a real directory (not symlink): {}",
+            dir.display()
+        );
+        let mut regular_files = 0usize;
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            assert!(
+                !meta.file_type().is_symlink(),
+                "L0 format corpus must not commit symlinks: {}",
+                path.display()
+            );
+            if meta.is_dir() {
+                let sub_files = audit_fixture_tree(&path);
+                assert!(
+                    sub_files >= 1,
+                    "L0 format corpus must not contain empty nested directory: {}",
+                    path.display()
+                );
+                regular_files += sub_files;
+            } else if meta.is_file() {
+                regular_files += 1;
+            }
+        }
+        regular_files
+    }
+
+    fn collect_text_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                collect_text_files(&path, out);
+            } else if meta.is_file() {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn adapter_directories_match_registry_aliases_and_reject_redundant_fields() {
+        let dir = adapters_src_dir();
+        let all = load_all_from_dir(&dir).unwrap();
+        let ids: Vec<&str> = all.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ADAPTER_FOLDERS, "src/adapters/*/ folders must match ADAPTER_FOLDERS");
+
+        // Embedded manifests must match on-disk adapter.toml verbatim, with zero duplicate aliases,
+        // and every alias must dispatch to the exact adapter owning its folder.
+        let embedded = builtin_manifests();
+        assert_eq!(embedded.len(), all.len());
+        let mut seen_aliases = BTreeSet::new();
+        for a in &all {
+            let disk_manifest: AdapterManifest =
+                toml::from_str(&fs::read_to_string(dir.join(&a.id).join("adapter.toml")).unwrap())
+                    .unwrap();
+            let emb = embedded
+                .get(a.id.as_str())
+                .unwrap_or_else(|| panic!("missing embedded {}", a.id));
+            assert_eq!(emb, &disk_manifest, "embedded manifest drifted from disk for {}", a.id);
+
+            let expected_name = match a.id.as_str() {
+                "cargo" => Some("cargo"),
+                "node" => Some("npm"),
+                "ninja" => Some("ninja"),
+                "exec" => None, // ExecutableAdapter::name() returns the alias itself
+                other => panic!("unexpected adapter folder '{other}'"),
+            };
+            for alias in &a.aliases {
+                assert!(
+                    seen_aliases.insert(alias.clone()),
+                    "duplicate alias '{alias}' in adapters/{}/adapter.toml",
+                    a.id
+                );
+                let resolved = adapter_for_name(alias);
+                if let Some(exp) = expected_name {
+                    assert_eq!(
+                        resolved.name(),
+                        exp,
+                        "alias '{alias}' in adapters/{} dispatched to '{}', expected '{exp}'",
+                        a.id,
+                        resolved.name()
+                    );
+                } else {
+                    assert_eq!(
+                        resolved.name(),
+                        alias.as_str(),
+                        "exec alias '{alias}' dispatched to '{}'",
+                        resolved.name()
+                    );
+                }
+            }
+        }
+        assert_eq!(adapter_for_name("totally-unknown-tool").name(), "none");
+
+        // Redundant fields (`id`, `formats_dir`) must be rejected by deny_unknown_fields.
+        let bad = "id = \"cargo\"\ndisplay = \"x\"\naliases = []\ncanary_channel = \"x\"\nparses_formats = false\nops = []\n";
+        assert!(toml::from_str::<AdapterManifest>(bad).is_err());
+    }
+
+    #[test]
+    fn version_gate_boundaries_and_runtime_checks_are_exact() {
+        let all = load_all_from_dir(&adapters_src_dir()).unwrap();
+        for a in &all {
+            for op in &a.ops {
+                assert!(op.admits(op.from), "{}/{} must admit from {:?}", a.id, op.op, op.from);
+                let below = if op.from[2] > 0 {
+                    [op.from[0], op.from[1], op.from[2] - 1]
+                } else if op.from[1] > 0 {
+                    [op.from[0], op.from[1] - 1, 99]
+                } else {
+                    [op.from[0].saturating_sub(1), 99, 99]
+                };
+                if below < op.from {
+                    assert!(!op.admits(below), "{}/{} must deny below {:?}", a.id, op.op, below);
+                }
+                for &ex in &op.except {
+                    assert!(!op.admits(ex), "{}/{} must deny except {:?}", a.id, op.op, ex);
+                }
+                if let Some(u) = op.until {
+                    assert!(!op.admits(u), "{}/{} must deny until {:?}", a.id, op.op, u);
+                }
+            }
+        }
+
+        // Semver extraction across real tool formats (including Chromium/Kitware dev versions)
+        assert_eq!(extract_semver("cargo 1.85.0 (d73d2caf9 2024-12-31)"), Some([1, 85, 0]));
+        assert_eq!(extract_semver("rustc 1.100.1-nightly (abc)"), Some([1, 100, 1]));
+        assert_eq!(extract_semver("12.16.1"), Some([12, 16, 1]));
+        assert_eq!(extract_semver("Ubuntu clang version 18.1.3 (1ubuntu1)"), Some([18, 1, 3]));
+        assert_eq!(
+            extract_semver("clang version 21.0.0git (https://chromium.googlesource.com/a/external/github.com/llvm/llvm-project)"),
+            Some([21, 0, 0])
+        );
+        assert_eq!(extract_semver("1.13.0.git"), Some([1, 13, 0]));
+        assert_eq!(extract_semver("1.11.1.git.kitware.jobserver-1"), Some([1, 11, 1]));
+        assert_eq!(extract_semver("prefix 4294967296.0.0 real 1.12.0"), Some([1, 12, 0]));
+        assert_eq!(extract_semver("clang version 18.0.4294967296"), None);
+        assert_eq!(extract_semver("ip 10.0.0.1 none"), None);
+        assert_eq!(extract_semver("opaque-test-shim"), None);
+
+        // Runtime output gating: cargo relocate >= 1.85.0, sweep >= 1.100.0
+        assert!(check_version_output("cargo", "relocate", "cargo 1.85.0 (abc)").is_ok());
+        assert!(check_version_output("rust", "relocate", "cargo 1.84.9 (abc)").is_err());
+        assert!(check_version_output("cargo", "relocate", "cargo 1.84.9 (abc)").is_err());
+        assert!(check_version_output("cargo", "sweep", "cargo 1.99.0 (abc)").is_err());
+        assert!(check_version_output("cargo", "sweep", "cargo 1.100.0 (abc)").is_ok());
+        // Ninja vs Siso/GN: siso and gn must NOT inherit ninja's binary gate
+        assert!(check_version_output("ninja", "relocate", "1.11.1.git.kitware.jobserver-1").is_ok());
+        assert!(check_version_output("ninja", "relocate", "1.10.1").is_err());
+        assert!(resolve_gates("ninja", "siso", "relocate", None).unwrap().is_empty());
+        assert!(resolve_gates("ninja", "gn", "relocate", None).unwrap().is_empty());
+        // Node pnpm vs npm distinct gates
+        assert!(check_version_output("pnpm", "relocate", "12.15.0").is_ok());
+        assert!(check_version_output("pnpm", "relocate", "12.14.9").is_err());
+        assert!(check_version_output("npm", "relocate", "10.5.1").is_ok());
+        assert!(check_version_output("npm", "relocate", "10.5.0").is_err());
+        // Exec: LLVM clang >= 18.0.0, Chromium 21.0.0git ok, Apple clang >= 15.0.0, python3 ungated
+        assert!(check_version_output("clang", "identity", "clang version 17.0.6").is_err());
+        assert!(check_version_output("clang", "identity", "clang version 21.0.0git (chromium)").is_ok());
+        assert!(check_version_output("clang", "identity", "Apple clang version 17.0.0 (clang-1700.0.13.3)").is_ok());
+        assert!(check_version_output("clang", "identity", "Apple clang version 14.0.3 (clang-1403.0.22)").is_err());
+        assert!(check_version_output("clang", "identity", "garbage-version").is_err());
+        assert!(check_version_output("cargo", "relocate", "garbage-version").is_err());
+        assert!(check_version_output("clang++", "identity", "clang version 18.0.0").is_ok());
+        assert!(check_version_output("python3", "identity", "Python 3.12.4").is_ok());
+
+        // Generic `adapter = "node"` disambiguates via workspace lockfiles and fails closed without one.
+        let tmp_ws = std::env::temp_dir().join(format!("layr-node-gate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_ws);
+        fs::create_dir_all(&tmp_ws).unwrap();
+        assert!(resolve_gates("node", "node", "relocate", Some(&tmp_ws)).is_err());
+        fs::write(tmp_ws.join("pnpm-lock.yaml"), b"lockfileVersion: '9.0'\n").unwrap();
+        let g_pnpm = resolve_gates("node", "node", "relocate", Some(&tmp_ws)).unwrap();
+        assert_eq!(g_pnpm.len(), 1);
+        assert_eq!(g_pnpm[0].program, "pnpm");
+        fs::write(tmp_ws.join("package-lock.json"), b"{}").unwrap();
+        let g_both = resolve_gates("node", "node", "relocate", Some(&tmp_ws)).unwrap();
+        assert_eq!(g_both.len(), 2);
+        let _ = fs::remove_dir_all(&tmp_ws);
+
+        // Synthetic gate with until + except
+        let g = VersionGate {
+            op: "relocate".into(),
+            program: "tool".into(),
+            from: [2, 0, 0],
+            until: Some([3, 0, 0]),
+            except: vec![[2, 5, 1]],
+            notes: String::new(),
+        };
+        assert!(!g.admits([1, 9, 9]));
+        assert!(g.admits([2, 0, 0]));
+        assert!(!g.admits([2, 5, 1]));
+        assert!(g.admits([2, 9, 9]));
+        assert!(!g.admits([3, 0, 0]));
+        assert!(g.check("demo", [2, 5, 1]).unwrap_err().to_string().contains("unsupported_version"));
+    }
+
+    #[test]
+    fn l0_format_corpus_auto_discovers_and_verifies_real_postconditions() {
+        let dir = adapters_src_dir();
+        let all = load_all_from_dir(&dir).unwrap();
+        // Verify no symlinked entries exist directly under `formats/` (not just inside dirs).
+        for a in &all {
+            let fmt_dir = dir.join(&a.id).join("formats");
+            for entry in fs::read_dir(&fmt_dir).unwrap() {
+                let entry = entry.unwrap();
+                let meta = fs::symlink_metadata(entry.path()).unwrap();
+                assert!(
+                    !meta.file_type().is_symlink(),
+                    "L0 format corpus entry must not be a symlink: {}",
+                    entry.path().display()
+                );
+            }
+        }
+        for a in &all {
+            assert!(!a.formats.is_empty(), "adapters/{}/formats/ must not be empty", a.id);
+            if a.parses_formats {
+                assert!(
+                    a.formats.iter().any(|f| f == "future-unknown"),
+                    "format-parsing adapter '{}' must include formats/future-unknown/",
+                    a.id
+                );
+            }
+            for &ver in &a.format_versions {
+                let tag = format!("v{ver}");
+                assert!(
+                    a.formats.iter().any(|f| f == &tag),
+                    "adapter '{}' declares format_version {ver} but lacks formats/{tag}/",
+                    a.id
+                );
+            }
+
+            let adapter_impl = adapter_for_name(&a.aliases[0]);
+            for case in &a.formats {
+                let src = dir.join(&a.id).join("formats").join(case);
+                let file_count = audit_fixture_tree(&src);
+                assert!(
+                    file_count >= 1,
+                    "L0 fixture adapters/{}/formats/{}/ must contain at least one regular file",
+                    a.id,
+                    case
+                );
+
+                struct CleanupDir(PathBuf);
+                impl Drop for CleanupDir {
+                    fn drop(&mut self) {
+                        let _ = fs::remove_dir_all(&self.0);
+                    }
+                }
+                let tmp = std::env::temp_dir().join(format!(
+                    "layr-fmt-{}-{}-{}",
+                    a.id,
+                    case,
+                    std::process::id()
+                ));
+                let _ = fs::remove_dir_all(&tmp);
+                let _guard = CleanupDir(tmp.clone());
+                let work = tmp.join("work");
+                let cache = tmp.join("cache");
+                fs::create_dir_all(&work).unwrap();
+                layr_objects::reflink_dir_no_replace(&src, &cache).unwrap();
+
+                // Seed realistic workspace inputs per adapter so corpus tests exercise real code paths
+                if a.id == "node" {
+                    fs::write(work.join("pnpm-lock.yaml"), NODE_CORPUS_LOCKFILE).unwrap();
+                    fs::create_dir_all(work.join("packages/app")).unwrap();
+                    fs::write(work.join("packages/app/package.json"), r#"{"name":"app"}"#).unwrap();
+                    #[cfg(unix)]
+                    if case != "future-unknown" {
+                        std::os::unix::fs::symlink(
+                            ".pnpm/demo@1.0.0/node_modules/demo",
+                            cache.join("demo"),
+                        )
+                        .unwrap();
+                        std::os::unix::fs::symlink(
+                            "/old/root/packages/app",
+                            cache.join("app"),
+                        )
+                        .unwrap();
+                    }
+                }
+
+                let ctx = RelocateContext {
+                    old_root: Some(PathBuf::from("/old/root")),
+                    new_root: work.clone(),
+                    cache_dir: cache.clone(),
+                    cache_rel_path: "cache".into(),
+                    baseline_mtime: 1_700_000_000,
+                };
+
+                match (a.id.as_str(), case.as_str()) {
+                    ("exec", _) => {
+                        // Exec adapter's declared op is `identity`: verify checkout revision sensitivity
+                        // and opaque cache preservation.
+                        let rev = work.join("third_party/llvm-build/Release+Asserts/cr_build_revision");
+                        fs::create_dir_all(rev.parent().unwrap()).unwrap();
+                        fs::write(&rev, b"rev-1").unwrap();
+                        let id1 = adapter_impl.checkout_identity("clang", &work).unwrap();
+                        fs::write(&rev, b"rev-2").unwrap();
+                        let id2 = adapter_impl.checkout_identity("clang", &work).unwrap();
+                        assert_ne!(id1, id2, "exec adapter checkout_identity must track revision changes");
+                        let rep = adapter_impl.relocate(&ctx).unwrap();
+                        assert_eq!(rep.rewritten_files, 0);
+                        assert!(cache.join("artifact.bin").is_file());
+                    }
+                    (_, "future-unknown") => {
+                        let err = adapter_impl.relocate(&ctx).expect_err(&format!(
+                            "adapter '{}' MUST fail closed on formats/future-unknown/",
+                            a.id
+                        ));
+                        let msg = format!("{err:#}");
+                        match a.id.as_str() {
+                            "cargo" => assert!(msg.contains("corrupted Cargo fingerprint JSON"), "got: {msg}"),
+                            "node" => assert!(msg.contains("lockfile stale"), "got: {msg}"),
+                            "ninja" => assert!(msg.contains("unsupported_format"), "got: {msg}"),
+                            _ => {}
+                        }
+                    }
+                    ("cargo", _) => {
+                        let rep = adapter_impl.relocate(&ctx).unwrap_or_else(|e| {
+                            panic!("cargo failed on valid fixture formats/{case}/: {e:#}")
+                        });
+                        assert!(
+                            rep.rewritten_files >= 2,
+                            "cargo formats/{case}/ must rewrite >=2 metadata files, got {}",
+                            rep.rewritten_files
+                        );
+                        let mut files = Vec::new();
+                        collect_text_files(&cache, &mut files);
+                        let new_str = work.to_string_lossy().to_string();
+                        let mut saw_new_root = false;
+                        for f in files {
+                            let content = fs::read_to_string(&f).unwrap_or_default();
+                            assert!(
+                                !content.contains("/old/root"),
+                                "cargo formats/{case}/ left /old/root in {}",
+                                f.display()
+                            );
+                            if content.contains(&new_str) {
+                                saw_new_root = true;
+                            }
+                        }
+                        assert!(saw_new_root, "cargo formats/{case}/ did not write new_root into any file");
+                    }
+                    ("node", _) => {
+                        let expected_lock = crate::adapters::NodeAdapter::compute_lockfile_hash(&work)
+                            .unwrap()
+                            .unwrap();
+                        let recorded_lock = fs::read_to_string(cache.join(".layr-lockfile.blake3"))
+                            .unwrap()
+                            .trim()
+                            .to_string();
+                        assert_eq!(recorded_lock, expected_lock, "pnpm-12 .layr-lockfile.blake3 mismatch");
+                        let rep = adapter_impl.relocate(&ctx).unwrap_or_else(|e| {
+                            panic!("node failed on valid fixture formats/{case}/: {e:#}")
+                        });
+                        #[cfg(unix)]
+                        {
+                            assert!(rep.checked_files >= 2, "node must check >=2 symlinks, got {}", rep.checked_files);
+                            assert!(rep.rewritten_files >= 1, "node must rewrite /old/root symlink, got {}", rep.rewritten_files);
+                            let rewritten_target = fs::read_link(cache.join("app")).unwrap();
+                            assert_eq!(rewritten_target, work.join("packages/app"));
+                        }
+                    }
+                    ("ninja", _) => {
+                        let deps_path = cache.join("Default/.ninja_deps");
+                        let raw_deps = fs::read(&deps_path).unwrap();
+                        assert!(
+                            raw_deps.len() > 16,
+                            "ninja formats/{case}/.ninja_deps must contain path/deps records, not just a 16-byte header"
+                        );
+                        let rep = adapter_impl.relocate(&ctx).unwrap_or_else(|e| {
+                            panic!("ninja failed on valid fixture formats/{case}/: {e:#}")
+                        });
+                        assert!(
+                            rep.checked_files >= 2,
+                            "ninja formats/{case}/ must verify both build.ninja and .ninja_deps, got {}",
+                            rep.checked_files
+                        );
+                        // Prove record parser actually scans path entries by appending a foreign absolute path.
+                        let mut mutated = raw_deps;
+                        let foreign = b"/old/root/src/leak.cc\0\0\0"; // 24 bytes (4-byte aligned)
+                        let mut rec = Vec::new();
+                        rec.extend_from_slice(&((foreign.len() + 4) as u32).to_le_bytes());
+                        rec.extend_from_slice(foreign);
+                        rec.extend_from_slice(&(!99u32).to_le_bytes());
+                        mutated.extend_from_slice(&rec);
+                        fs::write(&deps_path, mutated).unwrap();
+                        let err = adapter_impl.relocate(&ctx).expect_err(
+                            "ninja must reject foreign /old/root path record in .ninja_deps",
+                        );
+                        assert!(
+                            err.to_string().contains("foreign absolute path"),
+                            "expected foreign absolute path error, got: {err:#}"
+                        );
+                    }
+                    (other, _) => panic!("unhandled adapter corpus verification for '{other}'"),
+                }
+                let _ = fs::remove_dir_all(&tmp);
+            }
+        }
+    }
+
+    #[test]
+    fn supported_adapters_markdown_and_json_stay_in_sync() {
+        let all = load_all_from_dir(&adapters_src_dir()).unwrap();
+        let md = render_supported_markdown(&all);
+        let json = render_adapters_json(&all).unwrap();
+        sync_file(&v2_root().join("SUPPORTED_ADAPTERS.md"), &md);
+        sync_file(&v2_root().join("adapters.json"), &json);
+    }
+}

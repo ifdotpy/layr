@@ -1,0 +1,20 @@
+# Sharded adapter specification for `node` (folder name is the adapter ID).
+display = "Node / pnpm / npm / yarn / bun"
+aliases = ["npm", "pnpm", "yarn", "bun", "node"]
+canary_channel = "pnpm"
+parses_formats = true
+format_versions = []
+
+[[ops]]
+op = "relocate"
+program = "pnpm"
+from = [12, 15, 0]
+except = []
+notes = "Verifies lockfile BLAKE3 hash and rejects symlink escapes out of workspace."
+
+[[ops]]
+op = "relocate"
+program = "npm"
+from = [10, 5, 1]
+except = []
+notes = "Verifies package-lock.json freshness and internal symlinks."

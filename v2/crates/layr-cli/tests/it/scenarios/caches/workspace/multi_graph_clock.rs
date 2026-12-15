@@ -39,7 +39,7 @@ fn close_after_land_uses_status_ignore_rules() -> anyhow::Result<()> {
     let repo = layr_core::Repo::init(&home, "demo")?;
     let main = repo.project_dir.join("lines/main");
     let command = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_layr"));
+        let mut cmd = Command::new(crate::support::layr_bin());
         cmd.current_dir(&main).env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"));
         cmd
     };
@@ -99,7 +99,7 @@ fn all_restored_graphs_share_one_source_clock() -> anyhow::Result<()> {
     let repo = layr_core::Repo::init(&home, "demo")?;
     let main = repo.project_dir.join("lines/main");
     let command = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_layr"));
+        let mut cmd = Command::new(crate::support::layr_bin());
         cmd.current_dir(&main).env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"));
         cmd
     };
@@ -358,7 +358,7 @@ fn relative_build_graph_survives_restore_and_fork() -> anyhow::Result<()> {
     let repo = layr_core::Repo::init(&home, "demo")?;
     let line = |name: &str| repo.project_dir.join("lines").join(name);
     let command = |name: &str| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_layr"));
+        let mut cmd = Command::new(crate::support::layr_bin());
         cmd.current_dir(line(name)).env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"));
         cmd
     };
@@ -520,7 +520,7 @@ def init(ctx):
     fs::write(root.join("input"), "original")?;
     fs::write(root.join("layr.toml"), "[caches.graph]\npath='out'\nadapter='siso'\n")?;
     let command = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_layr"));
+        let mut cmd = Command::new(crate::support::layr_bin());
         cmd.current_dir(&root).env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"));
         cmd
     };
@@ -573,7 +573,7 @@ fn close_from_inside_cwd_recovers_offline_and_retires_cache_fast() -> anyhow::Re
     fs::write(main.join("layr.toml"), "[caches.target]\npath = \"target\"\n")?;
     fs::write(main.join("src.txt"), "base\n")?;
     let command = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_layr"));
+        let mut cmd = Command::new(crate::support::layr_bin());
         cmd.current_dir(&main).env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"));
         cmd
     };
@@ -687,7 +687,7 @@ fn close_cache_owner_and_trash_safety_invariants() -> anyhow::Result<()> {
     fs::write(main.join("layr.toml"), "[caches.target]\npath = \"target\"\n")?;
     fs::write(main.join("src.txt"), "base\n")?;
     let command = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_layr"));
+        let mut cmd = Command::new(crate::support::layr_bin());
         cmd.current_dir(&main).env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"));
         cmd
     };
@@ -800,7 +800,7 @@ fn each_restored_graph_sees_its_own_unchanged_sources() -> anyhow::Result<()> {
         let repo = layr_core::Repo::init(&home, "demo")?;
         let main = repo.project_dir.join("lines/main");
         let run = |cwd: &Path, args: &[&str]| {
-            let out = Command::new(env!("CARGO_BIN_EXE_layr")).current_dir(cwd).env("LAYR_HOME", &home)
+            let out = Command::new(crate::support::layr_bin()).current_dir(cwd).env("LAYR_HOME", &home)
                 .env("LAYR_ROOT", home.join("root")).args(args).output().unwrap();
             assert!(out.status.success(), "{args:?} {out:?}");
             String::from_utf8(out.stdout).unwrap()
@@ -861,7 +861,7 @@ fn empty_ancestor_cache_does_not_dirty_an_exact_graph() -> anyhow::Result<()> {
     let repo = layr_core::Repo::init(&home, "demo")?;
     let main = repo.project_dir.join("lines/main");
     let run = |cwd: &Path, args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_layr")).current_dir(cwd).env("LAYR_HOME", &home)
+        let out = Command::new(crate::support::layr_bin()).current_dir(cwd).env("LAYR_HOME", &home)
             .env("LAYR_ROOT", home.join("root")).args(args).output().unwrap();
         assert!(out.status.success(), "{args:?} {out:?}");
         String::from_utf8(out.stdout).unwrap()
@@ -918,7 +918,7 @@ fn folders_of_an_ancestor_cache_do_not_dirty_an_exact_graph() -> anyhow::Result<
     let repo = layr_core::Repo::init(&home, "demo")?;
     let main = repo.project_dir.join("lines/main");
     let run = |cwd: &Path, args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_layr")).current_dir(cwd).env("LAYR_HOME", &home)
+        let out = Command::new(crate::support::layr_bin()).current_dir(cwd).env("LAYR_HOME", &home)
             .env("LAYR_ROOT", home.join("root")).args(args).output().unwrap();
         assert!(out.status.success(), "{args:?} {out:?}");
         String::from_utf8(out.stdout).unwrap()
@@ -982,7 +982,7 @@ fn five_cargo_caches_stay_warm_after_unrelated_workspace_symlink_is_committed() 
     let repo = layr_core::Repo::init(&home, "demo")?;
     let main = repo.project_dir.join("lines/main");
     let run = |cwd: &Path, args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_layr"))
+        let out = Command::new(crate::support::layr_bin())
             .current_dir(cwd)
             .env("LAYR_HOME", &home)
             .env("LAYR_ROOT", home.join("root"))

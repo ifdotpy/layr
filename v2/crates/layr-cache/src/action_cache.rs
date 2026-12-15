@@ -18,7 +18,7 @@
 //! - Passes through transparently on any preprocessor failure, empty/failed `--version`,
 //!   or non-deterministic `__DATE__`/`__TIME__`/`__TIMESTAMP__` macro usage.
 
-use crate::adapters::clang;
+mod clang;
 use crate::cache_common::{
     is_native_executable_binary, lookup_action_oid, read_json_counters, run_passthrough,
     update_json_counters, upsert_action_row, write_json_counters, ResponseFiles,

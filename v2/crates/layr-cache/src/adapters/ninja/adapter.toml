@@ -1,0 +1,13 @@
+# Sharded adapter specification for `ninja` (folder name is the adapter ID).
+display = "Ninja / GN / Siso"
+aliases = ["ninja", "gn", "siso"]
+canary_channel = "ninja"
+parses_formats = true
+format_versions = [3, 4]
+
+[[ops]]
+op = "relocate"
+program = "ninja"
+from = [1, 11, 0]
+except = []
+notes = "Verifies `.ninja_deps` (v3/v4), `.ninja_log`, and relative build graph paths."

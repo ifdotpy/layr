@@ -256,7 +256,16 @@ mod tests {
             .unwrap()
             .set_modified(old_time);
 
-        let sweep = CacheManager::sweep_line_cache(&repo, "agent-1", "target", "cargo").unwrap();
+        let sweep = if crate::adapters::registry::check_runtime_gate("cargo", "sweep", &agent_root).is_ok() {
+            CacheManager::sweep_line_cache(&repo, "agent-1", "target", "cargo").unwrap()
+        } else {
+            let err = CacheManager::sweep_line_cache(&repo, "agent-1", "target", "cargo").unwrap_err();
+            assert!(
+                err.to_string().contains("unsupported_version"),
+                "expected unsupported_version when host cargo is below sweep floor, got: {err:#}"
+            );
+            CargoAdapter.sweep(&rep.native_dir).unwrap()
+        };
         assert!(sweep.removed_files >= 2);
         assert!(!old_fp_dir.exists());
         assert!(!old_dep_file.exists());
@@ -2819,23 +2828,70 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let d = decl("node_modules", "pnpm");
         let child = PathBuf::from(repo.line_new("child", Some(&c1), None).unwrap().path);
         let rep = CacheManager::materialize_into_line(&repo, "child", &d, &c1).unwrap();
-        assert!(rep.warm_hit, "{:?}", rep.diagnostic);
-        assert_eq!(fs::read_link(rep.native_dir.join("demo")).unwrap(), child.join("packages/demo"));
-        assert_eq!(
-            fs::read_link(rep.native_dir.join("lodash")).unwrap(),
-            PathBuf::from(".pnpm/lodash@4/node_modules/lodash")
-        );
-        assert_eq!(
-            fs::canonicalize(child.join("node_modules/demo")).unwrap(),
-            fs::canonicalize(child.join("packages/demo")).unwrap()
-        );
+        if crate::adapters::registry::check_runtime_gate("pnpm", "relocate", &child).is_ok() {
+            assert!(rep.warm_hit, "{:?}", rep.diagnostic);
+            assert_eq!(fs::read_link(rep.native_dir.join("demo")).unwrap(), child.join("packages/demo"));
+            assert_eq!(
+                fs::read_link(rep.native_dir.join("lodash")).unwrap(),
+                PathBuf::from(".pnpm/lodash@4/node_modules/lodash")
+            );
+            assert_eq!(
+                fs::canonicalize(child.join("node_modules/demo")).unwrap(),
+                fs::canonicalize(child.join("packages/demo")).unwrap()
+            );
 
-        // Without the package in the destination, the miss is explicit and nothing is linked.
-        let bare = PathBuf::from(repo.line_new("bare", Some(&c1), None).unwrap().path);
-        fs::remove_dir_all(bare.join("packages")).unwrap();
-        let rep = CacheManager::materialize_into_line(&repo, "bare", &d, &c1).unwrap();
-        assert!(!rep.warm_hit && rep.cold_fallback);
-        assert!(rep.diagnostic.as_deref().unwrap().contains("broken relative link"));
+            // Without the package in the destination, the miss is explicit and nothing is linked.
+            let bare = PathBuf::from(repo.line_new("bare", Some(&c1), None).unwrap().path);
+            fs::remove_dir_all(bare.join("packages")).unwrap();
+            let rep = CacheManager::materialize_into_line(&repo, "bare", &d, &c1).unwrap();
+            assert!(!rep.warm_hit && rep.cold_fallback);
+            assert!(rep.diagnostic.as_deref().unwrap().contains("broken relative link"));
+        } else {
+            // Host lacks pnpm >= floor (e.g. regular CI) or node itself: store must stay
+            // cold (`unsupported_version` when node is present, `toolchain_unavailable` when
+            // node is absent), while NodeAdapter::relocate itself still relocates symlinks.
+            let diag = rep.diagnostic.as_deref().unwrap_or("");
+            if PlatformKey::for_adapter("pnpm").known() {
+                assert!(
+                    !rep.warm_hit && rep.cold_fallback && diag.contains("unsupported_version"),
+                    "expected unsupported_version cold fallback without pnpm, got: {rep:?}"
+                );
+            } else {
+                assert!(
+                    !rep.warm_hit && !rep.cold_fallback && diag.contains("toolchain_unavailable"),
+                    "expected toolchain_unavailable without node, got: {rep:?}"
+                );
+            }
+            let direct = home.join("direct-nm");
+            layr_objects::reflink_dir_no_replace(&nm, &direct).unwrap();
+            let ctx = RelocateContext {
+                old_root: Some(main_dir.clone()),
+                new_root: child.clone(),
+                cache_dir: direct.clone(),
+                cache_rel_path: "node_modules".into(),
+                baseline_mtime: 1_700_000_000,
+            };
+            NodeAdapter.relocate(&ctx).unwrap();
+            assert_eq!(fs::read_link(direct.join("demo")).unwrap(), child.join("packages/demo"));
+            assert_eq!(
+                fs::read_link(direct.join("lodash")).unwrap(),
+                PathBuf::from(".pnpm/lodash@4/node_modules/lodash")
+            );
+            let bare = PathBuf::from(repo.line_new("bare", Some(&c1), None).unwrap().path);
+            fs::remove_dir_all(bare.join("packages")).unwrap();
+            let direct_bare = home.join("direct-nm-bare");
+            layr_objects::reflink_dir_no_replace(&nm, &direct_bare).unwrap();
+            let err = NodeAdapter
+                .relocate(&RelocateContext {
+                    old_root: Some(main_dir.clone()),
+                    new_root: bare,
+                    cache_dir: direct_bare,
+                    cache_rel_path: "node_modules".into(),
+                    baseline_mtime: 1_700_000_000,
+                })
+                .unwrap_err();
+            assert!(err.to_string().contains("broken relative link"), "{err:#}");
+        }
 
         let _ = fs::remove_dir_all(&home);
     }
@@ -2866,11 +2922,37 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
                 Some(&c1), 0, &[], Some(&src)).unwrap();
             assert!(!warm.managed_links.contains_key("out"));
             warm.finish_mount(&repo, &format!("fuse{i}"), &mount, Some(&c1)).unwrap();
+            let ninja_admitted =
+                crate::adapters::registry::check_runtime_gate("ninja", "relocate", &child).is_ok();
             for rep in [&rep, &warm.reports[0]] {
-                assert_eq!(rep.preserved, i == 1, "{:?}", rep.diagnostic);
-                assert_eq!(fs::read_to_string(rep.symlink_path.join("build.ninja")).is_ok_and(|g| g == graph), i == 1);
-                let expected = if i == 0 { "foreign absolute path" } else { "unverified_toolchain" };
-                assert!(rep.diagnostic.as_deref().is_some_and(|d| d.contains(expected)), "{rep:?}");
+                if ninja_admitted {
+                    assert_eq!(rep.preserved, i == 1, "{:?}", rep.diagnostic);
+                    assert_eq!(fs::read_to_string(rep.symlink_path.join("build.ninja")).is_ok_and(|g| g == graph), i == 1);
+                    let expected = if i == 0 { "foreign absolute path" } else { "unverified_toolchain" };
+                    assert!(rep.diagnostic.as_deref().is_some_and(|d| d.contains(expected)), "{rep:?}");
+                } else {
+                    assert!(!rep.preserved, "{rep:?}");
+                    assert!(
+                        rep.diagnostic.as_deref().is_some_and(|d| d.contains("unsupported_version")),
+                        "{rep:?}"
+                    );
+                }
+            }
+            if !ninja_admitted {
+                let check_dir = home.join(format!("direct-ninja-{i}"));
+                layr_objects::reflink_dir_no_replace(&native, &check_dir).unwrap();
+                let res = NinjaAdapter.relocate(&RelocateContext {
+                    old_root: Some(parent.clone()),
+                    new_root: child.clone(),
+                    cache_dir: check_dir,
+                    cache_rel_path: "out".into(),
+                    baseline_mtime: 1_700_000_000,
+                });
+                if i == 0 {
+                    assert!(res.unwrap_err().to_string().contains("foreign absolute path"));
+                } else {
+                    res.unwrap();
+                }
             }
         }
         let _ = fs::remove_dir_all(&home);

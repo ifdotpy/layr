@@ -88,6 +88,7 @@ fn relocate_dir(
         cache_rel_path: cache_rel_path.to_string(),
         baseline_mtime: ctx_origin.map_or(entry_baseline_mtime, |o| o.baseline_mtime),
     };
+    crate::adapters::registry::check_runtime_gate(adapter_name, "relocate", workspace_root)?;
     let rep = adapter_for_name(adapter_name).relocate(&rctx)?;
     let eff_baseline = rep
         .baseline_mtime
@@ -944,6 +945,12 @@ impl CacheManager {
         if !native_dir.is_dir() {
             return Ok(SweepReport::default());
         }
+        let line_root = repo
+            .get_line(line_name)?
+            .map(|l| PathBuf::from(l.path))
+            .filter(|p| p.is_dir())
+            .ok_or_else(|| anyhow::anyhow!("line '{line_name}' workspace directory not found"))?;
+        crate::adapters::registry::check_runtime_gate(adapter, "sweep", &line_root)?;
         adapter_for_name(adapter).sweep(&native_dir)
     }
 
