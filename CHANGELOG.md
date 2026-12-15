@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.12.0](https://github.com/ifdotpy/layr/compare/v2.11.3...v2.12.0) (2026-12-15)
+
+
+### Features
+
+* Skip unchanged continuous sync exchanges with ETag and push digest ([#494](https://github.com/ifdotpy/layr/issues/494)) ([2738e95](https://github.com/ifdotpy/layr/commit/2738e951d33ff9bf1d506bcba07ff849c4d4a2ff))
+
 ## [2.11.3](https://github.com/ifdotpy/layr/compare/v2.11.2...v2.11.3) (2026-12-15)
 
 
