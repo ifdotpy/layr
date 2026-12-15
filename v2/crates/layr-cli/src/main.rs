@@ -1107,6 +1107,23 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
         return None;
     }
     let compiler_args: Vec<String> = args.collect();
+    // The first argument is the compiler, so these never hide a compile.
+    match compiler_args.first().map(String::as_str) {
+        Some("--version" | "-V") => {
+            println!("{bin_name} {}", env!("CARGO_PKG_VERSION"));
+            return Some(ExitCode::SUCCESS);
+        }
+        Some("--help" | "-h") | None => {
+            let kind = if is_rustc { "rustc" } else { "C, C++ or Objective-C compiler" };
+            println!("Usage: {bin_name} <compiler> [args...]\n");
+            println!("Runs the {kind} through the Layr compile cache of the current project.");
+            println!("Uncacheable commands run unchanged and count as passthroughs.");
+            println!("  LAYR_CC_EXPLAIN=1   print 'layr-cc: passthrough: <reason>' on stderr for each one");
+            println!("  layr sys stats      shows the top passthrough reasons of the project");
+            return Some(if compiler_args.is_empty() { ExitCode::from(2) } else { ExitCode::SUCCESS });
+        }
+        _ => {}
+    }
 
     // Fast path: resolve `(home, project)` without opening SQLite when `LAYR_PROJECT` is set,
     // and try the local compiler socket before opening the cache in this process.

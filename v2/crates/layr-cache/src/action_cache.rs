@@ -632,6 +632,7 @@ fn object_only_flag(arg: &str) -> bool {
         | "-fcomplete-member-pointers" | "-fdiagnostics-show-inlining-chain" | "-mno-outline"
         // Objective-C language and code generation modes. Each flag is in the key as written.
         | "-fobjc-arc" | "-fno-objc-arc" | "-fobjc-weak" | "-fblocks"
+        | "-fobjc-arc-exceptions" | "-fno-objc-arc-exceptions"
     )
         || ["-D", "-U", "-I", "-F", "-iframework", "-isystem", "-iquote", "-idirafter", "-std=", "-stdlib=",
             "--target=", "--sysroot=", "-march=", "-mcpu=", "-mtune=", "-fvisibility=",
@@ -689,6 +690,14 @@ fn mllvm_option(value: &str) -> bool {
     ["-instcombine-lower-dbg-declare=", "-split-threshold-for-reg-with-hint="].iter().any(|prefix| {
         value.strip_prefix(prefix).is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric()))
     })
+}
+
+// Front-end options accepted after -Xclang. -sys-header-deps (GN
+// system_headers_in_deps) adds system headers to the -MMD depfile and does not
+// change the object. The preprocessor run gets it too, so the stored depfile is
+// the one the compiler writes.
+fn xclang_option(value: &str) -> bool {
+    value == "-sys-header-deps"
 }
 
 // Flags that name a file the compiler reads. The key holds the file's
@@ -898,9 +907,17 @@ fn parse_cacheable_compile(
             return Err(unsupported(a)); // Unsupported dependency output mode.
         }
         // -Xclang passes the next argument to the compiler front end, which can
-        // load plugins or write other files. Name that argument in the reason.
+        // load plugins or write other files. Accept only known front-end options,
+        // and name any other argument in the reason.
         if a == "-Xclang" {
-            return Err(unsupported(&format!("-Xclang {}", value(i)?)));
+            let next = value(i)?;
+            if !xclang_option(next) {
+                return Err(unsupported(&format!("-Xclang {next}")));
+            }
+            canonical_args.extend([a.clone(), next.clone()]);
+            preprocess_args.extend([a.clone(), next.clone()]);
+            i += 2;
+            continue;
         }
         if let Some(lang) = a.strip_prefix("-x").filter(|lang| !lang.is_empty()) {
             if !supported_language(lang) {
