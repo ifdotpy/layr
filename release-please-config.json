@@ -114,6 +114,11 @@
         {
           "type": "toml",
           "path": "v2/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='layr-testkit')].version"
+        },
+        {
+          "type": "toml",
+          "path": "v2/Cargo.lock",
           "jsonpath": "$.package[?(@.name.value=='layr-vfs-core')].version"
         },
         {
