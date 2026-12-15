@@ -26,13 +26,14 @@ pub use peer::{
 pub use protocol::{
     read_project_meta_snapshot, validate_raw_blob_frame, ActionCacheRecord, AttachmentRecord,
     CacheEntryRecord, ChangeRecord, HealthResponse, ObjectsHasRequest, ObjectsHasResponse,
-    PeerClient, PeerServer, ProjectMetaSnapshot, ProjectPushRequest, ProjectPushResponse,
+    MetaFetch, PeerClient, PeerServer, ProjectMetaSnapshot, ProjectPushRequest, ProjectPushResponse,
     RemoteRunHandler, RemoteRunRequest, RemoteRunResponse, WireCommitRecord,
     MAX_NETWORK_FRAME_RAW_LEN,
 };
 pub use remote::{
     effective_remotes, lazy_clone_project, prune_meta_snapshot_caches, resolve_remote_policy,
-    stream_fetch_and_warm_cache, sync_pull, sync_pull_git_layers, sync_push,
+    push_snapshot_digest, stream_fetch_and_warm_cache, sync_pull, sync_pull_if_changed,
+    sync_pull_git_layers, sync_push, PullOutcome,
     sync_push_git_layers, sync_push_git_layers_with_expect, sync_push_layers, sync_push_tags,
     sync_push_with_expect,
     sync_push_with_options, GitLayerSyncReport, LazyCloneReport, RemoteTransport, S3Store,

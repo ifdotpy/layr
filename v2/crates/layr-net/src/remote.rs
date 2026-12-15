@@ -7,7 +7,7 @@
 
 use crate::protocol::{
     apply_project_meta_checked, block_on_net, build_http_client, read_project_meta_snapshot,
-    validate_raw_blob_frame, PeerClient, ProjectMetaSnapshot, ProjectPushRequest, BATCH_KIND_BLOB,
+    validate_raw_blob_frame, MetaFetch, PeerClient, ProjectMetaSnapshot, ProjectPushRequest, BATCH_KIND_BLOB,
     BATCH_KIND_GIT,
 };
 use crate::s3_sigv4::SigV4S3Client;
@@ -752,6 +752,30 @@ pub fn sync_push_with_options(
     }
 }
 
+/// Digest of what [`sync_push`] would send to a `peer://` or `layr://` remote now: the remote
+/// URL, the layer filter, the cache setting and the metadata snapshot. Equal digests mean
+/// that a push would send the same request again.
+pub fn push_snapshot_digest(repo: &Repo, remote_name: &str) -> Result<String> {
+    let (_cfg, policy) = resolve_remote_policy(repo, remote_name)?;
+    let transport = RemoteTransport::parse(&policy.url)?;
+    if !matches!(transport, RemoteTransport::Peer { .. } | RemoteTransport::LayrCloud { .. }) {
+        bail!("push digest is only defined for peer:// and layr:// remotes");
+    }
+    let include_caches = effective_include_caches(&transport, &policy, None);
+    let allowed_layers = compute_allowed_layers(&policy, None);
+    let mut snapshot = read_project_meta_snapshot(repo, Some(&allowed_layers), include_caches)?;
+    crate::protocol::prune_unreachable_encrypted_commits(&mut snapshot);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(policy.url.as_bytes());
+    hasher.update(&[0, u8::from(include_caches)]);
+    for layer in &allowed_layers {
+        hasher.update(layer.as_bytes());
+        hasher.update(&[0]);
+    }
+    hasher.update(&serde_json::to_vec(&snapshot)?);
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 fn push_objects_peer(
     pool: ObjectPool,
     push_client: Arc<PeerClient>,
@@ -995,6 +1019,30 @@ pub fn sync_pull(
     remote_name: &str,
     include_caches_override: Option<bool>,
 ) -> Result<SyncReport> {
+    match sync_pull_if_changed(repo, remote_name, include_caches_override, None)? {
+        PullOutcome::Pulled { report, .. } => Ok(report),
+        PullOutcome::NotModified => bail!("remote '{remote_name}' answered 304 to an unconditional request"),
+    }
+}
+
+/// Result of [`sync_pull_if_changed`].
+#[derive(Debug)]
+pub enum PullOutcome {
+    /// The peer's metadata still has the ETag that was sent. Nothing was applied.
+    NotModified,
+    /// The metadata was pulled and applied. `etag` is set when the peer sends one.
+    Pulled { report: SyncReport, etag: Option<String> },
+}
+
+/// [`sync_pull`] that sends `etag` to a `peer://` or `layr://` remote. A peer that still
+/// has this ETag answers 304 and nothing is downloaded or applied. Other transports and
+/// older peers always pull.
+pub fn sync_pull_if_changed(
+    repo: &Repo,
+    remote_name: &str,
+    include_caches_override: Option<bool>,
+    etag: Option<&str>,
+) -> Result<PullOutcome> {
     let (cfg, policy) = resolve_remote_policy(repo, remote_name)?;
     let transport = RemoteTransport::parse(&policy.url)?;
 
@@ -1017,13 +1065,14 @@ pub fn sync_pull(
                 .filter(|l| l.as_str() != "main")
                 .cloned()
                 .collect();
-            Ok(SyncReport {
+            let report = SyncReport {
                 transferred_git: 1,
                 synced_commits: 1,
                 synced_refs: 1,
                 filtered_layers: filtered,
                 ..SyncReport::new(remote_name, "git")
-            })
+            };
+            Ok(PullOutcome::Pulled { report, etag: None })
         }
         RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
             let allowed_layers = compute_allowed_layers(&policy, None);
@@ -1031,8 +1080,11 @@ pub fn sync_pull(
             let client = Arc::new(
                 PeerClient::new(base_url.clone(), cfg.peer)?.with_bearer_token(policy.auth_token.clone()),
             );
-            let snap = client.get_project_meta_blocking(&repo.project, Some(&layers_vec), fetch_cache_meta)?;
-            apply_pulled_snapshot(
+            let (snap, etag) = match client.get_project_meta_if_changed_blocking(&repo.project, Some(&layers_vec), fetch_cache_meta, etag)? {
+                MetaFetch::NotModified => return Ok(PullOutcome::NotModified),
+                MetaFetch::Changed { snapshot, etag } => (snapshot, etag),
+            };
+            let report = apply_pulled_snapshot(
                 repo,
                 remote_name,
                 transport.label(),
@@ -1041,7 +1093,8 @@ pub fn sync_pull(
                 fetch_cache_meta,
                 eager_cache_blobs,
                 PullBackend::Peer(client),
-            )
+            )?;
+            Ok(PullOutcome::Pulled { report, etag })
         }
         RemoteTransport::S3 { .. } => {
             let s3 = Arc::new(S3Store::from_transport(&transport, policy.auth_token.clone())?);
@@ -1052,7 +1105,7 @@ pub fn sync_pull(
                 );
             };
             let allowed_layers = compute_allowed_layers(&policy, None);
-            apply_pulled_snapshot(
+            let report = apply_pulled_snapshot(
                 repo,
                 remote_name,
                 "s3",
@@ -1061,7 +1114,8 @@ pub fn sync_pull(
                 fetch_cache_meta,
                 eager_cache_blobs,
                 PullBackend::S3(s3),
-            )
+            )?;
+            Ok(PullOutcome::Pulled { report, etag: None })
         }
     }
 }

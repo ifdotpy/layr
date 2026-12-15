@@ -1178,9 +1178,10 @@ pub fn cmd_host_status(ctx: &CliCtx) -> Result<()> {
                     .as_deref()
                     .map(|e| format!(", err={e}"))
                     .unwrap_or_default();
+                let c = &s.last_cycle;
                 format!(
-                    " sync={}(cycles={}, projects={:?}, dirty={}{err_part})",
-                    s.mode, s.cycles, s.synced_projects, s.dirty_events_seen
+                    " sync={}(cycles={}, projects={:?}, dirty={}, last cycle: {} pairs, {} unchanged, {} pulled, {} pushed, {} failed{err_part})",
+                    s.mode, s.cycles, s.synced_projects, s.dirty_events_seen, c.pairs, c.unchanged, c.pulled, c.pushed, c.failed
                 )
             }
             _ => String::new(),

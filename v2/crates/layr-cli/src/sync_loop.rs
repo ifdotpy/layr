@@ -7,20 +7,32 @@
 //!
 //! Each cycle runs inside `tokio::task::spawn_blocking` so HTTP/2 peer traffic and live
 //! VFS operations are never blocked, and holds ZERO long-lived SQLite write locks.
+//!
+//! Incremental exchange: per project and remote, the coordinator keeps the peer's `/meta`
+//! ETag and the digest of the last successful push. A pull sends the ETag, and a 304 skips
+//! the download and the apply. A push is skipped while the local push snapshot has the
+//! same digest. Every `FULL_EXCHANGE_SECS` one pair does a full exchange again. Peers that
+//! send no ETag get a full pull every cycle, as before.
 
 use anyhow::Result;
 use layr_core::{now_unix, CommitOptions, FileChangeKind, Repo, SyncMode};
-use layr_net::{effective_remotes, sync_pull, sync_push, RemoteTransport};
+use layr_net::{effective_remotes, push_snapshot_digest, sync_pull_if_changed, sync_push, PullOutcome, RemoteTransport};
 use layr_vfs_core::OverlapRegistry;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 const DEFAULT_SYNC_INTERVAL_SECS: u64 = 15;
 const DIRTY_DEBOUNCE_MS: u64 = 2500;
+/// A pair that skipped its exchange does a full one again after this time. It repairs a
+/// peer that lost data while its `/meta` reply stayed the same.
+const FULL_EXCHANGE_SECS: u64 = 600;
+/// Set to `1` to print one line per cycle with the exchange counts on stderr.
+const SYNC_DEBUG_ENV: &str = "LAYR_SYNC_DEBUG";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SyncStatusSnapshot {
@@ -31,6 +43,54 @@ pub struct SyncStatusSnapshot {
     pub cycles: u64,
     pub synced_projects: Vec<String>,
     pub dirty_events_seen: u64,
+    /// Exchange counts of the last cycle, per project and continuous remote.
+    #[serde(default)]
+    pub last_cycle: CycleCounts,
+    /// The same counts, summed over all cycles since the daemon started.
+    #[serde(default)]
+    pub totals: CycleCounts,
+}
+
+/// What one cycle did per (project, continuous remote) pair.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CycleCounts {
+    /// Pairs in the cycle.
+    pub pairs: u64,
+    /// Pairs that skipped both the pull (304) and the push (same digest).
+    pub unchanged: u64,
+    /// Pairs that downloaded and applied the peer's metadata.
+    pub pulled: u64,
+    /// Pairs that pushed.
+    pub pushed: u64,
+    /// Pairs that failed.
+    pub failed: u64,
+}
+
+impl CycleCounts {
+    fn add(&mut self, other: &CycleCounts) {
+        self.pairs += other.pairs;
+        self.unchanged += other.unchanged;
+        self.pulled += other.pulled;
+        self.pushed += other.pushed;
+        self.failed += other.failed;
+    }
+}
+
+/// Incremental state of one (project, remote) pair. It lives only in memory, so a daemon
+/// restart starts with one full exchange per pair.
+#[derive(Default)]
+struct PairState {
+    url: String,
+    meta_etag: Option<String>,
+    push_digest: Option<String>,
+    last_full: Option<Instant>,
+}
+
+/// What [`sync_project_with_continuous_remote`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Exchange {
+    pulled: bool,
+    pushed: bool,
 }
 
 pub struct SyncCoordinator {
@@ -38,6 +98,7 @@ pub struct SyncCoordinator {
     status: Arc<Mutex<SyncStatusSnapshot>>,
     notify: Arc<Notify>,
     dirty_events: Arc<AtomicU64>,
+    pairs: Mutex<HashMap<(String, String), PairState>>,
 }
 
 impl SyncCoordinator {
@@ -52,9 +113,12 @@ impl SyncCoordinator {
                 cycles: 0,
                 synced_projects: Vec::new(),
                 dirty_events_seen: 0,
+                last_cycle: CycleCounts::default(),
+                totals: CycleCounts::default(),
             })),
             notify: Arc::new(Notify::new()),
             dirty_events: Arc::new(AtomicU64::new(0)),
+            pairs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -120,13 +184,16 @@ impl SyncCoordinator {
         let projects = Repo::list_projects(&self.home).unwrap_or_default();
         let mut synced_projects: Vec<String> = Vec::new();
         let mut last_error: Option<String> = None;
+        let mut counts = CycleCounts::default();
+        let mut pairs = self.pairs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut seen: Vec<(String, String)> = Vec::new();
 
         for proj in projects {
             let Ok(repo) = Repo::open(&self.home, &proj) else {
                 continue;
             };
             let (_cfg, remotes) = effective_remotes(&repo);
-            let continuous_peer_remotes: Vec<String> = remotes
+            let continuous_peer_remotes: Vec<(String, String)> = remotes
                 .into_iter()
                 .filter(|(_, policy)| {
                     policy.sync == SyncMode::Continuous
@@ -135,7 +202,7 @@ impl SyncCoordinator {
                             Ok(RemoteTransport::Peer { .. })
                         )
                 })
-                .map(|(name, _)| name)
+                .map(|(name, policy)| (name, policy.url))
                 .collect();
 
             if continuous_peer_remotes.is_empty() {
@@ -150,12 +217,30 @@ impl SyncCoordinator {
 
             // 2 & 3. Sync with each continuous peer remote safely without overwriting dirty edits
             //        or rewinding ahead commits.
-            for rname in &continuous_peer_remotes {
-                if let Err(e) = sync_project_with_continuous_remote(&repo, rname) {
-                    last_error = Some(format!("{proj}/{rname}: {e}"));
+            for (rname, url) in &continuous_peer_remotes {
+                let key = (proj.clone(), rname.clone());
+                let state = pairs.entry(key.clone()).or_default();
+                if state.url != *url {
+                    *state = PairState { url: url.clone(), ..PairState::default() };
+                }
+                seen.push(key);
+                counts.pairs += 1;
+                match sync_project_with_continuous_remote(&repo, rname, state) {
+                    Ok(ex) => {
+                        counts.pulled += u64::from(ex.pulled);
+                        counts.pushed += u64::from(ex.pushed);
+                        counts.unchanged += u64::from(!ex.pulled && !ex.pushed);
+                    }
+                    Err(e) => {
+                        counts.failed += 1;
+                        last_error = Some(format!("{proj}/{rname}: {e}"));
+                    }
                 }
             }
         }
+        // Forget pairs whose project or remote is gone.
+        pairs.retain(|key, _| seen.contains(key));
+        drop(pairs);
 
         let enabled = !synced_projects.is_empty();
         let dirty_seen = self.dirty_events.load(Ordering::Relaxed);
@@ -176,6 +261,15 @@ impl SyncCoordinator {
         guard.last_sync_at = Some(now);
         guard.last_error = last_error;
         guard.dirty_events_seen = dirty_seen;
+        guard.totals.add(&counts);
+        guard.last_cycle = counts;
+        if std::env::var(SYNC_DEBUG_ENV).is_ok_and(|v| v == "1") {
+            let c = &guard.last_cycle;
+            eprintln!(
+                "layr sync: cycle {}: {} pairs, {} unchanged, {} pulled, {} pushed, {} failed",
+                guard.cycles, c.pairs, c.unchanged, c.pulled, c.pushed, c.failed
+            );
+        }
         guard.clone()
     }
 }
@@ -229,17 +323,31 @@ fn auto_snap_eligible_layers(repo: &Repo) -> Result<()> {
 /// Perform bidirectional continuous sync for one project + one `peer://` remote:
 /// - Pulls new commits/layers first (treating remote 404 "project not found" as empty remote),
 ///   never rewinding ahead local refs and fast-forwarding ONLY clean local lines.
-/// - Pushes committed refs/objects for the remote's allowed layers to the continuous peer remote.
-fn sync_project_with_continuous_remote(repo: &Repo, remote_name: &str) -> Result<()> {
+///   With a known ETag, a 304 reply skips the download and the apply.
+/// - Pushes committed refs/objects for the remote's allowed layers to the continuous peer
+///   remote, unless the push snapshot has the digest of the last successful push.
+/// - When `FULL_EXCHANGE_SECS` have passed since the last full exchange, both steps run
+///   without the ETag and the digest.
+fn sync_project_with_continuous_remote(repo: &Repo, remote_name: &str, state: &mut PairState) -> Result<Exchange> {
+    let full = state.last_full.is_none_or(|t| t.elapsed() >= Duration::from_secs(FULL_EXCHANGE_SECS));
+    let mut ex = Exchange::default();
     let mut remote_missing_project = false;
-    match sync_pull(repo, remote_name, None) {
-        Ok(_) => {
+    let etag = if full { None } else { state.meta_etag.clone() };
+    match sync_pull_if_changed(repo, remote_name, None, etag.as_deref()) {
+        Ok(outcome) => {
+            if let PullOutcome::Pulled { etag, .. } = outcome {
+                ex.pulled = true;
+                state.meta_etag = etag;
+            }
+            // Also after a 304: a line that was dirty in the last cycle may be clean now.
             let _ = fast_forward_clean_lines(repo);
         }
         Err(e) => {
+            state.meta_etag = None;
             let msg = format!("{e:#}");
             if is_project_not_found_error(&msg) {
                 remote_missing_project = true;
+                ex.pulled = true;
             } else {
                 // Offline / unreachable / auth failure — record gracefully and skip push.
                 return Err(e);
@@ -251,10 +359,21 @@ fn sync_project_with_continuous_remote(repo: &Repo, remote_name: &str) -> Result
     // (When `remote_missing_project` is true, this bootstraps the project on the peer.)
     let has_local_refs = !repo.list_refs(None, None).unwrap_or_default().is_empty();
     if has_local_refs || !remote_missing_project {
-        sync_push(repo, remote_name, None)?;
+        // A digest error only costs the skip: push as before.
+        let digest = push_snapshot_digest(repo, remote_name).ok();
+        let same = !full && digest.is_some() && digest == state.push_digest;
+        if !same {
+            state.push_digest = None;
+            sync_push(repo, remote_name, None)?;
+            state.push_digest = digest;
+            ex.pushed = true;
+        }
+    }
+    if full {
+        state.last_full = Some(Instant::now());
     }
 
-    Ok(())
+    Ok(ex)
 }
 
 fn is_project_not_found_error(msg: &str) -> bool {
@@ -364,6 +483,89 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn incremental_cycles_skip_unchanged_pairs() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (home_a, home_b) = (tmp_home("inc-a"), tmp_home("inc-b"));
+        let cfg_a = GlobalConfig::load_or_init(&home_a).unwrap();
+        let cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
+        let server_b = rt.block_on(async { PeerServer::bind(&home_b, "127.0.0.1:0", None, None).await.unwrap() });
+        register_peer_in_home(&home_b, None, &PeerRecord {
+            peer_id: cfg_a.peer.id.clone(), name: cfg_a.peer.name.clone(),
+            pub_sign: cfg_a.peer.sign_public_b64.clone(), pub_box: cfg_a.peer.box_public_b64.clone(),
+            caps: vec!["read".into(), "write".into(), "layer:main".into()], added_at: now_unix(),
+        }).unwrap();
+
+        let repo_a = Repo::init(&home_a, "demo").unwrap();
+        let main_a = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
+        let commit = |repo: &Repo, dir: &Path, file: &str, msg: &str| {
+            fs::write(dir.join(file), msg).unwrap();
+            repo.commit("main", CommitOptions { message: msg.into(), ..Default::default() }).unwrap();
+        };
+        let mut rcfg = repo_a.load_repo_config().unwrap();
+        rcfg.remotes.insert("peer-b".into(), RemotePolicyConfig {
+            url: server_b.peer_url(), priority: 10, caches: CacheSyncPolicy::OnDemand, layers: vec!["main".into()],
+            peer_id: Some(cfg_b.peer.id.clone()), auth_token: None, sync: SyncMode::Continuous,
+        });
+        repo_a.save_repo_config(&rcfg).unwrap();
+        commit(&repo_a, &main_a, "README.md", "initial");
+
+        let coord = SyncCoordinator::new(home_a.clone());
+        let cycle = || {
+            let snap = coord.run_cycle_blocking();
+            assert!(snap.last_error.is_none(), "{:?}", snap.last_error);
+            let c = snap.last_cycle;
+            (c.pairs, c.unchanged, c.pulled, c.pushed, c.failed)
+        };
+        // 1: B has no project yet (404), so A bootstraps it with a push.
+        assert_eq!(cycle(), (1, 0, 1, 1, 0));
+        // 2: B's meta changed by that push, so A pulls once. Its own snapshot is the same: no push.
+        assert_eq!(cycle(), (1, 0, 1, 0, 0));
+        // 3 and 4: nothing changed on either side.
+        assert_eq!(cycle(), (1, 1, 0, 0, 0));
+        assert_eq!(cycle(), (1, 1, 0, 0, 0));
+
+        // A local commit: B still answers 304, and A pushes.
+        commit(&repo_a, &main_a, "a.txt", "from A");
+        assert_eq!(cycle(), (1, 0, 0, 1, 0));
+        let repo_b = Repo::open(&home_b, "demo").unwrap();
+        let head_a = repo_a.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid;
+        assert_eq!(repo_b.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid, head_a);
+        assert_eq!(cycle(), (1, 0, 1, 0, 0));
+        assert_eq!(cycle(), (1, 1, 0, 0, 0));
+
+        // A commit on B: A pulls it and fast-forwards its clean main line.
+        let mut line_b = repo_b.get_line("main").unwrap().unwrap();
+        line_b.layer_heads.insert("main".into(), head_a.clone());
+        repo_b.materialize_line_layers(&line_b).unwrap();
+        repo_b.db.write(|tx| {
+            tx.execute("UPDATE lines SET layer_heads_json = ?1 WHERE name = 'main'",
+                rusqlite::params![serde_json::to_string(&line_b.layer_heads)?])?;
+            Ok(())
+        }).unwrap();
+        commit(&repo_b, Path::new(&line_b.path), "b.txt", "from B");
+        let (_, _, pulled, _, _) = cycle();
+        assert_eq!(pulled, 1);
+        assert_eq!(fs::read_to_string(main_a.join("b.txt")).unwrap(), "from B");
+        // It settles again within two cycles.
+        cycle();
+        cycle();
+        assert_eq!(cycle(), (1, 1, 0, 0, 0));
+
+        // After FULL_EXCHANGE_SECS the pair runs a full exchange without ETag or digest.
+        for state in coord.pairs.lock().unwrap().values_mut() {
+            state.last_full = Instant::now().checked_sub(Duration::from_secs(FULL_EXCHANGE_SECS + 1));
+        }
+        assert_eq!(cycle(), (1, 0, 1, 1, 0));
+        assert_eq!(cycle(), (1, 1, 0, 0, 0));
+        let totals = coord.snapshot().totals;
+        assert_eq!((totals.pairs, totals.failed), (13, 0));
+
+        server_b.shutdown();
+        let _ = fs::remove_dir_all(&home_a);
+        let _ = fs::remove_dir_all(&home_b);
     }
 
     #[test]

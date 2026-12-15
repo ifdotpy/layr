@@ -454,6 +454,15 @@ pub fn cmd_release_publish(
 }
 
 /// Self-update the `layr` binary from Layr Cloud (or custom release URL) with SHA-256 verification.
+/// Release tags are `v<semver>`. Accept `2.11.3` as well as `v2.11.3`.
+fn release_ref(version: Option<&str>) -> String {
+    match version.map(str::trim) {
+        None | Some("") => "latest".to_string(),
+        Some(v) if v.starts_with(|c: char| c.is_ascii_digit()) => format!("v{v}"),
+        Some(v) => v.to_string(),
+    }
+}
+
 pub fn cmd_self_update(
     ctx: &CliCtx,
     source: String,
@@ -465,7 +474,7 @@ pub fn cmd_self_update(
     let base = source.trim().trim_end_matches('/');
     let current = env!("CARGO_PKG_VERSION");
     let platform = host_platform_slug()?;
-    let rel_ref = version.as_deref().unwrap_or("latest");
+    let rel_ref = release_ref(version.as_deref());
     let manifest_url = format!("{base}/release/{rel_ref}");
 
     let client = reqwest::blocking::Client::builder()
@@ -650,6 +659,14 @@ mod tests {
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::io::Write;
+
+    #[test]
+    fn update_version_accepts_both_spellings() {
+        assert_eq!(release_ref(Some("2.11.3")), "v2.11.3");
+        assert_eq!(release_ref(Some("v2.11.3")), "v2.11.3");
+        assert_eq!(release_ref(None), "latest");
+        assert_eq!(release_ref(Some("latest")), "latest");
+    }
 
     #[test]
     fn parses_project_release_base_urls() {

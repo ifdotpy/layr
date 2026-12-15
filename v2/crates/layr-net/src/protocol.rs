@@ -323,6 +323,15 @@ pub struct ProjectMetaSnapshot {
     pub attachments: Vec<AttachmentRecord>,
 }
 
+/// Result of a conditional `/meta` request.
+#[derive(Debug)]
+pub enum MetaFetch {
+    /// The peer's snapshot still has the ETag that was sent.
+    NotModified,
+    /// A full snapshot, with the peer's ETag when it sends one.
+    Changed { snapshot: Box<ProjectMetaSnapshot>, etag: Option<String> },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct ProjectPushRequest {
     #[serde(default)]
@@ -1039,6 +1048,7 @@ pub(crate) fn apply_project_meta_checked(
 #[derive(Default)]
 struct ServerMetrics {
     requests_total: AtomicU64, action_hits_total: AtomicU64, action_misses_total: AtomicU64,
+    meta_not_modified_total: AtomicU64,
     bytes_sent_total: AtomicU64, bytes_received_total: AtomicU64,
     pool_stats_cache: Mutex<Option<(Instant, u64, u64)>>,
 }
@@ -1074,6 +1084,7 @@ async fn render_prometheus_metrics(state: &ServerState) -> String {
     let action_misses = state.metrics.action_misses_total.load(Ordering::Relaxed);
     let bytes_sent = state.metrics.bytes_sent_total.load(Ordering::Relaxed);
     let bytes_received = state.metrics.bytes_received_total.load(Ordering::Relaxed);
+    let meta_not_modified = state.metrics.meta_not_modified_total.load(Ordering::Relaxed);
     let (pool_blobs, pool_bytes) = state.metrics.pool_stats(state.pool.clone()).await;
     let projects_dir = state.home.join("projects");
     let project_stats: Vec<(String, ProjectActionCacheCounters)> = tokio::task::spawn_blocking(move || {
@@ -1094,6 +1105,7 @@ async fn render_prometheus_metrics(state: &ServerState) -> String {
         ("layr_peer_requests_total", "counter", "Total HTTP requests handled by this Layr peer server.", requests),
         ("layr_peer_action_hits_total", "counter", "Total remote action cache hits served by this Layr peer server.", action_hits),
         ("layr_peer_action_misses_total", "counter", "Total remote action cache misses on this Layr peer server.", action_misses),
+        ("layr_peer_meta_not_modified_total", "counter", "Project meta requests answered 304 Not Modified by this Layr peer server.", meta_not_modified),
         ("layr_peer_bytes_sent_total", "counter", "Total HTTP response body bytes sent by this Layr peer server.", bytes_sent),
         ("layr_peer_bytes_received_total", "counter", "Total HTTP request body bytes received by this Layr peer server.", bytes_received),
         ("layr_object_pool_blobs", "gauge", "Total objects stored in the local Layr object pool.", pool_blobs),
@@ -1188,6 +1200,16 @@ fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<By
     let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
     Response::builder().status(status).header("content-type", "application/json").body(Full::new(Bytes::from(bytes))).expect("build json response")
 }
+/// Strong ETag of a `/meta` reply body.
+pub fn meta_etag(body: &[u8]) -> String {
+    format!("\"m-{}\"", &blake3::hash(body).to_hex()[..32])
+}
+
+fn if_none_match(headers: &http::HeaderMap, etag: &str) -> bool {
+    headers.get_all(http::header::IF_NONE_MATCH).iter().filter_map(|v| v.to_str().ok())
+        .any(|v| v.split(',').any(|tag| tag.trim() == etag))
+}
+
 fn error_response(err: HttpError) -> Response<Full<Bytes>> { json_response(err.status, &serde_json::json!({ "error": err.message })) }
 fn binary_response(status: StatusCode, data: Vec<u8>) -> Response<Full<Bytes>> {
     Response::builder().status(status).header("content-type", "application/octet-stream").body(Full::new(Bytes::from(data))).expect("build binary response")
@@ -1524,7 +1546,17 @@ async fn dispatch_request(
                         snap.changes.retain(|ch| ch.updated_at >= since_ts);
                         snap.attachments.retain(|att| att.created_at >= since_ts);
                     }
-                    return Ok(json_response(StatusCode::OK, &snap));
+                    // The ETag is the digest of the exact reply. A client that sends it back
+                    // gets 304 without a body while nothing it can see has changed.
+                    let body = serde_json::to_vec(&snap).map_err(|e| HttpError::internal(e.into()))?;
+                    let etag = meta_etag(&body);
+                    let reply = Response::builder().header(http::header::ETAG, &etag);
+                    if if_none_match(&headers, &etag) {
+                        state.metrics.meta_not_modified_total.fetch_add(1, Ordering::Relaxed);
+                        return Ok(reply.status(StatusCode::NOT_MODIFIED).body(Full::new(Bytes::new())).expect("build 304 response"));
+                    }
+                    return Ok(reply.status(StatusCode::OK).header("content-type", "application/json")
+                        .body(Full::new(Bytes::from(body))).expect("build meta response"));
                 }
                 (Method::POST, "push") => {
                     let peer = auth(Some(project), "write")?;
@@ -1776,6 +1808,32 @@ impl PeerClient {
         if let Some(ts) = since_ts { params.push(format!("since_ts={ts}")); }
         let path = format!("/v2/projects/{project}/meta?{}", params.join("&"));
         Self::ensure_ok(self.send_signed(reqwest::Method::GET, &path, Vec::new(), None).await?, &format!("GET {path}")).await?.json().await.context("decode ProjectMetaSnapshot")
+    }
+    /// Like [`Self::get_project_meta`], but sends `etag` as `If-None-Match`. A peer that
+    /// supports it answers 304, and the result is [`MetaFetch::NotModified`]. Older peers
+    /// ignore the header and send the full snapshot without an ETag.
+    pub async fn get_project_meta_if_changed(
+        &self, project: &str, layers: Option<&[String]>, include_caches: bool, etag: Option<&str>,
+    ) -> Result<MetaFetch> {
+        let mut params = Vec::new();
+        if let Some(ls) = layers.filter(|l| !l.is_empty()) { params.push(format!("layers={}", ls.join(","))); }
+        params.push(format!("include_caches={}", usize::from(include_caches)));
+        let path = format!("/v2/projects/{project}/meta?{}", params.join("&"));
+        let extra: Vec<(&str, &str)> = etag.map(|e| ("if-none-match", e)).into_iter().collect();
+        let resp = self.send_signed_extra(reqwest::Method::GET, &path, Vec::new(), None, &extra).await?;
+        if etag.is_some() && resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(MetaFetch::NotModified);
+        }
+        let resp = Self::ensure_ok(resp, &format!("GET {path}")).await?;
+        let etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let snapshot = resp.json().await.context("decode ProjectMetaSnapshot")?;
+        Ok(MetaFetch::Changed { snapshot: Box::new(snapshot), etag })
+    }
+    pub fn get_project_meta_if_changed_blocking(
+        &self, project: &str, layers: Option<&[String]>, include_caches: bool, etag: Option<&str>,
+    ) -> Result<MetaFetch> {
+        let (me, project, layers, etag) = (self.clone(), project.to_string(), layers.map(|s| s.to_vec()), etag.map(str::to_string));
+        block_on_net(async move { me.get_project_meta_if_changed(&project, layers.as_deref(), include_caches, etag.as_deref()).await })
     }
     pub async fn get_project_meta_opt(&self, project: &str, include_caches: bool) -> Result<Option<ProjectMetaSnapshot>> {
         let path = format!("/v2/projects/{project}/meta?include_caches={}", usize::from(include_caches));
