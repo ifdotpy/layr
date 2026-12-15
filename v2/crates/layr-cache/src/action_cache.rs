@@ -641,6 +641,7 @@ fn object_only_flag(arg: &str) -> bool {
         // Objective-C language and code generation modes. Each flag is in the key as written.
         | "-fno-objc-weak" | "-fno-blocks" | "-fobjc-arc" | "-fno-objc-arc" | "-fobjc-weak" | "-fblocks"
         | "-fobjc-arc-exceptions" | "-fno-objc-arc-exceptions"
+        | "-fobjc-exceptions" | "-fno-objc-exceptions"
     )
         || ["-D", "-U", "-I", "-F", "-iframework", "-isystem", "-iquote", "-idirafter", "-std=", "-stdlib=",
             "--target=", "--sysroot=", "-march=", "-mcpu=", "-mtune=", "-fvisibility=",

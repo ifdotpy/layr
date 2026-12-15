@@ -387,7 +387,7 @@ fn sys_header_deps_depfile_is_cached_and_keyed() {
     assert_eq!((stats.hits, stats.misses, stats.passthroughs), (3, 3, 0));
 }
 
-const OBJC_FLAGS: &[&str] = &["-fobjc-arc", "-fno-objc-arc-exceptions", "-fobjc-weak", "-fblocks", "-xobjective-c"];
+const OBJC_FLAGS: &[&str] = &["-fobjc-arc", "-fno-objc-arc-exceptions", "-fobjc-exceptions", "-fobjc-weak", "-fblocks", "-xobjective-c"];
 
 fn objc_command(compiler: &str, flags: &[&str]) -> Vec<String> {
     let mut args = command(compiler, flags);
@@ -520,6 +520,8 @@ fn opposite_flags_are_accepted_and_keyed_in_command_order() {
         ("-fPIE", "-fno-PIE"),
         ("-fpie", "-fno-pie"),
         ("-fobjc-weak", "-fno-objc-weak"),
+        ("-fobjc-exceptions", "-fno-objc-exceptions"),
+        ("-fobjc-arc-exceptions", "-fno-objc-arc-exceptions"),
         ("-fblocks", "-fno-blocks"),
     ] {
         let keys = [key(&[]), key(&[a]), key(&[b]), key(&[a, b]), key(&[b, a])];
