@@ -30,7 +30,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use layr_core::{
-    GlobalConfig, LayerRecord, LayerVisibility, LocalPeerConfig, PeerRecord, RefRecord, Repo,
+    GlobalConfig, LayerRecord, LayerVisibility, LocalPeerConfig, PeerRecord, RefRecord, Repo, SyncRefOutcome,
 };
 use layr_objects::{GitOid, ObjectId, ObjectPool};
 use rayon::prelude::*;
@@ -364,6 +364,12 @@ pub struct ProjectPushResponse {
     pub accepted_action_caches: usize,
     pub accepted_changes: usize,
     pub accepted_attachments: usize,
+    /// Received branch refs not written because they would move back (the sender is behind).
+    #[serde(default)]
+    pub skipped_refs: usize,
+    /// Received branch refs refused because a local line stands on a divergent commit (#497).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_refs: Vec<String>,
 }
 
 /// Request payload for `POST /v2/projects/{project}/run` (`layr run --on <peer>`, ADR-0007).
@@ -666,10 +672,12 @@ impl HttpError {
 
 /// Apply a `ProjectPushRequest` to `repo.db`, enforcing capability checks (when `peer_opt` is
 /// supplied) and strict zero-leak / layer-isolation invariants.
+/// `source` names the other side in the `sync` op_log entry (a remote name or a peer).
 pub(crate) fn apply_project_meta_checked(
     repo: &Repo,
     req: &ProjectPushRequest,
     peer_opt: Option<&PeerRecord>,
+    source: &str,
 ) -> std::result::Result<ProjectPushResponse, HttpError> {
     // 1. Validate capabilities & zero-leak invariants BEFORE taking any write transaction.
     let require_cap = |layer: &str| -> Result<(), HttpError> {
@@ -964,51 +972,41 @@ pub(crate) fn apply_project_meta_checked(
             if changed > 0 { resp.accepted_attachments += 1; }
         }
 
-        // Refs (respect immutability, full protection gates on peer push, AND never rewind local refs/heads/* on pull!)
+        // Refs: every write goes through `Repo::apply_synced_ref_tx` (fast-forward rules, #497),
+        // full protection gates on peer push, and one `sync` op_log entry for what moved.
+        let before_refs = Repo::synced_refs_before_tx(tx)?;
+        let mut moved: Vec<(String, Option<String>, String)> = Vec::new();
         for r in &req.refs {
             layr_core::git::validate_git_ref_name(&r.name)?;
-            let existing: Option<(String, i64)> = tx.query_row("SELECT target_oid, immutable FROM refs WHERE layer = ?1 AND name = ?2", params![r.layer, r.name], |row| Ok((row.get(0)?, row.get(1)?))).ok();
-            let same_target = existing.as_ref().is_some_and(|(cur, _)| cur == &r.target_oid);
-            if let Some((ref cur_target, imm)) = existing {
-                if imm != 0 && cur_target != &r.target_oid { bail!("ref '{}' in layer '{}' is immutable and cannot be moved", r.name, r.layer); }
-                if peer_opt.is_none() && (r.name.starts_with("refs/heads/") || r.name.contains("/heads/")) && cur_target != &r.target_oid
-                    && !Repo::is_ancestor_conn(tx, cur_target, &r.target_oid).unwrap_or(false)
-                { continue; }
-            }
-            if r.layer == layr_core::MAIN_LAYER {
+            let gate = |existing: Option<&str>| -> Result<()> {
+                if r.layer != layr_core::MAIN_LAYER { return Ok(()); }
                 let prot_row: Option<(String, i64)> = tx.query_row("SELECT checks_json, require_approval FROM protections WHERE ref_name = ?1", params![&r.name], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-                if let Some((checks_json, req_app)) = prot_row {
-                    let target_row: Option<(String, i64)> = tx.query_row("SELECT layer, has_conflicts FROM commits WHERE oid = ?1", params![&r.target_oid], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-                    let Some((c_layer, has_c)) = target_row else { bail!("protected ref '{}' target commit '{}' not found", r.name, r.target_oid); };
-                    if c_layer != layr_core::MAIN_LAYER || has_c != 0 { bail!("protected ref '{}' refuses commit '{}' with unresolved conflicts", r.name, r.target_oid); }
-                    if peer_opt.is_some() && !same_target {
-                        let checks: Vec<String> = serde_json::from_str(&checks_json).unwrap_or_default();
-                        if !checks.is_empty() {
-                            let trusted_cfg = repo.load_effective_config_at_commit_conn(tx, existing.as_ref().map(|(o, _)| o.as_str()))?;
-                            let missing = Repo::missing_required_checks_conn(tx, &checks, &trusted_cfg, &r.target_oid)?;
-                            if !missing.is_empty() { bail!("protected ref '{}' requires passing checks for {}: {}", r.name, layr_core::short_oid(&r.target_oid), missing.join(", ")); }
-                        }
-                        if req_app != 0 && !Repo::has_commit_approval_conn(tx, &r.target_oid)? { bail!("protected ref '{}' requires review approval for {}", r.name, layr_core::short_oid(&r.target_oid)); }
+                let Some((checks_json, req_app)) = prot_row else { return Ok(()); };
+                let target_row: Option<(String, i64)> = tx.query_row("SELECT layer, has_conflicts FROM commits WHERE oid = ?1", params![&r.target_oid], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+                let Some((c_layer, has_c)) = target_row else { bail!("protected ref '{}' target commit '{}' not found", r.name, r.target_oid); };
+                if c_layer != layr_core::MAIN_LAYER || has_c != 0 { bail!("protected ref '{}' refuses commit '{}' with unresolved conflicts", r.name, r.target_oid); }
+                if peer_opt.is_some() && existing != Some(r.target_oid.as_str()) {
+                    let checks: Vec<String> = serde_json::from_str(&checks_json).unwrap_or_default();
+                    if !checks.is_empty() {
+                        let trusted_cfg = repo.load_effective_config_at_commit_conn(tx, existing)?;
+                        let missing = Repo::missing_required_checks_conn(tx, &checks, &trusted_cfg, &r.target_oid)?;
+                        if !missing.is_empty() { bail!("protected ref '{}' requires passing checks for {}: {}", r.name, layr_core::short_oid(&r.target_oid), missing.join(", ")); }
                     }
+                    if req_app != 0 && !Repo::has_commit_approval_conn(tx, &r.target_oid)? { bail!("protected ref '{}' requires review approval for {}", r.name, layr_core::short_oid(&r.target_oid)); }
                 }
+                Ok(())
+            };
+            match Repo::apply_synced_ref_tx(tx, r, peer_opt.is_none(), gate)? {
+                SyncRefOutcome::Unchanged => resp.accepted_refs += 1,
+                SyncRefOutcome::Applied { old } => {
+                    resp.accepted_refs += 1;
+                    moved.push((r.name.clone(), old, r.target_oid.clone()));
+                }
+                SyncRefOutcome::Skipped => resp.skipped_refs += 1,
+                SyncRefOutcome::Refused(why) => resp.refused_refs.push(why),
             }
-            tx.execute(
-                "INSERT INTO refs(layer, name, target_oid, immutable, updated_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(layer, name) DO UPDATE SET
-                   target_oid = excluded.target_oid,
-                   immutable = MAX(refs.immutable, excluded.immutable),
-                   updated_at = excluded.updated_at",
-                params![
-                    r.layer,
-                    r.name,
-                    r.target_oid,
-                    if r.immutable { 1 } else { 0 },
-                    r.updated_at,
-                ],
-            )?;
-            resp.accepted_refs += 1;
         }
+        Repo::record_synced_refs_tx(tx, source, &before_refs, &moved)?;
 
         for ce in &req.cache_entries {
             tx.execute(
@@ -1563,7 +1561,10 @@ async fn dispatch_request(
                     let push_req: ProjectPushRequest = serde_json::from_slice(&body_bytes)
                         .map_err(|e| HttpError::bad_request(format!("invalid ProjectPushRequest JSON: {e}")))?;
                     let repo = open_or_init_repo(project, &peer)?;
-                    return Ok(json_response(StatusCode::OK, &apply_project_meta_checked(&repo, &push_req, Some(&peer))?));
+                    let source = format!("peer {} ({})", peer.name, layr_core::short_oid(&peer.peer_id));
+                    let resp = apply_project_meta_checked(&repo, &push_req, Some(&peer), &source)?;
+                    for why in &resp.refused_refs { eprintln!("layr peer: refused ref from {source} for '{project}': {why}"); }
+                    return Ok(json_response(StatusCode::OK, &resp));
                 }
                 (Method::POST, "run") => {
                     let peer = auth(Some(project), "run")?;

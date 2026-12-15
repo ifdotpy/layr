@@ -146,6 +146,17 @@ pub struct CommitOptions {
     pub author: Option<String>,
 }
 
+/// `snap --amend` refused: the head commit is already part of history that a ref or
+/// another line holds, so amending would rewrite it. The CLI exits 2.
+#[derive(Clone, Debug)]
+pub struct AmendRefused(pub String);
+
+impl std::fmt::Display for AmendRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for AmendRefused {}
+
 /// An operation stopped before it changed anything because of new conflicts
 /// (`--stop-on-conflicts` or `[rebase] stop_on_conflicts`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -182,6 +193,21 @@ impl std::fmt::Display for ConflictStop {
 
 impl std::error::Error for ConflictStop {}
 
+/// What peer sync did with one received ref (#497). `Repo::apply_synced_ref_tx` is the only writer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncRefOutcome {
+    /// The ref already points at this commit.
+    Unchanged,
+    /// Written. `old` is the previous commit, `None` for a new ref.
+    Applied { old: Option<String> },
+    /// Not written, no error: a pull that is not a fast-forward, or a received push that
+    /// would move a branch back to an older commit (a peer that has not pulled yet).
+    Skipped,
+    /// Not written: a received push would move a branch that a local line stands on to a
+    /// divergent commit. The text names the ref, the line and both commits.
+    Refused(String),
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MergeResult {
     pub commit_oid: String,
@@ -198,6 +224,9 @@ pub struct MergeResult {
     /// Files merged with `merge=union` from `.gitattributes`, with the number of regions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub union_merged: Vec<UnionMerge>,
+    /// Rebase only: commits not replayed because their change is already in the target.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_commits: Vec<String>,
 }
 
 /// One file where `merge=union` kept both sides' inserted lines instead of a conflict.

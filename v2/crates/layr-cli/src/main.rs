@@ -103,6 +103,7 @@ enum Cmd {
         socket: PathBuf,
     },
     /// Commit code (`-m`), save 1ms checkpoint (no msg), or snapshot `--artifact`
+    #[command(visible_alias = "commit")]
     Snap(cmd_surface::SnapOptions),
     /// Workspace status & overlaps (pass `<paths...>` for sibling radar + path notes)
     Status {
@@ -1253,6 +1254,22 @@ fn skip_global_flags(argv: &[String], mut i: usize) -> Option<usize> {
     None
 }
 
+/// `layr git commit ...` is not a command. Name the real one instead of a bare usage error.
+fn refuse_git_commit(argv: &[String]) {
+    let Some(i) = skip_global_flags(argv, 1) else { return };
+    if argv[i] != "git" { return; }
+    let Some(j) = skip_global_flags(argv, i + 1) else { return };
+    if argv[j] == "commit" {
+        use clap::CommandFactory;
+        Cli::command()
+            .error(
+                clap::error::ErrorKind::InvalidSubcommand,
+                "`layr git commit` is not a command; use `layr snap -m <message>` (or `layr snap --amend -m <message>`)",
+            )
+            .exit();
+    }
+}
+
 /// Keeps 100% backwards compatibility without duplicating subcommand trees in `enum Cmd`.
 fn normalize_legacy_argv(argv: Vec<String>) -> Vec<String> {
     let Some(i) = skip_global_flags(&argv, 1) else {
@@ -1283,7 +1300,6 @@ fn normalize_legacy_argv(argv: Vec<String>) -> Vec<String> {
         "update" | "self-update" | "upgrade" => Some(&["sys", "update"]),
         "watch" | "version" | "doctor" | "gc" | "config" => Some(&["sys", sub]),
         "init" => Some(&["new"]),
-        "commit" => Some(&["snap"]),
         "fetch" => Some(&["pull", "--fetch-only"]),
         _ => None,
     };
@@ -1865,6 +1881,7 @@ fn main() -> ExitCode {
         return code;
     }
     let argv = normalize_legacy_argv(env::args().collect());
+    refuse_git_commit(&argv);
     let cli = Cli::parse_from(argv);
     let json_mode = cli.json;
     match run_cli(cli).and_then(|code| {
@@ -1883,7 +1900,7 @@ fn main() -> ExitCode {
             } else {
                 eprintln!("error: {err:#}");
             }
-            ExitCode::from(1)
+            ExitCode::from(if err.downcast_ref::<layr_core::AmendRefused>().is_some() { 2 } else { 1 })
         }
     }
 }

@@ -2528,7 +2528,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(protocol::apply_project_meta_checked(&repo, &downgrade_req, None).is_err(),
+        assert!(protocol::apply_project_meta_checked(&repo, &downgrade_req, None, "test").is_err(),
             "wire push must refuse changing existing private layer visibility to git");
         let hijack_req = protocol::ProjectPushRequest {
             layers: vec![layr_core::LayerRecord {
@@ -2542,7 +2542,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        protocol::apply_project_meta_checked(&repo, &hijack_req, None).unwrap();
+        protocol::apply_project_meta_checked(&repo, &hijack_req, None, "test").unwrap();
         let team_after = repo.get_layer("team").unwrap().unwrap();
         assert_eq!(team_after.remote_url.as_deref(), Some("https://good.example/team.git"), "wire push must preserve local remote_url");
         assert_eq!(team_after.paths, vec!["team/**".to_string()], "wire push must preserve non-empty local paths");
@@ -2564,7 +2564,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        protocol::apply_project_meta_checked(&repo, &key_swap_req, None).unwrap();
+        protocol::apply_project_meta_checked(&repo, &key_swap_req, None, "test").unwrap();
         assert_eq!(repo.layer_keys().unwrap().get("priv").unwrap().key_id(), orig_key_id,
             "wire sync must NEVER overwrite local peer's wrapped key");
 
@@ -2598,8 +2598,8 @@ mod tests {
         assert!(protocol::apply_project_meta_checked(&repo, &protocol::ProjectPushRequest {
             layers: vec![mk_aaa("dup", vec![]), mk_aaa("dup", vec!["secret/**".into()])],
             ..Default::default()
-        }, None).is_err(), "duplicate layer names in single request must be refused");
-        let _ = protocol::apply_project_meta_checked(&repo, &shadow_req, None);
+        }, None, "test").is_err(), "duplicate layer names in single request must be refused");
+        let _ = protocol::apply_project_meta_checked(&repo, &shadow_req, None, "test");
         let _ = protocol::apply_project_meta_checked(&repo, &protocol::ProjectPushRequest {
             layers: vec![
                 mk_aaa("aaa_brace", vec!["{zzz,secret}/p*".into()]),
@@ -2607,16 +2607,16 @@ mod tests {
                 mk_aaa("aaa_star", vec!["**/*.env".into(), "*.env".into(), "secret/*.env".into()]),
             ],
             ..Default::default()
-        }, None);
+        }, None, "test");
         // Two-step empty->non-empty
         let _ = protocol::apply_project_meta_checked(&repo, &protocol::ProjectPushRequest {
             layers: vec![mk_aaa("aaa_two", vec![])],
             ..Default::default()
-        }, None);
+        }, None, "test");
         let _ = protocol::apply_project_meta_checked(&repo, &protocol::ProjectPushRequest {
             layers: vec![mk_aaa("aaa_two", vec!["secret/**".into()])],
             ..Default::default()
-        }, None);
+        }, None, "test");
         let router_after = layr_core::LayerRouter::from_layers(&repo.list_layers().unwrap()).unwrap();
         for p in ["secret/prod.env", "secret/new.env", "secret/b", "secret/a/b", "secret/key.txt"] {
             assert_eq!(router_after.layer_for_path(p), "priv", "existing private layer 'priv' must still own '{p}'");
@@ -2685,13 +2685,13 @@ mod tests {
         // Rotate again to K2, apply K2 to B, then try to REPLAY K1 -> MUST be refused (B stays at K2)!
         let rot2 = rotate_private_layer_key(&repo_a, "private").unwrap();
         let l_k2 = repo_a.get_layer("private").unwrap().unwrap();
-        protocol::apply_project_meta_checked(&repo_b, &protocol::ProjectPushRequest { layers: vec![l_k2], ..Default::default() }, None).unwrap();
+        protocol::apply_project_meta_checked(&repo_b, &protocol::ProjectPushRequest { layers: vec![l_k2], ..Default::default() }, None, "test").unwrap();
         assert_eq!(repo_b.layer_keys().unwrap()["private"].key_id(), rot2.new_key_id);
-        protocol::apply_project_meta_checked(&repo_b, &protocol::ProjectPushRequest { layers: vec![l_k1.clone()], ..Default::default() }, None).unwrap();
+        protocol::apply_project_meta_checked(&repo_b, &protocol::ProjectPushRequest { layers: vec![l_k1.clone()], ..Default::default() }, None, "test").unwrap();
         assert_eq!(repo_b.layer_keys().unwrap()["private"].key_id(), rot2.new_key_id, "replaying older signed rotation K1 must NOT roll back K2");
         // Cross-project replay (`rotp` -> `rotp-other`) MUST NOT replace `rotp-other`'s key!
         let other_kid_before = repo_b_other.layer_keys().unwrap()["private"].key_id();
-        let _ = protocol::apply_project_meta_checked(&repo_b_other, &protocol::ProjectPushRequest { layers: vec![l_k1.clone()], ..Default::default() }, None);
+        let _ = protocol::apply_project_meta_checked(&repo_b_other, &protocol::ProjectPushRequest { layers: vec![l_k1.clone()], ..Default::default() }, None, "test");
         assert_eq!(repo_b_other.layer_keys().unwrap()["private"].key_id(), other_kid_before, "cross-project rotation replay must be rejected");
 
         // Round 25 regressions:
@@ -2700,10 +2700,10 @@ mod tests {
         let mut fake_wk = layr_objects::wrap_layer_key(&layr_objects::LayerKey::generate(), "private", "fake-peer", &repo_b.global_cfg.peer.box_public_bytes().unwrap()).unwrap();
         fake_wk.key_epoch = u64::MAX;
         poison.wrapped_keys.push(fake_wk);
-        protocol::apply_project_meta_checked(&repo_b, &protocol::ProjectPushRequest { layers: vec![poison], ..Default::default() }, None).unwrap();
+        protocol::apply_project_meta_checked(&repo_b, &protocol::ProjectPushRequest { layers: vec![poison], ..Default::default() }, None, "test").unwrap();
         let rot3 = rotate_private_layer_key(&repo_a, "private").unwrap();
         let l_k3 = repo_a.get_layer("private").unwrap().unwrap();
-        protocol::apply_project_meta_checked(&repo_b, &protocol::ProjectPushRequest { layers: vec![l_k3], ..Default::default() }, None).unwrap();
+        protocol::apply_project_meta_checked(&repo_b, &protocol::ProjectPushRequest { layers: vec![l_k3], ..Default::default() }, None, "test").unwrap();
         assert_eq!(repo_b.layer_keys().unwrap()["private"].key_id(), rot3.new_key_id, "unsigned u64::MAX entry must not block next rotation");
 
         // (2) Untrusted S3 writer injecting an encrypted layer (`**/creds.txt`, `**/*.pem`) CANNOT capture
@@ -2743,11 +2743,11 @@ mod tests {
         tampered_api.paths = vec!["**/*.pem".into()];
         let kx = layr_objects::LayerKey::generate();
         tampered_api.wrapped_keys.push(layr_objects::wrap_layer_key(&kx, "api", &repo_v.global_cfg.peer.id, &repo_v.global_cfg.peer.box_public_bytes().unwrap()).unwrap());
-        assert!(protocol::apply_project_meta_checked(&repo_v, &protocol::ProjectPushRequest { layers: vec![tampered_api], ..Default::default() }, None).is_err(), "tampered paths on signed layer must be rejected");
+        assert!(protocol::apply_project_meta_checked(&repo_v, &protocol::ProjectPushRequest { layers: vec![tampered_api], ..Default::default() }, None, "test").is_err(), "tampered paths on signed layer must be rejected");
         // Appending mismatched `Kx` to an untampered layer V was never granted must NOT unlock `api` under `Kx`!
         let mut sub_api = repo_t.get_layer("api").unwrap().unwrap();
         sub_api.wrapped_keys.push(layr_objects::wrap_layer_key(&kx, "api", &repo_v.global_cfg.peer.id, &repo_v.global_cfg.peer.box_public_bytes().unwrap()).unwrap());
-        protocol::apply_project_meta_checked(&repo_v, &protocol::ProjectPushRequest { layers: vec![sub_api], ..Default::default() }, None).unwrap();
+        protocol::apply_project_meta_checked(&repo_v, &protocol::ProjectPushRequest { layers: vec![sub_api], ..Default::default() }, None, "test").unwrap();
         assert!(!repo_v.layer_keys().unwrap().contains_key("api"), "mismatched key_id substitution must be dropped");
 
         // (2) Non-overlapping wildcard layer `**/*.pem` (`keys`) alongside exact `.env` (`private`) pulls cleanly!
@@ -2761,7 +2761,7 @@ mod tests {
             wrapped_keys: vec![layr_objects::wrap_layer_key(&k_pem, "keys", &repo_disj.global_cfg.peer.id, &repo_disj.global_cfg.peer.box_public_bytes().unwrap()).unwrap()],
             paths: vec!["**/*.pem".into()], remote_url: None, created_at: 1,
         };
-        protocol::apply_project_meta_checked(&repo_disj, &protocol::ProjectPushRequest { layers: vec![keys_pem], ..Default::default() }, None).unwrap();
+        protocol::apply_project_meta_checked(&repo_disj, &protocol::ProjectPushRequest { layers: vec![keys_pem], ..Default::default() }, None, "test").unwrap();
         let _ = fs::remove_dir_all(&home_disj);
 
         // (3) Unsigned v2.6.4 S3 restore (including rotated stale `key_id = K0` alongside K1 wrapped_keys) heals `key_id` & keeps `paths`!
@@ -2775,7 +2775,7 @@ mod tests {
             wrapped_keys: vec![layr_objects::wrap_layer_key(&k_v264_new, "private", &repo_v264.global_cfg.peer.id, &repo_v264.global_cfg.peer.box_public_bytes().unwrap()).unwrap()],
             paths: vec![".env*".into()], remote_url: None, created_at: 1,
         };
-        protocol::apply_project_meta_checked(&repo_v264, &protocol::ProjectPushRequest { layers: vec![unsigned_v264], ..Default::default() }, None).unwrap();
+        protocol::apply_project_meta_checked(&repo_v264, &protocol::ProjectPushRequest { layers: vec![unsigned_v264], ..Default::default() }, None, "test").unwrap();
         assert_eq!(repo_v264.layer_keys().unwrap()["private"].key_id(), k_v264_new.key_id(), "unsigned v2.6.4 rotated backup must unlock K1");
         let router_v264 = layr_core::LayerRouter::from_layers(&repo_v264.list_layers().unwrap()).unwrap();
         assert_eq!(router_v264.layer_for_path(".env.prod"), "private", "v2.6.4 unsigned restore must retain private layer paths");
@@ -2787,7 +2787,7 @@ mod tests {
         b3_api.key_id = Some(kx.key_id());
         for w in &mut b3_api.wrapped_keys { w.signer_peer_id = None; w.signature_b64 = None; w.signed_paths = None; }
         b3_api.wrapped_keys.push(layr_objects::wrap_layer_key(&kx, "api", &repo_v.global_cfg.peer.id, &repo_v.global_cfg.peer.box_public_bytes().unwrap()).unwrap());
-        protocol::apply_project_meta_checked(&repo_v, &protocol::ProjectPushRequest { layers: vec![b3_api], ..Default::default() }, None).unwrap();
+        protocol::apply_project_meta_checked(&repo_v, &protocol::ProjectPushRequest { layers: vec![b3_api], ..Default::default() }, None, "test").unwrap();
         let v_keys_after_b3 = repo_v.layer_keys().unwrap();
         assert!(v_keys_after_b3.contains_key("keys"), "victim's own healthy layers must remain unlockable");
         assert!(!v_keys_after_b3.contains_key("api"), "existing-layer Kx substitution must be dropped");
@@ -2803,7 +2803,7 @@ mod tests {
         rcfg_a.save(&main_a_dir).unwrap();
         repo_a.sync_declared_layers_from_config(Some(&main_a_dir)).unwrap();
         let widened_l = repo_a.get_layer("private").unwrap().unwrap();
-        protocol::apply_project_meta_checked(&repo_b, &protocol::ProjectPushRequest { layers: vec![widened_l.clone()], ..Default::default() }, None).unwrap();
+        protocol::apply_project_meta_checked(&repo_b, &protocol::ProjectPushRequest { layers: vec![widened_l.clone()], ..Default::default() }, None, "test").unwrap();
         let b_after = repo_b.get_layer("private").unwrap().unwrap();
         assert_eq!(b_after.paths, vec![".env*".to_string(), "keys_widen/**".to_string()], "existing recipient must adopt trusted widened paths");
         assert!(b_after.wrapped_keys.iter().any(|w| w.signed_paths.as_deref() == Some(widened_l.paths.as_slice())), "recipient must adopt re-signed wrapped keys");
@@ -2817,7 +2817,7 @@ mod tests {
         let home_c28 = tmp_dir("r28-fresh-c");
         let repo_c28 = Repo::init(&home_c28, "rotp").unwrap();
         register_peer_in_home(&home_c28, Some("rotp"), &mk_rec(&repo_a)).unwrap();
-        protocol::apply_project_meta_checked(&repo_c28, &protocol::ProjectPushRequest { layers: merged.layers, ..Default::default() }, None).unwrap();
+        protocol::apply_project_meta_checked(&repo_c28, &protocol::ProjectPushRequest { layers: merged.layers, ..Default::default() }, None, "test").unwrap();
         assert_eq!(repo_c28.get_layer("private").unwrap().unwrap().paths, vec![".env*".to_string(), "keys_widen/**".to_string()]);
 
         // (6) Round 28: upgraded rotated v2.6.4 project (`key_id = K0`, unsigned K1 keys) + grant D heals `key_id = K1`
@@ -2853,8 +2853,8 @@ mod tests {
             &protocol::ProjectMetaSnapshot { project: "leg".into(), layers: vec![repo_va.get_layer("private").unwrap().unwrap()], ..Default::default() },
         );
         assert_eq!(healed_s3.layers[0].key_id.as_deref(), Some(k1.key_id().as_str()), "S3 merge must heal stale unsigned K0 to signed K1");
-        protocol::apply_project_meta_checked(&repo_vb, &protocol::ProjectPushRequest { layers: healed_s3.layers.clone(), ..Default::default() }, None).unwrap();
-        protocol::apply_project_meta_checked(&repo_vd, &protocol::ProjectPushRequest { layers: healed_s3.layers, ..Default::default() }, None).unwrap();
+        protocol::apply_project_meta_checked(&repo_vb, &protocol::ProjectPushRequest { layers: healed_s3.layers.clone(), ..Default::default() }, None, "test").unwrap();
+        protocol::apply_project_meta_checked(&repo_vd, &protocol::ProjectPushRequest { layers: healed_s3.layers, ..Default::default() }, None, "test").unwrap();
         assert_eq!(repo_vb.layer_keys().unwrap()["private"].key_id(), k1.key_id(), "existing peer B must unlock healed layer");
         assert_eq!(repo_vd.layer_keys().unwrap()["private"].key_id(), k1.key_id(), "fresh peer D must unlock healed layer");
 
@@ -2911,7 +2911,7 @@ mod tests {
         repo_inv.grant_layer_to_peer("private", &repo_new.global_cfg.peer.id, &repo_new.global_cfg.peer.box_public_bytes().unwrap()).unwrap();
         let mut widened_by_unknown = repo_inv.get_layer("private").unwrap().unwrap();
         widened_by_unknown.paths = vec![".env*".into(), "*.pem".into()];
-        protocol::apply_project_meta_checked(&repo_new, &protocol::ProjectPushRequest { layers: vec![widened_by_unknown], ..Default::default() }, None).unwrap();
+        protocol::apply_project_meta_checked(&repo_new, &protocol::ProjectPushRequest { layers: vec![widened_by_unknown], ..Default::default() }, None, "test").unwrap();
         assert_eq!(repo_new.get_layer("private").unwrap().unwrap().paths, vec![".env*".to_string()], "fresh clone must clamp to trusted inviter's signed subset paths");
         // (9) Round 31: unsigned incoming wrapped key NEVER overwrites an existing S3 entry (preserves v2.6.4 owner rotation)!
         let k_old = layr_objects::LayerKey::generate();
@@ -3031,11 +3031,11 @@ mod tests {
         grant_caps(&hdb_pa, &pb_contrib.peer_id, &["layer:private".into()]).unwrap();
         repo_pa.grant_layer_to_peer("private", &pb_contrib.peer_id, &repo_pb.global_cfg.peer.box_public_bytes().unwrap()).unwrap();
         let lp_init = repo_pa.get_layer("private").unwrap().unwrap();
-        protocol::apply_project_meta_checked(&repo_pb, &protocol::ProjectPushRequest { layers: vec![lp_init], ..Default::default() }, None).unwrap();
+        protocol::apply_project_meta_checked(&repo_pb, &protocol::ProjectPushRequest { layers: vec![lp_init], ..Default::default() }, None, "test").unwrap();
         let rot_cp = rotate_private_layer_key(&repo_pa, "private").unwrap();
         assert_eq!(rot_cp.authorized_peers, vec![pb_contrib.peer_id.clone()], "grant_caps must propagate to project DB for rotation");
         let lp_rot = repo_pa.get_layer("private").unwrap().unwrap();
-        protocol::apply_project_meta_checked(&repo_pb, &protocol::ProjectPushRequest { layers: vec![lp_rot], ..Default::default() }, None).unwrap();
+        protocol::apply_project_meta_checked(&repo_pb, &protocol::ProjectPushRequest { layers: vec![lp_rot], ..Default::default() }, None, "test").unwrap();
         assert_eq!(repo_pb.layer_keys().unwrap()["private"].key_id(), rot_cp.new_key_id, "contributor must accept rotation from its layer grantor");
         let _ = fs::remove_dir_all(&home_pa);
         let _ = fs::remove_dir_all(&home_pb);
@@ -3053,11 +3053,11 @@ mod tests {
         protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest {
             changes: vec![mk_chg("a1", "queued", 100), mk_chg("b1", "queued", 101)],
             ..Default::default()
-        }, None).unwrap();
+        }, None, "test").unwrap();
         protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest {
             changes: vec![mk_chg("a1", "queued", 200), mk_chg("c1", "queued", 201)],
             ..Default::default()
-        }, None).unwrap();
+        }, None, "test").unwrap();
         let seqs: Vec<(String, Option<i64>)> = repo_q40.db.query_vec(
             "SELECT id, queue_seq FROM changes ORDER BY COALESCE(queue_seq, 0) ASC, created_at ASC, id ASC",
             [], |r| Ok((r.get(0)?, r.get(1)?)),
@@ -3068,7 +3068,7 @@ mod tests {
         protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest {
             changes: vec![mk_chg("d3", "queued", 303), mk_chg("d2", "queued", 302), mk_chg("d1", "queued", 301)],
             ..Default::default()
-        }, None).unwrap();
+        }, None, "test").unwrap();
         let d_order: Vec<String> = repo_q40.db.query_vec(
             "SELECT id FROM changes WHERE id LIKE 'd%' ORDER BY queue_seq ASC", [], |r| r.get(0),
         ).unwrap();
@@ -3079,7 +3079,7 @@ mod tests {
         let mut e2 = mk_chg("e2", "queued", 400); e2.created_at = 95; e2.queued_at = Some(200);
         protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest {
             changes: vec![e2.clone(), e1.clone()], ..Default::default()
-        }, None).unwrap();
+        }, None, "test").unwrap();
         let e_order: Vec<String> = repo_q40.db.query_vec(
             "SELECT id FROM changes WHERE id LIKE 'e%' ORDER BY CASE WHEN queue_seq IS NULL THEN 1 ELSE 0 END ASC, queue_seq ASC", [], |r| r.get(0),
         ).unwrap();
@@ -3088,7 +3088,7 @@ mod tests {
         e1.queued_at = Some(600); e1.updated_at = 600;
         protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest {
             changes: vec![e1], ..Default::default()
-        }, None).unwrap();
+        }, None, "test").unwrap();
         let e_order2: Vec<String> = repo_q40.db.query_vec(
             "SELECT id FROM changes WHERE id LIKE 'e%' ORDER BY COALESCE(queued_at, updated_at, created_at) ASC, created_at ASC, id ASC", [], |r| r.get(0),
         ).unwrap();
@@ -3097,7 +3097,7 @@ mod tests {
         let mut e0 = mk_chg("e0", "queued", 50); e0.queued_at = Some(50);
         protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest {
             changes: vec![e0], ..Default::default()
-        }, None).unwrap();
+        }, None, "test").unwrap();
         let e_order3: Vec<String> = repo_q40.db.query_vec(
             "SELECT id FROM changes WHERE id LIKE 'e%' ORDER BY COALESCE(queued_at, updated_at, created_at) ASC, created_at ASC, id ASC", [], |r| r.get(0),
         ).unwrap();
@@ -3108,21 +3108,21 @@ mod tests {
             layer: "main".into(), name: "refs/tags/../../victim".into(),
             target_oid: "0000000000000000000000000000000000000001".into(), immutable: false, updated_at: 100,
         };
-        assert!(protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest { refs: vec![bad_ref], ..Default::default() }, None).is_err(), "wire must reject ref path traversal");
+        assert!(protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest { refs: vec![bad_ref], ..Default::default() }, None, "test").is_err(), "wire must reject ref path traversal");
         // (2) Malicious `queued_at = 0` is clamped >= `created_at * 1000`!
         let mut spoof = mk_chg("e_spoof", "queued", 900); spoof.queued_at = Some(0);
-        protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest { changes: vec![spoof], ..Default::default() }, None).unwrap();
+        protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest { changes: vec![spoof], ..Default::default() }, None, "test").unwrap();
         let spoof_q: i64 = repo_q40.db.query_opt("SELECT queued_at FROM changes WHERE id = 'e_spoof'", [], |r| r.get(0)).unwrap().unwrap();
         assert_eq!(spoof_q, 900_000, "malicious queued_at=0 must be clamped to created_at * 1000");
         // Round 46:
         // (1) Traversal `ChangeRecord.target_ref` is rejected on wire!
         let mut bad_chg = mk_chg("e_bad_ref", "queued", 950);
         bad_chg.target_ref = "refs/tags/../../victim".into();
-        assert!(protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest { changes: vec![bad_chg], ..Default::default() }, None).is_err(), "wire must reject traversal target_ref");
+        assert!(protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest { changes: vec![bad_chg], ..Default::default() }, None, "test").is_err(), "wire must reject traversal target_ref");
         // (2) Crafted `i64::MAX` timestamps are clamped and never overflow SQLite INTEGER to REAL!
         let mut ovf = mk_chg("e_ovf", "queued", i64::MAX);
         ovf.queued_at = Some(i64::MAX);
-        protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest { changes: vec![ovf], ..Default::default() }, None).unwrap();
+        protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest { changes: vec![ovf], ..Default::default() }, None, "test").unwrap();
         let snap_after_ovf = protocol::read_project_meta_snapshot(&repo_q40, None, false).expect("read_project_meta_snapshot must not fail after i64::MAX wire change");
         assert!(snap_after_ovf.changes.iter().any(|c| c.id == "e_ovf" && c.updated_at < i64::MAX));
         // (3) Commutative CRDT join: concurrent enqueue converges identically AND S3 merge never resurrects closed/overwrites merged!
@@ -3138,7 +3138,7 @@ mod tests {
         let leg2 = layr_core::RefRecord { layer: "main".into(), name: "env/prod".into(), target_oid: "0000000000000000000000000000000000000001".into(), immutable: false, updated_at: 100 };
         let leg3 = layr_core::RefRecord { layer: "main".into(), name: "refs/heads/wip...".into(), target_oid: "0000000000000000000000000000000000000001".into(), immutable: false, updated_at: 100 };
         let mut leg_chg = mk_chg("e_leg_main", "open", 100); leg_chg.target_ref = "main".into();
-        protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest { refs: vec![leg1, leg2, leg3], changes: vec![leg_chg], ..Default::default() }, None).expect("v2.6.4 legacy ref names and short target_ref must remain pullable");
+        protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest { refs: vec![leg1, leg2, leg3], changes: vec![leg_chg], ..Default::default() }, None, "test").expect("v2.6.4 legacy ref names and short target_ref must remain pullable");
         assert!(layr_core::git::validate_strict_git_ref_name("refs/tags/x:refs/heads/main").is_err());
         assert!(layr_core::git::validate_strict_git_ref_name("refs/heads/wip...").is_err());
         // Round 48-51: two-register LWW semilattice (`status`/`updated_ms` + `expected_target_oid`/`expect_ms`):
@@ -3167,8 +3167,8 @@ mod tests {
         // (4) Wire import: local queued change with Some(X) keeps Some(X) when newer queued with None arrives!
         let mut loc_exp = mk_chg("r51_keep", "queued", 1000); loc_exp.updated_ms = 1_000_010; loc_exp.expect_ms = 1_000_010; loc_exp.expected_target_oid = Some("deadbeef".into());
         let mut inc_none = mk_chg("r51_keep", "queued", 1005); inc_none.updated_ms = 1_005_000; inc_none.expected_target_oid = None;
-        protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest { changes: vec![loc_exp], ..Default::default() }, None).unwrap();
-        protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest { changes: vec![inc_none], ..Default::default() }, None).unwrap();
+        protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest { changes: vec![loc_exp], ..Default::default() }, None, "test").unwrap();
+        protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest { changes: vec![inc_none], ..Default::default() }, None, "test").unwrap();
         let kept: Option<String> = repo_q40.db.query_opt("SELECT expected_target_oid FROM changes WHERE id = 'r51_keep'", [], |r| r.get(0)).unwrap().unwrap();
         assert_eq!(kept.as_deref(), Some("deadbeef"), "incoming None must never erase local --expect CAS guard");
         let _ = fs::remove_dir_all(&home_q40);
@@ -3178,6 +3178,75 @@ mod tests {
         let _ = fs::remove_dir_all(&home_b);
         let _ = fs::remove_dir_all(&home_c);
 
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// #497: refs received by sync. A push from a peer must not move a branch that a local
+    /// line stands on to a divergent commit, must not move a branch back, and every ref that
+    /// sync moves gets one `sync` op_log entry. Today's code moved all three with no entry.
+    #[test]
+    fn synced_refs_keep_lines_and_log_every_move() {
+        let home = init_named_home("sync-refs", "studio-1");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let snap = |line: &str, file: &str| {
+            let dir = PathBuf::from(repo.get_line(line).unwrap().unwrap().path);
+            fs::write(dir.join(file), format!("{file}\n")).unwrap();
+            repo.commit(line, CommitOptions { message: file.into(), layer: Some("main".into()), ..Default::default() }).unwrap()[0].oid.clone()
+        };
+        let base = snap("main", "base.txt");
+        repo.line_new("side", Some(&base), None).unwrap();
+        let x = snap("main", "x.txt"); // the local main line and refs/heads/main
+        let y = snap("side", "y.txt"); // a sibling of x on base
+        repo.set_ref("main", "refs/heads/mirror", &x, false).unwrap(); // no line holds it
+        let peer = PeerRecord {
+            peer_id: "p-remote".into(), name: "kukuka".into(), pub_sign: String::new(), pub_box: String::new(),
+            caps: vec!["read".into(), "write".into()], added_at: 1,
+        };
+        let refs = |name: &str, oid: &str| protocol::ProjectPushRequest {
+            refs: vec![layr_core::RefRecord { layer: "main".into(), name: name.into(), target_oid: oid.into(), immutable: false, updated_at: 2 }],
+            ..Default::default()
+        };
+        let head = |name: &str| repo.get_ref("main", name).unwrap().unwrap().target_oid;
+        let ops = || repo.op_log(100).unwrap().len();
+
+        // Divergent push onto the ref of the local main line: refused, named, nothing moves.
+        let before = ops();
+        let resp = protocol::apply_project_meta_checked(&repo, &refs("refs/heads/main", &y), Some(&peer), "peer kukuka").unwrap();
+        assert_eq!(resp.refused_refs.len(), 1, "{resp:?}");
+        assert!(resp.refused_refs[0].contains("refs/heads/main") && resp.refused_refs[0].contains("line 'main'"), "{resp:?}");
+        assert_eq!(head("refs/heads/main"), x);
+        assert_eq!(ops(), before, "a refused ref writes no op entry");
+
+        // A push that moves a branch back (the sender has not pulled yet): skipped, no error.
+        let resp = protocol::apply_project_meta_checked(&repo, &refs("refs/heads/main", &base), Some(&peer), "peer kukuka").unwrap();
+        assert_eq!((resp.skipped_refs, resp.refused_refs.len()), (1, 0), "{resp:?}");
+        assert_eq!(head("refs/heads/main"), x);
+
+        // A pull that is not a fast-forward: skipped, as before.
+        let resp = protocol::apply_project_meta_checked(&repo, &refs("refs/heads/main", &y), None, "pull from b").unwrap();
+        assert_eq!(resp.skipped_refs, 1, "{resp:?}");
+        assert_eq!(head("refs/heads/main"), x);
+
+        // A ref that no line holds is a mirror: a divergent move is written, with one op entry.
+        let resp = protocol::apply_project_meta_checked(&repo, &refs("refs/heads/mirror", &y), Some(&peer), "peer kukuka").unwrap();
+        assert!(resp.refused_refs.is_empty(), "{resp:?}");
+        assert_eq!(head("refs/heads/mirror"), y);
+        let last = &repo.op_log(1).unwrap()[0];
+        assert_eq!(last.kind, "sync");
+        assert!(last.summary.contains("peer kukuka") && last.summary.contains("refs/heads/mirror")
+            && last.summary.contains(&y[..10]) && last.summary.contains(&x[..10]), "{}", last.summary);
+        assert!(repo.undo().unwrap_err().to_string().contains("peer sync"), "undo must not take back a sync");
+
+        // Unchanged refs write no op entry.
+        let before = ops();
+        protocol::apply_project_meta_checked(&repo, &refs("refs/heads/mirror", &y), Some(&peer), "peer kukuka").unwrap();
+        assert_eq!(ops(), before);
+
+        // The line is already at the received (divergent) commit: the ref may follow it.
+        repo.set_ref("main", "refs/heads/side", &x, false).unwrap();
+        let resp = protocol::apply_project_meta_checked(&repo, &refs("refs/heads/side", &y), Some(&peer), "peer kukuka").unwrap();
+        assert!(resp.refused_refs.is_empty(), "{resp:?}");
+        assert_eq!(head("refs/heads/side"), y);
         let _ = fs::remove_dir_all(&home);
     }
 }

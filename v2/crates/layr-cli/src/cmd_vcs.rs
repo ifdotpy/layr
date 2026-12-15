@@ -123,7 +123,10 @@ pub fn query_status(ctx: &CliCtx) -> Result<(String, layr_api::StatusReport)> {
             }
         }
         if layers.0.is_some() { st.next.push("layr snap \"<message>\"".into()); }
-        if st.base_behind > 0 { st.next.push("layr git rebase main".into()); }
+        // `main` names the line; on the `main` line itself only the ref is the target.
+        if st.base_behind > 0 {
+            st.next.push(if line == "main" { "layr git rebase refs/heads/main" } else { "layr git rebase main" }.into());
+        }
         if layers.0.is_none() && line != "main" && st.base_ahead > 0 { st.next.push("layr land --preview".into()); }
     }
     Ok((repo.project, st))
@@ -1434,6 +1437,9 @@ pub fn cmd_rebase(ctx: &CliCtx, onto: String, stop_on_conflicts: Option<bool>) -
         return emit_unstopped_json(ctx, &res);
     }
     print_union_merged(&res.union_merged);
+    for oid in &res.dropped_commits {
+        println!("dropped {}: its change is already in {onto}", short_oid(oid));
+    }
     print_conflicts_kept("committed", &res.conflicted_paths, res.has_conflicts);
     if res.has_conflicts {
         println!(

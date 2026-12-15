@@ -770,6 +770,7 @@ impl Repo {
             conflict_hunks,
             auto_resolved_paths,
             union_merged,
+            dropped_commits: Vec::new(),
         })
     }
 
