@@ -21,22 +21,22 @@ const TEST_ONLY_CRATES: &[&str] = &["layr-testkit"];
 const FILE_BUDGETS: &[(&str, usize)] = &[
     ("v2/crates/layr-cache/src/adapters/mod.rs", 380),
     ("v2/crates/layr-cache/src/adapters/registry.rs", 500),
-    ("v2/crates/layr-cache/src/adapters/cargo/mod.rs", 920),
-    ("v2/crates/layr-cache/src/adapters/node/mod.rs", 240),
-    ("v2/crates/layr-cache/src/adapters/ninja/mod.rs", 300),
+    ("v2/crates/layr-cache/src/adapters/cargo/mod.rs", 900),
+    ("v2/crates/layr-cache/src/adapters/node/mod.rs", 215),
+    ("v2/crates/layr-cache/src/adapters/ninja/mod.rs", 255),
     ("v2/crates/layr-cache/src/adapters/exec/mod.rs", 80),
     ("v2/crates/layr-cli/src/cc_daemon.rs", 560),
     ("v2/crates/layr-cli/src/cmd_vcs.rs", 2800),
     ("v2/crates/layr-cli/src/main.rs", 1950),
     ("v2/crates/layr-cli/src/mcp.rs", 740),
     ("v2/crates/layr-core/src/repo.rs", 5500),
-    ("v2/crates/layr-core/src/repo_merge.rs", 1330),
+    ("v2/crates/layr-core/src/repo_merge.rs", 1285),
     ("v2/crates/layr-net/src/protocol.rs", 1930),
     ("v2/crates/layr-net/src/remote.rs", 2830),
-    ("v2/crates/layr-node/src/erofs.rs", 1270),
+    ("v2/crates/layr-node/src/erofs.rs", 1235),
 ];
 
-const TOTAL_PROD_LOC_BUDGET: usize = 72_500;
+const TOTAL_PROD_LOC_BUDGET: usize = 72_300;
 
 fn unraw(ident: &syn::Ident) -> String {
     let s = ident.to_string();
@@ -1018,7 +1018,7 @@ fn v2_prod_loc_and_duplication_budgets() {
         }
     }
 
-    check_max(&mut errors, "layr-cli INSERT INTO cache_entries", cli_insert_cache_entries, 0);
+    check_max(&mut errors, "layr-cli INSERT/REPLACE/DELETE cache_entries", cli_insert_cache_entries, 0);
     check_max(&mut errors, "total v2 prod LOC", total_prod_loc, TOTAL_PROD_LOC_BUDGET);
     for &b in budgets.keys() {
         if !seen_budget_files.contains(b) {

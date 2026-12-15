@@ -160,6 +160,16 @@ jobs:
       - name: Detach the test volume
         if: always()
         run: hdiutil detach /Volumes/LayrCI || true
+  v2-guards:
+    name: Layr v2 architecture & LOC guards
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@cargo-deny
+      - name: Install ast-grep
+        run: cargo install --locked ast-grep --version 0.51.1
+      - name: Run v2-guards.sh
+        run: bash tools/checks/v2-guards.sh
   v2-test:
     name: Layr v2 workspace tests
     strategy:
@@ -169,6 +179,26 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Test Layr v2 workspace
+      - uses: taiki-e/install-action@nextest
+      - name: Read declared adapter floors from v2/adapters.json
+        id: floors
+        run: |
+          PNPM_FLOOR="$(jq -er '(.floor.pnpm | select(type == "string" and length > 0)) // error("missing floor.pnpm")' v2/adapters.json)"
+          echo "pnpm=${PNPM_FLOOR}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061 # v4.2.0
+        with:
+          version: ${{ steps.floors.outputs.pnpm }}
+      - name: Install native build tools for strict canary adapter tests (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build clang
+      - name: Install native build tools for strict canary adapter tests (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja
+      - name: Test Layr v2 workspace (strict CI nextest profile + doctests)
         working-directory: v2
-        run: cargo test --locked --workspace
+        run: |
+          cargo nextest run --locked --profile ci --workspace
+          cargo test --locked --workspace --doc
