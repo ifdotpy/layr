@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.14.0](https://github.com/ifdotpy/layr/compare/v2.13.4...v2.14.0) (2026-12-15)
+
+
+### Features
+
+* **cache:** shard adapters into folder SSOT with runtime version gates, L0 corpus and canary-v2 ([c8232b2](https://github.com/ifdotpy/layr/commit/c8232b23c7149793cc7d6017febede5959620865))
+* **cost:** add deterministic Cost counters, --cost-out and cost contracts ([bd0af40](https://github.com/ifdotpy/layr/commit/bd0af40c58b8dd7d44d6bd9e0b245f525233763f))
+
+
+### Performance
+
+* **v2:** eliminate gc/fork/work bottlenecks, enforce clean land, and align CLI/MCP ([a7cc825](https://github.com/ifdotpy/layr/commit/a7cc825cd024ccdcd1fdb24ca91b0e07743563f1))
+
 ## [2.13.4](https://github.com/ifdotpy/layr/compare/v2.13.3...v2.13.4) (2026-12-15)
 
 
