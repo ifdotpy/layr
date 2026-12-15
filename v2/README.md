@@ -271,6 +271,14 @@ commit and write no file, and stash pop keeps the stash. With `--json`, a stop
 prints an object with `stopped`, `has_conflicts` and `conflicted_paths`, and
 the command still exits with a non-zero code.
 
+To keep conflicts for one command while the setting is on, pass
+`--no-stop-on-conflicts` to `layr git rebase`, `layr git cherry-pick`,
+`layr git revert` or `layr git stash pop`. The command then records the
+conflicts with markers and prints `conflicts committed in: <files>` (stash pop:
+`conflicts written in: <files>`). With `--json`, the result has
+`stopped: false`, `has_conflicts: true` and `conflicted_paths`. The two flags
+together are an error. `layr land` has no such flag: it never lands conflicts.
+
 ### Union merge for append-only files
 
 A file with `merge=union` in `.gitattributes` merges like Git's union driver,

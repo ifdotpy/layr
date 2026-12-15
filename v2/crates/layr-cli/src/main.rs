@@ -683,6 +683,9 @@ enum GitBridgeCmd {
         /// `[rebase] stop_on_conflicts = true` in `layr.toml` makes this the default.
         #[arg(long)]
         stop_on_conflicts: bool,
+        /// Commit new conflicts with markers, also when `[rebase] stop_on_conflicts` is set
+        #[arg(long, conflicts_with = "stop_on_conflicts")]
+        no_stop_on_conflicts: bool,
     },
     /// Apply a single commit onto the current workspace
     CherryPick {
@@ -690,6 +693,9 @@ enum GitBridgeCmd {
         /// Stop on new conflicts and change nothing (default: `[rebase] stop_on_conflicts`)
         #[arg(long)]
         stop_on_conflicts: bool,
+        /// Commit new conflicts with markers, also when `[rebase] stop_on_conflicts` is set
+        #[arg(long, conflicts_with = "stop_on_conflicts")]
+        no_stop_on_conflicts: bool,
     },
     /// Create a reverse commit undoing a revision
     Revert {
@@ -697,6 +703,9 @@ enum GitBridgeCmd {
         /// Stop on new conflicts and change nothing (default: `[rebase] stop_on_conflicts`)
         #[arg(long)]
         stop_on_conflicts: bool,
+        /// Commit new conflicts with markers, also when `[rebase] stop_on_conflicts` is set
+        #[arg(long, conflicts_with = "stop_on_conflicts")]
+        no_stop_on_conflicts: bool,
     },
 }
 
@@ -715,6 +724,9 @@ enum StashCmd {
         /// Stop on new conflicts, write nothing and keep the stash (default: `[rebase] stop_on_conflicts`)
         #[arg(long)]
         stop_on_conflicts: bool,
+        /// Write new conflicts with markers, also when `[rebase] stop_on_conflicts` is set
+        #[arg(long, conflicts_with = "stop_on_conflicts")]
+        no_stop_on_conflicts: bool,
     },
     List,
 }
@@ -1092,6 +1104,12 @@ enum ConfigCmd {
     /// List project configuration (`layr.toml`)
     #[command(alias = "ls")]
     List,
+}
+
+/// `--stop-on-conflicts` and `--no-stop-on-conflicts` override `[rebase] stop_on_conflicts`.
+/// Clap refuses both together.
+fn stop_choice(stop: bool, no_stop: bool) -> Option<bool> {
+    if stop { Some(true) } else if no_stop { Some(false) } else { None }
 }
 
 fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
@@ -1598,12 +1616,12 @@ fn run_cli(cli: Cli) -> Result<i32> {
             GitBridgeCmd::Tag { name, rev } => cmd_vcs::cmd_tag(&ctx, name, rev)?,
             GitBridgeCmd::Stash { sub } => match sub {
                 StashCmd::Push { message } => cmd_vcs::cmd_stash_push(&ctx, message)?,
-                StashCmd::Pop { stash_ref, stop_on_conflicts } => cmd_vcs::cmd_stash_pop(&ctx, stash_ref, stop_on_conflicts)?,
+                StashCmd::Pop { stash_ref, stop_on_conflicts, no_stop_on_conflicts } => cmd_vcs::cmd_stash_pop(&ctx, stash_ref, stop_choice(stop_on_conflicts, no_stop_on_conflicts))?,
                 StashCmd::List => cmd_vcs::cmd_stash_list(&ctx)?,
             },
-            GitBridgeCmd::Rebase { onto, stop_on_conflicts } => cmd_vcs::cmd_rebase(&ctx, onto, stop_on_conflicts)?,
-            GitBridgeCmd::CherryPick { rev, stop_on_conflicts } => cmd_vcs::cmd_cherry_pick(&ctx, rev, stop_on_conflicts)?,
-            GitBridgeCmd::Revert { rev, stop_on_conflicts } => cmd_vcs::cmd_revert(&ctx, rev, stop_on_conflicts)?,
+            GitBridgeCmd::Rebase { onto, stop_on_conflicts, no_stop_on_conflicts } => cmd_vcs::cmd_rebase(&ctx, onto, stop_choice(stop_on_conflicts, no_stop_on_conflicts))?,
+            GitBridgeCmd::CherryPick { rev, stop_on_conflicts, no_stop_on_conflicts } => cmd_vcs::cmd_cherry_pick(&ctx, rev, stop_choice(stop_on_conflicts, no_stop_on_conflicts))?,
+            GitBridgeCmd::Revert { rev, stop_on_conflicts, no_stop_on_conflicts } => cmd_vcs::cmd_revert(&ctx, rev, stop_choice(stop_on_conflicts, no_stop_on_conflicts))?,
         },
         Cmd::Why {
             path,
