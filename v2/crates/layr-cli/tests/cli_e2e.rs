@@ -2779,6 +2779,63 @@ fn attached_line_out_of_step_with_its_ref_rebases_back() {
     assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "d"]), "snap after recovery");
 }
 
+/// The target holds the line's change and a later edit of the same lines. The rebase drops
+/// the duplicate and does not report a conflict. A change that the target lacks still conflicts.
+#[test]
+fn rebase_drops_a_change_that_the_target_edited_again() {
+    let home = tmp_dir("same-change");
+    assert_ok(&run_layr(&home, None, &["init", "app"]), "init");
+    let main_dir = home.join("projects/app/lines/main");
+    let next_dir = home.join("projects/app/lines/next");
+    let rev = |dir: &Path, r: &str| assert_ok(&run_layr(&home, Some(dir), &["git", "rev-parse", r]), "rev-parse").trim().to_string();
+    let snap = |dir: &Path, text: &str, msg: &str| {
+        fs::write(dir.join("version"), text).unwrap();
+        assert_ok(&run_layr(&home, Some(dir), &["snap", "-m", msg]), msg);
+    };
+    snap(&main_dir, "1\n", "base");
+    snap(&main_dir, "2\n", "release 2");
+    let released = rev(&main_dir, "@");
+    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "--amend", "-m", "release 2 (amended)"]), "amend");
+    let amended = rev(&main_dir, "@");
+    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "new", "next", "--from", &released]), "line new");
+    snap(&next_dir, "3\n", "release 3");
+    let target = rev(&next_dir, "@");
+    assert_ok(&run_layr(&home, Some(&main_dir), &["git", "ref", "set", "refs/heads/main", &target]), "ref set");
+
+    let rebase = ["--json", "git", "rebase", "--stop-on-conflicts", "refs/heads/main"];
+    let json = assert_ok(&run_layr(&home, Some(&main_dir), &rebase), "rebase");
+    let v: serde_json::Value = serde_json::from_str(json.trim()).unwrap();
+    assert_eq!(v["dropped_commits"], serde_json::json!([amended]), "{v}");
+    assert_eq!(rev(&main_dir, "@"), target, "no extra commit");
+    assert_eq!(rev(&main_dir, "refs/heads/main"), target);
+    assert_eq!(fs::read_to_string(main_dir.join("version")).unwrap(), "3\n");
+
+    // The target changes the same line in another way: a real conflict, nothing moves.
+    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "new", "other", "--from", &released]), "line new");
+    let other_dir = home.join("projects/app/lines/other");
+    snap(&other_dir, "4\n", "release 4");
+    let before = rev(&other_dir, "@");
+    let out = run_layr(&home, Some(&other_dir), &rebase);
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(rev(&other_dir, "@"), before);
+
+    // `redo` reverts a change of the shared history and applies it again. The shared commit
+    // has the same change, but `redo` must keep its own: this is a real conflict too.
+    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "new", "redo", "--from", &released]), "line new");
+    let redo_dir = home.join("projects/app/lines/redo");
+    snap(&redo_dir, "1\n", "back to 1");
+    let shared = rev(&redo_dir, "@");
+    snap(&redo_dir, "2\n", "2 again");
+    let before = rev(&redo_dir, "@");
+    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "new", "five", "--from", &shared]), "line new");
+    let five_dir = home.join("projects/app/lines/five");
+    snap(&five_dir, "5\n", "release 5");
+    let five = rev(&five_dir, "@");
+    let out = run_layr(&home, Some(&redo_dir), &["git", "rebase", "--stop-on-conflicts", &five]);
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(rev(&redo_dir, "@"), before);
+}
+
 /// #496: `--amend` (also as `layr commit --amend`) refuses with exit 2 when the head is
 /// already held by the line's target, a remote ref, or another line. Amending a commit that
 /// only this line holds still works, including a conflict fix after a cherry-pick.
