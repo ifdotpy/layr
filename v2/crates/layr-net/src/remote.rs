@@ -673,6 +673,12 @@ pub fn sync_push_with_options(
             let mut push_req = snapshot_to_push_req(snapshot);
             push_req.expected_main_oid = expected_resolved.clone();
             let push_resp = client.push_project_meta_blocking(&repo.project, &push_req)?;
+            if !push_resp.refused_refs.is_empty() {
+                bail!(
+                    "peer '{remote_name}' refused {}; pull, rebase the line, then push again",
+                    push_resp.refused_refs.join("; ")
+                );
+            }
             Ok(SyncReport {
                 transferred_blobs: pushed_blobs, transferred_git: pushed_git, skipped_existing_objects: skipped,
                 synced_commits: push_resp.accepted_commits, synced_refs: push_resp.accepted_refs, synced_caches: push_resp.accepted_caches,
@@ -1195,7 +1201,7 @@ pub fn lazy_clone_project(
 
     let filtered = filter_snapshot_by_layers(&snap, &allowed_layers, true);
     let full_req = snapshot_to_push_req(filtered);
-    let applied = apply_project_meta_checked(&repo, &full_req, None)
+    let applied = apply_project_meta_checked(&repo, &full_req, None, &format!("clone from {remote_name}"))
         .map_err(|e| anyhow!("apply metadata during lazy clone: {}", e.message))?;
 
     // Point `main` line heads at the fetched remote refs WITHOUT downloading or materializing blobs!
@@ -1308,13 +1314,13 @@ fn apply_pulled_snapshot(
         layers: filtered_snap.layers.clone(),
         ..Default::default()
     };
-    apply_project_meta_checked(repo, &layer_only, None)
+    apply_project_meta_checked(repo, &layer_only, None, &format!("pull from {remote_name}"))
         .map_err(|e| anyhow!("apply layers on {transport_label} pull: {}", e.message))?;
 
     let (pulled_blobs, pulled_git, skipped) =
         pull_missing_objects_parallel(repo, &filtered_snap, eager_cache_blobs, backend)?;
 
-    let applied = apply_project_meta_checked(repo, &snapshot_to_push_req(filtered_snap), None)
+    let applied = apply_project_meta_checked(repo, &snapshot_to_push_req(filtered_snap), None, &format!("pull from {remote_name}"))
         .map_err(|e| anyhow!("apply metadata on {transport_label} pull: {}", e.message))?;
 
     Ok(SyncReport {

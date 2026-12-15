@@ -3144,6 +3144,11 @@ impl Repo {
         if dirty_layers.len() > 1 && !opts.allow_mixed {
             bail!("refusing to mix changes across distinct access layers ({}) in one commit message (ADR-0003 commit-message leak guard). Commit separately with --layer <name>, or pass --allow-mixed.", dirty_layers.join(", "));
         }
+        if opts.amend {
+            for layer in &dirty_layers {
+                if let Some(head) = line.layer_heads.get(layer) { self.ensure_amend_rewrites_nothing_held(&line, layer, head)?; }
+            }
+        }
         let mut created = Vec::new();
         if Path::new(&line.path).join(".git/objects/info/alternates").symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
             bail!("refusing to commit: '{}' has symlinked Git alternates", line.path);
@@ -3408,6 +3413,15 @@ impl Repo {
         bail!("ref '{ref_name}' advanced independently (expected {}, actual {actual}); update or rebase line '{line_name}' first", expected_head.unwrap_or("<none>"));
     }
 
+    /// True when the ref exists, is mutable, and `new_oid` is its commit or a descendant.
+    fn ref_fast_forwards_to_tx(tx: &rusqlite::Transaction<'_>, layer: &str, ref_name: &str, new_oid: &str) -> Result<bool> {
+        let cur: Option<(String, i64)> = tx
+            .query_row("SELECT target_oid, immutable FROM refs WHERE layer = ?1 AND name = ?2", params![layer, ref_name], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((actual, 0)) = cur else { return Ok(false); };
+        Ok(actual == new_oid || Self::is_ancestor_conn(tx, &actual, new_oid)?)
+    }
+
     /// Search in breadth-first order, visiting each commit at most once.
     pub fn find_ancestor<T>(
         conn: &rusqlite::Connection, start: &str, limit: usize,
@@ -3639,6 +3653,7 @@ impl Repo {
             conflict_hunks: prep.conflict_hunks,
             auto_resolved_paths: prep.auto_resolved_paths,
             union_merged: prep.union_merged,
+            dropped_commits: Vec::new(),
         })
     }
 
@@ -3687,6 +3702,7 @@ impl Repo {
                 conflict_hunks: Vec::new(),
                 auto_resolved_paths: Vec::new(),
                 union_merged: Vec::new(),
+                dropped_commits: Vec::new(),
             });
         }
 
@@ -3749,6 +3765,7 @@ impl Repo {
         let mut last_conflicts = Vec::new();
         let mut all_auto = Vec::new();
         let mut all_union = Vec::new();
+        let mut dropped = Vec::new();
         let mut onto_entries = self.read_commit_git_entries(&new_tip)?;
         let mut onto_has_conflicts = self.get_commit(&new_tip)?.map(|c| c.has_conflicts).unwrap_or(false);
         let onto_root_legacy = onto_has_conflicts && {
@@ -3767,6 +3784,15 @@ impl Repo {
             if stop_on_conflicts && !conflicted.is_empty() {
                 let subject = c.message.lines().next().unwrap_or_default();
                 return Err(crate::ConflictStop::new(&format!("rebase onto {onto_rev}"), line_name, &short_oid(&c.oid), subject, conflicted).into());
+            }
+            // As `git rebase` does: a commit whose change is already in the target
+            // becomes empty, so drop it. A commit that was empty from the start stays.
+            let same = |a: &BTreeMap<_, crate::repo_merge::GitTreeLeaf>, b: &BTreeMap<_, crate::repo_merge::GitTreeLeaf>| {
+                a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| w.same_as(v)))
+            };
+            if conflicted.is_empty() && !c.has_conflicts && same(&merged, &onto_entries) && !same(&c_entries, &parent_entries) {
+                dropped.push(c.oid.clone());
+                continue;
             }
             // Drop inherited conflicts from `new_tip` that `c` explicitly resolved relative to its parent,
             // while never clearing an independent unscoped v8 conflict that originated on `onto_oid`.
@@ -3832,6 +3858,7 @@ impl Repo {
             conflict_hunks: final_hunks,
             auto_resolved_paths: all_auto,
             union_merged: all_union,
+            dropped_commits: dropped,
         })
     }
 
@@ -3906,7 +3933,11 @@ impl Repo {
             if cur_heads.get("main").map(String::as_str) != expected_main {
                 bail!("line '{}' changed concurrently during {op_kind}; retry", line.name);
             }
-            Self::verify_ref_can_advance_tx(tx, "main", &ref_name, expected_main, &line.name)?;
+            // A new head built on the ref's current commit only moves the ref forward and
+            // loses nothing on it, even when the line was out of step (rebase onto the ref).
+            if !Self::ref_fast_forwards_to_tx(tx, "main", &ref_name, new_oid)? {
+                Self::verify_ref_can_advance_tx(tx, "main", &ref_name, expected_main, &line.name)?;
+            }
             cur_heads.insert("main".into(), new_oid.to_string());
             tx.execute("UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]', pending_from_heads_json = ?2 WHERE name = ?3",
                 params![serde_json::to_string(&cur_heads)?, old_heads_json, line.name])?;
@@ -4195,6 +4226,7 @@ impl Repo {
             conflict_hunks,
             auto_resolved_paths,
             union_merged,
+            dropped_commits: Vec::new(),
         })
     }
 
@@ -4546,6 +4578,131 @@ impl Repo {
         Ok(serde_json::to_string(&serde_json::json!({ "refs": refs, "lines": lines }))?)
     }
 
+    /// Refuse `--amend` when `head` is reachable from a branch ref other than this line's own,
+    /// a `refs/remotes/*` ref (except the line's own branch, see below), a `refs/tags/*` ref,
+    /// or another line's head in the same layer.
+    /// Amending would then rewrite history that someone else stands on.
+    fn ensure_amend_rewrites_nothing_held(&self, line: &LineRecord, layer: &str, head: &str) -> Result<()> {
+        let own_ref = if layer == crate::layer::MAIN_LAYER {
+            line.attached_ref.clone().unwrap_or_else(|| format!("refs/heads/{}", line.name))
+        } else {
+            format!("refs/layers/{layer}/heads/{}", line.name)
+        };
+        // The remote copy of a line's own branch (`refs/remotes/<remote>/<line>`) is not a holder:
+        // `push --force` already guards rewriting it. The `main` line has no such exception.
+        let own_remote_suffix = (line.name != "main" && layer == crate::layer::MAIN_LAYER).then(|| format!("/{}", line.name));
+        let is_own_remote_copy = |name: &str| {
+            own_remote_suffix.as_deref().is_some_and(|sfx| {
+                name.strip_prefix("refs/remotes/").and_then(|rest| rest.strip_suffix(sfx)).is_some_and(|remote| !remote.is_empty() && !remote.contains('/'))
+            })
+        };
+        let mut tips: Vec<(String, String)> = Vec::new();
+        for r in self.list_refs(Some(layer), None)? {
+            let held = r.name.starts_with("refs/heads/") || r.name.starts_with("refs/remotes/")
+                || r.name.starts_with("refs/tags/") || r.name.contains("/heads/");
+            if held && r.name != own_ref && !is_own_remote_copy(&r.name) { tips.push((format!("ref {}", r.name), r.target_oid)); }
+        }
+        for l in self.list_lines()? {
+            if l.name == line.name { continue; }
+            if let Some(h) = l.layer_heads.get(layer) { tips.push((format!("line '{}'", l.name), h.clone())); }
+        }
+        let holder = self.db.read(|conn| {
+            let mut stmt = conn.prepare("SELECT parents_json FROM commits WHERE oid = ?1")?;
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
+            for (i, (_, oid)) in tips.iter().enumerate() { queue.push_back((oid.clone(), i)); }
+            while let Some((oid, i)) = queue.pop_front() {
+                if oid == head { return Ok(Some(i)); }
+                if !seen.insert(oid.clone()) { continue; }
+                let parents: Option<String> = stmt.query_row([&oid], |r| r.get(0)).optional()?;
+                for p in parents.and_then(|pj| serde_json::from_str::<Vec<String>>(&pj).ok()).unwrap_or_default() {
+                    queue.push_back((p, i));
+                }
+            }
+            Ok(None)
+        })?;
+        if let Some(i) = holder {
+            return Err(crate::AmendRefused(format!(
+                "refusing to amend {}: {} already holds it; use `layr snap -m` for a new commit",
+                short_oid(head), tips[i].0
+            )).into());
+        }
+        Ok(())
+    }
+
+    /// The only writer for refs that peer sync receives (pull, or a push from a peer), #497.
+    /// Rules for `refs/heads/*` (and `refs/layers/*/heads/*`) when the move is not a fast-forward:
+    /// - a pull skips it (unchanged rule);
+    /// - a received push skips a move back to an ancestor (the sender has not pulled yet);
+    /// - a received push refuses a divergent move of a ref that a local line stands on,
+    ///   unless that line is already at the new commit. Other refs are mirrors and move.
+    /// `gate` runs only for a ref that will be written, with its current commit (protection checks).
+    pub fn apply_synced_ref_tx(
+        tx: &rusqlite::Connection, r: &RefRecord, from_pull: bool, gate: impl FnOnce(Option<&str>) -> Result<()>,
+    ) -> Result<SyncRefOutcome> {
+        let cur: Option<(String, i64)> = tx
+            .query_row("SELECT target_oid, immutable FROM refs WHERE layer = ?1 AND name = ?2", params![r.layer, r.name], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        if let Some((old, imm)) = &cur && old != &r.target_oid {
+            if *imm != 0 { bail!("ref '{}' in layer '{}' is immutable and cannot be moved", r.name, r.layer); }
+            let branch = r.name.starts_with("refs/heads/") || r.name.contains("/heads/");
+            if branch && !Self::is_ancestor_conn(tx, old, &r.target_oid)? {
+                if from_pull || Self::is_ancestor_conn(tx, &r.target_oid, old)? { return Ok(SyncRefOutcome::Skipped); }
+                if let Some((line, head)) = Self::line_on_ref_tx(tx, &r.layer, &r.name)? && head != r.target_oid {
+                    return Ok(SyncRefOutcome::Refused(format!(
+                        "{} diverged: here {} (line '{line}' at {}), received {}",
+                        r.name, short_oid(old), short_oid(&head), short_oid(&r.target_oid)
+                    )));
+                }
+            }
+        }
+        gate(cur.as_ref().map(|(old, _)| old.as_str()))?;
+        tx.execute(
+            "INSERT INTO refs(layer, name, target_oid, immutable, updated_at) VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(layer, name) DO UPDATE SET
+               target_oid = excluded.target_oid,
+               immutable = MAX(refs.immutable, excluded.immutable),
+               updated_at = excluded.updated_at",
+            params![r.layer, r.name, r.target_oid, i32::from(r.immutable), r.updated_at],
+        )?;
+        Ok(match cur {
+            Some((old, _)) if old == r.target_oid => SyncRefOutcome::Unchanged,
+            other => SyncRefOutcome::Applied { old: other.map(|(old, _)| old) },
+        })
+    }
+
+    /// The line whose head in `layer` is published as `ref_name`, with that head.
+    fn line_on_ref_tx(tx: &rusqlite::Connection, layer: &str, ref_name: &str) -> Result<Option<(String, String)>> {
+        let mut st = tx.prepare("SELECT name, attached_ref, layer_heads_json FROM lines")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?)))?;
+        for row in rows {
+            let (name, attached, heads_json) = row?;
+            let owned = if layer == crate::layer::MAIN_LAYER {
+                attached.unwrap_or_else(|| format!("refs/heads/{name}"))
+            } else {
+                format!("refs/layers/{layer}/heads/{name}")
+            };
+            if owned != ref_name { continue; }
+            let heads: BTreeMap<String, String> = serde_json::from_str(&heads_json).unwrap_or_default();
+            if let Some(head) = heads.get(layer) { return Ok(Some((name, head.clone()))); }
+        }
+        Ok(None)
+    }
+
+    /// State before peer sync writes refs; pass it to [`Self::record_synced_refs_tx`].
+    pub fn synced_refs_before_tx(tx: &rusqlite::Connection) -> Result<String> { Self::snapshot_state_json_tx(tx) }
+
+    /// One `sync` op_log entry for the refs that peer sync moved: source, ref, old and new commit.
+    pub fn record_synced_refs_tx(tx: &rusqlite::Connection, source: &str, before_json: &str, moved: &[(String, Option<String>, String)]) -> Result<()> {
+        if moved.is_empty() { return Ok(()); }
+        let mut parts: Vec<String> = moved.iter().take(8)
+            .map(|(name, old, new)| format!("{name} {}->{}", old.as_deref().map_or("new".into(), short_oid), short_oid(new)))
+            .collect();
+        if moved.len() > 8 { parts.push(format!("+{} more", moved.len() - 8)); }
+        let after_json = Self::snapshot_state_json_tx(tx)?;
+        Self::record_op_tx(tx, "sync", &format!("sync from {source}: {}", parts.join(", ")), before_json, &after_json)
+    }
+
     fn record_op_tx(tx: &rusqlite::Connection, kind: &str, summary: &str, before_json: &str, after_json: &str) -> Result<()> {
         tx.execute("INSERT INTO op_log(op_id, kind, summary, before_json, after_json, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)", params![uuid::Uuid::now_v7().to_string(), kind, summary, before_json, after_json, now_unix()])?;
         Ok(())
@@ -4626,7 +4783,10 @@ impl Repo {
         let current_heads_by_line: BTreeMap<String, BTreeMap<String, String>> = cur_lines_vec.iter().map(|l| (l.name.clone(), l.layer_heads.clone())).collect();
         let current_mount_kinds: BTreeMap<String, String> = cur_lines_vec.iter().map(|l| (l.name.clone(), l.mount_kind.clone())).collect();
 
-        let (_, pre_op_id, _, pre_summary, pre_before_json, _, _) = self.db.read(Self::read_latest_op_row)?.ok_or_else(|| anyhow!("nothing to undo (op_log is empty)"))?;
+        let (_, pre_op_id, pre_kind, pre_summary, pre_before_json, _, _) = self.db.read(Self::read_latest_op_row)?.ok_or_else(|| anyhow!("nothing to undo (op_log is empty)"))?;
+        if pre_kind == "sync" {
+            bail!("refused undo: the latest op is a peer sync ({pre_summary}); the next sync would write those refs again");
+        }
         if let Some(exp) = expected_op_id && pre_op_id != exp {
             bail!("refused undo: latest op_id is '{pre_op_id}' ({pre_summary}), expected '{exp}' (another workspace operated concurrently; check `layr undo --log`)");
         }

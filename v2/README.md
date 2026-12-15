@@ -34,6 +34,19 @@ Side-by-side implementation of the Layr v2 architecture (`docs/adr/0001`–`0008
   The snapshot includes recent outputs in managed caches, selected by file
   modification time at command start. GC keeps snapshots while their local
   manifests exist. Checks can keep their own logs longer.
+- `snap --amend` (also spelled `commit --amend`) refuses with exit code 2 when
+  the head commit is already held elsewhere: by a branch ref other than the
+  line's own (for example `refs/heads/main` after `land`), by a `refs/remotes/*`
+  or `refs/tags/*` ref, or by the head of another line. The message names the
+  commit and the holder. Use `layr snap -m` for a new commit. A commit that only
+  this line holds, for example a fresh cherry-pick, can still be amended.
+  On a line other than `main`, `refs/remotes/<remote>/<line name>` (the line's
+  own pushed branch) does not count, because `push --force` guards it. Layr does
+  not record which line pushed a branch, so this is a name match.
+- If the `main` line and `refs/heads/main` hold different commits, run
+  `layr git rebase refs/heads/main` on the `main` line. A commit whose change is
+  already in the target is dropped (`dropped <oid>: its change is already in ...`,
+  and `dropped_commits` in `--json`). The rest is replayed on the ref.
 
 ## Diagnose a working change
 
@@ -340,6 +353,26 @@ before. `layr daemon status` and `/_host/health` show the counts of the last
 cycle and the totals: pairs, `unchanged`, `pulled`, `pushed` and `failed`. Set
 `LAYR_SYNC_DEBUG=1` to print one line per cycle on the daemon's stderr. A peer
 counts its 304 replies in `layr_peer_meta_not_modified_total`.
+
+Rules for refs that sync receives (since 2.13):
+
+- A pull moves a branch ref (`refs/heads/*`) only forward.
+- A push received from a peer never moves a branch ref back to an older
+  commit. A peer that has not pulled yet sends such a ref; it is skipped.
+- A push received from a peer does not move a branch ref that a local line
+  stands on to a divergent commit, unless the line is already at that commit.
+  The receiver keeps its ref and logs
+  `layr peer: refused ref from peer <name> (<id>) for '<project>': <ref> diverged: ...`.
+  A 2.13 sender reports the refusal as a failed cycle, with the ref and both
+  commits. An older sender does not see it.
+- Other branch refs (copies of lines from other peers) and `refs/remotes/*`
+  still take the received value, also when it is divergent.
+- Every ref that sync writes gets one `sync` entry in `layr undo --log`, with
+  the source and each ref's old and new commit. `layr undo` does not undo a
+  `sync` entry.
+
+These rules run on the receiving side. To protect a peer's refs, update and
+restart the daemon on that peer. The peers that push to it can stay older.
 
 ## Updating the local daemon
 
