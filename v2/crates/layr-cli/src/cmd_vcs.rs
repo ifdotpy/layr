@@ -1198,7 +1198,7 @@ pub(crate) fn execute_land(
     let mut rebase_union = Vec::new();
     for attempt in 0..max_attempts {
         if let Some(ref rb_line) = rebase_source_line {
-            let stop = stop_rebase_on_conflicts(&repo, rb_line, false)?;
+            let stop = stop_rebase_on_conflicts(&repo, rb_line, None)?;
             let rb = repo.rebase_with(rb_line, &merge_dest_line, stop)?;
             rebase_union = rb.union_merged.clone();
             if rb.has_conflicts {
@@ -1400,24 +1400,41 @@ fn emit_conflict_stop(ctx: &CliCtx, err: anyhow::Error) -> anyhow::Error {
     err
 }
 
-fn stop_rebase_on_conflicts(repo: &layr_core::Repo, line: &str, flag: bool) -> Result<bool> {
-    if flag {
-        return Ok(true);
+/// A result that did not stop: `stopped: false` next to `has_conflicts` and `conflicted_paths`.
+fn emit_unstopped_json<T: serde::Serialize>(ctx: &CliCtx, res: &T) -> Result<()> {
+    let mut v = serde_json::to_value(res)?;
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("stopped".into(), false.into());
+    }
+    ctx.emit_json(&v)
+}
+
+/// One greppable line for every operation that kept conflict markers.
+fn print_conflicts_kept(how: &str, paths: &[String], has_conflicts: bool) {
+    if has_conflicts {
+        let list = if paths.is_empty() { "(unknown paths)".to_string() } else { paths.join(", ") };
+        println!("conflicts {how} in: {list}");
+    }
+}
+
+fn stop_rebase_on_conflicts(repo: &layr_core::Repo, line: &str, flag: Option<bool>) -> Result<bool> {
+    if let Some(stop) = flag {
+        return Ok(stop);
     }
     let path = repo.get_line(line)?.map(|l| PathBuf::from(l.path));
     Ok(repo.load_effective_config(path.as_deref())?.rebase.stop_on_conflicts.unwrap_or(false))
 }
 
-pub fn cmd_rebase(ctx: &CliCtx, onto: String, stop_on_conflicts: bool) -> Result<()> {
+pub fn cmd_rebase(ctx: &CliCtx, onto: String, stop_on_conflicts: Option<bool>) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
     let stop = stop_rebase_on_conflicts(&repo, &line, stop_on_conflicts)?;
     let res = repo.rebase_with(&line, &onto, stop).map_err(|e| emit_conflict_stop(ctx, e))?;
     if ctx.json {
-        ctx.emit_json(&res)?;
-        return Ok(());
+        return emit_unstopped_json(ctx, &res);
     }
     print_union_merged(&res.union_merged);
+    print_conflicts_kept("committed", &res.conflicted_paths, res.has_conflicts);
     if res.has_conflicts {
         println!(
             "Rebased onto {onto} -> {} with conflicts in: {}",
@@ -1441,15 +1458,16 @@ pub fn cmd_stash_push(ctx: &CliCtx, message: Option<String>) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_stash_pop(ctx: &CliCtx, stash_ref: Option<String>, stop_on_conflicts: bool) -> Result<()> {
+pub fn cmd_stash_pop(ctx: &CliCtx, stash_ref: Option<String>, stop_on_conflicts: Option<bool>) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
     let stop = stop_rebase_on_conflicts(&repo, &line, stop_on_conflicts)?;
     let res = repo.stash_pop_with(&line, stash_ref.as_deref(), stop).map_err(|e| emit_conflict_stop(ctx, e))?;
     if ctx.json {
-        return ctx.emit_json(&res);
+        return emit_unstopped_json(ctx, &res);
     }
     print_union_merged(&res.union_merged);
+    print_conflicts_kept("written", &res.conflicted_paths, res.has_conflicts);
     if res.has_conflicts {
         println!(
             "Restored stash into working tree with conflicts ({} file(s)); stash kept",
@@ -1477,15 +1495,16 @@ pub fn cmd_stash_list(ctx: &CliCtx) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_cherry_pick(ctx: &CliCtx, rev: String, stop_on_conflicts: bool) -> Result<()> {
+pub fn cmd_cherry_pick(ctx: &CliCtx, rev: String, stop_on_conflicts: Option<bool>) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
     let stop = stop_rebase_on_conflicts(&repo, &line, stop_on_conflicts)?;
     let res = repo.cherry_pick_with(&line, &rev, stop).map_err(|e| emit_conflict_stop(ctx, e))?;
     if ctx.json {
-        return ctx.emit_json(&res);
+        return emit_unstopped_json(ctx, &res);
     }
     print_union_merged(&res.union_merged);
+    print_conflicts_kept("committed", &res.conflicted_paths, res.has_conflicts);
     println!(
         "Cherry-picked {rev} -> {} (conflicts={})",
         short_oid(&res.commit_oid),
@@ -1494,15 +1513,16 @@ pub fn cmd_cherry_pick(ctx: &CliCtx, rev: String, stop_on_conflicts: bool) -> Re
     Ok(())
 }
 
-pub fn cmd_revert(ctx: &CliCtx, rev: String, stop_on_conflicts: bool) -> Result<()> {
+pub fn cmd_revert(ctx: &CliCtx, rev: String, stop_on_conflicts: Option<bool>) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
     let stop = stop_rebase_on_conflicts(&repo, &line, stop_on_conflicts)?;
     let res = repo.revert_with(&line, &rev, stop).map_err(|e| emit_conflict_stop(ctx, e))?;
     if ctx.json {
-        return ctx.emit_json(&res);
+        return emit_unstopped_json(ctx, &res);
     }
     print_union_merged(&res.union_merged);
+    print_conflicts_kept("committed", &res.conflicted_paths, res.has_conflicts);
     println!(
         "Reverted {rev} -> {} (conflicts={})",
         short_oid(&res.commit_oid),

@@ -2587,6 +2587,74 @@ fn rebase_stops_on_new_conflicts_only_when_asked() {
 }
 
 #[test]
+fn no_stop_on_conflicts_overrides_the_project_setting() {
+    let home = tmp_dir("no-stop");
+    assert_ok(&run_layr(&home, None, &["init", "app"]), "init");
+    let main_dir = home.join("projects/app/lines/main");
+    fs::write(main_dir.join("a.txt"), "base\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "init"]), "init snap");
+    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "new", "feat", "--from", "main"]), "line new");
+    let feat_dir = home.join("projects/app/lines/feat");
+    fs::write(feat_dir.join("a.txt"), "feat\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&feat_dir), &["snap", "-m", "feat: edit a"]), "feat snap");
+    fs::write(main_dir.join("a.txt"), "main\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "main: edit a"]), "main snap");
+    fs::write(home.join("projects/app/layr.toml"), "[rebase]\nstop_on_conflicts = true\n").unwrap();
+    let main_head = assert_ok(&run_layr(&home, Some(&main_dir), &["rev-parse", "@"]), "main head").trim().to_string();
+    let head = || assert_ok(&run_layr(&home, Some(&feat_dir), &["rev-parse", "@"]), "feat head");
+
+    // Both flags together are refused before anything runs.
+    let before = head();
+    let out = run_layr(&home, Some(&feat_dir), &["git", "cherry-pick", &main_head, "--stop-on-conflicts", "--no-stop-on-conflicts"]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("cannot be used with"), "{out:?}");
+    assert_eq!(head(), before);
+
+    // The opt-out commits the markers and names the paths on a line of their own.
+    let out = assert_ok(&run_layr(&home, Some(&feat_dir), &["git", "cherry-pick", &main_head, "--no-stop-on-conflicts"]), "pick");
+    assert!(out.lines().any(|l| l == "conflicts committed in: a.txt"), "{out}");
+    assert_ne!(head(), before);
+    assert!(fs::read_to_string(feat_dir.join("a.txt")).unwrap().contains("<<<<<<<"));
+
+    // JSON: stopped is false, has_conflicts and conflicted_paths are set.
+    assert_ok(&run_layr(&home, Some(&feat_dir), &["git", "revert", "@"]), "undo pick");
+    let json = assert_ok(&run_layr(&home, Some(&feat_dir), &["--json", "git", "revert", &main_head, "--no-stop-on-conflicts"]), "revert json");
+    let v: serde_json::Value = serde_json::from_str(json.trim()).unwrap();
+    assert_eq!((v["stopped"].as_bool(), v["has_conflicts"].as_bool()), (Some(false), Some(true)), "{v}");
+    assert_eq!(v["conflicted_paths"], serde_json::json!(["a.txt"]), "{v}");
+
+    // Rebase and stash pop accept it too.
+    let rebase_line = |name: &str| {
+        assert_ok(&run_layr(&home, Some(&main_dir), &["line", "new", name, "--from", "main~1"]), "line new");
+        let dir = home.join("projects/app/lines").join(name);
+        fs::write(dir.join("a.txt"), format!("{name}\n")).unwrap();
+        assert_ok(&run_layr(&home, Some(&dir), &["snap", "-m", name]), "snap");
+        dir
+    };
+    let r = rebase_line("reb");
+    let out = assert_ok(&run_layr(&home, Some(&r), &["git", "rebase", "main", "--no-stop-on-conflicts"]), "rebase");
+    assert!(out.lines().any(|l| l == "conflicts committed in: a.txt"), "{out}");
+    let p = rebase_line("pop");
+    fs::write(p.join("a.txt"), "wip\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&p), &["git", "stash", "push", "-m", "wip"]), "stash push");
+    fs::write(p.join("a.txt"), "pop2\n").unwrap();
+    assert_ok(&run_layr(&home, Some(&p), &["snap", "-m", "pop2"]), "snap");
+    let out = assert_ok(&run_layr(&home, Some(&p), &["git", "stash", "pop", "--no-stop-on-conflicts"]), "stash pop");
+    assert!(out.lines().any(|l| l == "conflicts written in: a.txt"), "{out}");
+
+    // Without a flag the setting still stops, and land never lands conflicts.
+    let l = rebase_line("landing");
+    let main_before = assert_ok(&run_layr(&home, Some(&main_dir), &["rev-parse", "@"]), "main head");
+    let out = run_layr(&home, Some(&l), &["land", "--rebase"]);
+    assert!(!out.status.success(), "land must refuse");
+    fs::remove_file(home.join("projects/app/layr.toml")).unwrap();
+    let out = run_layr(&home, Some(&l), &["land", "--rebase"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(!out.status.success() && stderr.contains("resolve in 'landing' before landing"), "{stderr}");
+    assert_eq!(assert_ok(&run_layr(&home, Some(&main_dir), &["rev-parse", "@"]), "main head"), main_before);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
 fn union_merge_attribute_resolves_appends_and_reports_them() {
     let home = tmp_dir("union");
     assert_ok(&run_layr(&home, None, &["init", "app"]), "init");
