@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.13.4](https://github.com/ifdotpy/layr/compare/v2.13.3...v2.13.4) (2026-12-15)
+
+
+### Bug Fixes
+
+* Keep warm caches across symlinks and harden FUSE3 close ([#509](https://github.com/ifdotpy/layr/issues/509)) ([bce2dc7](https://github.com/ifdotpy/layr/commit/bce2dc70abf68243979625f71da85e0963a373d0))
+
 ## [2.13.3](https://github.com/ifdotpy/layr/compare/v2.13.2...v2.13.3) (2026-12-15)
 
 
