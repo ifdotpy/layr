@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.11.2](https://github.com/ifdotpy/layr/compare/v2.11.1...v2.11.2) (2026-12-15)
+
+
+### Bug Fixes
+
+* **cache:** Cache Blink compiles with -Xclang -sys-header-deps in layr-cc ([#490](https://github.com/ifdotpy/layr/issues/490)) ([c9e9b79](https://github.com/ifdotpy/layr/commit/c9e9b79e789a89edd3bb0e2f79fa0db551d921a3))
+
 ## [2.11.1](https://github.com/ifdotpy/layr/compare/v2.11.0...v2.11.1) (2026-12-14)
 
 
