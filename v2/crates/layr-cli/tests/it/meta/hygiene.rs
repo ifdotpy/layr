@@ -20,14 +20,9 @@ use syn::{
     ItemStatic, ItemTrait, TraitItemFn,
 };
 
-const CLOSED_PILLARS: &[&str] = &["caches", "fs", "network", "surface", "vcs", "workflows"];
-const MAX_SCENARIO_DIR_DEPTH: usize = 3;
+use super::{PILLARS as CLOSED_PILLARS, manifest_dir};
 
-fn manifest_dir() -> PathBuf {
-    std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
-}
+const MAX_SCENARIO_DIR_DEPTH: usize = 3;
 
 fn scenarios_root() -> PathBuf {
     manifest_dir().join("tests/it/scenarios")
@@ -98,12 +93,12 @@ fn check_dir_depth_and_orphans(dir: &Path, depth: usize, errors: &mut Vec<String
         let entry = entry.unwrap();
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if (depth == 0 && name == "_template") || name == "mod.rs" || name == "README.md" {
-            continue;
-        }
         let meta = fs::symlink_metadata(&path).unwrap();
         if meta.file_type().is_symlink() {
             errors.push(format!("unexpected symlink under scenarios/: {}", path.display()));
+            continue;
+        }
+        if (depth == 0 && name == "_template") || name == "mod.rs" || name == "README.md" {
             continue;
         }
         if meta.is_dir() {
@@ -357,62 +352,29 @@ impl CostCallCollector {
     }
 }
 
+macro_rules! skip_test_visit {
+    ($($method:ident => $ty:ty),+ $(,)?) => {
+        $(
+            fn $method(&mut self, node: &'ast $ty) {
+                if !has_test_attr(&node.attrs) {
+                    visit::$method(self, node);
+                }
+            }
+        )+
+    };
+}
+
 impl<'ast> Visit<'ast> for CostCallCollector {
-    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
-        if has_test_attr(&node.attrs) {
-            return;
-        }
-        visit::visit_item_mod(self, node);
-    }
-
-    fn visit_item_fn(&mut self, node: &'ast ItemFn) {
-        if has_test_attr(&node.attrs) {
-            return;
-        }
-        visit::visit_item_fn(self, node);
-    }
-
-    fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
-        if has_test_attr(&node.attrs) {
-            return;
-        }
-        visit::visit_item_impl(self, node);
-    }
-
-    fn visit_impl_item_fn(&mut self, node: &'ast ImplItemFn) {
-        if has_test_attr(&node.attrs) {
-            return;
-        }
-        visit::visit_impl_item_fn(self, node);
-    }
-
-    fn visit_item_trait(&mut self, node: &'ast ItemTrait) {
-        if has_test_attr(&node.attrs) {
-            return;
-        }
-        visit::visit_item_trait(self, node);
-    }
-
-    fn visit_trait_item_fn(&mut self, node: &'ast TraitItemFn) {
-        if has_test_attr(&node.attrs) {
-            return;
-        }
-        visit::visit_trait_item_fn(self, node);
-    }
-
-    fn visit_item_const(&mut self, node: &'ast ItemConst) {
-        if has_test_attr(&node.attrs) {
-            return;
-        }
-        visit::visit_item_const(self, node);
-    }
-
-    fn visit_item_static(&mut self, node: &'ast ItemStatic) {
-        if has_test_attr(&node.attrs) {
-            return;
-        }
-        visit::visit_item_static(self, node);
-    }
+    skip_test_visit!(
+        visit_item_mod => ItemMod,
+        visit_item_fn => ItemFn,
+        visit_item_impl => ItemImpl,
+        visit_impl_item_fn => ImplItemFn,
+        visit_item_trait => ItemTrait,
+        visit_trait_item_fn => TraitItemFn,
+        visit_item_const => ItemConst,
+        visit_item_static => ItemStatic,
+    );
 
     fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
         let is_test = match node {

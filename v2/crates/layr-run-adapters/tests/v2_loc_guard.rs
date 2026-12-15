@@ -523,6 +523,40 @@ impl<'a> AstAuditor<'a> {
     }
 }
 
+macro_rules! visit_subitem_with_macro {
+    ($method:ident, $ty:ident, $($arm:ident),+ $(,)?) => {
+        fn $method(&mut self, item: &'ast $ty) {
+            let attrs: &[Attribute] = match item {
+                $($ty::$arm(i) => &i.attrs,)+
+                _ => &[],
+            };
+            if has_test_attr(attrs) {
+                self.exclude_span(attrs, item.span());
+                return;
+            }
+            if let $ty::Macro(m) = item {
+                self.scan_macro_tokens(&m.mac.path, m.mac.tokens.clone());
+                return;
+            }
+            visit::$method(self, item);
+        }
+    };
+}
+
+macro_rules! visit_attr_node {
+    ($($method:ident => $ty:ty),+ $(,)?) => {
+        $(
+            fn $method(&mut self, node: &'ast $ty) {
+                if has_test_attr(&node.attrs) {
+                    self.exclude_span(&node.attrs, node.span());
+                    return;
+                }
+                visit::$method(self, node);
+            }
+        )+
+    };
+}
+
 impl<'ast> Visit<'ast> for AstAuditor<'_> {
     fn visit_attribute(&mut self, _attr: &'ast Attribute) {
         // Never scan doc comments (`#[doc = "..."]`) or attributes for SQL/ident duplication.
@@ -612,78 +646,15 @@ impl<'ast> Visit<'ast> for AstAuditor<'_> {
         visit::visit_item(self, item);
     }
 
-    fn visit_impl_item(&mut self, item: &'ast ImplItem) {
-        let attrs: &[Attribute] = match item {
-            ImplItem::Const(i) => &i.attrs,
-            ImplItem::Fn(i) => &i.attrs,
-            ImplItem::Type(i) => &i.attrs,
-            ImplItem::Macro(i) => &i.attrs,
-            _ => &[],
-        };
-        if has_test_attr(attrs) {
-            self.exclude_span(attrs, item.span());
-            return;
-        }
-        if let ImplItem::Macro(im) = item {
-            self.scan_macro_tokens(&im.mac.path, im.mac.tokens.clone());
-            return;
-        }
-        visit::visit_impl_item(self, item);
-    }
-
-    fn visit_trait_item(&mut self, item: &'ast TraitItem) {
-        let attrs: &[Attribute] = match item {
-            TraitItem::Const(i) => &i.attrs,
-            TraitItem::Fn(i) => &i.attrs,
-            TraitItem::Type(i) => &i.attrs,
-            TraitItem::Macro(i) => &i.attrs,
-            _ => &[],
-        };
-        if has_test_attr(attrs) {
-            self.exclude_span(attrs, item.span());
-            return;
-        }
-        if let TraitItem::Macro(tm) = item {
-            self.scan_macro_tokens(&tm.mac.path, tm.mac.tokens.clone());
-            return;
-        }
-        visit::visit_trait_item(self, item);
-    }
-
-    fn visit_foreign_item(&mut self, item: &'ast ForeignItem) {
-        let attrs: &[Attribute] = match item {
-            ForeignItem::Fn(i) => &i.attrs,
-            ForeignItem::Static(i) => &i.attrs,
-            ForeignItem::Type(i) => &i.attrs,
-            ForeignItem::Macro(i) => &i.attrs,
-            _ => &[],
-        };
-        if has_test_attr(attrs) {
-            self.exclude_span(attrs, item.span());
-            return;
-        }
-        if let ForeignItem::Macro(fm) = item {
-            self.scan_macro_tokens(&fm.mac.path, fm.mac.tokens.clone());
-            return;
-        }
-        visit::visit_foreign_item(self, item);
-    }
-
-    fn visit_field(&mut self, field: &'ast Field) {
-        if has_test_attr(&field.attrs) {
-            self.exclude_span(&field.attrs, field.span());
-            return;
-        }
-        visit::visit_field(self, field);
-    }
-
-    fn visit_variant(&mut self, variant: &'ast Variant) {
-        if has_test_attr(&variant.attrs) {
-            self.exclude_span(&variant.attrs, variant.span());
-            return;
-        }
-        visit::visit_variant(self, variant);
-    }
+    visit_subitem_with_macro!(visit_impl_item, ImplItem, Const, Fn, Type, Macro);
+    visit_subitem_with_macro!(visit_trait_item, TraitItem, Const, Fn, Type, Macro);
+    visit_subitem_with_macro!(visit_foreign_item, ForeignItem, Fn, Static, Type, Macro);
+    visit_attr_node!(
+        visit_field => Field,
+        visit_variant => Variant,
+        visit_arm => syn::Arm,
+        visit_field_value => FieldValue,
+    );
 
     fn visit_fn_arg(&mut self, arg: &'ast FnArg) {
         let attrs: &[Attribute] = match arg {
@@ -695,22 +666,6 @@ impl<'ast> Visit<'ast> for AstAuditor<'_> {
             return;
         }
         visit::visit_fn_arg(self, arg);
-    }
-
-    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-        if has_test_attr(&arm.attrs) {
-            self.exclude_span(&arm.attrs, arm.span());
-            return;
-        }
-        visit::visit_arm(self, arm);
-    }
-
-    fn visit_field_value(&mut self, fv: &'ast FieldValue) {
-        if has_test_attr(&fv.attrs) {
-            self.exclude_span(&fv.attrs, fv.span());
-            return;
-        }
-        visit::visit_field_value(self, fv);
     }
 
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {

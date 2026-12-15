@@ -1,6 +1,6 @@
 use std::fs;
 use std::process::Command;
-use crate::support::{assert_ok, run_layr, tmp_dir};
+use crate::support::{layr_ok, run_layr, tmp_dir};
 
 #[test]
 fn e2e_git_backed_access_layers_cli_roundtrip_and_partial_clone() {
@@ -20,23 +20,14 @@ fn e2e_git_backed_access_layers_cli_roundtrip_and_partial_clone() {
     }
 
     // 1. Owner initializes project and declares project-local remote + 2 Git-backed access layers
-    assert_ok(&run_layr(&home_owner, None, &["init", "suite"]), "init suite");
+    layr_ok(&home_owner, None, &["init", "suite"]);
     let owner_main = home_owner.join("projects/suite/lines/main");
 
-    assert_ok(
-        &run_layr(
-            &home_owner,
-            Some(&owner_main),
-            &["remote", "add", "--local", "origin", bare_main.to_str().unwrap()],
-        ),
-        "remote add --local origin",
-    );
-    let rlist = assert_ok(&run_layr(&home_owner, Some(&owner_main), &["remote", "list"]), "remote list");
+    layr_ok(&home_owner, Some(&owner_main), &["remote", "add", "--local", "origin", bare_main.to_str().unwrap()]);
+    let rlist = layr_ok(&home_owner, Some(&owner_main), &["remote", "list"]);
     assert!(rlist.contains("[project]"), "expected project-scoped remote: {rlist}");
 
-    assert_ok(
-        &run_layr(
-            &home_owner,
+    layr_ok(&home_owner,
             Some(&owner_main),
             &[
                 "layer",
@@ -46,13 +37,8 @@ fn e2e_git_backed_access_layers_cli_roundtrip_and_partial_clone() {
                 "internal/**",
                 "--remote",
                 bare_internal.to_str().unwrap(),
-            ],
-        ),
-        "layer create internal",
-    );
-    assert_ok(
-        &run_layr(
-            &home_owner,
+            ],);
+    layr_ok(&home_owner,
             Some(&owner_main),
             &[
                 "layer",
@@ -62,12 +48,9 @@ fn e2e_git_backed_access_layers_cli_roundtrip_and_partial_clone() {
                 "clients/acme/**",
                 "--remote",
                 bare_acme.to_str().unwrap(),
-            ],
-        ),
-        "layer create client-acme",
-    );
+            ],);
 
-    let llist = assert_ok(&run_layr(&home_owner, Some(&owner_main), &["layer", "list"]), "layer list");
+    let llist = layr_ok(&home_owner, Some(&owner_main), &["layer", "list"]);
     assert!(llist.contains("internal") && llist.contains("git"), "expected git layer in list: {llist}");
     assert!(llist.contains("client-acme"), "expected client-acme layer in list: {llist}");
 
@@ -82,36 +65,16 @@ fn e2e_git_backed_access_layers_cli_roundtrip_and_partial_clone() {
     let mixed = run_layr(&home_owner, Some(&owner_main), &["commit", "-m", "oops mixed"]);
     assert!(!mixed.status.success(), "mixed commit across distinct access layers must be refused");
 
-    assert_ok(
-        &run_layr(&home_owner, Some(&owner_main), &["commit", "--layer", "main", "-m", "init core"]),
-        "commit main",
-    );
-    assert_ok(
-        &run_layr(
-            &home_owner,
-            Some(&owner_main),
-            &["commit", "--layer", "internal", "-m", "init internal"],
-        ),
-        "commit internal",
-    );
-    assert_ok(
-        &run_layr(
-            &home_owner,
-            Some(&owner_main),
-            &["commit", "--layer", "client-acme", "-m", "init acme"],
-        ),
-        "commit acme",
-    );
+    layr_ok(&home_owner, Some(&owner_main), &["commit", "--layer", "main", "-m", "init core"]);
+    layr_ok(&home_owner, Some(&owner_main), &["commit", "--layer", "internal", "-m", "init internal"]);
+    layr_ok(&home_owner, Some(&owner_main), &["commit", "--layer", "client-acme", "-m", "init acme"]);
 
     // 3. Single `layr push` pushes `main` to origin AND each git-backed upper layer to its own repo!
-    let push_out = assert_ok(&run_layr(&home_owner, Some(&owner_main), &["push"]), "push all layers");
+    let push_out = layr_ok(&home_owner, Some(&owner_main), &["push"]);
     assert!(push_out.contains("git layers pushed"), "expected git layers pushed summary: {push_out}");
 
     // 4. Full-access developer clones `bare_main` -> automatically mounts main + internal + client-acme!
-    let clone_full = assert_ok(
-        &run_layr(&home_full, None, &["clone", bare_main.to_str().unwrap(), "suite"]),
-        "full clone",
-    );
+    let clone_full = layr_ok(&home_full, None, &["clone", bare_main.to_str().unwrap(), "suite"]);
     assert!(clone_full.contains("git layers mounted"), "expected mounted git layers: {clone_full}");
     let full_main = home_full.join("projects/suite/lines/main");
     assert_eq!(fs::read_to_string(full_main.join("README.md")).unwrap(), "# Suite Core\n");
@@ -127,10 +90,7 @@ fn e2e_git_backed_access_layers_cli_roundtrip_and_partial_clone() {
     // 5. Partial-access client/agent clones when `bare_internal` is unreachable/unauthorized ->
     //    MUST succeed gracefully and materialize ONLY main + client-acme!
     fs::remove_dir_all(&bare_internal).unwrap();
-    let clone_partial = assert_ok(
-        &run_layr(&home_partial, None, &["clone", bare_main.to_str().unwrap(), "suite"]),
-        "partial clone",
-    );
+    let clone_partial = layr_ok(&home_partial, None, &["clone", bare_main.to_str().unwrap(), "suite"]);
     assert!(
         clone_partial.contains("skipped unauthorized git layer 'internal'"),
         "expected skipped unauthorized notice: {clone_partial}"

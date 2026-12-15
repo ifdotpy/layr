@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use serde::de::DeserializeOwned;
+
 pub use layr_testkit::{Backend, Sandbox, Template};
 
 pub fn layr_bin() -> PathBuf {
@@ -53,4 +55,80 @@ pub fn assert_ok(out: &Output, label: &str) -> String {
         out.status.code()
     );
     stdout
+}
+
+/// Run `layr` and assert exit 0, returning stdout (auto-labeled with argv, cwd, and caller location).
+#[track_caller]
+#[allow(dead_code)]
+pub fn layr_ok(home: &Path, cwd: Option<&Path>, args: &[&str]) -> String {
+    let loc = std::panic::Location::caller();
+    let out = run_layr(home, cwd, args);
+    let label = format!("layr {} (cwd={:?} at {}:{})", args.join(" "), cwd, loc.file(), loc.line());
+    assert_ok(&out, &label)
+}
+
+/// Run `layr`, assert exit 0, and deserialize JSON stdout into `T`.
+#[track_caller]
+#[allow(dead_code)]
+pub fn layr_json<T: DeserializeOwned>(home: &Path, cwd: Option<&Path>, args: &[&str]) -> T {
+    let loc = std::panic::Location::caller();
+    let stdout = layr_ok(home, cwd, args);
+    serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!(
+            "parse JSON from `layr {}` (cwd={:?} at {}:{}): {e}\nstdout:\n{stdout}",
+            args.join(" "),
+            cwd,
+            loc.file(),
+            loc.line()
+        )
+    })
+}
+
+/// Run `layr` and assert non-zero exit, returning the raw `Output`.
+#[track_caller]
+#[allow(dead_code)]
+pub fn layr_err(home: &Path, cwd: Option<&Path>, args: &[&str]) -> Output {
+    let loc = std::panic::Location::caller();
+    let out = run_layr(home, cwd, args);
+    assert!(
+        !out.status.success(),
+        "layr {} unexpectedly succeeded (cwd={:?} at {}:{})\nstdout:\n{}\nstderr:\n{}",
+        args.join(" "),
+        cwd,
+        loc.file(),
+        loc.line(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    out
+}
+
+/// Isolated `Sandbox` paired with an initialized `layr` project and convenient line helpers.
+#[allow(dead_code)]
+pub struct RepoFixture {
+    pub sb: Sandbox,
+    pub project: String,
+    pub main: PathBuf,
+}
+
+#[allow(dead_code)]
+impl RepoFixture {
+    pub fn init(label: &str, project: &str) -> Self {
+        let sb = sandbox(label);
+        sb.layr(layr_bin(), None, ["init", project]).ok().unwrap();
+        let main = sb.home().join("projects").join(project).join("lines/main");
+        Self { sb, project: project.to_string(), main }
+    }
+
+    pub fn line(&self, name: &str) -> PathBuf {
+        self.sb.home().join("projects").join(&self.project).join("lines").join(name)
+    }
+
+    pub fn layr<I, S>(&self, cwd: &Path, args: I) -> layr_testkit::Cmd
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        self.sb.layr(layr_bin(), Some(cwd), args)
+    }
 }

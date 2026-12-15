@@ -24,7 +24,7 @@ impl Host {
     }
 
     fn cli(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_layr"));
+        let mut cmd = Command::new(crate::support::layr_bin());
         cmd.current_dir(&self.home)
             .env("LAYR_HOME", &self.home)
             .env("LAYR_ROOT", self.home.join("root"))

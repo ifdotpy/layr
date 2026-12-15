@@ -13,7 +13,7 @@ fn recover_retained_work_by_id() -> anyhow::Result<()> {
     let repo = Repo::init(&home, "demo")?;
     let root = repo.project_dir.join("lines/main");
     let cli = |args: &[&str]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_layr"));
+        let mut c = Command::new(crate::support::layr_bin());
         c.current_dir(&root).arg("--home").arg(&home).arg("--json").args(args);
         c
     };
@@ -120,7 +120,7 @@ fn a_sibling_config_cannot_hide_work_files() -> anyhow::Result<()> {
     repo.commit("main", CommitOptions { message: "base".into(), ..Default::default() })?;
     let topic = repo.line_new("topic", Some("main"), None)?;
     let cli = |args: &[&str]| -> anyhow::Result<_> {
-        let out = Command::new(env!("CARGO_BIN_EXE_layr")).current_dir(&topic.path)
+        let out = Command::new(crate::support::layr_bin()).current_dir(&topic.path)
             .arg("--home").arg(&home).args(args).output()?;
         assert!(out.status.success(), "{args:?} {out:?}");
         Ok(out.stdout)

@@ -39,27 +39,28 @@ impl Caps {
 }
 
 impl Backend {
+    pub const ALL: &[(Self, &'static str)] = &[
+        (Self::Plain, "plain"),
+        (Self::Btrfs, "btrfs"),
+        (Self::OverlayFs, "overlayfs"),
+        (Self::Fuse, "fuse"),
+        (Self::Apfs, "apfs"),
+        (Self::FsKit, "fskit"),
+    ];
+
     pub const fn name(self) -> &'static str {
-        match self {
-            Self::Plain => "plain",
-            Self::Btrfs => "btrfs",
-            Self::OverlayFs => "overlayfs",
-            Self::Fuse => "fuse",
-            Self::Apfs => "apfs",
-            Self::FsKit => "fskit",
+        let mut i = 0;
+        while i < Self::ALL.len() {
+            if Self::ALL[i].0 as u8 == self as u8 {
+                return Self::ALL[i].1;
+            }
+            i += 1;
         }
+        "plain"
     }
 
     pub fn from_name(s: &str) -> Option<Self> {
-        match s {
-            "plain" => Some(Self::Plain),
-            "btrfs" => Some(Self::Btrfs),
-            "overlayfs" => Some(Self::OverlayFs),
-            "fuse" => Some(Self::Fuse),
-            "apfs" => Some(Self::Apfs),
-            "fskit" => Some(Self::FsKit),
-            _ => None,
-        }
+        Self::ALL.iter().find(|&&(_, n)| n == s).map(|&(b, _)| b)
     }
 
     pub const fn caps(self) -> Caps {

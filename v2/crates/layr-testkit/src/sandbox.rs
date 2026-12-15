@@ -130,33 +130,14 @@ impl Sandbox {
         cmd.env("LC_ALL", "C");
     }
 
-    /// Build a command targeting the `layr` binary with isolated `HOME`, `LAYR_HOME`,
-    /// `LAYR_ROOT`, `PATH`, and scrubbed `LAYR_*`/`GIT_*`/`AWS_*` env vars.
-    pub fn layr<I, S>(&self, bin: impl AsRef<Path>, cwd: Option<&Path>, args: I) -> Cmd
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        let mut cmd = Command::new(bin.as_ref());
-        self.apply_isolated_env(&mut cmd);
-        if let Some(dir) = cwd {
-            cmd.current_dir(dir);
-        }
-        let prefix_args = vec![OsString::from("--home"), self.home.clone().into_os_string()];
-        let user_args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_os_string()).collect();
-        Cmd {
-            cmd,
-            prefix_args,
-            user_args,
-            is_layr: true,
-            stdin_bytes: None,
-            label: String::new(),
-            cost_file_dir: Some(self.root.clone()),
-        }
-    }
-
-    /// Build an arbitrary command inheriting this sandbox's isolated environment.
-    pub fn cmd<I, S>(&self, program: impl AsRef<OsStr>, cwd: Option<&Path>, args: I) -> Cmd
+    fn build_cmd<I, S>(
+        &self,
+        program: impl AsRef<OsStr>,
+        cwd: Option<&Path>,
+        prefix_args: Vec<OsString>,
+        args: I,
+        cost_file_dir: Option<PathBuf>,
+    ) -> Cmd
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
@@ -166,16 +147,35 @@ impl Sandbox {
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
-        let user_args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_os_string()).collect();
+        let user_args = args.into_iter().map(|a| a.as_ref().to_os_string()).collect();
         Cmd {
             cmd,
-            prefix_args: Vec::new(),
+            prefix_args,
             user_args,
-            is_layr: false,
             stdin_bytes: None,
             label: String::new(),
-            cost_file_dir: None,
+            cost_file_dir,
         }
+    }
+
+    /// Build a command targeting the `layr` binary with isolated `HOME`, `LAYR_HOME`,
+    /// `LAYR_ROOT`, `PATH`, and scrubbed `LAYR_*`/`GIT_*`/`AWS_*` env vars.
+    pub fn layr<I, S>(&self, bin: impl AsRef<Path>, cwd: Option<&Path>, args: I) -> Cmd
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let prefix = vec![OsString::from("--home"), self.home.clone().into_os_string()];
+        self.build_cmd(bin.as_ref().as_os_str(), cwd, prefix, args, Some(self.root.clone()))
+    }
+
+    /// Build an arbitrary command inheriting this sandbox's isolated environment.
+    pub fn cmd<I, S>(&self, program: impl AsRef<OsStr>, cwd: Option<&Path>, args: I) -> Cmd
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.build_cmd(program, cwd, Vec::new(), args, None)
     }
 }
 
@@ -208,7 +208,6 @@ pub struct Cmd {
     cmd: Command,
     prefix_args: Vec<OsString>,
     user_args: Vec<OsString>,
-    is_layr: bool,
     stdin_bytes: Option<Vec<u8>>,
     label: String,
     cost_file_dir: Option<PathBuf>,
@@ -283,17 +282,7 @@ impl Cmd {
     }
 
     pub fn ok(self) -> Result<Outcome> {
-        let out = self.run()?;
-        if !out.success {
-            bail!(
-                "{} failed (exit={:?})\nstdout:\n{}\nstderr:\n{}",
-                if out.label.is_empty() { "command" } else { &out.label },
-                out.status_code,
-                out.stdout,
-                out.stderr
-            );
-        }
-        Ok(out)
+        self.run()?.ensure_success()
     }
 
     pub fn fails(self) -> Result<Outcome> {
@@ -313,13 +302,9 @@ impl Cmd {
     /// (so `--` and child commands never swallow it), returning `(Outcome, CostSnapshot)`
     /// regardless of exit code. Fails immediately if called on a non-`layr` `Sandbox::cmd()`.
     pub fn measure_any(mut self) -> Result<(Outcome, crate::CostSnapshot)> {
-        if !self.is_layr {
+        let Some(dir) = self.cost_file_dir.clone() else {
             bail!("Cmd::measure() can only be called on Sandbox::layr(), not arbitrary Sandbox::cmd()");
-        }
-        let dir = self
-            .cost_file_dir
-            .clone()
-            .unwrap_or_else(std::env::temp_dir);
+        };
         let cost_path = dir.join(format!(".cost-{}.json", uuid::Uuid::now_v7().simple()));
         self.prefix_args.push(OsString::from("--cost-out"));
         self.prefix_args.push(cost_path.clone().into_os_string());
@@ -328,24 +313,13 @@ impl Cmd {
             .with_context(|| format!("read cost snapshot {}", cost_path.display()))
             .and_then(|s| serde_json::from_str::<crate::CostSnapshot>(&s).map_err(Into::into));
         let _ = fs::remove_file(&cost_path);
-        let out = out_res?;
-        let snap = snap_res?;
-        Ok((out, snap))
+        Ok((out_res?, snap_res?))
     }
 
     /// Like `measure_any`, additionally asserting exit status 0.
     pub fn measure(self) -> Result<(Outcome, crate::CostSnapshot)> {
         let (out, snap) = self.measure_any()?;
-        if !out.success {
-            bail!(
-                "{} failed (exit={:?})\nstdout:\n{}\nstderr:\n{}",
-                if out.label.is_empty() { "command" } else { &out.label },
-                out.status_code,
-                out.stdout,
-                out.stderr
-            );
-        }
-        Ok((out, snap))
+        Ok((out.ensure_success()?, snap))
     }
 
     /// Run the command, assert exit 0, and verify **canonical DTO serialization**:
@@ -366,6 +340,19 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    pub fn ensure_success(self) -> Result<Self> {
+        if !self.success {
+            bail!(
+                "{} failed (exit={:?})\nstdout:\n{}\nstderr:\n{}",
+                if self.label.is_empty() { "command" } else { &self.label },
+                self.status_code,
+                self.stdout,
+                self.stderr
+            );
+        }
+        Ok(self)
+    }
+
     pub fn json_value(&self) -> Result<Value> {
         serde_json::from_str(&self.stdout).with_context(|| format!("parse JSON:\n{}", self.stdout))
     }

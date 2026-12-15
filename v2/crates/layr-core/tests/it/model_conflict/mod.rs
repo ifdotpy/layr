@@ -1,18 +1,11 @@
 //! Property-based algebraic & `git merge-file` differential oracle for `merge_3way` and `merge_3way_union`.
 
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
 
 use layr_core::{contains_conflict_markers, merge_3way, merge_3way_union};
 use proptest::prelude::*;
 
-struct CleanupDir(PathBuf);
-impl Drop for CleanupDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::{CleanupDir, isolated_git_cmd};
 
 const EDIT_VOCAB: &[&str] = &["edit_a", "edit_b", "edit_c", "edit_d"];
 
@@ -86,18 +79,6 @@ fn derived_merge_triple() -> impl Strategy<Value = (Vec<u8>, Vec<u8>, Vec<u8>)> 
             let theirs = apply_edits(&base_lines, &theirs_edits);
             (base, ours, theirs)
         })
-}
-
-fn isolated_git_cmd() -> Command {
-    let mut cmd = Command::new("git");
-    for (k, _) in std::env::vars_os() {
-        if k.to_str().is_some_and(|s| s.starts_with("GIT_")) {
-            cmd.env_remove(&k);
-        }
-    }
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null");
-    cmd
 }
 
 /// Runs `git merge-file -p` in an isolated temp dir with RAII cleanup.

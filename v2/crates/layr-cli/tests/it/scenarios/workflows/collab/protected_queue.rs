@@ -1,6 +1,6 @@
 use std::fs;
 use std::process::Command;
-use crate::support::{assert_ok, run_layr, tmp_dir};
+use crate::support::{layr_ok, run_layr, tmp_dir};
 
 #[test]
 fn e2e_expected_target_oid_for_protected_merge_queue_and_git_push() {
@@ -12,7 +12,7 @@ fn e2e_expected_target_oid_for_protected_merge_queue_and_git_push() {
         .unwrap()
         .success());
 
-    assert_ok(&run_layr(&home, None, &["init", "app"]), "init app");
+    layr_ok(&home, None, &["init", "app"]);
     let main_dir = home.join("projects/app/lines/main");
     fs::write(main_dir.join("base.txt"), "v1\n").unwrap();
     fs::write(
@@ -20,38 +20,32 @@ fn e2e_expected_target_oid_for_protected_merge_queue_and_git_push() {
         "[checks.ok]\ncommand = \"true\"\n",
     )
     .unwrap();
-    assert_ok(&run_layr(&home, Some(&main_dir), &["commit", "-m", "base v1"]), "commit v1");
-    let base_b = assert_ok(&run_layr(&home, Some(&main_dir), &["rev-parse", "@"]), "rev-parse base")
+    layr_ok(&home, Some(&main_dir), &["commit", "-m", "base v1"]);
+    let base_b = layr_ok(&home, Some(&main_dir), &["rev-parse", "@"])
         .trim()
         .to_string();
 
     // Protect main with check `ok`
-    assert_ok(
-        &run_layr(&home, Some(&main_dir), &["protect", "refs/heads/main", "--require", "ok"]),
-        "protect main",
-    );
+    layr_ok(&home, Some(&main_dir), &["protect", "refs/heads/main", "--require", "ok"]);
 
     // Push base B to bare Git remote
-    assert_ok(
-        &run_layr(&home, Some(&main_dir), &["remote", "add", "origin", bare.to_str().unwrap(), "--local"]),
-        "remote add origin",
-    );
-    assert_ok(&run_layr(&home, Some(&main_dir), &["push", "origin"]), "initial push");
+    layr_ok(&home, Some(&main_dir), &["remote", "add", "origin", bare.to_str().unwrap(), "--local"]);
+    layr_ok(&home, Some(&main_dir), &["push", "origin"]);
 
     // Create two feature lines off base B
-    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "new", "feat1", "--from", &base_b]), "line feat1");
+    layr_ok(&home, Some(&main_dir), &["line", "new", "feat1", "--from", &base_b]);
     let feat1_dir = home.join("projects/app/lines/feat1");
     fs::write(feat1_dir.join("f1.txt"), "one\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&feat1_dir), &["commit", "-m", "feat1"]), "commit feat1");
-    let feat1_oid = assert_ok(&run_layr(&home, Some(&feat1_dir), &["rev-parse", "@"]), "rev-parse feat1")
+    layr_ok(&home, Some(&feat1_dir), &["commit", "-m", "feat1"]);
+    let feat1_oid = layr_ok(&home, Some(&feat1_dir), &["rev-parse", "@"])
         .trim()
         .to_string();
 
-    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "new", "feat2", "--from", &base_b]), "line feat2");
+    layr_ok(&home, Some(&main_dir), &["line", "new", "feat2", "--from", &base_b]);
     let feat2_dir = home.join("projects/app/lines/feat2");
     fs::write(feat2_dir.join("f2.txt"), "two\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&feat2_dir), &["commit", "-m", "feat2"]), "commit feat2");
-    let feat2_oid = assert_ok(&run_layr(&home, Some(&feat2_dir), &["rev-parse", "@"]), "rev-parse feat2")
+    layr_ok(&home, Some(&feat2_dir), &["commit", "-m", "feat2"]);
+    let feat2_oid = layr_ok(&home, Some(&feat2_dir), &["rev-parse", "@"])
         .trim()
         .to_string();
 
@@ -67,21 +61,18 @@ fn e2e_expected_target_oid_for_protected_merge_queue_and_git_push() {
         bad_err.contains(&feat2_oid) && bad_err.contains(&base_b),
         "expected both expected and actual OIDs in error, got: {bad_err}"
     );
-    let cur_main = assert_ok(&run_layr(&home, Some(&main_dir), &["rev-parse", "@"]), "main untouched")
+    let cur_main = layr_ok(&home, Some(&main_dir), &["rev-parse", "@"])
         .trim()
         .to_string();
     assert_eq!(cur_main, base_b, "main must remain untouched after --expect mismatch");
 
     // 2. Direct protected merge with MATCHING --expect succeeds and prints full candidate OID!
-    let ok_merge = assert_ok(
-        &run_layr(&home, Some(&main_dir), &["merge", &feat1_oid, "--expect", &base_b]),
-        "merge feat1 with matching --expect",
-    );
+    let ok_merge = layr_ok(&home, Some(&main_dir), &["merge", &feat1_oid, "--expect", &base_b]);
     assert!(
         ok_merge.contains(&feat1_oid),
         "expected full installed candidate OID {feat1_oid} in output, got: {ok_merge}"
     );
-    let main_after_m1 = assert_ok(&run_layr(&home, Some(&main_dir), &["rev-parse", "@"]), "main after m1")
+    let main_after_m1 = layr_ok(&home, Some(&main_dir), &["rev-parse", "@"])
         .trim()
         .to_string();
     assert_eq!(main_after_m1, feat1_oid);
@@ -96,10 +87,7 @@ fn e2e_expected_target_oid_for_protected_merge_queue_and_git_push() {
     assert_eq!(String::from_utf8_lossy(&bare_head_still_b.stdout).trim(), base_b);
 
     // 4. Git push with MATCHING --expect B advances bare remote to feat1_oid and verifies readback!
-    let ok_push = assert_ok(
-        &run_layr(&home, Some(&main_dir), &["push", "origin", "--expect", &base_b]),
-        "push with matching --expect",
-    );
+    let ok_push = layr_ok(&home, Some(&main_dir), &["push", "origin", "--expect", &base_b]);
     assert!(ok_push.contains(&feat1_oid), "expected installed OID in push output: {ok_push}");
     let bare_head_after = Command::new("git")
         .args(["--git-dir", bare.to_str().unwrap(), "rev-parse", "refs/heads/main"])
@@ -116,33 +104,21 @@ fn e2e_expected_target_oid_for_protected_merge_queue_and_git_push() {
     );
 
     // 6. Queued change with stale --expect B fails cleanly and leaves main at feat1_oid!
-    assert_ok(
-        &run_layr(
-            &home,
-            Some(&main_dir),
-            &["merge", &feat2_oid, "--queue", "--expect", &base_b, "--title", "stale queue"],
-        ),
-        "queue feat2 with stale expect",
-    );
-    let q_out = assert_ok(&run_layr(&home, Some(&main_dir), &["queue", "run"]), "queue run stale");
+    layr_ok(&home, Some(&main_dir), &["merge", &feat2_oid, "--queue", "--expect", &base_b, "--title", "stale queue"]);
+    let q_out = layr_ok(&home, Some(&main_dir), &["queue", "run"]);
     assert!(q_out.contains("BLOCKED"), "expected stale queued change to be BLOCKED, got: {q_out}");
     assert_eq!(
-        assert_ok(&run_layr(&home, Some(&main_dir), &["rev-parse", "@"]), "main after stale queue").trim(),
+        layr_ok(&home, Some(&main_dir), &["rev-parse", "@"]).trim(),
         feat1_oid
     );
 
     // 7. Queued change with matching --expect feat1_oid merges atomically!
-    assert_ok(
-        &run_layr(
-            &home,
+    layr_ok(&home,
             Some(&main_dir),
-            &["merge", &feat2_oid, "--queue", "--expect", &feat1_oid, "--title", "fresh queue"],
-        ),
-        "queue feat2 with matching expect",
-    );
-    let q_out2 = assert_ok(&run_layr(&home, Some(&main_dir), &["queue", "run"]), "queue run fresh");
+            &["merge", &feat2_oid, "--queue", "--expect", &feat1_oid, "--title", "fresh queue"],);
+    let q_out2 = layr_ok(&home, Some(&main_dir), &["queue", "run"]);
     assert!(q_out2.contains("MERGED"), "expected fresh queued change to be MERGED, got: {q_out2}");
-    let main_after_q = assert_ok(&run_layr(&home, Some(&main_dir), &["rev-parse", "@"]), "main after q")
+    let main_after_q = layr_ok(&home, Some(&main_dir), &["rev-parse", "@"])
         .trim()
         .to_string();
     assert_ne!(main_after_q, feat1_oid);
@@ -158,15 +134,12 @@ fn e2e_expected_target_oid_for_protected_merge_queue_and_git_push() {
         ),
     )
     .unwrap();
-    assert_ok(
-        &run_layr(&home, Some(&main_dir), &["protect", "refs/heads/main", "--require", "race"]),
-        "protect main with race check",
-    );
-    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "new", "feat3", "--from", &main_after_q]), "line feat3");
+    layr_ok(&home, Some(&main_dir), &["protect", "refs/heads/main", "--require", "race"]);
+    layr_ok(&home, Some(&main_dir), &["line", "new", "feat3", "--from", &main_after_q]);
     let feat3_dir = home.join("projects/app/lines/feat3");
     fs::write(feat3_dir.join("f3.txt"), "three\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&feat3_dir), &["commit", "-m", "feat3 race"]), "commit feat3");
-    let feat3_oid = assert_ok(&run_layr(&home, Some(&feat3_dir), &["rev-parse", "@"]), "rev-parse feat3")
+    layr_ok(&home, Some(&feat3_dir), &["commit", "-m", "feat3 race"]);
+    let feat3_oid = layr_ok(&home, Some(&feat3_dir), &["rev-parse", "@"])
         .trim()
         .to_string();
     let raced_merge = run_layr(
@@ -197,15 +170,12 @@ fn e2e_expected_target_oid_for_protected_merge_queue_and_git_push() {
         (&home_b1, "b1.txt", "builder1\n"),
         (&home_b2, "b2.txt", "builder2\n"),
     ] {
-        assert_ok(&run_layr(h, None, &["init", "app"]), "init racer");
+        layr_ok(h, None, &["init", "app"]);
         let m = h.join("projects/app/lines/main");
-        assert_ok(
-            &run_layr(h, Some(&m), &["remote", "add", "origin", bare.to_str().unwrap(), "--local"]),
-            "racer remote add",
-        );
-        assert_ok(&run_layr(h, Some(&m), &["pull", "origin"]), "racer pull");
+        layr_ok(h, Some(&m), &["remote", "add", "origin", bare.to_str().unwrap(), "--local"]);
+        layr_ok(h, Some(&m), &["pull", "origin"]);
         fs::write(m.join(fname), content).unwrap();
-        assert_ok(&run_layr(h, Some(&m), &["commit", "-m", fname]), "racer commit");
+        layr_ok(h, Some(&m), &["commit", "-m", fname]);
     }
     let m1 = home_b1.join("projects/app/lines/main");
     let m2 = home_b2.join("projects/app/lines/main");

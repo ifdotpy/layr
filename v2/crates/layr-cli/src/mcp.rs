@@ -944,52 +944,50 @@ mod tests {
         // Build an MCP context started at repo root (no explicit line), then pass `cwd`
         let ctx = CliCtx::resolve_at(Some(home.clone()), None, None, false, main_dir.clone()).unwrap();
 
+        let mcp_call = |id: u64, params: Value| -> Value {
+            let req = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params });
+            serde_json::from_str(&handle_mcp_line(&ctx, &req.to_string()).unwrap()).unwrap()
+        };
+        let mcp_ok_text = |id: u64, params: Value| -> String {
+            let resp = mcp_call(id, params);
+            assert_eq!(resp["result"]["isError"], false, "MCP call {id} failed: {resp}");
+            resp["result"]["content"][0]["text"].as_str().unwrap().to_string()
+        };
+
         // 1. layr_show at exact earlier rev c1
-        let show_req = json!({
-            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
-            "params": { "name": "layr_show", "arguments": { "rev": &c1_oid, "path": "lib.rs" } }
-        });
-        let show_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &show_req.to_string()).unwrap()).unwrap();
-        assert_eq!(show_resp["result"]["isError"], false);
-        let file_dto: layr_api::FileAtRev =
-            serde_json::from_str(show_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let file_dto: layr_api::FileAtRev = serde_json::from_str(&mcp_ok_text(
+            10,
+            json!({ "name": "layr_show", "arguments": { "rev": &c1_oid, "path": "lib.rs" } }),
+        ))
+        .unwrap();
         assert_eq!(file_dto.oid, c1_oid);
         assert_eq!(file_dto.content, "fn alpha() {}\nfn beta() {}\n");
 
         // 2. layr_why at c2 covers lines 1-2 (c1) and line 3 (c2) in one call
-        let why_all_req = json!({
-            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
-            "params": { "name": "layr_why", "arguments": { "rev": &c2_oid, "path": "lib.rs" } }
-        });
-        let why_all_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &why_all_req.to_string()).unwrap()).unwrap();
-        assert_eq!(why_all_resp["result"]["isError"], false);
-        let why_all_dto: layr_api::WhyReport =
-            serde_json::from_str(why_all_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let why_all_dto: layr_api::WhyReport = serde_json::from_str(&mcp_ok_text(
+            11,
+            json!({ "name": "layr_why", "arguments": { "rev": &c2_oid, "path": "lib.rs" } }),
+        ))
+        .unwrap();
         assert_eq!(why_all_dto.origins.len(), 2);
         assert_eq!(why_all_dto.origins[0].oid, c1_oid);
         assert_eq!(why_all_dto.origins[1].oid, c2_oid);
 
         // 3. layr_status(path) on main sees agent-2's live working tree edit BEFORE main edits!
-        let who_req = json!({
-            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
-            "params": { "name": "layr_status", "arguments": { "path": "lib.rs" } }
-        });
-        let who_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &who_req.to_string()).unwrap()).unwrap();
-        assert_eq!(who_resp["result"]["isError"], false);
-        let who_dto: layr_api::WhoElseReport =
-            serde_json::from_str(who_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let who_dto: layr_api::WhoElseReport = serde_json::from_str(&mcp_ok_text(
+            12,
+            json!({ "name": "layr_status", "arguments": { "path": "lib.rs" } }),
+        ))
+        .unwrap();
         assert_eq!(who_dto.matches.len(), 1);
         assert_eq!(who_dto.matches[0].line, "agent-2");
 
         // 3a. layr_why ALSO embeds active sibling edits in one call!
-        let why_live_req = json!({
-            "jsonrpc": "2.0", "id": 120, "method": "tools/call",
-            "params": { "name": "layr_why", "arguments": { "path": "lib.rs", "start_line": 3, "end_line": 3 } }
-        });
-        let why_live_resp: Value =
-            serde_json::from_str(&handle_mcp_line(&ctx, &why_live_req.to_string()).unwrap()).unwrap();
-        let why_live_dto: layr_api::WhyReport =
-            serde_json::from_str(why_live_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let why_live_dto: layr_api::WhyReport = serde_json::from_str(&mcp_ok_text(
+            120,
+            json!({ "name": "layr_why", "arguments": { "path": "lib.rs", "start_line": 3, "end_line": 3 } }),
+        ))
+        .unwrap();
         assert!(
             why_live_dto.siblings.iter().any(|s| s.line == "agent-2"),
             "expected layr_why to include active sibling agent-2, got {:?}",
@@ -997,52 +995,43 @@ mod tests {
         );
 
         // 3a-2. layr_status on agent-2 returns 1-call handoff with next[] and checks_at_head!
-        let st_req = json!({
-            "jsonrpc": "2.0", "id": 122, "method": "tools/call",
-            "params": { "name": "layr_status", "arguments": { "cwd": &sib.path } }
-        });
-        let st_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &st_req.to_string()).unwrap()).unwrap();
-        let st_dto: layr_api::StatusReport =
-            serde_json::from_str(st_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let st_dto: layr_api::StatusReport = serde_json::from_str(&mcp_ok_text(
+            122,
+            json!({ "name": "layr_status", "arguments": { "cwd": &sib.path } }),
+        ))
+        .unwrap();
         assert!(st_dto.checks_at_head.iter().any(|c| c.name == "unit" && c.exit_code == Some(0)));
         assert!(st_dto.next.iter().any(|n| n.contains("layr snap")));
 
         // 3a-3. layr_log returns compact entries without tree_id bloat.
-        let log_req = json!({
-            "jsonrpc": "2.0", "id": 123, "method": "tools/call",
-            "params": { "name": "layr_log", "arguments": { "limit": 5 } }
-        });
-        let log_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &log_req.to_string()).unwrap()).unwrap();
-        let log_arr: Vec<Value> =
-            serde_json::from_str(log_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let log_arr: Vec<Value> = serde_json::from_str(&mcp_ok_text(
+            123,
+            json!({ "name": "layr_log", "arguments": { "limit": 5 } }),
+        ))
+        .unwrap();
         assert!(!log_arr.is_empty());
         assert!(log_arr[0].get("subject").is_some());
         assert!(log_arr[0].get("tree_id").is_none());
 
         // 3b. Close agent-2 with a `--reason` and verify `layr_why` surfaces the rejected note automatically!
-        let close_req = json!({
-            "jsonrpc": "2.0", "id": 121, "method": "tools/call",
-            "params": {
+        mcp_ok_text(
+            121,
+            json!({
                 "name": "layr_close",
                 "arguments": {
                     "name": "agent-2",
                     "force": true,
                     "reason": "gamma_wip broke thread safety; do not retry"
                 }
-            }
-        });
-        let close_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &close_req.to_string()).unwrap()).unwrap();
-        assert_eq!(close_resp["result"]["isError"], false);
+            }),
+        );
 
         // 4. layr_why on line 3 returns c2 + change + review + check + rejected note!
-        let why_req = json!({
-            "jsonrpc": "2.0", "id": 13, "method": "tools/call",
-            "params": { "name": "layr_why", "arguments": { "path": "lib.rs", "start_line": 3, "end_line": 3 } }
-        });
-        let why_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &why_req.to_string()).unwrap()).unwrap();
-        assert_eq!(why_resp["result"]["isError"], false);
-        let why_dto: layr_api::WhyReport =
-            serde_json::from_str(why_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let why_dto: layr_api::WhyReport = serde_json::from_str(&mcp_ok_text(
+            13,
+            json!({ "name": "layr_why", "arguments": { "path": "lib.rs", "start_line": 3, "end_line": 3 } }),
+        ))
+        .unwrap();
         assert_eq!(why_dto.origins.len(), 1);
         assert_eq!(why_dto.origins[0].oid, c2_oid);
         assert_eq!(why_dto.origins[0].changes[0].title, "Add gamma helper");
@@ -1062,29 +1051,22 @@ mod tests {
         );
 
         // 5. layr_review lists and shows the change
-        let rev_req = json!({
-            "jsonrpc": "2.0", "id": 14, "method": "tools/call",
-            "params": { "name": "layr_review", "arguments": { "id": &ch.id } }
-        });
-        let rev_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &rev_req.to_string()).unwrap()).unwrap();
-        assert_eq!(rev_resp["result"]["isError"], false);
-        assert!(rev_resp["result"]["content"][0]["text"].as_str().unwrap().contains("LGTM, clean helper"));
+        let rev_text = mcp_ok_text(
+            14,
+            json!({ "name": "layr_review", "arguments": { "id": &ch.id } }),
+        );
+        assert!(rev_text.contains("LGTM, clean helper"));
 
         // 6. Array arguments are rejected with JSON-RPC InvalidParams (-32602) without mutating state,
         //    and explicit `null` for optional booleans is treated as false.
-        let arr_req = json!({
-            "jsonrpc": "2.0", "id": 15, "method": "tools/call",
-            "params": { "name": "layr_fork", "arguments": ["should-not-create"] }
-        });
-        let arr_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &arr_req.to_string()).unwrap()).unwrap();
+        let arr_resp = mcp_call(15, json!({ "name": "layr_fork", "arguments": ["should-not-create"] }));
         assert_eq!(arr_resp["error"]["code"], -32602);
         assert!(repo.get_line("should-not-create").unwrap().is_none());
 
-        let null_bool_req = json!({
-            "jsonrpc": "2.0", "id": 16, "method": "tools/call",
-            "params": { "name": "layr_undo", "arguments": { "log": null, "checkpoint": null } }
-        });
-        let null_bool_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &null_bool_req.to_string()).unwrap()).unwrap();
+        let null_bool_resp = mcp_call(
+            16,
+            json!({ "name": "layr_undo", "arguments": { "log": null, "checkpoint": null } }),
+        );
         assert!(null_bool_resp.get("error").is_none());
 
         // 7. Explicit `arguments: null`, non-string `cwd`, and wrong parameter types return -32602.
@@ -1093,41 +1075,34 @@ mod tests {
             (18, json!({ "name": "layr_status", "arguments": { "cwd": 123 } })),
             (19, json!({ "name": "layr_log", "arguments": { "limit": "not-a-number" } })),
         ] {
-            let r = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params });
-            let resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &r.to_string()).unwrap()).unwrap();
+            let resp = mcp_call(id, params.clone());
             assert_eq!(resp["error"]["code"], -32602, "expected -32602 for {params}: {resp}");
         }
 
         // 8. layr_run rejects `memo` combined with `sandbox: true`.
-        let memo_sb = json!({
-            "jsonrpc": "2.0", "id": 20, "method": "tools/call",
-            "params": { "name": "layr_run", "arguments": { "cwd": main_dir.to_string_lossy(), "memo": "build", "sandbox": true, "command": ["true"] } }
-        });
-        let memo_sb_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &memo_sb.to_string()).unwrap()).unwrap();
+        let memo_sb_resp = mcp_call(
+            20,
+            json!({ "name": "layr_run", "arguments": { "cwd": main_dir.to_string_lossy(), "memo": "build", "sandbox": true, "command": ["true"] } }),
+        );
         assert_eq!(memo_sb_resp["result"]["isError"], true);
         assert!(memo_sb_resp["result"]["content"][0]["text"].as_str().unwrap().contains("sandbox"));
 
         // 9. layr_snap commits a change via MCP and advances the main head revision.
         let head_before = repo.get_line("main").unwrap().unwrap().layer_heads["main"].clone();
         std::fs::write(main_dir.join("notes.txt"), "hello mcp snap\n").unwrap();
-        let snap_req = json!({
-            "jsonrpc": "2.0", "id": 21, "method": "tools/call",
-            "params": { "name": "layr_snap", "arguments": { "cwd": main_dir.to_string_lossy(), "message": "mcp snap test" } }
-        });
-        let snap_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &snap_req.to_string()).unwrap()).unwrap();
-        assert_eq!(snap_resp["result"]["isError"], false, "layr_snap failed: {snap_resp}");
+        mcp_ok_text(
+            21,
+            json!({ "name": "layr_snap", "arguments": { "cwd": main_dir.to_string_lossy(), "message": "mcp snap test" } }),
+        );
         let head_after = repo.get_line("main").unwrap().unwrap().layer_heads["main"].clone();
         assert_ne!(head_after, head_before, "layr_snap did not advance main head revision");
 
         // 10. layr_undo inspects the undo log via MCP and restores the previous head revision.
-        let undo_log_req = json!({
-            "jsonrpc": "2.0", "id": 22, "method": "tools/call",
-            "params": { "name": "layr_undo", "arguments": { "cwd": main_dir.to_string_lossy(), "log": true } }
-        });
-        let undo_log_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &undo_log_req.to_string()).unwrap()).unwrap();
-        assert_eq!(undo_log_resp["result"]["isError"], false, "layr_undo(log=true) failed: {undo_log_resp}");
-        let undo_text = undo_log_resp["result"]["content"][0]["text"].as_str().unwrap();
-        let undo_val: Value = serde_json::from_str(undo_text).unwrap();
+        let undo_val: Value = serde_json::from_str(&mcp_ok_text(
+            22,
+            json!({ "name": "layr_undo", "arguments": { "cwd": main_dir.to_string_lossy(), "log": true } }),
+        ))
+        .unwrap();
         let op = undo_val["ops"][0]["op_id"]
             .as_str()
             .or_else(|| undo_val["entries"][0]["op_id"].as_str())
@@ -1135,12 +1110,10 @@ mod tests {
             .or_else(|| undo_val["ops"][0]["id"].as_str())
             .or_else(|| undo_val[0]["id"].as_str())
             .unwrap_or_else(|| panic!("layr_undo(log=true) returned no op id: {undo_val}"));
-        let undo_req = json!({
-            "jsonrpc": "2.0", "id": 23, "method": "tools/call",
-            "params": { "name": "layr_undo", "arguments": { "cwd": main_dir.to_string_lossy(), "expected_op_id": op } }
-        });
-        let undo_resp: Value = serde_json::from_str(&handle_mcp_line(&ctx, &undo_req.to_string()).unwrap()).unwrap();
-        assert_eq!(undo_resp["result"]["isError"], false, "layr_undo failed: {undo_resp}");
+        mcp_ok_text(
+            23,
+            json!({ "name": "layr_undo", "arguments": { "cwd": main_dir.to_string_lossy(), "expected_op_id": op } }),
+        );
         let head_undone = repo.get_line("main").unwrap().unwrap().layer_heads["main"].clone();
         assert_eq!(head_undone, head_before, "layr_undo did not restore head_before");
 
@@ -1162,6 +1135,24 @@ mod tests {
             dispatched: BTreeSet<String>,
         }
         impl ToolCallCollector {
+            fn scan_one_token(input: syn::parse::ParseStream<'_>, out: &mut BTreeSet<String>) -> syn::Result<()> {
+                if input.peek(syn::token::Brace) {
+                    let inner;
+                    syn::braced!(inner in input);
+                    Self::scan_object(&inner, out)
+                } else if input.peek(syn::token::Bracket) {
+                    let inner;
+                    syn::bracketed!(inner in input);
+                    Self::scan_nested_objects(&inner, out)
+                } else if input.peek(syn::token::Paren) {
+                    let inner;
+                    syn::parenthesized!(inner in input);
+                    Self::scan_nested_objects(&inner, out)
+                } else {
+                    input.step(|c| c.token_tree().map(|(_, n)| ((), n)).ok_or_else(|| c.error("eof")))
+                }
+            }
+
             fn scan_object(input: syn::parse::ParseStream<'_>, out: &mut BTreeSet<String>) -> syn::Result<()> {
                 let mut pairs: Vec<(String, Option<String>)> = Vec::new();
                 while !input.is_empty() {
@@ -1171,29 +1162,9 @@ mod tests {
                             let _: syn::Token![:] = input.parse()?;
                             let val_str = if input.peek(syn::LitStr) {
                                 Some(input.parse::<syn::LitStr>()?.value())
-                            } else if input.peek(syn::token::Brace) {
-                                let nested;
-                                syn::braced!(nested in input);
-                                Self::scan_object(&nested, out)?;
-                                None
                             } else {
-                                // Skip arbitrary value expression tokens until `,` or end of object.
                                 while !input.is_empty() && !input.peek(syn::Token![,]) {
-                                    if input.peek(syn::token::Brace) {
-                                        let nested;
-                                        syn::braced!(nested in input);
-                                        Self::scan_object(&nested, out)?;
-                                    } else if input.peek(syn::token::Bracket) {
-                                        let inner;
-                                        syn::bracketed!(inner in input);
-                                        Self::scan_nested_objects(&inner, out)?;
-                                    } else if input.peek(syn::token::Paren) {
-                                        let inner;
-                                        syn::parenthesized!(inner in input);
-                                        Self::scan_nested_objects(&inner, out)?;
-                                    } else {
-                                        let _ = input.step(|c| c.token_tree().map(|(_, n)| ((), n)).ok_or_else(|| c.error("eof")));
-                                    }
+                                    Self::scan_one_token(input, out)?;
                                 }
                                 None
                             };
@@ -1202,21 +1173,7 @@ mod tests {
                             continue;
                         }
                     }
-                    if input.peek(syn::token::Brace) {
-                        let nested;
-                        syn::braced!(nested in input);
-                        Self::scan_object(&nested, out)?;
-                    } else if input.peek(syn::token::Bracket) {
-                        let inner;
-                        syn::bracketed!(inner in input);
-                        Self::scan_nested_objects(&inner, out)?;
-                    } else if input.peek(syn::token::Paren) {
-                        let inner;
-                        syn::parenthesized!(inner in input);
-                        Self::scan_nested_objects(&inner, out)?;
-                    } else {
-                        let _ = input.step(|c| c.token_tree().map(|(_, n)| ((), n)).ok_or_else(|| c.error("eof")));
-                    }
+                    Self::scan_one_token(input, out)?;
                 }
                 let has_arguments = pairs.iter().any(|(k, _)| k == "arguments");
                 let is_schema = pairs.iter().any(|(k, _)| k == "inputSchema");
@@ -1235,21 +1192,7 @@ mod tests {
 
             fn scan_nested_objects(input: syn::parse::ParseStream<'_>, out: &mut BTreeSet<String>) -> syn::Result<()> {
                 while !input.is_empty() {
-                    if input.peek(syn::token::Brace) {
-                        let inner;
-                        syn::braced!(inner in input);
-                        Self::scan_object(&inner, out)?;
-                    } else if input.peek(syn::token::Bracket) {
-                        let inner;
-                        syn::bracketed!(inner in input);
-                        Self::scan_nested_objects(&inner, out)?;
-                    } else if input.peek(syn::token::Paren) {
-                        let inner;
-                        syn::parenthesized!(inner in input);
-                        Self::scan_nested_objects(&inner, out)?;
-                    } else {
-                        let _ = input.step(|c| c.token_tree().map(|(_, n)| ((), n)).ok_or_else(|| c.error("eof")));
-                    }
+                    Self::scan_one_token(input, out)?;
                 }
                 Ok(())
             }

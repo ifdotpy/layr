@@ -1,15 +1,15 @@
 use std::fs;
 use std::process::Command;
-use crate::support::{assert_ok, layr_bin, run_layr, tmp_dir};
+use crate::support::{layr_bin, layr_ok, run_layr, tmp_dir};
 
 #[test]
 fn e2e_native_line_and_run_expose_dot_git_and_index() {
     let home = tmp_dir("dotgit-run");
-    assert_ok(&run_layr(&home, None, &["init", "app"]), "init app");
+    layr_ok(&home, None, &["init", "app"]);
     let main_dir = home.join("projects/app/lines/main");
     fs::write(main_dir.join("hello.txt"), "hello world\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&main_dir), &["commit", "-m", "init"]), "commit");
-    let _head1 = assert_ok(&run_layr(&home, Some(&main_dir), &["rev-parse", "@"]), "rev-parse")
+    layr_ok(&home, Some(&main_dir), &["commit", "-m", "init"]);
+    let _head1 = layr_ok(&home, Some(&main_dir), &["rev-parse", "@"])
         .trim()
         .to_string();
 
@@ -41,8 +41,8 @@ fn e2e_native_line_and_run_expose_dot_git_and_index() {
 
     // Subsequent edit + commit MUST also reset `.git/index` so `git status --porcelain` stays empty.
     fs::write(main_dir.join("hello.txt"), "hello world v2\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&main_dir), &["commit", "-m", "edit hello"]), "commit 2");
-    let head = assert_ok(&run_layr(&home, Some(&main_dir), &["rev-parse", "@"]), "rev-parse 2")
+    layr_ok(&home, Some(&main_dir), &["commit", "-m", "edit hello"]);
+    let head = layr_ok(&home, Some(&main_dir), &["rev-parse", "@"])
         .trim()
         .to_string();
     let st_out2 = Command::new("git")
@@ -59,14 +59,7 @@ fn e2e_native_line_and_run_expose_dot_git_and_index() {
     );
 
     // Native `layr run @` MUST expose `.git` with matching HEAD and populated `.git/index`.
-    let run_out = assert_ok(
-        &run_layr(
-            &home,
-            Some(&main_dir),
-            &["run", "@", "--", "sh", "-c", "git rev-parse HEAD && git ls-files"],
-        ),
-        "layr run git parity",
-    );
+    let run_out = layr_ok(&home, Some(&main_dir), &["run", "@", "--", "sh", "-c", "git rev-parse HEAD && git ls-files"]);
     assert!(
         run_out.contains(&head) && run_out.contains("hello.txt"),
         "expected HEAD {head} and hello.txt inside layr run, got: {run_out}"
@@ -79,15 +72,8 @@ fn e2e_native_line_and_run_expose_dot_git_and_index() {
         "[caches.npm_react_host]\npath = \"app/node_modules\"\nadapter = \"npm\"\nhistory = 2\nlimit_gb = 1\n",
     )
     .unwrap();
-    assert_ok(&run_layr(&home, Some(&main_dir), &["commit", "-m", "add npm cache"]), "commit layr.toml");
-    let link_out = assert_ok(
-        &run_layr(
-            &home,
-            Some(&main_dir),
-            &["run", "@", "--", "sh", "-c", "readlink app/node_modules"],
-        ),
-        "layr run npm cache leaf name",
-    );
+    layr_ok(&home, Some(&main_dir), &["commit", "-m", "add npm cache"]);
+    let link_out = layr_ok(&home, Some(&main_dir), &["run", "@", "--", "sh", "-c", "readlink app/node_modules"]);
     assert!(
         link_out.trim().ends_with("/npm_react_host/node_modules"),
         "expected managed npm cache symlink to end in /npm_react_host/node_modules, got: {link_out}"
@@ -99,10 +85,10 @@ fn e2e_native_line_and_run_expose_dot_git_and_index() {
 #[test]
 fn e2e_git_index_sync_fails_closed_on_git_error() {
     let home = tmp_dir("git-fail-closed");
-    assert_ok(&run_layr(&home, None, &["init", "app"]), "init app");
+    layr_ok(&home, None, &["init", "app"]);
     let main_dir = home.join("projects/app/lines/main");
     fs::write(main_dir.join("a.txt"), "v1\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&main_dir), &["commit", "-m", "v1"]), "commit v1");
+    layr_ok(&home, Some(&main_dir), &["commit", "-m", "v1"]);
 
     // Place a `.git/index.lock` file so `git read-tree --reset` MUST fail on commit.
     fs::write(main_dir.join(".git/index.lock"), "locked").unwrap();

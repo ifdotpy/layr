@@ -57,7 +57,7 @@ impl Drop for Host {
 }
 
 fn layr_cmd(home: &Path, cwd: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_layr"));
+    let mut cmd = Command::new(crate::support::layr_bin());
     cmd.current_dir(cwd)
         .env("LAYR_HOME", home)
         .env("LAYR_ROOT", home.join("root"));

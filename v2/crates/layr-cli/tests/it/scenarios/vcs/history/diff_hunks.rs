@@ -11,7 +11,7 @@ fn diff_hunks_match_the_exact_input_across_cli_and_mcp() {
     let repo = layr_core::Repo::init(&home, "demo").unwrap();
     let root = home.join("projects/demo/lines/main");
     let cmd = |args: &[&str]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_layr"));
+        let mut c = Command::new(crate::support::layr_bin());
         c.current_dir(&root).arg("--home").arg(&home).args(args);
         c
     };

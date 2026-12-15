@@ -11,7 +11,7 @@ fn preview_checks_combined_changes_and_never_approves_them() {
     let repo = layr_core::Repo::init(&home, "demo").unwrap();
     let line = |name: &str| home.join("projects/demo/lines").join(name);
     let command = |name: &str| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_layr"));
+        let mut cmd = Command::new(crate::support::layr_bin());
         cmd.current_dir(line(name)).arg("--home").arg(&home);
         cmd
     };

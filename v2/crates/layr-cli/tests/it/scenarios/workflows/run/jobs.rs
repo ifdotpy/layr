@@ -12,7 +12,7 @@ fn reconnect_wait_stream_and_cancel() {
     let repo = layr_core::Repo::init(&home, "demo").unwrap();
     let root = home.join("projects/demo/lines/main");
     let cmd = |args: &[&str]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_layr"));
+        let mut c = Command::new(crate::support::layr_bin());
         c.current_dir(&root).arg("--home").arg(&home).args(args);
         c
     };
@@ -93,7 +93,7 @@ fn failed_attempts_keep_only_public_outputs_and_compare_matched_measurements() {
     let home = std::env::temp_dir().join(format!("compare-{}", uuid::Uuid::now_v7()));
     let repo = layr_core::Repo::init(&home, "demo").unwrap();
     let root = home.join("projects/demo/lines/main");
-    let cli = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_layr"))
+    let cli = |args: &[&str]| Command::new(crate::support::layr_bin())
         .current_dir(&root).arg("--home").arg(&home).args(args).output().unwrap();
     let run = |args: &[&str]| -> Value {
         let out = cli(&[&["--json", "run"][..], args].concat());
@@ -132,7 +132,7 @@ metrics = "report"
     let bad = run(&["--id", other, "--compare", id]);
     assert_eq!(bad["comparison"]["status"], "different_conditions");
     assert_eq!(bad["comparison"]["differences"], serde_json::json!(["slots"]), "{bad}");
-    let out = Command::new(env!("CARGO_BIN_EXE_layr")).current_dir(&root)
+    let out = Command::new(crate::support::layr_bin()).current_dir(&root)
         .env("BENCH_SEED", "private-value").arg("--home").arg(&home)
         .args(["--json", "run", "--work", "--check", "bench"]).output().unwrap();
     let changed: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -157,7 +157,7 @@ fn check_identity_uses_the_selected_config_and_real_environment() {
     let repo = layr_core::Repo::init(&home, "demo").unwrap();
     let root = home.join("projects/demo/lines/main");
     let cli = |args: &[&str]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_layr"));
+        let mut c = Command::new(crate::support::layr_bin());
         c.current_dir(&root).arg("--home").arg(&home).args(args)
             .env_remove("FEATURE_OK").env("LAYR_RUN_ID", "outer").env("LAYR_COMMIT", "outer");
         c
@@ -227,7 +227,7 @@ fn empty_checks_cannot_approve_a_merge() -> anyhow::Result<()> {
     let head = || repo.get_ref("main", "refs/heads/main");
     let before = head()?.unwrap().target_oid;
     for args in [vec!["land", "--preview"], vec!["land"]] {
-        let out = Command::new(env!("CARGO_BIN_EXE_layr")).current_dir(&topic.path)
+        let out = Command::new(crate::support::layr_bin()).current_dir(&topic.path)
             .arg("--home").arg(&home).args(args).output()?;
         assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("no command"), "{out:?}");
         assert_eq!(head()?.unwrap().target_oid, before);
@@ -242,7 +242,7 @@ fn metric_environment_is_opt_in_and_never_weakens_reuse() {
     let _repo = layr_core::Repo::init(&home, "demo").unwrap();
     let root = home.join("projects/demo/lines/main");
     let cli = |args: &[&str], call: &str, seed: Option<&str>| -> Value {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_layr"));
+        let mut cmd = Command::new(crate::support::layr_bin());
         cmd.current_dir(&root).arg("--home").arg(&home).arg("--json").args(args)
             .env("CODEX_TOOL_CALL_ID", call).env("PWD", call).env_remove("BENCH_SEED");
         if let Some(value) = seed { cmd.env("BENCH_SEED", value); }

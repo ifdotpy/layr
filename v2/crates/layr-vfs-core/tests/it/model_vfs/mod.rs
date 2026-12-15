@@ -74,6 +74,55 @@ fn read_all_files(vfs: &LineVfs) -> BTreeMap<String, Vec<u8>> {
     actual
 }
 
+/// Independently decode binary frame boundaries (`[magic:8][len:u32][payload:len][crc32:u32]*`),
+/// truncate `journal_path` to `raw_cut % (full_len + 1)`, and assert `MetadataJournal::open_and_replay`
+/// recovers the exact prefix of complete frames `<= cut_len`. Returns `(cut_len, full_len)`.
+fn truncate_and_assert_prefix(base: &Path, journal_path: &Path, raw_cut: u64) -> (u64, u64) {
+    let full_bytes = fs::read(journal_path).unwrap();
+    let full_len = full_bytes.len() as u64;
+    let full_ops: Vec<JournalOp> = {
+        let probe = base.join("journal_full_probe.bin");
+        fs::write(&probe, &full_bytes).unwrap();
+        MetadataJournal::open_and_replay(&probe).unwrap().1
+    };
+    let mut frame_ends = Vec::new();
+    let mut pos = 8usize;
+    while pos + 4 <= full_bytes.len() {
+        let len = u32::from_le_bytes(full_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let end = pos + 4 + len + 4;
+        if end > full_bytes.len() {
+            break;
+        }
+        frame_ends.push(end as u64);
+        pos = end;
+    }
+    assert_eq!(frame_ends.len(), full_ops.len());
+
+    let cut_len = raw_cut % (full_len + 1);
+    let f = fs::OpenOptions::new().write(true).open(journal_path).unwrap();
+    f.set_len(cut_len).unwrap();
+    drop(f);
+
+    let surviving = frame_ends.iter().filter(|&&end| end <= cut_len).count();
+    let replayed = {
+        let probe = base.join("journal_cut_probe.bin");
+        fs::copy(journal_path, &probe).unwrap();
+        MetadataJournal::open_and_replay(&probe).unwrap().1
+    };
+    assert_eq!(
+        replayed.as_slice(),
+        &full_ops[..surviving],
+        "MetadataJournal::open_and_replay mismatch at cut_len={cut_len}/{full_len}"
+    );
+    (cut_len, full_len)
+}
+
+fn assert_post_crash_write(vfs: &LineVfs, name: &str) {
+    let ino = vfs.create(ROOT_INO, name, 0o644).unwrap().ino;
+    vfs.write(ino, 0, b"recovered-ok").unwrap();
+    assert_eq!(vfs.read(ino, 0, 64).unwrap(), b"recovered-ok");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
@@ -214,50 +263,8 @@ proptest! {
             prop_assert_eq!(read_all_files(&intact), oracle.clone());
         }
 
-        // Snapshot full untruncated `JournalOp` stream and exact frame end-offsets independently
-        // from the binary framing (`[magic:8][len:u32][payload:len][crc32:u32]*`).
-        let full_bytes = fs::read(&journal_path).unwrap();
-        let full_len = full_bytes.len() as u64;
-        let full_ops: Vec<JournalOp> = {
-            let probe = base.join("journal_full_probe.bin");
-            fs::write(&probe, &full_bytes).unwrap();
-            MetadataJournal::open_and_replay(&probe).unwrap().1
-        };
-        let mut frame_end_offsets: Vec<u64> = Vec::new();
-        let mut pos = 8usize;
-        while pos + 4 <= full_bytes.len() {
-            let len = u32::from_le_bytes(full_bytes[pos..pos + 4].try_into().unwrap()) as usize;
-            let end = pos + 4 + len + 4;
-            if end > full_bytes.len() {
-                break;
-            }
-            frame_end_offsets.push(end as u64);
-            pos = end;
-        }
-        prop_assert_eq!(frame_end_offsets.len(), full_ops.len());
-
-        // Map `raw_cut` uniformly onto exact byte offsets `[0..=full_len]`.
-        let cut_len = raw_cut % (full_len + 1);
-        let f = fs::OpenOptions::new().write(true).open(&journal_path).unwrap();
-        f.set_len(cut_len).unwrap();
-        drop(f);
-
-        // 1. Direct `MetadataJournal::open_and_replay` MUST recover the EXACT prefix of complete
-        //    frames with end-offset <= `cut_len` (zero silent loss, zero corrupt frames).
-        let surviving_frame_count = frame_end_offsets.iter().filter(|&&end| end <= cut_len).count();
-        let expected_ops = &full_ops[..surviving_frame_count];
-        let replayed_ops = {
-            let probe = base.join("journal_cut_probe.bin");
-            fs::copy(&journal_path, &probe).unwrap();
-            MetadataJournal::open_and_replay(&probe).unwrap().1
-        };
-        prop_assert_eq!(
-            replayed_ops.as_slice(),
-            expected_ops,
-            "MetadataJournal::open_and_replay mismatch at cut_len={}/{}",
-            cut_len,
-            full_len
-        );
+        // 1. Truncate & verify exact surviving `MetadataJournal` frame prefix.
+        let (cut_len, full_len) = truncate_and_assert_prefix(&base, &journal_path, raw_cut);
 
         // 2. End-to-end `LineVfs` recovery must match the exact surviving checkpoint state.
         let last_idx = checkpoints
@@ -278,7 +285,6 @@ proptest! {
             let attr = recovered.lookup(ROOT_INO, k).unwrap_or_else(|e| {
                 panic!("crash recovery at cut_len={cut_len}/{full_len} lost committed file '{k}': {e}")
             });
-            // Recovered journal metadata size MUST match the exact surviving frame prefix!
             prop_assert_eq!(
                 attr.size as usize,
                 exp_v.len(),
@@ -288,9 +294,6 @@ proptest! {
                 full_len
             );
             let got = recovered_files.get(k).unwrap();
-            // On-disk bytes must match `expected_exact[k]` — except for the single file whose
-            // immediately following `Write` frame straddles `cut_len` (its upper-file bytes were
-            // flushed to disk before the journal frame tore).
             let allow_next = cut_len < full_len && in_flight_file.as_deref() == Some(k.as_str());
             let next_v = if allow_next {
                 next_state.and_then(|st| st.get(k))
@@ -303,11 +306,7 @@ proptest! {
             );
         }
 
-        // 3. Subsequent writes after crash recovery must continue working cleanly.
-        let post_ino = recovered.create(ROOT_INO, "post_crash.txt", 0o644).unwrap().ino;
-        recovered.write(post_ino, 0, b"recovered-ok").unwrap();
-        let post_bytes = recovered.read(post_ino, 0, 64).unwrap();
-        prop_assert_eq!(post_bytes, b"recovered-ok");
+        assert_post_crash_write(&recovered, "post_crash.txt");
     }
 
     #[test]
@@ -315,11 +314,7 @@ proptest! {
         writes in prop::collection::vec((0u8..3, prop::collection::vec(any::<u8>(), 1..24)), 2..8),
         raw_cut in any::<u64>(),
     ) {
-        // Explicit same-epoch overwrite writeback test (NO checkpoint before overwrites):
-        // in-place upper-file writes within a single epoch mutate `upper/<epoch>/<file>` directly,
-        // while `journal.bin` records metadata (`size`, `mtime`, directory entries). On journal
-        // truncation, `MetadataJournal` MUST recover the exact surviving frame prefix and `LineVfs`
-        // MUST recover the exact filename set and `attr.size` without panic or corruption.
+        // Explicit same-epoch overwrite writeback test (NO checkpoint before overwrites).
         let base = unique_tmp_dir("layr-model-vfs-same-epoch");
         let _guard = CleanupDir(base.clone());
         let pool = ObjectPool::open(base.join("pool")).unwrap();
@@ -365,38 +360,7 @@ proptest! {
             prop_assert_eq!(read_all_files(&intact), oracle);
         }
 
-        let full_bytes = fs::read(&journal_path).unwrap();
-        let full_len = full_bytes.len() as u64;
-        let full_ops: Vec<JournalOp> = {
-            let probe = base.join("same_epoch_full.bin");
-            fs::write(&probe, &full_bytes).unwrap();
-            MetadataJournal::open_and_replay(&probe).unwrap().1
-        };
-        let mut frame_end_offsets = Vec::new();
-        let mut pos = 8usize;
-        while pos + 4 <= full_bytes.len() {
-            let len = u32::from_le_bytes(full_bytes[pos..pos + 4].try_into().unwrap()) as usize;
-            let end = pos + 4 + len + 4;
-            if end > full_bytes.len() {
-                break;
-            }
-            frame_end_offsets.push(end as u64);
-            pos = end;
-        }
-        prop_assert_eq!(frame_end_offsets.len(), full_ops.len());
-
-        let cut_len = raw_cut % (full_len + 1);
-        let f = fs::OpenOptions::new().write(true).open(&journal_path).unwrap();
-        f.set_len(cut_len).unwrap();
-        drop(f);
-
-        let surviving_count = frame_end_offsets.iter().filter(|&&end| end <= cut_len).count();
-        let replayed = {
-            let probe = base.join("same_epoch_cut.bin");
-            fs::copy(&journal_path, &probe).unwrap();
-            MetadataJournal::open_and_replay(&probe).unwrap().1
-        };
-        prop_assert_eq!(replayed.as_slice(), &full_ops[..surviving_count]);
+        let (cut_len, _) = truncate_and_assert_prefix(&base, &journal_path, raw_cut);
 
         let expected_meta = size_checkpoints
             .iter()
@@ -414,8 +378,6 @@ proptest! {
             prop_assert_eq!(attr.size as usize, exp_size);
         }
 
-        let post_ino = recovered.create(ROOT_INO, "post_same_epoch.txt", 0o644).unwrap().ino;
-        recovered.write(post_ino, 0, b"ok").unwrap();
-        prop_assert_eq!(recovered.read(post_ino, 0, 16).unwrap(), b"ok");
+        assert_post_crash_write(&recovered, "post_same_epoch.txt");
     }
 }

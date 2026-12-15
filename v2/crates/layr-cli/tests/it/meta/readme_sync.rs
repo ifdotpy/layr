@@ -8,24 +8,18 @@
 //! 3. Every backticked `v2/...` path listed under `## Code` exists on disk.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use layr_testkit::TestConfig;
+use layr_testkit::{TestConfig, atomic_write_text};
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, Ident, ItemFn, ItemMacro, Lit, Token};
 
-const PILLARS: &[&str] = &["caches", "fs", "network", "surface", "vcs", "workflows"];
+use super::{PILLARS, manifest_dir};
+
 const BEGIN_MARKER: &str = "<!-- tests:begin -->";
 const END_MARKER: &str = "<!-- tests:end -->";
-
-fn manifest_dir() -> PathBuf {
-    std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
-}
 
 fn it_root() -> PathBuf {
     manifest_dir().join("tests/it")
@@ -158,26 +152,9 @@ fn discover_tests_in_area(area_dir: &Path) -> Vec<DiscoveredTest> {
         .collect();
     entries.sort();
 
-    // Also collect any tests declared directly inside the area's `mod.rs`.
-    let area_mod_rs = area_dir.join("mod.rs");
-    if area_mod_rs.is_file() {
-        let mod_src = fs::read_to_string(&area_mod_rs).unwrap();
-        let parsed = syn::parse_file(&mod_src)
-            .unwrap_or_else(|e| panic!("syn parse failed for {}: {e}", area_mod_rs.display()));
-        let mut collector = TestCollector {
-            module: "mod".into(),
-            tests: Vec::new(),
-        };
-        collector.visit_file(&parsed);
-        out.extend(collector.tests);
-    }
-
     for path in entries {
         let meta = fs::symlink_metadata(&path).unwrap();
-        if meta.is_file()
-            && path.extension().and_then(|e| e.to_str()) == Some("rs")
-            && path.file_name().and_then(|n| n.to_str()) != Some("mod.rs")
-        {
+        if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
             let module = path.file_stem().unwrap().to_string_lossy().into_owned();
             let src = fs::read_to_string(&path).unwrap();
             let parsed = syn::parse_file(&src)
@@ -213,30 +190,6 @@ fn render_table(tests: &[DiscoveredTest]) -> String {
         out.push_str(&format!("| `{}` | `{}` | {} |\n", t.module, t.name, t.description));
     }
     out
-}
-
-fn atomic_write(path: &Path, content: &str) {
-    let parent = path.parent().expect("readme parent");
-    let tmp = parent.join(format!(
-        ".{}.tmp-{}-{}",
-        path.file_name().unwrap().to_string_lossy(),
-        std::process::id(),
-        uuid::Uuid::now_v7().simple()
-    ));
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .unwrap_or_else(|e| panic!("create temp {}: {e}", tmp.display()));
-    if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
-        let _ = fs::remove_file(&tmp);
-        panic!("write temp {}: {e}", tmp.display());
-    }
-    drop(f);
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        panic!("rename {} -> {}: {e}", tmp.display(), path.display());
-    }
 }
 
 fn extract_code_section_paths(readme: &str) -> Vec<String> {
@@ -355,7 +308,8 @@ fn scenario_readmes_tables_and_code_links_stay_in_sync() {
                     updated.push_str(&raw[..after_begin]);
                     updated.push_str(&expected_inner);
                     updated.push_str(&raw[end_idx..]);
-                    atomic_write(&readme_path, &updated);
+                    atomic_write_text(&readme_path, &updated)
+                        .unwrap_or_else(|e| panic!("write {}: {e}", readme_path.display()));
                 } else {
                     errors.push(format!(
                         "{}: test table out of sync with AST-discovered tests (run with UPDATE_EXPECT=1)",

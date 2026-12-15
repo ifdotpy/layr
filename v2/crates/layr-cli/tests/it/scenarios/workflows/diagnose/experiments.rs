@@ -25,7 +25,7 @@ impl Fixture {
         fs::write(self.root.join(path), data).unwrap();
     }
     fn cli(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_layr"));
+        let mut c = Command::new(crate::support::layr_bin());
         c.env_remove("CARGO_TARGET_DIR").current_dir(&self.root).arg("--home").arg(&self.home).arg("--json");
         c
     }

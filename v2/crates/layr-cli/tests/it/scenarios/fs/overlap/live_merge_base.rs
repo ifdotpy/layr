@@ -1,13 +1,13 @@
 use std::fs;
-use crate::support::{assert_ok, run_layr, tmp_dir};
+use crate::support::{layr_ok, run_layr, tmp_dir};
 
 #[test]
 fn status_rechecks_live_paths_and_tracks_the_current_merge_base() {
     let home = tmp_dir("overlap");
     let dir = |name: &str| home.join("projects/app/lines").join(name);
-    let run = |line: &str, args: &[&str]| assert_ok(&run_layr(&home, Some(&dir(line)), args), "overlap");
+    let run = |line: &str, args: &[&str]| layr_ok(&home, Some(&dir(line)), args);
     let json = |line: &str, args: &[&str]| serde_json::from_str::<serde_json::Value>(&run(line, args)).unwrap();
-    assert_ok(&run_layr(&home, None, &["new", "app"]), "new");
+    layr_ok(&home, None, &["new", "app"]);
     fs::write(dir("main/x"), "base").unwrap();
     run("main", &["snap", "-m", "base"]);
     for line in ["viewer", "a"] { run("main", &["fork", line]); }

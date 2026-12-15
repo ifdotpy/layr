@@ -1,44 +1,44 @@
 use std::fs;
-use crate::support::{assert_ok, run_layr, tmp_dir};
+use crate::support::{layr_ok, run_layr, tmp_dir};
 
 #[test]
 fn e2e_p3_stash_pop_restores_working_tree_without_commit() {
     let home = tmp_dir("p3-stash-pop");
-    assert_ok(&run_layr(&home, None, &["init", "app"]), "init");
+    layr_ok(&home, None, &["init", "app"]);
     let main_dir = home.join("projects/app/lines/main");
     fs::write(main_dir.join("a.txt"), "base-a\n").unwrap();
     fs::write(main_dir.join("b.txt"), "base-b\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "init"]), "init snap");
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "init"]);
 
     // 1. Stash uncommitted edits to `a.txt` + a new file `wip.txt`, land an unrelated commit on `b.txt`,
     //    then `stash pop` must restore `a.txt` & `wip.txt` as uncommitted working-tree edits WITHOUT moving HEAD.
     fs::write(main_dir.join("a.txt"), "stashed-a\n").unwrap();
     fs::write(main_dir.join("wip.txt"), "draft\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&main_dir), &["git", "stash", "push", "-m", "wip"]), "stash push");
+    layr_ok(&home, Some(&main_dir), &["git", "stash", "push", "-m", "wip"]);
     assert_eq!(fs::read_to_string(main_dir.join("a.txt")).unwrap(), "base-a\n");
     assert!(!main_dir.join("wip.txt").exists());
 
     fs::write(main_dir.join("b.txt"), "committed-b\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "update b"]), "commit b");
-    let head_before = assert_ok(&run_layr(&home, Some(&main_dir), &["git", "rev-parse", "@"]), "rev-parse before")
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "update b"]);
+    let head_before = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"])
         .trim()
         .to_string();
 
     // Unrelated dirty edit in `other.txt` must be preserved alongside stash pop
     fs::write(main_dir.join("other.txt"), "keep-me\n").unwrap();
-    let pop_out = assert_ok(&run_layr(&home, Some(&main_dir), &["--json", "git", "stash", "pop"]), "stash pop");
+    let pop_out = layr_ok(&home, Some(&main_dir), &["--json", "git", "stash", "pop"]);
     let pop_v: serde_json::Value = serde_json::from_str(&pop_out).unwrap();
     assert_eq!(pop_v["has_conflicts"], false);
     assert_eq!(pop_v["commit_oid"].as_str().unwrap(), head_before);
 
-    let head_after = assert_ok(&run_layr(&home, Some(&main_dir), &["git", "rev-parse", "@"]), "rev-parse after")
+    let head_after = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"])
         .trim()
         .to_string();
     assert_eq!(head_after, head_before, "stash pop must NOT create a commit or move HEAD");
     assert_eq!(fs::read_to_string(main_dir.join("a.txt")).unwrap(), "stashed-a\n");
     assert_eq!(fs::read_to_string(main_dir.join("wip.txt")).unwrap(), "draft\n");
     assert_eq!(fs::read_to_string(main_dir.join("other.txt")).unwrap(), "keep-me\n");
-    let stashes_after = assert_ok(&run_layr(&home, Some(&main_dir), &["--json", "git", "stash", "list"]), "stash list");
+    let stashes_after = layr_ok(&home, Some(&main_dir), &["--json", "git", "stash", "list"]);
     assert_eq!(serde_json::from_str::<serde_json::Value>(&stashes_after).unwrap().as_array().unwrap().len(), 0);
 
     // Clean up working tree for conflict & collision tests
@@ -48,10 +48,10 @@ fn e2e_p3_stash_pop_restores_working_tree_without_commit() {
 
     // 2. Conflicting stash pop writes conflict markers to working tree, keeps HEAD unchanged, AND keeps stash ref.
     fs::write(main_dir.join("a.txt"), "stash-side\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&main_dir), &["git", "stash", "push", "-m", "conflict-wip"]), "stash push 2");
+    layr_ok(&home, Some(&main_dir), &["git", "stash", "push", "-m", "conflict-wip"]);
     fs::write(main_dir.join("a.txt"), "head-side\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "head edit a"]), "commit a");
-    let head_conflict = assert_ok(&run_layr(&home, Some(&main_dir), &["git", "rev-parse", "@"]), "rev-parse conflict")
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "head edit a"]);
+    let head_conflict = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"])
         .trim()
         .to_string();
 
@@ -63,17 +63,17 @@ fn e2e_p3_stash_pop_restores_working_tree_without_commit() {
 
     // Reset local edit to HEAD, then pop conflicting stash
     fs::write(main_dir.join("a.txt"), "head-side\n").unwrap();
-    let cpop_out = assert_ok(&run_layr(&home, Some(&main_dir), &["--json", "git", "stash", "pop"]), "conflict stash pop");
+    let cpop_out = layr_ok(&home, Some(&main_dir), &["--json", "git", "stash", "pop"]);
     let cpop_v: serde_json::Value = serde_json::from_str(&cpop_out).unwrap();
     assert_eq!(cpop_v["has_conflicts"], true);
     assert_eq!(cpop_v["commit_oid"].as_str().unwrap(), head_conflict);
-    let head_after_conflict = assert_ok(&run_layr(&home, Some(&main_dir), &["git", "rev-parse", "@"]), "rev-parse after conflict")
+    let head_after_conflict = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"])
         .trim()
         .to_string();
     assert_eq!(head_after_conflict, head_conflict, "conflicting stash pop must NOT move HEAD");
     let conflicted_body = fs::read_to_string(main_dir.join("a.txt")).unwrap();
     assert!(conflicted_body.contains("<<<<<<<"), "expected conflict markers in working tree: {conflicted_body}");
-    let stashes_kept = assert_ok(&run_layr(&home, Some(&main_dir), &["--json", "git", "stash", "list"]), "stash list kept");
+    let stashes_kept = layr_ok(&home, Some(&main_dir), &["--json", "git", "stash", "list"]);
     assert_eq!(serde_json::from_str::<serde_json::Value>(&stashes_kept).unwrap().as_array().unwrap().len(), 1, "conflicting stash must be preserved");
 
     // 3. Stashed executable bit (`chmod +x`) survives stash push + pop on clean HEAD.
@@ -84,11 +84,11 @@ fn e2e_p3_stash_pop_restores_working_tree_without_commit() {
         let script = main_dir.join("run.sh");
         fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
-        assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "add script"]), "add script");
+        layr_ok(&home, Some(&main_dir), &["snap", "-m", "add script"]);
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_ok(&run_layr(&home, Some(&main_dir), &["git", "stash", "push", "-m", "chmod-x"]), "stash chmod");
+        layr_ok(&home, Some(&main_dir), &["git", "stash", "push", "-m", "chmod-x"]);
         assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o111, 0);
-        assert_ok(&run_layr(&home, Some(&main_dir), &["git", "stash", "pop"]), "pop chmod");
+        layr_ok(&home, Some(&main_dir), &["git", "stash", "pop"]);
         assert_ne!(
             fs::metadata(&script).unwrap().permissions().mode() & 0o111,
             0,
@@ -101,23 +101,20 @@ fn e2e_p3_stash_pop_restores_working_tree_without_commit() {
     assert!(!bad_since.status.success(), "naive datetime without timezone offset must be rejected");
 
     // 5. Repeatable `-m` on `snap`, `land <current-line>` targeting `main`, self-land refusal, and `bisect -- true` refusal.
-    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "commit run.sh mode"]), "snap run.sh");
-    assert_ok(&run_layr(&home, Some(&main_dir), &["fork", "feat-r5"]), "fork feat-r5");
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "commit run.sh mode"]);
+    layr_ok(&home, Some(&main_dir), &["fork", "feat-r5"]);
     let feat_dir = main_dir.parent().unwrap().join("feat-r5");
     fs::write(feat_dir.join("r5.txt"), "hello\n").unwrap();
-    assert_ok(
-        &run_layr(&home, Some(&feat_dir), &["snap", "-m", "feat(r5): title", "-m", "Body paragraph"]),
-        "snap multi -m",
-    );
-    let log_feat = assert_ok(&run_layr(&home, Some(&feat_dir), &["--json", "log", "-n", "1"]), "log feat-r5");
+    layr_ok(&home, Some(&feat_dir), &["snap", "-m", "feat(r5): title", "-m", "Body paragraph"]);
+    let log_feat = layr_ok(&home, Some(&feat_dir), &["--json", "log", "-n", "1"]);
     let log_v: serde_json::Value = serde_json::from_str(&log_feat).unwrap();
     assert_eq!(log_v[0]["message"].as_str().unwrap(), "feat(r5): title\n\nBody paragraph");
     // Landing `<current-line>` from `<current-line>` must advance `main`, NOT self-merge!
-    let main_before = assert_ok(&run_layr(&home, Some(&main_dir), &["git", "rev-parse", "@"]), "main before")
+    let main_before = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"])
         .trim()
         .to_string();
-    assert_ok(&run_layr(&home, Some(&feat_dir), &["land", "feat-r5"]), "land feat-r5 from feat-r5");
-    let main_after = assert_ok(&run_layr(&home, Some(&main_dir), &["git", "rev-parse", "@"]), "main after")
+    layr_ok(&home, Some(&feat_dir), &["land", "feat-r5"]);
+    let main_after = layr_ok(&home, Some(&main_dir), &["git", "rev-parse", "@"])
         .trim()
         .to_string();
     assert_ne!(main_before, main_after, "layr land <current-line> must advance main");
@@ -136,31 +133,25 @@ fn e2e_p3_stash_pop_restores_working_tree_without_commit() {
     // 6. `snap --amend` reuses HEAD message when `-m` omitted, `diff A..B`, and `log <rev> --path` walks ancestors.
     // The landed head is held by main, so amend a new commit (#496).
     fs::write(feat_dir.join("r5.txt"), "hello again\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&feat_dir), &["snap", "-m", "feat(r5): follow-up", "-m", "Body paragraph"]), "snap follow-up");
+    layr_ok(&home, Some(&feat_dir), &["snap", "-m", "feat(r5): follow-up", "-m", "Body paragraph"]);
     fs::write(feat_dir.join("r5.txt"), "hello amended\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&feat_dir), &["snap", "--amend"]), "snap --amend no -m");
-    let log_amended = assert_ok(&run_layr(&home, Some(&feat_dir), &["--json", "log", "-n", "1"]), "log amended");
+    layr_ok(&home, Some(&feat_dir), &["snap", "--amend"]);
+    let log_amended = layr_ok(&home, Some(&feat_dir), &["--json", "log", "-n", "1"]);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&log_amended).unwrap()[0]["message"].as_str().unwrap(),
         "feat(r5): follow-up\n\nBody paragraph"
     );
-    let diff_range = assert_ok(
-        &run_layr(&home, Some(&main_dir), &["diff", &format!("{main_before}..{main_after}"), "--stat"]),
-        "diff A..B --stat",
-    );
+    let diff_range = layr_ok(&home, Some(&main_dir), &["diff", &format!("{main_before}..{main_after}"), "--stat"]);
     assert!(diff_range.contains("r5.txt"), "diff A..B must show r5.txt: {diff_range}");
-    let log_rev_path = assert_ok(
-        &run_layr(&home, Some(&main_dir), &["--json", "log", &main_after, "--path", "a.txt"]),
-        "log <rev> --path walks ancestors",
-    );
+    let log_rev_path = layr_ok(&home, Some(&main_dir), &["--json", "log", &main_after, "--path", "a.txt"]);
     assert!(
         !serde_json::from_str::<serde_json::Value>(&log_rev_path).unwrap().as_array().unwrap().is_empty(),
         "log <rev> --path must walk ancestors of <rev>"
     );
 
     // 7. Standalone `layr layer rotate <name>` rotates and signs the private layer key cleanly.
-    assert_ok(&run_layr(&home, Some(&main_dir), &["layer", "create", "secrets", "--visibility", "private", "--paths", ".env*"]), "layer create secrets");
-    let rot_out = assert_ok(&run_layr(&home, Some(&main_dir), &["--json", "layer", "rotate", "secrets"]), "layer rotate secrets");
+    layr_ok(&home, Some(&main_dir), &["layer", "create", "secrets", "--visibility", "private", "--paths", ".env*"]);
+    let rot_out = layr_ok(&home, Some(&main_dir), &["--json", "layer", "rotate", "secrets"]);
     let rot_j: serde_json::Value = serde_json::from_str(&rot_out).unwrap();
     assert_eq!(rot_j["layer"].as_str(), Some("secrets"));
     assert_ne!(rot_j["old_key_id"], rot_j["new_key_id"]);

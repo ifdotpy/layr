@@ -1,6 +1,6 @@
 use std::fs;
 use std::process::Command;
-use crate::support::{assert_ok, run_layr};
+use crate::support::{layr_ok, run_layr};
 
 #[test]
 fn cli_regression_attar_164_cutover_defects() {
@@ -12,22 +12,16 @@ fn cli_regression_attar_164_cutover_defects() {
     let _ = fs::remove_dir_all(&home);
     fs::create_dir_all(&home).unwrap();
 
-    assert_ok(&run_layr(&home, None, &["init", "proj"]), "init proj");
+    layr_ok(&home, None, &["init", "proj"]);
     let main_dir = home.join("projects/proj/lines/main");
     fs::write(main_dir.join(".gitignore"), "build/\n").unwrap();
     fs::write(main_dir.join("app.txt"), "v1\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&main_dir), &["commit", "-m", "base"]), "commit base");
+    layr_ok(&home, Some(&main_dir), &["commit", "-m", "base"]);
 
     // 1. Defect #5 + #2: `config set check.fast` MUST be found by `layr run --check fast` AND
     //    enforced automatically by direct `layr merge` into protected `main`!
-    assert_ok(
-        &run_layr(&home, Some(&main_dir), &["config", "set", "check.fast", "test -f ok.flag"]),
-        "config set check.fast",
-    );
-    assert_ok(
-        &run_layr(&home, Some(&main_dir), &["protect", "main", "--require", "fast"]),
-        "protect main",
-    );
+    layr_ok(&home, Some(&main_dir), &["config", "set", "check.fast", "test -f ok.flag"]);
+    layr_ok(&home, Some(&main_dir), &["protect", "main", "--require", "fast"]);
 
     // Run `--check fast` on base (no ok.flag) -> MUST find check.fast and exit non-zero (NOT "not defined"!)
     let run_fail = run_layr(&home, Some(&main_dir), &["run", "--check", "fast", "@"]);
@@ -39,16 +33,16 @@ fn cli_regression_attar_164_cutover_defects() {
     );
 
     // Feature line WITHOUT ok.flag -> direct `layr merge feat-bad` into protected `main` MUST FAIL and NOT move main!
-    let base_sha = assert_ok(&run_layr(&home, Some(&main_dir), &["rev-parse", "@"]), "base sha")
+    let base_sha = layr_ok(&home, Some(&main_dir), &["rev-parse", "@"])
         .trim()
         .to_string();
-    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "new", "feat-bad"]), "line new feat-bad");
+    layr_ok(&home, Some(&main_dir), &["line", "new", "feat-bad"]);
     let bad_dir = home.join("projects/proj/lines/feat-bad");
     fs::write(bad_dir.join("app.txt"), "bad\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&bad_dir), &["commit", "-m", "bad change"]), "commit bad");
+    layr_ok(&home, Some(&bad_dir), &["commit", "-m", "bad change"]);
     let merge_bad = run_layr(&home, Some(&main_dir), &["merge", "feat-bad"]);
     assert!(!merge_bad.status.success(), "protected main MUST refuse direct merge when check.fast fails");
-    let main_after_bad = assert_ok(&run_layr(&home, Some(&main_dir), &["rev-parse", "@"]), "sha after bad")
+    let main_after_bad = layr_ok(&home, Some(&main_dir), &["rev-parse", "@"])
         .trim()
         .to_string();
     assert_eq!(main_after_bad, base_sha, "protected main MUST NOT advance on failed check");
@@ -56,12 +50,12 @@ fn cli_regression_attar_164_cutover_defects() {
     // Feature line WITH ok.flag + ignored build/ artifact in main -> direct `layr merge feat-good` MUST PASS and preserve build/!
     fs::create_dir_all(main_dir.join("build")).unwrap();
     fs::write(main_dir.join("build/out.bin"), b"precious-build").unwrap();
-    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "new", "feat-good"]), "line new feat-good");
+    layr_ok(&home, Some(&main_dir), &["line", "new", "feat-good"]);
     let good_dir = home.join("projects/proj/lines/feat-good");
     fs::write(good_dir.join("ok.flag"), "ok\n").unwrap();
     fs::write(good_dir.join("app.txt"), "good\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&good_dir), &["commit", "-m", "good change"]), "commit good");
-    assert_ok(&run_layr(&home, Some(&main_dir), &["merge", "feat-good"]), "merge feat-good");
+    layr_ok(&home, Some(&good_dir), &["commit", "-m", "good change"]);
+    layr_ok(&home, Some(&main_dir), &["merge", "feat-good"]);
     assert_eq!(fs::read_to_string(main_dir.join("app.txt")).unwrap(), "good\n");
     assert_eq!(
         fs::read(main_dir.join("build/out.bin")).unwrap(),
@@ -77,11 +71,8 @@ fn cli_regression_attar_164_cutover_defects() {
     // 3. Defect #8: `layr push github` MUST push `main` ONLY (NOT scratch line branches like feat-bad / feat-good)!
     let bare = std::env::temp_dir().join(format!("layr2-cli-164-bare-{}", uuid::Uuid::now_v7().simple()));
     assert!(Command::new("git").args(["init", "--bare", bare.to_str().unwrap()]).status().unwrap().success());
-    assert_ok(
-        &run_layr(&home, Some(&main_dir), &["remote", "add", "github", bare.to_str().unwrap()]),
-        "remote add github",
-    );
-    assert_ok(&run_layr(&home, Some(&main_dir), &["push", "github"]), "push github");
+    layr_ok(&home, Some(&main_dir), &["remote", "add", "github", bare.to_str().unwrap()]);
+    layr_ok(&home, Some(&main_dir), &["push", "github"]);
     let refs_out = String::from_utf8(
         Command::new("git")
             .arg("--git-dir")
@@ -158,48 +149,41 @@ fn cli_regression_attar_164_cutover_defects() {
     }
 
     // Now readable -> migrate-v1 MUST migrate protect, remote.upstream.url, regenerable, and strip LAYR_ROOT!
-    assert_ok(
-        &run_layr(
-            &home,
-            None,
-            &["migrate-v1", v1_store.to_str().unwrap(), "--verify", "--skip-caches"],
-        ),
-        "migrate-v1 readable",
-    );
+    layr_ok(&home, None, &["migrate-v1", v1_store.to_str().unwrap(), "--verify", "--skip-caches"]);
     let v1app_main = home.join("projects/v1app/lines/main");
-    let mig_check = assert_ok(&run_layr(&home, Some(&v1app_main), &["config", "get", "check.fast"]), "mig check");
+    let mig_check = layr_ok(&home, Some(&v1app_main), &["config", "get", "check.fast"]);
     assert_eq!(mig_check.trim(), "tools/check-fast", "v1 LAYR_ROOT/LAYR_SOCKET prefix must be stripped");
-    let mig_prot = assert_ok(&run_layr(&home, Some(&v1app_main), &["config", "get", "protect.main"]), "mig prot");
+    let mig_prot = layr_ok(&home, Some(&v1app_main), &["config", "get", "protect.main"]);
     assert!(mig_prot.contains("fast"), "v1 protect@uuid must be migrated: {mig_prot}");
-    let list_prot = assert_ok(&run_layr(&home, Some(&v1app_main), &["protect"]), "list protections");
+    let list_prot = layr_ok(&home, Some(&v1app_main), &["protect"]);
     assert!(
         list_prot.contains("refs/heads/main") && list_prot.contains("fast"),
         "layr protect (no args) must list migrated protections from checks_json: {list_prot}"
     );
-    let mig_cache = assert_ok(&run_layr(&home, Some(&v1app_main), &["config", "get", "cache.target"]), "mig cache");
+    let mig_cache = layr_ok(&home, Some(&v1app_main), &["config", "get", "cache.target"]);
     assert!(mig_cache.contains("cargo"), "v1 regenerable target must be migrated: {mig_cache}");
-    let mig_remotes = assert_ok(&run_layr(&home, Some(&v1app_main), &["remote", "list"]), "mig remotes");
+    let mig_remotes = layr_ok(&home, Some(&v1app_main), &["remote", "list"]);
     assert!(mig_remotes.contains("upstream"), "v1 remote.upstream.url@uuid must be migrated: {mig_remotes}");
 
     // 5. Queue run dirty-workspace safety (exact repro from attar#164 follow-up on v2.0.4):
     //    (a) Unrelated unsaved edit in `main` MUST survive `layr queue run` untouched + stay in `status`.
     //    (b) Colliding unsaved edit in `main` MUST fail loudly without advancing `main` or losing the edit!
-    assert_ok(&run_layr(&home, None, &["init", "qsafe"]), "init qsafe");
+    layr_ok(&home, None, &["init", "qsafe"]);
     let qmain = home.join("projects/qsafe/lines/main");
     fs::write(qmain.join("file"), "incoming\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&qmain), &["commit", "-m", "commit incoming"]), "commit incoming");
+    layr_ok(&home, Some(&qmain), &["commit", "-m", "commit incoming"]);
 
     // Topic line modifying only `feature`
-    assert_ok(&run_layr(&home, Some(&qmain), &["line", "new", "topic-a"]), "line new topic-a");
+    layr_ok(&home, Some(&qmain), &["line", "new", "topic-a"]);
     let qtopic_a = home.join("projects/qsafe/lines/topic-a");
     fs::write(qtopic_a.join("feature"), "feat-v1\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&qtopic_a), &["commit", "-m", "add feature"]), "commit feature");
-    assert_ok(&run_layr(&home, Some(&qtopic_a), &["merge", "main"]), "topic-a merge main");
-    assert_ok(&run_layr(&home, Some(&qtopic_a), &["merge", "@", "--queue"]), "queue topic-a");
+    layr_ok(&home, Some(&qtopic_a), &["commit", "-m", "add feature"]);
+    layr_ok(&home, Some(&qtopic_a), &["merge", "main"]);
+    layr_ok(&home, Some(&qtopic_a), &["merge", "@", "--queue"]);
 
     // Operator writes unsaved edit to UNRELATED `main/file`
     fs::write(qmain.join("file"), "unsaved operator edit\n").unwrap();
-    let qrun_ok = assert_ok(&run_layr(&home, Some(&qmain), &["queue", "run"]), "queue run unrelated dirty");
+    let qrun_ok = layr_ok(&home, Some(&qmain), &["queue", "run"]);
     assert!(qrun_ok.contains("[MERGED]"), "expected [MERGED], got: {qrun_ok}");
     assert_eq!(fs::read_to_string(qmain.join("feature")).unwrap(), "feat-v1\n");
     assert_eq!(
@@ -207,18 +191,18 @@ fn cli_regression_attar_164_cutover_defects() {
         "unsaved operator edit\n",
         "queue run MUST preserve unrelated unsaved edits in main!"
     );
-    let qstatus = assert_ok(&run_layr(&home, Some(&qmain), &["status"]), "status after queue run");
+    let qstatus = layr_ok(&home, Some(&qmain), &["status"]);
     assert!(qstatus.contains("file"), "unrelated dirty edit must remain visible in status: {qstatus}");
 
     // Now test COLLIDING unsaved edit on `feature`: queue run MUST refuse cleanly and keep edit!
-    let sha_before_collide = assert_ok(&run_layr(&home, Some(&qmain), &["rev-parse", "@"]), "sha before collide")
+    let sha_before_collide = layr_ok(&home, Some(&qmain), &["rev-parse", "@"])
         .trim()
         .to_string();
-    assert_ok(&run_layr(&home, Some(&qmain), &["line", "new", "topic-b"]), "line new topic-b");
+    layr_ok(&home, Some(&qmain), &["line", "new", "topic-b"]);
     let qtopic_b = home.join("projects/qsafe/lines/topic-b");
     fs::write(qtopic_b.join("feature"), "feat-v2\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&qtopic_b), &["commit", "-m", "update feature"]), "commit feature v2");
-    assert_ok(&run_layr(&home, Some(&qtopic_b), &["merge", "@", "--queue"]), "queue topic-b");
+    layr_ok(&home, Some(&qtopic_b), &["commit", "-m", "update feature"]);
+    layr_ok(&home, Some(&qtopic_b), &["merge", "@", "--queue"]);
 
     fs::write(qmain.join("feature"), "unsaved colliding edit\n").unwrap();
     let qrun_collide = run_layr(&home, Some(&qmain), &["queue", "run"]);
@@ -232,7 +216,7 @@ fn cli_regression_attar_164_cutover_defects() {
         "colliding unsaved edit in main MUST NOT be overwritten!"
     );
     assert_eq!(
-        assert_ok(&run_layr(&home, Some(&qmain), &["rev-parse", "@"]), "sha after collide").trim(),
+        layr_ok(&home, Some(&qmain), &["rev-parse", "@"]).trim(),
         sha_before_collide,
         "refs/heads/main MUST NOT advance when queue run refuses colliding dirty workspace!"
     );

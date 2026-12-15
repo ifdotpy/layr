@@ -1,6 +1,6 @@
 use std::fs;
 use std::process::{Command, Output};
-use crate::support::{assert_ok, layr_bin, run_layr, tmp_dir};
+use crate::support::{assert_ok, layr_bin, layr_ok, run_layr, tmp_dir};
 
 #[test]
 fn failed_run_freezes_the_executed_workspace_and_keeps_its_log_after_gc() {
@@ -8,7 +8,7 @@ fn failed_run_freezes_the_executed_workspace_and_keeps_its_log_after_gc() {
     let home = base.join("alias");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&base, &home).unwrap();
-    assert_ok(&run_layr(&home, None, &["new", "app"]), "new");
+    layr_ok(&home, None, &["new", "app"]);
     let main = home.join("projects/app/lines/main");
     let cli = |args: &[&str]| run_layr(&home, Some(&main), args);
     fs::write(main.join("layr.toml"), "[caches.target]\npath = \"target\"\nadapter = \"none\"\n").unwrap();
@@ -55,7 +55,7 @@ fn work_run_pins_input_before_waiting_and_never_certifies_head() {
     use std::{process::Stdio, thread::sleep, time::Duration};
     let home = tmp_dir("work-run");
     let line = home.join("projects/example/lines/main");
-    assert_ok(&run_layr(&home, None, &["new", "example"]), "init");
+    layr_ok(&home, None, &["new", "example"]);
     let run = |args: &[&str]| run_layr(&home, Some(&line), args);
     let digest = |out: Output| serde_json::from_slice::<serde_json::Value>(&out.stdout)
         .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
@@ -116,7 +116,7 @@ tools = []
 fn work_run_validates_build_against_the_frozen_inputs() {
     let home = tmp_dir("run-adapter");
     let root = home.join("projects/example/lines/main");
-    assert_ok(&run_layr(&home, None, &["new", "example"]), "init");
+    layr_ok(&home, None, &["new", "example"]);
     let run = |args: &[&str]| run_layr(&home, Some(&root), args);
     let config = root.join("layr.toml");
     fs::write(&config, "[caches.deps]\npath='node_modules'\nadapter='pnpm'\n[caches.other]\npath='out[1]'\n[checks.ok]\ncommand='true'\n").unwrap();

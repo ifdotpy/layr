@@ -14,7 +14,7 @@ fn bisect_aborts_like_git_on_failed_probes() {
     }
     let git = |args: &[&str]| Command::new("git").current_dir(&root).args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", home.join("empty.gitconfig")).output().unwrap();
-    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_layr")).current_dir(&root)
+    let run = |args: &[&str]| Command::new(crate::support::layr_bin()).current_dir(&root)
         .arg("--home").arg(&home).args(["run", "--json"]).args(args).output().unwrap();
     for (probe, code) in [
         ("exit 126", 126), ("./nonexistent-command", 127), ("exit 128", 128),
@@ -48,7 +48,7 @@ fn bisect_aborts_like_git_on_failed_probes() {
     let topic = repo.line_new("topic", Some("HEAD~2"), None).unwrap();
     fs::write(std::path::Path::new(&topic.path).join("input"), "topic\n").unwrap();
     let first = repo.commit("topic", layr_core::CommitOptions { message: "topic".into(), ..Default::default() }).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_layr")).current_dir(&topic.path).arg("--home").arg(&home)
+    let out = Command::new(crate::support::layr_bin()).current_dir(&topic.path).arg("--home").arg(&home)
         .args(["run", "--json", "--bisect", "HEAD^..HEAD", "--", "grep", "-qx", "1", "input"]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["first_bad_oid"], first[0].oid);

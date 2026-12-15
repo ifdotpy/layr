@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
-use crate::support::{assert_ok, layr_bin, run_layr, tmp_dir};
+use crate::support::{assert_ok, layr_bin, layr_ok, run_layr, tmp_dir};
 
 #[test]
 fn e2e_commit_author_config_and_git_branch_push() {
@@ -22,7 +22,7 @@ fn e2e_commit_author_config_and_git_branch_push() {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
 
-    assert_ok(&run_layr(&home, None, &["init", "app"]), "init");
+    layr_ok(&home, None, &["init", "app"]);
     let main_dir = home.join("projects/app/lines/main");
     assert_ok(&layr(&main_dir, &["config", "set", "user.name", "Test Author"]), "set user.name");
     assert_ok(&layr(&main_dir, &["config", "set", "user.email", "author@example.com"]), "set user.email");
@@ -76,21 +76,21 @@ fn e2e_line_git_config_shows_project_remotes_and_git_origin() {
         let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
         (out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
-    assert_ok(&run_layr(&home, None, &["init", "app"]), "init");
+    layr_ok(&home, None, &["init", "app"]);
     let main_dir = home.join("projects/app/lines/main");
     fs::write(main_dir.join("app.txt"), "v1\n").unwrap();
-    assert_ok(&run_layr(&home, Some(&main_dir), &["snap", "-m", "init"]), "snap");
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "init"]);
     assert_eq!(git(&main_dir, &["remote", "-v"]).1, "");
 
     // A project git remote reaches every line folder at once; peer and global remotes do not.
-    assert_ok(&run_layr(&home, Some(&main_dir), &["trust", "remote", "add", "--local", "origin", "git@github.com:org/app.git"]), "add origin");
-    assert_ok(&run_layr(&home, Some(&main_dir), &["trust", "remote", "add", "--local", "studio", "peer://127.0.0.1:7421"]), "add peer");
-    assert_ok(&run_layr(&home, Some(&main_dir), &["trust", "remote", "add", "shared", "git@github.com:org/other.git"]), "add global");
+    layr_ok(&home, Some(&main_dir), &["trust", "remote", "add", "--local", "origin", "git@github.com:org/app.git"]);
+    layr_ok(&home, Some(&main_dir), &["trust", "remote", "add", "--local", "studio", "peer://127.0.0.1:7421"]);
+    layr_ok(&home, Some(&main_dir), &["trust", "remote", "add", "shared", "git@github.com:org/other.git"]);
     assert_eq!(
         git(&main_dir, &["remote", "-v"]).1,
         "origin\tgit@github.com:org/app.git (fetch)\norigin\tlayr-push-disabled://use-layr-push (push)"
     );
-    assert_ok(&run_layr(&home, Some(&main_dir), &["line", "new", "feat"]), "line new");
+    layr_ok(&home, Some(&main_dir), &["line", "new", "feat"]);
     let feat_dir = home.join("projects/app/lines/feat");
     assert_eq!(git(&feat_dir, &["remote", "get-url", "origin"]).1, "git@github.com:org/app.git");
     assert!(!git(&feat_dir, &["push", "origin", "HEAD:refs/heads/x"]).0, "plain git push must fail");
@@ -100,16 +100,16 @@ fn e2e_line_git_config_shows_project_remotes_and_git_origin() {
     for bad in ["https://u:pw@github.com/org/app.git", "/srv/app.git", "https://h/a b.git"] {
         assert!(!run_layr(&home, Some(&main_dir), &["sys", "config", "set", "git.origin", bad]).status.success(), "{bad}");
     }
-    let set = assert_ok(&run_layr(&home, Some(&main_dir), &["sys", "config", "set", "git.origin", "https://github.com/org/app.git"]), "set git.origin");
+    let set = layr_ok(&home, Some(&main_dir), &["sys", "config", "set", "git.origin", "https://github.com/org/app.git"]);
     assert!(set.contains("feat") && set.contains("main"), "{set}");
-    let got = assert_ok(&run_layr(&home, Some(&feat_dir), &["sys", "config", "get", "git.origin"]), "get git.origin");
+    let got = layr_ok(&home, Some(&feat_dir), &["sys", "config", "get", "git.origin"]);
     assert_eq!(got.trim(), "https://github.com/org/app.git");
     for dir in [&main_dir, &feat_dir] {
         assert_eq!(git(dir, &["remote", "get-url", "origin"]).1, "https://github.com/org/app.git");
     }
-    assert_ok(&run_layr(&home, Some(&main_dir), &["sys", "config", "set", "git.origin", ""]), "unset git.origin");
+    layr_ok(&home, Some(&main_dir), &["sys", "config", "set", "git.origin", ""]);
     assert_eq!(git(&feat_dir, &["remote", "get-url", "origin"]).1, "git@github.com:org/app.git");
-    assert_ok(&run_layr(&home, Some(&main_dir), &["trust", "remote", "remove", "--local", "origin"]), "remove origin");
+    layr_ok(&home, Some(&main_dir), &["trust", "remote", "remove", "--local", "origin"]);
     assert_eq!(git(&feat_dir, &["remote", "-v"]).1, "");
     assert_eq!(git(&feat_dir, &["config", "core.checkStat"]).1, "minimal");
     let _ = fs::remove_dir_all(&home);

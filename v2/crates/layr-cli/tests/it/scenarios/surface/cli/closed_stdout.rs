@@ -1,13 +1,13 @@
 use std::fs;
 use std::process::Command;
-use crate::support::{assert_ok, layr_bin, run_layr, tmp_dir};
+use crate::support::{assert_ok, layr_bin, layr_ok, tmp_dir};
 
 #[cfg(unix)]
 #[test]
 fn closed_stdout_is_normal_for_text_and_json() {
     use std::{os::fd::OwnedFd, os::unix::net::UnixStream, process::Stdio};
     let home = tmp_dir("pipe");
-    assert_ok(&run_layr(&home, None, &["new", "app"]), "new");
+    layr_ok(&home, None, &["new", "app"]);
     for format in [None, Some("--json")] {
         let (reader, writer) = UnixStream::pair().unwrap();
         drop(reader);

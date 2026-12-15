@@ -10,6 +10,7 @@
 pub mod backend;
 pub mod config;
 pub mod cost;
+pub mod fixtures;
 pub mod proc;
 pub mod sandbox;
 pub mod template;
@@ -21,6 +22,61 @@ pub use layr_api as api;
 pub use proc::ChildGuard;
 pub use sandbox::{Cmd, Outcome, Sandbox};
 pub use template::Template;
+
+/// Atomically write UTF-8 text to `path` via an exclusively created unique sibling file +
+/// `sync_all` + rename, cleaning up the temp file only after exclusive creation succeeds.
+pub fn atomic_write_text(path: &std::path::Path, content: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("create parent dir {}", parent.display()))?;
+    let tmp = parent.join(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::now_v7().simple()
+    ));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .with_context(|| format!("create temp file {}", tmp.display()))?;
+    let res = (|| -> anyhow::Result<()> {
+        f.write_all(content.as_bytes())
+            .with_context(|| format!("write temp file {}", tmp.display()))?;
+        f.sync_all()
+            .with_context(|| format!("sync temp file {}", tmp.display()))?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Poll `cond` every `interval` until it returns `true` or `timeout` elapses.
+pub fn wait_until(
+    timeout: std::time::Duration,
+    interval: std::time::Duration,
+    mut cond: impl FnMut() -> bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if cond() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(interval);
+    }
+}
 
 /// Resolve the `layr` binary built by the calling crate's integration tests.
 /// Prefers the runtime `CARGO_BIN_EXE_layr` set by `cargo-nextest --archive-file`

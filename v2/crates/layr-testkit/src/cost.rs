@@ -49,32 +49,11 @@ pub fn assert_cost_golden_with_update(
     actual: &CostSnapshot,
     update: bool,
 ) -> Result<()> {
-    use std::io::Write;
     let norm_actual = normalize_snapshot(actual);
     if update {
-        let parent = golden_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
         let json = format!("{}\n", serde_json::to_string_pretty(&norm_actual)?);
-        let tmp = parent.join(format!(
-            ".golden-{}-{}.tmp",
-            std::process::id(),
-            uuid::Uuid::now_v7().simple()
-        ));
-        let res = (|| -> Result<()> {
-            let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-            f.write_all(json.as_bytes())?;
-            drop(f);
-            fs::rename(&tmp, golden_path)?;
-            Ok(())
-        })();
-        if let Err(err) = res {
-            let _ = fs::remove_file(&tmp);
-            return Err(err)
-                .with_context(|| format!("write golden cost {}", golden_path.display()));
-        }
+        crate::atomic_write_text(golden_path, &json)
+            .with_context(|| format!("write golden cost {}", golden_path.display()))?;
         return Ok(());
     }
     let raw = fs::read_to_string(golden_path).with_context(|| {

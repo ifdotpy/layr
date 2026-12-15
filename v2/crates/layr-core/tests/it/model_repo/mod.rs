@@ -4,11 +4,67 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use layr_core::{CommitOptions, Repo};
 use layr_objects::{GitObjKind, git_hash};
 use proptest::prelude::*;
+
+use crate::{CleanupDir, isolated_git_cmd};
+
+type Files = BTreeMap<String, Vec<u8>>;
+
+#[derive(Clone)]
+struct CommittedState {
+    heads: BTreeMap<String, String>,
+    main: Files,
+    priv_: Files,
+}
+
+fn commit_dirty_layer(
+    repo: &Repo,
+    layer: &str,
+    msg: String,
+    main_committed: &mut Files,
+    priv_committed: &mut Files,
+    working: &Files,
+    stack: &mut Vec<CommittedState>,
+) {
+    let commits = repo
+        .commit(
+            "main",
+            CommitOptions { message: msg, layer: Some(layer.into()), ..Default::default() },
+        )
+        .unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].layer.as_str(), layer);
+    if layer == "main" {
+        let files = repo.read_commit_files(&commits[0]).unwrap();
+        for rel in files.keys() {
+            assert!(
+                !rel.starts_with(".secret/"),
+                "LEAK: private path '{rel}' appeared in main commit {}",
+                commits[0].oid
+            );
+        }
+        *main_committed = working.clone();
+    } else {
+        *priv_committed = working.clone();
+    }
+    let heads = repo.get_line("main").unwrap().unwrap().layer_heads;
+    stack.push(CommittedState {
+        heads,
+        main: main_committed.clone(),
+        priv_: priv_committed.clone(),
+    });
+}
+
+fn assert_restored_state(repo: &Repo, main_dir: &Path, expected: &CommittedState, ctx: &str) {
+    let actual_heads = repo.get_line("main").unwrap().unwrap().layer_heads;
+    assert_eq!(actual_heads, expected.heads, "{ctx}: layer_heads mismatch");
+    let mut expected_disk = expected.main.clone();
+    expected_disk.extend(expected.priv_.clone());
+    assert_eq!(read_workspace_files(main_dir), expected_disk, "{ctx}: workspace files mismatch");
+}
 
 #[derive(Clone, Debug)]
 enum RepoOp {
@@ -58,25 +114,6 @@ fn read_workspace_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
-struct CleanupDir(PathBuf);
-impl Drop for CleanupDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn isolated_git_cmd() -> Command {
-    let mut cmd = Command::new("git");
-    for (k, _) in std::env::vars_os() {
-        if k.to_str().is_some_and(|s| s.starts_with("GIT_")) {
-            cmd.env_remove(&k);
-        }
-    }
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null");
-    cmd
-}
-
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 
@@ -122,11 +159,11 @@ proptest! {
 
         // Exact undo stack of committed states: (layer_heads, main_committed, priv_committed).
         let init_heads = repo.get_line("main").unwrap().unwrap().layer_heads;
-        let mut committed_stack: Vec<(
-            BTreeMap<String, String>,
-            BTreeMap<String, Vec<u8>>,
-            BTreeMap<String, Vec<u8>>,
-        )> = vec![(init_heads, main_committed.clone(), priv_committed.clone())];
+        let mut committed_stack = vec![CommittedState {
+            heads: init_heads,
+            main: main_committed.clone(),
+            priv_: priv_committed.clone(),
+        }];
         let mut undo_executed = 0usize;
 
         for (step, op) in ops.into_iter().enumerate() {
@@ -186,73 +223,38 @@ proptest! {
 
                     // Commit each dirty layer explicitly.
                     if main_dirty {
-                        let commits = repo
-                            .commit(
-                                "main",
-                                CommitOptions {
-                                    message: format!("step-{step}-main"),
-                                    layer: Some("main".into()),
-                                    ..Default::default()
-                                },
-                            )
-                            .unwrap();
-                        prop_assert_eq!(commits.len(), 1);
-                        prop_assert_eq!(commits[0].layer.as_str(), "main");
-                        let files = repo.read_commit_files(&commits[0]).unwrap();
-                        for rel in files.keys() {
-                            prop_assert!(
-                                !rel.starts_with(".secret/"),
-                                "LEAK: private path '{rel}' appeared in main commit {}",
-                                commits[0].oid
-                            );
-                        }
-                        main_committed = main_working.clone();
-                        let heads = repo.get_line("main").unwrap().unwrap().layer_heads;
-                        committed_stack.push((heads, main_committed.clone(), priv_committed.clone()));
+                        commit_dirty_layer(
+                            &repo,
+                            "main",
+                            format!("step-{step}-main"),
+                            &mut main_committed,
+                            &mut priv_committed,
+                            &main_working,
+                            &mut committed_stack,
+                        );
                     }
                     if priv_dirty {
-                        let commits = repo
-                            .commit(
-                                "main",
-                                CommitOptions {
-                                    message: format!("step-{step}-secrets"),
-                                    layer: Some("secrets".into()),
-                                    ..Default::default()
-                                },
-                            )
-                            .unwrap();
-                        prop_assert_eq!(commits.len(), 1);
-                        prop_assert_eq!(commits[0].layer.as_str(), "secrets");
-                        priv_committed = priv_working.clone();
-                        let heads = repo.get_line("main").unwrap().unwrap().layer_heads;
-                        committed_stack.push((heads, main_committed.clone(), priv_committed.clone()));
+                        commit_dirty_layer(
+                            &repo,
+                            "secrets",
+                            format!("step-{step}-secrets"),
+                            &mut main_committed,
+                            &mut priv_committed,
+                            &priv_working,
+                            &mut committed_stack,
+                        );
                     }
                 }
                 RepoOp::Undo => {
                     let clean = main_working == main_committed && priv_working == priv_committed;
                     if clean && committed_stack.len() > 1 {
-                        // Pop current committed state; undo MUST succeed and restore exact prior
-                        // head map AND complete workspace file set (zero stale files).
                         committed_stack.pop();
-                        let (expected_heads, exp_main, exp_priv) = committed_stack.last().unwrap().clone();
+                        let expected = committed_stack.last().unwrap().clone();
                         repo.undo().expect("undo of clean committed state must succeed");
                         undo_executed += 1;
-                        let actual_heads = repo.get_line("main").unwrap().unwrap().layer_heads;
-                        prop_assert_eq!(
-                            actual_heads,
-                            expected_heads,
-                            "undo did not restore exact prior layer_heads map"
-                        );
-                        main_committed = exp_main;
-                        priv_committed = exp_priv;
-                        let mut expected_disk = main_committed.clone();
-                        expected_disk.extend(priv_committed.clone());
-                        let actual_disk = read_workspace_files(&main_dir);
-                        prop_assert_eq!(
-                            actual_disk,
-                            expected_disk,
-                            "undo left stale or mismatched files on disk"
-                        );
+                        assert_restored_state(&repo, &main_dir, &expected, "random undo");
+                        main_committed = expected.main;
+                        priv_committed = expected.priv_;
                         main_working = main_committed.clone();
                         priv_working = priv_committed.clone();
                     }
@@ -263,36 +265,28 @@ proptest! {
         // Guarantee EVERY proptest case executes at least one real `Repo::undo()` with full
         // head-map and complete workspace file-set verification (never vacuous regardless of RNG seed).
         if undo_executed == 0 {
-            // Flush any pending working edits cleanly so workspace is clean before the guaranteed commit+undo pair.
             if main_working != main_committed {
-                repo.commit(
+                commit_dirty_layer(
+                    &repo,
                     "main",
-                    CommitOptions {
-                        message: "flush-main".into(),
-                        layer: Some("main".into()),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-                main_committed = main_working.clone();
-                let heads = repo.get_line("main").unwrap().unwrap().layer_heads;
-                committed_stack.push((heads, main_committed.clone(), priv_committed.clone()));
+                    "flush-main".into(),
+                    &mut main_committed,
+                    &mut priv_committed,
+                    &main_working,
+                    &mut committed_stack,
+                );
             }
             if priv_working != priv_committed {
-                repo.commit(
-                    "main",
-                    CommitOptions {
-                        message: "flush-secrets".into(),
-                        layer: Some("secrets".into()),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-                priv_committed = priv_working.clone();
-                let heads = repo.get_line("main").unwrap().unwrap().layer_heads;
-                committed_stack.push((heads, main_committed.clone(), priv_committed.clone()));
+                commit_dirty_layer(
+                    &repo,
+                    "secrets",
+                    "flush-secrets".into(),
+                    &mut main_committed,
+                    &mut priv_committed,
+                    &priv_working,
+                    &mut committed_stack,
+                );
             }
-            // Write and commit a temporary sentinel file, then undo it and verify it disappears from disk.
             fs::write(main_dir.join("undo_sentinel.txt"), b"undo-check\n").unwrap();
             repo.commit(
                 "main",
@@ -303,18 +297,10 @@ proptest! {
                 },
             )
             .unwrap();
-            let (expected_heads, exp_main, exp_priv) = committed_stack.last().unwrap().clone();
+            let expected = committed_stack.last().unwrap().clone();
             repo.undo().expect("guaranteed undo of sentinel commit must succeed");
             undo_executed += 1;
-            let actual_heads = repo.get_line("main").unwrap().unwrap().layer_heads;
-            prop_assert_eq!(actual_heads, expected_heads, "guaranteed undo head mismatch");
-            let mut expected_disk = exp_main;
-            expected_disk.extend(exp_priv);
-            prop_assert_eq!(
-                read_workspace_files(&main_dir),
-                expected_disk,
-                "guaranteed undo left stale sentinel or mismatched files on disk"
-            );
+            assert_restored_state(&repo, &main_dir, &expected, "guaranteed undo");
         }
         prop_assert!(undo_executed >= 1);
 

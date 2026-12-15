@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use crate::support::{assert_ok, layr_bin, run_layr, tmp_dir};
+use crate::support::{assert_ok, layr_bin, layr_ok, run_layr, tmp_dir};
 
 #[test]
 fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> anyhow::Result<()> {
@@ -50,7 +50,7 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     assert_eq!(cli(&["rev-parse", "refs/heads/main/nested"]), old);
     // A lagging remote cannot rewind the local main mirror, even on a dirty line.
     git(&side, &["update-ref", local, &old]);
-    assert_ok(&run_layr(&home, Some(&side), &["pull", "origin"]), "dirty pull");
+    layr_ok(&home, Some(&side), &["pull", "origin"]);
     assert_eq!(side_main(), new);
     assert_eq!(cli(&["rev-parse", "origin/main"]), old);
     assert!(!run_layr(&home, Some(&main), &["push", "origin", "--expect", &new]).status.success());
@@ -97,7 +97,7 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
     }
     cli(&["push", "origin", "--branch", "topic/nested"]);
     check("topic/nested", &new);
-    assert_ok(&run_layr(&home, Some(&side), &["push", "origin", "--branch", "topic/nested", "--force"]), "force");
+    layr_ok(&home, Some(&side), &["push", "origin", "--branch", "topic/nested", "--force"]);
     check("topic/nested", &old);
     check("main", &new);
     // A peer clone initializes HEAD before importing refs. A refresh must seed
@@ -133,7 +133,7 @@ fn git_tracking_refs_follow_confirmed_branches_without_touching_workspaces() -> 
         let alias = root.join("alias");
         std::os::unix::fs::symlink(&home, &alias)?;
         git(&side, &["update-ref", name, &old]);
-        assert_ok(&run_layr(&alias, Some(&main), &["--project", "app", "fetch", "origin"]), "aliased home");
+        layr_ok(&alias, Some(&main), &["--project", "app", "fetch", "origin"]);
         check("main", &new);
     }
     // A transport can finish between preparing a new workspace and publishing it.
