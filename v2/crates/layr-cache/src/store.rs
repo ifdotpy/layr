@@ -851,6 +851,11 @@ impl CacheManager {
                 Ok((reloc, eff_baseline)) => {
                     rep.warm_hit = true;
                     rep.exact_hit = entry.commit_oid == commit_oid;
+                    layr_objects::cost::inc(if rep.exact_hit {
+                        layr_objects::cost::Cost::CacheHitExact
+                    } else {
+                        layr_objects::cost::Cost::CacheHitAncestor
+                    });
                     rep.inherited_from = Some(entry.commit_oid);
                     rep.tree_id = Some(entry.tree_id);
                     rep.baseline_mtime = Some(eff_baseline);
@@ -884,6 +889,9 @@ impl CacheManager {
         )?))? {
             rep.diagnostic = Some("toolchain_changed: no compatible entry".into());
         }
+        // Any fallthrough past the warm-hit return above is a cache miss (empty,
+        // incompatible toolchain, or failed relocation).
+        layr_objects::cost::inc(layr_objects::cost::Cost::CacheMiss);
 
         // Never report an incompatible old build as usable on an explicit
         // warm. A newly forked line has already isolated rejected live copies.

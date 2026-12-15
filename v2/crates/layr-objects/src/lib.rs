@@ -1,3 +1,4 @@
+pub mod cost;
 pub mod crypto;
 pub mod git_codec;
 pub mod id;

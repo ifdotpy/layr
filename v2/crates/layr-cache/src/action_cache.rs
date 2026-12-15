@@ -1736,6 +1736,16 @@ fn write_counters(db: &ProjectDb, c: &PersistedCounters) -> Result<()> {
 }
 
 fn bump_counter(db: &ProjectDb, kind: CounterKind<'_>) -> Result<()> {
+    match kind {
+        CounterKind::Hit | CounterKind::DirectHit | CounterKind::RemoteHit | CounterKind::DirectRemoteHit => {
+            layr_objects::cost::inc(layr_objects::cost::Cost::ActionHits);
+        }
+        CounterKind::Miss => layr_objects::cost::inc(layr_objects::cost::Cost::ActionMisses),
+        CounterKind::Passthrough(_) => {
+            layr_objects::cost::inc(layr_objects::cost::Cost::ActionPassthroughs);
+        }
+        CounterKind::RemoteError => {}
+    }
     update_json_counters(db, STATS_FILE_NAME, |c: &mut PersistedCounters| match kind {
         CounterKind::Hit => c.hits += 1,
         CounterKind::DirectHit => {

@@ -9,12 +9,14 @@
 
 pub mod backend;
 pub mod config;
+pub mod cost;
 pub mod proc;
 pub mod sandbox;
 pub mod template;
 
 pub use backend::{Backend, Caps};
 pub use config::TestConfig;
+pub use cost::{Cost, CostSnapshot, Scaling, assert_cost_golden};
 pub use layr_api as api;
 pub use proc::ChildGuard;
 pub use sandbox::{Cmd, Outcome, Sandbox};

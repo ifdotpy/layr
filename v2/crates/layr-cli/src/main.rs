@@ -61,6 +61,10 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
+    /// Write deterministic cost counters JSON snapshot to `<path>` on exit
+    #[arg(long = "cost-out", global = true, hide = true)]
+    cost_out: Option<PathBuf>,
+
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -1236,7 +1240,7 @@ fn skip_global_flags(argv: &[String], mut i: usize) -> Option<usize> {
         if a == "--" {
             return None;
         }
-        if matches!(a, "--home" | "--project" | "-p" | "--line" | "-l" | "-C" | "--cwd") {
+        if matches!(a, "--home" | "--project" | "-p" | "--line" | "-l" | "-C" | "--cwd" | "--cost-out") {
             i += 2;
             continue;
         }
@@ -1245,6 +1249,7 @@ fn skip_global_flags(argv: &[String], mut i: usize) -> Option<usize> {
             || a.starts_with("--project=")
             || a.starts_with("--line=")
             || a.starts_with("--cwd=")
+            || a.starts_with("--cost-out=")
             || (a.starts_with("-p") && a.len() > 2)
             || (a.starts_with("-l") && a.len() > 2)
             || (a.starts_with("-C") && a.len() > 2)
@@ -1890,14 +1895,25 @@ fn main() -> ExitCode {
     }
     let argv = normalize_legacy_argv(env::args().collect());
     refuse_git_commit(&argv);
-    let cli = Cli::parse_from(argv);
+    let mut cli = Cli::parse_from(argv);
     let json_mode = cli.json;
-    match run_cli(cli).and_then(|code| {
+    let cost_out = cli.cost_out.take();
+    if cost_out.is_some() {
+        layr_objects::cost::enable();
+    }
+    let res = run_cli(cli).and_then(|code| {
         if let Some(err) = OUTPUT_ERROR.get() && err.kind() != std::io::ErrorKind::BrokenPipe {
             anyhow::bail!("writing stdout: {err}");
         }
         Ok(code)
-    }) {
+    });
+    if let Some(ref path) = cost_out
+        && let Err(e) = layr_objects::cost::write_snapshot(path)
+    {
+        eprintln!("error: write --cost-out {}: {e:#}", path.display());
+        return ExitCode::from(1);
+    }
+    match res {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(err) => {
             if json_mode {

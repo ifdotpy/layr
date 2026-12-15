@@ -1126,6 +1126,7 @@ impl Repo {
         let mut stat_updates = Vec::new();
         let mut seen_git_paths = HashSet::new();
         let links = self.walk_workspace(line, layers, &[], |rel, owner, path, meta| {
+            layr_objects::cost::inc(layr_objects::cost::Cost::FilesStat);
             let Some(files) = scan.git.get_mut(&owner) else {
                 scan.private.entry(owner).or_default().insert(rel, FlatFile::read(path, meta)?);
                 return Ok(());
@@ -1137,9 +1138,12 @@ impl Repo {
             if reusable && let Some(entry) = stat_map.get(&rel).filter(|e| e.matches(&stat))
                 && let Ok(oid) = GitOid::from_hex(&entry.git_oid)
             {
+                layr_objects::cost::inc(layr_objects::cost::Cost::StatCacheHits);
                 files.insert(rel, (GitTreeLeaf::from_git_mode(stat.mode as u32, oid), None));
             } else {
                 let file = FlatFile::read(path, meta)?;
+                layr_objects::cost::inc(layr_objects::cost::Cost::FilesHashed);
+                layr_objects::cost::add(layr_objects::cost::Cost::BytesHashed, file.bytes.len() as u64);
                 let oid = git_hash(GitObjKind::Blob, &file.bytes);
                 if reusable {
                     stat_updates.push((rel.clone(), StatEntry { git_oid: oid.to_hex(), ..stat }));

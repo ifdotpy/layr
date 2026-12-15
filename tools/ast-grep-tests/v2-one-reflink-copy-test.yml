@@ -1,0 +1,31 @@
+id: v2-one-reflink-copy
+valid:
+  - |
+    fn copy_via_helper(src: &Path, dst: &Path) {
+        let _ = layr_objects::reflink_file(src, dst);
+    }
+invalid:
+  - |
+    unsafe fn bypass_macos_qualified(a: *const i8, b: *const i8) {
+        let _ = libc::clonefile(a, b, 0);
+    }
+  - |
+    unsafe fn bypass_macos_imported(a: *const i8, b: *const i8) {
+        let _ = clonefile(a, b, 0);
+    }
+  - |
+    unsafe fn bypass_linux_const(d: i32, s: i32) {
+        let _ = libc::ioctl(d, libc::FICLONE as _, s);
+    }
+  - |
+    unsafe fn bypass_linux_magic(d: i32, s: i32) {
+        let _ = libc::ioctl(d, 0x40049409, s);
+    }
+  - |
+    fn bypass_rustix(d: &File, s: &File) {
+        let _ = rustix::fs::ioctl_ficlone(d, s);
+    }
+  - |
+    unsafe fn bypass_copy_file_range(i: i32, o: i32) {
+        let _ = libc::copy_file_range(i, std::ptr::null_mut(), o, std::ptr::null_mut(), 10, 0);
+    }

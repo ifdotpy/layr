@@ -133,10 +133,12 @@ impl TreeCache {
         let key = tree_ref.cache_key();
         if let Some(hit) = self.trees.read().unwrap().get(&key).cloned() {
             self.tree_hits.fetch_add(1, Ordering::Relaxed);
+            layr_objects::cost::inc(layr_objects::cost::Cost::TreeCacheHits);
             return Ok(hit);
         }
 
         self.tree_misses.fetch_add(1, Ordering::Relaxed);
+        layr_objects::cost::inc(layr_objects::cost::Cost::TreeCacheMisses);
         // Perform all disk I/O, decompression, and decryption OUTSIDE the write lock.
         let (decoded, virtual_subtrees) = match tree_ref {
             LowerTreeRef::Git(oid) => (Self::decode_git_tree_from_pool(pool, oid)?, Vec::new()),

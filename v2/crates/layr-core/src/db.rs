@@ -7,6 +7,18 @@ use rusqlite::{Connection, Transaction};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+fn attach_cost_trace(conn: &mut Connection) {
+    layr_objects::cost::inc(layr_objects::cost::Cost::DbOpens);
+    if layr_objects::cost::is_enabled() {
+        let _ = conn.trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(|_: rusqlite::trace::TraceEvent<'_>| {
+                layr_objects::cost::inc(layr_objects::cost::Cost::SqlStatements);
+            }),
+        );
+    }
+}
+
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
@@ -294,7 +306,8 @@ impl ProjectDb {
         };
         // Once the 16-byte SQLite header matched, ANY open/query error (including NotADatabase on
         // corrupted header bytes like byte 21, DatabaseCorrupt, Busy, or Locked) fails closed (`None`).
-        let conn = conn.ok()?;
+        let mut conn = conn.ok()?;
+        attach_cost_trace(&mut conn);
         conn.busy_timeout(Duration::from_millis(50)).ok()?;
         Some(conn)
     }
@@ -308,8 +321,9 @@ impl ProjectDb {
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(&path, flags)
+        let mut conn = Connection::open_with_flags(&path, flags)
             .with_context(|| format!("open existing sqlite {}", path.display()))?;
+        attach_cost_trace(&mut conn);
         conn.busy_timeout(BUSY_TIMEOUT)?;
         let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap_or(0);
         drop(conn);
@@ -325,8 +339,9 @@ impl ProjectDb {
     }
 
     pub fn connect(&self) -> Result<Connection> {
-        let conn = Connection::open(&self.path)
+        let mut conn = Connection::open(&self.path)
             .with_context(|| format!("open sqlite {}", self.path.display()))?;
+        attach_cost_trace(&mut conn);
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -488,6 +503,7 @@ impl ProjectDb {
 
     /// Execute a short IMMEDIATE write transaction (millisecond-transaction invariant).
     pub fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        layr_objects::cost::inc(layr_objects::cost::Cost::SqlWriteTxns);
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let out = f(&tx)?;

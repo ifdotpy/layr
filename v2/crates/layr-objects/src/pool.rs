@@ -179,6 +179,7 @@ impl ObjectPool {
     /// silently reuses a damaged loose object.
     fn atomic_write(&self, dst: &Path, bytes: &[u8], private: bool, min_len: u64) -> Result<()> {
         if is_valid_existing_file(dst, min_len) {
+            crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
             return Ok(());
         }
         if let Some(parent) = dst.parent() {
@@ -204,10 +205,15 @@ impl ObjectPool {
         }
         // On concurrent identical content-addressed writes, rename is atomic on POSIX.
         match fs::rename(&tmp, dst) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                crate::cost::inc(crate::cost::Cost::ObjectsWritten);
+                crate::cost::add(crate::cost::Cost::ObjectBytesWritten, bytes.len() as u64);
+                Ok(())
+            }
             Err(e) => {
                 let _ = fs::remove_file(&tmp);
                 if is_valid_existing_file(dst, min_len) {
+                    crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
                     Ok(())
                 } else {
                     Err(e.into())
@@ -301,6 +307,7 @@ impl ObjectPool {
         let id = ObjectId::hash_tagged(magic, payload);
         let path = self.blob_path(&id);
         if is_valid_existing_file(&path, MIN_BLOB_FRAME_LEN) {
+            crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
             return Ok(id);
         }
         let compressed = zstd_compress(payload)?;
@@ -327,6 +334,7 @@ impl ObjectPool {
             }
             bail!("missing object {id}");
         }
+        crate::cost::inc(crate::cost::Cost::ObjectReads);
         Ok(fs::read(&path)?)
     }
 
@@ -334,6 +342,7 @@ impl ObjectPool {
     pub fn put_blob_raw_frame(&self, expected_id: &ObjectId, frame: &[u8], private: bool) -> Result<()> {
         let dst = self.blob_path(expected_id);
         if is_valid_existing_file(&dst, MIN_BLOB_FRAME_LEN) {
+            crate::cost::inc(crate::cost::Cost::ObjectsDeduped);
             return Ok(());
         }
         if frame.len() < 12 {
@@ -439,6 +448,7 @@ impl ObjectPool {
             }
             bail!("missing git object {oid}");
         }
+        crate::cost::inc(crate::cost::Cost::ObjectReads);
         Ok(fs::read(&path)?)
     }
 

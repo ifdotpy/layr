@@ -128,13 +128,21 @@ impl Sandbox {
         S: AsRef<OsStr>,
     {
         let mut cmd = Command::new(bin.as_ref());
-        cmd.arg("--home").arg(&self.home);
-        cmd.args(args);
         self.apply_isolated_env(&mut cmd);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
-        Cmd { cmd, stdin_bytes: None, label: String::new() }
+        let prefix_args = vec![OsString::from("--home"), self.home.clone().into_os_string()];
+        let user_args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_os_string()).collect();
+        Cmd {
+            cmd,
+            prefix_args,
+            user_args,
+            is_layr: true,
+            stdin_bytes: None,
+            label: String::new(),
+            cost_file_dir: Some(self.root.clone()),
+        }
     }
 
     /// Build an arbitrary command inheriting this sandbox's isolated environment.
@@ -144,12 +152,20 @@ impl Sandbox {
         S: AsRef<OsStr>,
     {
         let mut cmd = Command::new(program);
-        cmd.args(args);
         self.apply_isolated_env(&mut cmd);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
-        Cmd { cmd, stdin_bytes: None, label: String::new() }
+        let user_args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_os_string()).collect();
+        Cmd {
+            cmd,
+            prefix_args: Vec::new(),
+            user_args,
+            is_layr: false,
+            stdin_bytes: None,
+            label: String::new(),
+            cost_file_dir: None,
+        }
     }
 }
 
@@ -180,8 +196,12 @@ pub fn scrub_hostile_env(cmd: &mut Command) {
 
 pub struct Cmd {
     cmd: Command,
+    prefix_args: Vec<OsString>,
+    user_args: Vec<OsString>,
+    is_layr: bool,
     stdin_bytes: Option<Vec<u8>>,
     label: String,
+    cost_file_dir: Option<PathBuf>,
 }
 
 impl Cmd {
@@ -210,6 +230,8 @@ impl Cmd {
     }
 
     pub fn run(mut self) -> Result<Outcome> {
+        self.cmd.args(&self.prefix_args);
+        self.cmd.args(&self.user_args);
         let output: Output = if let Some(input) = self.stdin_bytes.take() {
             let mut child = self
                 .cmd
@@ -275,6 +297,45 @@ impl Cmd {
             );
         }
         Ok(out)
+    }
+
+    /// Run a `layr` command with `--cost-out <tmp>` placed **before** the subcommand
+    /// (so `--` and child commands never swallow it), returning `(Outcome, CostSnapshot)`
+    /// regardless of exit code. Fails immediately if called on a non-`layr` `Sandbox::cmd()`.
+    pub fn measure_any(mut self) -> Result<(Outcome, crate::CostSnapshot)> {
+        if !self.is_layr {
+            bail!("Cmd::measure() can only be called on Sandbox::layr(), not arbitrary Sandbox::cmd()");
+        }
+        let dir = self
+            .cost_file_dir
+            .clone()
+            .unwrap_or_else(std::env::temp_dir);
+        let cost_path = dir.join(format!(".cost-{}.json", uuid::Uuid::now_v7().simple()));
+        self.prefix_args.push(OsString::from("--cost-out"));
+        self.prefix_args.push(cost_path.clone().into_os_string());
+        let out_res = self.run();
+        let snap_res = fs::read_to_string(&cost_path)
+            .with_context(|| format!("read cost snapshot {}", cost_path.display()))
+            .and_then(|s| serde_json::from_str::<crate::CostSnapshot>(&s).map_err(Into::into));
+        let _ = fs::remove_file(&cost_path);
+        let out = out_res?;
+        let snap = snap_res?;
+        Ok((out, snap))
+    }
+
+    /// Like `measure_any`, additionally asserting exit status 0.
+    pub fn measure(self) -> Result<(Outcome, crate::CostSnapshot)> {
+        let (out, snap) = self.measure_any()?;
+        if !out.success {
+            bail!(
+                "{} failed (exit={:?})\nstdout:\n{}\nstderr:\n{}",
+                if out.label.is_empty() { "command" } else { &out.label },
+                out.status_code,
+                out.stdout,
+                out.stderr
+            );
+        }
+        Ok((out, snap))
     }
 
     /// Run the command, assert exit 0, and verify **canonical DTO serialization**:

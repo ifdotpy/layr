@@ -27,6 +27,7 @@ pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {
             // SAFETY: null-terminated C paths, flags=0.
             let rc = unsafe { libc::clonefile(csrc.as_ptr(), cdst.as_ptr(), 0) };
             if rc == 0 {
+                crate::cost::inc(crate::cost::Cost::ReflinkFiles);
                 return Ok(());
             }
         }
@@ -46,6 +47,7 @@ pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {
                         let _ = d.set_modified(mtime);
                     }
                 }
+                crate::cost::inc(crate::cost::Cost::ReflinkFiles);
                 return Ok(());
             }
             drop(d);
@@ -54,7 +56,10 @@ pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {
     }
 
     let src_meta = fs::metadata(src).ok();
-    fs::copy(src, dst).with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
+    let copied = fs::copy(src, dst)
+        .with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
+    crate::cost::inc(crate::cost::Cost::CopyFallbackFiles);
+    crate::cost::add(crate::cost::Cost::CopyFallbackBytes, copied);
     if let Some(meta) = src_meta {
         if let Ok(mtime) = meta.modified() {
             if let Ok(f) = fs::OpenOptions::new().write(true).open(dst) {
@@ -102,6 +107,7 @@ fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool) -> Result<(
             // SAFETY: null-terminated C paths; APFS clonefile clones whole directory trees CoW.
             let rc = unsafe { libc::clonefile(csrc.as_ptr(), cdst.as_ptr(), 0) };
             if rc == 0 {
+                crate::cost::inc(crate::cost::Cost::ReflinkDirs);
                 return Ok(());
             }
             if !replace_existing && std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
