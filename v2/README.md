@@ -313,6 +313,26 @@ the FSKit volume. If Layr reports unsaved FSKit edits, copy the changes
 out of the volume before closing the line. Closing with `--force` discards
 both copies.
 
+## Continuous sync
+
+The local daemon syncs each project that has a remote with `sync = "continuous"`
+and a `peer://` URL. It runs a cycle every `LAYR_SYNC_INTERVAL_SECS` seconds
+(default 15), and soon after a write in a mounted line.
+
+A cycle does only the work that changed, per project and remote:
+
+- The pull sends the ETag of the last `/meta` reply. If the peer still has that
+  ETag, it answers `304 Not Modified`, and nothing is downloaded or applied.
+- The push is skipped while the local push snapshot is the same as at the last
+  successful push.
+- Every 10 minutes, a pair does a full pull and push again.
+
+A peer older than 2.12 sends no ETag, so the pull runs in full every cycle, as
+before. `layr daemon status` and `/_host/health` show the counts of the last
+cycle and the totals: pairs, `unchanged`, `pulled`, `pushed` and `failed`. Set
+`LAYR_SYNC_DEBUG=1` to print one line per cycle on the daemon's stderr. A peer
+counts its 304 replies in `layr_peer_meta_not_modified_total`.
+
 ## Updating the local daemon
 
 Run `layr daemon restart` with the new binary and inspect `layr daemon status`.
