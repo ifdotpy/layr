@@ -180,6 +180,27 @@ mod imp {
         let take_degraded = |local_only: bool| {
             remote_for(local_only).and_then(|r| r.take_degraded_notice())
         };
+        let finish_store = |local_only: bool,
+                            res: Result<Option<Box<dyn FnOnce(&PeerActionCache) -> bool + Send>>>,
+                            on_err: fn(&layr_core::ProjectDb)|
+         -> CcResp {
+            match res {
+                Ok(Some(push)) => {
+                    let degraded = take_degraded(local_only);
+                    if !local_only && let Some(rem) = entry.remote.clone() {
+                        let entry_bg = entry.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if !push(&rem) {
+                                on_err(&entry_bg.repo.db);
+                            }
+                        });
+                    }
+                    CcResp::Stored { degraded }
+                }
+                Ok(None) => CcResp::Stored { degraded: None },
+                Err(e) => CcResp::Error { message: e.to_string() },
+            }
+        };
         match req {
             CcReq::Lookup { args, ctx, local_only, .. } => {
                 let remote_ref = remote_for(local_only).map(|r| r as &dyn ActionCacheRemote);
@@ -195,24 +216,13 @@ mod imp {
                 }
             }
             CcReq::Store { prepared, local_only, .. } => {
-                match ActionCache::store_prepared(&entry.repo.pool, &entry.repo.db, &prepared) {
-                    Ok(Some((key, oid, payload))) => {
-                        let degraded = take_degraded(local_only);
-                        if !local_only {
-                            if let Some(rem) = entry.remote.clone() {
-                                let entry_bg = entry.clone();
-                                tokio::task::spawn_blocking(move || {
-                                    if !rem.put_action(&key, &oid, &payload) {
-                                        ActionCache::record_remote_error(&entry_bg.repo.db);
-                                    }
-                                });
-                            }
-                        }
-                        CcResp::Stored { degraded }
-                    }
-                    Ok(None) => CcResp::Stored { degraded: None },
-                    Err(e) => CcResp::Error { message: e.to_string() },
-                }
+                let res = ActionCache::store_prepared(&entry.repo.pool, &entry.repo.db, &prepared).map(|opt| {
+                    opt.map(|(key, oid, payload)| {
+                        Box::new(move |rem: &PeerActionCache| rem.put_action(&key, &oid, &payload))
+                            as Box<dyn FnOnce(&PeerActionCache) -> bool + Send>
+                    })
+                });
+                finish_store(local_only, res, ActionCache::record_remote_error)
             }
             CcReq::RustcLookup { args, ctx, local_only, .. } => {
                 let remote_ref = remote_for(local_only).map(|r| r as &dyn ActionCacheRemote);
@@ -226,26 +236,16 @@ mod imp {
                 }
             }
             CcReq::RustcStore { prepared, local_only, .. } => {
-                match RustcActionCache::store_prepared_with_manifest(&entry.repo.pool, &entry.repo.db, &prepared) {
-                    Ok(Some(stored)) => {
-                        let degraded = take_degraded(local_only);
-                        if !local_only {
-                            if let Some(rem) = entry.remote.clone() {
-                                let entry_bg = entry.clone();
-                                tokio::task::spawn_blocking(move || {
-                                    let ok = rem.put_action(&stored.action_key, &stored.action_oid, &stored.action_payload)
-                                        && rem.put_action(&stored.direct_key, &stored.manifest_oid, &stored.manifest_payload);
-                                    if !ok {
-                                        RustcActionCache::record_remote_error(&entry_bg.repo.db);
-                                    }
-                                });
-                            }
-                        }
-                        CcResp::Stored { degraded }
-                    }
-                    Ok(None) => CcResp::Stored { degraded: None },
-                    Err(e) => CcResp::Error { message: e.to_string() },
-                }
+                let res = RustcActionCache::store_prepared_with_manifest(&entry.repo.pool, &entry.repo.db, &prepared)
+                    .map(|opt| {
+                        opt.map(|stored| {
+                            Box::new(move |rem: &PeerActionCache| {
+                                rem.put_action(&stored.action_key, &stored.action_oid, &stored.action_payload)
+                                    && rem.put_action(&stored.direct_key, &stored.manifest_oid, &stored.manifest_payload)
+                            }) as Box<dyn FnOnce(&PeerActionCache) -> bool + Send>
+                        })
+                    });
+                finish_store(local_only, res, RustcActionCache::record_remote_error)
             }
         }
     }

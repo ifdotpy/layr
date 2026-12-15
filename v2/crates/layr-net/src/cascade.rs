@@ -172,91 +172,91 @@ impl ReadThroughCascade {
             misses: self.misses.load(Ordering::Relaxed),
         }
     }
-}
+    fn is_remote_backed_off(&self, name: &str) -> bool {
+        self.offline_until
+            .lock()
+            .ok()
+            .and_then(|g| g.get(name).copied())
+            .is_some_and(|until| std::time::Instant::now() < until)
+    }
 
-impl ReadThroughFetcher for ReadThroughCascade {
-    fn fetch_blob(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> {
-        // 1. Check in-memory prefetch cache first.
-        if let Ok(mut guard) = self.prefetch_blobs_cache.lock() {
-            if let Some(bytes) = guard.remove(id) {
-                self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
-                self.blob_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(bytes));
-            }
+    fn mark_remote_backoff(&self, name: &str) {
+        if let Ok(mut guard) = self.offline_until.lock() {
+            guard.insert(name.to_string(), std::time::Instant::now() + PEER_OFFLINE_BACKOFF);
+        }
+    }
+
+    fn fetch_through<K: Eq + std::hash::Hash>(
+        &self,
+        key: &K,
+        prefetch_cache: &Mutex<HashMap<K, Vec<u8>>>,
+        hit_counter: &AtomicU64,
+        peer_get: impl Fn(&PeerClient) -> Result<Option<Vec<u8>>>,
+        s3_get: impl Fn(&S3Store) -> Result<Option<Vec<u8>>>,
+        validate: impl Fn(&[u8]) -> bool,
+    ) -> Result<Option<Vec<u8>>> {
+        if let Some(bytes) = prefetch_cache.lock().ok().and_then(|mut g| g.remove(key)) {
+            self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+            hit_counter.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(bytes));
         }
 
-        // 2. Try remotes in ascending priority order (nearest -> farthest),
-        // skipping peers currently in short offline backoff so a sleeping laptop
-        // never stalls repeated chunk reads.
         for remote in self.remotes.iter() {
-            if let Ok(guard) = self.offline_until.lock() {
-                if let Some(until) = guard.get(&remote.name) {
-                    if std::time::Instant::now() < *until {
-                        continue;
-                    }
-                }
+            if self.is_remote_backed_off(&remote.name) {
+                continue;
             }
             let fetched = match &remote.backend {
-                CascadeBackend::Peer(client) => match client.get_blob_blocking(id) {
+                CascadeBackend::Peer(client) => match peer_get(client) {
                     Ok(opt) => opt,
                     Err(_) => {
-                        if let Ok(mut guard) = self.offline_until.lock() {
-                            guard.insert(remote.name.clone(), std::time::Instant::now() + PEER_OFFLINE_BACKOFF);
-                        }
+                        self.mark_remote_backoff(&remote.name);
                         None
                     }
                 },
-                CascadeBackend::S3(store) => store.get_blob(id).ok().flatten(),
+                CascadeBackend::S3(store) => s3_get(store).ok().flatten(),
             };
-            if let Some(bytes) = fetched {
-                if validate_raw_blob_frame(&bytes).is_ok() {
-                    self.blob_hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(Some(bytes));
-                }
+            if let Some(bytes) = fetched && validate(&bytes) {
+                hit_counter.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(bytes));
             }
         }
 
         self.misses.fetch_add(1, Ordering::Relaxed);
         Ok(None)
     }
+}
+
+fn cache_prefetched<K: Eq + std::hash::Hash>(
+    cache: &Mutex<HashMap<K, Vec<u8>>>,
+    key: K,
+    bytes: Vec<u8>,
+) {
+    if let Ok(mut g) = cache.lock() && g.len() < MAX_PREFETCH_CACHE_ENTRIES {
+        g.insert(key, bytes);
+    }
+}
+
+impl ReadThroughFetcher for ReadThroughCascade {
+    fn fetch_blob(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> {
+        self.fetch_through(
+            id,
+            &self.prefetch_blobs_cache,
+            &self.blob_hits,
+            |c| c.get_blob_blocking(id),
+            |s| s.get_blob(id),
+            |b| validate_raw_blob_frame(b).is_ok(),
+        )
+    }
 
     fn fetch_git(&self, oid: &GitOid) -> Result<Option<Vec<u8>>> {
-        if let Ok(mut guard) = self.prefetch_git_cache.lock() {
-            if let Some(bytes) = guard.remove(oid) {
-                self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
-                self.git_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(bytes));
-            }
-        }
-
-        for remote in self.remotes.iter() {
-            if let Ok(guard) = self.offline_until.lock() {
-                if let Some(until) = guard.get(&remote.name) {
-                    if std::time::Instant::now() < *until {
-                        continue;
-                    }
-                }
-            }
-            let fetched = match &remote.backend {
-                CascadeBackend::Peer(client) => match client.get_git_blocking(oid) {
-                    Ok(opt) => opt,
-                    Err(_) => {
-                        if let Ok(mut guard) = self.offline_until.lock() {
-                            guard.insert(remote.name.clone(), std::time::Instant::now() + PEER_OFFLINE_BACKOFF);
-                        }
-                        None
-                    }
-                },
-                CascadeBackend::S3(store) => store.get_git(oid).ok().flatten(),
-            };
-            if let Some(bytes) = fetched {
-                self.git_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(bytes));
-            }
-        }
-
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        Ok(None)
+        self.fetch_through(
+            oid,
+            &self.prefetch_git_cache,
+            &self.git_hits,
+            |c| c.get_git_blocking(oid),
+            |s| s.get_git(oid),
+            |_| true,
+        )
     }
 
     /// Batched background prefetch of missing chunks/blobs across priority-ordered remotes.
@@ -332,10 +332,8 @@ impl ReadThroughFetcher for ReadThroughCascade {
                                     fetched_ids.insert(id);
                                     if let Some(ref p) = pool {
                                         let _ = p.put_blob_raw_frame(&id, &frame, false);
-                                    } else if let Ok(mut g) = cache.lock() {
-                                        if g.len() < MAX_PREFETCH_CACHE_ENTRIES {
-                                            g.insert(id, frame);
-                                        }
+                                    } else {
+                                        cache_prefetched(&cache, id, frame);
                                     }
                                 }
                             }
@@ -357,10 +355,8 @@ impl ReadThroughFetcher for ReadThroughCascade {
                                     done.insert(id);
                                     if let Some(ref p) = pool_clone {
                                         let _ = p.put_blob_raw_frame(&id, &frame, false);
-                                    } else if let Ok(mut g) = cache_clone.lock() {
-                                        if g.len() < MAX_PREFETCH_CACHE_ENTRIES {
-                                            g.insert(id, frame);
-                                        }
+                                    } else {
+                                        cache_prefetched(&cache_clone, id, frame);
                                     }
                                 }
                             }
@@ -412,10 +408,8 @@ impl ReadThroughFetcher for ReadThroughCascade {
                             done.insert(oid);
                             if let Some(ref p) = pool {
                                 let _ = p.put_git_raw(&oid, &raw);
-                            } else if let Ok(mut g) = cache.lock() {
-                                if g.len() < MAX_PREFETCH_CACHE_ENTRIES {
-                                    g.insert(oid, raw);
-                                }
+                            } else {
+                                cache_prefetched(&cache, oid, raw);
                             }
                         }
                     }

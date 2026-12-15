@@ -7,10 +7,159 @@
 //! Never holds its mutex across disk I/O, decompression, decryption, or buffer drops.
 
 use layr_objects::{GitOid, LayerKey, ObjectId};
+use std::borrow::Borrow;
 use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Generic stamped LRU map (`HashMap` + lazy chronological `VecDeque`).
+///
+/// Evicted and drained values are returned to the caller so heavy drops (`Arc<Vec<u8>>`,
+/// `Arc<File>`) can execute outside any mutex.
+pub struct StampedLru<K, V> {
+    map: HashMap<K, (V, u64)>,
+    order: VecDeque<(K, u64)>,
+    next_stamp: u64,
+}
+
+impl<K: Eq + Hash + Clone, V> Default for StampedLru<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: Eq + Hash + Clone, V> StampedLru<K, V> {
+    pub fn new() -> Self {
+        Self { map: HashMap::new(), order: VecDeque::new(), next_stamp: 1 }
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            map: HashMap::with_capacity(cap),
+            order: VecDeque::with_capacity(cap.saturating_mul(2)),
+            next_stamp: 1,
+        }
+    }
+
+    pub fn len(&self) -> usize { self.map.len() }
+
+    pub fn contains_key<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        self.map.contains_key(key)
+    }
+
+    pub fn get<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        self.map.get(key).map(|(v, _)| v)
+    }
+
+    pub fn get_mut<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+    {
+        self.map.get_mut(key).map(|(v, _)| v)
+    }
+
+    fn alloc_stamp(&mut self) -> u64 {
+        let s = self.next_stamp;
+        self.next_stamp = self.next_stamp.wrapping_add(1).max(1);
+        s
+    }
+
+    /// Promote `key` to MRU and return a shared reference to its value if present.
+    pub fn touch<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        let owned = self.map.get_key_value(key)?.0.clone();
+        let stamp = self.alloc_stamp();
+        self.order.push_back((owned, stamp));
+        if let Some((_, s)) = self.map.get_mut(key) {
+            *s = stamp;
+        }
+        self.compact_if_needed();
+        self.map.get(key).map(|(v, _)| v)
+    }
+
+    /// Insert or replace `key` as MRU, returning the displaced value if any.
+    pub fn insert(&mut self, key: K, val: V) -> Option<V> {
+        let stamp = self.alloc_stamp();
+        let old = self.map.insert(key.clone(), (val, stamp)).map(|(v, _)| v);
+        self.order.push_back((key, stamp));
+        self.compact_if_needed();
+        old
+    }
+
+    pub fn remove<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        let removed = self.map.remove(key).map(|(v, _)| v);
+        if removed.is_some() {
+            self.compact_if_needed();
+        }
+        removed
+    }
+
+    /// Pop the oldest still-live `(key, stamp)` entry from the queue without removing it from `map`.
+    pub fn pop_oldest_live(&mut self) -> Option<(K, u64)> {
+        while let Some((k, s)) = self.order.pop_front() {
+            if self.map.get(&k).is_some_and(|(_, cur)| *cur == s) {
+                return Some((k, s));
+            }
+        }
+        None
+    }
+
+    /// Re-insert skipped `(key, stamp)` entries at the front preserving their original LRU order.
+    pub fn requeue_front(&mut self, skipped: Vec<(K, u64)>) {
+        for item in skipped.into_iter().rev() {
+            self.order.push_front(item);
+        }
+        self.compact_if_needed();
+    }
+
+    /// Remove and return the least-recently-used live `(key, value)`.
+    pub fn pop_lru(&mut self) -> Option<(K, V)> {
+        let (k, _) = self.pop_oldest_live()?;
+        self.map.remove(&k).map(|(v, _)| (k, v))
+    }
+
+    /// Evict LRU entries until `self.len() <= max_len`, returning all evicted values.
+    pub fn evict_to_len(&mut self, max_len: usize) -> Vec<V> {
+        let mut evicted = Vec::new();
+        while self.map.len() > max_len {
+            let Some((_, v)) = self.pop_lru() else { break };
+            evicted.push(v);
+        }
+        self.compact_if_needed();
+        evicted
+    }
+
+    pub fn drain_values(&mut self) -> Vec<V> {
+        self.order.clear();
+        self.map.drain().map(|(_, (v, _))| v).collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.order.clear();
+        self.map.clear();
+    }
+
+    pub fn compact_if_needed(&mut self) {
+        if self.order.len() > self.map.len().saturating_mul(4).max(64) {
+            let map = &self.map;
+            self.order
+                .retain(|(k, s)| map.get(k).is_some_and(|(_, cur)| *cur == *s));
+        }
+    }
+}
 
 /// Default memory budget for [`ChunkCache`] (64 MiB).
 pub const DEFAULT_CHUNK_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -55,16 +204,8 @@ pub struct ChunkCacheStats {
     pub evictions: u64,
 }
 
-struct CachedChunk {
-    data: Arc<Vec<u8>>,
-    stamp: u64,
-}
-
 struct LruState {
-    map: HashMap<ChunkCacheKey, CachedChunk>,
-    /// Chronological access queue `(key, stamp)`; stale entries are lazily skipped on eviction.
-    order: VecDeque<(ChunkCacheKey, u64)>,
-    next_stamp: u64,
+    lru: StampedLru<ChunkCacheKey, Arc<Vec<u8>>>,
     used_bytes: usize,
 }
 
@@ -83,9 +224,7 @@ pub struct ChunkCache {
 
 impl std::fmt::Debug for ChunkCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ChunkCache")
-            .field("stats", &self.stats())
-            .finish()
+        f.debug_struct("ChunkCache").field("stats", &self.stats()).finish()
     }
 }
 
@@ -100,12 +239,7 @@ impl ChunkCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
-            inner: Mutex::new(LruState {
-                map: HashMap::new(),
-                order: VecDeque::new(),
-                next_stamp: 1,
-                used_bytes: 0,
-            }),
+            inner: Mutex::new(LruState { lru: StampedLru::new(), used_bytes: 0 }),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
@@ -114,29 +248,15 @@ impl ChunkCache {
     }
 
     #[inline]
-    pub fn max_bytes(&self) -> usize {
-        self.max_bytes
-    }
-
+    pub fn max_bytes(&self) -> usize { self.max_bytes }
     #[inline]
-    pub fn hits(&self) -> u64 {
-        self.hits.load(Ordering::Relaxed)
-    }
-
+    pub fn hits(&self) -> u64 { self.hits.load(Ordering::Relaxed) }
     #[inline]
-    pub fn misses(&self) -> u64 {
-        self.misses.load(Ordering::Relaxed)
-    }
-
+    pub fn misses(&self) -> u64 { self.misses.load(Ordering::Relaxed) }
     #[inline]
-    pub fn evictions(&self) -> u64 {
-        self.evictions.load(Ordering::Relaxed)
-    }
-
+    pub fn evictions(&self) -> u64 { self.evictions.load(Ordering::Relaxed) }
     #[inline]
-    pub fn bytes_used(&self) -> usize {
-        self.bytes_used.load(Ordering::Relaxed)
-    }
+    pub fn bytes_used(&self) -> usize { self.bytes_used.load(Ordering::Relaxed) }
 
     /// Look up `key` in the cache, promoting it to MRU on hit.
     pub fn get(&self, key: &ChunkCacheKey) -> Option<Arc<Vec<u8>>> {
@@ -144,22 +264,13 @@ impl ChunkCache {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let mut g = self.inner.lock().unwrap();
-        let stamp = g.next_stamp;
-        if let Some(entry) = g.map.get_mut(key) {
-            entry.stamp = stamp;
-            let data = entry.data.clone();
-            g.next_stamp = g.next_stamp.wrapping_add(1).max(1);
-            g.order.push_back((key.clone(), stamp));
-            Self::compact_queue_if_needed(&mut g);
-            drop(g);
+        let hit = self.inner.lock().unwrap().lru.touch(key).cloned();
+        if hit.is_some() {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            Some(data)
         } else {
-            drop(g);
             self.misses.fetch_add(1, Ordering::Relaxed);
-            None
         }
+        hit
     }
 
     /// Insert `data` under `key`, evicting least-recently-used entries while `used_bytes > max_bytes`.
@@ -175,35 +286,18 @@ impl ChunkCache {
         let mut evicted: Vec<Arc<Vec<u8>>> = Vec::new();
         {
             let mut g = self.inner.lock().unwrap();
-            let stamp = g.next_stamp;
-            g.next_stamp = g.next_stamp.wrapping_add(1).max(1);
-
-            if let Some(old) = g.map.insert(key.clone(), CachedChunk { data, stamp }) {
-                g.used_bytes = g.used_bytes.saturating_sub(old.data.len());
-                evicted.push(old.data);
+            if let Some(old) = g.lru.insert(key, data) {
+                g.used_bytes = g.used_bytes.saturating_sub(old.len());
+                evicted.push(old);
             }
             g.used_bytes = g.used_bytes.saturating_add(len);
-            g.order.push_back((key, stamp));
-
             while g.used_bytes > self.max_bytes {
-                if let Some((cand_key, cand_stamp)) = g.order.pop_front() {
-                    let is_current = g
-                        .map
-                        .get(&cand_key)
-                        .map(|e| e.stamp == cand_stamp)
-                        .unwrap_or(false);
-                    if is_current {
-                        if let Some(removed) = g.map.remove(&cand_key) {
-                            g.used_bytes = g.used_bytes.saturating_sub(removed.data.len());
-                            evicted.push(removed.data);
-                            self.evictions.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                } else {
-                    break;
-                }
+                let Some((_, removed)) = g.lru.pop_lru() else { break };
+                g.used_bytes = g.used_bytes.saturating_sub(removed.len());
+                evicted.push(removed);
+                self.evictions.fetch_add(1, Ordering::Relaxed);
             }
-            Self::compact_queue_if_needed(&mut g);
+            g.lru.compact_if_needed();
             self.bytes_used.store(g.used_bytes, Ordering::Relaxed);
         }
         drop(evicted);
@@ -224,12 +318,11 @@ impl ChunkCache {
 
     /// Drop all cached entries and reset `bytes_used` to `0`.
     pub fn clear(&self) {
-        let drained: Vec<CachedChunk> = {
+        let drained = {
             let mut g = self.inner.lock().unwrap();
-            g.order.clear();
             g.used_bytes = 0;
             self.bytes_used.store(0, Ordering::Relaxed);
-            g.map.drain().map(|(_, v)| v).collect()
+            g.lru.drain_values()
         };
         drop(drained);
     }
@@ -238,20 +331,12 @@ impl ChunkCache {
     pub fn stats(&self) -> ChunkCacheStats {
         let g = self.inner.lock().unwrap();
         ChunkCacheStats {
-            entries: g.map.len(),
+            entries: g.lru.len(),
             max_bytes: self.max_bytes,
             bytes_used: g.used_bytes,
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
-            evictions: self.evictions.load(Ordering::Relaxed),
-        }
-    }
-
-    fn compact_queue_if_needed(g: &mut LruState) {
-        if g.order.len() > g.map.len().saturating_mul(4).max(64) {
-            let map = &g.map;
-            g.order
-                .retain(|(k, s)| map.get(k).map(|e| e.stamp == *s).unwrap_or(false));
+            hits: self.hits(),
+            misses: self.misses(),
+            evictions: self.evictions(),
         }
     }
 }
@@ -281,15 +366,11 @@ struct HydratedAssetEntry {
     disk_path: PathBuf,
     bytes: u64,
     pinned: bool,
-    stamp: u64,
 }
 
 struct AssetBudgetState {
     max_bytes: u64,
-    entries: HashMap<String, HydratedAssetEntry>,
-    /// Chronological access queue `(rel_path, stamp)`; stale entries are lazily skipped.
-    order: VecDeque<(String, u64)>,
-    next_stamp: u64,
+    lru: StampedLru<String, HydratedAssetEntry>,
     hydrated_bytes: u64,
     pinned_bytes: u64,
     pinned_count: usize,
@@ -308,9 +389,7 @@ pub struct AssetHydrationBudget {
 
 impl std::fmt::Debug for AssetHydrationBudget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AssetHydrationBudget")
-            .field("stats", &self.stats())
-            .finish()
+        f.debug_struct("AssetHydrationBudget").field("stats", &self.stats()).finish()
     }
 }
 
@@ -320,9 +399,7 @@ impl AssetHydrationBudget {
         Self {
             inner: Mutex::new(AssetBudgetState {
                 max_bytes,
-                entries: HashMap::new(),
-                order: VecDeque::new(),
-                next_stamp: 1,
+                lru: StampedLru::new(),
                 hydrated_bytes: 0,
                 pinned_bytes: 0,
                 pinned_count: 0,
@@ -332,15 +409,8 @@ impl AssetHydrationBudget {
         }
     }
 
-    /// Return the configured maximum hydrated byte budget.
-    pub fn max_bytes(&self) -> u64 {
-        self.inner.lock().unwrap().max_bytes
-    }
-
-    /// Update the configured maximum hydrated byte budget.
-    pub fn set_max_bytes(&self, max_bytes: u64) {
-        self.inner.lock().unwrap().max_bytes = max_bytes;
-    }
+    pub fn max_bytes(&self) -> u64 { self.inner.lock().unwrap().max_bytes }
+    pub fn set_max_bytes(&self, max_bytes: u64) { self.inner.lock().unwrap().max_bytes = max_bytes; }
 
     /// Record (or update) a hydrated asset at `rel_path` backed on disk by `disk_path`.
     pub fn record_hydrated(&self, rel_path: &str, disk_path: PathBuf, bytes: u64, pinned: bool) {
@@ -348,18 +418,7 @@ impl AssetHydrationBudget {
             return;
         }
         let mut g = self.inner.lock().unwrap();
-        let stamp = g.next_stamp;
-        g.next_stamp = g.next_stamp.wrapping_add(1).max(1);
-
-        if let Some(old) = g.entries.insert(
-            rel_path.to_string(),
-            HydratedAssetEntry {
-                disk_path,
-                bytes,
-                pinned,
-                stamp,
-            },
-        ) {
+        if let Some(old) = g.lru.insert(rel_path.to_string(), HydratedAssetEntry { disk_path, bytes, pinned }) {
             g.hydrated_bytes = g.hydrated_bytes.saturating_sub(old.bytes);
             if old.pinned {
                 g.pinned_bytes = g.pinned_bytes.saturating_sub(old.bytes);
@@ -371,26 +430,17 @@ impl AssetHydrationBudget {
             g.pinned_bytes = g.pinned_bytes.saturating_add(bytes);
             g.pinned_count = g.pinned_count.saturating_add(1);
         }
-        g.order.push_back((rel_path.to_string(), stamp));
-        Self::compact_queue_if_needed(&mut g);
     }
 
     /// Promote `rel_path` to most-recently-used in the eviction queue.
     pub fn touch(&self, rel_path: &str) {
-        let mut g = self.inner.lock().unwrap();
-        let stamp = g.next_stamp;
-        if let Some(entry) = g.entries.get_mut(rel_path) {
-            entry.stamp = stamp;
-            g.next_stamp = g.next_stamp.wrapping_add(1).max(1);
-            g.order.push_back((rel_path.to_string(), stamp));
-            Self::compact_queue_if_needed(&mut g);
-        }
+        self.inner.lock().unwrap().lru.touch(rel_path);
     }
 
     /// Mark or unmark `rel_path` as pinned (pinned entries are never evicted).
     pub fn set_pinned(&self, rel_path: &str, pinned: bool) {
         let mut g = self.inner.lock().unwrap();
-        let bytes = match g.entries.get_mut(rel_path) {
+        let bytes = match g.lru.get_mut(rel_path) {
             Some(entry) if entry.pinned != pinned => {
                 entry.pinned = pinned;
                 entry.bytes
@@ -406,36 +456,24 @@ impl AssetHydrationBudget {
         }
     }
 
-    /// Return `true` if `rel_path` is currently tracked as hydrated.
     pub fn is_hydrated(&self, rel_path: &str) -> bool {
-        self.inner.lock().unwrap().entries.contains_key(rel_path)
+        self.inner.lock().unwrap().lru.contains_key(rel_path)
     }
 
-    /// Return `true` if `rel_path` is currently tracked and pinned.
     pub fn is_pinned(&self, rel_path: &str) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .entries
-            .get(rel_path)
-            .map(|e| e.pinned)
-            .unwrap_or(false)
+        self.inner.lock().unwrap().lru.get(rel_path).is_some_and(|e| e.pinned)
     }
 
     /// Stop tracking `rel_path` without deleting its disk file.
     pub fn remove(&self, rel_path: &str) -> bool {
         let mut g = self.inner.lock().unwrap();
-        if let Some(removed) = g.entries.remove(rel_path) {
-            g.hydrated_bytes = g.hydrated_bytes.saturating_sub(removed.bytes);
-            if removed.pinned {
-                g.pinned_bytes = g.pinned_bytes.saturating_sub(removed.bytes);
-                g.pinned_count = g.pinned_count.saturating_sub(1);
-            }
-            Self::compact_queue_if_needed(&mut g);
-            true
-        } else {
-            false
+        let Some(removed) = g.lru.remove(rel_path) else { return false };
+        g.hydrated_bytes = g.hydrated_bytes.saturating_sub(removed.bytes);
+        if removed.pinned {
+            g.pinned_bytes = g.pinned_bytes.saturating_sub(removed.bytes);
+            g.pinned_count = g.pinned_count.saturating_sub(1);
         }
+        true
     }
 
     /// Evict oldest **unpinned** hydrated entries until `hydrated_bytes <= max_bytes`.
@@ -444,28 +482,18 @@ impl AssetHydrationBudget {
     /// `ErrorKind::NotFound`. Pinned entries are NEVER evicted.
     pub fn evict_to_budget(&self) -> AssetEvictionStats {
         let mut g = self.inner.lock().unwrap();
-        let mut evicted_files = 0u64;
-        let mut evicted_bytes = 0u64;
+        let (mut evicted_files, mut evicted_bytes) = (0u64, 0u64);
         let mut evicted_paths = Vec::new();
-        let mut skipped: Vec<(String, u64)> = Vec::new();
+        let mut skipped = Vec::new();
 
         while g.hydrated_bytes > g.max_bytes {
-            let Some((cand_key, cand_stamp)) = g.order.pop_front() else {
-                break;
-            };
-            let Some(entry) = g.entries.get(&cand_key) else {
-                continue;
-            };
-            if entry.stamp != cand_stamp {
-                continue;
-            }
+            let Some((cand_key, cand_stamp)) = g.lru.pop_oldest_live() else { break };
+            let Some(entry) = g.lru.get(&cand_key) else { continue };
             if entry.pinned {
                 skipped.push((cand_key, cand_stamp));
                 continue;
             }
-
-            let disk_path = entry.disk_path.clone();
-            match std::fs::remove_file(&disk_path) {
+            match std::fs::remove_file(&entry.disk_path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => {
@@ -473,8 +501,7 @@ impl AssetHydrationBudget {
                     continue;
                 }
             }
-
-            if let Some(removed) = g.entries.remove(&cand_key) {
+            if let Some(removed) = g.lru.remove(&cand_key) {
                 g.hydrated_bytes = g.hydrated_bytes.saturating_sub(removed.bytes);
                 g.evicted_files = g.evicted_files.saturating_add(1);
                 g.evicted_bytes = g.evicted_bytes.saturating_add(removed.bytes);
@@ -484,11 +511,7 @@ impl AssetHydrationBudget {
             }
         }
 
-        for item in skipped.into_iter().rev() {
-            g.order.push_front(item);
-        }
-        Self::compact_queue_if_needed(&mut g);
-
+        g.lru.requeue_front(skipped);
         AssetEvictionStats {
             evicted_files,
             evicted_bytes,
@@ -504,18 +527,10 @@ impl AssetHydrationBudget {
             max_bytes: g.max_bytes,
             hydrated_bytes: g.hydrated_bytes,
             pinned_bytes: g.pinned_bytes,
-            entry_count: g.entries.len(),
+            entry_count: g.lru.len(),
             pinned_count: g.pinned_count,
             evicted_files: g.evicted_files,
             evicted_bytes: g.evicted_bytes,
-        }
-    }
-
-    fn compact_queue_if_needed(g: &mut AssetBudgetState) {
-        if g.order.len() > g.entries.len().saturating_mul(4).max(64) {
-            let entries = &g.entries;
-            g.order
-                .retain(|(k, s)| entries.get(k).map(|e| e.stamp == *s).unwrap_or(false));
         }
     }
 }

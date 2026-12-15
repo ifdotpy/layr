@@ -883,72 +883,148 @@ impl ObjectPool {
         let now = SystemTime::now();
         let mut report = GcReport::default();
 
-        // Expand chunk manifests for all live blobs (fail-closed: skip blob sweep if any read fails).
-        let mut expanded = HashSet::with_capacity(live_blobs.len());
-        let mut complete_blob_mark = sweep_blobs;
-        if sweep_blobs {
-            for id in live_blobs {
-                if self.collect_blob_closure(id, &mut expanded).is_err() {
-                    complete_blob_mark = false;
-                    break;
+        // Expand chunk manifests transitively for all live blobs in parallel (fail-closed on any read/verify error).
+        let expanded: Option<HashSet<ObjectId>> = if sweep_blobs {
+            let mut all: HashSet<ObjectId> = live_blobs.iter().copied().collect();
+            let mut frontier: Vec<ObjectId> = live_blobs.iter().copied().collect();
+            let mut ok = true;
+            while !frontier.is_empty() && ok {
+                let batch: Result<Vec<Vec<ObjectId>>> = frontier
+                    .par_iter()
+                    .map(|id| {
+                        let frame = fs::read(self.blob_path(id))?;
+                        match decode_and_verify_blob_frame(id, &frame)? {
+                            DecodedBlobFrame::Raw(_) => Ok(Vec::new()),
+                            DecodedBlobFrame::Chunked(m) => {
+                                for cid in &m.chunks {
+                                    if !self.blob_path(cid).exists() {
+                                        bail!("missing chunk {cid} referenced by manifest {id}");
+                                    }
+                                }
+                                Ok(m.chunks)
+                            }
+                        }
+                    })
+                    .collect();
+                match batch {
+                    Ok(chunks) => {
+                        frontier.clear();
+                        for list in chunks {
+                            for cid in list {
+                                if all.insert(cid) { frontier.push(cid); }
+                            }
+                        }
+                    }
+                    Err(_) => { ok = false; }
                 }
             }
-        }
-
-        let mut sweep_bucket_dir = |subdir: &str, require_prefix2: bool, is_live: &dyn Fn(&str, &str) -> Option<bool>| {
-            let Ok(buckets) = fs::read_dir(self.root.join(subdir)) else { return };
-            for b in buckets.flatten() {
-                let prefix = b.file_name().to_string_lossy().to_string();
-                if require_prefix2 && prefix.len() != 2 { continue; }
-                let Ok(files) = fs::read_dir(b.path()) else { continue };
-                for f in files.flatten() {
-                    let fname = f.file_name().to_string_lossy().to_string();
-                    let Some(live) = is_live(&prefix, &fname) else { continue };
-                    let Ok(meta) = f.metadata() else { continue };
-                    report.scanned_objects += 1;
-                    if live {
-                        report.kept_bytes += meta.len();
-                        continue;
-                    }
-                    let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).unwrap_or_default();
-                    if age >= grace && fs::remove_file(f.path()).is_ok() {
-                        report.deleted_objects += 1;
-                        report.freed_bytes += meta.len();
-                    } else {
-                        report.kept_bytes += meta.len();
-                    }
-                }
-            }
+            ok.then_some(all)
+        } else {
+            None
         };
-        if complete_blob_mark {
+
+        let mut sweep_bucket_dir = |subdir: &str, require_prefix2: bool, is_live: &(dyn Fn(&str, &str) -> Option<bool> + Sync)| {
+            let dir = self.root.join(subdir);
+            if !fs::symlink_metadata(&dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) { return; }
+            let Ok(rd) = fs::read_dir(&dir) else { return };
+            let mut buckets = Vec::new();
+            for entry in rd {
+                let Ok(b) = entry else { return };
+                let Ok(ft) = b.file_type() else { return };
+                // Fail closed if any bucket entry is a symlink (prevents aliased bucket deletion).
+                if ft.is_symlink() { return; }
+                if ft.is_dir() { buckets.push(b); }
+            }
+            let (scanned, deleted, freed, kept) = buckets
+                .par_iter()
+                .map(|b| {
+                    let prefix = b.file_name().to_string_lossy().into_owned();
+                    if require_prefix2 && prefix.len() != 2 { return (0u64, 0u64, 0u64, 0u64); }
+                    let Ok(files) = fs::read_dir(b.path()) else { return (0, 0, 0, 0) };
+                    let (mut sc, mut del, mut fr, mut kp) = (0u64, 0u64, 0u64, 0u64);
+                    for f in files.flatten() {
+                        let Ok(meta) = fs::symlink_metadata(f.path()) else { continue };
+                        if meta.file_type().is_symlink() || !meta.is_file() { continue; }
+                        let fname = f.file_name().to_string_lossy().into_owned();
+                        let Some(live) = is_live(&prefix, &fname) else { continue };
+                        sc += 1;
+                        if live { kp += meta.len(); continue; }
+                        let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).unwrap_or_default();
+                        if age >= grace && fs::remove_file(f.path()).is_ok() {
+                            del += 1;
+                            fr += meta.len();
+                        } else {
+                            kp += meta.len();
+                        }
+                    }
+                    (sc, del, fr, kp)
+                })
+                .reduce(|| (0, 0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3));
+            report.scanned_objects += scanned;
+            report.deleted_objects += deleted;
+            report.freed_bytes += freed;
+            report.kept_bytes += kept;
+        };
+        if let Some(ref expanded) = expanded {
             sweep_bucket_dir("blobs", false, &|_, name| ObjectId::from_hex(name).ok().map(|id| expanded.contains(&id)));
         }
         if sweep_git {
-            sweep_bucket_dir("git", true, &|pfx, name| GitOid::from_hex(&format!("{pfx}{name}")).ok().map(|oid| live_git.contains(&oid)));
+            sweep_bucket_dir("git", true, &|pfx, name| {
+                let mut hex_buf = [0u8; 40];
+                if pfx.len() != 2 || name.len() != 38 { return None; }
+                hex_buf[..2].copy_from_slice(pfx.as_bytes());
+                hex_buf[2..].copy_from_slice(name.as_bytes());
+                let s = std::str::from_utf8(&hex_buf).ok()?;
+                GitOid::from_hex(s).ok().map(|oid| live_git.contains(&oid))
+            });
         }
         Ok(report)
     }
 
-    pub fn disk_stats(&self) -> Result<(u64, u64)> {
-        let mut count = 0u64;
-        let mut bytes = 0u64;
-        for sub in ["blobs", "git"] {
-            if let Ok(buckets) = fs::read_dir(self.root.join(sub)) {
-                for b in buckets.flatten() {
-                    if let Ok(files) = fs::read_dir(b.path()) {
-                        for f in files.flatten() {
-                            if let Ok(m) = f.metadata() {
-                                if m.is_file() {
-                                    count += 1;
-                                    bytes += m.len();
-                                }
-                            }
-                        }
-                    }
+    pub fn subdir_stats_readonly(root: &Path, sub: &str) -> (u64, u64) {
+        fn walk(dir: &Path) -> (u64, u64) {
+            let Ok(rd) = fs::read_dir(dir) else { return (0, 0) };
+            let (mut c, mut sz) = (0u64, 0u64);
+            for f in rd.flatten() {
+                let Ok(m) = fs::symlink_metadata(f.path()) else { continue };
+                if m.file_type().is_symlink() { continue; }
+                if m.is_dir() {
+                    let (dc, dsz) = walk(&f.path());
+                    c += dc;
+                    sz += dsz;
+                } else if m.is_file() {
+                    c += 1;
+                    sz += m.len();
                 }
             }
+            (c, sz)
         }
-        Ok((count, bytes))
+        let dir = root.join(sub);
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+            return (0, 0);
+        }
+        let Ok(rd) = fs::read_dir(&dir) else { return (0, 0) };
+        let entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries
+            .par_iter()
+            .map(|p| {
+                let Ok(m) = fs::symlink_metadata(p) else { return (0u64, 0u64) };
+                if m.file_type().is_symlink() { (0, 0) }
+                else if m.is_dir() { walk(p) }
+                else if m.is_file() { (1, m.len()) }
+                else { (0, 0) }
+            })
+            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    }
+
+    pub fn subdir_stats(&self, sub: &str) -> (u64, u64) {
+        Self::subdir_stats_readonly(&self.root, sub)
+    }
+
+    pub fn disk_stats(&self) -> Result<(u64, u64)> {
+        let (bc, bb) = self.subdir_stats("blobs");
+        let (gc, gb) = self.subdir_stats("git");
+        Ok((bc + gc, bb + gb))
     }
 }
 

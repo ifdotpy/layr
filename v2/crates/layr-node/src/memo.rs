@@ -258,17 +258,10 @@ pub fn run_memoized_with_vfs_trace(
     }
 
     // Hash all read files in parallel with rayon + blake3.
-    let hashed_reads: Vec<(String, String)> = read_candidates
+    let read_files: BTreeMap<String, String> = read_candidates
         .par_iter()
-        .filter_map(|rel| {
-            let full = workspace.join(rel);
-            hash_path_content(&full).ok().map(|h| (rel.clone(), h))
-        })
+        .filter_map(|rel| hash_path_content(&workspace.join(rel)).ok().map(|h| (rel.clone(), h)))
         .collect();
-    let mut read_files = BTreeMap::new();
-    for (k, v) in hashed_reads {
-        read_files.insert(k, v);
-    }
 
     // Negative lookups: exclude anything the command itself created during execution.
     let negative_paths: Vec<String> = traced
@@ -279,21 +272,13 @@ pub fn run_memoized_with_vfs_trace(
 
     // Directory listings (sorted entry names hash) for sound `readdir`/`glob` invalidation.
     let dir_vec: Vec<String> = traced.dir_paths.into_iter().collect();
-    let hashed_dirs: Vec<(String, String)> = dir_vec
+    let dir_entries: BTreeMap<String, String> = dir_vec
         .par_iter()
         .filter_map(|rel| {
-            let full = if rel.is_empty() {
-                workspace.clone()
-            } else {
-                workspace.join(rel)
-            };
+            let full = if rel.is_empty() { workspace.clone() } else { workspace.join(rel) };
             hash_dir_listing(&full).ok().map(|h| (rel.clone(), h))
         })
         .collect();
-    let mut dir_entries = BTreeMap::new();
-    for (k, v) in hashed_dirs {
-        dir_entries.insert(k, v);
-    }
 
     let body = VfsAttestationBody {
         schema: 1,
@@ -507,54 +492,29 @@ fn load_candidate_attestations(
     action_seed: &str,
 ) -> Vec<(String, VfsAttestation)> {
     let mut ids: Vec<String> = Vec::new();
-    let idx_key = format!("memo-idx:{action_seed}");
-
-    // Local index
-    let local_idx_path = local_dir.join(format!("idx-{action_seed}.json"));
-    if let Ok(bytes) = fs::read(&local_idx_path) {
-        if let Ok(rec) = serde_json::from_slice::<MemoIndexRecord>(&bytes) {
+    let mut merge_idx = |bytes: &[u8]| {
+        if let Ok(rec) = serde_json::from_slice::<MemoIndexRecord>(bytes) {
             for id in rec.attestation_ids {
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
+                if !ids.contains(&id) { ids.push(id); }
             }
         }
-    }
-
-    // Remote peer action-cache index (`layr-cache-0`)
-    if let Some(p) = peer {
-        if let Ok(Some((_oid, bytes))) = p.get_action_blocking(project, &idx_key) {
-            if let Ok(rec) = serde_json::from_slice::<MemoIndexRecord>(&bytes) {
-                for id in rec.attestation_ids {
-                    if !ids.contains(&id) {
-                        ids.push(id);
-                    }
-                }
-            }
-        }
+    };
+    if let Ok(bytes) = fs::read(local_dir.join(format!("idx-{action_seed}.json"))) { merge_idx(&bytes); }
+    if let Some(p) = peer && let Ok(Some((_, bytes))) = p.get_action_blocking(project, &format!("memo-idx:{action_seed}")) {
+        merge_idx(&bytes);
     }
 
     let mut out = Vec::new();
     for id in ids.into_iter().take(MAX_ATTESTATIONS_PER_SEED) {
         let att_path = local_dir.join(format!("att-{id}.json"));
-        let bytes = if let Ok(b) = fs::read(&att_path) {
-            Some(b)
-        } else if let Some(p) = peer {
-            let att_key = format!("memo-att:{id}");
-            p.get_action_blocking(project, &att_key)
-                .ok()
-                .flatten()
-                .map(|(_, b)| {
-                    let _ = fs::write(&att_path, &b);
-                    b
-                })
-        } else {
-            None
-        };
-        if let Some(b) = bytes {
-            if let Ok(att) = serde_json::from_slice::<VfsAttestation>(&b) {
-                out.push((id, att));
-            }
+        let bytes = fs::read(&att_path).ok().or_else(|| {
+            peer?.get_action_blocking(project, &format!("memo-att:{id}")).ok()?.map(|(_, b)| {
+                let _ = fs::write(&att_path, &b);
+                b
+            })
+        });
+        if let Some(b) = bytes && let Ok(att) = serde_json::from_slice::<VfsAttestation>(&b) {
+            out.push((id, att));
         }
     }
     out
@@ -608,23 +568,17 @@ fn normalize_rel_path(raw: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+fn is_excluded_rel(rel_str: &str, excludes: &[String]) -> bool {
+    !rel_str.is_empty() && excludes.iter().any(|ex| {
+        let ex_clean = ex.trim_end_matches('/');
+        !ex_clean.is_empty() && (rel_str == ex_clean || rel_str.starts_with(&format!("{ex_clean}/")))
+    })
+}
+
 fn workspace_rel(workspace: &Path, abs_path: &Path, excludes: &[String]) -> Option<String> {
     // Normalize lexically (preserving non-existent paths for ENOENT tracking!)
-    let norm = lexical_normalize(abs_path);
-    let rel = norm.strip_prefix(workspace).ok()?;
-    let rel_str = rel.to_string_lossy().replace('\\', "/");
-    if rel_str.is_empty() {
-        return Some(String::new());
-    }
-    for ex in excludes {
-        let ex_clean = ex.trim_end_matches('/');
-        if !ex_clean.is_empty()
-            && (rel_str == ex_clean || rel_str.starts_with(&format!("{ex_clean}/")))
-        {
-            return None;
-        }
-    }
-    Some(rel_str)
+    let rel_str = lexical_normalize(abs_path).strip_prefix(workspace).ok()?.to_string_lossy().replace('\\', "/");
+    (!is_excluded_rel(&rel_str, excludes)).then_some(rel_str)
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -632,9 +586,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
+            Component::ParentDir => { out.pop(); }
             other => out.push(other.as_os_str()),
         }
     }
@@ -642,32 +594,17 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 }
 
 fn normalize_external_vfs_path(
-    workspace: &Path,
-    raw: &str,
-    excludes: &[String],
-    allow_root: bool,
+    workspace: &Path, raw: &str, excludes: &[String], allow_root: bool,
 ) -> Option<String> {
     let trimmed = raw.trim();
     let rel = if Path::new(trimmed).is_absolute() {
         workspace_rel(workspace, Path::new(trimmed), excludes)?
     } else {
         let norm = normalize_rel_path(trimmed)?;
-        if !norm.is_empty() {
-            for ex in excludes {
-                let ex_clean = ex.trim_end_matches('/');
-                if !ex_clean.is_empty()
-                    && (norm == ex_clean || norm.starts_with(&format!("{ex_clean}/")))
-                {
-                    return None;
-                }
-            }
-        }
+        if is_excluded_rel(&norm, excludes) { return None; }
         norm
     };
-    if rel.is_empty() && !allow_root {
-        return None;
-    }
-    Some(rel)
+    (!rel.is_empty() || allow_root).then_some(rel)
 }
 
 fn external_trace_to_result(

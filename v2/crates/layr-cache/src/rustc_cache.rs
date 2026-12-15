@@ -22,8 +22,10 @@
 
 use crate::action_cache::{ActionCacheRemote, ActionExecOutcome, RemoteActionGet};
 use crate::cache_common::{
-    is_native_executable_binary, lookup_action_oid, read_json_counters, run_passthrough,
-    update_json_counters, upsert_action_row, write_json_counters, ResponseFiles,
+    action_cache_prefix_totals, command_version_output, find_makefile_rule_colon,
+    is_native_executable_binary, lookup_action_oid, read_json_counters, resolve_under,
+    run_passthrough, tokenize_makefile_prereqs, touch_action_keys, update_json_counters,
+    upsert_action_row, write_json_counters, ResponseFiles,
 };
 use crate::digest_cache::{
     dev_has_trusted_ctime, file_stat_key, hash_file_blake3, hash_file_blake3_cached,
@@ -32,20 +34,17 @@ use crate::digest_cache::{
 use anyhow::{anyhow, bail, Context, Result};
 use layr_core::{now_unix, ProjectDb};
 use layr_objects::{ObjectId, ObjectPool};
-use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 const BUNDLE_MAGIC: &[u8; 4] = b"LRC1";
 const STATS_FILE_NAME: &str = "rustc_cache_stats.json";
 const RUSTC_DIGESTS_FILE_NAME: &str = "rustc_digests.json";
 const MAX_MANIFEST_ENTRIES: usize = 8;
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Cargo and Rust environment variables that affect `rustc` codegen or `env!()` expansion.
 pub const RUSTC_CODEGEN_ENV_VARS: &[&str] = &[
@@ -254,25 +253,22 @@ impl RustcActionCache {
         ctx: &RustcExecCtx,
         remote: Option<&dyn ActionCacheRemote>,
     ) -> Result<RustcLookupOutcome> {
+        let passthrough = || {
+            let _ = bump_counter(db, CounterKind::Passthrough);
+            Ok(RustcLookupOutcome::Passthrough)
+        };
         if args.is_empty() {
             bail!("empty rustc invocation");
         }
         if ctx.has_non_utf8_env || !ctx.full_env_captured {
-            let _ = bump_counter(db, CounterKind::Passthrough);
-            return Ok(RustcLookupOutcome::Passthrough);
+            return passthrough();
         }
-        let compiler = &args[0];
-        let compiler_args = &args[1..];
-
+        let (compiler, compiler_args) = (&args[0], &args[1..]);
         let Some(parsed) = parse_cacheable_rustc(compiler, compiler_args, &ctx.cwd) else {
-            let _ = bump_counter(db, CounterKind::Passthrough);
-            return Ok(RustcLookupOutcome::Passthrough);
+            return passthrough();
         };
-
-        let abs_input = resolve_under(&ctx.cwd, &parsed.input_file);
-        let Ok(root_source_hash) = hash_file_blake3_cached(&abs_input) else {
-            let _ = bump_counter(db, CounterKind::Passthrough);
-            return Ok(RustcLookupOutcome::Passthrough);
+        let Ok(root_source_hash) = hash_file_blake3_cached(&resolve_under(&ctx.cwd, &parsed.input_file)) else {
+            return passthrough();
         };
 
         // Hash every `--extern <name>=<path>` upstream dependency; passthrough if any is missing.
@@ -280,19 +276,16 @@ impl RustcActionCache {
         for (spec, path_str) in &parsed.extern_files {
             let abs_ext = resolve_under(&ctx.cwd, Path::new(path_str));
             if !abs_ext.is_file() {
-                let _ = bump_counter(db, CounterKind::Passthrough);
-                return Ok(RustcLookupOutcome::Passthrough);
+                return passthrough();
             }
             let Ok(digest) = hash_file_blake3_cached(&abs_ext) else {
-                let _ = bump_counter(db, CounterKind::Passthrough);
-                return Ok(RustcLookupOutcome::Passthrough);
+                return passthrough();
             };
             extern_digests.push((spec.clone(), path_str.clone(), digest));
         }
 
         let Some(version) = rustc_version_fingerprint(db, compiler, &ctx.cwd, &ctx.env) else {
-            let _ = bump_counter(db, CounterKind::Passthrough);
-            return Ok(RustcLookupOutcome::Passthrough);
+            return passthrough();
         };
 
         let direct_key = compute_direct_key(
@@ -503,18 +496,8 @@ impl RustcActionCache {
 
     /// Read `rustc` action cache hit/miss/passthrough counters and stored `rc:%` entry totals.
     pub fn stats(db: &ProjectDb) -> Result<RustcCacheStats> {
-        let counters = read_counters(db);
-        let (stored_entries, stored_bytes) = db.read(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM action_cache WHERE key LIKE 'rc:%'",
-            )?;
-            let row = stmt.query_row([], |r| {
-                let c: i64 = r.get(0)?;
-                let b: i64 = r.get(1)?;
-                Ok((c.max(0) as usize, b.max(0) as u64))
-            })?;
-            Ok(row)
-        })?;
+        let counters: PersistedRustcCounters = read_json_counters(db, STATS_FILE_NAME);
+        let (stored_entries, stored_bytes) = action_cache_prefix_totals(db, "rc:%")?;
         Ok(RustcCacheStats {
             hits: counters.hits,
             remote_hits: counters.remote_hits,
@@ -528,7 +511,7 @@ impl RustcActionCache {
 
     /// Reset hit/miss/passthrough counters to zero.
     pub fn zero_stats(db: &ProjectDb) -> Result<()> {
-        write_counters(db, &PersistedRustcCounters::default())
+        write_json_counters(db, STATS_FILE_NAME, &PersistedRustcCounters::default())
     }
 }
 
@@ -553,14 +536,6 @@ struct ParsedRustc {
     canonical_args: Vec<String>,
     /// `(extern_spec, path_str)` for every `--extern <spec>=<path>`.
     extern_files: Vec<(String, String)>,
-}
-
-fn resolve_under(cwd: &Path, p: &Path) -> PathBuf {
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        cwd.join(p)
-    }
 }
 
 fn is_supported_rustc_binary(compiler: &str) -> bool {
@@ -710,114 +685,13 @@ fn parse_cacheable_rustc(compiler: &str, args: &[String], cwd: &Path) -> Option<
             return None;
         }
 
-        if a == "--test" {
-            is_test = true;
-            canonical_args.push(a.clone());
-            i += 1;
-            continue;
-        }
-
-        // `--crate-name <name>` / `--crate-name=<name>`
-        if a == "--crate-name" {
-            let next = args.get(i + 1)?;
-            crate_name = Some(next.clone());
-            canonical_args.push(a.clone());
-            canonical_args.push(next.clone());
-            i += 2;
-            continue;
-        }
-        if let Some(val) = a.strip_prefix("--crate-name=") {
-            crate_name = Some(val.to_string());
-            canonical_args.push(a.clone());
-            i += 1;
-            continue;
-        }
-
-        // `--crate-type <types>` / `--crate-type=<types>`
-        if a == "--crate-type" {
-            let next = args.get(i + 1)?;
-            for ct in next.split(',').filter(|s| !s.is_empty()) {
-                crate_types.push(ct.to_string());
-            }
-            canonical_args.push(a.clone());
-            canonical_args.push(next.clone());
-            i += 2;
-            continue;
-        }
-        if let Some(val) = a.strip_prefix("--crate-type=") {
-            for ct in val.split(',').filter(|s| !s.is_empty()) {
-                crate_types.push(ct.to_string());
-            }
-            canonical_args.push(a.clone());
-            i += 1;
-            continue;
-        }
-
-        // `--out-dir <dir>` / `--out-dir=<dir>`
-        if a == "--out-dir" {
-            let next = args.get(i + 1)?;
-            out_dir = Some(PathBuf::from(next));
-            canonical_args.push(a.clone());
-            canonical_args.push(next.clone());
-            i += 2;
-            continue;
-        }
-        if let Some(val) = a.strip_prefix("--out-dir=") {
-            out_dir = Some(PathBuf::from(val));
-            canonical_args.push(a.clone());
-            i += 1;
-            continue;
-        }
-
-        // `-o <file>` / `-o<file>`
-        if a == "-o" {
-            let next = args.get(i + 1)?;
-            explicit_output_file = Some(PathBuf::from(next));
-            canonical_args.push(a.clone());
-            canonical_args.push(next.clone());
-            i += 2;
-            continue;
-        }
-        if let Some(val) = a.strip_prefix("-o") {
-            if !val.is_empty() {
-                explicit_output_file = Some(PathBuf::from(val));
+        if a.starts_with('-') {
+            if a == "--test" {
+                is_test = true;
                 canonical_args.push(a.clone());
                 i += 1;
                 continue;
             }
-        }
-
-        // `--emit <spec>` / `--emit=<spec>`
-        if a == "--emit" {
-            let next = args.get(i + 1)?;
-            if !parse_emit_value(
-                next,
-                &mut emit_kinds,
-                &mut explicit_dep_file,
-                &mut explicit_emit_files,
-            ) {
-                return None;
-            }
-            canonical_args.push(a.clone());
-            canonical_args.push(next.clone());
-            i += 2;
-            continue;
-        }
-        if let Some(val) = a.strip_prefix("--emit=") {
-            if !parse_emit_value(
-                val,
-                &mut emit_kinds,
-                &mut explicit_dep_file,
-                &mut explicit_emit_files,
-            ) {
-                return None;
-            }
-            canonical_args.push(a.clone());
-            i += 1;
-            continue;
-        }
-
-        if a.starts_with('-') {
             if matches!(a.as_str(), "-g" | "-O") {
                 canonical_args.push(a.clone());
                 i += 1;
@@ -831,7 +705,18 @@ fn parse_cacheable_rustc(compiler: &str, args: &[String], cwd: &Path) -> Option<
                 (key, (!val.is_empty()).then_some(val))
             };
             let value = attached.or_else(|| args.get(i + 1).map(String::as_str))?;
-            rustc_option(name, value, &mut extra_filename, &mut extern_files)?;
+            match name {
+                "--crate-name" => crate_name = Some(value.to_owned()),
+                "--crate-type" => crate_types.extend(value.split(',').filter(|s| !s.is_empty()).map(str::to_owned)),
+                "--out-dir" => out_dir = Some(PathBuf::from(value)),
+                "-o" => explicit_output_file = Some(PathBuf::from(value)),
+                "--emit" => {
+                    if !parse_emit_value(value, &mut emit_kinds, &mut explicit_dep_file, &mut explicit_emit_files) {
+                        return None;
+                    }
+                }
+                _ => rustc_option(name, value, &mut extra_filename, &mut extern_files)?,
+            }
             canonical_args.push(a.clone());
             if attached.is_none() {
                 canonical_args.push(value.to_owned());
@@ -1078,26 +963,7 @@ fn parse_rustc_dep_info(text: &str) -> Option<ParsedDepInfo> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let bytes = trimmed.as_bytes();
-        let mut colon_idx = None;
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'\\' {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b':' {
-                // Skip Windows drive letter like `C:\...`.
-                if i == 1 && bytes[0].is_ascii_alphabetic() && matches!(bytes.get(2), Some(b'/' | b'\\')) {
-                    i += 1;
-                    continue;
-                }
-                colon_idx = Some(i);
-                break;
-            }
-            i += 1;
-        }
-        let Some(ci) = colon_idx else {
+        let Some(ci) = find_makefile_rule_colon(trimmed) else {
             continue;
         };
         let rest = &trimmed[ci + 1..];
@@ -1107,31 +973,11 @@ fn parse_rustc_dep_info(text: &str) -> Option<ParsedDepInfo> {
             continue;
         }
         outputs.insert(PathBuf::from(&trimmed[..ci]));
-        let mut cur = String::new();
-        let mut chars = rest.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                if let Some(&next) = chars.peek() {
-                    if next == ' ' || next == '#' || next == '\\' || next == ':' {
-                        cur.push(chars.next().unwrap());
-                        continue;
-                    }
-                }
-                cur.push(ch);
-            } else if ch.is_ascii_whitespace() {
-                if !cur.is_empty() {
-                    let tok = std::mem::take(&mut cur);
-                    if seen.insert(tok.clone()) {
-                        out.push(tok);
-                    }
-                }
-            } else {
-                cur.push(ch);
+        tokenize_makefile_prereqs(rest, |tok| {
+            if seen.insert(tok.clone()) {
+                out.push(tok);
             }
-        }
-        if !cur.is_empty() && seen.insert(cur.clone()) {
-            out.push(cur);
-        }
+        });
     }
 
     Some(ParsedDepInfo {
@@ -1287,77 +1133,40 @@ fn try_match_manifest(
     remote: Option<&dyn ActionCacheRemote>,
 ) -> Result<Option<(String, ObjectId)>> {
     for entry in &manifest.entries {
-        let mut all_match = true;
-        for (env_key, expected_digest) in &entry.env_deps {
-            let actual_digest = env_dep_digest(lookup_client_env(&ctx.env, env_key));
-            if &actual_digest != expected_digest {
-                all_match = false;
-                break;
-            }
-        }
-        if !all_match {
-            continue;
-        }
-        for (dep_path, expected_hex) in &entry.deps {
-            let Ok(actual_hex) = hash_file_blake3_cached(Path::new(dep_path)) else {
-                all_match = false;
-                break;
-            };
-            if &actual_hex != expected_hex {
-                all_match = false;
-                break;
-            }
-        }
-        if !all_match {
+        if !entry.env_deps.iter().all(|(k, exp)| &env_dep_digest(lookup_client_env(&ctx.env, k)) == exp)
+            || !entry.deps.iter().all(|(p, exp)| hash_file_blake3_cached(Path::new(p)).is_ok_and(|h| &h == exp))
+        {
             continue;
         }
 
         // All transitive inputs verified! Resolve LRC1 output bundle locally or from remote peer.
         let key = entry.action_key.clone();
-        if let Some(oid) = lookup_action_oid(db, &key)? {
-            if let Ok(raw) = pool.get_blob(&oid) {
-                if let Ok(files) = decode_bundle(&raw) {
-                    restore_bundle_atomic(abs_base, &files)?;
-                    let now = now_unix();
-                    let _ = db.write(|tx| {
-                        tx.execute(
-                            "UPDATE action_cache SET last_used_at = ?1 WHERE key IN (?2, ?3)",
-                            params![now, &key, direct_key],
-                        )?;
-                        Ok(())
-                    });
-                    let _ = bump_counter(db, CounterKind::Hit);
-                    return Ok(Some((key, oid)));
-                }
-            }
+        if let Some(oid) = lookup_action_oid(db, &key)?
+            && let Ok(raw) = pool.get_blob(&oid)
+            && let Ok(files) = decode_bundle(&raw)
+        {
+            restore_bundle_atomic(abs_base, &files)?;
+            touch_action_keys(db, &[&key, direct_key]);
+            let _ = bump_counter(db, CounterKind::Hit);
+            return Ok(Some((key, oid)));
         }
 
         if let Some(rem) = remote {
             match rem.get_action(&key) {
                 RemoteActionGet::Hit(expected_oid, raw) => {
-                    if let Ok(files) = decode_bundle(&raw) {
-                        if let Ok(stored_oid) = pool.put_blob(&raw) {
-                            if stored_oid == expected_oid {
-                                restore_bundle_atomic(abs_base, &files)?;
-                                upsert_action_row(db, &key, &stored_oid, raw.len() as i64)?;
-                                let now = now_unix();
-                                let _ = db.write(|tx| {
-                                    tx.execute(
-                                        "UPDATE action_cache SET last_used_at = ?1 WHERE key = ?2",
-                                        params![now, direct_key],
-                                    )?;
-                                    Ok(())
-                                });
-                                let _ = bump_counter(db, CounterKind::RemoteHit);
-                                return Ok(Some((key, stored_oid)));
-                            }
-                        }
+                    if let Ok(files) = decode_bundle(&raw)
+                        && let Ok(stored_oid) = pool.put_blob(&raw)
+                        && stored_oid == expected_oid
+                    {
+                        restore_bundle_atomic(abs_base, &files)?;
+                        upsert_action_row(db, &key, &stored_oid, raw.len() as i64)?;
+                        touch_action_keys(db, &[direct_key]);
+                        let _ = bump_counter(db, CounterKind::RemoteHit);
+                        return Ok(Some((key, stored_oid)));
                     }
                     let _ = bump_counter(db, CounterKind::RemoteError);
                 }
-                RemoteActionGet::Error => {
-                    let _ = bump_counter(db, CounterKind::RemoteError);
-                }
+                RemoteActionGet::Error => { let _ = bump_counter(db, CounterKind::RemoteError); }
                 RemoteActionGet::Miss => {}
             }
         }
@@ -1377,57 +1186,33 @@ fn try_direct_mode_hit(
     remote: Option<&dyn ActionCacheRemote>,
 ) -> Result<Option<(String, ObjectId)>> {
     let abs_base = resolve_under(&ctx.cwd, &parsed.output_base_dir);
-
     let local_oid = lookup_action_oid(db, direct_key)?;
-    if let Some(manifest_oid) = local_oid {
-        if let Ok(manifest_raw) = pool.get_blob(&manifest_oid) {
-            if let Ok(manifest) = serde_json::from_slice::<RustcDirectManifest>(&manifest_raw) {
-                if let Some(hit) =
-                    try_match_manifest(pool, db, &abs_base, direct_key, &manifest, ctx, remote)?
-                {
-                    return Ok(Some(hit));
-                }
-            }
-        }
+    if let Some(manifest_oid) = local_oid
+        && let Ok(manifest_raw) = pool.get_blob(&manifest_oid)
+        && let Ok(manifest) = serde_json::from_slice::<RustcDirectManifest>(&manifest_raw)
+        && let Some(hit) = try_match_manifest(pool, db, &abs_base, direct_key, &manifest, ctx, remote)?
+    {
+        return Ok(Some(hit));
     }
 
     // Read-through remote Direct Mode manifest (`rdm:<direct_key>`) so cold ephemeral CI runners
     // can discover and fetch compiled `rc:<action_key>` bundles pushed by sibling pods.
     if let Some(rem) = remote {
         match rem.get_action(direct_key) {
-            RemoteActionGet::Hit(expected_oid, raw) => {
-                if local_oid != Some(expected_oid) {
-                    if let Ok(manifest) = serde_json::from_slice::<RustcDirectManifest>(&raw) {
-                        if let Ok(stored_oid) = pool.put_blob(&raw) {
-                            if stored_oid == expected_oid {
-                                let _ = upsert_action_row(
-                                    db,
-                                    direct_key,
-                                    &stored_oid,
-                                    raw.len() as i64,
-                                );
-                                return try_match_manifest(
-                                    pool,
-                                    db,
-                                    &abs_base,
-                                    direct_key,
-                                    &manifest,
-                                    ctx,
-                                    remote,
-                                );
-                            }
-                        }
-                    }
-                    let _ = bump_counter(db, CounterKind::RemoteError);
+            RemoteActionGet::Hit(expected_oid, raw) if local_oid != Some(expected_oid) => {
+                if let Ok(manifest) = serde_json::from_slice::<RustcDirectManifest>(&raw)
+                    && let Ok(stored_oid) = pool.put_blob(&raw)
+                    && stored_oid == expected_oid
+                {
+                    let _ = upsert_action_row(db, direct_key, &stored_oid, raw.len() as i64);
+                    return try_match_manifest(pool, db, &abs_base, direct_key, &manifest, ctx, remote);
                 }
-            }
-            RemoteActionGet::Error => {
                 let _ = bump_counter(db, CounterKind::RemoteError);
             }
-            RemoteActionGet::Miss => {}
+            RemoteActionGet::Error => { let _ = bump_counter(db, CounterKind::RemoteError); }
+            RemoteActionGet::Hit(..) | RemoteActionGet::Miss => {}
         }
     }
-
     Ok(None)
 }
 
@@ -1498,61 +1283,31 @@ fn encode_bundle(files: &[BundleFile]) -> Vec<u8> {
 }
 
 fn decode_bundle(raw: &[u8]) -> Result<Vec<BundleFile>> {
+    fn take<'a>(raw: &'a [u8], off: &mut usize, n: usize, what: &str) -> Result<&'a [u8]> {
+        let end = off.checked_add(n).ok_or_else(|| anyhow!("bundle {what} overflow"))?;
+        let slice = raw.get(*off..end).ok_or_else(|| anyhow!("truncated rustc bundle {what}"))?;
+        *off = end;
+        Ok(slice)
+    }
     if raw.len() < 8 || &raw[..4] != BUNDLE_MAGIC {
         bail!("invalid rustc cache bundle magic");
     }
     let count = u32::from_le_bytes(raw[4..8].try_into()?) as usize;
-    let mut offset = 8usize;
+    let mut off = 8usize;
     let mut files = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
-        let name_len_end = offset
-            .checked_add(4)
-            .ok_or_else(|| anyhow!("bundle offset overflow"))?;
-        if name_len_end > raw.len() {
-            bail!("truncated rustc bundle name length");
-        }
-        let name_len = u32::from_le_bytes(raw[offset..name_len_end].try_into()?) as usize;
-        offset = name_len_end;
-
-        let name_end = offset
-            .checked_add(name_len)
-            .ok_or_else(|| anyhow!("bundle name length overflow"))?;
-        if name_end > raw.len() {
-            bail!("truncated rustc bundle name bytes");
-        }
-        let rel_path = std::str::from_utf8(&raw[offset..name_end])
+        let name_len = u32::from_le_bytes(take(raw, &mut off, 4, "name length")?.try_into()?) as usize;
+        let rel_path = std::str::from_utf8(take(raw, &mut off, name_len, "name bytes")?)
             .context("invalid UTF-8 filename in rustc bundle")?
             .to_string();
         let _ = validate_rel_path_str(&rel_path)?;
-        offset = name_end;
-
-        let flags_end = offset
-            .checked_add(9)
-            .ok_or_else(|| anyhow!("bundle header overflow"))?;
-        if flags_end > raw.len() {
-            bail!("truncated rustc bundle entry header");
-        }
-        let executable = (raw[offset] & 1) != 0;
-        let data_len =
-            u64::from_le_bytes(raw[offset + 1..flags_end].try_into()?) as usize;
-        offset = flags_end;
-
-        let data_end = offset
-            .checked_add(data_len)
-            .ok_or_else(|| anyhow!("bundle data length overflow"))?;
-        if data_end > raw.len() {
-            bail!("truncated rustc bundle payload bytes");
-        }
-        let bytes = raw[offset..data_end].to_vec();
-        offset = data_end;
-
-        files.push(BundleFile {
-            rel_path,
-            executable,
-            bytes,
-        });
+        let hdr = take(raw, &mut off, 9, "entry header")?;
+        let executable = (hdr[0] & 1) != 0;
+        let data_len = u64::from_le_bytes(hdr[1..9].try_into()?) as usize;
+        let bytes = take(raw, &mut off, data_len, "payload bytes")?.to_vec();
+        files.push(BundleFile { rel_path, executable, bytes });
     }
-    if offset != raw.len() {
+    if off != raw.len() {
         bail!("trailing bytes in rustc bundle");
     }
     Ok(files)
@@ -1693,20 +1448,8 @@ fn probe_rustc_version_live(
     env: &BTreeMap<String, String>,
 ) -> Option<String> {
     let mut cmd = Command::new(resolved_exe);
-    cmd.current_dir(cwd).env_clear().envs(env);
-    let out = cmd.arg("-vV").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !stdout.trim().is_empty() {
-        Some(stdout.trim().to_string())
-    } else if !stderr.trim().is_empty() {
-        Some(stderr.trim().to_string())
-    } else {
-        None
-    }
+    cmd.current_dir(cwd).env_clear().envs(env).arg("-vV");
+    command_version_output(&mut cmd)
 }
 
 /// Content-addressed `rustc` fingerprint (`blake3:<hex>\n<rustc -vV>`).
@@ -1757,16 +1500,13 @@ fn rustc_version_fingerprint(
             && entry.ctime_nanos == st.ctime_nanos
     };
 
-    if safe_to_memo {
-        if let Ok(guard) = mem_cache.read() {
-            if let Some(entry) = guard.get(&path_key) {
-                if stat_matches(entry) {
-                    if let Some(ref ver) = entry.version_output {
-                        return Some(format!("blake3:{}\n{ver}", entry.blake3));
-                    }
-                }
-            }
-        }
+    if safe_to_memo
+        && let Ok(guard) = mem_cache.read()
+        && let Some(entry) = guard.get(&path_key)
+        && stat_matches(entry)
+        && let Some(ref ver) = entry.version_output
+    {
+        return Some(format!("blake3:{}\n{ver}", entry.blake3));
     }
 
     let cache_path = db.path().with_file_name(RUSTC_DIGESTS_FILE_NAME);
@@ -1775,17 +1515,15 @@ fn rustc_version_fingerprint(
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
 
-    if safe_to_memo {
-        if let Some(entry) = map.get(&path_key).cloned() {
-            if stat_matches(&entry) {
-                if let Some(ref cached_ver) = entry.version_output {
-                    if let Ok(mut guard) = mem_cache.write() {
-                        guard.insert(path_key, entry.clone());
-                    }
-                    return Some(format!("blake3:{}\n{cached_ver}", entry.blake3));
-                }
-            }
+    if safe_to_memo
+        && let Some(entry) = map.get(&path_key).cloned()
+        && stat_matches(&entry)
+        && let Some(ref cached_ver) = entry.version_output
+    {
+        if let Ok(mut guard) = mem_cache.write() {
+            guard.insert(path_key, entry.clone());
         }
+        return Some(format!("blake3:{}\n{cached_ver}", entry.blake3));
     }
 
     let combined = probe_rustc_version_live(&resolved_exe, cwd, env)?;
@@ -1802,7 +1540,14 @@ fn rustc_version_fingerprint(
                     version_output: Some(combined.clone()),
                 };
                 map.insert(path_key.clone(), entry.clone());
-                persist_digest_map(&cache_path, &map);
+                if let Ok(bytes) = serde_json::to_vec(&map) {
+                    let _ = crate::cache_common::write_output_file_atomic(
+                        &cache_path,
+                        &bytes,
+                        "layr-rustc-digests",
+                        false,
+                    );
+                }
                 if let Ok(mut guard) = mem_cache.write() {
                     guard.insert(path_key, entry);
                 }
@@ -1812,16 +1557,6 @@ fn rustc_version_fingerprint(
         Err(_) => format!("{}|{}|{}", canon.display(), st.size, st.mtime_secs),
     };
     Some(format!("{identity}\n{combined}"))
-}
-
-fn persist_digest_map(cache_path: &Path, map: &BTreeMap<String, CachedRustcDigest>) {
-    if let Ok(bytes) = serde_json::to_vec(map) {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = cache_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-        if fs::write(&tmp, bytes).is_ok() {
-            let _ = fs::rename(&tmp, cache_path);
-        }
-    }
 }
 
 // =============================================================================
@@ -1835,14 +1570,6 @@ enum CounterKind {
     RemoteError,
     Miss,
     Passthrough,
-}
-
-fn read_counters(db: &ProjectDb) -> PersistedRustcCounters {
-    read_json_counters(db, STATS_FILE_NAME)
-}
-
-fn write_counters(db: &ProjectDb, c: &PersistedRustcCounters) -> Result<()> {
-    write_json_counters(db, STATS_FILE_NAME, c)
 }
 
 fn bump_counter(db: &ProjectDb, kind: CounterKind) -> Result<()> {

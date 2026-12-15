@@ -1401,44 +1401,51 @@ impl CacheManager {
 
     /// Collect unified project cache statistics across `cache_entries`, `action_cache`, and disk dirs.
     pub fn stats(repo: &Repo) -> Result<CacheStats> {
-        let mut st = repo.db.read(|conn| {
-            let mut st = CacheStats::default();
-            {
-                let mut stmt = conn.prepare(
-                    "SELECT commit_oid, cache_name, os, arch, toolchain, tree_id,
-                            baseline_mtime, bytes, created_at, last_used_at
-                     FROM cache_entries
-                     ORDER BY last_used_at DESC, created_at DESC",
-                )?;
-                let rows = stmt.query_map([], cache_entry_from_row)?;
-                for r in rows {
-                    let rec = r?;
-                    st.cache_entry_count += 1;
-                    st.cache_entry_bytes += rec.bytes;
-                    st.entries.push(rec);
-                }
-            }
-            {
-                let mut stmt = conn.prepare("SELECT key, bytes FROM action_cache")?;
-                let rows = stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-                })?;
-                for r in rows {
-                    let (key, bytes_i) = r?;
-                    let bytes = bytes_i.max(0) as u64;
-                    if key.starts_with("retest:") {
-                        st.retest_cache_count += 1;
-                    } else {
-                        st.action_cache_count += 1;
-                    }
-                    st.action_cache_bytes += bytes;
-                }
-            }
-            st.total_bytes = st.cache_entry_bytes + st.action_cache_bytes;
-            Ok(st)
-        })?;
+        Self::stats_at(&repo.project_dir, &repo.db)
+    }
 
-        let caches_root = repo.project_dir.join("caches");
+    /// Read-only cache statistics without opening `ObjectPool` (avoids creating pool directories).
+    pub fn stats_at(project_dir: &Path, db: &layr_core::ProjectDb) -> Result<CacheStats> {
+        db.read(|conn| Self::stats_with_conn(project_dir, conn))
+    }
+
+    /// Read-only cache statistics using an already-opened (possibly read-only probe) SQLite connection.
+    pub fn stats_with_conn(project_dir: &Path, conn: &rusqlite::Connection) -> Result<CacheStats> {
+        let mut st = CacheStats::default();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT commit_oid, cache_name, os, arch, toolchain, tree_id,
+                        baseline_mtime, bytes, created_at, last_used_at
+                 FROM cache_entries
+                 ORDER BY last_used_at DESC, created_at DESC",
+            )?;
+            let rows = stmt.query_map([], cache_entry_from_row)?;
+            for r in rows {
+                let rec = r?;
+                st.cache_entry_count += 1;
+                st.cache_entry_bytes += rec.bytes;
+                st.entries.push(rec);
+            }
+        }
+        {
+            let mut stmt = conn.prepare("SELECT key, bytes FROM action_cache")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for r in rows {
+                let (key, bytes_i) = r?;
+                let bytes = bytes_i.max(0) as u64;
+                if key.starts_with("retest:") {
+                    st.retest_cache_count += 1;
+                } else {
+                    st.action_cache_count += 1;
+                }
+                st.action_cache_bytes += bytes;
+            }
+        }
+        st.total_bytes = st.cache_entry_bytes + st.action_cache_bytes;
+
+        let caches_root = project_dir.join("caches");
         if caches_root.is_dir() {
             if let Ok(entries) = fs::read_dir(&caches_root) {
                 for e in entries.flatten() {
@@ -2188,10 +2195,7 @@ impl RestoreBatch {
         };
         self.diffs.insert(warm.to_owned(), diff.clone());
         // Classify every tracked file. A file changed for one cache can be unchanged for another.
-        let clean = if scan {
-            let blobs = repo.committed_source_blobs(head)?;
-            Some(classify_sources(root, &blobs, &mut fixed))
-        } else { None };
+        let clean = if scan { Some(classify_sources(root, &repo.committed_source_blobs(head)?, &mut fixed)) } else { None };
         self.fixed.extend(fixed.iter().cloned());
         self.mark_changed(repo, root, Some(head), fixed.into_iter().chain(diff).collect(), changed_mtime(baseline))?;
         if scan { self.clean = clean; }
@@ -2236,7 +2240,6 @@ impl RestoreBatch {
             let (mut lower, mut upper) = (None::<i64>, self.live_floor);
             for (commit, baseline, newest) in &self.restored {
                 if self.diffs.get(commit).is_none_or(|d| d.contains(rel)) {
-                    // No outputs: nothing in this cache can be stale.
                     let Some(newest) = newest else { continue };
                     let newest = (*newest).max(*baseline);
                     lower = Some(lower.map_or(newest, |l| l.max(newest)));
@@ -2245,9 +2248,7 @@ impl RestoreBatch {
                 }
             }
             let Some(target) = upper.map(|u| u.saturating_sub(1).max(1)) else { return };
-            // A changed input must be at least 2 s newer than every output of that cache.
             if lower.is_some_and(|l| l.saturating_add(2) > target) { return; }
-            // Never lower an input that may already be newer than a live graph's oldest output.
             if self.live_floor.is_some_and(|ts| *time >= UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64)) { return; }
             if Repo::validate_workspace_rel_path(root, rel).is_err() { return; }
             let expected = self.bumped.get(rel).copied().unwrap_or(*time);

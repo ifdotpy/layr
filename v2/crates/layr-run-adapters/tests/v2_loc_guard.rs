@@ -25,18 +25,18 @@ const FILE_BUDGETS: &[(&str, usize)] = &[
     ("v2/crates/layr-cache/src/adapters/node/mod.rs", 215),
     ("v2/crates/layr-cache/src/adapters/ninja/mod.rs", 255),
     ("v2/crates/layr-cache/src/adapters/exec/mod.rs", 80),
-    ("v2/crates/layr-cli/src/cc_daemon.rs", 560),
-    ("v2/crates/layr-cli/src/cmd_vcs.rs", 2800),
-    ("v2/crates/layr-cli/src/main.rs", 1950),
-    ("v2/crates/layr-cli/src/mcp.rs", 740),
-    ("v2/crates/layr-core/src/repo.rs", 5500),
-    ("v2/crates/layr-core/src/repo_merge.rs", 1285),
+    ("v2/crates/layr-cli/src/cc_daemon.rs", 540),
+    ("v2/crates/layr-cli/src/cmd_vcs.rs", 2590),
+    ("v2/crates/layr-cli/src/main.rs", 1940),
+    ("v2/crates/layr-cli/src/mcp.rs", 700),
+    ("v2/crates/layr-core/src/repo.rs", 5420),
+    ("v2/crates/layr-core/src/repo_merge.rs", 1050),
     ("v2/crates/layr-net/src/protocol.rs", 1930),
-    ("v2/crates/layr-net/src/remote.rs", 2830),
+    ("v2/crates/layr-net/src/remote.rs", 2680),
     ("v2/crates/layr-node/src/erofs.rs", 1235),
 ];
 
-const TOTAL_PROD_LOC_BUDGET: usize = 72_140;
+const TOTAL_PROD_LOC_BUDGET: usize = 69_000;
 
 fn unraw(ident: &syn::Ident) -> String {
     let s = ident.to_string();

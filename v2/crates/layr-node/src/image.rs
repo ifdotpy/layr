@@ -330,9 +330,7 @@ fn push_layr_oci_manifest(
         build_layr_oci_artifacts(spec, tree_id, total_bytes)?;
 
     let auth_header = resolve_oci_auth_header(host, spec.oci_auth_token.as_deref())?;
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()?;
+    let client = layr_net::build_blocking_http_client(std::time::Duration::from_secs(60), None, false)?;
 
     upload_oci_blob(&client, &base, repo, &layer_digest, &layer_gz, auth_header.as_deref())?;
     upload_oci_blob(&client, &base, repo, &config_digest, &config_bytes, auth_header.as_deref())?;

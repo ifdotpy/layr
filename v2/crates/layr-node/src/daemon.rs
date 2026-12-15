@@ -3,7 +3,8 @@
 //! `PGDATA`, and 32-byte `freeze` handoff / `debug freeze` crash snapshots) over a Unix socket.
 
 use crate::block_store::{
-    BlockBackend, ChunkLru, ChunkStats, ChunkedBlockDevice, CowBlockDevice, RemoteChunkFetcher,
+    peer_client_from_url, BlockBackend, ChunkLru, ChunkStats, ChunkedBlockDevice, CowBlockDevice,
+    RemoteChunkFetcher,
 };
 use crate::erofs::{
     build_erofs_tree_to_pool_filtered, extract_erofs_bytes, BlockImageKind, BlockImageManifest,
@@ -21,7 +22,6 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use layr_core::GlobalConfig;
 use layr_net::{PeerClient, RemoteTransport, S3Store};
 use layr_objects::{decode_and_verify_blob_frame, EntryKind, ObjectId, ObjectPool, Tree};
 use serde::{Deserialize, Serialize};
@@ -364,61 +364,31 @@ impl DaemonState {
         if let Some(existing) = self.peer_clients.lock().unwrap().get(peer_url).cloned() {
             return Ok(Some(existing));
         }
-        let gcfg = GlobalConfig::load_or_init(&self.cfg.layr_home)?;
-        let Ok(RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url }) =
-            RemoteTransport::parse(peer_url)
-        else {
+        let Some(client) = peer_client_from_url(&self.cfg.layr_home, peer_url)? else {
             return Ok(None);
         };
-        let tok = gcfg
-            .remotes
-            .values()
-            .find(|r| r.url == peer_url)
-            .and_then(|r| r.auth_token.clone())
-            .or_else(|| std::env::var("LAYR_AUTH_TOKEN").ok().filter(|s| !s.is_empty()));
-        let client = Arc::new(PeerClient::new(base_url, gcfg.peer)?.with_bearer_token(tok));
-        self.peer_clients
-            .lock()
-            .unwrap()
-            .insert(peer_url.to_string(), client.clone());
+        self.peer_clients.lock().unwrap().insert(peer_url.to_string(), client.clone());
         Ok(Some(client))
     }
 
     fn fetch_meta_snapshot(
-        &self,
-        project: &str,
-        peer_url: Option<&str>,
-        s3_url: Option<&str>,
+        &self, project: &str, peer_url: Option<&str>, s3_url: Option<&str>,
     ) -> Result<layr_net::ProjectMetaSnapshot> {
-        let cache_key = format!(
-            "{project}|{}|{}",
-            peer_url.unwrap_or(""),
-            s3_url.unwrap_or("")
-        );
-        if let Some((ts, snap)) = self.meta_cache.lock().unwrap().get(&cache_key) {
-            if ts.elapsed() < META_CACHE_TTL {
-                return Ok(snap.clone());
-            }
+        let cache_key = format!("{project}|{}|{}", peer_url.unwrap_or(""), s3_url.unwrap_or(""));
+        if let Some((ts, snap)) = self.meta_cache.lock().unwrap().get(&cache_key) && ts.elapsed() < META_CACHE_TTL {
+            return Ok(snap.clone());
         }
-        if let Some(u) = peer_url {
-            if let Ok(Some(client)) = self.get_or_create_peer_client(u) {
-                if let Ok(snap) = client.get_project_meta_blocking(project, None, true) {
-                    self.meta_cache
-                        .lock()
-                        .unwrap()
-                        .insert(cache_key, (Instant::now(), snap.clone()));
-                    return Ok(snap);
-                }
-            }
+        if let Some(u) = peer_url
+            && let Ok(Some(client)) = self.get_or_create_peer_client(u)
+            && let Ok(snap) = client.get_project_meta_blocking(project, None, true)
+        {
+            self.meta_cache.lock().unwrap().insert(cache_key, (Instant::now(), snap.clone()));
+            return Ok(snap);
         }
         if let Some(u) = s3_url {
             let t = RemoteTransport::parse(u)?;
-            let s3 = S3Store::from_transport(&t, None)?;
-            if let Some(snap) = s3.get_project_meta(project)? {
-                self.meta_cache
-                    .lock()
-                    .unwrap()
-                    .insert(cache_key, (Instant::now(), snap.clone()));
+            if let Some(snap) = S3Store::from_transport(&t, None)?.get_project_meta(project)? {
+                self.meta_cache.lock().unwrap().insert(cache_key, (Instant::now(), snap.clone()));
                 return Ok(snap);
             }
         }
@@ -514,27 +484,15 @@ impl DaemonState {
         Ok(AttachedBlockDevice::Nbd(NbdServer::start(backend)?))
     }
 
-    fn ensure_tree_closure_local(
-        &self,
-        tree_id: ObjectId,
-        fetcher: &RemoteChunkFetcher,
-    ) -> Result<()> {
+    fn ensure_tree_closure_local(&self, tree_id: ObjectId, fetcher: &RemoteChunkFetcher) -> Result<()> {
         self.ensure_blob_local(tree_id, fetcher)?;
         let tree = Tree::decode(&self.pool.get_blob(&tree_id)?)?;
-        let mut needed_blobs: Vec<ObjectId> = Vec::new();
+        let mut needed_blobs = Vec::new();
         for entry in tree.entries.values() {
             match entry.kind {
-                EntryKind::Dir => {
-                    if let Some(sub) = entry.object_id {
-                        self.ensure_tree_closure_local(sub, fetcher)?;
-                    }
-                }
+                EntryKind::Dir => if let Some(sub) = entry.object_id { self.ensure_tree_closure_local(sub, fetcher)?; }
                 EntryKind::File | EntryKind::Executable | EntryKind::Conflict => {
-                    if let Some(oid) = entry.object_id {
-                        if !self.pool.has_blob(&oid) {
-                            needed_blobs.push(oid);
-                        }
-                    }
+                    if let Some(oid) = entry.object_id && !self.pool.has_blob(&oid) { needed_blobs.push(oid); }
                 }
                 EntryKind::Symlink => {}
             }
@@ -542,25 +500,16 @@ impl DaemonState {
         self.ensure_blobs_batch_local(&needed_blobs, fetcher)?;
 
         // If any fetched file is itself chunked, fetch its data chunks too.
-        let mut needed_chunks: Vec<ObjectId> = Vec::new();
+        let mut needed_chunks = Vec::new();
         for entry in tree.entries.values() {
-            if matches!(
-                entry.kind,
-                EntryKind::File | EntryKind::Executable | EntryKind::Conflict
-            ) {
-                if let Some(oid) = entry.object_id {
-                    if let Ok(cm) = self.pool.get_chunk_manifest(&oid) {
-                        for chunk_oid in cm.chunks {
-                            if !self.pool.has_blob(&chunk_oid) {
-                                needed_chunks.push(chunk_oid);
-                            }
-                        }
-                    }
-                }
+            if matches!(entry.kind, EntryKind::File | EntryKind::Executable | EntryKind::Conflict)
+                && let Some(oid) = entry.object_id
+                && let Ok(cm) = self.pool.get_chunk_manifest(&oid)
+            {
+                needed_chunks.extend(cm.chunks.into_iter().filter(|c| !self.pool.has_blob(c)));
             }
         }
-        self.ensure_blobs_batch_local(&needed_chunks, fetcher)?;
-        Ok(())
+        self.ensure_blobs_batch_local(&needed_chunks, fetcher)
     }
 
     fn ensure_blobs_batch_local(
@@ -1067,19 +1016,8 @@ impl DaemonState {
     }
 
     fn push_erofs_tree_to_peer(&self, peer_url: &str, tree_id: ObjectId) -> Result<usize> {
-        let gcfg = GlobalConfig::load_or_init(&self.cfg.layr_home)?;
-        let (RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url }) =
-            RemoteTransport::parse(peer_url)?
-        else {
-            bail!("freeze push requires a peer:// or layr:// remote");
-        };
-        let tok = gcfg
-            .remotes
-            .values()
-            .find(|r| r.url == peer_url)
-            .and_then(|r| r.auth_token.clone())
-            .or_else(|| std::env::var("LAYR_AUTH_TOKEN").ok().filter(|s| !s.is_empty()));
-        let client = PeerClient::new(base_url, gcfg.peer)?.with_bearer_token(tok);
+        let client = peer_client_from_url(&self.cfg.layr_home, peer_url)?
+            .ok_or_else(|| anyhow!("freeze push requires a peer:// or layr:// remote"))?;
 
         let mut all_ids = std::collections::HashSet::new();
         all_ids.insert(tree_id);
@@ -1358,56 +1296,37 @@ async fn handle_http_inner(
     }
 }
 
+fn build_http_resp(code: StatusCode, content_type: &'static str, body: Vec<u8>) -> Response<Full<Bytes>> {
+    Response::builder().status(code).header("content-type", content_type).body(Full::new(Bytes::from(body))).unwrap()
+}
+
 pub(crate) async fn handle_http(
     req: Request<Incoming>,
     state: Arc<DaemonState>,
 ) -> std::result::Result<Response<Full<Bytes>>, hyper::Error> {
-    match handle_http_inner(req, state).await {
-        Ok((code, content_type, body)) => Ok(Response::builder()
-            .status(code)
-            .header("content-type", content_type)
-            .body(Full::new(Bytes::from(body)))
-            .unwrap()),
-        Err(err) => Ok(Response::builder()
-            .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(
-                serde_json::to_vec(&serde_json::json!({ "error": format!("{err:#}") }))
-                    .unwrap_or_default(),
-            )))
-            .unwrap()),
-    }
+    let (code, ct, body) = match handle_http_inner(req, state).await {
+        Ok(ok) => ok,
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({ "error": format!("{err:#}") })).unwrap_or_default(),
+        ),
+    };
+    Ok(build_http_resp(code, ct, body))
 }
 
 async fn handle_metrics_http(
     req: Request<Incoming>,
     state: Arc<DaemonState>,
 ) -> std::result::Result<Response<Full<Bytes>>, hyper::Error> {
-    let (code, content_type, body) = match (req.method().clone(), req.uri().path()) {
-        (Method::GET, "/metrics") => (
-            StatusCode::OK,
-            PROMETHEUS_CONTENT_TYPE,
-            state.render_prometheus_metrics().into_bytes(),
-        ),
+    let (code, ct, body) = match (req.method().clone(), req.uri().path()) {
+        (Method::GET, "/metrics") => (StatusCode::OK, PROMETHEUS_CONTENT_TYPE, state.render_prometheus_metrics().into_bytes()),
         (Method::GET, "/health") | (Method::GET, "/v1/health") => {
-            let h = state.handle_health();
-            (
-                StatusCode::OK,
-                "application/json",
-                serde_json::to_vec(&h).unwrap_or_default(),
-            )
+            (StatusCode::OK, "application/json", serde_json::to_vec(&state.handle_health()).unwrap_or_default())
         }
-        _ => (
-            StatusCode::NOT_FOUND,
-            "application/json",
-            serde_json::to_vec(&serde_json::json!({ "error": "not found" })).unwrap_or_default(),
-        ),
+        _ => (StatusCode::NOT_FOUND, "application/json", serde_json::to_vec(&serde_json::json!({ "error": "not found" })).unwrap_or_default()),
     };
-    Ok(Response::builder()
-        .status(code)
-        .header("content-type", content_type)
-        .body(Full::new(Bytes::from(body)))
-        .unwrap())
+    Ok(build_http_resp(code, ct, body))
 }
 
 fn mount_fs(fstype: &str, src: &Path, target: &Path, options: &str) -> Result<()> {

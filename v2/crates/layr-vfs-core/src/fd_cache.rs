@@ -11,8 +11,8 @@
 //! - Lock-free `pread`/`pwrite` execution: the cache mutex is held ONLY for O(1) map/LRU
 //!   bookkeeping, NEVER during disk I/O.
 
+use crate::chunk_cache::StampedLru;
 use crate::types::{VfsError, VfsResult};
-use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,18 +33,6 @@ struct FdKey {
     mode: FdMode,
 }
 
-struct CachedEntry {
-    file: Arc<File>,
-    stamp: u64,
-}
-
-struct LruState {
-    map: HashMap<FdKey, CachedEntry>,
-    /// Chronological access queue `(FdKey, stamp)`; stale entries are lazily skipped on eviction.
-    order: VecDeque<(FdKey, u64)>,
-    next_stamp: u64,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FdCacheStats {
     pub active_fds: usize,
@@ -57,7 +45,7 @@ pub struct FdCacheStats {
 /// Bounded thread-safe LRU cache of open OS file descriptors.
 pub struct FdCache {
     capacity: usize,
-    inner: Mutex<LruState>,
+    inner: Mutex<StampedLru<FdKey, Arc<File>>>,
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
@@ -77,11 +65,7 @@ impl FdCache {
         let capacity = capacity.max(2);
         Self {
             capacity,
-            inner: Mutex::new(LruState {
-                map: HashMap::with_capacity(capacity),
-                order: VecDeque::with_capacity(capacity * 2),
-                next_stamp: 1,
-            }),
+            inner: Mutex::new(StampedLru::with_capacity(capacity)),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
@@ -93,36 +77,30 @@ impl FdCache {
     pub fn get_or_open_read(&self, ino: u64, path: &Path) -> VfsResult<Arc<File>> {
         {
             let mut g = self.inner.lock().unwrap();
-            if let Some(f) = Self::touch_locked(&mut g, FdKey { ino, mode: FdMode::Read }) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(f);
-            }
-            if let Some(f) = Self::touch_locked(&mut g, FdKey { ino, mode: FdMode::ReadWrite }) {
+            if let Some(f) = g
+                .touch(&FdKey { ino, mode: FdMode::Read })
+                .cloned()
+                .or_else(|| g.touch(&FdKey { ino, mode: FdMode::ReadWrite }).cloned())
+            {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(f);
             }
         }
 
         self.misses.fetch_add(1, Ordering::Relaxed);
-        // Open outside lock!
-        let file = OpenOptions::new().read(true).open(path)?;
-        let arc = Arc::new(file);
+        let arc = Arc::new(OpenOptions::new().read(true).open(path)?);
         self.insert(FdKey { ino, mode: FdMode::Read }, arc.clone());
         Ok(arc)
     }
 
     /// Obtain a cached read-write FD (`O_RDWR`, never `O_WRONLY`), opening `path` on miss.
     pub fn get_or_open_write(&self, ino: u64, path: &Path) -> VfsResult<Arc<File>> {
-        {
-            let mut g = self.inner.lock().unwrap();
-            if let Some(f) = Self::touch_locked(&mut g, FdKey { ino, mode: FdMode::ReadWrite }) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(f);
-            }
+        if let Some(f) = self.inner.lock().unwrap().touch(&FdKey { ino, mode: FdMode::ReadWrite }).cloned() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(f);
         }
 
         self.misses.fetch_add(1, Ordering::Relaxed);
-        // Ensure owner read+write permissions on upper host file if needed (logical mode lives in VFS).
         let file = OpenOptions::new().read(true).write(true).open(path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::PermissionDenied {
                 VfsError::PermissionDenied
@@ -135,68 +113,24 @@ impl FdCache {
         Ok(arc)
     }
 
-    fn touch_locked(g: &mut LruState, key: FdKey) -> Option<Arc<File>> {
-        let stamp = g.next_stamp;
-        if let Some(entry) = g.map.get_mut(&key) {
-            g.next_stamp = g.next_stamp.wrapping_add(1).max(1);
-            entry.stamp = stamp;
-            let file = entry.file.clone();
-            g.order.push_back((key, stamp));
-            Self::compact_queue_if_needed(g);
-            return Some(file);
-        }
-        None
-    }
-
     fn insert(&self, key: FdKey, file: Arc<File>) {
         // Evicted files are collected and dropped OUTSIDE the mutex so `close(2)` never holds the lock.
-        let mut evicted_files: Vec<Arc<File>> = Vec::new();
-        {
+        let (replaced, evicted) = {
             let mut g = self.inner.lock().unwrap();
-            let stamp = g.next_stamp;
-            g.next_stamp = g.next_stamp.wrapping_add(1).max(1);
-
-            if let Some(old) = g.map.insert(key, CachedEntry { file, stamp }) {
-                evicted_files.push(old.file);
+            let replaced = g.insert(key, file);
+            let evicted = g.evict_to_len(self.capacity);
+            if !evicted.is_empty() {
+                self.evictions.fetch_add(evicted.len() as u64, Ordering::Relaxed);
             }
-            g.order.push_back((key, stamp));
-
-            while g.map.len() > self.capacity {
-                if let Some((cand_key, cand_stamp)) = g.order.pop_front() {
-                    let should_remove = g
-                        .map
-                        .get(&cand_key)
-                        .map(|e| e.stamp == cand_stamp)
-                        .unwrap_or(false);
-                    if should_remove {
-                        if let Some(removed) = g.map.remove(&cand_key) {
-                            evicted_files.push(removed.file);
-                            self.evictions.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                } else {
-                    break;
-                }
-            }
-            Self::compact_queue_if_needed(&mut g);
-        }
-        drop(evicted_files);
-    }
-
-    fn compact_queue_if_needed(g: &mut LruState) {
-        if g.order.len() > g.map.len().saturating_mul(4).max(64) {
-            let map = &g.map;
-            g.order
-                .retain(|(k, s)| map.get(k).map(|e| e.stamp == *s).unwrap_or(false));
-        }
+            (replaced, evicted)
+        };
+        drop(replaced);
+        drop(evicted);
     }
 
     /// Drop any cached read-only FD for `ino` (mandatory on copy-up / hardlink mutation).
     pub fn drop_read_fd(&self, ino: u64) {
-        let removed = {
-            let mut g = self.inner.lock().unwrap();
-            g.map.remove(&FdKey { ino, mode: FdMode::Read })
-        };
+        let removed = self.inner.lock().unwrap().remove(&FdKey { ino, mode: FdMode::Read });
         drop(removed);
     }
 
@@ -204,9 +138,10 @@ impl FdCache {
     pub fn drop_all_for_ino(&self, ino: u64) {
         let (r, w) = {
             let mut g = self.inner.lock().unwrap();
-            let r = g.map.remove(&FdKey { ino, mode: FdMode::Read });
-            let w = g.map.remove(&FdKey { ino, mode: FdMode::ReadWrite });
-            (r, w)
+            (
+                g.remove(&FdKey { ino, mode: FdMode::Read }),
+                g.remove(&FdKey { ino, mode: FdMode::ReadWrite }),
+            )
         };
         drop(r);
         drop(w);
@@ -214,18 +149,13 @@ impl FdCache {
 
     /// Close and release ALL cached FDs (called on unmount, rollback, or `switch_base`).
     pub fn clear(&self) {
-        let drained: Vec<CachedEntry> = {
-            let mut g = self.inner.lock().unwrap();
-            g.order.clear();
-            g.map.drain().map(|(_, v)| v).collect()
-        };
+        let drained = self.inner.lock().unwrap().drain_values();
         drop(drained);
     }
 
     pub fn stats(&self) -> FdCacheStats {
-        let active = self.inner.lock().unwrap().map.len();
         FdCacheStats {
-            active_fds: active,
+            active_fds: self.inner.lock().unwrap().len(),
             capacity: self.capacity,
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),

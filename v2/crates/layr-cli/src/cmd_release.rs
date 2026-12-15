@@ -30,13 +30,10 @@ pub struct PublicReleaseList {
 /// `https://cloud.layr.ws/v2/p/layr` into `(origin, project)`.
 pub fn parse_project_release_base(url: &str) -> Result<(String, String)> {
     let trimmed = url.trim().trim_end_matches('/');
-    if let Some((origin, project)) = trimmed.rsplit_once("/v2/p/") {
-        if !origin.is_empty() && !project.is_empty() && !project.contains('/') {
-            return Ok((origin.to_string(), project.to_string()));
-        }
-    }
-    if let Some((origin, project)) = trimmed.rsplit_once("/p/") {
-        if !origin.is_empty() && !project.is_empty() && !project.contains('/') {
+    for sep in ["/v2/p/", "/p/"] {
+        if let Some((origin, project)) = trimmed.rsplit_once(sep)
+            && !origin.is_empty() && !project.is_empty() && !project.contains('/')
+        {
             return Ok((origin.to_string(), project.to_string()));
         }
     }
@@ -247,10 +244,7 @@ pub fn cmd_release_publish(
     let list_result: PublicReleaseList = rt.block_on(async move {
         let origin = origin_c;
         let project = project_c;
-        let client = reqwest::Client::builder()
-            .pool_max_idle_per_host(16)
-            .timeout(std::time::Duration::from_secs(120))
-            .build()?;
+        let client = layr_net::build_http_client_with_timeouts(std::time::Duration::from_secs(120), None)?;
 
         // Probe whether the gateway exposes native `/v2/p/<project>/release/<tag>/<file>`
         // or falls back to `/v1/p/<project>/objects/public/release/<tag>/<file>`.
@@ -269,6 +263,7 @@ pub fn cmd_release_publish(
             name: &str,
             bytes: Vec<u8>,
             use_v2: bool,
+            allow_v1_fallback: bool,
         ) -> Result<bool> {
             let v2_path = format!("/v2/p/{project}/release/{tag}/{name}");
             let v2_url = format!("{origin}{v2_path}");
@@ -298,7 +293,7 @@ pub fn cmd_release_publish(
                 if matches!(code, 200 | 201 | 204 | 409 | 412) {
                     return Ok(true);
                 }
-                if code != 404 && code != 405 {
+                if !allow_v1_fallback || (code != 404 && code != 405) {
                     let body = resp.text().await.unwrap_or_default();
                     bail!("PUT {v2_url} failed (HTTP {code}): {body}");
                 }
@@ -335,6 +330,7 @@ pub fn cmd_release_publish(
             &first.0,
             first.1,
             true,
+            true,
         )
         .await?;
         entries_map.insert(first.2.name.clone(), first.2);
@@ -359,6 +355,7 @@ pub fn cmd_release_publish(
                     &name,
                     bytes,
                     use_v2_endpoint,
+                    false,
                 )
                 .await
             }));
@@ -396,42 +393,19 @@ pub fn cmd_release_publish(
             files: entries_map.into_values().collect(),
         };
         let list_bytes = serde_json::to_vec(&list)?;
-
-        let list_path = if use_v2_endpoint {
-            format!("/v2/p/{project}/release/{tag}/files.json")
-        } else {
-            format!("/v1/p/{project}/objects/public/release/{tag}/files.json")
-        };
-        let list_url = format!("{origin}{list_path}");
-        let mut req = client
-            .put(&list_url)
-            .header("Content-Type", "application/octet-stream")
-            .header("Content-Length", list_bytes.len().to_string());
-        if let Some(tok) = token.as_deref() {
-            req = req.header("Authorization", format!("Bearer {tok}"));
-        }
-        if use_v2_endpoint {
-            if let Some(p) = local_peer.as_ref() {
-                if let Ok(auth) = sign_request(p, "PUT", &list_path, &list_bytes) {
-                    req = req
-                        .header(HEADER_PEER, auth.peer_id)
-                        .header(HEADER_TS, auth.ts)
-                        .header(HEADER_SIG, auth.sig);
-                }
-            }
-        } else {
-            req = req.header("If-None-Match", "*");
-        }
-        let resp = req
-            .body(list_bytes)
-            .send()
-            .await
-            .with_context(|| format!("PUT {list_url}"))?;
-        let code = resp.status().as_u16();
-        if !matches!(code, 200 | 201 | 204 | 409 | 412) {
-            let body = resp.text().await.unwrap_or_default();
-            bail!("PUT {list_url} failed (HTTP {code}): {body}");
-        }
+        upload_one(
+            &client,
+            &origin,
+            &project,
+            &tag,
+            token.as_deref(),
+            local_peer.as_ref(),
+            "files.json",
+            list_bytes,
+            use_v2_endpoint,
+            false,
+        )
+        .await?;
 
         Ok::<PublicReleaseList, anyhow::Error>(list)
     })?;
@@ -477,9 +451,7 @@ pub fn cmd_self_update(
     let rel_ref = release_ref(version.as_deref());
     let manifest_url = format!("{base}/release/{rel_ref}");
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()?;
+    let client = layr_net::build_blocking_http_client(std::time::Duration::from_secs(60), None, false)?;
     let resp = client
         .get(&manifest_url)
         .header("Accept", "application/json")

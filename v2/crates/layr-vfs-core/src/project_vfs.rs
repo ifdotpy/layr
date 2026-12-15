@@ -268,62 +268,71 @@ impl ProjectVfs {
     // Routed 15-Method Single-Volume VFS API
     // -------------------------------------------------------------------------
 
+    fn route_mount(&self, global_ino: u64, root_err: VfsError) -> VfsResult<(u32, u64, Arc<LineVfs>)> {
+        let (mount_id, local_ino) = decode_global_ino(global_ino);
+        if mount_id == 0 {
+            return Err(root_err);
+        }
+        Ok((mount_id, local_ino, self.get_mount(mount_id)?))
+    }
+
+    fn route_attr(
+        &self,
+        global_ino: u64,
+        root_err: VfsError,
+        op: impl FnOnce(&LineVfs, u64) -> VfsResult<FileAttr>,
+    ) -> VfsResult<FileAttr> {
+        let (mount_id, local_ino, vfs) = self.route_mount(global_ino, root_err)?;
+        let mut attr = op(&vfs, local_ino)?;
+        attr.ino = encode_global_ino(mount_id, attr.ino);
+        Ok(attr)
+    }
+
+    fn lookup_mounted_root(map: &BTreeMap<String, MountedChild>, name: &str) -> VfsResult<FileAttr> {
+        let child = map.get(name).ok_or(VfsError::NotFound)?;
+        let mut attr = child.vfs.getattr(ROOT_INO)?;
+        attr.ino = encode_global_ino(child.mount_id, attr.ino);
+        Ok(attr)
+    }
+
+    fn readdir_mounted_children(map: &BTreeMap<String, MountedChild>) -> Vec<DirEntry> {
+        map.iter()
+            .map(|(name, m)| DirEntry {
+                ino: encode_global_ino(m.mount_id, ROOT_INO),
+                kind: FileType::Directory,
+                name: name.clone(),
+                cookie: 0,
+            })
+            .collect()
+    }
+
     pub fn lookup(&self, parent: u64, name: &str) -> VfsResult<FileAttr> {
         let (mount_id, local_parent) = decode_global_ino(parent);
         if mount_id == 0 {
             return match (local_parent, name) {
                 (PROJECT_ROOT_INO, "lines") => Ok(self.synthetic_dir_attr(LINES_DIR_INO)),
                 (PROJECT_ROOT_INO, "runs") => Ok(self.synthetic_dir_attr(RUNS_DIR_INO)),
-                (LINES_DIR_INO, line_name) => {
-                    let g = self.mounts.read().unwrap();
-                    let child = g.lines.get(line_name).ok_or(VfsError::NotFound)?;
-                    let mut attr = child.vfs.getattr(ROOT_INO)?;
-                    attr.ino = encode_global_ino(child.mount_id, attr.ino);
-                    Ok(attr)
-                }
-                (RUNS_DIR_INO, run_id) => {
-                    let g = self.mounts.read().unwrap();
-                    let child = g.runs.get(run_id).ok_or(VfsError::NotFound)?;
-                    let mut attr = child.vfs.getattr(ROOT_INO)?;
-                    attr.ino = encode_global_ino(child.mount_id, attr.ino);
-                    Ok(attr)
-                }
-                (PROJECT_ROOT_INO, _) => Err(VfsError::NotFound),
+                (LINES_DIR_INO, line_name) => Self::lookup_mounted_root(&self.mounts.read().unwrap().lines, line_name),
+                (RUNS_DIR_INO, run_id) => Self::lookup_mounted_root(&self.mounts.read().unwrap().runs, run_id),
                 _ => Err(VfsError::NotFound),
             };
         }
-
-        let vfs = self.get_mount(mount_id)?;
-        let mut attr = vfs.lookup(local_parent, name)?;
-        attr.ino = encode_global_ino(mount_id, attr.ino);
-        Ok(attr)
+        self.route_attr(parent, VfsError::NotFound, |vfs, p| vfs.lookup(p, name))
     }
 
     pub fn getattr(&self, ino: u64) -> VfsResult<FileAttr> {
         let (mount_id, local_ino) = decode_global_ino(ino);
         if mount_id == 0 {
             return match local_ino {
-                PROJECT_ROOT_INO | LINES_DIR_INO | RUNS_DIR_INO => {
-                    Ok(self.synthetic_dir_attr(local_ino))
-                }
+                PROJECT_ROOT_INO | LINES_DIR_INO | RUNS_DIR_INO => Ok(self.synthetic_dir_attr(local_ino)),
                 _ => Err(VfsError::NotFound),
             };
         }
-        let vfs = self.get_mount(mount_id)?;
-        let mut attr = vfs.getattr(local_ino)?;
-        attr.ino = encode_global_ino(mount_id, attr.ino);
-        Ok(attr)
+        self.route_attr(ino, VfsError::NotFound, |vfs, l| vfs.getattr(l))
     }
 
     pub fn setattr(&self, ino: u64, attr: SetAttr) -> VfsResult<FileAttr> {
-        let (mount_id, local_ino) = decode_global_ino(ino);
-        if mount_id == 0 {
-            return Err(VfsError::ReadOnly);
-        }
-        let vfs = self.get_mount(mount_id)?;
-        let mut res = vfs.setattr(local_ino, attr)?;
-        res.ino = encode_global_ino(mount_id, res.ino);
-        Ok(res)
+        self.route_attr(ino, VfsError::ReadOnly, |vfs, l| vfs.setattr(l, attr))
     }
 
     pub fn readdir(
@@ -336,56 +345,21 @@ impl ProjectVfs {
         let (mount_id, local_dir) = decode_global_ino(dir_ino);
         if mount_id == 0 {
             if cookie > 0 {
-                return self
-                    .readdir_cache
-                    .continue_read(local_dir, cookie, verifier, max_entries);
+                return self.readdir_cache.continue_read(local_dir, cookie, verifier, max_entries);
             }
             let entries = match local_dir {
                 PROJECT_ROOT_INO => vec![
-                    DirEntry {
-                        ino: LINES_DIR_INO,
-                        kind: FileType::Directory,
-                        name: "lines".to_string(),
-                        cookie: 0,
-                    },
-                    DirEntry {
-                        ino: RUNS_DIR_INO,
-                        kind: FileType::Directory,
-                        name: "runs".to_string(),
-                        cookie: 0,
-                    },
+                    DirEntry { ino: LINES_DIR_INO, kind: FileType::Directory, name: "lines".into(), cookie: 0 },
+                    DirEntry { ino: RUNS_DIR_INO, kind: FileType::Directory, name: "runs".into(), cookie: 0 },
                 ],
-                LINES_DIR_INO => {
-                    let g = self.mounts.read().unwrap();
-                    g.lines
-                        .iter()
-                        .map(|(name, m)| DirEntry {
-                            ino: encode_global_ino(m.mount_id, ROOT_INO),
-                            kind: FileType::Directory,
-                            name: name.clone(),
-                            cookie: 0,
-                        })
-                        .collect()
-                }
-                RUNS_DIR_INO => {
-                    let g = self.mounts.read().unwrap();
-                    g.runs
-                        .iter()
-                        .map(|(name, m)| DirEntry {
-                            ino: encode_global_ino(m.mount_id, ROOT_INO),
-                            kind: FileType::Directory,
-                            name: name.clone(),
-                            cookie: 0,
-                        })
-                        .collect()
-                }
+                LINES_DIR_INO => Self::readdir_mounted_children(&self.mounts.read().unwrap().lines),
+                RUNS_DIR_INO => Self::readdir_mounted_children(&self.mounts.read().unwrap().runs),
                 _ => return Err(VfsError::NotFound),
             };
             return self.readdir_cache.start(local_dir, entries, max_entries);
         }
 
-        let vfs = self.get_mount(mount_id)?;
-        let mut page = vfs.readdir(local_dir, cookie, verifier, max_entries)?;
+        let mut page = self.get_mount(mount_id)?.readdir(local_dir, cookie, verifier, max_entries)?;
         for entry in &mut page.entries {
             entry.ino = encode_global_ino(mount_id, entry.ino);
         }
@@ -393,64 +367,34 @@ impl ProjectVfs {
     }
 
     pub fn read(&self, ino: u64, offset: u64, size: u32) -> VfsResult<Vec<u8>> {
-        let (mount_id, local_ino) = decode_global_ino(ino);
-        if mount_id == 0 {
-            return Err(VfsError::IsDir);
-        }
-        self.get_mount(mount_id)?.read(local_ino, offset, size)
+        let (_, local_ino, vfs) = self.route_mount(ino, VfsError::IsDir)?;
+        vfs.read(local_ino, offset, size)
     }
 
     pub fn write(&self, ino: u64, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        let (mount_id, local_ino) = decode_global_ino(ino);
-        if mount_id == 0 {
-            return Err(VfsError::ReadOnly);
-        }
-        self.get_mount(mount_id)?.write(local_ino, offset, data)
+        let (_, local_ino, vfs) = self.route_mount(ino, VfsError::ReadOnly)?;
+        vfs.write(local_ino, offset, data)
     }
 
     pub fn create(&self, parent: u64, name: &str, mode: u32) -> VfsResult<FileAttr> {
-        let (mount_id, local_parent) = decode_global_ino(parent);
-        if mount_id == 0 {
-            return Err(VfsError::ReadOnly);
-        }
-        let mut attr = self.get_mount(mount_id)?.create(local_parent, name, mode)?;
-        attr.ino = encode_global_ino(mount_id, attr.ino);
-        Ok(attr)
+        self.route_attr(parent, VfsError::ReadOnly, |vfs, p| vfs.create(p, name, mode))
     }
 
     pub fn mkdir(&self, parent: u64, name: &str, mode: u32) -> VfsResult<FileAttr> {
-        let (mount_id, local_parent) = decode_global_ino(parent);
-        if mount_id == 0 {
-            return Err(VfsError::ReadOnly);
-        }
-        let mut attr = self.get_mount(mount_id)?.mkdir(local_parent, name, mode)?;
-        attr.ino = encode_global_ino(mount_id, attr.ino);
-        Ok(attr)
+        self.route_attr(parent, VfsError::ReadOnly, |vfs, p| vfs.mkdir(p, name, mode))
     }
 
     pub fn unlink(&self, parent: u64, name: &str) -> VfsResult<()> {
-        let (mount_id, local_parent) = decode_global_ino(parent);
-        if mount_id == 0 {
-            return Err(VfsError::ReadOnly);
-        }
-        self.get_mount(mount_id)?.unlink(local_parent, name)
+        let (_, local_parent, vfs) = self.route_mount(parent, VfsError::ReadOnly)?;
+        vfs.unlink(local_parent, name)
     }
 
     pub fn rmdir(&self, parent: u64, name: &str) -> VfsResult<()> {
-        let (mount_id, local_parent) = decode_global_ino(parent);
-        if mount_id == 0 {
-            return Err(VfsError::ReadOnly);
-        }
-        self.get_mount(mount_id)?.rmdir(local_parent, name)
+        let (_, local_parent, vfs) = self.route_mount(parent, VfsError::ReadOnly)?;
+        vfs.rmdir(local_parent, name)
     }
 
-    pub fn rename(
-        &self,
-        old_parent: u64,
-        old_name: &str,
-        new_parent: u64,
-        new_name: &str,
-    ) -> VfsResult<()> {
+    pub fn rename(&self, old_parent: u64, old_name: &str, new_parent: u64, new_name: &str) -> VfsResult<()> {
         let (old_mid, old_local) = decode_global_ino(old_parent);
         let (new_mid, new_local) = decode_global_ino(new_parent);
         if old_mid == 0 || new_mid == 0 {
@@ -459,34 +403,21 @@ impl ProjectVfs {
         if old_mid != new_mid {
             return Err(VfsError::CrossDevice);
         }
-        self.get_mount(old_mid)?
-            .rename(old_local, old_name, new_local, new_name)
+        let (_, _, vfs) = self.route_mount(old_parent, VfsError::ReadOnly)?;
+        vfs.rename(old_local, old_name, new_local, new_name)
     }
 
     pub fn symlink(&self, parent: u64, name: &str, target: &str) -> VfsResult<FileAttr> {
-        let (mount_id, local_parent) = decode_global_ino(parent);
-        if mount_id == 0 {
-            return Err(VfsError::ReadOnly);
-        }
-        let mut attr = self.get_mount(mount_id)?.symlink(local_parent, name, target)?;
-        attr.ino = encode_global_ino(mount_id, attr.ino);
-        Ok(attr)
+        self.route_attr(parent, VfsError::ReadOnly, |vfs, p| vfs.symlink(p, name, target))
     }
 
     pub fn readlink(&self, ino: u64) -> VfsResult<String> {
-        let (mount_id, local_ino) = decode_global_ino(ino);
-        if mount_id == 0 {
-            return Err(VfsError::InvalidInput("not a symlink".into()));
-        }
-        self.get_mount(mount_id)?.readlink(local_ino)
+        let (_, local_ino, vfs) = self.route_mount(ino, VfsError::InvalidInput("not a symlink".into()))?;
+        vfs.readlink(local_ino)
     }
 
     pub fn forget(&self, ino: u64, nlookup: u64) {
-        let (mount_id, local_ino) = decode_global_ino(ino);
-        if mount_id == 0 {
-            return;
-        }
-        if let Ok(vfs) = self.get_mount(mount_id) {
+        if let Ok((_, local_ino, vfs)) = self.route_mount(ino, VfsError::NotFound) {
             vfs.forget(local_ino, nlookup);
         }
     }

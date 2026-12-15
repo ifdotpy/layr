@@ -80,54 +80,42 @@ impl VfsAccessRecorder {
         Some(trace)
     }
 
-    /// Record a regular-file read for `rel_path` in all active sessions.
-    pub fn record_read(&self, rel_path: &str) {
+    fn record_into(
+        &self,
+        rel_path: &str,
+        allow_root: bool,
+        bucket: impl Fn(&mut VfsAccessTrace) -> &mut BTreeSet<String>,
+    ) {
         if !self.is_active() {
             return;
         }
-        let Some(norm) = normalize_access_path(rel_path, false) else {
+        let Some(norm) = normalize_access_path(rel_path, allow_root) else {
             return;
         };
         let mut sessions = self.sessions.lock().unwrap();
         for (_, trace) in sessions.iter_mut() {
-            if !trace.read_files.contains(&norm) {
-                trace.read_files.insert(norm.clone());
+            let set = bucket(trace);
+            if !set.contains(&norm) {
+                set.insert(norm.clone());
             }
         }
     }
 
+    /// Record a regular-file read for `rel_path` in all active sessions.
+    pub fn record_read(&self, rel_path: &str) {
+        self.record_into(rel_path, false, |t| &mut t.read_files);
+    }
+
     /// Record a negative lookup (`ENOENT`) for `rel_path` in all active sessions.
     pub fn record_enoent(&self, rel_path: &str) {
-        if !self.is_active() {
-            return;
-        }
-        let Some(norm) = normalize_access_path(rel_path, false) else {
-            return;
-        };
-        let mut sessions = self.sessions.lock().unwrap();
-        for (_, trace) in sessions.iter_mut() {
-            if !trace.enoent_paths.contains(&norm) {
-                trace.enoent_paths.insert(norm.clone());
-            }
-        }
+        self.record_into(rel_path, false, |t| &mut t.enoent_paths);
     }
 
     /// Record a directory listing (`readdir`) for `rel_path` in all active sessions.
     ///
     /// Root directory inputs (`""`, `"/"`, `"."`, `"./"`) normalize to `""`.
     pub fn record_readdir(&self, rel_path: &str) {
-        if !self.is_active() {
-            return;
-        }
-        let Some(norm) = normalize_access_path(rel_path, true) else {
-            return;
-        };
-        let mut sessions = self.sessions.lock().unwrap();
-        for (_, trace) in sessions.iter_mut() {
-            if !trace.read_dirs.contains(&norm) {
-                trace.read_dirs.insert(norm.clone());
-            }
-        }
+        self.record_into(rel_path, true, |t| &mut t.read_dirs);
     }
 }
 

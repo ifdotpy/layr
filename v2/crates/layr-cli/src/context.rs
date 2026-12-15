@@ -95,8 +95,8 @@ impl CliCtx {
             || has_nested_project_db(Path::new(""), &canon_cwd)
             || names.iter().any(|p| canon_cwd.starts_with(fs::canonicalize(projects_dir.join(p)).unwrap_or_else(|_| projects_dir.join(p))));
         if !inside_projects && names.len() == 1 {
-            let has_rel = Repo::open(&self.home, &names[0]).ok().and_then(|r| r.list_lines().ok())
-                .is_some_and(|ls| ls.iter().any(|l| !Path::new(&l.path).is_absolute()));
+            let has_rel = list_resolved_lines_readonly(&self.home, &names[0])
+                .is_some_and(|ls| ls.iter().any(|(_, p)| !Path::new(p).is_absolute()));
             if !has_rel { return Ok(names[0].clone()); }
         }
         Err(anyhow!(
@@ -120,10 +120,22 @@ impl CliCtx {
         self.line.clone().unwrap_or_else(|| "main".to_string())
     }
 
+    pub fn open_line(&self) -> Result<(Repo, String, layr_core::LineRecord)> {
+        let repo = self.open_repo()?;
+        let name = self.active_line();
+        let line = repo.get_line(&name)?.ok_or_else(|| anyhow!("line '{name}' not found"))?;
+        Ok((repo, name, line))
+    }
+
     /// Emit compact single-line JSON for `--json` output across all CLI commands.
     pub fn emit_json<T: serde::Serialize>(&self, value: &T) -> Result<()> {
         println!("{}", serde_json::to_string(value)?);
         Ok(())
+    }
+
+    /// Emit compact JSON when `--json` is active, otherwise run the human-readable formatter.
+    pub fn emit_or<T: serde::Serialize>(&self, value: &T, human: impl FnOnce()) -> Result<()> {
+        if self.json { self.emit_json(value) } else { human(); Ok(()) }
     }
 }
 
@@ -137,17 +149,50 @@ fn has_nested_project_db(base: &Path, target: &Path) -> bool {
     false
 }
 
+fn list_resolved_lines_readonly(home: &Path, project: &str) -> Option<Vec<(String, String)>> {
+    let abs_home = Repo::abs_home_path(home).ok()?;
+    let (project_dir, conn) = Repo::open_project_db_readonly(&abs_home, project).ok()?;
+    let rows: Vec<(String, String, Option<String>, bool)> = if let Ok(mut stmt) = conn.prepare("SELECT name, path, storage_id, is_attached FROM lines") {
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)))
+            .ok()?
+            .flatten()
+            .collect()
+    } else {
+        let mut stmt = conn.prepare("SELECT name, path FROM lines").ok()?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, None, false)))
+            .ok()?
+            .flatten()
+            .collect()
+    };
+    Some(rows.into_iter().map(|(name, raw, sid, att)| {
+        let (path, _) = Repo::resolve_line_path_for(&abs_home, &project_dir, &name, &raw, sid.as_deref(), att);
+        (name, path)
+    }).collect())
+}
+
 fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option<String>)> {
     let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    if let Ok((repo, line)) = Repo::discover(home, cwd) {
-        if let Ok(Some(lr)) = repo.get_line(&line) {
-            let lp = fs::canonicalize(&lr.path).unwrap_or_else(|_| PathBuf::from(&lr.path));
-            if has_nested_project_db(&lp, &canon_cwd) { return None; }
+    let projects = Repo::list_projects(home).unwrap_or_default();
+    let mut best: Option<(usize, String, String, PathBuf)> = None;
+    for pname in &projects {
+        let Some(lines) = list_resolved_lines_readonly(home, pname) else { continue };
+        for (lname, lpath) in lines {
+            let raw = Path::new(&lpath);
+            if !raw.is_absolute() { continue; }
+            let lp = fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
+            if (canon_cwd == lp || canon_cwd.starts_with(&lp))
+                && best.as_ref().is_none_or(|(bl, _, _, _)| lp.as_os_str().len() > *bl)
+            {
+                best = Some((lp.as_os_str().len(), pname.clone(), lname, lp));
+            }
         }
-        return Some((repo.project, Some(line)));
+    }
+    if let Some((_, proj, line, lp)) = best {
+        if has_nested_project_db(&lp, &canon_cwd) { return None; }
+        return Some((proj, Some(line)));
     }
     let projects_dir = home.join("projects");
-    for proj in Repo::list_projects(home).unwrap_or_default() {
+    for proj in projects {
         let proj_dir = projects_dir.join(&proj);
         let canon_proj = fs::canonicalize(&proj_dir).unwrap_or(proj_dir);
         if let Ok(rel) = canon_cwd.strip_prefix(&canon_proj) {
@@ -156,7 +201,9 @@ fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option<String>)> 
             return match comps.first().map(String::as_str) {
                 None | Some("runs") | Some("caches") => Some((proj, None)),
                 Some("lines") => match comps.get(1) {
-                    Some(ln) if Repo::open(home, &proj).ok().and_then(|r| r.get_line(ln).ok().flatten()).is_some() => None,
+                    Some(ln) if Repo::open_project_db_readonly(home, &proj).ok().is_some_and(|(_, conn)| {
+                        conn.query_row("SELECT 1 FROM lines WHERE name = ?1", [ln.as_str()], |_| Ok(())).is_ok()
+                    }) => None,
                     other => Some((proj, other.cloned())),
                 },
                 _ => None,
@@ -245,6 +292,22 @@ mod tests {
         fs::copy(p_one.project_dir.join("meta.sqlite"), ext_ws.join(".layr-cache/child/meta.sqlite")).unwrap();
         let ctx_ext_nested = CliCtx::resolve_at(Some(home_one), None, None, false, nested_in_ext).unwrap();
         assert!(ctx_ext_nested.require_project().is_err(), "single-project fallback must refuse nested project inside external --attach");
+        // Relocated home: managed line paths must rebind to the new `<home>/projects/<p>/lines/<name>`,
+        // and recreating the stale pre-relocation directory must NOT match the relocated project!
+        let old_home = base.join("reloc_old");
+        let new_home = base.join("reloc_new");
+        let reloc_proj = Repo::init(&old_home, "moved").unwrap();
+        let old_main = reloc_proj.project_dir.join("lines/main");
+        drop(reloc_proj);
+        fs::rename(&old_home, &new_home).unwrap();
+        fs::create_dir_all(&old_main).unwrap();
+        let new_main = new_home.join("projects/moved/lines/main");
+        let ctx_moved = CliCtx::resolve_at(Some(new_home.clone()), None, None, false, new_main).unwrap();
+        assert_eq!(ctx_moved.project.as_deref(), Some("moved"), "relocated managed workspace must still be discovered");
+        assert_eq!(ctx_moved.line.as_deref(), Some("main"));
+        let ctx_stale_old = CliCtx::resolve_at(Some(new_home), None, None, false, old_main).unwrap();
+        assert!(ctx_stale_old.project.is_none(), "recreated pre-relocation path must not match relocated project");
+
         let _ = fs::remove_dir_all(&base);
     }
 }

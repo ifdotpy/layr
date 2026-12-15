@@ -22,6 +22,23 @@ pub(crate) fn clean_git_cmd() -> Command {
     cmd
 }
 
+fn git_in(git_dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("--git-dir").arg(git_dir);
+    cmd
+}
+
+fn rev_parse_oid(git_dir: &Path, spec: &str, label: &str) -> Result<GitOid> {
+    let out = git_in(git_dir)
+        .args(["rev-parse", "--verify", spec])
+        .output()
+        .with_context(|| format!("git rev-parse {label}"))?;
+    if !out.status.success() {
+        bail!("git rev-parse {spec} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    GitOid::from_hex(std::str::from_utf8(&out.stdout)?)
+}
+
 pub(crate) fn resolve_git_ref_oid(dot_git_dir: &Path, ref_name: &str) -> Option<String> {
     let out = clean_git_cmd().current_dir(dot_git_dir).arg("--no-replace-objects").arg("--git-dir").arg(dot_git_dir)
         .args(["rev-parse", "--verify", "-q", ref_name]).output().ok()?;
@@ -335,24 +352,16 @@ fn git_ls_remote_oid_in_bridge(
     remote_url: &str,
     remote_ref: &str,
 ) -> Result<Option<GitOid>> {
-    let out = Command::new("git")
-        .arg("--git-dir")
-        .arg(git_dir)
+    let out = git_in(git_dir)
         .args(["ls-remote", "--refs", remote_url, remote_ref])
         .output()
         .context("spawn git ls-remote")?;
     if !out.status.success() {
-        bail!(
-            "git ls-remote {remote_url} {remote_ref} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        bail!("git ls-remote {remote_url} {remote_ref} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    for line in stdout.lines() {
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut parts = line.split_whitespace();
-        let Some(oid_hex) = parts.next() else { continue };
-        let Some(rname) = parts.next() else { continue };
-        if rname == remote_ref {
+        if let (Some(oid_hex), Some(rname)) = (parts.next(), parts.next()) && rname == remote_ref {
             return Ok(Some(GitOid::from_hex(oid_hex)?));
         }
     }
@@ -583,30 +592,15 @@ pub fn git_fetch_public(
     let tmp = make_temp_git_bridge(pool)?;
     let _guard = TempDirGuard(tmp.clone());
 
-    let out = Command::new("git")
-        .arg("--git-dir")
-        .arg(&tmp)
+    let out = git_in(&tmp)
         .args(["fetch", "--no-tags", remote_url, &format!("{remote_ref}:refs/tmp/fetched")])
         .output()
         .context("spawn git fetch")?;
     if !out.status.success() {
-        bail!(
-            "git fetch from {remote_url} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        bail!("git fetch from {remote_url} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
 
-    let tip_out = Command::new("git")
-        .arg("--git-dir")
-        .arg(&tmp)
-        .args(["rev-parse", "refs/tmp/fetched"])
-        .output()?;
-    if !tip_out.status.success() {
-        bail!("git rev-parse refs/tmp/fetched failed");
-    }
-    let tip = GitOid::from_hex(std::str::from_utf8(&tip_out.stdout)?)?;
-
-    // Unpack any packfiles into loose objects and import them into `pool`.
+    let tip = rev_parse_oid(&tmp, "refs/tmp/fetched", "refs/tmp/fetched")?;
     let imported = import_git_dir_objects(&tmp, pool, &tip)?;
     Ok((tip, imported))
 }
@@ -618,9 +612,7 @@ pub fn import_git_dir_objects(
     pool: &ObjectPool,
     tip: &GitOid,
 ) -> Result<Vec<GitOid>> {
-    let rev_list = Command::new("git")
-        .arg("--git-dir")
-        .arg(git_dir)
+    let rev_list = git_in(git_dir)
         .args(["rev-list", "--objects", &tip.to_hex()])
         .output()
         .context("git rev-list --objects")?;
@@ -628,11 +620,11 @@ pub fn import_git_dir_objects(
         bail!("git rev-list failed: {}", String::from_utf8_lossy(&rev_list.stderr));
     }
 
-    let mut oids = Vec::new();
-    for line in String::from_utf8_lossy(&rev_list.stdout).lines() {
-        let Some(hex_oid) = line.split_whitespace().next() else { continue };
-        oids.push(GitOid::from_hex(hex_oid)?);
-    }
+    let oids: Vec<GitOid> = String::from_utf8_lossy(&rev_list.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(GitOid::from_hex)
+        .collect::<Result<_>>()?;
     import_git_objects_batch(git_dir, pool, &oids)
 }
 
@@ -815,69 +807,27 @@ pub fn import_git_objects_batch(
 /// Collect the commit OID plus all tree and blob OIDs of a single commit snapshot
 /// (skipping `160000` `commit` submodule entries).
 pub fn collect_snapshot_objects(git_dir: &Path, commit_hex: &str) -> Result<Vec<GitOid>> {
-    let commit_out = Command::new("git")
-        .arg("--git-dir")
-        .arg(git_dir)
-        .args(["rev-parse", "--verify", &format!("{commit_hex}^{{commit}}")])
-        .output()
-        .context("git rev-parse commit")?;
-    if !commit_out.status.success() {
-        bail!(
-            "git rev-parse {commit_hex}^{{commit}} failed: {}",
-            String::from_utf8_lossy(&commit_out.stderr).trim()
-        );
-    }
-    let commit_oid = GitOid::from_hex(std::str::from_utf8(&commit_out.stdout)?)?;
+    let commit_oid = rev_parse_oid(git_dir, &format!("{commit_hex}^{{commit}}"), "commit")?;
+    let root_tree_oid = rev_parse_oid(git_dir, &format!("{commit_oid}^{{tree}}"), "tree")?;
 
-    let tree_out = Command::new("git")
-        .arg("--git-dir")
-        .arg(git_dir)
-        .args(["rev-parse", "--verify", &format!("{commit_oid}^{{tree}}")])
-        .output()
-        .context("git rev-parse tree")?;
-    if !tree_out.status.success() {
-        bail!(
-            "git rev-parse {commit_oid}^{{tree}} failed: {}",
-            String::from_utf8_lossy(&tree_out.stderr).trim()
-        );
-    }
-    let root_tree_oid = GitOid::from_hex(std::str::from_utf8(&tree_out.stdout)?)?;
-
-    let ls_tree = Command::new("git")
-        .arg("--git-dir")
-        .arg(git_dir)
+    let ls_tree = git_in(git_dir)
         .args(["ls-tree", "-r", "-t", "-z", &root_tree_oid.to_hex()])
         .output()
         .context("git ls-tree -r -t -z")?;
     if !ls_tree.status.success() {
-        bail!(
-            "git ls-tree failed: {}",
-            String::from_utf8_lossy(&ls_tree.stderr).trim()
-        );
+        bail!("git ls-tree failed: {}", String::from_utf8_lossy(&ls_tree.stderr).trim());
     }
 
-    let mut seen = HashSet::new();
-    let mut oids = Vec::new();
-    if seen.insert(commit_oid) {
-        oids.push(commit_oid);
-    }
-    if seen.insert(root_tree_oid) {
-        oids.push(root_tree_oid);
-    }
+    let mut seen = HashSet::from([commit_oid, root_tree_oid]);
+    let mut oids = vec![commit_oid, root_tree_oid];
 
-    for entry in ls_tree.stdout.split(|&b| b == 0) {
-        if entry.is_empty() {
-            continue;
-        }
-        let meta = match entry.iter().position(|&b| b == b'\t') {
-            Some(pos) => &entry[..pos],
-            None => entry,
-        };
+    for entry in ls_tree.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        let meta = entry.iter().position(|&b| b == b'\t').map_or(entry, |pos| &entry[..pos]);
         let meta_str = std::str::from_utf8(meta).context("utf8 in git ls-tree metadata")?;
         let mut parts = meta_str.split_whitespace();
-        let Some(mode) = parts.next() else { continue };
-        let Some(obj_type) = parts.next() else { continue };
-        let Some(oid_hex) = parts.next() else { continue };
+        let (Some(mode), Some(obj_type), Some(oid_hex)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
         if mode == "160000" || obj_type == "commit" {
             continue;
         }

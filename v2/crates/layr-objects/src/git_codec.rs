@@ -57,24 +57,36 @@ pub fn encode_loose_git(kind: GitObjKind, body: &[u8]) -> Result<(GitOid, Vec<u8
     Ok((oid, enc.finish()?))
 }
 
-/// Decode a canonical loose Git object, verifying header length and SHA-1.
+/// Decode a canonical loose Git object, verifying header length, compressed stream completeness, and SHA-1.
 pub fn decode_loose_git(compressed: &[u8]) -> Result<(GitObjKind, GitOid, Vec<u8>)> {
-    let mut dec = ZlibDecoder::new(compressed);
     let mut raw = Vec::new();
+    let mut dec = ZlibDecoder::new(compressed);
     dec.read_to_end(&mut raw)?;
+    if dec.total_in() as usize != compressed.len() {
+        bail!("trailing bytes after zlib stream in git object");
+    }
     let nul = raw.iter().position(|&b| b == 0).ok_or_else(|| anyhow!("missing NUL in git object"))?;
     let header = std::str::from_utf8(&raw[..nul])?;
     let (kind_str, len_str) = header
         .split_once(' ')
         .ok_or_else(|| anyhow!("malformed git object header '{header}'"))?;
     let kind = GitObjKind::from_str(kind_str)?;
-    let expected_len: usize = len_str.parse()?;
-    let body = raw[nul + 1..].to_vec();
-    if body.len() != expected_len {
-        bail!("git object length mismatch: header={expected_len}, actual={}", body.len());
+    if len_str.is_empty()
+        || (len_str.len() > 1 && len_str.starts_with('0'))
+        || !len_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        bail!("noncanonical git object length '{len_str}'");
     }
-    let oid = git_hash(kind, &body);
-    Ok((kind, oid, body))
+    let expected_len: usize = len_str.parse()?;
+    let actual_len = raw.len() - (nul + 1);
+    if actual_len != expected_len {
+        bail!("git object length mismatch: header={expected_len}, actual={actual_len}");
+    }
+    let digest = Sha1::digest(&raw);
+    let mut oid = [0u8; 20];
+    oid.copy_from_slice(&digest);
+    raw.drain(..=nul);
+    Ok((kind, GitOid(oid), raw))
 }
 
 /// Stream a regular file in 64 KiB chunks to compute its canonical Git blob SHA-1 without
@@ -239,7 +251,9 @@ pub fn decode_git_commit(raw: &[u8]) -> Result<GitCommitData> {
     let mut change_id = None;
     for line in raw[..end].split(|&b| b == b'\n') {
         if let Some(id) = line.strip_prefix(b"tree ") {
-            tree = Some(GitOid::from_hex(std::str::from_utf8(id)?)?);
+            if tree.is_none() {
+                tree = Some(GitOid::from_hex(std::str::from_utf8(id)?)?);
+            }
         } else if let Some(id) = line.strip_prefix(b"parent ") {
             parents.push(GitOid::from_hex(std::str::from_utf8(id)?)?);
         } else if let Some(value) = line.strip_prefix(b"author ") {

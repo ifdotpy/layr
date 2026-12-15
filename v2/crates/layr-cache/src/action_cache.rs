@@ -20,14 +20,15 @@
 
 mod clang;
 use crate::cache_common::{
-    is_native_executable_binary, lookup_action_oid, read_json_counters, run_passthrough,
-    update_json_counters, upsert_action_row, write_json_counters, ResponseFiles,
+    action_cache_prefix_totals, command_version_output, find_makefile_rule_colon,
+    is_native_executable_binary, lookup_action_oid, read_json_counters, resolve_under,
+    run_passthrough, tokenize_makefile_prereqs, touch_action_keys, update_json_counters,
+    upsert_action_row, write_json_counters, ResponseFiles,
 };
 use crate::digest_cache::{file_stat_key, hash_file_blake3, hash_file_blake3_cached, FileStatKey};
 use anyhow::{anyhow, bail, Context, Result};
 use layr_core::{now_unix, ProjectDb};
 use layr_objects::{ObjectId, ObjectPool};
-use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -231,14 +232,6 @@ fn passthrough(db: &ProjectDb, reason: String) -> Result<ActionLookupOutcome> {
     Ok(ActionLookupOutcome::Passthrough { reason })
 }
 
-fn resolve_under(cwd: &Path, p: &Path) -> PathBuf {
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        cwd.join(p)
-    }
-}
-
 /// Optional C/C++ compiler action cache backed by `ObjectPool` + `meta.sqlite` `action_cache`.
 pub struct ActionCache;
 
@@ -362,22 +355,14 @@ impl ActionCache {
         };
 
         // 1. Lookup in local `action_cache`
-        if let Some(oid) = lookup_action_oid(db, &key)? {
-            if let Ok(raw) = pool.get_blob(&oid) {
-                if let Ok(obj_bytes) = decode_artifact(&raw) {
-                    restore(&obj_bytes)?;
-                    let now = now_unix();
-                    let _ = db.write(|tx| {
-                        tx.execute(
-                            "UPDATE action_cache SET last_used_at = ?1 WHERE key = ?2",
-                            params![now, &key],
-                        )?;
-                        Ok(())
-                    });
-                    let _ = bump_counter(db, CounterKind::Hit);
-                    return Ok(ActionLookupOutcome::Hit { key, object_id: oid });
-                }
-            }
+        if let Some(oid) = lookup_action_oid(db, &key)?
+            && let Ok(raw) = pool.get_blob(&oid)
+            && let Ok(obj_bytes) = decode_artifact(&raw)
+        {
+            restore(&obj_bytes)?;
+            touch_action_keys(db, &[&key]);
+            let _ = bump_counter(db, CounterKind::Hit);
+            return Ok(ActionLookupOutcome::Hit { key, object_id: oid });
         }
 
         // 1b. Local L1 miss -> check configured Layr peer remote(s) read-through.
@@ -476,18 +461,8 @@ impl ActionCache {
 
     /// Read compiler action cache hit/miss/passthrough counters and stored entry totals.
     pub fn stats(db: &ProjectDb) -> Result<ActionCacheStats> {
-        let counters = read_counters(db);
-        let (stored_entries, stored_bytes) = db.read(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM action_cache WHERE key LIKE 'cc:%'",
-            )?;
-            let row = stmt.query_row([], |r| {
-                let c: i64 = r.get(0)?;
-                let b: i64 = r.get(1)?;
-                Ok((c.max(0) as usize, b.max(0) as u64))
-            })?;
-            Ok(row)
-        })?;
+        let counters: PersistedCounters = read_json_counters(db, STATS_FILE_NAME);
+        let (stored_entries, stored_bytes) = action_cache_prefix_totals(db, "cc:%")?;
         Ok(ActionCacheStats {
             hits: counters.hits,
             direct_hits: counters.direct_hits,
@@ -503,7 +478,7 @@ impl ActionCache {
 
     /// Reset hit/miss/passthrough counters to zero.
     pub fn zero_stats(db: &ProjectDb) -> Result<()> {
-        write_counters(db, &PersistedCounters::default())
+        write_json_counters(db, STATS_FILE_NAME, &PersistedCounters::default())
     }
 }
 
@@ -824,56 +799,15 @@ fn parse_cacheable_compile(
         {
             return Err("repeated -o or -MF".into());
         }
-        if a == "-o" {
-            let next = value(i)?;
-            output_file = Some(PathBuf::from(next));
-            output_spelling = Some(next.clone());
-            i += 2;
+        if let Some((flag, rest)) = ["-o", "-MF", "-MT", "-MQ"].into_iter().find_map(|f| a.strip_prefix(f).map(|r| (f, r))) {
+            let val = if rest.is_empty() { let v = value(i)?; i += 1; v.as_str() } else { rest };
+            match flag {
+                "-o" => { output_file = Some(PathBuf::from(val)); output_spelling = Some(val.to_string()); }
+                "-MF" => dep_file = Some(PathBuf::from(val)),
+                _ => dep_target_flags.extend([flag.to_string(), val.to_string()]),
+            }
+            i += 1;
             continue;
-        }
-        if let Some(rest) = a.strip_prefix("-o") {
-            if !rest.is_empty() {
-                output_file = Some(PathBuf::from(rest));
-                output_spelling = Some(rest.to_string());
-                i += 1;
-                continue;
-            }
-        }
-        if a == "-MF" {
-            let next = value(i)?;
-            dep_file = Some(PathBuf::from(next));
-            i += 2;
-            continue;
-        }
-        if let Some(rest) = a.strip_prefix("-MF") {
-            if !rest.is_empty() {
-                dep_file = Some(PathBuf::from(rest));
-                i += 1;
-                continue;
-            }
-        }
-        if a == "-MT" || a == "-MQ" {
-            let next = value(i)?;
-            dep_target_flags.push(a.clone());
-            dep_target_flags.push(next.clone());
-            i += 2;
-            continue;
-        }
-        if let Some(rest) = a.strip_prefix("-MT") {
-            if !rest.is_empty() {
-                dep_target_flags.push("-MT".to_string());
-                dep_target_flags.push(rest.to_string());
-                i += 1;
-                continue;
-            }
-        }
-        if let Some(rest) = a.strip_prefix("-MQ") {
-            if !rest.is_empty() {
-                dep_target_flags.push("-MQ".to_string());
-                dep_target_flags.push(rest.to_string());
-                i += 1;
-                continue;
-            }
         }
         if a == "-MD" || a == "-MMD" {
             if has_md {
@@ -1185,53 +1119,11 @@ fn parse_makefile_deps(text: &str) -> Vec<String> {
     let Some(first_rule) = joined.lines().find(|l| l.contains(':')) else {
         return Vec::new();
     };
-    // Find first unescaped `: ` or trailing `:`.
-    let bytes = first_rule.as_bytes();
-    let mut colon_idx = None;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b':' {
-            // Skip Windows drive letter like C:\...
-            if i == 1 && bytes[0].is_ascii_alphabetic() && matches!(bytes.get(2), Some(b'/' | b'\\')) {
-                i += 1;
-                continue;
-            }
-            colon_idx = Some(i);
-            break;
-        }
-        i += 1;
-    }
-    let Some(ci) = colon_idx else {
+    let Some(ci) = find_makefile_rule_colon(first_rule) else {
         return Vec::new();
     };
-    let rest = &first_rule[ci + 1..];
     let mut deps = Vec::new();
-    let mut cur = String::new();
-    let mut chars = rest.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            if let Some(&next) = chars.peek() {
-                if next == ' ' || next == '#' || next == '\\' || next == ':' {
-                    cur.push(chars.next().unwrap());
-                    continue;
-                }
-            }
-            cur.push(ch);
-        } else if ch.is_ascii_whitespace() {
-            if !cur.is_empty() {
-                deps.push(std::mem::take(&mut cur));
-            }
-        } else {
-            cur.push(ch);
-        }
-    }
-    if !cur.is_empty() {
-        deps.push(cur);
-    }
+    tokenize_makefile_prereqs(&first_rule[ci + 1..], |tok| deps.push(tok));
     deps
 }
 
@@ -1350,22 +1242,14 @@ fn try_direct_mode_hit(
         }
         write_output_file_atomic(&resolve_under(&ctx.cwd, &parsed.output_file), obj_bytes)
     };
-    if let Some(oid) = lookup_action_oid(db, &key)? {
-        if let Ok(raw) = pool.get_blob(&oid) {
-            if let Ok(obj_bytes) = decode_artifact(&raw) {
-                restore(&obj_bytes)?;
-                let now = now_unix();
-                let _ = db.write(|tx| {
-                    tx.execute(
-                        "UPDATE action_cache SET last_used_at = ?1 WHERE key IN (?2, ?3)",
-                        params![now, &key, direct_key],
-                    )?;
-                    Ok(())
-                });
-                let _ = bump_counter(db, CounterKind::DirectHit);
-                return Ok(Some(ActionExecOutcome::Hit { key, object_id: oid }));
-            }
-        }
+    if let Some(oid) = lookup_action_oid(db, &key)?
+        && let Ok(raw) = pool.get_blob(&oid)
+        && let Ok(obj_bytes) = decode_artifact(&raw)
+    {
+        restore(&obj_bytes)?;
+        touch_action_keys(db, &[&key, direct_key]);
+        let _ = bump_counter(db, CounterKind::DirectHit);
+        return Ok(Some(ActionExecOutcome::Hit { key, object_id: oid }));
     }
 
     if let Some(oid) = fetch_remote_artifact(pool, db, remote, &key, CounterKind::DirectRemoteHit, &restore)? {
@@ -1452,14 +1336,12 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
         && crate::digest_cache::dev_has_trusted_ctime(stat_key.dev, &file);
 
     let mem = MEM_CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
-    if safe_to_cache {
-        if let Ok(guard) = mem.read() {
-            if let Some((cached_key, cached_hex)) = guard.get(&canon) {
-                if *cached_key == stat_key {
-                    return Some(cached_hex.clone());
-                }
-            }
-        }
+    if safe_to_cache
+        && let Ok(guard) = mem.read()
+        && let Some((cached_key, cached_hex)) = guard.get(&canon)
+        && *cached_key == stat_key
+    {
+        return Some(cached_hex.clone());
     }
 
     let cache_path = db.path().with_file_name(PROFILE_DIGESTS_FILE_NAME);
@@ -1469,23 +1351,15 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        if let Some(entry) = map.get(&path_key) {
-            if entry.dev == stat_key.dev
-                && entry.ino == stat_key.ino
-                && entry.size == stat_key.size
-                && entry.mtime_secs == stat_key.mtime_secs
-                && entry.mtime_nanos == stat_key.mtime_nanos
-                && entry.ctime_secs == stat_key.ctime_secs
-                && entry.ctime_nanos == stat_key.ctime_nanos
-            {
-                if let Ok(mut guard) = mem.write() {
-                    if guard.len() >= 1024 {
-                        guard.clear();
-                    }
-                    guard.insert(canon, (stat_key, entry.blake3.clone()));
-                }
-                return Some(entry.blake3.clone());
+        if let Some(entry) = map.get(&path_key)
+            && (entry.dev, entry.ino, entry.size, entry.mtime_secs, entry.mtime_nanos, entry.ctime_secs, entry.ctime_nanos)
+                == (stat_key.dev, stat_key.ino, stat_key.size, stat_key.mtime_secs, stat_key.mtime_nanos, stat_key.ctime_secs, stat_key.ctime_nanos)
+        {
+            if let Ok(mut guard) = mem.write() {
+                if guard.len() >= 1024 { guard.clear(); }
+                guard.insert(canon, (stat_key, entry.blake3.clone()));
             }
+            return Some(entry.blake3.clone());
         }
     }
 
@@ -1532,15 +1406,7 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
                 },
             );
             if let Ok(bytes) = serde_json::to_vec(&map) {
-                let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let tmp = cache_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-                if fs::write(&tmp, bytes).is_ok() {
-                    if fs::rename(&tmp, &cache_path).is_err() {
-                        let _ = fs::remove_file(&tmp);
-                    }
-                } else {
-                    let _ = fs::remove_file(&tmp);
-                }
+                let _ = crate::cache_common::write_output_file_atomic(&cache_path, &bytes, "prof", false);
             }
         }
     }
@@ -1557,7 +1423,7 @@ fn probe_compiler_version_live(
     env: &BTreeMap<String, String>,
 ) -> Option<String> {
     let mut cmd = Command::new(compiler);
-    cmd.current_dir(cwd);
+    cmd.current_dir(cwd).arg("--version");
     for &var in CODEGEN_ENV_VARS {
         if let Some(val) = env.get(var) {
             cmd.env(var, val);
@@ -1565,19 +1431,7 @@ fn probe_compiler_version_live(
             cmd.env_remove(var);
         }
     }
-    let out = cmd.arg("--version").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !stdout.trim().is_empty() {
-        Some(stdout.trim().to_string())
-    } else if !stderr.trim().is_empty() {
-        Some(stderr.trim().to_string())
-    } else {
-        None
-    }
+    command_version_output(&mut cmd)
 }
 
 /// Content-addressed compiler fingerprint (`blake3:<hex>\n<--version>`).
@@ -1614,31 +1468,22 @@ fn compiler_version_fingerprint(
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
-    if let Some(entry) = map.get(&path_key).cloned() {
-        if entry.len == len
-            && entry.mtime_secs == mtime_secs
-            && entry.mtime_nanos == mtime_nanos
-        {
-            if is_native {
-                if let Some(ref cached_ver) = entry.version_output {
-                    return Some(format!("blake3:{}\n{cached_ver}", entry.blake3));
-                }
-            }
-            let combined = probe_compiler_version_live(compiler, cwd, env)?;
-            if is_native {
-                let mut updated = entry.clone();
-                updated.version_output = Some(combined.clone());
-                map.insert(path_key, updated);
-                if let Ok(bytes) = serde_json::to_vec(&map) {
-                    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let tmp = cache_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-                    if fs::write(&tmp, bytes).is_ok() {
-                        let _ = fs::rename(&tmp, &cache_path);
-                    }
-                }
-            }
-            return Some(format!("blake3:{}\n{combined}", entry.blake3));
+    if let Some(entry) = map.get(&path_key).cloned()
+        && (entry.len, entry.mtime_secs, entry.mtime_nanos) == (len, mtime_secs, mtime_nanos)
+    {
+        if is_native && let Some(ref cached_ver) = entry.version_output {
+            return Some(format!("blake3:{}\n{cached_ver}", entry.blake3));
         }
+        let combined = probe_compiler_version_live(compiler, cwd, env)?;
+        if is_native {
+            let mut updated = entry.clone();
+            updated.version_output = Some(combined.clone());
+            map.insert(path_key, updated);
+            if let Ok(bytes) = serde_json::to_vec(&map) {
+                let _ = crate::cache_common::write_output_file_atomic(&cache_path, &bytes, "comp", false);
+            }
+        }
+        return Some(format!("blake3:{}\n{combined}", entry.blake3));
     }
 
     let combined = probe_compiler_version_live(compiler, cwd, env)?;
@@ -1659,11 +1504,7 @@ fn compiler_version_fingerprint(
                 },
             );
             if let Ok(bytes) = serde_json::to_vec(&map) {
-                let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let tmp = cache_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-                if fs::write(&tmp, bytes).is_ok() {
-                    let _ = fs::rename(&tmp, &cache_path);
-                }
+                let _ = crate::cache_common::write_output_file_atomic(&cache_path, &bytes, "comp", false);
             }
             format!("blake3:{digest}")
         }
@@ -1711,14 +1552,6 @@ enum CounterKind<'a> {
     RemoteError,
     Miss,
     Passthrough(&'a str),
-}
-
-fn read_counters(db: &ProjectDb) -> PersistedCounters {
-    read_json_counters(db, STATS_FILE_NAME)
-}
-
-fn write_counters(db: &ProjectDb, c: &PersistedCounters) -> Result<()> {
-    write_json_counters(db, STATS_FILE_NAME, c)
 }
 
 fn bump_counter(db: &ProjectDb, kind: CounterKind<'_>) -> Result<()> {

@@ -259,19 +259,24 @@ impl S3Store {
         format!("s3://{}/{}", self.bucket, self.key(rel))
     }
 
+    fn http_req(&self, method: reqwest::Method, rel: &str) -> Option<(String, reqwest::RequestBuilder)> {
+        if self.endpoint.is_none() || (self.auth_token.is_none() && self.sigv4.is_some()) {
+            return None;
+        }
+        let url = self.http_url(rel)?;
+        let mut req = self.http_client.request(method, &url);
+        if let Some(ref t) = self.auth_token {
+            req = req.bearer_auth(t);
+        }
+        Some((url, req))
+    }
+
     pub async fn has_key_async(&self, rel: &str) -> Result<bool> {
         if let Some(p) = self.local_path(rel) {
             return Ok(p.is_file());
         }
-        if self.endpoint.is_some() && (self.auth_token.is_some() || self.sigv4.is_none()) {
-            if let Some(url) = self.http_url(rel) {
-                let mut req = self.http_client.head(&url);
-                if let Some(ref t) = self.auth_token {
-                    req = req.bearer_auth(t);
-                }
-                let resp = req.send().await?;
-                return Ok(resp.status().is_success());
-            }
+        if let Some((_url, req)) = self.http_req(reqwest::Method::HEAD, rel) {
+            return Ok(req.send().await?.status().is_success());
         }
         if let Some(ref sigv4) = self.sigv4 { return sigv4.head_object(&self.key(rel)).await; }
         let (bucket, key) = (self.bucket.clone(), self.key(rel));
@@ -282,11 +287,9 @@ impl S3Store {
 
     pub async fn get_bytes_async(&self, rel: &str) -> Result<Option<Vec<u8>>> {
         if let Some(p) = self.local_path(rel) {
-            return if p.is_file() { Ok(Some(fs::read(&p)?)) } else { Ok(None) };
+            return Ok(p.is_file().then(|| fs::read(&p)).transpose()?);
         }
-        if self.endpoint.is_some() && (self.auth_token.is_some() || self.sigv4.is_none()) && let Some(url) = self.http_url(rel) {
-            let mut req = self.http_client.get(&url);
-            if let Some(ref t) = self.auth_token { req = req.bearer_auth(t); }
+        if let Some((url, req)) = self.http_req(reqwest::Method::GET, rel) {
             let resp = req.send().await?;
             if resp.status() == reqwest::StatusCode::NOT_FOUND { return Ok(None); }
             if !resp.status().is_success() { bail!("S3 GET {url} failed ({})", resp.status()); }
@@ -312,10 +315,8 @@ impl S3Store {
             fs::rename(&tmp, &p)?;
             return Ok(());
         }
-        if self.endpoint.is_some() && (self.auth_token.is_some() || self.sigv4.is_none()) && let Some(url) = self.http_url(rel) {
-            let mut req = self.http_client.put(&url).header("content-type", "application/octet-stream").body(bytes);
-            if let Some(ref t) = self.auth_token { req = req.bearer_auth(t); }
-            let resp = req.send().await?;
+        if let Some((url, req)) = self.http_req(reqwest::Method::PUT, rel) {
+            let resp = req.header("content-type", "application/octet-stream").body(bytes).send().await?;
             if !resp.status().is_success() { bail!("S3 PUT {url} failed ({})", resp.status()); }
             return Ok(());
         }
@@ -1444,37 +1445,26 @@ fn expand_blob_into(
 }
 
 fn collect_git_tree_closure(pool: &ObjectPool, oid: &GitOid, out: &mut BTreeSet<GitOid>) {
-    if !out.insert(*oid) {
-        return;
-    }
-    if let Ok((GitObjKind::Tree, raw)) = pool.get_git_object(oid) {
-        if let Ok(entries) = decode_git_tree(&raw) {
-            for e in entries {
-                if e.is_dir() {
-                    collect_git_tree_closure(pool, &e.oid, out);
-                } else {
-                    out.insert(e.oid);
-                }
-            }
+    if !out.insert(*oid) { return; }
+    if let Ok((GitObjKind::Tree, raw)) = pool.get_git_object(oid)
+        && let Ok(entries) = decode_git_tree(&raw)
+    {
+        for e in entries {
+            if e.is_dir() { collect_git_tree_closure(pool, &e.oid, out); } else { out.insert(e.oid); }
         }
     }
 }
 
 fn collect_cache_tree_closure(pool: &ObjectPool, id: &ObjectId, out: &mut BTreeSet<ObjectId>) {
-    if out.contains(id) {
-        return;
-    }
+    if out.contains(id) { return; }
     expand_blob_into(pool, id, out, None);
-    if let Ok(raw) = pool.get_blob(id) {
-        if let Ok(tree) = Tree::decode(&raw) {
-            for e in tree.entries.values() {
-                if let Some(sub) = e.object_id {
-                    if e.kind == EntryKind::Dir {
-                        collect_cache_tree_closure(pool, &sub, out);
-                    } else {
-                        expand_blob_into(pool, &sub, out, None);
-                    }
-                }
+    if let Ok(raw) = pool.get_blob(id)
+        && let Ok(tree) = Tree::decode(&raw)
+    {
+        for e in tree.entries.values() {
+            if let Some(sub) = e.object_id {
+                if e.kind == EntryKind::Dir { collect_cache_tree_closure(pool, &sub, out); }
+                else { expand_blob_into(pool, &sub, out, None); }
             }
         }
     }
@@ -1814,162 +1804,76 @@ fn pull_missing_objects_parallel(
         git_layers.insert("main".to_string());
 
         // 1. Wave-parallel BFS over canonical Git objects (`main` and `git`-backed layers -> trees -> blobs).
-        let mut git_seen = HashSet::new();
-        let mut git_wave = Vec::new();
+        let (mut git_seen, mut git_wave) = (HashSet::new(), Vec::new());
         for c in &snap.commits {
             if git_layers.contains(&c.layer) || c.oid.len() == 40 {
-                if let Ok(co) = GitOid::from_hex(&c.oid) {
-                    if git_seen.insert(co) {
-                        git_wave.push(co);
-                    }
-                }
-                if let Ok(to) = GitOid::from_hex(&c.tree_id) {
-                    if git_seen.insert(to) {
-                        git_wave.push(to);
-                    }
+                for raw in [&c.oid, &c.tree_id] {
+                    if let Ok(o) = GitOid::from_hex(raw) && git_seen.insert(o) { git_wave.push(o); }
                 }
             }
         }
         while !git_wave.is_empty() {
-            let mut missing = Vec::new();
-            let mut present = Vec::new();
+            let (mut missing, mut present) = (Vec::new(), Vec::new());
             for oid in git_wave.drain(..) {
-                if pool.has_git(&oid) {
-                    skipped += 1;
-                    present.push(oid);
-                } else {
-                    missing.push(oid);
-                }
+                if pool.has_git(&oid) { skipped += 1; present.push(oid); } else { missing.push(oid); }
             }
             let fetched = fetch_git_wave(&pool, &backend, missing, concurrency).await?;
             pulled_git += fetched.len();
             present.extend(fetched);
-
-            let mut next_wave = Vec::new();
             for oid in present {
-                if let Ok((GitObjKind::Tree, raw)) = pool.get_git_object(&oid) {
-                    if let Ok(entries) = decode_git_tree(&raw) {
-                        for e in entries {
-                            if git_seen.insert(e.oid) {
-                                next_wave.push(e.oid);
-                            }
-                        }
-                    }
+                if let Ok((GitObjKind::Tree, raw)) = pool.get_git_object(&oid)
+                    && let Ok(entries) = decode_git_tree(&raw)
+                {
+                    git_wave.extend(entries.into_iter().map(|e| e.oid).filter(|o| git_seen.insert(*o)));
                 }
             }
-            git_wave = next_wave;
         }
 
         let mut blob_seen = HashSet::new();
 
         // 2. Private layer commits & trees (wave-parallel)
-        let mut priv_roots = Vec::new();
-        let mut priv_trees: Vec<(String, ObjectId)> = Vec::new();
-        for c in &snap.commits {
-            if git_layers.contains(&c.layer) || c.oid.len() == 40 {
-                continue;
-            }
-            if let Ok(co) = ObjectId::from_hex(&c.oid) {
-                priv_roots.push((co, true));
-            }
+        let (mut priv_roots, mut priv_trees) = (Vec::new(), Vec::new());
+        for c in snap.commits.iter().filter(|c| !git_layers.contains(&c.layer) && c.oid.len() != 40) {
+            if let Ok(co) = ObjectId::from_hex(&c.oid) { priv_roots.push((co, true)); }
             if let Ok(to) = ObjectId::from_hex(&c.tree_id) {
                 priv_roots.push((to, true));
                 priv_trees.push((c.layer.clone(), to));
             }
         }
-        drain_blob_wave(
-            &pool,
-            &backend,
-            concurrency,
-            priv_roots,
-            &mut blob_seen,
-            &mut pulled_blobs,
-            &mut skipped,
-        )
-        .await?;
+        drain_blob_wave(&pool, &backend, concurrency, priv_roots, &mut blob_seen, &mut pulled_blobs, &mut skipped).await?;
 
         let mut priv_file_blobs = Vec::new();
         for (layer, to) in priv_trees {
-            if let Some(ks) = keys.get(&layer) {
-                if let Some(raw) = ks.iter().find_map(|k| pool.get_private_object(k, &layer, "tree", &to).ok()) {
-                    if let Ok(tree) = Tree::decode(&raw) {
-                        for e in tree.entries.values() {
-                            if let Some(bid) = e.object_id {
-                                priv_file_blobs.push((bid, true));
-                            }
-                        }
-                    }
-                }
+            if let Some(ks) = keys.get(&layer)
+                && let Some(raw) = ks.iter().find_map(|k| pool.get_private_object(k, &layer, "tree", &to).ok())
+                && let Ok(tree) = Tree::decode(&raw)
+            {
+                priv_file_blobs.extend(tree.entries.values().filter_map(|e| e.object_id).map(|bid| (bid, true)));
             }
         }
-        drain_blob_wave(
-            &pool,
-            &backend,
-            concurrency,
-            priv_file_blobs,
-            &mut blob_seen,
-            &mut pulled_blobs,
-            &mut skipped,
-        )
-        .await?;
+        drain_blob_wave(&pool, &backend, concurrency, priv_file_blobs, &mut blob_seen, &mut pulled_blobs, &mut skipped).await?;
 
         // 3. Attachment blobs (wave-parallel)
-        let mut att_blobs = Vec::new();
-        for att in &snap.attachments {
-            for b in &att.blobs {
-                if let Ok(id) = ObjectId::from_hex(b) {
-                    att_blobs.push((id, false));
-                }
-            }
-        }
-        drain_blob_wave(
-            &pool,
-            &backend,
-            concurrency,
-            att_blobs,
-            &mut blob_seen,
-            &mut pulled_blobs,
-            &mut skipped,
-        )
-        .await?;
+        let att_blobs: Vec<_> = snap.attachments.iter().flat_map(|a| &a.blobs).filter_map(|b| ObjectId::from_hex(b).ok()).map(|id| (id, false)).collect();
+        drain_blob_wave(&pool, &backend, concurrency, att_blobs, &mut blob_seen, &mut pulled_blobs, &mut skipped).await?;
 
         // 4. Warm cache trees (wave-parallel BFS across subtrees AND all file/chunk blobs!)
         if eager_cache_blobs {
             let mut seen_trees = HashSet::new();
-            let mut tree_wave = Vec::new();
-            for ce in &snap.cache_entries {
-                if let Ok(tid) = ObjectId::from_hex(&ce.tree_id) {
-                    if seen_trees.insert(tid) {
-                        tree_wave.push(tid);
-                    }
-                }
-            }
+            let mut tree_wave: Vec<_> = snap.cache_entries.iter().filter_map(|ce| ObjectId::from_hex(&ce.tree_id).ok()).filter(|tid| seen_trees.insert(*tid)).collect();
             let mut file_blobs = Vec::new();
             while !tree_wave.is_empty() {
-                let batch: Vec<(ObjectId, bool)> = tree_wave.iter().map(|&t| (t, false)).collect();
-                drain_blob_wave(
-                    &pool,
-                    &backend,
-                    concurrency,
-                    batch,
-                    &mut blob_seen,
-                    &mut pulled_blobs,
-                    &mut skipped,
-                )
-                .await?;
+                let batch: Vec<_> = tree_wave.iter().map(|&t| (t, false)).collect();
+                drain_blob_wave(&pool, &backend, concurrency, batch, &mut blob_seen, &mut pulled_blobs, &mut skipped).await?;
                 let mut next_trees = Vec::new();
                 for tid in tree_wave.drain(..) {
-                    if let Ok(raw) = pool.get_blob(&tid) {
-                        if let Ok(tree) = Tree::decode(&raw) {
-                            for e in tree.entries.values() {
-                                if let Some(sub) = e.object_id {
-                                    if e.kind == EntryKind::Dir {
-                                        if seen_trees.insert(sub) {
-                                            next_trees.push(sub);
-                                        }
-                                    } else {
-                                        file_blobs.push((sub, false));
-                                    }
+                    if let Ok(raw) = pool.get_blob(&tid) && let Ok(tree) = Tree::decode(&raw) {
+                        for e in tree.entries.values() {
+                            if let Some(sub) = e.object_id {
+                                if e.kind == EntryKind::Dir {
+                                    if seen_trees.insert(sub) { next_trees.push(sub); }
+                                } else {
+                                    file_blobs.push((sub, false));
                                 }
                             }
                         }
@@ -1978,21 +1882,8 @@ fn pull_missing_objects_parallel(
                 tree_wave = next_trees;
             }
             // Fetch ALL cache file blobs (and their 1 MiB CHK1 chunks) concurrently!
-            for ac in &snap.action_cache {
-                if let Ok(oid) = ObjectId::from_hex(&ac.object_id) {
-                    file_blobs.push((oid, false));
-                }
-            }
-            drain_blob_wave(
-                &pool,
-                &backend,
-                concurrency,
-                file_blobs,
-                &mut blob_seen,
-                &mut pulled_blobs,
-                &mut skipped,
-            )
-            .await?;
+            file_blobs.extend(snap.action_cache.iter().filter_map(|ac| ObjectId::from_hex(&ac.object_id).ok()).map(|oid| (oid, false)));
+            drain_blob_wave(&pool, &backend, concurrency, file_blobs, &mut blob_seen, &mut pulled_blobs, &mut skipped).await?;
         }
 
         Ok((pulled_blobs, pulled_git, skipped))
@@ -2250,24 +2141,48 @@ struct StreamFileDest {
     mtime: i64,
 }
 
-fn write_streamed_file(dest: &StreamFileDest, bytes: &[u8]) -> Result<()> {
-    let mut f = fs::File::create(&dest.path)
-        .with_context(|| format!("create {}", dest.path.display()))?;
-    f.write_all(bytes)
-        .with_context(|| format!("write {}", dest.path.display()))?;
+fn apply_stream_file_meta(f: &fs::File, dest: &StreamFileDest) {
     #[cfg(unix)]
     {
-        let perm = if dest.mode != 0 {
-            dest.mode & 0o777
-        } else {
-            0o644
-        };
+        let perm = if dest.mode != 0 { dest.mode & 0o777 } else { 0o644 };
         let _ = f.set_permissions(fs::Permissions::from_mode(perm));
     }
     if dest.mtime > 0 {
         let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(dest.mtime as u64));
     }
+}
+
+fn write_streamed_file(dest: &StreamFileDest, bytes: &[u8]) -> Result<()> {
+    let mut f = fs::File::create(&dest.path).with_context(|| format!("create {}", dest.path.display()))?;
+    f.write_all(bytes).with_context(|| format!("write {}", dest.path.display()))?;
+    apply_stream_file_meta(&f, dest);
     Ok(())
+}
+
+fn decode_and_write_streamed_blob(
+    id: ObjectId,
+    frame: &[u8],
+    dest_map: &HashMap<ObjectId, Vec<StreamFileDest>>,
+    bytes_written: &AtomicU64,
+    blobs_fetched: &AtomicUsize,
+) -> Result<Option<ChunkManifest>> {
+    validate_raw_blob_frame(frame)?;
+    match decode_and_verify_blob_frame(&id, frame)? {
+        DecodedBlobFrame::Raw(payload) => {
+            if let Some(dests) = dest_map.get(&id) {
+                for dest in dests {
+                    write_streamed_file(dest, &payload)?;
+                    bytes_written.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                }
+            }
+            blobs_fetched.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+        DecodedBlobFrame::Chunked(manifest) => {
+            blobs_fetched.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(manifest))
+        }
+    }
 }
 
 async fn fetch_raw_blob_frames(
@@ -2342,25 +2257,7 @@ async fn stream_write_blob_batch(
 
         let results: Vec<Result<(ObjectId, Option<ChunkManifest>)>> = parsed
             .into_par_iter()
-            .map(|(id, frame)| -> Result<_> {
-                validate_raw_blob_frame(&frame)?;
-                match decode_and_verify_blob_frame(&id, &frame)? {
-                    DecodedBlobFrame::Raw(payload) => {
-                        if let Some(dests) = dest_map.get(&id) {
-                            for dest in dests {
-                                write_streamed_file(dest, &payload)?;
-                                bytes_written.fetch_add(payload.len() as u64, Ordering::Relaxed);
-                            }
-                        }
-                        blobs_fetched.fetch_add(1, Ordering::Relaxed);
-                        Ok((id, None))
-                    }
-                    DecodedBlobFrame::Chunked(manifest) => {
-                        blobs_fetched.fetch_add(1, Ordering::Relaxed);
-                        Ok((id, Some(manifest)))
-                    }
-                }
-            })
+            .map(|(id, frame)| Ok((id, decode_and_write_streamed_blob(id, &frame, &dest_map, &bytes_written, &blobs_fetched)?)))
             .collect();
 
         let mut got = Vec::with_capacity(results.len());
@@ -2662,24 +2559,8 @@ pub fn stream_fetch_and_warm_cache(
                             .get_blob(id)
                             .await?
                             .ok_or_else(|| anyhow!("missing cache file blob {id} on remote"))?;
-                        tokio::task::spawn_blocking(move || -> Result<_> {
-                            validate_raw_blob_frame(&frame)?;
-                            match decode_and_verify_blob_frame(&id, &frame)? {
-                                DecodedBlobFrame::Raw(payload) => {
-                                    if let Some(dests) = dm.get(&id) {
-                                        for dest in dests {
-                                            write_streamed_file(dest, &payload)?;
-                                            bw.fetch_add(payload.len() as u64, Ordering::Relaxed);
-                                        }
-                                    }
-                                    bf.fetch_add(1, Ordering::Relaxed);
-                                    Ok(None)
-                                }
-                                DecodedBlobFrame::Chunked(manifest) => {
-                                    bf.fetch_add(1, Ordering::Relaxed);
-                                    Ok(Some((id, manifest)))
-                                }
-                            }
+                        tokio::task::spawn_blocking(move || {
+                            Ok(decode_and_write_streamed_blob(id, &frame, &dm, &bw, &bf)?.map(|m| (id, m)))
                         })
                         .await
                         .map_err(|e| anyhow!("stream individual blob panicked: {e}"))?
@@ -2736,20 +2617,7 @@ pub fn stream_fetch_and_warm_cache(
                                 f.write_all(part)?;
                                 bw.fetch_add(part.len() as u64, Ordering::Relaxed);
                             }
-                            #[cfg(unix)]
-                            {
-                                let perm = if dest.mode != 0 {
-                                    dest.mode & 0o777
-                                } else {
-                                    0o644
-                                };
-                                let _ = f.set_permissions(fs::Permissions::from_mode(perm));
-                            }
-                            if dest.mtime > 0 {
-                                let _ = f.set_modified(
-                                    UNIX_EPOCH + Duration::from_secs(dest.mtime as u64),
-                                );
-                            }
+                            apply_stream_file_meta(&f, dest);
                         }
                     }
                     Ok(())

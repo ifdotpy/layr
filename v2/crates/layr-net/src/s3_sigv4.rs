@@ -43,12 +43,10 @@ impl SigV4S3Client {
             .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok())
             .filter(|s| !s.trim().is_empty());
 
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(120))
-            .pool_max_idle_per_host(64)
-            .build()
-            .ok()?;
+        let client = crate::protocol::build_http_client_with_timeouts(
+            Duration::from_secs(120),
+            Some(Duration::from_secs(10)),
+        ).ok()?;
 
         Some(Self {
             bucket: bucket.to_string(),

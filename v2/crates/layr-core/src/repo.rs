@@ -131,20 +131,14 @@ pub struct PreparedMerge {
 
 pub(crate) fn parse_author_name_email(author: &str, fallback_name: &str, fallback_email: &str) -> (String, String) {
     let trimmed = author.trim();
-    if let (Some(lt), Some(gt)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
-        if lt < gt {
-            let name = trimmed[..lt].trim();
-            let email = trimmed[lt + 1..gt].trim();
-            return (
-                if name.is_empty() { fallback_name.to_string() } else { name.to_string() },
-                if email.is_empty() { fallback_email.to_string() } else { email.to_string() },
-            );
-        }
+    if let (Some(lt), Some(gt)) = (trimmed.rfind('<'), trimmed.rfind('>')) && lt < gt {
+        let (name, email) = (trimmed[..lt].trim(), trimmed[lt + 1..gt].trim());
+        return (
+            if name.is_empty() { fallback_name } else { name }.to_string(),
+            if email.is_empty() { fallback_email } else { email }.to_string(),
+        );
     }
-    if !trimmed.is_empty() {
-        return (trimmed.to_string(), fallback_email.to_string());
-    }
-    (fallback_name.to_string(), fallback_email.to_string())
+    (if trimmed.is_empty() { fallback_name } else { trimmed }.to_string(), fallback_email.to_string())
 }
 
 /// Atomic directory reservation guard for `clone` / `lazy_clone_project`.
@@ -247,22 +241,20 @@ pub struct Repo {
 }
 
 impl Repo {
+    fn single_normal_component(name: &str) -> bool {
+        let mut comps = Path::new(name).components();
+        matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None))
+    }
+
     /// Strict project name check for newly created/cloned projects: single normal component,
     /// no leading `.` or `-`, no `/`, `\`, `:`, or control bytes.
     pub fn validate_project_name(name: &str) -> Result<()> {
-        if name.is_empty() || name.len() > 128 {
-            bail!("invalid project name '{name}': must be 1..=128 bytes");
-        }
+        if name.is_empty() || name.len() > 128 { bail!("invalid project name '{name}': must be 1..=128 bytes"); }
         if name.starts_with('.') || name.starts_with('-')
             || name.bytes().any(|b| b < 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b':'))
-        {
-            bail!("invalid project name '{name}'");
-        }
-        let mut comps = Path::new(name).components();
-        match (comps.next(), comps.next()) {
-            (Some(std::path::Component::Normal(_)), None) => Ok(()),
-            _ => bail!("invalid project name '{name}'"),
-        }
+            || !Self::single_normal_component(name)
+        { bail!("invalid project name '{name}'"); }
+        Ok(())
     }
 
     /// Project name check for opening existing projects: strictly flat top-level single-segment
@@ -271,14 +263,10 @@ impl Repo {
         if name.contains('/') || name.contains('\\') {
             bail!("nested project name '{name}' is unsupported in Layr v2.7; move the project directory to a top-level name under <home>/projects/ and try again");
         }
-        if name.is_empty() || name.len() > 256 || name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        if name.is_empty() || name.len() > 256 || name.bytes().any(|b| b < 0x20 || b == 0x7f) || !Self::single_normal_component(name) {
             bail!("invalid project name '{name}'");
         }
-        let mut comps = Path::new(name).components();
-        match (comps.next(), comps.next()) {
-            (Some(std::path::Component::Normal(_)), None) => Ok(()),
-            _ => bail!("invalid project name '{name}'"),
-        }
+        Ok(())
     }
 
     pub fn abs_path_at(base: &Path, path: &Path) -> Result<PathBuf> {
@@ -298,21 +286,13 @@ impl Repo {
         fs::create_dir_all(&projects_root)?;
         let project_dir = projects_root.join(project);
         match fs::create_dir(&project_dir) {
-            Ok(()) => match Self::init_inner(&home, project) {
-                Ok(r) => Ok(r),
-                Err(e) => {
-                    if !project_dir.join("meta.sqlite").is_file() {
-                        let _ = fs::remove_dir_all(&project_dir);
-                    }
-                    Err(e)
-                }
-            },
+            Ok(()) => Self::init_inner(&home, project).inspect_err(|_| {
+                if !project_dir.join("meta.sqlite").is_file() { let _ = fs::remove_dir_all(&project_dir); }
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if !project_dir.join("meta.sqlite").is_file()
                     || project_dir.join(CloneProjectGuard::LOCK_FILE).symlink_metadata().is_ok()
-                {
-                    bail!("project '{project}' is currently being cloned or initialized");
-                }
+                { bail!("project '{project}' is currently being cloned or initialized"); }
                 let repo = Self::open_dir(&home, project_dir, project.to_string())?;
                 repo.ensure_main_line()?;
                 Ok(repo)
@@ -321,12 +301,9 @@ impl Repo {
         }
     }
 
-    /// Initialize a project inside a directory atomically reserved by [`CloneProjectGuard`].
     pub fn init_reserved(home: impl AsRef<Path>, project: &str, guard: &CloneProjectGuard) -> Result<Self> {
         Self::validate_project_name(project)?;
-        if guard.project != project || !guard.owns_dir() {
-            bail!("clone reservation for project '{project}' is no longer valid");
-        }
+        if guard.project != project || !guard.owns_dir() { bail!("clone reservation for project '{project}' is no longer valid"); }
         Self::init_inner(home.as_ref(), project)
     }
 
@@ -338,29 +315,13 @@ impl Repo {
         fs::create_dir_all(project_dir.join("lines/main"))?;
         fs::create_dir_all(project_dir.join("caches"))?;
         let db = ProjectDb::open(project_dir.join("meta.sqlite"))?;
-
         let now = now_unix();
         db.write(|tx| {
-            tx.execute(
-                "INSERT OR IGNORE INTO layers(name, visibility, key_id, wrapped_keys_json, paths_json, created_at)
-                 VALUES('main', 'public', NULL, '[]', '[]', ?1)",
-                params![now],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO peers(peer_id, name, pub_sign, pub_box, caps_json, added_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    global_cfg.peer.id,
-                    global_cfg.peer.name,
-                    global_cfg.peer.sign_public_b64,
-                    global_cfg.peer.box_public_b64,
-                    serde_json::to_string(&vec!["read", "write", "admin", "run"])?,
-                    now,
-                ],
-            )?;
+            tx.execute("INSERT OR IGNORE INTO layers(name, visibility, key_id, wrapped_keys_json, paths_json, created_at) VALUES('main', 'public', NULL, '[]', '[]', ?1)", params![now])?;
+            tx.execute("INSERT OR IGNORE INTO peers(peer_id, name, pub_sign, pub_box, caps_json, added_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                params![global_cfg.peer.id, global_cfg.peer.name, global_cfg.peer.sign_public_b64, global_cfg.peer.box_public_b64, serde_json::to_string(&["read", "write", "admin", "run"])?, now])?;
             Ok(())
         })?;
-
         let repo = Self { home, project: project.to_string(), project_dir, pool, db, global_cfg };
         repo.ensure_main_line()?;
         Ok(repo)
@@ -389,6 +350,27 @@ impl Repo {
         let home = Self::abs_home_path(home.as_ref())?;
         let project_dir = home.join("projects").join(project);
         Self::open_dir(&home, project_dir, project.to_string())
+    }
+
+    /// Open a validated project's `meta.sqlite` strictly read-only without initializing `ObjectPool`
+    /// or running schema migrations. Respects project-name validation, DB identity, and clone guards.
+    pub fn open_project_db_readonly(home: impl AsRef<Path>, project: &str) -> Result<(PathBuf, rusqlite::Connection)> {
+        Self::validate_open_project_name(project)?;
+        let home = Self::abs_home_path(home.as_ref())?;
+        let project_dir = home.join("projects").join(project);
+        let db_path = project_dir.join("meta.sqlite");
+        if !ProjectDb::is_layr_project_db(&db_path) {
+            bail!("layr project '{project}' not found at {}", project_dir.display());
+        }
+        if project_dir.join(CloneProjectGuard::LOCK_FILE).symlink_metadata().is_ok() {
+            bail!("project '{project}' is currently being cloned; wait for clone to finish");
+        }
+        let conn = ProjectDb::open_probe(&db_path)
+            .ok_or_else(|| anyhow!("cannot open layr project '{project}' database read-only"))?;
+        if project_dir.join(CloneProjectGuard::LOCK_FILE).symlink_metadata().is_ok() {
+            bail!("project '{project}' is currently being cloned; wait for clone to finish");
+        }
+        Ok((project_dir, conn))
     }
 
     pub(crate) fn open_dir(home: &Path, project_dir: PathBuf, project: String) -> Result<Self> {
@@ -787,28 +769,14 @@ impl Repo {
 
     pub fn is_path_pinned(&self, layer: &str, rel_path: &str) -> Result<bool> {
         let norm_path = normalize_pin_glob(rel_path);
-        if norm_path.is_empty() {
-            return Ok(false);
-        }
-        let pins = self.list_layer_pins(Some(layer))?;
-        for pin in &pins {
+        if norm_path.is_empty() { return Ok(false); }
+        for pin in &self.list_layer_pins(Some(layer))? {
             let pat = normalize_pin_glob(&pin.path_glob);
-            if pat.is_empty() {
-                continue;
-            }
-            if norm_path == pat {
-                return Ok(true);
-            }
-            if let Some(rest) = norm_path.strip_prefix(&pat) {
-                if rest.starts_with('/') {
-                    return Ok(true);
-                }
-            }
-            if let Ok(glob) = globset::Glob::new(&pat) {
-                if glob.compile_matcher().is_match(&norm_path) {
-                    return Ok(true);
-                }
-            }
+            if pat.is_empty() { continue; }
+            if norm_path == pat
+                || norm_path.strip_prefix(&pat).is_some_and(|rest| rest.starts_with('/'))
+                || globset::Glob::new(&pat).is_ok_and(|g| g.compile_matcher().is_match(&norm_path))
+            { return Ok(true); }
         }
         Ok(false)
     }
@@ -1489,13 +1457,18 @@ impl Repo {
         p.starts_with(&projs) || fs::canonicalize(&projs).ok().is_some_and(|cp| p.starts_with(cp))
     }
 
-    pub(crate) fn resolve_line(&self, mut l: LineRecord) -> LineRecord {
-        if self.is_managed_line_parts(&l.name, &l.path, l.storage_id.as_deref(), l.is_attached) {
-            l.path = self.project_dir.join("lines").join(&l.name).to_string_lossy().to_string();
-            l.is_attached = false;
+    /// Resolve a line's effective path and attached flag, rebinding managed lines to `<project_dir>/lines/<name>`
+    /// after a home or project relocation. Shared by `Repo::resolve_line` and read-only CLI discovery.
+    pub fn resolve_line_path_for(home: &Path, project_dir: &Path, name: &str, raw_path: &str, storage_id: Option<&str>, is_attached: bool) -> (String, bool) {
+        if Self::is_managed_for(home, name, raw_path, storage_id, is_attached) {
+            (project_dir.join("lines").join(name).to_string_lossy().to_string(), false)
         } else {
-            l.is_attached = true;
+            (raw_path.to_string(), true)
         }
+    }
+
+    pub(crate) fn resolve_line(&self, mut l: LineRecord) -> LineRecord {
+        (l.path, l.is_attached) = Self::resolve_line_path_for(&self.home, &self.project_dir, &l.name, &l.path, l.storage_id.as_deref(), l.is_attached);
         l
     }
 
@@ -1666,7 +1639,6 @@ impl Repo {
         if !dir.symlink_metadata()?.is_dir() { bail!("untrusted lines directory '{}'", dir.display()); }
         let path = dir.join(name);
         let marker = self.line_workspace_lock_path(name).with_extension("creating");
-        // A persistent claim must also survive inode reuse.
         let identity = || {
             let (dev, ino, born) = Self::directory_id(&path)?;
             serde_json::to_vec(&(dev, ino, born?)).ok()
@@ -1754,9 +1726,7 @@ impl Repo {
                     let path = path.to_string_lossy().replace('\\', "/");
                     if let Some(link) = before.remove(&path)
                         && link != (0o120000, layr_objects::git_hash(GitObjKind::Blob, target.as_os_str().as_encoded_bytes()))
-                    {
-                        bail!("input_changed: managed link changed while forking");
-                    }
+                    { bail!("input_changed: managed link changed while forking"); }
                     isolated.push(path);
                 }
                 if self.fork_files(&rec, &isolated)? != before {
@@ -2166,25 +2136,15 @@ impl Repo {
         for layer in &self.list_layers()? {
             let Some(oid) = layer_heads.get(&layer.name) else { continue; };
             let commit = self.get_commit(oid)?.ok_or_else(|| anyhow!("missing commit {oid} for layer '{}'", layer.name))?;
-            if !layer.visibility.is_git_backed() && commit.tree_id.len() != 40 && !keys.contains_key(&layer.name) {
-                continue;
-            }
-            for (rel, f) in self.read_commit_files(&commit)? {
-                combined.insert(rel, f);
-            }
+            if !layer.visibility.is_git_backed() && commit.tree_id.len() != 40 && !keys.contains_key(&layer.name) { continue; }
+            for (rel, f) in self.read_commit_files(&commit)? { combined.insert(rel, f); }
         }
         Ok(combined)
     }
 
     pub(crate) fn is_managed_cache_symlink(&self, p: &Path) -> bool {
-        if let Ok(meta) = fs::symlink_metadata(p) {
-            if meta.file_type().is_symlink() {
-                if let Ok(t) = fs::read_link(p) {
-                    return t.starts_with(self.project_dir.join("caches"));
-                }
-            }
-        }
-        false
+        fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+            && fs::read_link(p).is_ok_and(|t| t.starts_with(self.project_dir.join("caches")))
     }
 
     /// Pre-flight check: fail if transitioning from `old_heads` to `new_heads` would overwrite
@@ -2552,12 +2512,12 @@ impl Repo {
         let root = Path::new(&line.path);
         fs::create_dir_all(root)?;
         let new_files = self.collect_heads_files(&line.layer_heads)?;
-        new_files.par_iter().try_for_each(|(rel, f)| {
-            // An unpublished directory is already isolated. Write each leaf only once.
+        new_files.par_iter().try_for_each(|(rel, f)| -> Result<()> {
             if !fresh { return Self::write_flat_file(line, rel, f); }
             let dst = root.join(rel);
             fs::create_dir_all(dst.parent().context("missing workspace parent")?)?;
-            Ok(f.write_to(&dst, true)?)
+            f.write_to(&dst, true)?;
+            Ok(())
         })?;
         for gl in self.main_gitlink_dirs(line)? {
             Self::ensure_ancestors_traversable(root, &gl, &BTreeSet::new())?;

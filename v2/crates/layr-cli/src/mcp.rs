@@ -629,92 +629,46 @@ fn slice_text_lines(
     (slice[..end].to_string(), total, true)
 }
 
+impl JsonRpcResp {
+    fn ok(id: Option<Value>, result: Value) -> Self { Self { jsonrpc: "2.0", id, result: Some(result), error: None } }
+    fn err(id: Option<Value>, code: i32, message: impl Into<String>) -> Self {
+        Self { jsonrpc: "2.0", id, result: None, error: Some(json!({ "code": code, "message": message.into() })) }
+    }
+}
+
 pub fn handle_mcp_line(ctx: &CliCtx, raw_line: &str) -> Option<String> {
     let trimmed = raw_line.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+    if trimmed.is_empty() { return None; }
     let mut req: JsonRpcReq = match serde_json::from_str(trimmed) {
         Ok(r) => r,
-        Err(e) => {
-            let resp = JsonRpcResp {
-                jsonrpc: "2.0",
-                id: None,
-                result: None,
-                error: Some(json!({ "code": -32700, "message": format!("parse error: {e}") })),
-            };
-            return serde_json::to_string(&resp).ok();
-        }
+        Err(e) => return serde_json::to_string(&JsonRpcResp::err(None, -32700, format!("parse error: {e}"))).ok(),
     };
-
     // Notifications (any JSON-RPC 2.0 request with no `id`) receive no response.
-    if req.id.is_none() {
-        return None;
-    }
+    if req.id.is_none() { return None; }
 
     let resp = match req.method.as_str() {
-        "initialize" => JsonRpcResp {
-            jsonrpc: "2.0",
-            id: req.id,
-            result: Some(json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": {
-                    "name": "layr",
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-                "instructions": MCP_INSTRUCTIONS,
-            })),
-            error: None,
-        },
-        "ping" => JsonRpcResp {
-            jsonrpc: "2.0",
-            id: req.id,
-            result: Some(json!({})),
-            error: None,
-        },
-        "tools/list" => JsonRpcResp {
-            jsonrpc: "2.0",
-            id: req.id,
-            result: Some(TOOLS.clone()),
-            error: None,
-        },
+        "initialize" => JsonRpcResp::ok(req.id, json!({
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": { "tools": { "listChanged": false } },
+            "serverInfo": { "name": "layr", "version": env!("CARGO_PKG_VERSION") },
+            "instructions": MCP_INSTRUCTIONS,
+        })),
+        "ping" => JsonRpcResp::ok(req.id, json!({})),
+        "tools/list" => JsonRpcResp::ok(req.id, TOOLS.clone()),
         "tools/call" => {
             let arguments = req.params.get_mut("arguments").map(Value::take).unwrap_or_else(|| json!({}));
             let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
             match dispatch_in_process(ctx, name, arguments) {
-                InProcessDispatch::Handled(Ok(output)) => JsonRpcResp {
-                    jsonrpc: "2.0",
-                    id: req.id,
-                    result: Some(json!({
-                        "content": [{ "type": "text", "text": output }],
-                        "isError": false,
-                    })),
-                    error: None,
-                },
-                InProcessDispatch::Handled(Err(e)) => JsonRpcResp {
-                    jsonrpc: "2.0",
-                    id: req.id,
-                    result: Some(json!({
-                        "content": [{ "type": "text", "text": e.to_string() }],
-                        "isError": true,
-                    })),
-                    error: None,
-                },
-                InProcessDispatch::InvalidParams(msg) => JsonRpcResp {
-                    jsonrpc: "2.0",
-                    id: req.id,
-                    result: None,
-                    error: Some(json!({ "code": -32602, "message": msg })),
-                },
+                InProcessDispatch::Handled(Ok(output)) => JsonRpcResp::ok(req.id, json!({
+                    "content": [{ "type": "text", "text": output }], "isError": false,
+                })),
+                InProcessDispatch::Handled(Err(e)) => JsonRpcResp::ok(req.id, json!({
+                    "content": [{ "type": "text", "text": e.to_string() }], "isError": true,
+                })),
+                InProcessDispatch::InvalidParams(msg) => JsonRpcResp::err(req.id, -32602, msg),
             }
         }
-        other => JsonRpcResp {
-            jsonrpc: "2.0",
-            id: req.id,
-            result: None,
-            error: Some(json!({ "code": -32601, "message": format!("method not found: {other}") })),
-        },
+        other => JsonRpcResp::err(req.id, -32601, format!("method not found: {other}")),
     };
     serde_json::to_string(&resp).ok()
 }

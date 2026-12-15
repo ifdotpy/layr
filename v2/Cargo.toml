@@ -46,7 +46,7 @@ jiff = { version = "1", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
 ed25519-dalek = { version = "3", features = ["rand_core"] }
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 globset = "0.4"
 hex = "0.4"
 http = "1"
@@ -59,15 +59,16 @@ libc = "0.2"
 proptest = "1"
 rand = "0.10"
 rayon = "1"
-reqwest = { version = "0.12", default-features = false, features = [
+reqwest = { version = "0.13", default-features = false, features = [
   "blocking",
   "json",
-  "rustls-tls",
+  "rustls",
   "http2",
   "stream",
 ] }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache", "fallible_uint", "trace"] }
 rustix = { version = "1.1.6", features = ["fs", "net", "process", "thread", "event", "stdio", "pipe", "mount"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.11"
@@ -85,6 +86,7 @@ tokio = { version = "1", features = [
 ] }
 toml = "1"
 uuid = { version = "1", features = ["v7"] }
+webpki-roots = "1"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 zstd-safe = "8"
 

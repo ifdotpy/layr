@@ -293,8 +293,9 @@ impl Repo {
                 complete_git_mark = false;
                 complete_blob_mark = false;
             }
+            let mut git_root_trees: HashSet<GitOid> = HashSet::new();
             let mut mark_input = |(tree, heads): (String, BTreeMap<String, String>)| -> Result<()> {
-                complete_git_mark &= collect_git_tree_oids(&self.pool, &GitOid::from_hex(&tree)?, live_git);
+                git_root_trees.insert(GitOid::from_hex(&tree)?);
                 roots.extend(heads);
                 Ok(())
             };
@@ -343,10 +344,13 @@ impl Repo {
                     Err(_) => { complete_git_mark = false; complete_blob_mark = false; }
                 }
                 if is_git {
-                    if let Ok(go) = GitOid::from_hex(&oid) { live_git.insert(go); } else { complete_git_mark = false; }
-                    match GitOid::from_hex(&tree_id) {
-                        Ok(gt) => if !collect_git_tree_oids(&self.pool, &gt, live_git) { complete_git_mark = false; },
-                        Err(_) => complete_git_mark = false,
+                    match (GitOid::from_hex(&oid), GitOid::from_hex(&tree_id)) {
+                        (Ok(go), Ok(gt)) => {
+                            live_git.insert(go);
+                            git_root_trees.insert(gt);
+                        }
+                        (Ok(go), Err(_)) => { live_git.insert(go); complete_git_mark = false; }
+                        _ => complete_git_mark = false,
                     }
                 } else {
                     if let Ok(po) = ObjectId::from_hex(&oid) { live_blobs.insert(po); }
@@ -360,6 +364,7 @@ impl Repo {
                     }
                 }
             }
+            complete_git_mark &= collect_git_tree_oids_parallel(&self.pool, &git_root_trees, live_git);
             let mut q5 = conn.prepare("SELECT tree_id FROM cache_entries")?;
             for r in q5.query_map([], |r| r.get::<_, String>(0))? {
                 if let Ok(tid) = ObjectId::from_hex(&r?) && self.pool.blob_path(&tid).exists()
@@ -721,7 +726,33 @@ fn collect_checkpoint_roots(ckpt_dir: &Path, roots: &mut Vec<(String, String)>) 
     complete
 }
 
-fn mark_native_git_roots(project_dir: &Path, line_paths: &[PathBuf], live_git: &mut HashSet<GitOid>) -> bool {
+/// Return `false` if `dir` (e.g. `.git/logs` or `.git/refs`) contains any symlink or unreadable
+/// entry — native `git rev-list --reflog` silently skips symlinked reflog directories.
+fn git_metadata_dir_safe(dir: &Path) -> bool {
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+        _ => return false,
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else { return false };
+        for entry in rd {
+            let Ok(e) = entry else { return false };
+            let Ok(ft) = e.file_type() else { return false };
+            if ft.is_symlink() { return false; }
+            if ft.is_dir() { stack.push(e.path()); }
+            else if !ft.is_file() { return false; }
+        }
+    }
+    true
+}
+
+fn mark_native_git_roots(
+    project_dir: &Path,
+    line_paths: &[PathBuf],
+    live_git: &mut HashSet<GitOid>,
+) -> bool {
     let mut complete = true;
     let mut git_dirs: Vec<PathBuf> = line_paths.iter().map(|lp| lp.join(".git")).collect();
     let proj_git = project_dir.join("git");
@@ -764,6 +795,10 @@ fn mark_native_git_roots(project_dir: &Path, line_paths: &[PathBuf], live_git: &
         };
         let canon = fs::canonicalize(&dg).unwrap_or_else(|_| dg.clone());
         if !seen.insert(canon) { continue; }
+        if !git_metadata_dir_safe(&dg.join("logs")) || !git_metadata_dir_safe(&dg.join("refs")) {
+            complete = false;
+            continue;
+        }
         let mut args = vec!["rev-list", "--objects", "--all", "--indexed-objects", "--reflog"];
         let head_p = dg.join("HEAD");
         match fs::symlink_metadata(&head_p) {
@@ -782,10 +817,12 @@ fn mark_native_git_roots(project_dir: &Path, line_paths: &[PathBuf], live_git: &
             Err(_) => { complete = false; continue; }
         }
         match crate::git::clean_git_cmd().arg("--no-replace-objects").arg("--git-dir").arg(&dg).args(&args).output() {
-            Ok(out) if out.status.success() => {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
+            Ok(out) if out.status.success() && out.stderr.is_empty() => {
+                for line in String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()) {
                     if let Some(tok) = line.split_whitespace().next() && let Ok(o) = GitOid::from_hex(tok) {
                         live_git.insert(o);
+                    } else {
+                        complete = false;
                     }
                 }
             }
@@ -795,14 +832,47 @@ fn mark_native_git_roots(project_dir: &Path, line_paths: &[PathBuf], live_git: &
     complete
 }
 
-fn collect_git_tree_oids(pool: &ObjectPool, oid: &GitOid, out: &mut HashSet<GitOid>) -> bool {
-    if !out.insert(*oid) { return true; }
-    let Ok((GitObjKind::Tree, raw)) = pool.get_git_object(oid) else { return false; };
+fn collect_git_tree_oids_parallel(pool: &ObjectPool, roots: &HashSet<GitOid>, out: &mut HashSet<GitOid>) -> bool {
+    use rayon::prelude::*;
+    let mut visited_trees: HashSet<GitOid> = HashSet::with_capacity(roots.len());
+    let mut frontier: Vec<GitOid> = roots
+        .iter()
+        .copied()
+        .filter(|id| {
+            out.insert(*id);
+            visited_trees.insert(*id)
+        })
+        .collect();
     let mut complete = true;
-    for entry in git_tree_entries(&raw) {
-        let Ok((_, id, mode)) = entry else { return false; };
-        if mode == 0o040000 { complete &= collect_git_tree_oids(pool, &id, out); }
-        else if mode != 0o160000 { out.insert(id); }
+    while !frontier.is_empty() {
+        let results: Vec<(bool, Vec<GitOid>, Vec<GitOid>)> = frontier
+            .par_iter()
+            .map(|oid| {
+                let Ok((GitObjKind::Tree, raw)) = pool.get_git_object(oid) else {
+                    return (false, Vec::new(), Vec::new());
+                };
+                let (mut subdirs, mut blobs) = (Vec::new(), Vec::new());
+                for entry in git_tree_entries(&raw) {
+                    let Ok((_, id, mode)) = entry else { return (false, subdirs, blobs); };
+                    match mode & 0o170000 {
+                        0o040000 => subdirs.push(id),
+                        0o160000 => {}
+                        0o100000 | 0o120000 => blobs.push(id),
+                        _ => return (false, subdirs, blobs),
+                    }
+                }
+                (true, subdirs, blobs)
+            })
+            .collect();
+        frontier.clear();
+        for (ok, subdirs, blobs) in results {
+            complete &= ok;
+            out.extend(blobs);
+            for sub in subdirs {
+                out.insert(sub);
+                if visited_trees.insert(sub) { frontier.push(sub); }
+            }
+        }
     }
     complete
 }
@@ -860,4 +930,44 @@ fn a_released_pin_can_disappear_during_enumeration() -> std::io::Result<()> {
     fs::remove_file(path)?;
     assert!(open_run_pin(&entry)?.is_none());
     fs::remove_dir(dir)
+}
+
+#[test]
+fn git_metadata_dir_safe_rejects_symlinked_reflog() {
+    let base = std::env::temp_dir().join(format!("gc-sym-{}", uuid::Uuid::now_v7()));
+    let logs = base.join("logs/refs");
+    fs::create_dir_all(&logs).unwrap();
+    assert!(git_metadata_dir_safe(&base.join("logs")));
+    #[cfg(unix)]
+    {
+        let ext = base.join("ext");
+        fs::create_dir_all(&ext).unwrap();
+        std::os::unix::fs::symlink(&ext, logs.join("heads")).unwrap();
+        assert!(!git_metadata_dir_safe(&base.join("logs")), "symlinked reflog dir must fail closed");
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn gc_preserves_noncanonical_dir_mode_and_duplicate_tree_commit() {
+    let dir = std::env::temp_dir().join(format!("gc-modes-{}", uuid::Uuid::now_v7()));
+    let pool = ObjectPool::open(&dir).unwrap();
+    let blob = pool.put_git_object(GitObjKind::Blob, b"nested-dir-data").unwrap();
+    // Subtree with regular file
+    let mut sub_raw = Vec::new();
+    sub_raw.extend_from_slice(b"100644 x\0");
+    sub_raw.extend_from_slice(&blob.0);
+    let sub_tree = pool.put_git_object(GitObjKind::Tree, &sub_raw).unwrap();
+    // Root tree with noncanonical directory mode `40755`
+    let mut root_raw = Vec::new();
+    root_raw.extend_from_slice(b"40755 dir\0");
+    root_raw.extend_from_slice(&sub_tree.0);
+    let root_tree = pool.put_git_object(GitObjKind::Tree, &root_raw).unwrap();
+    let mut live = HashSet::new();
+    // Pre-insert `sub_tree` in `live` as if previously encountered as a leaf — separate visited_trees must still walk it!
+    live.insert(sub_tree);
+    let ok = collect_git_tree_oids_parallel(&pool, &HashSet::from([root_tree]), &mut live);
+    assert!(ok, "noncanonical 040755 dir mode must be traversed");
+    assert!(live.contains(&sub_tree) && live.contains(&blob), "descendant blob under 040755 dir must be marked live");
+    let _ = fs::remove_dir_all(&dir);
 }

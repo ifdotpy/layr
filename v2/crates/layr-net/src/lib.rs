@@ -24,6 +24,8 @@ pub use peer::{
     RequestAuthHeaders, HEADER_PEER, HEADER_SIG, HEADER_TS, MAX_CLOCK_SKEW_SECS,
 };
 pub use protocol::{
+    build_blocking_http_client, build_http_client, build_http_client_with_timeout,
+    build_http_client_with_timeouts,
     read_project_meta_snapshot, validate_raw_blob_frame, ActionCacheRecord, AttachmentRecord,
     CacheEntryRecord, ChangeRecord, HealthResponse, ObjectsHasRequest, ObjectsHasResponse,
     MetaFetch, PeerClient, PeerServer, ProjectMetaSnapshot, ProjectPushRequest, ProjectPushResponse,
@@ -3264,5 +3266,34 @@ mod tests {
         assert!(resp.refused_refs.is_empty(), "{resp:?}");
         assert_eq!(head("refs/heads/side"), y);
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn http_client_builds_with_empty_system_ca_store() {
+        if std::env::var_os("LAYR_TEST_EMPTY_CA_CHILD").is_some() {
+            assert!(!webpki_roots::TLS_SERVER_ROOTS.is_empty(), "webpki-roots bundle must be non-empty");
+            let _ = build_http_client().expect("async http client must build without system CAs");
+            let _ = build_blocking_http_client(std::time::Duration::from_secs(5), None, true)
+                .expect("blocking http client must build without system CAs");
+            return;
+        }
+        let empty_dir = std::env::temp_dir().join(format!("layr-empty-ca-{}-{}", std::process::id(), rand::random::<u32>()));
+        let _ = fs::create_dir_all(&empty_dir);
+        let missing = empty_dir.join("missing.pem");
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args(["--exact", "tests::http_client_builds_with_empty_system_ca_store", "--nocapture"])
+            .env("LAYR_TEST_EMPTY_CA_CHILD", "1")
+            .env("SSL_CERT_DIR", &empty_dir)
+            .env("SSL_CERT_FILE", &missing)
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&empty_dir);
+        assert!(
+            out.status.success(),
+            "child failed with empty CA store:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

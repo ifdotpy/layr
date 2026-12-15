@@ -46,12 +46,20 @@ fn generate_hex_token() -> String {
     if let Ok(mut f) = fs::File::open("/dev/urandom") {
         let _ = f.read_exact(&mut buf);
     }
-    let mut out = String::with_capacity(64);
-    for b in buf {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn cleanup_control_files(sock_path: &Path, ctl_path: Option<&Path>) {
+    if fs::symlink_metadata(sock_path).is_ok_and(|m| m.file_type().is_socket()) {
+        let _ = fs::remove_file(sock_path);
     }
-    out
+    if let Some(ctl) = ctl_path {
+        let _ = fs::remove_file(ctl);
+    }
+}
+
+fn io_errno(e: &std::io::Error) -> libc::c_int {
+    -e.raw_os_error().unwrap_or(libc::EIO)
 }
 
 pub(crate) struct ControlServer {
@@ -69,15 +77,13 @@ impl ControlServer {
         match fs::symlink_metadata(&sock_path) {
             Ok(meta) => {
                 if meta.file_type().is_socket() {
-                    if let Err(e) = fs::remove_file(&sock_path) {
-                        return Err(-e.raw_os_error().unwrap_or(libc::EIO));
-                    }
+                    fs::remove_file(&sock_path).map_err(|e| io_errno(&e))?;
                 } else {
                     return Err(-libc::EEXIST);
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(-e.raw_os_error().unwrap_or(libc::EIO)),
+            Err(e) => return Err(io_errno(&e)),
         }
 
         let (listener, ctl_path) = match UnixListener::bind(&sock_path) {
@@ -85,7 +91,7 @@ impl ControlServer {
                 let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
                 if let Err(e) = ul.set_nonblocking(true) {
                     let _ = fs::remove_file(&sock_path);
-                    return Err(-e.raw_os_error().unwrap_or(libc::EIO));
+                    return Err(io_errno(&e));
                 }
                 (ControlListener::Unix(ul), None)
             }
@@ -94,45 +100,26 @@ impl ControlServer {
                 // Inside macOS App Sandbox (FSKit .appex), binding AF_UNIX outside the sandbox
                 // container returns EPERM; fall back to loopback TCP with a 0600 bearer-token
                 // descriptor file (`<project>/layrfs2.ctl`).
-                let tl = TcpListener::bind("127.0.0.1:0")
-                    .map_err(|te| -te.raw_os_error().unwrap_or(libc::EIO))?;
-                let addr = tl
-                    .local_addr()
-                    .map_err(|te| -te.raw_os_error().unwrap_or(libc::EIO))?;
-                tl.set_nonblocking(true)
-                    .map_err(|te| -te.raw_os_error().unwrap_or(libc::EIO))?;
+                let tl = TcpListener::bind("127.0.0.1:0").map_err(|e| io_errno(&e))?;
+                let addr = tl.local_addr().map_err(|e| io_errno(&e))?;
+                tl.set_nonblocking(true).map_err(|e| io_errno(&e))?;
                 let token = generate_hex_token();
                 let ctl = sock_path.with_extension("ctl");
-                let body = serde_json::json!({
-                    "addr": addr.to_string(),
-                    "token": token,
-                });
-                let bytes = serde_json::to_vec(&body).unwrap_or_default();
-                fs::write(&ctl, &bytes)
-                    .map_err(|we| -we.raw_os_error().unwrap_or(libc::EIO))?;
+                let bytes = serde_json::to_vec(&serde_json::json!({ "addr": addr.to_string(), "token": token }))
+                    .unwrap_or_default();
+                fs::write(&ctl, &bytes).map_err(|e| io_errno(&e))?;
                 let _ = fs::set_permissions(&ctl, fs::Permissions::from_mode(0o600));
-                (
-                    ControlListener::Tcp {
-                        listener: tl,
-                        token,
-                    },
-                    Some(ctl),
-                )
+                (ControlListener::Tcp { listener: tl, token }, Some(ctl))
             }
-            Err(e) => return Err(-e.raw_os_error().unwrap_or(libc::EIO)),
+            Err(e) => return Err(io_errno(&e)),
         };
 
         let mut pipe_fds = [0 as libc::c_int; 2];
         if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
-            let err = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO);
+            let err = io_errno(&std::io::Error::last_os_error());
             drop(listener);
-            let _ = fs::remove_file(&sock_path);
-            if let Some(ref c) = ctl_path {
-                let _ = fs::remove_file(c);
-            }
-            return Err(-err);
+            cleanup_control_files(&sock_path, ctl_path.as_deref());
+            return Err(err);
         }
         for &fd in &pipe_fds {
             unsafe {
@@ -146,34 +133,24 @@ impl ControlServer {
                 }
             }
         }
-        let wake_read_fd = pipe_fds[0];
-        let wake_write_fd = pipe_fds[1];
-
+        let (wake_read_fd, wake_write_fd) = (pipe_fds[0], pipe_fds[1]);
         let shutdown = Arc::new(AtomicBool::new(false));
         let in_flight = Arc::new((Mutex::new(0usize), Condvar::new()));
-
-        let t_shutdown = shutdown.clone();
-        let t_in_flight = in_flight.clone();
-        let t_state = state;
+        let (t_shutdown, t_in_flight) = (shutdown.clone(), in_flight.clone());
 
         let handle = thread::Builder::new()
             .name("layrfs2-control".into())
             .spawn(move || {
-                accept_loop(listener, wake_read_fd, t_state, t_shutdown, t_in_flight);
-                unsafe {
-                    libc::close(wake_read_fd);
-                }
+                accept_loop(listener, wake_read_fd, state, t_shutdown, t_in_flight);
+                unsafe { libc::close(wake_read_fd); }
             })
             .map_err(|e| {
                 unsafe {
                     libc::close(wake_read_fd);
                     libc::close(wake_write_fd);
                 }
-                let _ = fs::remove_file(&sock_path);
-                if let Some(ref c) = ctl_path {
-                    let _ = fs::remove_file(c);
-                }
-                -e.raw_os_error().unwrap_or(libc::EIO)
+                cleanup_control_files(&sock_path, ctl_path.as_deref());
+                io_errno(&e)
             })?;
 
         Ok(Self {
@@ -216,14 +193,7 @@ impl ControlServer {
         if let Ok(guard) = lock.lock() {
             let _ = cvar.wait_timeout_while(guard, Duration::from_secs(2), |cnt| *cnt > 0);
         }
-        if let Ok(meta) = fs::symlink_metadata(&self.sock_path) {
-            if meta.file_type().is_socket() {
-                let _ = fs::remove_file(&self.sock_path);
-            }
-        }
-        if let Some(ref ctl) = self.ctl_path {
-            let _ = fs::remove_file(ctl);
-        }
+        cleanup_control_files(&self.sock_path, self.ctl_path.as_deref());
     }
 }
 
@@ -287,32 +257,24 @@ fn accept_loop(
             if shutdown.load(Ordering::Acquire) {
                 return;
             }
-            match &listener {
-                ControlListener::Unix(ul) => match ul.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-                        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                        spawn_conn(stream, None, &state, &in_flight);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                },
-                ControlListener::Tcp {
-                    listener: tl,
-                    token,
-                } => match tl.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-                        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                        spawn_conn(stream, Some(token.clone()), &state, &in_flight);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                },
+            let res = match &listener {
+                ControlListener::Unix(ul) => ul.accept().map(|(s, _)| {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(IO_TIMEOUT));
+                    let _ = s.set_write_timeout(Some(IO_TIMEOUT));
+                    spawn_conn(s, None, &state, &in_flight);
+                }),
+                ControlListener::Tcp { listener: tl, token } => tl.accept().map(|(s, _)| {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(IO_TIMEOUT));
+                    let _ = s.set_write_timeout(Some(IO_TIMEOUT));
+                    spawn_conn(s, Some(token.clone()), &state, &in_flight);
+                }),
+            };
+            match res {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
         }
     }
@@ -596,19 +558,8 @@ fn write_http_response<W: Write>(writer: &mut W, resp: &HttpResponse) -> std::io
 // JSON Request / Response Types & Route Handlers
 // =============================================================================
 
-#[derive(Serialize)]
-struct HealthResponse {
-    pid: u32,
-    vfs_backend: &'static str,
-    mounted_lines: Vec<String>,
-    mounted_runs: Vec<String>,
-    partial_switch_base: bool,
-    persistent_line_policy: bool,
-}
-
 #[derive(Deserialize)]
-struct AddLineRequest {
-    line_name: String,
+struct MountCommon {
     state_dir: String,
     #[serde(default)]
     layers_json: Option<serde_json::Value>,
@@ -618,6 +569,13 @@ struct AddLineRequest {
     managed_links: BTreeMap<String, String>,
     #[serde(default)]
     write_policy: Option<layr_vfs_core::WritePolicy>,
+}
+
+#[derive(Deserialize)]
+struct AddLineRequest {
+    line_name: String,
+    #[serde(flatten)]
+    mount: MountCommon,
 }
 
 #[derive(Deserialize)]
@@ -639,15 +597,8 @@ struct ForkLineRequest {
 struct AddRunRequest {
     #[serde(alias = "run_id")]
     run_name: String,
-    state_dir: String,
-    #[serde(default)]
-    layers_json: Option<serde_json::Value>,
-    #[serde(default)]
-    baseline_mtime: i64,
-    #[serde(default)]
-    managed_links: BTreeMap<String, String>,
-    #[serde(default)]
-    write_policy: Option<layr_vfs_core::WritePolicy>,
+    #[serde(flatten)]
+    mount: MountCommon,
 }
 
 #[derive(Deserialize)]
@@ -683,26 +634,7 @@ struct SwitchBaseRequest {
     clear_paths: Vec<String>,
 }
 
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Serialize)]
-struct EpochResponse {
-    epoch: u64,
-}
-
-#[derive(Serialize)]
-struct OverlapsResponse {
-    overlaps: BTreeMap<String, Vec<String>>,
-}
-
-#[derive(Serialize)]
-struct FsMonitorResponse {
-    token: String,
-    paths: Vec<String>,
-    dirty_paths: Vec<String>,
-}
+fn default_true() -> bool { true }
 
 fn parse_optional_layers(
     val: Option<&serde_json::Value>,
@@ -718,15 +650,14 @@ fn parse_optional_layers(
 }
 
 fn parse_query(query: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        map.insert(percent_decode(k), percent_decode(v));
-    }
-    map
+    query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (percent_decode(k), percent_decode(v))
+        })
+        .collect()
 }
 
 fn percent_decode(input: &str) -> String {
@@ -734,50 +665,45 @@ fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        } else if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16))
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
             continue;
         }
-        out.push(bytes[i]);
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+fn handle_add_mount(state: &ProjectState, is_run: bool, name: &str, m: &MountCommon) -> HttpResponse {
+    let field = if is_run { "run_name" } else { "line_name" };
+    if name.is_empty() || m.state_dir.is_empty() {
+        return HttpResponse::error(400, format!("{field} and state_dir are required"));
     }
-}
-
-fn open_hosted_vfs(
-    state: &ProjectState,
-    name: &str,
-    state_dir: &str,
-    baseline_mtime: i64,
-    layers_json: Option<&serde_json::Value>,
-    write_policy: Option<layr_vfs_core::WritePolicy>,
-    managed_links: &std::collections::BTreeMap<String, String>,
-) -> Result<Arc<LineVfs>, HttpResponse> {
-    let bm = state.effective_baseline(baseline_mtime);
-    let layers = parse_optional_layers(layers_json, bm)?;
-    let mut cfg = LineConfig::new(name, Path::new(state_dir), state.pool.clone(), state.project.tree_cache(), layers, bm);
-    if let Some(wp) = write_policy { cfg = cfg.with_write_policy(wp); }
-    let vfs = LineVfs::open(cfg).map(Arc::new).map_err(HttpResponse::from_vfs_error)?;
-    for (rel, target) in managed_links {
-        vfs.set_managed_link(rel, target).map_err(HttpResponse::from_vfs_error)?;
+    let bm = state.effective_baseline(m.baseline_mtime);
+    let layers = match parse_optional_layers(m.layers_json.as_ref(), bm) {
+        Ok(l) => l,
+        Err(resp) => return resp,
+    };
+    let mut cfg = LineConfig::new(name, Path::new(&m.state_dir), state.pool.clone(), state.project.tree_cache(), layers, bm);
+    if let Some(wp) = m.write_policy.clone() { cfg = cfg.with_write_policy(wp); }
+    let vfs = match LineVfs::open(cfg) {
+        Ok(v) => Arc::new(v),
+        Err(e) => return HttpResponse::from_vfs_error(e),
+    };
+    for (rel, target) in &m.managed_links {
+        if let Err(e) = vfs.set_managed_link(rel, target) {
+            return HttpResponse::from_vfs_error(e);
+        }
     }
-    Ok(vfs)
+    let res = if is_run { state.project.add_run(name, vfs) } else { state.project.add_line(name, vfs) };
+    match res {
+        Ok(root_ino) => HttpResponse::json(200, &serde_json::json!({ "ok": true, field: name, "root_ino": root_ino })),
+        Err(e) => HttpResponse::from_vfs_error(e),
+    }
 }
 
 fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
@@ -800,28 +726,18 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/_host/health") => HttpResponse::json(
             200,
-            &HealthResponse {
-                pid: std::process::id(),
-                vfs_backend: "macos-fskit",
-                mounted_lines: state.project.list_lines(),
-                mounted_runs: state.project.list_runs(),
-                partial_switch_base: true,
-                persistent_line_policy: true,
-            },
+            &serde_json::json!({
+                "pid": std::process::id(),
+                "vfs_backend": "macos-fskit",
+                "mounted_lines": state.project.list_lines(),
+                "mounted_runs": state.project.list_runs(),
+                "partial_switch_base": true,
+                "persistent_line_policy": true,
+            }),
         ),
         ("POST", "/_host/add-line") => {
             let r = body_json!(AddLineRequest);
-            if r.line_name.is_empty() || r.state_dir.is_empty() {
-                return HttpResponse::error(400, "line_name and state_dir are required");
-            }
-            let vfs = match open_hosted_vfs(state, &r.line_name, &r.state_dir, r.baseline_mtime, r.layers_json.as_ref(), r.write_policy, &r.managed_links) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            match state.project.add_line(&r.line_name, vfs) {
-                Ok(root_ino) => HttpResponse::json(200, &serde_json::json!({ "ok": true, "line_name": r.line_name, "root_ino": root_ino })),
-                Err(e) => HttpResponse::from_vfs_error(e),
-            }
+            handle_add_mount(state, false, &r.line_name, &r.mount)
         }
         ("POST", "/_host/remove-line") => {
             let r = body_json!(RemoveLineRequest);
@@ -856,17 +772,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
         }
         ("POST", "/_host/add-run") => {
             let r = body_json!(AddRunRequest);
-            if r.run_name.is_empty() || r.state_dir.is_empty() {
-                return HttpResponse::error(400, "run_name and state_dir are required");
-            }
-            let vfs = match open_hosted_vfs(state, &r.run_name, &r.state_dir, r.baseline_mtime, r.layers_json.as_ref(), r.write_policy, &r.managed_links) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            match state.project.add_run(&r.run_name, vfs) {
-                Ok(root_ino) => HttpResponse::json(200, &serde_json::json!({ "ok": true, "run_name": r.run_name, "root_ino": root_ino })),
-                Err(e) => HttpResponse::from_vfs_error(e),
-            }
+            handle_add_mount(state, true, &r.run_name, &r.mount)
         }
         ("POST", "/_host/remove-run") => {
             let r = body_json!(RemoveRunRequest);
@@ -878,9 +784,8 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
         }
         ("POST", "/_host/checkpoint") => {
             let r = body_json!(CheckpointRequest);
-            let vfs = mounted_line!(&r.line_name);
-            match vfs.checkpoint(&r.label) {
-                Ok(epoch) => HttpResponse::json(200, &EpochResponse { epoch }),
+            match mounted_line!(&r.line_name).checkpoint(&r.label) {
+                Ok(epoch) => HttpResponse::json(200, &serde_json::json!({ "epoch": epoch })),
                 Err(e) => HttpResponse::from_vfs_error(e),
             }
         }
@@ -891,7 +796,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
                 return HttpResponse::error(400, "no checkpoints saved on live mount");
             };
             match vfs.rollback(target) {
-                Ok(()) => { state.clear_eof_tails(); HttpResponse::json(200, &EpochResponse { epoch: target }) }
+                Ok(()) => { state.clear_eof_tails(); HttpResponse::json(200, &serde_json::json!({ "epoch": target })) }
                 Err(e) => HttpResponse::from_vfs_error(e),
             }
         }
@@ -909,39 +814,22 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             }
         }
         ("GET", "/_host/overlaps") => {
-            let params = parse_query(&req.query);
-            let line = params.get("line").cloned().unwrap_or_default();
+            let line = parse_query(&req.query).remove("line").unwrap_or_default();
             if line.is_empty() {
                 return HttpResponse::error(400, "missing 'line' query parameter");
             }
-            let raw = state.project.overlaps_for(&line);
             let mut overlaps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for (sibling, paths) in raw {
-                for p in paths {
-                    overlaps.entry(p).or_default().push(sibling.clone());
-                }
+            for (sibling, paths) in state.project.overlaps_for(&line) {
+                for p in paths { overlaps.entry(p).or_default().push(sibling.clone()); }
             }
-            for siblings in overlaps.values_mut() {
-                siblings.sort();
-                siblings.dedup();
-            }
-            HttpResponse::json(200, &OverlapsResponse { overlaps })
+            for siblings in overlaps.values_mut() { siblings.sort(); siblings.dedup(); }
+            HttpResponse::json(200, &serde_json::json!({ "overlaps": overlaps }))
         }
         ("GET", "/_host/who-else") => {
-            let params = parse_query(&req.query);
-            let rel_path = params.get("path").cloned().unwrap_or_default();
+            let rel_path = parse_query(&req.query).remove("path").unwrap_or_default();
             let covered_lines = state.project.list_lines();
-            let dirty_lines = state
-                .project
-                .overlap_registry()
-                .lines_for_path(&rel_path, None);
-            HttpResponse::json(
-                200,
-                &serde_json::json!({
-                    "covered_lines": covered_lines,
-                    "dirty_lines": dirty_lines,
-                }),
-            )
+            let dirty_lines = state.project.overlap_registry().lines_for_path(&rel_path, None);
+            HttpResponse::json(200, &serde_json::json!({ "covered_lines": covered_lines, "dirty_lines": dirty_lines }))
         }
         ("GET", "/_host/fsmonitor") => {
             let params = parse_query(&req.query);
@@ -949,13 +837,11 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             if line.is_empty() {
                 return HttpResponse::error(400, "missing 'line' query parameter");
             }
-            let token = params.get("token").cloned().unwrap_or_else(|| "0".into());
-            let Some(vfs) = state.project.line(&line) else {
-                return HttpResponse::error(404, format!("line '{line}' not mounted"));
-            };
-            let (new_tok, paths) = vfs.fsmonitor_query_v2(&token);
-            let dirty_paths = vfs.dirty_paths().into_iter().collect();
-            HttpResponse::json(200, &FsMonitorResponse { token: new_tok, paths, dirty_paths })
+            let token = params.get("token").map(String::as_str).unwrap_or("0");
+            let vfs = mounted_line!(&line);
+            let (new_tok, paths) = vfs.fsmonitor_query_v2(token);
+            let dirty_paths: Vec<String> = vfs.dirty_paths().into_iter().collect();
+            HttpResponse::json(200, &serde_json::json!({ "token": new_tok, "paths": paths, "dirty_paths": dirty_paths }))
         }
         _ => HttpResponse::error(404, format!("unknown control route {} {}", req.method, req.path)),
     }

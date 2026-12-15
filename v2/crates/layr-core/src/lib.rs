@@ -3606,4 +3606,136 @@ url = "git://example.com/repo.git"
         assert!(format!("{err:#}").contains("may only set `history` and `limit_gb`"), "{err:#}");
         let _ = fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn fork_seeding_detects_mid_fork_edit_and_branch_private_layer_non_leak() {
+        let home = tmp_home("fork-seed-safety");
+        let repo = Repo::init(&home, "p").unwrap();
+        let main_dir = repo.project_dir.join("lines/main");
+        fs::write(main_dir.join("a.txt"), "AAAA\n").unwrap();
+        repo.commit("main", CommitOptions { message: "init".into(), ..Default::default() }).unwrap();
+
+        // 1. Mid-fork edit during `prepare` must NOT be concealed by seeded stat_cache.
+        let (feat, ()) = repo.create_native_line("feat", None, None, true, None, |rec| {
+            fs::write(Path::new(&rec.path).join("a.txt"), "BBBB\n")?;
+            Ok(())
+        }).unwrap();
+        // Verify `a.txt` was NOT seeded into stat_cache before `workspace_changes` runs.
+        let seeded_a: Option<String> = repo.db.read(|conn| {
+            use rusqlite::OptionalExtension;
+            Ok(conn.query_row(
+                "SELECT git_oid FROM stat_cache WHERE line_name = 'feat' AND path = 'a.txt'",
+                [], |r| r.get(0),
+            ).optional()?)
+        }).unwrap();
+        assert!(seeded_a.is_none(), "edited file must not be seeded in stat_cache: {seeded_a:?}");
+        let changes = repo.workspace_changes(&feat.name).unwrap();
+        let main_dirty: Vec<_> = changes.get("main").into_iter().flatten().map(|f| f.path.as_str()).collect();
+        assert!(main_dirty.contains(&"a.txt"), "mid-fork edit must remain visible in status: {changes:?}");
+
+        // 2. Topic line with branch-local private layer in committed layr.toml, deleted in worktree:
+        // `fork --from-line topic` must NEVER persist `.secret`'s Git hash in destination stat_cache.
+        let topic = repo.line_new_with_options("topic", None, None, true).unwrap();
+        let topic_dir = Path::new(&topic.path);
+        fs::write(topic_dir.join("layr.toml"), "[layers.sec]\nvisibility = \"private\"\npaths = [\".secret\"]\n").unwrap();
+        repo.commit("topic", CommitOptions { message: "add sec layer".into(), ..Default::default() }).unwrap();
+        fs::remove_file(topic_dir.join("layr.toml")).unwrap();
+        fs::write(topic_dir.join(".secret"), "top-secret-token\n").unwrap();
+        let copy = repo.line_fork("topic", "copy").unwrap();
+        let leaked: Option<String> = repo.db.read(|conn| {
+            use rusqlite::OptionalExtension;
+            Ok(conn.query_row(
+                "SELECT git_oid FROM stat_cache WHERE line_name = ?1 AND path = '.secret'",
+                [&copy.name], |r| r.get(0),
+            ).optional()?)
+        }).unwrap();
+        assert!(leaked.is_none(), "branch-local private file hash leaked into stat_cache: {leaked:?}");
+
+        // 3. Symlinked `layr.toml` handling: valid symlinks must be honored in both strict and
+        // non-strict modes, while dangling symlinks (in either workspace OR project dir, even when
+        // the other file is a regular file) must fail closed in strict mode.
+        #[cfg(unix)]
+        {
+            let shared_toml = home.join("shared-layr.toml");
+            fs::write(&shared_toml, "[layers.sympriv]\nvisibility = \"private\"\npaths = [\".symsecret\"]\n").unwrap();
+            std::os::unix::fs::symlink(&shared_toml, topic_dir.join("layr.toml")).unwrap();
+            let strict_layers = repo.effective_layers_for_record(&topic).expect("valid symlinked workspace layr.toml must succeed in strict mode");
+            assert!(strict_layers.iter().any(|l| l.name == "sympriv"), "strict mode missed symlinked workspace layer");
+            let non_strict_layers = repo.effective_layers_for_line(topic_dir).expect("valid symlinked workspace layr.toml must succeed in non-strict mode");
+            assert!(non_strict_layers.iter().any(|l| l.name == "sympriv"), "non-strict mode missed symlinked workspace layer");
+            let _ = fs::remove_file(topic_dir.join("layr.toml"));
+
+            // Valid regular workspace layr.toml + dangling project layr.toml must STILL fail closed in strict mode!
+            fs::write(topic_dir.join("layr.toml"), "[layers.sec]\nvisibility = \"private\"\npaths = [\".secret\"]\n").unwrap();
+            std::os::unix::fs::symlink("/nonexistent/project-layr.toml", repo.project_dir.join("layr.toml")).unwrap();
+            assert!(
+                repo.effective_layers_for_record(&topic).is_err(),
+                "dangling project layr.toml symlink must fail closed even when workspace layr.toml is regular"
+            );
+            let _ = fs::remove_file(repo.project_dir.join("layr.toml"));
+            let _ = fs::remove_file(topic_dir.join("layr.toml"));
+
+            // Dangling workspace layr.toml symlink must fail closed in strict mode.
+            std::os::unix::fs::symlink("/nonexistent/layr.toml", topic_dir.join("layr.toml")).unwrap();
+            assert!(
+                repo.effective_layers_for_record(&topic).is_err(),
+                "dangling workspace layr.toml symlink must fail closed"
+            );
+            let _ = fs::remove_file(topic_dir.join("layr.toml"));
+
+            // 4. Committed relative symlink `layr.toml -> config/shared.toml` pointing to valid
+            // tracked TOML must resolve cleanly in strict fork and preserve encrypted routing.
+            let sym_line = repo.line_new_with_options("symcommit", None, None, true).unwrap();
+            let sym_dir = Path::new(&sym_line.path);
+            fs::create_dir_all(sym_dir.join("config")).unwrap();
+            fs::write(sym_dir.join("config/shared.toml"), "[layers.cpriv]\nvisibility = \"private\"\npaths = [\".csecret\"]\n").unwrap();
+            std::os::unix::fs::symlink("config/shared.toml", sym_dir.join("layr.toml")).unwrap();
+            repo.commit("symcommit", CommitOptions { message: "commit relative symlink layr.toml".into(), ..Default::default() }).unwrap();
+            fs::write(sym_dir.join(".csecret"), "committed-symlink-secret\n").unwrap();
+            let sym_refreshed = repo.get_line("symcommit").unwrap().unwrap();
+            let committed_layers = repo.effective_layers_for_record(&sym_refreshed)
+                .expect("committed relative layr.toml symlink must resolve in strict mode");
+            assert!(committed_layers.iter().any(|l| l.name == "cpriv"), "committed relative symlink layer missing");
+            let sym_fork = repo.line_fork("symcommit", "symcommit-fork")
+                .expect("fork from line with committed relative layr.toml symlink must succeed");
+            let leaked_sym: Option<String> = repo.db.read(|conn| {
+                use rusqlite::OptionalExtension;
+                Ok(conn.query_row(
+                    "SELECT git_oid FROM stat_cache WHERE line_name = ?1 AND path = '.csecret'",
+                    [&sym_fork.name], |r| r.get(0),
+                ).optional()?)
+            }).unwrap();
+            assert!(leaked_sym.is_none(), "committed symlink private file leaked into stat_cache");
+
+            // 5. Committed intermediate directory symlink (`layr.toml -> current/config.toml` where
+            // `current -> configs/v1`) AND an exact 8-hop symlink chain must both resolve cleanly!
+            let ind_line = repo.line_new_with_options("symdir", None, None, true).unwrap();
+            let ind_dir = Path::new(&ind_line.path);
+            fs::create_dir_all(ind_dir.join("configs/v1")).unwrap();
+            fs::write(ind_dir.join("configs/v1/config.toml"), "[layers.dpriv]\nvisibility = \"private\"\npaths = [\".dsecret\"]\n").unwrap();
+            std::os::unix::fs::symlink("configs/v1", ind_dir.join("current")).unwrap();
+            std::os::unix::fs::symlink("current/config.toml", ind_dir.join("layr.toml")).unwrap();
+            repo.commit("symdir", CommitOptions { message: "commit intermediate dir symlink layr.toml".into(), ..Default::default() }).unwrap();
+            let ind_refreshed = repo.get_line("symdir").unwrap().unwrap();
+            let ind_layers = repo.effective_layers_for_record(&ind_refreshed)
+                .expect("committed intermediate directory symlink layr.toml must resolve in strict mode");
+            assert!(ind_layers.iter().any(|l| l.name == "dpriv"), "intermediate dir symlink layer missing");
+
+            // Exact 8-hop chain: layr.toml -> h1 -> h2 -> h3 -> h4 -> h5 -> h6 -> h7 -> real.toml
+            let hop_line = repo.line_new_with_options("sym8hop", None, None, true).unwrap();
+            let hop_dir = Path::new(&hop_line.path);
+            fs::write(hop_dir.join("real.toml"), "[layers.hpriv]\nvisibility = \"private\"\npaths = [\".hsecret\"]\n").unwrap();
+            std::os::unix::fs::symlink("real.toml", hop_dir.join("h7")).unwrap();
+            for i in (1..7).rev() {
+                std::os::unix::fs::symlink(format!("h{}", i + 1), hop_dir.join(format!("h{i}"))).unwrap();
+            }
+            std::os::unix::fs::symlink("h1", hop_dir.join("layr.toml")).unwrap();
+            repo.commit("sym8hop", CommitOptions { message: "commit 8-hop symlink layr.toml".into(), ..Default::default() }).unwrap();
+            let hop_refreshed = repo.get_line("sym8hop").unwrap().unwrap();
+            let hop_layers = repo.effective_layers_for_record(&hop_refreshed)
+                .expect("valid 8-hop committed symlink chain must succeed");
+            assert!(hop_layers.iter().any(|l| l.name == "hpriv"), "8-hop symlink layer missing");
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
 }

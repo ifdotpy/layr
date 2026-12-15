@@ -199,124 +199,63 @@ pub fn try_reuse_unchanged_check(
     if decl.inputs.is_empty() { return Ok(None); }
     let glob_set = compile_input_globs(&decl.inputs)?;
 
-    // Walk first-parent chain up to 100 commits (including `commit_oid` itself for identical rerun).
     let mut cur = Some(commit_oid.to_string());
-    let mut seen = std::collections::HashSet::new();
-    let mut steps = 0usize;
-
+    let (mut seen, mut steps) = (std::collections::HashSet::new(), 0usize);
     while let Some(cand_oid) = cur {
-        if !seen.insert(cand_oid.clone()) || steps >= 100 {
-            break;
-        }
+        if !seen.insert(cand_oid.clone()) || steps >= 100 { break; }
         steps += 1;
-
         let atts = list_attachments(repo, Some("commit"), Some(&cand_oid), Some(AttachmentKind::Check))?;
-        let verified_exec: Vec<&layr_collab::AttachmentRecord> = atts
-            .iter()
-            .filter(|att| {
-                att.payload.get("check").and_then(|v| v.as_str()) == Some(check_name)
-                    && att.payload.get("reused_from_commit").is_none()
-                    && verify_attachment(repo, att).unwrap_or(false)
-            })
-            .collect();
-        // Find the LATEST verified actual execution matching this check & fingerprint.
-        let latest_match = verified_exec.iter().enumerate().rev().find(|(_, att)| {
-            att.payload.get("check_fingerprint").and_then(|v| v.as_str())
-                == Some(expected_fp)
-        });
-        let any_failure = |min_ts: Option<(i64, usize)>| -> bool {
+        let verified_exec: Vec<_> = atts.iter().filter(|att| {
+            att.payload.get("check").and_then(|v| v.as_str()) == Some(check_name)
+                && att.payload.get("reused_from_commit").is_none()
+                && verify_attachment(repo, att).unwrap_or(false)
+        }).collect();
+        let latest_match = verified_exec.iter().enumerate().rev()
+            .find(|(_, att)| att.payload.get("check_fingerprint").and_then(|v| v.as_str()) == Some(expected_fp));
+        let any_failure = |min_ts: Option<(i64, usize)>| {
             verified_exec.iter().enumerate().any(|(idx, att)| {
                 att.payload.get("exit_code").and_then(|v| v.as_i64()) != Some(0)
                     && min_ts.is_none_or(|(ts, m_idx)| att.created_at >= ts || idx > m_idx)
             })
         };
-
         if let Some((match_idx, anc_att)) = latest_match {
-            // Fail-closed: never reuse a pass if it failed OR if ANY verified execution for the
-            // same check name (any fingerprint!) failed at/after `anc_att` (incl. same-second ties).
-            if anc_att.payload.get("exit_code").and_then(|v| v.as_i64()) != Some(0)
-                || any_failure(Some((anc_att.created_at, match_idx)))
-            {
+            if anc_att.payload.get("exit_code").and_then(|v| v.as_i64()) != Some(0) || any_failure(Some((anc_att.created_at, match_idx))) {
                 break;
             }
-            let changed_paths = repo
-                .changed_paths_between(&cand_oid, commit_oid)?
+            let changed_paths = repo.changed_paths_between(&cand_oid, commit_oid)?
                 .ok_or_else(|| anyhow!("unable to diff '{cand_oid}'..'{commit_oid}'"))?;
-            let touches_input = changed_paths.iter().any(|p| glob_set.is_match(p));
-            if !touches_input {
-                // If `commit_oid` (or any intermediate commit on the walk to `cand_oid`) merges
-                // additional parent branches, verify NONE of them carry a verified failure for
-                // `check_name` (bounded BFS fail-closed).
+            if !changed_paths.iter().any(|p| glob_set.is_match(p)) {
                 if cand_oid != commit_oid {
                     let mut q = std::collections::VecDeque::from([commit_oid.to_string()]);
-                    let mut bfs_seen = std::collections::HashSet::from([cand_oid.clone()]);
-                    let mut budget = 0usize;
+                    let (mut bfs_seen, mut budget) = (std::collections::HashSet::from([cand_oid.clone()]), 0usize);
                     while let Some(oid) = q.pop_front() {
                         if !bfs_seen.insert(oid.clone()) { continue; }
                         budget += 1;
                         if budget > 100 { return Ok(None); }
-                        if oid != commit_oid {
-                            let b_atts = list_attachments(repo, Some("commit"), Some(&oid), Some(AttachmentKind::Check))?;
-                            let has_fail = b_atts.iter().any(|att| {
-                                att.payload.get("check").and_then(|v| v.as_str()) == Some(check_name)
-                                    && att.payload.get("reused_from_commit").is_none()
-                                    && att.payload.get("exit_code").and_then(|v| v.as_i64()) != Some(0)
-                                    && verify_attachment(repo, att).unwrap_or(false)
-                            });
-                            if has_fail { return Ok(None); }
-                        }
+                        if oid != commit_oid && list_attachments(repo, Some("commit"), Some(&oid), Some(AttachmentKind::Check))?.iter().any(|att| {
+                            att.payload.get("check").and_then(|v| v.as_str()) == Some(check_name)
+                                && att.payload.get("reused_from_commit").is_none()
+                                && att.payload.get("exit_code").and_then(|v| v.as_i64()) != Some(0)
+                                && verify_attachment(repo, att).unwrap_or(false)
+                        }) { return Ok(None); }
                         let Some(c) = repo.get_commit(&oid)? else { return Ok(None); };
-                        for p in c.parents {
-                            if !bfs_seen.contains(&p) { q.push_back(p); }
-                        }
+                        for p in c.parents { if !bfs_seen.contains(&p) { q.push_back(p); } }
                     }
                 }
-                let exact_tree_reuse = changed_paths.is_empty();
-                let new_att = attach_with_blobs(
-                    repo,
-                    "commit",
-                    commit_oid,
-                    AttachmentKind::Check,
-                    serde_json::json!({
-                        "check": check_name,
-                        "exit_code": 0,
-                        "duration_ms": 0,
-                        "command": command,
-                        "os": std::env::consts::OS,
-                        "arch": std::env::consts::ARCH,
-                        "check_fingerprint": expected_fp,
-                        "reused_from_commit": cand_oid,
-                        "reused_attachment_id": anc_att.id,
-                        "exact_tree_reuse": exact_tree_reuse,
-                    }),
-                    Vec::new(),
-                )?;
+                let new_att = attach_with_blobs(repo, "commit", commit_oid, AttachmentKind::Check, serde_json::json!({
+                    "check": check_name, "exit_code": 0, "duration_ms": 0, "command": command,
+                    "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "check_fingerprint": expected_fp,
+                    "reused_from_commit": cand_oid, "reused_attachment_id": anc_att.id, "exact_tree_reuse": changed_paths.is_empty(),
+                }), Vec::new())?;
                 return Ok(Some(RunResult {
-                    run: None,
-                    commit_oid: commit_oid.to_string(),
-                    exit_code: 0,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    duration_ms: 0,
-                    runner_peer: repo.global_cfg.peer.id.clone(),
-                    workspace_path: None,
-                    check_attachment_id: Some(new_att.id),
-                    saved_caches: Vec::new(),
-                    skipped_unchanged: true,
-                    reused_from_commit: Some(cand_oid),
+                    run: None, commit_oid: commit_oid.to_string(), exit_code: 0, stdout: String::new(), stderr: String::new(),
+                    duration_ms: 0, runner_peer: repo.global_cfg.peer.id.clone(), workspace_path: None,
+                    check_attachment_id: Some(new_att.id), saved_caches: Vec::new(), skipped_unchanged: true, reused_from_commit: Some(cand_oid),
                 }));
             }
-            // Nearest passing ancestor had matching inputs modified -> must run fresh.
             break;
-        } else if any_failure(None) {
-            // A verified failure for this check exists on a newer commit (even under a different
-            // fingerprint) — never walk past it to reuse an older pass!
-            break;
-        }
-
-        cur = repo
-            .get_commit(&cand_oid)?
-            .and_then(|c| c.parents.into_iter().next());
+        } else if any_failure(None) { break; }
+        cur = repo.get_commit(&cand_oid)?.and_then(|c| c.parents.into_iter().next());
     }
     Ok(None)
 }
@@ -801,30 +740,14 @@ fn run_local(
             Some(job) => job.store(repo),
             None => Some(repo.pool.put_blob(combined_log(&stdout, &stderr).as_bytes())?),
         };
-        let mut payload = serde_json::json!({
-            "check": check_name,
-            "exit_code": exit_code,
-            "duration_ms": duration_ms,
-            "command": spec.command,
-            "os": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
-        });
-        if host.is_some() { payload["vfs"] = "linux-fuse3".into(); }
-        if let Some(fp) = &fp {
-            payload["check_fingerprint"] = serde_json::Value::String(fp.strict.clone());
-        }
-        if explicit_cmd_override {
-            payload["explicit_override"] = serde_json::Value::Bool(true);
-        }
-        let att = attach_with_blobs(
-            repo,
-            "commit",
-            commit_oid,
-            AttachmentKind::Check,
-            payload,
-            log_blob.into_iter().collect(),
-        )?;
-        check_attachment_id = Some(att.id);
+    let mut payload = serde_json::json!({
+        "check": check_name, "exit_code": exit_code, "duration_ms": duration_ms,
+        "command": spec.command, "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
+    });
+    if host.is_some() { payload["vfs"] = "linux-fuse3".into(); }
+    if let Some(fp) = &fp { payload["check_fingerprint"] = serde_json::Value::String(fp.strict.clone()); }
+    if explicit_cmd_override { payload["explicit_override"] = serde_json::Value::Bool(true); }
+    check_attachment_id = Some(attach_with_blobs(repo, "commit", commit_oid, AttachmentKind::Check, payload, log_blob.into_iter().collect())?.id);
     }
 
     if let Some((job, decl)) = outputs
@@ -838,18 +761,9 @@ fn run_local(
     } else { None };
 
     let mut result = finish(RunResult {
-        run: None,
-        commit_oid: commit_oid.to_string(),
-        exit_code,
-        stdout,
-        stderr,
-        duration_ms,
-        runner_peer: repo.global_cfg.peer.id.clone(),
-        workspace_path,
-        check_attachment_id,
-        saved_caches,
-        skipped_unchanged: false,
-        reused_from_commit: None,
+        run: None, commit_oid: commit_oid.to_string(), exit_code, stdout, stderr, duration_ms,
+        runner_peer: repo.global_cfg.peer.id.clone(), workspace_path, check_attachment_id, saved_caches,
+        skipped_unchanged: false, reused_from_commit: None,
     }, fp)?;
     if cache_failed && let Some(info) = &mut result.run { info.cache_save_skipped = true; }
     Ok(result)
@@ -860,67 +774,29 @@ fn cache_warning(job: Option<&Job>, message: String) {
     if let Some(job) = job { job.cache_warnings.lock().unwrap().push(message); }
 }
 
-fn run_on_remote_peer(
-    repo: &Repo,
-    commit_oid: &str,
-    remote_name: &str,
-    spec: &RunSpec,
-) -> Result<RunResult> {
-    if spec.sandbox.enabled
-        || spec.sandbox.no_private
-        || spec.sandbox.no_network
-        || spec.lease != LeaseMode::default()
-    {
-        bail!(
-            "remote execution (`--on {remote_name}`) does not support --sandbox, --no-net, --no-private, --exclusive, or --slots; run locally or omit unsupported isolation flags"
-        );
+fn run_on_remote_peer(repo: &Repo, commit_oid: &str, remote_name: &str, spec: &RunSpec) -> Result<RunResult> {
+    if spec.sandbox.enabled || spec.sandbox.no_private || spec.sandbox.no_network || spec.lease != LeaseMode::default() {
+        bail!("remote execution (`--on {remote_name}`) does not support --sandbox, --no-net, --no-private, --exclusive, or --slots; run locally or omit unsupported isolation flags");
     }
-    let remote_cfg = repo
-        .global_cfg
-        .remotes
-        .get(remote_name)
+    let remote_cfg = repo.global_cfg.remotes.get(remote_name)
         .ok_or_else(|| anyhow!("remote peer '{remote_name}' not configured in ~/.layr/config.toml"))?;
     let base_url = match RemoteTransport::parse(&remote_cfg.url)? {
         RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => base_url,
         other => bail!("remote '{remote_name}' ({other:?}) does not support `layr run --on`"),
     };
-
-    // Push missing delta objects & commit metadata to the target peer first!
     let _ = sync_push(repo, remote_name, Some(false))?;
-
     let client = PeerClient::new(base_url, repo.global_cfg.peer.clone())?;
-    let req = RemoteRunRequest {
-        project: repo.project.clone(),
-        commit_oid: commit_oid.to_string(),
-        layers: BTreeMap::new(),
-        command: spec.command.clone(),
-        check_name: spec.check_name.clone(),
-        env: spec.env.clone(),
-        save_caches: spec.save_caches,
-        requester_peer_id: Some(repo.global_cfg.peer.id.clone()),
-    };
-    let resp = client.remote_run_blocking(&repo.project, &req)?;
-
-    // Import signed check attachment returned by the runner peer!
+    let resp = client.remote_run_blocking(&repo.project, &RemoteRunRequest {
+        project: repo.project.clone(), commit_oid: commit_oid.to_string(), layers: BTreeMap::new(),
+        command: spec.command.clone(), check_name: spec.check_name.clone(), env: spec.env.clone(),
+        save_caches: spec.save_caches, requester_peer_id: Some(repo.global_cfg.peer.id.clone()),
+    })?;
     let mut check_attachment_id = None;
     if let Some(att) = resp.check_attachment {
         check_attachment_id = Some(att.id.clone());
         repo.db.write(|tx| {
-            tx.execute(
-                "INSERT OR IGNORE INTO attachments(id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    att.id,
-                    att.target_kind,
-                    att.target_id,
-                    att.kind,
-                    att.author_peer,
-                    att.signature,
-                    att.payload_json,
-                    serde_json::to_string(&att.blobs)?,
-                    att.created_at
-                ],
-            )?;
+            tx.execute("INSERT OR IGNORE INTO attachments(id, target_kind, target_id, kind, author_peer, signature, payload_json, blobs_json, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![att.id, att.target_kind, att.target_id, att.kind, att.author_peer, att.signature, att.payload_json, serde_json::to_string(&att.blobs)?, att.created_at])?;
             Ok(())
         })?;
     }

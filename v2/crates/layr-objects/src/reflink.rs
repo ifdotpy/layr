@@ -6,6 +6,24 @@ use rayon::prelude::*;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(target_os = "macos")]
+fn try_clonefile(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let (Ok(csrc), Ok(cdst)) = (
+        CString::new(src.as_os_str().as_bytes()),
+        CString::new(dst.as_os_str().as_bytes()),
+    ) else {
+        return Ok(false);
+    };
+    // SAFETY: null-terminated C paths, flags=0.
+    if unsafe { libc::clonefile(csrc.as_ptr(), cdst.as_ptr(), 0) } == 0 {
+        Ok(true)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Clone a single file using OS copy-on-write reflink when available, falling back to copy.
 /// Preserves permissions and modification time (`mtime`) across all platforms/filesystems.
 pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {
@@ -17,20 +35,9 @@ pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {
     }
 
     #[cfg(target_os = "macos")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        if let (Ok(csrc), Ok(cdst)) = (
-            CString::new(src.as_os_str().as_bytes()),
-            CString::new(dst.as_os_str().as_bytes()),
-        ) {
-            // SAFETY: null-terminated C paths, flags=0.
-            let rc = unsafe { libc::clonefile(csrc.as_ptr(), cdst.as_ptr(), 0) };
-            if rc == 0 {
-                crate::cost::inc(crate::cost::Cost::ReflinkFiles);
-                return Ok(());
-            }
-        }
+    if matches!(try_clonefile(src, dst), Ok(true)) {
+        crate::cost::inc(crate::cost::Cost::ReflinkFiles);
+        return Ok(());
     }
 
     #[cfg(target_os = "linux")]
@@ -97,23 +104,15 @@ fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool) -> Result<(
     }
 
     #[cfg(target_os = "macos")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        if let (Ok(csrc), Ok(cdst)) = (
-            CString::new(src.as_os_str().as_bytes()),
-            CString::new(dst.as_os_str().as_bytes()),
-        ) {
-            // SAFETY: null-terminated C paths; APFS clonefile clones whole directory trees CoW.
-            let rc = unsafe { libc::clonefile(csrc.as_ptr(), cdst.as_ptr(), 0) };
-            if rc == 0 {
-                crate::cost::inc(crate::cost::Cost::ReflinkDirs);
-                return Ok(());
-            }
-            if !replace_existing && std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
-                anyhow::bail!("destination '{}' already exists", dst.display());
-            }
+    match try_clonefile(src, dst) {
+        Ok(true) => {
+            crate::cost::inc(crate::cost::Cost::ReflinkDirs);
+            return Ok(());
         }
+        Err(e) if !replace_existing && e.raw_os_error() == Some(libc::EEXIST) => {
+            anyhow::bail!("destination '{}' already exists", dst.display());
+        }
+        _ => {}
     }
 
     create_tree(dst, || CopyPlan::default().copy(src, dst))

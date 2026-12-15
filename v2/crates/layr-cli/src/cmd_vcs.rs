@@ -460,54 +460,22 @@ pub fn execute_commit_and_sync(
     Ok(commits)
 }
 
-pub fn cmd_commit(
-    ctx: &CliCtx,
-    message: String,
-    layer: Option<String>,
-    amend: bool,
-    allow_mixed: bool,
-    paths: Vec<String>,
-) -> Result<()> {
+pub fn cmd_commit(ctx: &CliCtx, message: String, layer: Option<String>, amend: bool, allow_mixed: bool, paths: Vec<String>) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
     let mut norm_paths = Vec::with_capacity(paths.len());
     for raw in paths {
-        if let Some(p) = resolve_cli_repo_path(ctx, &repo, &line, &raw)? {
-            norm_paths.push(p);
+        if let Some(p) = resolve_cli_repo_path(ctx, &repo, &line, &raw)? { norm_paths.push(p); }
+    }
+    let commits = execute_commit_and_sync(ctx, &repo, &line, CommitOptions {
+        message, layer, allow_mixed, amend, paths: norm_paths, ..Default::default()
+    })?;
+    ctx.emit_or(&commits, || {
+        for c in &commits {
+            let base = c.on_base.as_ref().map(|b| format!(" (on base {})", short_oid(&b.to_hex()))).unwrap_or_default();
+            println!("[{} {}]{base} {}", c.layer, short_oid(&c.oid), c.message.lines().next().unwrap_or(""));
         }
-    }
-    let commits = execute_commit_and_sync(
-        ctx,
-        &repo,
-        &line,
-        CommitOptions {
-            message,
-            layer,
-            allow_mixed,
-            amend,
-            paths: norm_paths,
-            ..Default::default()
-        },
-    )?;
-    if ctx.json {
-        ctx.emit_json(&commits)?;
-        return Ok(());
-    }
-    for c in &commits {
-        let base_note = c
-            .on_base
-            .as_ref()
-            .map(|b| format!(" (on base {})", short_oid(&b.to_hex())))
-            .unwrap_or_default();
-        println!(
-            "[{} {}]{} {}",
-            c.layer,
-            short_oid(&c.oid),
-            base_note,
-            c.message.lines().next().unwrap_or("")
-        );
-    }
-    Ok(())
+    })
 }
 
 #[derive(Clone, Debug, Default)]
@@ -522,165 +490,83 @@ pub struct LogFilter {
 
 impl LogFilter {
     pub fn is_empty(&self) -> bool {
-        self.author.is_none()
-            && self.since.is_none()
-            && self.until.is_none()
-            && self.grep.is_none()
-            && self.pickaxe.as_deref().is_none_or(str::is_empty)
-            && self.paths.is_empty()
+        self.author.is_none() && self.since.is_none() && self.until.is_none() && self.grep.is_none()
+            && self.pickaxe.as_deref().is_none_or(str::is_empty) && self.paths.is_empty()
     }
 }
 
 fn parse_time_filter(raw: &str, end_of_day: bool) -> Result<i64> {
     let s = raw.trim();
-    if let Ok(ts) = s.parse::<i64>() {
-        return Ok(ts);
-    }
+    if let Ok(ts) = s.parse::<i64>() { return Ok(ts); }
     for (suffix, mult) in [("s", 1i64), ("m", 60), ("h", 3600), ("d", 86_400), ("w", 604_800)] {
-        if let Some(num_s) = s.strip_suffix(suffix) {
-            if let Ok(n) = num_s.parse::<i64>() {
-                return Ok(now_unix().saturating_sub(n.saturating_mul(mult)));
-            }
+        if let Some(num_s) = s.strip_suffix(suffix) && let Ok(n) = num_s.parse::<i64>() {
+            return Ok(now_unix().saturating_sub(n.saturating_mul(mult)));
         }
     }
-    if let Ok(ts) = s.parse::<jiff::Timestamp>() {
-        return Ok(ts.as_second());
-    }
+    if let Ok(ts) = s.parse::<jiff::Timestamp>() { return Ok(ts.as_second()); }
     if let Ok(date) = jiff::civil::Date::strptime("%Y-%m-%d", s) {
-        let dt = if end_of_day {
-            date.at(23, 59, 59, 0)
-        } else {
-            date.at(0, 0, 0, 0)
-        };
-        let ts = jiff::tz::Offset::UTC
-            .to_timestamp(dt)
-            .map_err(|_| anyhow!("invalid date '{raw}'"))?;
-        return Ok(ts.as_second());
+        let dt = if end_of_day { date.at(23, 59, 59, 0) } else { date.at(0, 0, 0, 0) };
+        return Ok(jiff::tz::Offset::UTC.to_timestamp(dt).map_err(|_| anyhow!("invalid date '{raw}'"))?.as_second());
     }
     bail!("invalid date/time '{raw}' (expected YYYY-MM-DD, RFC3339, unix seconds, or relative like 24h / 7d)")
 }
 
-pub fn query_log(
-    ctx: &CliCtx,
-    revset: Option<&str>,
-    layer: &str,
-    limit: usize,
-    filter: &LogFilter,
-) -> Result<Vec<layr_core::CommitRecord>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
+pub fn query_log(ctx: &CliCtx, revset: Option<&str>, layer: &str, limit: usize, filter: &LogFilter) -> Result<Vec<layr_core::CommitRecord>> {
+    if limit == 0 { return Ok(Vec::new()); }
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
-    if filter.is_empty() {
-        return repo.log(Some(&line), layer, revset, limit);
-    }
-    let since_ts = match filter.since.as_deref() {
-        Some(s) => Some(parse_time_filter(s, false)?),
-        None => None,
-    };
-    let until_ts = match filter.until.as_deref() {
-        Some(s) => Some(parse_time_filter(s, true)?),
-        None => None,
-    };
-    let author_lc = filter.author.as_deref().map(|s| s.to_lowercase());
-    let grep_lc = filter.grep.as_deref().map(|s| s.to_lowercase());
+    if filter.is_empty() { return repo.log(Some(&line), layer, revset, limit); }
+    let since_ts = filter.since.as_deref().map(|s| parse_time_filter(s, false)).transpose()?;
+    let until_ts = filter.until.as_deref().map(|s| parse_time_filter(s, true)).transpose()?;
+    let author_lc = filter.author.as_deref().map(str::to_lowercase);
+    let grep_lc = filter.grep.as_deref().map(str::to_lowercase);
     let mut norm_paths = Vec::new();
     for raw in &filter.paths {
-        if let Some(p) = resolve_cli_repo_path(ctx, &repo, &line, raw)? {
-            norm_paths.push(p);
-        }
+        if let Some(p) = resolve_cli_repo_path(ctx, &repo, &line, raw)? { norm_paths.push(p); }
     }
     let mut out = Vec::with_capacity(limit.min(64));
     let mut check_commit = |c: layr_core::CommitRecord| -> Result<bool> {
-        if let Some(s) = since_ts {
-            if c.timestamp < s {
-                return Ok(false);
-            }
-        }
-        if let Some(u) = until_ts {
-            if c.timestamp > u {
-                return Ok(false);
-            }
-        }
-        if let Some(ref a) = author_lc {
-            if !c.author.to_lowercase().contains(a) {
-                return Ok(false);
-            }
-        }
-        if let Some(ref g) = grep_lc {
-            if !c.message.to_lowercase().contains(g) {
-                return Ok(false);
-            }
-        }
+        if since_ts.is_some_and(|s| c.timestamp < s) || until_ts.is_some_and(|u| c.timestamp > u)
+            || author_lc.as_ref().is_some_and(|a| !c.author.to_lowercase().contains(a))
+            || grep_lc.as_ref().is_some_and(|g| !c.message.to_lowercase().contains(g))
+        { return Ok(false); }
         if !norm_paths.is_empty() {
             let mut hit = false;
-            for p in &norm_paths {
-                if repo.commit_touches_path_prefix(&c, p)? {
-                    hit = true;
-                    break;
-                }
-            }
-            if !hit {
-                return Ok(false);
-            }
+            for p in &norm_paths { if repo.commit_touches_path_prefix(&c, p)? { hit = true; break; } }
+            if !hit { return Ok(false); }
         }
         if let Some(needle) = filter.pickaxe.as_deref().filter(|s| !s.is_empty())
             && !repo.commit_matches_pickaxe(&c, needle, &norm_paths)?
-        {
-            return Ok(false);
-        }
+        { return Ok(false); }
         out.push(c);
         Ok(out.len() >= limit)
     };
-
     if let Some(expr) = revset {
         let trimmed = expr.trim();
-        let is_compound_revset = trimmed.contains("..")
-            || trimmed.contains('|')
-            || trimmed.contains('&')
-            || trimmed.contains('(')
-            || trimmed.starts_with('~');
-        if !is_compound_revset {
+        let is_compound = trimmed.contains("..") || trimmed.contains('|') || trimmed.contains('&') || trimmed.contains('(') || trimmed.starts_with('~');
+        if !is_compound {
             let start = repo.resolve_exact_rev(Some(&line), layer, trimmed)?;
-            return repo.log_first_parent_filtered(
-                &start, layer, limit, since_ts, until_ts, author_lc.as_deref(), grep_lc.as_deref(), &norm_paths, filter.pickaxe.as_deref(),
-            );
+            return repo.log_first_parent_filtered(&start, layer, limit, since_ts, until_ts, author_lc.as_deref(), grep_lc.as_deref(), &norm_paths, filter.pickaxe.as_deref());
         }
         for oid in repo.eval_revset(Some(&line), layer, expr)? {
             if let Some(c) = repo.get_commit(&oid)? && check_commit(c)? { break; }
         }
     } else if let Some(start) = repo.resolve_single_rev(Some(&line), layer, "@")? {
-        // Fast single-connection first-parent walk with tree-path OID caching.
-        return repo.log_first_parent_filtered(
-            &start, layer, limit, since_ts, until_ts, author_lc.as_deref(), grep_lc.as_deref(), &norm_paths, filter.pickaxe.as_deref(),
-        );
+        return repo.log_first_parent_filtered(&start, layer, limit, since_ts, until_ts, author_lc.as_deref(), grep_lc.as_deref(), &norm_paths, filter.pickaxe.as_deref());
     }
     Ok(out)
 }
 
-pub fn cmd_log(
-    ctx: &CliCtx,
-    revset: Option<String>,
-    layer: String,
-    limit: usize,
-    filter: LogFilter,
-) -> Result<()> {
+pub fn cmd_log(ctx: &CliCtx, revset: Option<String>, layer: String, limit: usize, filter: LogFilter) -> Result<()> {
     let commits = query_log(ctx, revset.as_deref(), &layer, limit, &filter)?;
-    if ctx.json {
-        ctx.emit_json(&commits)?;
-        return Ok(());
-    }
-    if commits.is_empty() {
-        println!("(no commits in layer '{layer}')");
-        return Ok(());
-    }
-    for c in &commits {
-        let conf = if c.has_conflicts { " [CONFLICT]" } else { "" };
-        let date = jiff::Timestamp::from_second(c.timestamp).map(|t| t.strftime("%Y-%m-%d").to_string()).unwrap_or_default();
-        println!("{}  {} [{}] ({}) {}{}", short_oid(&c.oid), date, c.layer, c.author, c.message.lines().next().unwrap_or(""), conf);
-    }
-    Ok(())
+    ctx.emit_or(&commits, || {
+        if commits.is_empty() { println!("(no commits in layer '{layer}')"); return; }
+        for c in &commits {
+            let conf = if c.has_conflicts { " [CONFLICT]" } else { "" };
+            let date = jiff::Timestamp::from_second(c.timestamp).map(|t| t.strftime("%Y-%m-%d").to_string()).unwrap_or_default();
+            println!("{}  {} [{}] ({}) {}{}", short_oid(&c.oid), date, c.layer, c.author, c.message.lines().next().unwrap_or(""), conf);
+        }
+    })
 }
 
 pub fn query_show_file(
@@ -909,136 +795,53 @@ pub fn query_why(
     Ok(rep)
 }
 
-pub fn cmd_why(
-    ctx: &CliCtx,
-    path: String,
-    rev: String,
-    lines: Option<String>,
-    layer: Option<String>,
-) -> Result<()> {
-    let range = match lines {
-        Some(ref s) => Some(parse_line_range(s)?),
-        None => None,
-    };
+fn excerpt_line(s: &str, max_chars: usize) -> String {
+    let line = s.lines().next().unwrap_or("").trim();
+    if line.chars().count() <= max_chars { line.to_string() }
+    else { format!("{}…", line.chars().take(max_chars).collect::<String>()) }
+}
+
+pub fn cmd_why(ctx: &CliCtx, path: String, rev: String, lines: Option<String>, layer: Option<String>) -> Result<()> {
+    let range = lines.as_deref().map(parse_line_range).transpose()?;
     let rep = query_why(ctx, &rev, &path, layer.as_deref(), range)?;
-    if ctx.json {
-        return ctx.emit_json(&rep);
-    }
-    let range_hdr = rep
-        .range
-        .map(|r| format!(" L{}-{}", r.start_line, r.end_line))
-        .unwrap_or_default();
-    println!("{} @ {} [{}]{} (first parent)", rep.path, short_oid(&rep.oid), rep.layer, range_hdr);
-    if rep.origins.is_empty() {
-        println!("  (empty file — no lines attributed)");
-    }
+    if ctx.json { return ctx.emit_json(&rep); }
+    let range_hdr = rep.range.map(|r| format!(" L{}-{}", r.start_line, r.end_line)).unwrap_or_default();
+    println!("{} @ {} [{}]{range_hdr} (first parent)", rep.path, short_oid(&rep.oid), rep.layer);
+    if rep.origins.is_empty() { println!("  (empty file — no lines attributed)"); }
     for origin in &rep.origins {
-        let spans_str: Vec<String> = origin
-            .spans
-            .iter()
-            .map(|s| {
-                if s.start_line == s.end_line {
-                    format!("L{}", s.start_line)
-                } else {
-                    format!("L{}-{}", s.start_line, s.end_line)
-                }
-            })
-            .collect();
-        if origin.unresolved {
-            println!("  {}  unknown (blame incomplete: {})", spans_str.join(","), origin.subject);
-            continue;
-        }
-        println!(
-            "  {}  {}{} ({}) — {}",
-            spans_str.join(","),
-            short_oid(&origin.oid),
-            if origin.merge { " [merge]" } else { "" },
-            origin.author,
-            origin.subject
-        );
+        let spans = origin.spans.iter()
+            .map(|s| if s.start_line == s.end_line { format!("L{}", s.start_line) } else { format!("L{}-{}", s.start_line, s.end_line) })
+            .collect::<Vec<_>>().join(",");
+        if origin.unresolved { println!("  {spans}  unknown (blame incomplete: {})", origin.subject); continue; }
+        println!("  {spans}  {}{} ({}) — {}", short_oid(&origin.oid), if origin.merge { " [merge]" } else { "" }, origin.author, origin.subject);
         for ch in &origin.changes {
             let basis = serde_json::to_string(&ch.basis).unwrap_or_default();
-            let src_note = match ch.source_head_oid.as_deref() {
-                Some(src) if src != ch.head_oid => format!(" from {}", short_oid(src)),
-                _ => String::new(),
-            };
-            println!(
-                "      change {} [{} via {}{}]: {}",
-                ch.id,
-                ch.status,
-                basis.trim_matches('"'),
-                src_note,
-                ch.title
-            );
+            let src = ch.source_head_oid.as_deref().filter(|&s| s != ch.head_oid).map(|s| format!(" from {}", short_oid(s))).unwrap_or_default();
+            println!("      change {} [{} via {}{src}]: {}", ch.id, ch.status, basis.trim_matches('"'), ch.title);
         }
-        if origin.source_head_unrecorded {
-            println!("      note: original pre-landing source head is unrecorded");
-        }
-        let excerpt_line = |s: &str, max_chars: usize| -> String {
-            let line = s.lines().next().unwrap_or("").trim();
-            let count = line.chars().count();
-            if count <= max_chars {
-                line.to_string()
-            } else {
-                let head: String = line.chars().take(max_chars).collect();
-                format!("{head}…")
-            }
-        };
+        if origin.source_head_unrecorded { println!("      note: original pre-landing source head is unrecorded"); }
         for rv in &origin.reviews {
-            let excerpt = excerpt_line(&rv.body, 280);
-            if excerpt.is_empty() {
-                println!("      review [{}] by {}", rv.verdict, rv.author_peer);
-            } else {
-                println!("      review [{}] by {}: {}", rv.verdict, rv.author_peer, excerpt);
-            }
+            let ex = excerpt_line(&rv.body, 280);
+            if ex.is_empty() { println!("      review [{}] by {}", rv.verdict, rv.author_peer); }
+            else { println!("      review [{}] by {}: {ex}", rv.verdict, rv.author_peer); }
         }
         for ck in &origin.checks {
-            let status = match ck.exit_code {
-                Some(0) => "pass".to_string(),
-                Some(code) => format!("fail({code})"),
-                None => "unknown".to_string(),
-            };
+            let status = match ck.exit_code { Some(0) => "pass".into(), Some(c) => format!("fail({c})"), None => "unknown".into() };
             let basis = serde_json::to_string(&ck.basis).unwrap_or_default();
-            println!(
-                "      check {} = {} on {} [{}]",
-                ck.name,
-                status,
-                short_oid(&ck.tested_oid),
-                basis.trim_matches('"')
-            );
+            println!("      check {} = {status} on {} [{}]", ck.name, short_oid(&ck.tested_oid), basis.trim_matches('"'));
         }
-        for note in &origin.notes {
-            let excerpt = excerpt_line(&note.body, 280);
-            println!("      note [{}] by {}: {}", note.tag, note.author_peer, excerpt);
-        }
+        for note in &origin.notes { println!("      note [{}] by {}: {}", note.tag, note.author_peer, excerpt_line(&note.body, 280)); }
     }
     if !rep.path_notes.is_empty() {
         println!("\nNotes on '{}':", rep.path);
-        for note in &rep.path_notes {
-            let line = note.body.lines().next().unwrap_or("").trim();
-            let excerpt = if line.chars().count() <= 280 {
-                line.to_string()
-            } else {
-                let head: String = line.chars().take(280).collect();
-                format!("{head}…")
-            };
-            println!("  [{}] by {}: {}", note.tag, note.author_peer, excerpt);
-        }
+        for note in &rep.path_notes { println!("  [{}] by {}: {}", note.tag, note.author_peer, excerpt_line(&note.body, 280)); }
     }
     if !rep.siblings.is_empty() {
-        let parts: Vec<String> = rep
-            .siblings
-            .iter()
-            .map(|m| {
-                let src = serde_json::to_string(&m.source).unwrap_or_default();
-                format!("{} ({})", m.line, src.trim_matches('"'))
-            })
-            .collect();
+        let parts: Vec<String> = rep.siblings.iter()
+            .map(|m| format!("{} ({})", m.line, serde_json::to_string(&m.source).unwrap_or_default().trim_matches('"'))).collect();
         println!("\nActive siblings on '{}': {}", rep.path, parts.join(", "));
     }
-    if let Some(ref reason) = rep.truncated_reason {
-        eprintln!("layr: why history incomplete: {reason}");
-    }
+    if let Some(ref reason) = rep.truncated_reason { eprintln!("layr: why history incomplete: {reason}"); }
     Ok(())
 }
 

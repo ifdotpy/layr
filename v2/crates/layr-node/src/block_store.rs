@@ -20,7 +20,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
@@ -58,38 +58,31 @@ pub enum RemoteChunkFetcher {
     },
 }
 
+pub(crate) fn peer_client_from_url(home: &Path, peer_url: &str) -> Result<Option<Arc<PeerClient>>> {
+    let cfg = GlobalConfig::load_or_init(home)?;
+    let (RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url }) =
+        RemoteTransport::parse(peer_url)?
+    else {
+        return Ok(None);
+    };
+    let tok = cfg
+        .remotes
+        .values()
+        .find(|r| r.url == peer_url)
+        .and_then(|r| r.auth_token.clone())
+        .or_else(|| std::env::var("LAYR_AUTH_TOKEN").ok().filter(|s| !s.is_empty()));
+    Ok(Some(Arc::new(PeerClient::new(base_url, cfg.peer)?.with_bearer_token(tok))))
+}
+
 impl RemoteChunkFetcher {
-    pub fn from_urls(
-        home: &Path,
-        peer_url: Option<&str>,
-        s3_url: Option<&str>,
-    ) -> Result<Self> {
-        let cfg = GlobalConfig::load_or_init(home)?;
-        let peer = if let Some(u) = peer_url {
-            let t = RemoteTransport::parse(u)?;
-            let tok = cfg
-                .remotes
-                .values()
-                .find(|r| r.url == u)
-                .and_then(|r| r.auth_token.clone())
-                .or_else(|| std::env::var("LAYR_AUTH_TOKEN").ok().filter(|s| !s.is_empty()));
-            match t {
-                RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
-                    Some(Arc::new(PeerClient::new(base_url, cfg.peer)?.with_bearer_token(tok)))
-                }
+    pub fn from_urls(home: &Path, peer_url: Option<&str>, s3_url: Option<&str>) -> Result<Self> {
+        let peer = peer_url.map(|u| peer_client_from_url(home, u)).transpose()?.flatten();
+        let s3 = match s3_url {
+            Some(u) => match RemoteTransport::parse(u)? {
+                t @ RemoteTransport::S3 { .. } => Some(Arc::new(S3Store::from_transport(&t, None)?)),
                 _ => None,
-            }
-        } else {
-            None
-        };
-        let s3 = if let Some(u) = s3_url {
-            let t = RemoteTransport::parse(u)?;
-            match t {
-                RemoteTransport::S3 { .. } => Some(Arc::new(S3Store::from_transport(&t, None)?)),
-                _ => None,
-            }
-        } else {
-            None
+            },
+            None => None,
         };
         Ok(match (peer, s3) {
             (Some(p), Some(s)) => Self::PeerWithS3 { peer: p, s3: s },
@@ -110,38 +103,20 @@ impl RemoteChunkFetcher {
         &self,
         ids: &[ObjectId],
     ) -> Result<HashMap<ObjectId, (Vec<u8>, FetchTier)>> {
-        if ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let hexes: Vec<String> = ids.iter().map(|id| id.to_hex()).collect();
+        if ids.is_empty() { return Ok(HashMap::new()); }
+        let hexes: Vec<String> = ids.iter().map(ObjectId::to_hex).collect();
+        let tag = |m: HashMap<ObjectId, Vec<u8>>, t: FetchTier| -> HashMap<_, _> {
+            m.into_iter().map(|(id, f)| (id, (f, t))).collect()
+        };
         match self {
             Self::None => Ok(HashMap::new()),
-            Self::Peer(peer) => Ok(fetch_peer_frames_async(peer, &hexes)
-                .await?
-                .into_iter()
-                .map(|(id, frame)| (id, (frame, FetchTier::Peer)))
-                .collect()),
-            Self::S3(s3) => Ok(fetch_s3_frames_async(s3, ids)
-                .await?
-                .into_iter()
-                .map(|(id, frame)| (id, (frame, FetchTier::S3)))
-                .collect()),
+            Self::Peer(peer) => Ok(tag(fetch_peer_frames_async(peer, &hexes).await?, FetchTier::Peer)),
+            Self::S3(s3) => Ok(tag(fetch_s3_frames_async(s3, ids).await?, FetchTier::S3)),
             Self::PeerWithS3 { peer, s3 } => {
-                let mut got: HashMap<ObjectId, (Vec<u8>, FetchTier)> =
-                    fetch_peer_frames_async(peer, &hexes)
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|(id, frame)| (id, (frame, FetchTier::Peer)))
-                        .collect();
-                let missing: Vec<ObjectId> =
-                    ids.iter().copied().filter(|id| !got.contains_key(id)).collect();
-                if !missing.is_empty() {
-                    if let Ok(extra) = fetch_s3_frames_async(s3, &missing).await {
-                        for (id, frame) in extra {
-                            got.insert(id, (frame, FetchTier::S3));
-                        }
-                    }
+                let mut got = tag(fetch_peer_frames_async(peer, &hexes).await.unwrap_or_default(), FetchTier::Peer);
+                let missing: Vec<ObjectId> = ids.iter().copied().filter(|id| !got.contains_key(id)).collect();
+                if !missing.is_empty() && let Ok(extra) = fetch_s3_frames_async(s3, &missing).await {
+                    got.extend(extra.into_iter().map(|(id, f)| (id, (f, FetchTier::S3))));
                 }
                 Ok(got)
             }
@@ -149,33 +124,20 @@ impl RemoteChunkFetcher {
     }
 
     pub async fn fetch_batch_async(&self, ids: &[ObjectId]) -> Result<HashMap<ObjectId, Vec<u8>>> {
-        Ok(self
-            .fetch_batch_with_tier_async(ids)
-            .await?
-            .into_iter()
-            .map(|(id, (frame, _))| (id, frame))
-            .collect())
+        Ok(self.fetch_batch_with_tier_async(ids).await?.into_iter().map(|(id, (f, _))| (id, f)).collect())
     }
 
     pub fn fetch_batch_with_tier(
-        &self,
-        rt: &tokio::runtime::Handle,
-        ids: &[ObjectId],
+        &self, rt: &tokio::runtime::Handle, ids: &[ObjectId],
     ) -> Result<HashMap<ObjectId, (Vec<u8>, FetchTier)>> {
-        if ids.is_empty() {
-            return Ok(HashMap::new());
-        }
+        if ids.is_empty() { return Ok(HashMap::new()); }
         rt.block_on(self.fetch_batch_with_tier_async(ids))
     }
 
     pub fn fetch_batch(
-        &self,
-        rt: &tokio::runtime::Handle,
-        ids: &[ObjectId],
+        &self, rt: &tokio::runtime::Handle, ids: &[ObjectId],
     ) -> Result<HashMap<ObjectId, Vec<u8>>> {
-        if ids.is_empty() {
-            return Ok(HashMap::new());
-        }
+        if ids.is_empty() { return Ok(HashMap::new()); }
         rt.block_on(self.fetch_batch_async(ids))
     }
 }
@@ -184,14 +146,11 @@ async fn fetch_peer_frames_async(
     peer: &Arc<PeerClient>,
     hexes: &[String],
 ) -> Result<HashMap<ObjectId, Vec<u8>>> {
-    let res = peer.batch_get(hexes, &[]).await?;
     let mut out = HashMap::new();
-    if let Some(batch) = res {
+    if let Some(batch) = peer.batch_get(hexes, &[]).await? {
         for (kind, id_hex, frame) in batch {
-            if kind == layr_net::protocol::BATCH_KIND_BLOB {
-                if let Ok(oid) = ObjectId::from_hex(&id_hex) {
-                    out.insert(oid, frame);
-                }
+            if kind == layr_net::protocol::BATCH_KIND_BLOB && let Ok(oid) = ObjectId::from_hex(&id_hex) {
+                out.insert(oid, frame);
             }
         }
     }
@@ -504,16 +463,12 @@ pub fn resolve_hotset_paths_to_chunks(
     };
     'outer: for p in paths {
         if let Some(&(first, last)) = exact.get(p.as_str()) {
-            if push_range(first, last) {
-                break 'outer;
-            }
-        } else if let Some(stem) = canonical_artifact_stem(p) {
-            if let Some(cands) = by_stem.get(&stem) {
-                for &(first, last) in cands {
-                    if push_range(first, last) {
-                        break 'outer;
-                    }
-                }
+            if push_range(first, last) { break 'outer; }
+        } else if let Some(stem) = canonical_artifact_stem(p)
+            && let Some(cands) = by_stem.get(&stem)
+        {
+            for &(first, last) in cands {
+                if push_range(first, last) { break 'outer; }
             }
         }
     }
@@ -670,21 +625,10 @@ impl HotsetRecorder {
         }
     }
 
-    pub fn path(&self) -> PathBuf {
-        hotset_file_path(&self.data_root, &self.tree_id_hex)
-    }
-
-    pub fn window(&self) -> Duration {
-        self.window
-    }
-
-    pub fn is_recording(&self) -> bool {
-        self.recording_active.load(Ordering::Relaxed)
-    }
-
-    pub fn recorded_indices(&self) -> Vec<u32> {
-        self.state.lock().unwrap().order.clone()
-    }
+    pub fn path(&self) -> PathBuf { hotset_file_path(&self.data_root, &self.tree_id_hex) }
+    pub fn window(&self) -> Duration { self.window }
+    pub fn is_recording(&self) -> bool { self.recording_active.load(Ordering::Relaxed) }
+    pub fn recorded_indices(&self) -> Vec<u32> { self.state.lock().unwrap().order.clone() }
 
     fn spawn_peer_upload(&self, snapshot: Vec<u32>) {
         let Some(ref sync) = self.peer_sync else {
@@ -1050,49 +994,30 @@ impl ChunkedBlockDevice {
             }
         }
         drop(lru_g);
-        if let Ok(ranges) = erofs_file_chunk_ranges(&meta_bytes, self.manifest.chunk_size) {
-            if !ranges.is_empty() {
-                *sync.file_chunks.lock().unwrap() = Some(Arc::new(ranges));
-            }
+        if let Ok(ranges) = erofs_file_chunk_ranges(&meta_bytes, self.manifest.chunk_size) && !ranges.is_empty() {
+            *sync.file_chunks.lock().unwrap() = Some(Arc::new(ranges));
         }
     }
 
     /// Record a chunk index access in the attached hot-set recorder (if within the learning window).
     pub fn record_chunk_access(&self, chunk_idx: usize) {
-        if let Some(ref rec) = self.hotset {
-            if rec.record(chunk_idx) {
-                let weak: Weak<HotsetRecorder> = Arc::downgrade(rec);
-                let win = rec.window();
-                self.rt.spawn(async move {
-                    tokio::time::sleep(win).await;
-                    if let Some(r) = weak.upgrade() {
-                        let _ = tokio::task::spawn_blocking(move || r.flush()).await;
-                    }
-                });
-            }
+        if let Some(ref rec) = self.hotset && rec.record(chunk_idx) {
+            let (weak, win) = (Arc::downgrade(rec), rec.window());
+            self.rt.spawn(async move {
+                tokio::time::sleep(win).await;
+                if let Some(r) = weak.upgrade() {
+                    let _ = tokio::task::spawn_blocking(move || r.flush()).await;
+                }
+            });
         }
     }
 
     /// Persist the currently learned hot-set chunk indices atomically and close the recording window.
-    pub fn flush_hotset(&self) -> Result<usize> {
-        match &self.hotset {
-            Some(rec) => rec.flush(),
-            None => Ok(0),
-        }
-    }
-
+    pub fn flush_hotset(&self) -> Result<usize> { self.hotset.as_ref().map_or(Ok(0), |r| r.flush()) }
     /// Atomically persist the currently learned hot-set snapshot without closing the window.
-    pub fn persist_hotset_snapshot(&self) -> Result<usize> {
-        match &self.hotset {
-            Some(rec) => rec.persist_snapshot(),
-            None => Ok(0),
-        }
-    }
-
+    pub fn persist_hotset_snapshot(&self) -> Result<usize> { self.hotset.as_ref().map_or(Ok(0), |r| r.persist_snapshot()) }
     /// Return the path of the attached hot-set file, if hot-set learning is enabled.
-    pub fn hotset_path(&self) -> Option<PathBuf> {
-        self.hotset.as_ref().map(|r| r.path())
-    }
+    pub fn hotset_path(&self) -> Option<PathBuf> { self.hotset.as_ref().map(|r| r.path()) }
 
     /// Load previously learned hot-set chunk indices for this tree (filtered to valid bounds).
     pub fn load_learned_hotset(&self) -> Result<Vec<usize>> {
@@ -1134,140 +1059,86 @@ impl ChunkedBlockDevice {
         let mut seen = HashSet::new();
         let mut learned_indices: Vec<usize> = Vec::new();
 
-        if let Some(ref rec) = self.hotset {
-            if let Ok(saved) = load_hotset_indices(&rec.path()) {
-                let lru_g = self.lru.lock().unwrap();
-                for raw_idx in saved {
-                    let idx = raw_idx as usize;
-                    if idx < self.chunks.len() && seen.insert(idx) {
-                        let oid = self.chunks[idx];
-                        if lru_g.get(&oid).is_none() {
-                            learned_indices.push(idx);
-                        }
-                    }
+        if let Some(ref rec) = self.hotset && let Ok(saved) = load_hotset_indices(&rec.path()) {
+            let lru_g = self.lru.lock().unwrap();
+            for raw_idx in saved {
+                let idx = raw_idx as usize;
+                if idx < self.chunks.len() && seen.insert(idx) && lru_g.get(&self.chunks[idx]).is_none() {
+                    learned_indices.push(idx);
                 }
             }
         }
 
         if !learned_indices.is_empty() {
-            self.stats
-                .hotset_prefetched_chunks
-                .fetch_add(learned_indices.len() as u64, Ordering::Relaxed);
+            self.stats.hotset_prefetched_chunks.fetch_add(learned_indices.len() as u64, Ordering::Relaxed);
         }
-
-        let mut ordered_ids: Vec<ObjectId> = Vec::with_capacity(learned_indices.len());
-        for &idx in &learned_indices {
-            ordered_ids.push(self.chunks[idx]);
-        }
+        let ordered_ids: Vec<ObjectId> = learned_indices.iter().map(|&idx| self.chunks[idx]).collect();
 
         // Complement / fall back to existing static Tier-0 + Tier-1 hot-data heuristics.
         let start = self.manifest.metadata_chunks.min(self.chunks.len());
         let end = self.manifest.hot_data_chunks.min(self.chunks.len());
-        let mut heuristic_ids: Vec<ObjectId> = Vec::new();
-        if end > start {
-            for idx in start..end {
-                if seen.insert(idx) {
-                    heuristic_ids.push(self.chunks[idx]);
-                }
-            }
-        }
+        let heuristic_ids: Vec<ObjectId> = (start..end).filter(|&i| seen.insert(i)).map(|i| self.chunks[i]).collect();
 
-        let remote_hotset_fetch = if learned_indices.is_empty() {
+        let remote_hotset_fetch = learned_indices.is_empty().then(|| {
             self.hotset.as_ref().and_then(|rec| {
-                rec.peer_sync.as_ref().map(|sync| {
-                    (
-                        sync.peer.clone(),
-                        sync.project.clone(),
-                        hotset_action_key(&rec.tree_id_hex),
-                        sync.cache_name.clone(),
-                        sync.file_chunks.lock().unwrap().clone(),
-                        rec.path(),
-                        self.chunks.clone(),
-                    )
-                })
+                rec.peer_sync.as_ref().map(|sync| (
+                    sync.peer.clone(), sync.project.clone(), hotset_action_key(&rec.tree_id_hex),
+                    sync.cache_name.clone(), sync.file_chunks.lock().unwrap().clone(),
+                    rec.path(), self.chunks.clone(),
+                ))
             })
-        } else {
-            None
-        };
+        }).flatten();
 
         if ordered_ids.is_empty() && heuristic_ids.is_empty() && remote_hotset_fetch.is_none() {
             return learned_indices;
         }
 
-        let learned_count = learned_indices.len();
-        let pool = self.pool.clone();
-        let fetcher = self.fetcher.clone();
-        let lru = self.lru.clone();
-        let inflight = self.inflight.clone();
-        let stats = self.stats.clone();
-        let nvme_tx = self.nvme_tx.clone();
+        let (learned_count, pool, fetcher, lru, inflight, stats, nvme_tx) = (
+            learned_indices.len(), self.pool.clone(), self.fetcher.clone(),
+            self.lru.clone(), self.inflight.clone(), self.stats.clone(), self.nvme_tx.clone(),
+        );
         self.rt.spawn(async move {
             let mut effective_learned = learned_count;
             let mut all_ids = ordered_ids;
-            if let Some((peer, project, key, cache_name, file_chunks, local_path, all_chunks)) =
-                remote_hotset_fetch
-            {
+            if let Some((peer, project, key, cache_name, file_chunks, local_path, all_chunks)) = remote_hotset_fetch {
                 let fetched = tokio::task::spawn_blocking(move || {
-                    if let Ok(Some((_oid, bytes))) = peer.get_action_blocking(&project, &key) {
-                        if let Ok(indices) = decode_hotset_indices(&bytes) {
+                    if let Ok(Some((_, bytes))) = peer.get_action_blocking(&project, &key)
+                        && let Ok(indices) = decode_hotset_indices(&bytes)
+                    {
+                        let _ = save_hotset_indices(&local_path, &indices);
+                        return Some(indices);
+                    }
+                    // Cross-tree LHS2 fallback: resolve previously learned hot file paths against
+                    // the newly mounted EROFS tree so the first PR after a `main` push still hits!
+                    if let (Some(cname), Some(ranges)) = (cache_name, file_chunks)
+                        && let Ok(Some((_, bytes))) = peer.get_action_blocking(&project, &hotset_paths_action_key(&cname))
+                        && let Ok(paths) = decode_hotset_paths(&bytes)
+                    {
+                        let indices = resolve_hotset_paths_to_chunks(&paths, &ranges);
+                        if !indices.is_empty() {
                             let _ = save_hotset_indices(&local_path, &indices);
                             return Some(indices);
                         }
                     }
-                    // Cross-tree LHS2 fallback: resolve previously learned hot file paths against
-                    // the newly mounted EROFS tree so the first PR after a `main` push still hits!
-                    if let (Some(cname), Some(ranges)) = (cache_name, file_chunks) {
-                        let pkey = hotset_paths_action_key(&cname);
-                        if let Ok(Some((_oid, bytes))) = peer.get_action_blocking(&project, &pkey) {
-                            if let Ok(paths) = decode_hotset_paths(&bytes) {
-                                let indices = resolve_hotset_paths_to_chunks(&paths, &ranges);
-                                if !indices.is_empty() {
-                                    let _ = save_hotset_indices(&local_path, &indices);
-                                    return Some(indices);
-                                }
-                            }
-                        }
-                    }
                     None
-                })
-                .await
-                .ok()
-                .flatten();
+                }).await.ok().flatten();
                 if let Some(remote_indices) = fetched {
-                    let mut remote_oids = Vec::new();
                     let mut remote_seen = HashSet::new();
-                    let lru_g = lru.lock().unwrap();
-                    for raw_idx in remote_indices {
-                        let idx = raw_idx as usize;
-                        if idx < all_chunks.len() && remote_seen.insert(idx) {
-                            let oid = all_chunks[idx];
-                            if lru_g.get(&oid).is_none() {
-                                remote_oids.push(oid);
-                            }
-                        }
-                    }
-                    drop(lru_g);
+                    let remote_oids: Vec<ObjectId> = {
+                        let lru_g = lru.lock().unwrap();
+                        remote_indices.into_iter().map(|i| i as usize)
+                            .filter(|&i| i < all_chunks.len() && remote_seen.insert(i))
+                            .map(|i| all_chunks[i]).filter(|o| lru_g.get(o).is_none()).collect()
+                    };
                     if !remote_oids.is_empty() {
-                        stats
-                            .hotset_prefetched_chunks
-                            .fetch_add(remote_oids.len() as u64, Ordering::Relaxed);
+                        stats.hotset_prefetched_chunks.fetch_add(remote_oids.len() as u64, Ordering::Relaxed);
                         effective_learned = remote_oids.len();
                         let remote_set: HashSet<ObjectId> = remote_oids.iter().copied().collect();
                         all_ids = remote_oids;
-                        for oid in heuristic_ids {
-                            if !remote_set.contains(&oid) {
-                                all_ids.push(oid);
-                            }
-                        }
-                    } else {
-                        all_ids.extend(heuristic_ids);
-                    }
-                } else {
-                    all_ids.extend(heuristic_ids);
-                }
-            } else {
-                all_ids.extend(heuristic_ids);
-            }
+                        all_ids.extend(heuristic_ids.into_iter().filter(|oid| !remote_set.contains(oid)));
+                    } else { all_ids.extend(heuristic_ids); }
+                } else { all_ids.extend(heuristic_ids); }
+            } else { all_ids.extend(heuristic_ids); }
 
             if all_ids.is_empty() {
                 return;
@@ -1322,15 +1193,16 @@ impl ChunkedBlockDevice {
                 let Ok(permit) = sem.clone().acquire_owned().await else {
                     break;
                 };
-                let f = fetcher.clone();
-                let l = lru.clone();
-                let inf = inflight.clone();
-                let st = stats.clone();
-                let nv = nvme_tx.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    execute_remote_batch(to_fetch, f, l, inf, st, nv).await;
-                });
+                spawn_remote_batch(
+                    &tokio::runtime::Handle::current(),
+                    permit,
+                    to_fetch,
+                    &fetcher,
+                    &lru,
+                    &inflight,
+                    &stats,
+                    &nvme_tx,
+                );
             }
         });
 
@@ -1515,16 +1387,32 @@ async fn run_coalescing_fetcher(
         let Ok(permit) = sem.clone().acquire_owned().await else {
             break;
         };
-        let f = fetcher.clone();
-        let l = lru.clone();
-        let inf = inflight.clone();
-        let st = stats.clone();
-        let nv = nvme_tx.clone();
-        rt.spawn(async move {
-            let _permit = permit;
-            execute_remote_batch(batch_ids, f, l, inf, st, nv).await;
-        });
+        spawn_remote_batch(&rt, permit, batch_ids, &fetcher, &lru, &inflight, &stats, &nvme_tx);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_remote_batch(
+    rt: &tokio::runtime::Handle,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    batch_ids: Vec<ObjectId>,
+    fetcher: &RemoteChunkFetcher,
+    lru: &Arc<Mutex<ChunkLru>>,
+    inflight: &InflightMap,
+    stats: &Arc<ChunkStats>,
+    nvme_tx: &mpsc::Sender<(ObjectId, Vec<u8>)>,
+) {
+    let (f, l, inf, st, nv) = (
+        fetcher.clone(),
+        lru.clone(),
+        inflight.clone(),
+        stats.clone(),
+        nvme_tx.clone(),
+    );
+    rt.spawn(async move {
+        let _permit = permit;
+        execute_remote_batch(batch_ids, f, l, inf, st, nv).await;
+    });
 }
 
 async fn execute_remote_batch(

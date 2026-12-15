@@ -249,4 +249,57 @@ mod tests {
         assert_eq!(pool.get_blob(&manifest_id).unwrap().len(), big.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn decode_loose_git_rejects_noncanonical_len_and_trailing_junk() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let z = |raw: &[u8]| {
+            let mut e = ZlibEncoder::new(Vec::new(), Compression::fast());
+            e.write_all(raw).unwrap();
+            e.finish().unwrap()
+        };
+        assert!(decode_loose_git(&z(b"blob 1\0x")).is_ok());
+        assert!(decode_loose_git(&z(b"blob 0\0")).is_ok());
+        assert!(decode_loose_git(&z(b"blob 01\0x")).is_err(), "leading zero must fail");
+        assert!(decode_loose_git(&z(b"blob +1\0x")).is_err(), "plus sign must fail");
+        let mut with_junk = z(b"blob 1\0x");
+        with_junk.extend_from_slice(b"trailing");
+        assert!(decode_loose_git(&with_junk).is_err(), "trailing zlib junk must fail");
+
+        let dup_tree = b"tree 1111111111111111111111111111111111111111\n\
+                         tree 2222222222222222222222222222222222222222\n\
+                         author A <a@b> 1 +0000\n\nmsg\n";
+        assert_eq!(decode_git_commit(dup_tree).unwrap().tree, GitOid([0x11; 20]));
+
+        let err = GitOid::from_hex("abcd").unwrap_err().to_string();
+        assert!(err.contains("40") && err.contains("4"), "expected length diagnostics, got: {err}");
+    }
+
+    #[test]
+    fn gc_sweep_expands_nested_manifests_and_skips_symlink_buckets() {
+        let dir = tmp_dir("nested-manifest-sym");
+        let pool = ObjectPool::open(&dir).unwrap();
+        let leaf = pool.put_blob(b"leaf-payload").unwrap();
+        let m1 = pool.put_chunked_manifest(12, vec![leaf]).unwrap();
+        let m2 = pool.put_chunked_manifest(12, vec![m1]).unwrap();
+        let live: HashSet<ObjectId> = [m2].into_iter().collect();
+        let _ = pool.sweep_unreferenced(&live, &HashSet::new(), Duration::ZERO).unwrap();
+        assert!(pool.has_blob(&leaf), "transitive manifest chunk must survive GC");
+        assert_eq!(pool.get_blob(&m2).unwrap(), b"leaf-payload");
+
+        #[cfg(unix)]
+        {
+            let git_oid = pool.put_git_object(GitObjKind::Blob, b"keep-me").unwrap();
+            let hex = git_oid.to_hex();
+            let real_bucket = dir.join("git").join(&hex[..2]);
+            let alias = if &hex[..2] == "00" { "01" } else { "00" };
+            std::os::unix::fs::symlink(&real_bucket, dir.join("git").join(alias)).unwrap();
+            let rep = pool.sweep_unreferenced(&live, &HashSet::from([git_oid]), Duration::ZERO).unwrap();
+            assert_eq!(rep.deleted_objects, 0, "symlinked bucket must abort sweep");
+            assert!(pool.has_git(&git_oid), "real live git object must not be deleted via symlinked bucket");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -17,6 +17,65 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static COMMON_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn resolve_under(cwd: &Path, p: &Path) -> PathBuf {
+    if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) }
+}
+
+pub(crate) fn action_cache_prefix_totals(db: &ProjectDb, like_pattern: &str) -> Result<(usize, u64)> {
+    db.read(|conn| {
+        Ok(conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM action_cache WHERE key LIKE ?1",
+            params![like_pattern],
+            |r| Ok((r.get::<_, i64>(0)?.max(0) as usize, r.get::<_, i64>(1)?.max(0) as u64)),
+        )?)
+    })
+}
+
+/// Find the first unescaped rule colon in a Makefile `.d` line (skipping Windows `C:\...` drive colons).
+pub(crate) fn find_makefile_rule_colon(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b':' {
+            if i == 1 && bytes[0].is_ascii_alphabetic() && matches!(bytes.get(2), Some(b'/' | b'\\')) {
+                i += 1;
+                continue;
+            }
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Tokenize the prerequisite list after `:` in a Makefile `.d` rule, unescaping `\ `, `\#`, `\\`, `\:`.
+pub(crate) fn tokenize_makefile_prereqs(rest: &str, mut on_tok: impl FnMut(String)) {
+    let mut cur = String::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if chars.peek().is_some_and(|&n| matches!(n, ' ' | '#' | '\\' | ':')) {
+                cur.push(chars.next().unwrap());
+                continue;
+            }
+            cur.push(ch);
+        } else if ch.is_ascii_whitespace() {
+            if !cur.is_empty() {
+                on_tok(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        on_tok(cur);
+    }
+}
+
 pub(crate) fn lookup_action_oid(db: &ProjectDb, key: &str) -> Result<Option<ObjectId>> {
     db.read(|conn| {
         let mut stmt = conn.prepare("SELECT object_id FROM action_cache WHERE key = ?1")?;
@@ -114,6 +173,30 @@ pub(crate) fn run_passthrough(compiler: &str, args: &[String]) -> Result<i32> {
         .status()
         .with_context(|| format!("exec compiler '{compiler}'"))?;
     Ok(status.code().unwrap_or(1))
+}
+
+pub(crate) fn touch_action_keys(db: &ProjectDb, keys: &[&str]) {
+    let now = now_unix();
+    let _ = db.write(|tx| {
+        let mut stmt = tx.prepare_cached("UPDATE action_cache SET last_used_at = ?1 WHERE key = ?2")?;
+        for k in keys {
+            stmt.execute(params![now, k])?;
+        }
+        Ok(())
+    });
+}
+
+pub(crate) fn command_version_output(cmd: &mut Command) -> Option<String> {
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !stdout.trim().is_empty() {
+        return Some(stdout.trim().to_string());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    (!stderr.trim().is_empty()).then(|| stderr.trim().to_string())
 }
 
 pub(crate) fn is_native_executable_binary(path: &Path) -> bool {

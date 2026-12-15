@@ -71,23 +71,11 @@ pub struct LayrVfsAttr {
 
 impl From<FileAttr> for LayrVfsAttr {
     fn from(a: FileAttr) -> Self {
-        let posix_mode = a.posix_mode();
         Self {
-            ino: a.ino,
-            generation: a.generation,
-            size: a.size,
-            blocks: a.blocks,
-            mtime_sec: a.mtime,
-            mtime_nsec: a.mtime_nsec,
-            file_type: file_type_to_c(a.kind),
-            mode: a.mode,
-            posix_mode,
-            nlink: a.nlink,
-            uid: a.uid,
-            gid: a.gid,
-            _pad: 0,
-            ctime_sec: a.ctime,
-            atime_sec: a.atime,
+            ino: a.ino, generation: a.generation, size: a.size, blocks: a.blocks,
+            mtime_sec: a.mtime, mtime_nsec: a.mtime_nsec, file_type: file_type_to_c(a.kind),
+            mode: a.mode, posix_mode: a.posix_mode(), nlink: a.nlink, uid: a.uid, gid: a.gid,
+            _pad: 0, ctime_sec: a.ctime, atime_sec: a.atime,
         }
     }
 }
@@ -105,13 +93,7 @@ pub struct LayrVfsDirEntry {
 
 impl Default for LayrVfsDirEntry {
     fn default() -> Self {
-        Self {
-            ino: 0,
-            cookie: 0,
-            file_type: 0,
-            name_len: 0,
-            name: [0; LAYR_VFS_MAX_NAME_LEN],
-        }
+        Self { ino: 0, cookie: 0, file_type: 0, name_len: 0, name: [0; LAYR_VFS_MAX_NAME_LEN] }
     }
 }
 
@@ -133,15 +115,8 @@ pub struct LayrVfsStatFs {
 impl From<StatFs> for LayrVfsStatFs {
     fn from(s: StatFs) -> Self {
         Self {
-            blocks: s.blocks,
-            bfree: s.bfree,
-            bavail: s.bavail,
-            files: s.files,
-            ffree: s.ffree,
-            bsize: s.bsize,
-            namelen: s.namelen,
-            frsize: s.frsize,
-            _pad: 0,
+            blocks: s.blocks, bfree: s.bfree, bavail: s.bavail, files: s.files,
+            ffree: s.ffree, bsize: s.bsize, namelen: s.namelen, frsize: s.frsize, _pad: 0,
         }
     }
 }
@@ -161,32 +136,13 @@ pub struct LayrVfsSetAttr {
 
 impl LayrVfsSetAttr {
     fn to_core(&self) -> SetAttr {
+        let has = |bit: u32| self.valid_mask & bit != 0;
         SetAttr {
-            mode: if self.valid_mask & LAYR_VFS_SETATTR_MODE != 0 {
-                Some(self.mode)
-            } else {
-                None
-            },
-            size: if self.valid_mask & LAYR_VFS_SETATTR_SIZE != 0 {
-                Some(self.size)
-            } else {
-                None
-            },
-            mtime: if self.valid_mask & LAYR_VFS_SETATTR_MTIME != 0 {
-                Some(self.mtime_sec)
-            } else {
-                None
-            },
-            mtime_nsec: if self.valid_mask & LAYR_VFS_SETATTR_MTIME != 0 {
-                Some(self.mtime_nsec)
-            } else {
-                None
-            },
-            atime: if self.valid_mask & LAYR_VFS_SETATTR_ATIME != 0 {
-                Some(self.atime_sec)
-            } else {
-                None
-            },
+            mode: has(LAYR_VFS_SETATTR_MODE).then_some(self.mode),
+            size: has(LAYR_VFS_SETATTR_SIZE).then_some(self.size),
+            mtime: has(LAYR_VFS_SETATTR_MTIME).then_some(self.mtime_sec),
+            mtime_nsec: has(LAYR_VFS_SETATTR_MTIME).then_some(self.mtime_nsec),
+            atime: has(LAYR_VFS_SETATTR_ATIME).then_some(self.atime_sec),
         }
     }
 }
@@ -209,11 +165,7 @@ struct EofTailCache {
 
 impl EofTailCache {
     fn new() -> Self {
-        Self {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-            next_stamp: 1,
-        }
+        Self { map: HashMap::new(), order: VecDeque::new(), next_stamp: 1 }
     }
 
     fn clear(&mut self) {
@@ -222,70 +174,32 @@ impl EofTailCache {
     }
 
     fn insert(&mut self, dir_ino: u64, verifier: u64, start_cookie: u64, entries: Vec<DirEntry>) {
-        let end_cookie = entries
-            .last()
-            .map(|e| e.cookie)
-            .unwrap_or(start_cookie);
+        let end_cookie = entries.last().map_or(start_cookie, |e| e.cookie);
         let stamp = self.next_stamp;
         self.next_stamp = self.next_stamp.wrapping_add(1).max(1);
         let key = (dir_ino, verifier);
-        self.map.insert(
-            key,
-            EofTailSlot {
-                start_cookie,
-                end_cookie,
-                entries,
-                stamp,
-            },
-        );
+        self.map.insert(key, EofTailSlot { start_cookie, end_cookie, entries, stamp });
         self.order.push_back((key, stamp));
         while self.map.len() > EOF_TAIL_CACHE_CAPACITY {
-            if let Some((cand_key, cand_stamp)) = self.order.pop_front() {
-                let stale = self
-                    .map
-                    .get(&cand_key)
-                    .map(|s| s.stamp != cand_stamp)
-                    .unwrap_or(true);
-                if !stale {
-                    self.map.remove(&cand_key);
-                }
-            } else {
-                break;
+            let Some((cand_key, cand_stamp)) = self.order.pop_front() else { break };
+            if self.map.get(&cand_key).is_some_and(|s| s.stamp == cand_stamp) {
+                self.map.remove(&cand_key);
             }
         }
     }
 
-    fn read_tail(
-        &mut self,
-        dir_ino: u64,
-        cookie: u64,
-        verifier: u64,
-        max_entries: usize,
-    ) -> Result<(Vec<DirEntry>, bool), VfsError> {
-        if cookie > MAX_VALID_COOKIE {
-            return Err(VfsError::InvalidCookie);
-        }
+    fn read_tail(&mut self, dir_ino: u64, cookie: u64, verifier: u64, max_entries: usize) -> Result<(Vec<DirEntry>, bool), VfsError> {
+        if cookie > MAX_VALID_COOKIE { return Err(VfsError::InvalidCookie); }
         let key = (dir_ino, verifier);
-        let Some(slot) = self.map.get(&key) else {
-            return Err(VfsError::InvalidVerifier);
-        };
-        if cookie < slot.start_cookie || cookie > slot.end_cookie {
-            return Err(VfsError::InvalidCookie);
-        }
-        if cookie == slot.end_cookie {
-            // Final EOF confirmation from FSKit; release slot now.
-            self.map.remove(&key);
-            return Ok((Vec::new(), true));
-        }
+        let slot = self.map.get(&key).ok_or(VfsError::InvalidVerifier)?;
+        if cookie < slot.start_cookie || cookie > slot.end_cookie { return Err(VfsError::InvalidCookie); }
         let offset = (cookie - slot.start_cookie) as usize;
-        if offset >= slot.entries.len() {
+        if cookie == slot.end_cookie || offset >= slot.entries.len() {
             self.map.remove(&key);
             return Ok((Vec::new(), true));
         }
         let end = offset.saturating_add(max_entries).min(slot.entries.len());
-        let slice = slot.entries[offset..end].to_vec();
-        let eof = end >= slot.entries.len();
-        Ok((slice, eof))
+        Ok((slot.entries[offset..end].to_vec(), end >= slot.entries.len()))
     }
 }
 
@@ -299,17 +213,11 @@ pub(crate) struct ProjectState {
 
 impl ProjectState {
     pub(crate) fn effective_baseline(&self, baseline_mtime: i64) -> i64 {
-        if baseline_mtime == 0 {
-            self.default_baseline_mtime
-        } else {
-            baseline_mtime
-        }
+        if baseline_mtime == 0 { self.default_baseline_mtime } else { baseline_mtime }
     }
 
     pub(crate) fn clear_eof_tails(&self) {
-        if let Ok(mut g) = self.eof_tails.lock() {
-            g.clear();
-        }
+        if let Ok(mut g) = self.eof_tails.lock() { g.clear(); }
     }
 }
 
@@ -320,55 +228,53 @@ pub struct LayrProjectVfsHandle {
 }
 
 impl Drop for LayrProjectVfsHandle {
-    fn drop(&mut self) {
-        self.stop_control();
-    }
+    fn drop(&mut self) { self.stop_control(); }
 }
 
 impl LayrProjectVfsHandle {
     fn open(objects_root: &Path, project_dir: &Path, baseline_mtime: i64) -> Result<Self, VfsError> {
         let pool = ObjectPool::open(objects_root)?;
-        let project_name = project_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("project")
-            .to_string();
-        let tree_cache = Arc::new(TreeCache::new());
-        let project = ProjectVfs::new(project_name, tree_cache);
+        let project_name = project_dir.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("project").to_string();
+        let project = ProjectVfs::new(project_name, Arc::new(TreeCache::new()));
         let state = Arc::new(ProjectState {
-            project,
-            pool,
-            project_dir: project_dir.to_path_buf(),
-            default_baseline_mtime: baseline_mtime,
-            eof_tails: Mutex::new(EofTailCache::new()),
+            project, pool, project_dir: project_dir.to_path_buf(),
+            default_baseline_mtime: baseline_mtime, eof_tails: Mutex::new(EofTailCache::new()),
         });
-        Ok(Self {
-            state,
-            control: Mutex::new(None),
-        })
+        Ok(Self { state, control: Mutex::new(None) })
     }
 
     fn start_control(&self, sock_path: Option<&Path>) -> Result<(), c_int> {
-        let target = sock_path
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.state.project_dir.join("layrfs2.sock"));
+        let target = sock_path.map_or_else(|| self.state.project_dir.join("layrfs2.sock"), Path::to_path_buf);
         let mut guard = self.control.lock().map_err(|_| -libc::EIO)?;
-        if let Some(prev) = guard.take() {
-            prev.stop();
-        }
-        let server = control::ControlServer::start(self.state.clone(), target)?;
-        *guard = Some(server);
+        if let Some(prev) = guard.take() { prev.stop(); }
+        *guard = Some(control::ControlServer::start(self.state.clone(), target)?);
         Ok(())
     }
 
     fn stop_control(&self) {
-        if let Ok(mut guard) = self.control.lock() {
-            if let Some(prev) = guard.take() {
-                prev.stop();
-            }
-        }
+        if let Ok(mut guard) = self.control.lock() && let Some(prev) = guard.take() { prev.stop(); }
     }
+}
+
+trait VfsResExt<T> {
+    fn ffi(self) -> Result<T, c_int>;
+}
+
+impl<T> VfsResExt<T> for Result<T, VfsError> {
+    #[inline]
+    fn ffi(self) -> Result<T, c_int> { self.map_err(|e| err_to_neg_errno(&e)) }
+}
+
+#[inline]
+unsafe fn write_opt_attr(out: *mut LayrVfsAttr, attr: FileAttr) {
+    if !out.is_null() { unsafe { *out = LayrVfsAttr::from(attr); } }
+}
+
+#[inline]
+unsafe fn write_req_attr(out: *mut LayrVfsAttr, attr: FileAttr) -> Result<(), c_int> {
+    if out.is_null() { return Err(-libc::EINVAL); }
+    unsafe { *out = LayrVfsAttr::from(attr); }
+    Ok(())
 }
 
 #[inline]
@@ -520,336 +426,168 @@ fn dir_entry_to_c(entry: &DirEntry) -> Result<LayrVfsDirEntry, c_int> {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_project_open(
-    objects_root: *const c_char,
-    project_dir: *const c_char,
-    baseline_mtime: i64,
+    objects_root: *const c_char, project_dir: *const c_char, baseline_mtime: i64,
 ) -> *mut LayrProjectVfsHandle { unsafe {
-    let res = catch_unwind(AssertUnwindSafe(|| -> Option<*mut LayrProjectVfsHandle> {
-        let obj_str = cstr_to_str(objects_root).ok()?;
-        let proj_str = cstr_to_str(project_dir).ok()?;
-        if obj_str.is_empty() || proj_str.is_empty() {
-            return None;
-        }
-        let handle = LayrProjectVfsHandle::open(
-            Path::new(obj_str),
-            Path::new(proj_str),
-            baseline_mtime,
-        )
-        .ok()?;
+    catch_unwind(AssertUnwindSafe(|| -> Option<*mut LayrProjectVfsHandle> {
+        let (obj_str, proj_str) = (cstr_to_str(objects_root).ok()?, cstr_to_str(project_dir).ok()?);
+        if obj_str.is_empty() || proj_str.is_empty() { return None; }
+        let handle = LayrProjectVfsHandle::open(Path::new(obj_str), Path::new(proj_str), baseline_mtime).ok()?;
         Some(Box::into_raw(Box::new(handle)))
-    }));
-    res.ok().flatten().unwrap_or(std::ptr::null_mut())
+    })).ok().flatten().unwrap_or(std::ptr::null_mut())
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_project_close(handle: *mut LayrProjectVfsHandle) { unsafe {
-    if handle.is_null() {
-        return;
-    }
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        let boxed = Box::from_raw(handle);
-        drop(boxed);
-    }));
+    if !handle.is_null() { let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(handle)))); }
 }}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_project_start_control(
-    handle: *mut LayrProjectVfsHandle,
-    sock_path: *const c_char,
-) -> c_int { unsafe {
+pub unsafe extern "C" fn layr_vfs_project_start_control(handle: *mut LayrProjectVfsHandle, sock_path: *const c_char) -> c_int { unsafe {
     ffi_guard(|| {
         let h = handle.as_ref().ok_or(-libc::EINVAL)?;
-        let path_opt = if sock_path.is_null() {
-            None
-        } else {
-            let s = cstr_to_str(sock_path)?;
-            if s.is_empty() {
-                None
-            } else {
-                Some(Path::new(s))
-            }
-        };
+        let path_opt = (!sock_path.is_null()).then(|| cstr_to_str(sock_path)).transpose()?.filter(|s| !s.is_empty()).map(Path::new);
         h.start_control(path_opt)
     })
 }}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_project_stop_control(
-    handle: *mut LayrProjectVfsHandle,
-) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = handle.as_ref().ok_or(-libc::EINVAL)?;
-        h.stop_control();
-        Ok(())
-    })
+pub unsafe extern "C" fn layr_vfs_project_stop_control(handle: *mut LayrProjectVfsHandle) -> c_int { unsafe {
+    ffi_guard(|| { handle.as_ref().ok_or(-libc::EINVAL)?.stop_control(); Ok(()) })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_add_line(
-    handle: *mut LayrProjectVfsHandle,
-    name: *const c_char,
-    line_dir: *const c_char,
-    layers_json: *const c_char,
-    baseline_mtime: i64,
+    handle: *mut LayrProjectVfsHandle, name: *const c_char, line_dir: *const c_char,
+    layers_json: *const c_char, baseline_mtime: i64,
 ) -> c_int { unsafe {
     ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        let line_name = cstr_to_str(name)?;
-        let dir_str = cstr_to_str(line_dir)?;
-        if dir_str.is_empty() {
-            return Err(-libc::EINVAL);
-        }
+        let (h, line_name, dir_str) = (borrow_handle(handle)?, cstr_to_str(name)?, cstr_to_str(line_dir)?);
+        if dir_str.is_empty() { return Err(-libc::EINVAL); }
         let bm = h.effective_baseline(baseline_mtime);
         // Swift passes layersJSON through unchanged. A restricted line uses an
         // object so older extensions reject it instead of mounting it writable.
         let json = if layers_json.is_null() { "" } else { cstr_to_str(layers_json)? };
         let (layers, policy) = if json.trim_start().starts_with('{') {
             #[derive(serde::Deserialize)]
-            struct RestrictedLine {
-                layers: serde_json::Value,
-                write_policy: layr_vfs_core::WritePolicy,
-            }
+            struct RestrictedLine { layers: serde_json::Value, write_policy: layr_vfs_core::WritePolicy }
             let line: RestrictedLine = serde_json::from_str(json).map_err(|_| -libc::EINVAL)?;
             if line.write_policy.is_unrestricted() { return Err(-libc::EINVAL); }
             (parse_layers_value(&line.layers, bm)?, line.write_policy)
         } else {
             (parse_layers_json(json, bm)?, Default::default())
         };
-        let cfg = LineConfig::new(
-            line_name,
-            Path::new(dir_str),
-            h.pool.clone(),
-            h.project.tree_cache(),
-            layers,
-            bm,
-        ).with_write_policy(policy);
-        let vfs = Arc::new(LineVfs::open(cfg).map_err(|e| err_to_neg_errno(&e))?);
-        h.project
-            .add_line(line_name, vfs)
-            .map_err(|e| err_to_neg_errno(&e))?;
-        Ok(())
+        let cfg = LineConfig::new(line_name, Path::new(dir_str), h.pool.clone(), h.project.tree_cache(), layers, bm)
+            .with_write_policy(policy);
+        h.project.add_line(line_name, Arc::new(LineVfs::open(cfg).ffi()?)).ffi().map(|_| ())
     })
 }}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_remove_line(
-    handle: *mut LayrProjectVfsHandle,
-    name: *const c_char,
-) -> c_int { unsafe {
+pub unsafe extern "C" fn layr_vfs_remove_line(handle: *mut LayrProjectVfsHandle, name: *const c_char) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        let line_name = cstr_to_str(name)?;
-        let removed = h
-            .project
-            .remove_line(line_name)
-            .map_err(|e| err_to_neg_errno(&e))?;
+        let removed = h.project.remove_line(cstr_to_str(name)?).ffi()?;
         h.clear_eof_tails();
-        if removed.is_some() {
-            Ok(())
-        } else {
-            Err(-libc::ENOENT)
-        }
+        removed.map(|_| ()).ok_or(-libc::ENOENT)
     })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_fork_line(
-    handle: *mut LayrProjectVfsHandle,
-    src_name: *const c_char,
-    dst_name: *const c_char,
-    dst_dir: *const c_char,
+    handle: *mut LayrProjectVfsHandle, src_name: *const c_char, dst_name: *const c_char, dst_dir: *const c_char,
 ) -> c_int { unsafe {
     ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        let src = cstr_to_str(src_name)?;
-        let dst = cstr_to_str(dst_name)?;
-        let dir = cstr_to_str(dst_dir)?;
-        if dir.is_empty() {
-            return Err(-libc::EINVAL);
-        }
-        h.project
-            .fork_line(src, dst, Path::new(dir))
-            .map_err(|e| err_to_neg_errno(&e))?;
-        Ok(())
+        let (h, src, dst, dir) = (borrow_handle(handle)?, cstr_to_str(src_name)?, cstr_to_str(dst_name)?, cstr_to_str(dst_dir)?);
+        if dir.is_empty() { return Err(-libc::EINVAL); }
+        h.project.fork_line(src, dst, Path::new(dir)).ffi().map(|_| ())
     })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_add_run(
-    handle: *mut LayrProjectVfsHandle,
-    run_id: *const c_char,
-    run_dir: *const c_char,
-    layers_json: *const c_char,
-    baseline_mtime: i64,
+    handle: *mut LayrProjectVfsHandle, run_id: *const c_char, run_dir: *const c_char,
+    layers_json: *const c_char, baseline_mtime: i64,
 ) -> c_int { unsafe {
     ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        let id = cstr_to_str(run_id)?;
-        let dir_str = cstr_to_str(run_dir)?;
-        if dir_str.is_empty() {
-            return Err(-libc::EINVAL);
-        }
+        let (h, id, dir_str) = (borrow_handle(handle)?, cstr_to_str(run_id)?, cstr_to_str(run_dir)?);
+        if dir_str.is_empty() { return Err(-libc::EINVAL); }
         let bm = h.effective_baseline(baseline_mtime);
-        let layers = if layers_json.is_null() {
-            Vec::new()
-        } else {
-            parse_layers_json(cstr_to_str(layers_json)?, bm)?
-        };
-        let cfg = LineConfig::new(
-            id,
-            Path::new(dir_str),
-            h.pool.clone(),
-            h.project.tree_cache(),
-            layers,
-            bm,
-        );
-        let vfs = Arc::new(LineVfs::open(cfg).map_err(|e| err_to_neg_errno(&e))?);
-        h.project
-            .add_run(id, vfs)
-            .map_err(|e| err_to_neg_errno(&e))?;
-        Ok(())
+        let layers = if layers_json.is_null() { Vec::new() } else { parse_layers_json(cstr_to_str(layers_json)?, bm)? };
+        let cfg = LineConfig::new(id, Path::new(dir_str), h.pool.clone(), h.project.tree_cache(), layers, bm);
+        h.project.add_run(id, Arc::new(LineVfs::open(cfg).ffi()?)).ffi().map(|_| ())
     })
 }}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_remove_run(
-    handle: *mut LayrProjectVfsHandle,
-    run_id: *const c_char,
-) -> c_int { unsafe {
+pub unsafe extern "C" fn layr_vfs_remove_run(handle: *mut LayrProjectVfsHandle, run_id: *const c_char) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        let id = cstr_to_str(run_id)?;
-        let removed = h
-            .project
-            .remove_run(id)
-            .map_err(|e| err_to_neg_errno(&e))?;
+        let removed = h.project.remove_run(cstr_to_str(run_id)?).ffi()?;
         h.clear_eof_tails();
-        if removed.is_some() {
-            Ok(())
-        } else {
-            Err(-libc::ENOENT)
-        }
+        removed.map(|_| ()).ok_or(-libc::ENOENT)
     })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_lookup(
-    handle: *mut LayrProjectVfsHandle,
-    parent_ino: u64,
-    name: *const c_char,
-    name_len: usize,
-    out_attr: *mut LayrVfsAttr,
+    handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize, out_attr: *mut LayrVfsAttr,
 ) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        if out_attr.is_null() {
-            return Err(-libc::EINVAL);
-        }
-        let name_str = bytes_to_str(name, name_len)?;
-        let attr = h
-            .project
-            .lookup(parent_ino, name_str)
-            .map_err(|e| err_to_neg_errno(&e))?;
-        *out_attr = LayrVfsAttr::from(attr);
-        Ok(())
+        if out_attr.is_null() { return Err(-libc::EINVAL); }
+        write_req_attr(out_attr, h.project.lookup(parent_ino, bytes_to_str(name, name_len)?).ffi()?)
     })
 }}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_getattr(
-    handle: *mut LayrProjectVfsHandle,
-    ino: u64,
-    out_attr: *mut LayrVfsAttr,
-) -> c_int { unsafe {
+pub unsafe extern "C" fn layr_vfs_getattr(handle: *mut LayrProjectVfsHandle, ino: u64, out_attr: *mut LayrVfsAttr) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        if out_attr.is_null() {
-            return Err(-libc::EINVAL);
-        }
-        let attr = h
-            .project
-            .getattr(ino)
-            .map_err(|e| err_to_neg_errno(&e))?;
-        *out_attr = LayrVfsAttr::from(attr);
-        Ok(())
+        if out_attr.is_null() { return Err(-libc::EINVAL); }
+        write_req_attr(out_attr, h.project.getattr(ino).ffi()?)
     })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_setattr(
-    handle: *mut LayrProjectVfsHandle,
-    ino: u64,
-    set_attr: *const LayrVfsSetAttr,
-    out_attr: *mut LayrVfsAttr,
+    handle: *mut LayrProjectVfsHandle, ino: u64, set_attr: *const LayrVfsSetAttr, out_attr: *mut LayrVfsAttr,
 ) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
         let req = set_attr.as_ref().ok_or(-libc::EINVAL)?;
-        let attr = h
-            .project
-            .setattr(ino, req.to_core())
-            .map_err(|e| err_to_neg_errno(&e))?;
-        if !out_attr.is_null() {
-            *out_attr = LayrVfsAttr::from(attr);
-        }
+        write_opt_attr(out_attr, h.project.setattr(ino, req.to_core()).ffi()?);
         Ok(())
     })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_readdir(
-    handle: *mut LayrProjectVfsHandle,
-    dir_ino: u64,
-    cookie: u64,
-    verifier: u64,
-    out_verifier: *mut u64,
-    out_entries: *mut LayrVfsDirEntry,
-    max_entries: usize,
-    out_count: *mut usize,
-    out_eof: *mut u8,
+    handle: *mut LayrProjectVfsHandle, dir_ino: u64, cookie: u64, verifier: u64,
+    out_verifier: *mut u64, out_entries: *mut LayrVfsDirEntry, max_entries: usize,
+    out_count: *mut usize, out_eof: *mut u8,
 ) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        if out_verifier.is_null()
-            || out_entries.is_null()
-            || out_count.is_null()
-            || out_eof.is_null()
-            || max_entries == 0
-        {
-            return Err(-libc::EINVAL);
-        }
-        if cookie > MAX_VALID_COOKIE {
-            return Err(-libc::EINVAL);
-        }
-
-        let (res_verifier, entries, eof) = match h
-            .project
-            .readdir(dir_ino, cookie, verifier, max_entries)
-        {
+        if out_verifier.is_null() || out_entries.is_null() || out_count.is_null() || out_eof.is_null()
+            || max_entries == 0 || cookie > MAX_VALID_COOKIE
+        { return Err(-libc::EINVAL); }
+        let (res_verifier, entries, eof) = match h.project.readdir(dir_ino, cookie, verifier, max_entries) {
             Ok(page) => {
-                if page.eof && !page.entries.is_empty() {
-                    if let Ok(mut tails) = h.eof_tails.lock() {
-                        tails.insert(dir_ino, page.verifier, cookie, page.entries.clone());
-                    }
+                if page.eof && !page.entries.is_empty() && let Ok(mut tails) = h.eof_tails.lock() {
+                    tails.insert(dir_ino, page.verifier, cookie, page.entries.clone());
                 }
                 (page.verifier, page.entries, page.eof)
             }
             Err(VfsError::InvalidVerifier) if cookie > 0 && verifier != 0 => {
                 let mut tails = h.eof_tails.lock().map_err(|_| -libc::EIO)?;
-                let (tail_entries, tail_eof) = tails
-                    .read_tail(dir_ino, cookie, verifier, max_entries)
-                    .map_err(|e| err_to_neg_errno(&e))?;
-                (verifier, tail_entries, tail_eof)
+                let (e, f) = tails.read_tail(dir_ino, cookie, verifier, max_entries).ffi()?;
+                (verifier, e, f)
             }
             Err(e) => return Err(err_to_neg_errno(&e)),
         };
-
         let out_slice = std::slice::from_raw_parts_mut(out_entries, max_entries);
         let count = entries.len().min(max_entries);
-        for (dst, entry) in out_slice.iter_mut().zip(entries.iter().take(count)) {
-            *dst = dir_entry_to_c(entry)?;
-        }
-
+        for (dst, entry) in out_slice.iter_mut().zip(entries.iter().take(count)) { *dst = dir_entry_to_c(entry)?; }
         *out_verifier = res_verifier;
         *out_count = count;
         *out_eof = u8::from(eof);
@@ -859,27 +597,14 @@ pub unsafe extern "C" fn layr_vfs_readdir(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_read(
-    handle: *mut LayrProjectVfsHandle,
-    ino: u64,
-    offset: u64,
-    buf: *mut u8,
-    len: usize,
-    out_read: *mut usize,
+    handle: *mut LayrProjectVfsHandle, ino: u64, offset: u64, buf: *mut u8, len: usize, out_read: *mut usize,
 ) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        if out_read.is_null() || (len > 0 && buf.is_null()) {
-            return Err(-libc::EINVAL);
-        }
-        let req_len = len.min(u32::MAX as usize) as u32;
-        let data = h
-            .project
-            .read(ino, offset, req_len)
-            .map_err(|e| err_to_neg_errno(&e))?;
+        if out_read.is_null() || (len > 0 && buf.is_null()) { return Err(-libc::EINVAL); }
+        let data = h.project.read(ino, offset, len.min(u32::MAX as usize) as u32).ffi()?;
         let n = data.len().min(len);
-        if n > 0 {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), buf, n);
-        }
+        if n > 0 { std::ptr::copy_nonoverlapping(data.as_ptr(), buf, n); }
         *out_read = n;
         Ok(())
     })
@@ -887,287 +612,143 @@ pub unsafe extern "C" fn layr_vfs_read(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_write(
-    handle: *mut LayrProjectVfsHandle,
-    ino: u64,
-    offset: u64,
-    buf: *const u8,
-    len: usize,
-    out_written: *mut usize,
+    handle: *mut LayrProjectVfsHandle, ino: u64, offset: u64, buf: *const u8, len: usize, out_written: *mut usize,
 ) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        if out_written.is_null() || (len > 0 && buf.is_null()) {
-            return Err(-libc::EINVAL);
-        }
-        let slice = if len == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(buf, len)
-        };
-        let written = h
-            .project
-            .write(ino, offset, slice)
-            .map_err(|e| err_to_neg_errno(&e))?;
-        *out_written = written;
+        if out_written.is_null() || (len > 0 && buf.is_null()) { return Err(-libc::EINVAL); }
+        let slice = if len == 0 { &[] } else { std::slice::from_raw_parts(buf, len) };
+        *out_written = h.project.write(ino, offset, slice).ffi()?;
         Ok(())
     })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_create(
-    handle: *mut LayrProjectVfsHandle,
-    parent_ino: u64,
-    name: *const c_char,
-    name_len: usize,
-    mode: u32,
-    out_attr: *mut LayrVfsAttr,
+    handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize, mode: u32, out_attr: *mut LayrVfsAttr,
 ) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        let name_str = bytes_to_str(name, name_len)?;
-        let attr = h
-            .project
-            .create(parent_ino, name_str, mode)
-            .map_err(|e| err_to_neg_errno(&e))?;
-        if !out_attr.is_null() {
-            *out_attr = LayrVfsAttr::from(attr);
-        }
+        write_opt_attr(out_attr, h.project.create(parent_ino, bytes_to_str(name, name_len)?, mode).ffi()?);
         Ok(())
     })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_mkdir(
-    handle: *mut LayrProjectVfsHandle,
-    parent_ino: u64,
-    name: *const c_char,
-    name_len: usize,
-    mode: u32,
-    out_attr: *mut LayrVfsAttr,
+    handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize, mode: u32, out_attr: *mut LayrVfsAttr,
 ) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        let name_str = bytes_to_str(name, name_len)?;
-        let attr = h
-            .project
-            .mkdir(parent_ino, name_str, mode)
-            .map_err(|e| err_to_neg_errno(&e))?;
-        if !out_attr.is_null() {
-            *out_attr = LayrVfsAttr::from(attr);
-        }
+        write_opt_attr(out_attr, h.project.mkdir(parent_ino, bytes_to_str(name, name_len)?, mode).ffi()?);
         Ok(())
     })
 }}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_unlink(
-    handle: *mut LayrProjectVfsHandle,
-    parent_ino: u64,
-    name: *const c_char,
-    name_len: usize,
-) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        let name_str = bytes_to_str(name, name_len)?;
-        h.project
-            .unlink(parent_ino, name_str)
-            .map_err(|e| err_to_neg_errno(&e))?;
-        Ok(())
-    })
+pub unsafe extern "C" fn layr_vfs_unlink(handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize) -> c_int { unsafe {
+    ffi_guard(|| borrow_handle(handle)?.project.unlink(parent_ino, bytes_to_str(name, name_len)?).ffi())
 }}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_rmdir(
-    handle: *mut LayrProjectVfsHandle,
-    parent_ino: u64,
-    name: *const c_char,
-    name_len: usize,
-) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        let name_str = bytes_to_str(name, name_len)?;
-        h.project
-            .rmdir(parent_ino, name_str)
-            .map_err(|e| err_to_neg_errno(&e))?;
-        Ok(())
-    })
+pub unsafe extern "C" fn layr_vfs_rmdir(handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize) -> c_int { unsafe {
+    ffi_guard(|| borrow_handle(handle)?.project.rmdir(parent_ino, bytes_to_str(name, name_len)?).ffi())
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_rename(
-    handle: *mut LayrProjectVfsHandle,
-    old_parent: u64,
-    old_name: *const c_char,
-    old_len: usize,
-    new_parent: u64,
-    new_name: *const c_char,
-    new_len: usize,
-    flags: u32,
+    handle: *mut LayrProjectVfsHandle, old_parent: u64, old_name: *const c_char, old_len: usize,
+    new_parent: u64, new_name: *const c_char, new_len: usize, flags: u32,
 ) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        if flags & !LAYR_VFS_RENAME_NOREPLACE != 0 {
-            return Err(-libc::ENOTSUP);
-        }
-        let old_str = bytes_to_str(old_name, old_len)?;
-        let new_str = bytes_to_str(new_name, new_len)?;
+        if flags & !LAYR_VFS_RENAME_NOREPLACE != 0 { return Err(-libc::ENOTSUP); }
+        let (old_str, new_str) = (bytes_to_str(old_name, old_len)?, bytes_to_str(new_name, new_len)?);
         if flags & LAYR_VFS_RENAME_NOREPLACE != 0 {
             match h.project.lookup(new_parent, new_str) {
-                Ok(existing) => {
-                    h.project.forget(existing.ino, 1);
-                    return Err(-libc::EEXIST);
-                }
+                Ok(existing) => { h.project.forget(existing.ino, 1); return Err(-libc::EEXIST); }
                 Err(VfsError::NotFound) => {}
                 Err(e) => return Err(err_to_neg_errno(&e)),
             }
         }
-        h.project
-            .rename(old_parent, old_str, new_parent, new_str)
-            .map_err(|e| err_to_neg_errno(&e))?;
-        Ok(())
+        h.project.rename(old_parent, old_str, new_parent, new_str).ffi()
     })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_symlink(
-    handle: *mut LayrProjectVfsHandle,
-    parent_ino: u64,
-    name: *const c_char,
-    name_len: usize,
-    target: *const c_char,
-    target_len: usize,
-    out_attr: *mut LayrVfsAttr,
+    handle: *mut LayrProjectVfsHandle, parent_ino: u64, name: *const c_char, name_len: usize,
+    target: *const c_char, target_len: usize, out_attr: *mut LayrVfsAttr,
 ) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        let name_str = bytes_to_str(name, name_len)?;
-        let target_str = bytes_to_str(target, target_len)?;
-        let attr = h
-            .project
-            .symlink(parent_ino, name_str, target_str)
-            .map_err(|e| err_to_neg_errno(&e))?;
-        if !out_attr.is_null() {
-            *out_attr = LayrVfsAttr::from(attr);
-        }
+        write_opt_attr(out_attr, h.project.symlink(parent_ino, bytes_to_str(name, name_len)?, bytes_to_str(target, target_len)?).ffi()?);
         Ok(())
     })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_readlink(
-    handle: *mut LayrProjectVfsHandle,
-    ino: u64,
-    buf: *mut c_char,
-    buf_len: usize,
-    out_len: *mut usize,
+    handle: *mut LayrProjectVfsHandle, ino: u64, buf: *mut c_char, buf_len: usize, out_len: *mut usize,
 ) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        if out_len.is_null() || (buf_len > 0 && buf.is_null()) {
-            return Err(-libc::EINVAL);
-        }
-        let target = h
-            .project
-            .readlink(ino)
-            .map_err(|e| err_to_neg_errno(&e))?;
+        if out_len.is_null() || (buf_len > 0 && buf.is_null()) { return Err(-libc::EINVAL); }
+        let target = h.project.readlink(ino).ffi()?;
         let bytes = target.as_bytes();
         *out_len = bytes.len();
-        if bytes.len() > buf_len {
-            return Err(-libc::ERANGE);
-        }
-        if !bytes.is_empty() {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len());
-        }
-        if bytes.len() < buf_len {
-            *buf.add(bytes.len()) = 0;
-        }
+        if bytes.len() > buf_len { return Err(-libc::ERANGE); }
+        if !bytes.is_empty() { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len()); }
+        if bytes.len() < buf_len { *buf.add(bytes.len()) = 0; }
         Ok(())
     })
 }}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_reclaim(
-    handle: *mut LayrProjectVfsHandle,
-    ino: u64,
-    nlookup: u64,
-) -> c_int { unsafe {
-    ffi_guard(|| {
-        let h = borrow_handle(handle)?;
-        h.project.forget(ino, nlookup);
-        Ok(())
-    })
+pub unsafe extern "C" fn layr_vfs_reclaim(handle: *mut LayrProjectVfsHandle, ino: u64, nlookup: u64) -> c_int { unsafe {
+    ffi_guard(|| { borrow_handle(handle)?.project.forget(ino, nlookup); Ok(()) })
 }}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_statfs(
-    handle: *mut LayrProjectVfsHandle,
-    out_statfs: *mut LayrVfsStatFs,
-) -> c_int { unsafe {
+pub unsafe extern "C" fn layr_vfs_statfs(handle: *mut LayrProjectVfsHandle, out_statfs: *mut LayrVfsStatFs) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        if out_statfs.is_null() {
-            return Err(-libc::EINVAL);
-        }
-        let st = h.project.statfs().map_err(|e| err_to_neg_errno(&e))?;
-        *out_statfs = LayrVfsStatFs::from(st);
+        if out_statfs.is_null() { return Err(-libc::EINVAL); }
+        *out_statfs = LayrVfsStatFs::from(h.project.statfs().ffi()?);
         Ok(())
     })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_set_managed_link(
-    handle: *mut LayrProjectVfsHandle,
-    line_name: *const c_char,
-    rel_path: *const c_char,
-    target: *const c_char,
+    handle: *mut LayrProjectVfsHandle, line_name: *const c_char, rel_path: *const c_char, target: *const c_char,
 ) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        let line = cstr_to_str(line_name)?;
-        let rel = cstr_to_str(rel_path)?;
-        let tgt = cstr_to_str(target)?;
-        let vfs = h.project.line(line).ok_or(-libc::ENOENT)?;
-        vfs.set_managed_link(rel, tgt)
-            .map_err(|e| err_to_neg_errno(&e))?;
-        Ok(())
+        let (ln, rp, tgt) = (cstr_to_str(line_name)?, cstr_to_str(rel_path)?, cstr_to_str(target)?);
+        let vfs = h.project.line(ln).ok_or(-libc::ENOENT)?;
+        vfs.set_managed_link(rp, tgt).ffi().map(|_| ())
     })
 }}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_checkpoint(
-    handle: *mut LayrProjectVfsHandle,
-    line_name: *const c_char,
-    label: *const c_char,
-    out_epoch: *mut u64,
+    handle: *mut LayrProjectVfsHandle, line_name: *const c_char, label: *const c_char, out_epoch: *mut u64,
 ) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        let line = cstr_to_str(line_name)?;
-        let lbl = if label.is_null() {
-            ""
-        } else {
-            cstr_to_str(label)?
-        };
-        let vfs = h.project.line(line).ok_or(-libc::ENOENT)?;
-        let epoch = vfs.checkpoint(lbl).map_err(|e| err_to_neg_errno(&e))?;
-        if !out_epoch.is_null() {
-            *out_epoch = epoch;
-        }
+        let lbl = if label.is_null() { "" } else { cstr_to_str(label)? };
+        let epoch = h.project.line(cstr_to_str(line_name)?).ok_or(-libc::ENOENT)?.checkpoint(lbl).ffi()?;
+        if !out_epoch.is_null() { *out_epoch = epoch; }
         Ok(())
     })
 }}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_rollback(
-    handle: *mut LayrProjectVfsHandle,
-    line_name: *const c_char,
-    epoch: u64,
-) -> c_int { unsafe {
+pub unsafe extern "C" fn layr_vfs_rollback(handle: *mut LayrProjectVfsHandle, line_name: *const c_char, epoch: u64) -> c_int { unsafe {
     ffi_guard(|| {
         let h = borrow_handle(handle)?;
-        let line = cstr_to_str(line_name)?;
-        let vfs = h.project.line(line).ok_or(-libc::ENOENT)?;
-        vfs.rollback(epoch).map_err(|e| err_to_neg_errno(&e))?;
+        h.project.line(cstr_to_str(line_name)?).ok_or(-libc::ENOENT)?.rollback(epoch).ffi()?;
         h.clear_eof_tails();
         Ok(())
     })

@@ -348,18 +348,7 @@ fn migrate_one_target(
     let mut lines_migrated = Vec::new();
     for (name, oid) in &selected_lines {
         let hex = oid.to_hex();
-        let line = if name == "main" {
-            let mut l = repo.get_line("main")?.ok_or_else(|| anyhow!("missing main line"))?;
-            l.layer_heads.insert("main".into(), hex.clone());
-            repo.db.write(|tx| {
-                tx.execute(
-                    "UPDATE lines SET layer_heads_json = ?1 WHERE name = 'main'",
-                    rusqlite::params![serde_json::to_string(&l.layer_heads)?],
-                )?;
-                Ok(())
-            })?;
-            l
-        } else if let Some(mut existing) = repo.get_line(name)? {
+        let line = if let Some(mut existing) = repo.get_line(name)? {
             existing.layer_heads.insert("main".into(), hex.clone());
             repo.db.write(|tx| {
                 tx.execute(
@@ -370,11 +359,9 @@ fn migrate_one_target(
             })?;
             existing
         } else {
-            // Create line DB record pointing directly at `oid` (without forcing materialization if `--no-materialize`).
             let path = repo.project_dir.join("lines").join(name);
             fs::create_dir_all(&path)?;
-            let mut heads = BTreeMap::new();
-            heads.insert("main".to_string(), hex.clone());
+            let heads = BTreeMap::from([("main".to_string(), hex.clone())]);
             let now = layr_core::now_unix();
             let change_id = format!("chg-{}", uuid::Uuid::now_v7().simple());
             let attached_ref = format!("refs/heads/{name}");
@@ -386,8 +373,7 @@ fn migrate_one_target(
                 )?;
                 Ok(())
             })?;
-            repo.get_line(name)?
-                .ok_or_else(|| anyhow!("failed to read created line '{name}'"))?
+            repo.get_line(name)?.ok_or_else(|| anyhow!("failed to read created line '{name}'"))?
         };
 
         let mut dirty_copied = 0usize;
@@ -419,110 +405,72 @@ fn migrate_one_target(
     let mut remotes_migrated = Vec::new();
     let mut caches_migrated = Vec::new();
 
+    let register_protect = |rcfg: &mut layr_core::RepoConfig, branch: String, req_checks: Vec<String>, require_approval: bool| {
+        let ref_name = if branch.starts_with("refs/") { branch.clone() } else { format!("refs/heads/{branch}") };
+        let _ = repo.protect_ref(&ref_name, req_checks.clone(), require_approval);
+        rcfg.protect.insert(branch, ProtectDecl { checks: req_checks, require_approval });
+    };
+    let insert_cache_decl = |rcfg: &mut layr_core::RepoConfig, cname: String, rel: &str| {
+        let clean = rel.trim().trim_matches('/').to_string();
+        if cname.is_empty() || clean.is_empty() {
+            return;
+        }
+        let adapter = layr_cache::adapters::registry::adapter_for_default_path(&clean).to_string();
+        rcfg.caches.entry(cname).or_insert_with(|| CacheDecl {
+            path: clean,
+            adapter,
+            history: None,
+            limit_gb: None,
+        });
+    };
+
     if let Some(ref meta) = v1_meta {
         for (k, raw_val) in &meta.config {
             let val_str = parse_v1_json_string(raw_val);
             if let Some(check_name) = k.strip_prefix("check.") {
                 if !check_name.is_empty() && !val_str.is_empty() {
-                    let normalized_cmd = strip_v1_env_prefix(&val_str);
                     rcfg.checks.insert(
                         check_name.to_string(),
-                        CheckDecl {
-                            command: normalized_cmd,
-                            ..Default::default()
-                        },
+                        CheckDecl { command: strip_v1_env_prefix(&val_str), ..Default::default() },
                     );
                     checks_migrated.push(check_name.to_string());
                 }
             } else if k == "protect" {
-                // Layr v1 format: {"main":{"check":["unit",...],"rewrite":"admin","update":"maintainer"}}
                 if let Ok(map) = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(raw_val) {
                     for (branch, obj) in map {
-                        let req_checks: Vec<String> = obj
-                            .get("check")
-                            .or_else(|| obj.get("checks"))
+                        let req_checks: Vec<String> = obj.get("check").or_else(|| obj.get("checks"))
                             .and_then(|v| v.as_array())
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|x| x.as_str().map(str::to_string))
-                                    .collect()
-                            })
+                            .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
                             .unwrap_or_default();
-                        let require_approval = obj
-                            .get("require_approval")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        let ref_name = if branch.starts_with("refs/") {
-                            branch.clone()
-                        } else {
-                            format!("refs/heads/{branch}")
-                        };
-                        let _ = repo.protect_ref(&ref_name, req_checks.clone(), require_approval);
-                        rcfg.protect.insert(
-                            branch,
-                            ProtectDecl {
-                                checks: req_checks,
-                                require_approval,
-                            },
-                        );
+                        let require_approval = obj.get("require_approval").and_then(|v| v.as_bool()).unwrap_or(false);
+                        register_protect(&mut rcfg, branch, req_checks, require_approval);
                     }
                 }
             } else if k == "checks.lines" {
                 if let Ok(map) = serde_json::from_str::<BTreeMap<String, Vec<String>>>(raw_val) {
                     for (branch, req_checks) in map {
                         if !req_checks.is_empty() {
-                            let ref_name = if branch.starts_with("refs/") {
-                                branch.clone()
-                            } else {
-                                format!("refs/heads/{branch}")
-                            };
-                            let _ = repo.protect_ref(&ref_name, req_checks.clone(), false);
-                            rcfg.protect.insert(
-                                branch,
-                                ProtectDecl {
-                                    checks: req_checks,
-                                    require_approval: false,
-                                },
-                            );
+                            register_protect(&mut rcfg, branch, req_checks, false);
                         }
                     }
                 }
             } else if let Some(rest) = k.strip_prefix("cloud.remote.").or_else(|| k.strip_prefix("remote.")) {
-                if let Some(rname) = rest.strip_suffix(".url") {
-                    if !rname.is_empty() && !val_str.is_empty() && !val_str.contains("store-move") {
-                        let is_git_url = val_str.starts_with("git@")
-                            || val_str.starts_with("ssh://")
-                            || val_str.ends_with(".git")
-                            || val_str.contains("github.com");
-                        let safe_url = if is_git_url {
-                            val_str.clone()
-                        } else {
-                            rewrite_s3_v2_prefix(&val_str, &target.project_name)
-                        };
-                        gcfg.remotes.insert(
-                            rname.to_string(),
-                            RemotePolicyConfig {
-                                url: safe_url.clone(),
-                                priority: if safe_url.starts_with("s3://") {
-                                    20
-                                } else if is_git_url {
-                                    80
-                                } else {
-                                    50
-                                },
-                                caches: if is_git_url {
-                                    CacheSyncPolicy::Never
-                                } else {
-                                    CacheSyncPolicy::OnDemand
-                                },
-                                layers: vec!["main".to_string()],
-                                peer_id: None,
-                                auth_token: None,
-                                sync: SyncMode::Manual,
-                            },
-                        );
-                        remotes_migrated.push((rname.to_string(), safe_url));
-                    }
+                if let Some(rname) = rest.strip_suffix(".url")
+                    && !rname.is_empty() && !val_str.is_empty() && !val_str.contains("store-move")
+                {
+                    let is_git_url = val_str.starts_with("git@") || val_str.starts_with("ssh://")
+                        || val_str.ends_with(".git") || val_str.contains("github.com");
+                    let safe_url = if is_git_url { val_str.clone() } else { rewrite_s3_v2_prefix(&val_str, &target.project_name) };
+                    gcfg.remotes.insert(rname.to_string(), RemotePolicyConfig {
+                        url: safe_url.clone(),
+                        priority: if safe_url.starts_with("s3://") { 20 } else if is_git_url { 80 } else { 50 },
+                        caches: if is_git_url { CacheSyncPolicy::Never } else { CacheSyncPolicy::OnDemand },
+                        layers: vec!["main".to_string()],
+                        peer_id: None,
+                        auth_token: None,
+                        sync: SyncMode::Manual,
+                    });
+                    remotes_migrated.push((rname.to_string(), safe_url));
                 }
             } else if k == layr_core::git_remotes::GIT_ORIGIN_KEY {
                 if layr_core::git_remotes::origin_setting_ok(&val_str) {
@@ -531,33 +479,12 @@ fn migrate_one_target(
             } else if k == "regenerable" {
                 if let Ok(paths) = serde_json::from_str::<Vec<String>>(raw_val) {
                     for rel in paths {
-                        let clean = rel.trim().trim_matches('/').to_string();
-                        if clean.is_empty() {
-                            continue;
-                        }
-                        let adapter = layr_cache::adapters::registry::adapter_for_default_path(&clean);
-                        let cname = clean.replace('/', "-");
-                        rcfg.caches.entry(cname).or_insert_with(|| CacheDecl {
-                            path: clean,
-                            adapter: adapter.to_string(),
-                            history: None,
-                            limit_gb: None,
-                        });
+                        let clean = rel.trim().trim_matches('/');
+                        insert_cache_decl(&mut rcfg, clean.replace('/', "-"), clean);
                     }
                 }
-            } else if let Some(rest) = k.strip_prefix("overlay.cache.") {
-                if let Some(cname) = rest.strip_suffix(".folder") {
-                    let clean = val_str.trim().trim_matches('/').to_string();
-                    if !cname.is_empty() && !clean.is_empty() {
-                        let adapter = layr_cache::adapters::registry::adapter_for_default_path(&clean);
-                        rcfg.caches.entry(cname.to_string()).or_insert_with(|| CacheDecl {
-                            path: clean,
-                            adapter: adapter.to_string(),
-                            history: None,
-                            limit_gb: None,
-                        });
-                    }
-                }
+            } else if let Some(cname) = k.strip_prefix("overlay.cache.").and_then(|r| r.strip_suffix(".folder")) {
+                insert_cache_decl(&mut rcfg, cname.to_string(), &val_str);
             }
         }
     }
@@ -565,49 +492,27 @@ fn migrate_one_target(
     // Also import Git remotes from `<v1_git>/config` (e.g., `github` -> `occam-tech/attar`)!
     for (rname, url) in parse_git_config_remotes(&target.git_dir) {
         if !gcfg.remotes.contains_key(&rname) {
-            gcfg.remotes.insert(
-                rname.clone(),
-                RemotePolicyConfig {
-                    url: url.clone(),
-                    priority: 80,
-                    caches: CacheSyncPolicy::Never,
-                    layers: vec!["main".to_string()],
-                    peer_id: None,
-                    auth_token: None,
-                    sync: SyncMode::Manual,
-                },
-            );
+            gcfg.remotes.insert(rname.clone(), RemotePolicyConfig {
+                url: url.clone(), priority: 80, caches: CacheSyncPolicy::Never,
+                layers: vec!["main".to_string()], peer_id: None, auth_token: None, sync: SyncMode::Manual,
+            });
             remotes_migrated.push((rname, url));
         }
     }
 
     // 8. Optionally migrate warm cache directories from v1 `lines/main/`.
-    if !opts.skip_caches {
-        if let (Some(v1_lines_root), Some(oid)) = (&target.lines_dir, main_oid) {
-            let v1_main = v1_lines_root.join("main");
-            let main_hex = oid.to_hex();
-            for (cname, rel_path) in [
-                ("cargo-target", "target"),
-                ("artifacts", "artifacts"),
-                ("node-modules", "node_modules"),
-            ] {
+    if !opts.skip_caches
+        && let (Some(v1_lines_root), Some(oid)) = (&target.lines_dir, main_oid)
+    {
+        let (v1_main, main_hex) = (v1_lines_root.join("main"), oid.to_hex());
+        for (cname, rel_path) in [("cargo-target", "target"), ("artifacts", "artifacts"), ("node-modules", "node_modules")] {
+            let candidate = v1_main.join(rel_path);
+            if candidate.is_dir() && dir_is_non_empty(&candidate) {
+                insert_cache_decl(&mut rcfg, cname.to_string(), rel_path);
                 let adapter = layr_cache::adapters::registry::adapter_for_default_path(rel_path);
-                let candidate = v1_main.join(rel_path);
-                if candidate.is_dir() && dir_is_non_empty(&candidate) {
-                    rcfg.caches
-                        .entry(cname.to_string())
-                        .or_insert_with(|| CacheDecl {
-                            path: rel_path.to_string(),
-                            adapter: adapter.to_string(),
-                            history: None,
-                            limit_gb: None,
-                        });
-                    let plat = PlatformKey::for_workspace(adapter, &v1_main);
-                    if CacheManager::save_cache(&repo, &main_hex, cname, &candidate, adapter, &plat)
-                        .is_ok()
-                    {
-                        caches_migrated.push(cname.to_string());
-                    }
+                let plat = PlatformKey::for_workspace(adapter, &v1_main);
+                if CacheManager::save_cache(&repo, &main_hex, cname, &candidate, adapter, &plat).is_ok() {
+                    caches_migrated.push(cname.to_string());
                 }
             }
         }
@@ -650,66 +555,44 @@ fn migrate_one_target(
     })
 }
 
+fn build_v1_target(pdir: &Path, project_name: String, check_lines_for_v1: bool) -> Option<V1Target> {
+    let git_dir = find_git_dir_in_v1_project(pdir)?;
+    let layr_sqlite = pdir.join("meta/db/layr.sqlite");
+    let lines_dir = pdir.join("lines");
+    let is_v1_store = pdir.join("meta").exists() || (check_lines_for_v1 && lines_dir.is_dir());
+    Some(V1Target {
+        project_name,
+        git_dir,
+        layr_sqlite: (is_v1_store || layr_sqlite.is_file()).then_some(layr_sqlite),
+        lines_dir: lines_dir.is_dir().then_some(lines_dir),
+        is_v1_store,
+    })
+}
+
 fn discover_v1_targets(root: &Path, filter: Option<&str>) -> Result<Vec<V1Target>> {
     let mut out = Vec::new();
-
-    // Case A: `<root>/projects/<name>` (standard Layr v1 store layout!)
     let projects_dir = root.join("projects");
     if projects_dir.is_dir() {
         for entry in fs::read_dir(&projects_dir)? {
             let entry = entry?;
             let pdir = entry.path();
-            if !pdir.is_dir() {
-                continue;
-            }
+            if !pdir.is_dir() { continue; }
             let pname = entry.file_name().to_string_lossy().to_string();
-            if let Some(f) = filter {
-                if pname != f {
-                    continue;
-                }
-            }
-            if let Some(git_dir) = find_git_dir_in_v1_project(&pdir) {
-                let layr_sqlite = pdir.join("meta/db/layr.sqlite");
-                let lines_dir = pdir.join("lines");
-                let is_v1_store = pdir.join("meta").exists() || lines_dir.is_dir();
-                out.push(V1Target {
-                    project_name: pname,
-                    git_dir,
-                    layr_sqlite: if is_v1_store || layr_sqlite.is_file() {
-                        Some(layr_sqlite)
-                    } else {
-                        None
-                    },
-                    lines_dir: lines_dir.is_dir().then_some(lines_dir),
-                    is_v1_store,
-                });
+            if filter.is_some_and(|f| pname != f) { continue; }
+            if let Some(target) = build_v1_target(&pdir, pname, true) {
+                out.push(target);
             }
         }
         return Ok(out);
     }
 
-    // Case B: single v1 project dir or plain Git repo
-    if let Some(git_dir) = find_git_dir_in_v1_project(root) {
-        let pname = filter
-            .map(str::to_string)
-            .or_else(|| root.file_name().map(|s| s.to_string_lossy().to_string()))
-            .unwrap_or_else(|| "imported".to_string());
-        let layr_sqlite = root.join("meta/db/layr.sqlite");
-        let lines_dir = root.join("lines");
-        let is_v1_store = root.join("meta").exists();
-        out.push(V1Target {
-            project_name: pname,
-            git_dir,
-            layr_sqlite: if is_v1_store || layr_sqlite.is_file() {
-                Some(layr_sqlite)
-            } else {
-                None
-            },
-            lines_dir: lines_dir.is_dir().then_some(lines_dir),
-            is_v1_store,
-        });
+    let pname = filter
+        .map(str::to_string)
+        .or_else(|| root.file_name().map(|s| s.to_string_lossy().to_string()))
+        .unwrap_or_else(|| "imported".to_string());
+    if let Some(target) = build_v1_target(root, pname, false) {
+        out.push(target);
     }
-
     Ok(out)
 }
 
@@ -752,6 +635,29 @@ fn strip_v1_env_prefix(cmd: &str) -> String {
     trimmed.to_string()
 }
 
+fn query_v1_table<T>(
+    conn: &Connection,
+    db_path: &Path,
+    table: &str,
+    sql: &str,
+    optional: bool,
+    mut f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let mut stmt = match conn.prepare(sql) {
+        Ok(s) => s,
+        Err(e) if optional && is_missing_table_err(&e) => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("query v1 {table} table in {}", db_path.display())),
+    };
+    let rows = stmt
+        .query_map([], |r| f(r))
+        .with_context(|| format!("read v1 {table} rows in {}", db_path.display()))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.with_context(|| format!("decode v1 {table} row in {}", db_path.display()))?);
+    }
+    Ok(out)
+}
+
 fn read_v1_sqlite_metadata(db_path: &Path) -> Result<V1Metadata> {
     let conn = Connection::open_with_flags(
         db_path,
@@ -759,100 +665,62 @@ fn read_v1_sqlite_metadata(db_path: &Path) -> Result<V1Metadata> {
     )
     .with_context(|| format!("open v1 sqlite read-only: {}", db_path.display()))?;
 
-    let mut lines = Vec::new();
-    let mut stmt = conn
-        .prepare(
-            "SELECT l.name, l.head, s.display, COALESCE(l.time, 0)
-             FROM lines l LEFT JOIN states s ON s.id = l.head
-             WHERE COALESCE(l.deleted, 0) = 0
-             ORDER BY CASE WHEN l.name = 'main' THEN 0 ELSE 1 END, l.time DESC",
-        )
-        .with_context(|| format!("query v1 lines table in {}", db_path.display()))?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok(V1LineRow {
-                name: r.get(0)?,
-                head_state: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                head_display: r.get(2)?,
-                time_ms: r.get(3)?,
-            })
-        })
-        .with_context(|| format!("read v1 lines rows in {}", db_path.display()))?;
-    for r in rows {
-        lines.push(r.with_context(|| format!("decode v1 line row in {}", db_path.display()))?);
-    }
+    let lines = query_v1_table(
+        &conn,
+        db_path,
+        "lines",
+        "SELECT l.name, l.head, s.display, COALESCE(l.time, 0)
+         FROM lines l LEFT JOIN states s ON s.id = l.head
+         WHERE COALESCE(l.deleted, 0) = 0
+         ORDER BY CASE WHEN l.name = 'main' THEN 0 ELSE 1 END, l.time DESC",
+        false,
+        |r| Ok(V1LineRow {
+            name: r.get(0)?,
+            head_state: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            head_display: r.get(2)?,
+            time_ms: r.get(3)?,
+        }),
+    )?;
 
     // Read both unversioned keys and `@<uuidv7>` versioned project keys (choosing latest by UUIDv7).
     let mut config = BTreeMap::new();
     let mut versioned: BTreeMap<String, (String, String)> = BTreeMap::new();
-    match conn.prepare("SELECT key, value FROM config WHERE value IS NOT NULL") {
-        Ok(mut stmt) => {
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .with_context(|| format!("read v1 config rows in {}", db_path.display()))?;
-            for row in rows {
-                let (k, v) =
-                    row.with_context(|| format!("decode v1 config row in {}", db_path.display()))?;
-                if let Some((base, ver)) = k.rsplit_once('@') {
-                    let replace = match versioned.get(base) {
-                        None => true,
-                        Some((prev_ver, _)) => ver > prev_ver.as_str(),
-                    };
-                    if replace {
-                        versioned.insert(base.to_string(), (ver.to_string(), v));
-                    }
-                } else {
-                    config.insert(k, v);
-                }
+    for (k, v) in query_v1_table(&conn, db_path, "config", "SELECT key, value FROM config WHERE value IS NOT NULL", true, |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        if let Some((base, ver)) = k.rsplit_once('@') {
+            if versioned.get(base).is_none_or(|(prev, _)| ver > prev.as_str()) {
+                versioned.insert(base.to_string(), (ver.to_string(), v));
             }
+        } else {
+            config.insert(k, v);
         }
-        Err(e) if is_missing_table_err(&e) => {}
-        Err(e) => return Err(e).with_context(|| format!("query v1 config table in {}", db_path.display())),
     }
     for (base, (_ver, val)) in versioned {
         config.entry(base).or_insert(val);
     }
 
-    let mut tags = Vec::new();
-    match conn.prepare(
+    let tags = query_v1_table(
+        &conn,
+        db_path,
+        "tags",
         "SELECT t.name, s.display FROM tags t LEFT JOIN states s ON s.id = t.state WHERE COALESCE(t.deleted, 0) = 0",
-    ) {
-        Ok(mut stmt) => {
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-                })
-                .with_context(|| format!("read v1 tags rows in {}", db_path.display()))?;
-            for r in rows {
-                tags.push(r.with_context(|| format!("decode v1 tag row in {}", db_path.display()))?);
-            }
-        }
-        Err(e) if is_missing_table_err(&e) => {}
-        Err(e) => return Err(e).with_context(|| format!("query v1 tags table in {}", db_path.display())),
-    }
+        true,
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+    )?;
 
-    let mut git_map = BTreeMap::new();
-    match conn.prepare("SELECT state, gcommit FROM git_map") {
-        Ok(mut stmt) => {
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .with_context(|| format!("read v1 git_map rows in {}", db_path.display()))?;
-            for row in rows {
-                let (s, g) =
-                    row.with_context(|| format!("decode v1 git_map row in {}", db_path.display()))?;
-                git_map.insert(s, g);
-            }
-        }
-        Err(e) if is_missing_table_err(&e) => {}
-        Err(e) => return Err(e).with_context(|| format!("query v1 git_map table in {}", db_path.display())),
-    }
+    let git_map: BTreeMap<String, String> = query_v1_table(
+        &conn,
+        db_path,
+        "git_map",
+        "SELECT state, gcommit FROM git_map",
+        true,
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )?
+    .into_iter()
+    .collect();
 
-    Ok(V1Metadata {
-        lines,
-        config,
-        tags,
-        git_map,
-    })
+    Ok(V1Metadata { lines, config, tags, git_map })
 }
 
 fn resolve_v1_line_git_oid(

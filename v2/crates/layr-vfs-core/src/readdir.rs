@@ -10,8 +10,8 @@
 //!   never clobber one another.
 //! - Safe cookie bounds checking with zero integer overflow or signedness traps.
 
+use crate::chunk_cache::StampedLru;
 use crate::types::{FileType, VfsError, VfsResult};
-use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -44,22 +44,11 @@ struct CursorKey {
     verifier: u64,
 }
 
-struct SnapshotSlot {
-    entries: Arc<Vec<DirEntry>>,
-    stamp: u64,
-}
-
-struct CacheInner {
-    map: HashMap<CursorKey, SnapshotSlot>,
-    order: VecDeque<(CursorKey, u64)>,
-    next_stamp: u64,
-}
-
 /// Bounded LRU store of immutable `readdir` snapshots keyed by `(dir_ino, verifier)`.
 pub struct ReaddirCache {
     capacity: usize,
     next_verifier: AtomicU64,
-    inner: Mutex<CacheInner>,
+    inner: Mutex<StampedLru<CursorKey, Arc<Vec<DirEntry>>>>,
 }
 
 impl std::fmt::Debug for ReaddirCache {
@@ -77,23 +66,16 @@ impl ReaddirCache {
         Self {
             capacity,
             next_verifier: AtomicU64::new(1),
-            inner: Mutex::new(CacheInner {
-                map: HashMap::with_capacity(capacity.min(64)),
-                order: VecDeque::with_capacity(capacity.min(128)),
-                next_stamp: 1,
-            }),
+            inner: Mutex::new(StampedLru::with_capacity(capacity.min(64))),
         }
     }
 
-    pub fn active_cursors(&self) -> usize {
-        self.inner.lock().unwrap().map.len()
-    }
+    pub fn active_cursors(&self) -> usize { self.inner.lock().unwrap().len() }
 
     /// Clear all cached directory cursors (e.g. on unmount or rollback).
     pub fn clear(&self) {
-        let mut g = self.inner.lock().unwrap();
-        g.map.clear();
-        g.order.clear();
+        let drained = self.inner.lock().unwrap().drain_values();
+        drop(drained);
     }
 
     /// Register a newly built snapshot for `dir_ino` and return its first page.
@@ -103,26 +85,25 @@ impl ReaddirCache {
         mut entries: Vec<DirEntry>,
         max_entries: usize,
     ) -> VfsResult<ReaddirPage> {
-        // Assign deterministic 1-based next-cookie positions on every entry.
         for (idx, entry) in entries.iter_mut().enumerate() {
             entry.cookie = (idx as u64).saturating_add(1);
         }
 
-        let verifier = self.next_verifier.fetch_add(1, Ordering::Relaxed);
-        let verifier = if verifier == 0 {
-            self.next_verifier.fetch_add(1, Ordering::Relaxed)
-        } else {
-            verifier
-        };
+        let mut verifier = self.next_verifier.fetch_add(1, Ordering::Relaxed);
+        if verifier == 0 {
+            verifier = self.next_verifier.fetch_add(1, Ordering::Relaxed);
+        }
 
         let snapshot = Arc::new(entries);
         let page = Self::slice_page(verifier, &snapshot, 0, max_entries)?;
-
-        // Only cache the snapshot if more pages remain.
         if !page.eof {
-            self.insert(CursorKey { dir_ino, verifier }, snapshot);
+            let evicted = {
+                let mut g = self.inner.lock().unwrap();
+                let old = g.insert(CursorKey { dir_ino, verifier }, snapshot);
+                (old, g.evict_to_len(self.capacity))
+            };
+            drop(evicted);
         }
-
         Ok(page)
     }
 
@@ -142,28 +123,18 @@ impl ReaddirCache {
         }
 
         let key = CursorKey { dir_ino, verifier };
-        let snapshot = {
-            let mut g = self.inner.lock().unwrap();
-            let stamp = g.next_stamp;
-            let snap_opt = if let Some(slot) = g.map.get_mut(&key) {
-                slot.stamp = stamp;
-                Some(slot.entries.clone())
-            } else {
-                None
-            };
-            if let Some(snap) = snap_opt {
-                g.next_stamp = g.next_stamp.wrapping_add(1).max(1);
-                g.order.push_back((key, stamp));
-                snap
-            } else {
-                return Err(VfsError::InvalidVerifier);
-            }
-        };
+        let snapshot = self
+            .inner
+            .lock()
+            .unwrap()
+            .touch(&key)
+            .cloned()
+            .ok_or(VfsError::InvalidVerifier)?;
 
         let page = Self::slice_page(verifier, &snapshot, cookie, max_entries)?;
         if page.eof {
-            let mut g = self.inner.lock().unwrap();
-            g.map.remove(&key);
+            let removed = self.inner.lock().unwrap().remove(&key);
+            drop(removed);
         }
         Ok(page)
     }
@@ -186,44 +157,14 @@ impl ReaddirCache {
                 eof: true,
             });
         }
-        let limit = if max_entries == 0 {
-            snapshot.len().saturating_sub(start)
-        } else {
-            max_entries
-        };
+        let limit = if max_entries == 0 { snapshot.len().saturating_sub(start) } else { max_entries };
         let end = start.saturating_add(limit).min(snapshot.len());
-        let entries = snapshot[start..end].to_vec();
-        let next_cookie = end as u64;
-        let eof = end >= snapshot.len();
         Ok(ReaddirPage {
             verifier,
-            entries,
-            next_cookie,
-            eof,
+            entries: snapshot[start..end].to_vec(),
+            next_cookie: end as u64,
+            eof: end >= snapshot.len(),
         })
-    }
-
-    fn insert(&self, key: CursorKey, entries: Arc<Vec<DirEntry>>) {
-        let mut g = self.inner.lock().unwrap();
-        let stamp = g.next_stamp;
-        g.next_stamp = g.next_stamp.wrapping_add(1).max(1);
-        g.map.insert(key, SnapshotSlot { entries, stamp });
-        g.order.push_back((key, stamp));
-
-        while g.map.len() > self.capacity {
-            if let Some((cand_key, cand_stamp)) = g.order.pop_front() {
-                let stale = g
-                    .map
-                    .get(&cand_key)
-                    .map(|s| s.stamp != cand_stamp)
-                    .unwrap_or(true);
-                if !stale {
-                    g.map.remove(&cand_key);
-                }
-            } else {
-                break;
-            }
-        }
     }
 }
 

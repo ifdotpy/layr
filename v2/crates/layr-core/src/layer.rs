@@ -365,6 +365,55 @@ impl Repo {
         Ok(layer_heads)
     }
 
+    fn resolve_committed_layr_toml(&self, root_tree: &GitOid, commit_oid: &str, tolerate_parse_err: bool) -> Result<Option<Option<GitOid>>> {
+        let mut tree_stack = vec![*root_tree];
+        let mut remaining = std::collections::VecDeque::from(["layr.toml".to_string()]);
+        let mut hops = 0usize;
+        while let Some(comp) = remaining.pop_front() {
+            if comp.is_empty() || comp == "." { continue; }
+            if comp == ".." {
+                if tree_stack.len() <= 1 { return Ok(Some(None)); }
+                tree_stack.pop();
+                continue;
+            }
+            let cur_tree = *tree_stack.last().expect("root tree");
+            let (kind, raw) = self.pool.get_git_object(&cur_tree)?;
+            if kind != layr_objects::GitObjKind::Tree { bail!("expected git tree at {}, got {kind:?}", cur_tree.to_hex()); }
+            let Some((oid, mode)) = layr_objects::find_git_tree_entry(&raw, &comp)? else {
+                if hops == 0 { return Ok(Some(None)); }
+                return if tolerate_parse_err { Ok(None) } else { bail!("dangling committed layr.toml symlink component '{comp}' at {}", crate::short_oid(commit_oid)) };
+            };
+            if mode == 0o120000 {
+                hops += 1;
+                if hops > 8 {
+                    return if tolerate_parse_err { Ok(None) } else { bail!("committed layr.toml symlink loop at {}", crate::short_oid(commit_oid)) };
+                }
+                let (bkind, link_bytes) = self.pool.get_git_object(&oid)?;
+                if bkind != layr_objects::GitObjKind::Blob { bail!("expected git blob for layr.toml symlink at {}", crate::short_oid(commit_oid)); }
+                let target = match std::str::from_utf8(&link_bytes) {
+                    Ok(s) => s,
+                    Err(_) if tolerate_parse_err => return Ok(None),
+                    Err(e) => bail!("committed layr.toml symlink at {} is not valid UTF-8: {e}", crate::short_oid(commit_oid)),
+                };
+                if target.starts_with('/') || target.is_empty() { return Ok(Some(None)); }
+                if target.ends_with('/') { remaining.push_front(".".to_string()); }
+                for part in target.split('/').rev() {
+                    if !part.is_empty() { remaining.push_front(part.to_string()); }
+                }
+                continue;
+            }
+            if remaining.is_empty() {
+                return Ok(Some(if mode == 0o040000 || mode == 0o160000 { None } else { Some(oid) }));
+            }
+            if mode == 0o040000 {
+                tree_stack.push(oid);
+            } else {
+                return if tolerate_parse_err { Ok(None) } else { bail!("non-directory committed layr.toml symlink component '{comp}' at {}", crate::short_oid(commit_oid)) };
+            }
+        }
+        Ok(Some(None))
+    }
+
     /// Load ONLY tracked `layr.toml` inside `commit_oid` (no project-local merge). Missing Git objects
     /// / DB errors always propagate; `tolerate_parse_err` returns `Ok(None)` on malformed committed TOML.
     pub(crate) fn load_committed_tracked_config_opt(&self, conn: &rusqlite::Connection, commit_oid: &str, tolerate_parse_err: bool) -> Result<Option<crate::config::RepoConfig>> {
@@ -375,10 +424,8 @@ impl Repo {
                 _ => bail!("commit '{}' not found while loading layr.toml", crate::short_oid(commit_oid)),
             },
         };
-        let (kind, raw) = self.pool.get_git_object(&tree_oid)?;
-        if kind != layr_objects::GitObjKind::Tree { bail!("expected git tree at {}, got {kind:?}", tree_oid.to_hex()); }
-        let Some((blob_oid, mode)) = layr_objects::find_git_tree_entry(&raw, "layr.toml")? else { return Ok(Some(crate::config::RepoConfig::default())); };
-        if mode == 0o040000 || mode == 0o160000 { return Ok(Some(crate::config::RepoConfig::default())); }
+        let Some(opt_blob) = self.resolve_committed_layr_toml(&tree_oid, commit_oid, tolerate_parse_err)? else { return Ok(None); };
+        let Some(blob_oid) = opt_blob else { return Ok(Some(crate::config::RepoConfig::default())); };
         let (bkind, bytes) = self.pool.get_git_object(&blob_oid)?;
         if bkind != layr_objects::GitObjKind::Blob { bail!("expected git blob for layr.toml at {}", crate::short_oid(commit_oid)); }
         let parsed = std::str::from_utf8(&bytes)
@@ -461,12 +508,46 @@ impl Repo {
     /// (`main` HEAD unioned with this line's committed HEAD) and overlays `root/layr.toml` +
     /// `<project_dir>/layr.toml` so locally deleting or shrinking `layr.toml` never drops encrypted routing.
     pub(crate) fn effective_layers_for_line(&self, root: &Path) -> Result<Vec<LayerRecord>> {
-        let mut base = self.committed_layers_at_mode(None, true)?;
-        if let Some(lh) = self.line_head_for_root(root)? {
-            Self::union_encrypted_layers(&mut base, self.committed_layers_at_mode(Some(&lh), true)?);
+        let head = self.line_head_for_root(root)?;
+        self.effective_layers_with_head(root, head.as_deref(), false)
+    }
+
+    /// Authoritative effective layers for an in-flight (possibly unregistered) `LineRecord`.
+    /// Includes the line's explicit `main` commit head even before the line is inserted into SQLite,
+    /// and fails closed if a workspace or project `layr.toml` exists but cannot be parsed.
+    pub(crate) fn effective_layers_for_record(&self, line: &crate::model::LineRecord) -> Result<Vec<LayerRecord>> {
+        self.effective_layers_with_head(Path::new(&line.path), line.layer_heads.get(MAIN_LAYER).map(String::as_str), true)
+    }
+
+    fn effective_layers_with_head(&self, root: &Path, line_head: Option<&str>, strict_cfg: bool) -> Result<Vec<LayerRecord>> {
+        let mut base = self.committed_layers_at_mode(None, !strict_cfg)?;
+        if let Some(lh) = line_head {
+            Self::union_encrypted_layers(&mut base, self.committed_layers_at_mode(Some(lh), !strict_cfg)?);
         }
-        if !root.join("layr.toml").is_file() && !self.project_dir.join("layr.toml").is_file() { return Ok(base); }
-        let Ok(cfg) = self.load_effective_config(Some(root)) else { return Ok(base); };
+        let path_present = |p: &Path| -> Result<bool> {
+            match fs::symlink_metadata(p) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) if strict_cfg => Err(anyhow!("read layr.toml at {}: {e}", p.display())),
+                Err(_) => Ok(false),
+                Ok(_) => match fs::metadata(p) {
+                    Ok(m) if m.is_file() => Ok(true),
+                    Ok(_) if strict_cfg => bail!("unreadable layr.toml at {}", p.display()),
+                    Ok(_) => Ok(false),
+                    Err(e) if strict_cfg => Err(anyhow!("read layr.toml at {}: {e}", p.display())),
+                    Err(_) => Ok(false),
+                },
+            }
+        };
+        let ws_present = path_present(&root.join("layr.toml"))?;
+        let proj_present = path_present(&self.project_dir.join("layr.toml"))?;
+        if !ws_present && !proj_present {
+            return Ok(base);
+        }
+        let cfg = match self.load_effective_config(Some(root)) {
+            Ok(c) => c,
+            Err(e) if strict_cfg => return Err(e),
+            Err(_) => return Ok(base),
+        };
         Ok(self.overlay_config_layers(&base, &cfg))
     }
 

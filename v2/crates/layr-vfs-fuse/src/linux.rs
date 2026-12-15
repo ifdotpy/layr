@@ -38,10 +38,10 @@ use fuser::{
 use layr_objects::mountinfo::{self, MountRow};
 use layr_vfs_core::{
     wall_clock_now, DirEntry, FileAttr, FileType, InvalidationTarget, LayerSpec, LineVfs,
-    OverlapRegistry, SetAttr, TreeCache, VfsError, ROOT_INO,
+    OverlapRegistry, SetAttr, StampedLru, TreeCache, VfsError, ROOT_INO,
 };
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -246,17 +246,6 @@ struct DirCursorKey {
     cursor_id: u32,
 }
 
-struct DirCursorSlot {
-    snapshot: DirSnapshot,
-    stamp: u64,
-}
-
-struct DirCursorInner {
-    map: HashMap<DirCursorKey, DirCursorSlot>,
-    order: VecDeque<(DirCursorKey, u64)>,
-    next_stamp: u64,
-}
-
 /// Bounded LRU store of immutable directory enumeration snapshots keyed by `(dir_ino, cursor_id)`.
 ///
 /// Guarantees that multi-page `readdir`/`readdirplus` enumerations remain stable across
@@ -264,7 +253,7 @@ struct DirCursorInner {
 struct DirCursorCache {
     capacity: usize,
     next_id: AtomicU32,
-    inner: Mutex<DirCursorInner>,
+    inner: Mutex<StampedLru<DirCursorKey, DirSnapshot>>,
 }
 
 impl DirCursorCache {
@@ -273,11 +262,7 @@ impl DirCursorCache {
         Self {
             capacity,
             next_id: AtomicU32::new(1),
-            inner: Mutex::new(DirCursorInner {
-                map: HashMap::with_capacity(capacity.min(64)),
-                order: VecDeque::with_capacity(capacity.min(128)),
-                next_stamp: 1,
-            }),
+            inner: Mutex::new(StampedLru::with_capacity(capacity.min(64))),
         }
     }
 
@@ -291,50 +276,26 @@ impl DirCursorCache {
     }
 
     fn get(&self, key: DirCursorKey) -> Option<DirSnapshot> {
-        let mut g = self.inner.lock().unwrap();
-        let stamp = g.next_stamp;
-        if let Some(slot) = g.map.get_mut(&key) {
-            slot.stamp = stamp;
-            let snap = slot.snapshot.clone();
-            g.next_stamp = g.next_stamp.wrapping_add(1).max(1);
-            g.order.push_back((key, stamp));
-            Some(snap)
-        } else {
-            None
-        }
+        self.inner.lock().unwrap().touch(&key).cloned()
     }
 
     fn insert(&self, key: DirCursorKey, snapshot: DirSnapshot) {
-        let mut g = self.inner.lock().unwrap();
-        let stamp = g.next_stamp;
-        g.next_stamp = g.next_stamp.wrapping_add(1).max(1);
-        g.map.insert(key, DirCursorSlot { snapshot, stamp });
-        g.order.push_back((key, stamp));
-
-        while g.map.len() > self.capacity {
-            if let Some((cand_key, cand_stamp)) = g.order.pop_front() {
-                let stale = g
-                    .map
-                    .get(&cand_key)
-                    .map(|s| s.stamp != cand_stamp)
-                    .unwrap_or(true);
-                if !stale {
-                    g.map.remove(&cand_key);
-                }
-            } else {
-                break;
-            }
-        }
+        let evicted = {
+            let mut g = self.inner.lock().unwrap();
+            let old = g.insert(key, snapshot);
+            (old, g.evict_to_len(self.capacity))
+        };
+        drop(evicted);
     }
 
     fn remove(&self, key: DirCursorKey) {
-        self.inner.lock().unwrap().map.remove(&key);
+        let removed = self.inner.lock().unwrap().remove(&key);
+        drop(removed);
     }
 
     fn clear(&self) {
-        let mut g = self.inner.lock().unwrap();
-        g.map.clear();
-        g.order.clear();
+        let drained = self.inner.lock().unwrap().drain_values();
+        drop(drained);
     }
 }
 
@@ -443,48 +404,30 @@ impl LayrFuseFs {
     ///
     /// Returns `Ok(None)` when `offset == EOF_OFFSET` (caller should reply empty immediately).
     fn load_dir_snapshot(
-        &self,
-        dir_ino: u64,
-        offset: u64,
+        &self, dir_ino: u64, offset: u64,
     ) -> std::result::Result<Option<(u32, usize, DirSnapshot, bool)>, Errno> {
-        if offset == EOF_OFFSET {
-            return Ok(None);
-        }
-        if offset == 0 {
-            let page = self
-                .vfs
-                .readdir(dir_ino, 0, 0, 0)
-                .map_err(vfs_err_to_errno)?;
-            let parent_ino = self.resolve_parent_ino(dir_ino);
-            let cursor_id = self.dir_cursors.alloc_id();
-            let snapshot = DirSnapshot {
-                parent_ino,
-                entries: Arc::new(page.entries),
-            };
-            return Ok(Some((cursor_id, 0, snapshot, false)));
-        }
-
-        let Some((cursor_id, start_idx)) = decode_dir_offset(offset) else {
-            return Err(Errno::EINVAL);
+        if offset == EOF_OFFSET { return Ok(None); }
+        let start_idx = if offset == 0 {
+            0
+        } else {
+            let (cursor_id, idx) = decode_dir_offset(offset).ok_or(Errno::EINVAL)?;
+            if let Some(snapshot) = self.dir_cursors.get(DirCursorKey { dir_ino, cursor_id }) {
+                return Ok(Some((cursor_id, idx, snapshot, true)));
+            }
+            idx
         };
+        let page = self.vfs.readdir(dir_ino, 0, 0, 0).map_err(vfs_err_to_errno)?;
+        let snapshot = DirSnapshot { parent_ino: self.resolve_parent_ino(dir_ino), entries: Arc::new(page.entries) };
+        Ok(Some((self.dir_cursors.alloc_id(), start_idx, snapshot, false)))
+    }
+
+    fn finish_dir_cursor(&self, dir_ino: u64, cursor_id: u32, finished: bool, from_cache: bool, snapshot: DirSnapshot) {
         let key = DirCursorKey { dir_ino, cursor_id };
-        if let Some(snapshot) = self.dir_cursors.get(key) {
-            return Ok(Some((cursor_id, start_idx, snapshot, true)));
+        if finished {
+            if from_cache { self.dir_cursors.remove(key); }
+        } else if !from_cache {
+            self.dir_cursors.insert(key, snapshot);
         }
-
-        // Graceful fallback if a directory handle sat open across >1024 concurrent directory
-        // enumerations and was LRU-evicted.
-        let page = self
-            .vfs
-            .readdir(dir_ino, 0, 0, 0)
-            .map_err(vfs_err_to_errno)?;
-        let parent_ino = self.resolve_parent_ino(dir_ino);
-        let new_cursor_id = self.dir_cursors.alloc_id();
-        let snapshot = DirSnapshot {
-            parent_ino,
-            entries: Arc::new(page.entries),
-        };
-        Ok(Some((new_cursor_id, start_idx, snapshot, false)))
     }
 
     fn send_entry(&self, res: Result<layr_vfs_core::FileAttr, VfsError>, reply: ReplyEntry) {
@@ -594,41 +537,19 @@ impl Filesystem for LayrFuseFs {
 
         if let Some(m) = mode {
             set.mode = Some(m & 0o7777);
-        } else if size.is_some() || uid.is_some() || gid.is_some() {
+        } else if (size.is_some() || uid.is_some() || gid.is_some())
+            && let Ok(cur) = self.vfs.getattr(ino.0)
+            && cur.kind == FileType::Regular
+        {
             // `FUSE_HANDLE_KILLPRIV_V2` / `FATTR_KILL_SUIDGID`: clear suid/sgid bits on
-            // regular-file truncate (`FATTR_SIZE`) or ownership change when mode wasn't
-            // explicitly specified.
-            if let Ok(cur) = self.vfs.getattr(ino.0) {
-                if cur.kind == FileType::Regular {
-                    let cleared = clear_suid_sgid(cur.mode);
-                    if cleared != cur.mode {
-                        set.mode = Some(cleared);
-                    }
-                }
-            }
+            // regular-file truncate (`FATTR_SIZE`) or ownership change when mode wasn't specified.
+            let cleared = clear_suid_sgid(cur.mode);
+            if cleared != cur.mode { set.mode = Some(cleared); }
         }
-
-        if let Some(new_size) = size {
-            set.size = Some(new_size);
-        }
-
-        if let Some(mt) = mtime {
-            let (secs, nsec) = match mt {
-                TimeOrNow::SpecificTime(st) => system_time_to_unix(st),
-                TimeOrNow::Now => wall_clock_now(),
-            };
-            set.mtime = Some(secs);
-            set.mtime_nsec = Some(nsec);
-        }
-
-        if let Some(at) = atime {
-            let (secs, _) = match at {
-                TimeOrNow::SpecificTime(st) => system_time_to_unix(st),
-                TimeOrNow::Now => wall_clock_now(),
-            };
-            set.atime = Some(secs);
-        }
-
+        set.size = size;
+        let to_unix = |t: TimeOrNow| match t { TimeOrNow::SpecificTime(st) => system_time_to_unix(st), TimeOrNow::Now => wall_clock_now() };
+        if let Some(mt) = mtime { let (s, ns) = to_unix(mt); set.mtime = Some(s); set.mtime_nsec = Some(ns); }
+        if let Some(at) = atime { set.atime = Some(to_unix(at).0); }
         self.send_attr(self.vfs.setattr(ino.0, set), reply);
     }
 
@@ -785,20 +706,13 @@ impl Filesystem for LayrFuseFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        if write_flags.contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID) {
-            if let Ok(cur) = self.vfs.getattr(ino.0) {
-                if cur.kind == FileType::Regular {
-                    let cleared = clear_suid_sgid(cur.mode);
-                    if cleared != cur.mode {
-                        let _ = self.vfs.setattr(
-                            ino.0,
-                            SetAttr {
-                                mode: Some(cleared),
-                                ..Default::default()
-                            },
-                        );
-                    }
-                }
+        if write_flags.contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID)
+            && let Ok(cur) = self.vfs.getattr(ino.0)
+            && cur.kind == FileType::Regular
+        {
+            let cleared = clear_suid_sgid(cur.mode);
+            if cleared != cur.mode {
+                let _ = self.vfs.setattr(ino.0, SetAttr { mode: Some(cleared), ..Default::default() });
             }
         }
 
@@ -914,15 +828,7 @@ impl Filesystem for LayrFuseFs {
             }
         }
 
-        let key = DirCursorKey { dir_ino, cursor_id };
-        if finished {
-            if from_cache {
-                self.dir_cursors.remove(key);
-            }
-        } else if !from_cache {
-            self.dir_cursors.insert(key, snapshot);
-        }
-
+        self.finish_dir_cursor(dir_ino, cursor_id, finished, from_cache, snapshot);
         reply.ok();
     }
 
@@ -935,18 +841,11 @@ impl Filesystem for LayrFuseFs {
         mut reply: ReplyDirectoryPlus,
     ) {
         let dir_ino = ino.0;
-        let (cursor_id, start_idx, snapshot, from_cache) =
-            match self.load_dir_snapshot(dir_ino, offset) {
-                Ok(Some(v)) => v,
-                Ok(None) => {
-                    reply.ok();
-                    return;
-                }
-                Err(e) => {
-                    reply.error(e);
-                    return;
-                }
-            };
+        let (cursor_id, start_idx, snapshot, from_cache) = match self.load_dir_snapshot(dir_ino, offset) {
+            Ok(Some(v)) => v,
+            Ok(None) => { reply.ok(); return; }
+            Err(e) => { reply.error(e); return; }
+        };
 
         let total_len = 2usize.saturating_add(snapshot.entries.len());
         let mut finished = true;
@@ -981,15 +880,7 @@ impl Filesystem for LayrFuseFs {
             }
         }
 
-        let key = DirCursorKey { dir_ino, cursor_id };
-        if finished {
-            if from_cache {
-                self.dir_cursors.remove(key);
-            }
-        } else if !from_cache {
-            self.dir_cursors.insert(key, snapshot);
-        }
-
+        self.finish_dir_cursor(dir_ino, cursor_id, finished, from_cache, snapshot);
         reply.ok();
     }
 
@@ -1395,28 +1286,20 @@ impl FuseHub {
         self.overlap_registry.overlaps_for(name)
     }
 
+    fn require_line(&self, name: &str) -> Result<Arc<LineVfs>> {
+        self.get_line(name).ok_or_else(|| anyhow!("line '{name}' is not mounted"))
+    }
     /// Query native `git fsmonitor` changes since `token` for mounted line `name` in `O(dirty)`.
     pub fn fsmonitor_since(&self, name: &str, token: u64) -> Result<(u64, Vec<String>)> {
-        let vfs = self
-            .get_line(name)
-            .ok_or_else(|| anyhow!("line '{name}' is not mounted"))?;
-        Ok(vfs.fsmonitor_since(token))
+        Ok(self.require_line(name)?.fsmonitor_since(token))
     }
-
     /// Query native `git fsmonitor` v2 string-token (`"layr:<gen>:<clock>"`) for mounted line `name`.
     pub fn fsmonitor_query_v2(&self, name: &str, token: &str) -> Result<(String, Vec<String>)> {
-        let vfs = self
-            .get_line(name)
-            .ok_or_else(|| anyhow!("line '{name}' is not mounted"))?;
-        Ok(vfs.fsmonitor_query_v2(token))
+        Ok(self.require_line(name)?.fsmonitor_query_v2(token))
     }
-
     /// Create a 1-ms stacked checkpoint on mounted line `name`, returning its frozen epoch ID.
     pub fn checkpoint_line(&self, name: &str, label: &str) -> Result<u64> {
-        let vfs = self
-            .get_line(name)
-            .ok_or_else(|| anyhow!("line '{name}' is not mounted"))?;
-        vfs.checkpoint(label).map_err(anyhow::Error::from)
+        self.require_line(name)?.checkpoint(label).map_err(anyhow::Error::from)
     }
 
     /// Roll back mounted line `name` to checkpoint `epoch` and immediately purge Linux kernel

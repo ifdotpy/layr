@@ -162,47 +162,22 @@ pub fn cmd_bisect(ctx: &CliCtx, good: String, bad: String, on_peer: Option<Strin
     print_bisect(ctx, &execute_bisect(ctx, &good, &bad, on_peer, command)?)
 }
 
-pub fn cmd_change_open(
-    ctx: &CliCtx,
-    rev: String,
-    target_ref: String,
-    title: String,
-    body: String,
-    expect: Option<String>,
-) -> Result<()> {
+pub fn cmd_change_open(ctx: &CliCtx, rev: String, target_ref: String, title: String, body: String, expect: Option<String>) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
-    let oid = repo
-        .resolve_single_rev(Some(&line), "main", &rev)?
-        .ok_or_else(|| anyhow!("cannot resolve '{rev}'"))?;
+    let oid = repo.resolve_single_rev(Some(&line), "main", &rev)?.ok_or_else(|| anyhow!("cannot resolve '{rev}'"))?;
     let ch = open_change_with_expect(&repo, &oid, &target_ref, expect.as_deref(), &title, &body)?;
-    if ctx.json {
-        ctx.emit_json(&ch)?;
-    } else {
-        println!("Opened change {} ({}) -> {}: {}", ch.id, short_oid(&ch.head_oid), ch.target_ref, ch.title);
-    }
-    Ok(())
+    ctx.emit_or(&ch, || println!("Opened change {} ({}) -> {}: {}", ch.id, short_oid(&ch.head_oid), ch.target_ref, ch.title))
 }
 
 pub fn cmd_change_list(ctx: &CliCtx, status: Option<String>) -> Result<()> {
     let repo = ctx.open_repo()?;
-    let st = status.as_deref().map(ChangeStatus::from_str);
-    let list = list_changes(&repo, st)?;
-    if ctx.json {
-        ctx.emit_json(&list)?;
-        return Ok(());
-    }
-    for c in list {
-        println!(
-            "{}  [{:<6}]  {} -> {}  {}",
-            c.id,
-            c.status.as_str(),
-            short_oid(&c.head_oid),
-            c.target_ref,
-            c.title
-        );
-    }
-    Ok(())
+    let list = list_changes(&repo, status.as_deref().map(ChangeStatus::from_str))?;
+    ctx.emit_or(&list, || {
+        for c in &list {
+            println!("{}  [{:<6}]  {} -> {}  {}", c.id, c.status.as_str(), short_oid(&c.head_oid), c.target_ref, c.title);
+        }
+    })
 }
 
 pub fn cmd_change_show(ctx: &CliCtx, id: String) -> Result<()> {
@@ -213,20 +188,12 @@ pub fn cmd_change_show(ctx: &CliCtx, id: String) -> Result<()> {
         println!("{}", serde_json::json!({ "change": ch, "attachments": atts }));
         return Ok(());
     }
-    println!("Change:  {}", ch.id);
-    println!("Status:  {}", ch.status.as_str());
-    println!("Head:    {}", ch.head_oid);
-    println!("Target:  {}", ch.target_ref);
-    println!("Author:  {}", ch.author_peer);
-    println!("Title:   {}", ch.title);
-    if !ch.description.is_empty() {
-        println!("\n{}", ch.description);
-    }
+    println!("Change:  {}\nStatus:  {}\nHead:    {}\nTarget:  {}\nAuthor:  {}\nTitle:   {}",
+        ch.id, ch.status.as_str(), ch.head_oid, ch.target_ref, ch.author_peer, ch.title);
+    if !ch.description.is_empty() { println!("\n{}", ch.description); }
     if !atts.is_empty() {
         println!("\nAttachments ({}):", atts.len());
-        for a in atts {
-            println!("  [{}] {} by {} -> {}", a.kind.as_str(), a.id, a.author_peer, a.payload);
-        }
+        for a in atts { println!("  [{}] {} by {} -> {}", a.kind.as_str(), a.id, a.author_peer, a.payload); }
     }
     Ok(())
 }
@@ -234,94 +201,51 @@ pub fn cmd_change_show(ctx: &CliCtx, id: String) -> Result<()> {
 pub fn cmd_change_close(ctx: &CliCtx, id: String) -> Result<()> {
     let repo = ctx.open_repo()?;
     set_change_status(&repo, &id, ChangeStatus::Closed, None)?;
-    if ctx.json {
-        return ctx.emit_json(&serde_json::json!({ "id": id, "status": "closed" }));
-    }
-    println!("Closed change {id}");
-    Ok(())
+    ctx.emit_or(&serde_json::json!({ "id": id, "status": "closed" }), || println!("Closed change {id}"))
 }
 
 pub fn cmd_queue_add(ctx: &CliCtx, change_id: String, expect: Option<String>) -> Result<()> {
     let repo = ctx.open_repo()?;
     let ch = queue_change_with_expect(&repo, &change_id, expect.as_deref())?;
-    if ctx.json {
-        return ctx.emit_json(&ch);
-    }
-    println!("Queued change {} -> {}", ch.id, ch.target_ref);
-    Ok(())
+    ctx.emit_or(&ch, || println!("Queued change {} -> {}", ch.id, ch.target_ref))
 }
 
 pub fn cmd_queue_list(ctx: &CliCtx) -> Result<()> {
     cmd_change_list(ctx, Some("queued".into()))
 }
 
-pub fn cmd_queue_run(
-    ctx: &CliCtx,
-    speculative: bool,
-    max_parallel: usize,
-    peers: Vec<String>,
-) -> Result<()> {
+pub fn cmd_queue_run(ctx: &CliCtx, speculative: bool, max_parallel: usize, peers: Vec<String>) -> Result<()> {
     let repo = ctx.open_repo()?;
     let outcomes = if speculative {
-        drain_merge_queue_speculative(
-            &repo,
-            SpeculativeQueueOptions {
-                max_parallel,
-                peers,
-            },
-        )?
+        drain_merge_queue_speculative(&repo, SpeculativeQueueOptions { max_parallel, peers })?
     } else {
         drain_merge_queue(&repo)?
     };
-    if ctx.json {
-        ctx.emit_json(&outcomes)?;
-        return Ok(());
-    }
-    if outcomes.is_empty() {
-        println!("Merge queue empty.");
-        return Ok(());
-    }
-    for o in outcomes {
-        let status = if o.merged { "MERGED" } else { "BLOCKED" };
-        println!(
-            "{}  [{status}]  oid={}  warm_caches={}  {}",
-            o.change_id,
-            o.result_oid.as_deref().map(short_oid).unwrap_or_else(|| "-".into()),
-            o.warm_caches_attached,
-            o.reason
-        );
-        if o.merged {
-            crate::cmd_vcs::print_union_merged(&o.union_merged);
+    ctx.emit_or(&outcomes, || {
+        if outcomes.is_empty() { println!("Merge queue empty."); return; }
+        for o in &outcomes {
+            let status = if o.merged { "MERGED" } else { "BLOCKED" };
+            let oid = o.result_oid.as_deref().map(short_oid).unwrap_or_else(|| "-".into());
+            println!("{}  [{status}]  oid={oid}  warm_caches={}  {}", o.change_id, o.warm_caches_attached, o.reason);
+            if o.merged { crate::cmd_vcs::print_union_merged(&o.union_merged); }
         }
-    }
-    Ok(())
+    })
 }
 
 pub fn cmd_review(ctx: &CliCtx, change_id: String, verdict: String, body: String) -> Result<()> {
     let repo = ctx.open_repo()?;
     let att = add_review(&repo, &change_id, &verdict, &body)?;
-    if ctx.json {
-        return ctx.emit_json(&serde_json::json!({
-            "attachment_id": att.id,
-            "change_id": change_id,
-            "verdict": verdict,
-        }));
-    }
-    println!("Recorded signed review {} (verdict={verdict}) on {change_id}", att.id);
-    Ok(())
+    ctx.emit_or(&serde_json::json!({ "attachment_id": att.id, "change_id": change_id, "verdict": verdict }), || {
+        println!("Recorded signed review {} (verdict={verdict}) on {change_id}", att.id);
+    })
 }
 
 pub fn cmd_comment(ctx: &CliCtx, _target_kind: String, target_id: String, body: String) -> Result<()> {
     let repo = ctx.open_repo()?;
     let att = add_comment(&repo, &target_id, &body, None, None)?;
-    if ctx.json {
-        return ctx.emit_json(&serde_json::json!({
-            "attachment_id": att.id,
-            "target_id": target_id,
-        }));
-    }
-    println!("Recorded signed comment {} on {target_id}", att.id);
-    Ok(())
+    ctx.emit_or(&serde_json::json!({ "attachment_id": att.id, "target_id": target_id }), || {
+        println!("Recorded signed comment {} on {target_id}", att.id);
+    })
 }
 
 pub fn cmd_release(ctx: &CliCtx, tag: String, rev: Option<String>, files: Vec<PathBuf>) -> Result<()> {
@@ -332,19 +256,19 @@ pub fn cmd_release(ctx: &CliCtx, tag: String, rev: Option<String>, files: Vec<Pa
         let oid = repo.resolve_single_rev(Some(&line), layr_core::MAIN_LAYER, &r)?.ok_or_else(|| anyhow!("cannot resolve '{r}'"))?;
         repo.set_ref(layr_core::MAIN_LAYER, &tag_ref, &oid, true)?;
     }
-    let refs_paths: Vec<&Path> = files.iter().map(|p| p.as_path()).collect();
+    let refs_paths: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
     let att = attach_release_files(&repo, &tag_ref, &refs_paths)?;
-    if ctx.json { return ctx.emit_json(&serde_json::json!({ "attachment_id": att.id, "tag_ref": tag_ref, "blobs": att.blobs.len() })); }
-    println!("Published signed release attachment {} for {tag_ref} ({} blobs)", att.id, att.blobs.len());
-    Ok(())
+    ctx.emit_or(&serde_json::json!({ "attachment_id": att.id, "tag_ref": tag_ref, "blobs": att.blobs.len() }), || {
+        println!("Published signed release attachment {} for {tag_ref} ({} blobs)", att.id, att.blobs.len());
+    })
 }
 
 pub fn cmd_screenshot(ctx: &CliCtx, target_kind: String, target_id: String, file: PathBuf, caption: String) -> Result<()> {
     let repo = ctx.open_repo()?;
     let att = attach_screenshot(&repo, &target_kind, &target_id, &file, &caption)?;
-    if ctx.json { return ctx.emit_json(&serde_json::json!({ "attachment_id": att.id, "target_kind": target_kind, "target_id": target_id })); }
-    println!("Attached signed screenshot {} to {target_kind}:{target_id}", att.id);
-    Ok(())
+    ctx.emit_or(&serde_json::json!({ "attachment_id": att.id, "target_kind": target_kind, "target_id": target_id }), || {
+        println!("Attached signed screenshot {} to {target_kind}:{target_id}", att.id);
+    })
 }
 
 pub fn cmd_protect(ctx: &CliCtx, ref_name: Option<String>, checks: Vec<String>, require_review: bool, clear: bool) -> Result<()> {
@@ -726,88 +650,41 @@ pub(crate) fn print_caches(outcomes: &CacheOutcomes) {
 }
 
 pub fn cmd_cache_warm(ctx: &CliCtx, name: Option<String>) -> Result<()> {
-    let repo = ctx.open_repo()?;
-    let line_name = ctx.active_line();
-    let line = repo.get_line(&line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+    let (repo, _, line) = ctx.open_line()?;
     let mut outcomes = warm_line(&repo, &line, name.as_slice(), None, true)?;
     report_missing(&mut outcomes, name.as_slice());
-    if ctx.json { return ctx.emit_json(&outcomes); }
-    print_caches(&outcomes);
-    Ok(())
+    ctx.emit_or(&outcomes, || print_caches(&outcomes))
+}
+
+fn format_action_cache_line(label: &str, entries: usize, hits: u64, misses: u64, direct: u64, remote: u64, remote_errs: u64) -> String {
+    let mut extra = Vec::new();
+    if direct > 0 { extra.push(format!("direct={direct}")); }
+    if remote > 0 { extra.push(format!("remote={remote}")); }
+    if remote_errs > 0 { extra.push(format!("remote_errors={remote_errs}")); }
+    if extra.is_empty() {
+        format!("Action cache ({label}): {entries} entries, hits={hits}, misses={misses}")
+    } else {
+        format!("Action cache ({label}): {entries} entries, hits={hits} ({}), misses={misses}", extra.join(", "))
+    }
 }
 
 pub fn cmd_cache_stats(ctx: &CliCtx) -> Result<()> {
     let repo = ctx.open_repo()?;
-    let st = CacheManager::stats(&repo)?;
-    let cc = ActionCache::stats(&repo.db)?;
-    let rc = RustcActionCache::stats(&repo.db)?;
+    let (st, cc, rc) = (CacheManager::stats(&repo)?, ActionCache::stats(&repo.db)?, RustcActionCache::stats(&repo.db)?);
     if ctx.json {
-        println!(
-            "{}",
-            serde_json::json!({ "caches": st, "action_cache": cc, "rustc_cache": rc })
-        );
-        return Ok(());
+        return ctx.emit_json(&serde_json::json!({ "caches": st, "action_cache": cc, "rustc_cache": rc }));
     }
-    println!(
-        "Build caches: {} entries, {:.2} MiB total ({} unpacked trees)",
-        st.cache_entry_count,
-        st.total_bytes as f64 / (1024.0 * 1024.0),
-        st.unpacked_dir_count
-    );
-    let mut extra = Vec::new();
-    if cc.direct_hits > 0 {
-        extra.push(format!("direct={}", cc.direct_hits));
-    }
-    if cc.remote_hits > 0 {
-        extra.push(format!("remote={}", cc.remote_hits));
-    }
-    if cc.remote_errors > 0 {
-        extra.push(format!("remote_errors={}", cc.remote_errors));
-    }
-    if extra.is_empty() {
-        println!(
-            "Action cache (layr-cc): {} entries, hits={}, misses={}",
-            cc.stored_entries, cc.hits, cc.misses
-        );
-    } else {
-        println!(
-            "Action cache (layr-cc): {} entries, hits={} ({}), misses={}",
-            cc.stored_entries,
-            cc.hits,
-            extra.join(", "),
-            cc.misses
-        );
-    }
+    println!("Build caches: {} entries, {:.2} MiB total ({} unpacked trees)",
+        st.cache_entry_count, st.total_bytes as f64 / (1024.0 * 1024.0), st.unpacked_dir_count);
+    println!("{}", format_action_cache_line("layr-cc", cc.stored_entries, cc.hits, cc.misses, cc.direct_hits, cc.remote_hits, cc.remote_errors));
     if cc.passthroughs > 0 {
         println!("Uncached (layr-cc): {} commands; top reasons:", cc.passthroughs);
         let mut reasons: Vec<_> = cc.passthrough_reasons.iter().collect();
         reasons.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
-        for (reason, count) in reasons.into_iter().take(10) {
-            println!("  {count:>8}  {reason}");
-        }
+        for (reason, count) in reasons.into_iter().take(10) { println!("  {count:>8}  {reason}"); }
     }
     if rc.stored_entries > 0 || rc.hits > 0 || rc.misses > 0 {
-        let mut rc_extra = Vec::new();
-        if rc.remote_hits > 0 {
-            rc_extra.push(format!("remote={}", rc.remote_hits));
-        }
-        if rc.remote_errors > 0 {
-            rc_extra.push(format!("remote_errors={}", rc.remote_errors));
-        }
-        if rc_extra.is_empty() {
-            println!(
-                "Action cache (layr-rustc): {} entries, hits={}, misses={}",
-                rc.stored_entries, rc.hits, rc.misses
-            );
-        } else {
-            println!(
-                "Action cache (layr-rustc): {} entries, hits={} ({}), misses={}",
-                rc.stored_entries,
-                rc.hits,
-                rc_extra.join(", "),
-                rc.misses
-            );
-        }
+        println!("{}", format_action_cache_line("layr-rustc", rc.stored_entries, rc.hits, rc.misses, 0, rc.remote_hits, rc.remote_errors));
     }
     Ok(())
 }
@@ -819,16 +696,11 @@ pub fn cmd_cache_sweep(ctx: &CliCtx, name: Option<String>, dry_run: bool, grace_
     // Line cache sweeps have no dry run, so `--dry-run` only lists run state.
     if !dry_run {
         let line_name = ctx.active_line();
-        let line = repo
-            .get_line(&line_name)?
-            .ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+        let line = repo.get_line(&line_name)?.ok_or_else(|| anyhow::anyhow!("line '{line_name}' not found"))?;
         let rcfg = repo.load_effective_config(Some(Path::new(&line.path)))?;
         for (cname, decl) in &rcfg.caches {
-            if name.as_ref().is_some_and(|filter| filter != cname) {
-                continue;
-            }
-            let rep = CacheManager::sweep_line_cache_path(&repo, &line_name, cname, &decl.path, &decl.adapter)?;
-            swept.push((cname.clone(), rep));
+            if name.as_ref().is_some_and(|filter| filter != cname) { continue; }
+            swept.push((cname.clone(), CacheManager::sweep_line_cache_path(&repo, &line_name, cname, &decl.path, &decl.adapter)?));
         }
     }
     if ctx.json {
@@ -839,23 +711,15 @@ pub fn cmd_cache_sweep(ctx: &CliCtx, name: Option<String>, dry_run: bool, grace_
     }
     print_run_state_sweep(&runs);
     for (cname, rep) in swept {
-        println!(
-            "Swept '{cname}': removed {} files, freed {:.2} MiB",
-            rep.removed_files,
-            rep.freed_bytes as f64 / (1024.0 * 1024.0)
-        );
+        println!("Swept '{cname}': removed {} files, freed {:.2} MiB", rep.removed_files, rep.freed_bytes as f64 / (1024.0 * 1024.0));
     }
     Ok(())
 }
 
 pub(crate) fn print_run_state_sweep(rep: &layr_core::RunStateSweep) {
     let verb = if rep.dry_run { "would remove" } else { "removed" };
-    for r in &rep.removed {
-        println!("run state {verb}: {} ({:.2} MiB)", r.path, r.bytes as f64 / (1024.0 * 1024.0));
-    }
-    for s in &rep.skipped {
-        println!("run state skipped: {} ({})", s.path, s.reason);
-    }
+    for r in &rep.removed { println!("run state {verb}: {} ({:.2} MiB)", r.path, r.bytes as f64 / (1024.0 * 1024.0)); }
+    for s in &rep.skipped { println!("run state skipped: {} ({})", s.path, s.reason); }
     if !rep.removed.is_empty() {
         println!("Run state: {verb} {} dirs, {:.2} MiB", rep.removed.len(), rep.freed_bytes as f64 / (1024.0 * 1024.0));
     }
@@ -865,105 +729,45 @@ pub fn cmd_cache_clean(ctx: &CliCtx) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line_name = ctx.active_line();
     let rep = CacheManager::clean_line_caches(&repo, &line_name)?;
-    println!(
-        "Cleaned line '{line_name}' caches: removed {} dirs, freed {:.2} MiB",
-        rep.removed_dirs,
-        rep.freed_bytes as f64 / (1024.0 * 1024.0)
-    );
+    println!("Cleaned line '{line_name}' caches: removed {} dirs, freed {:.2} MiB", rep.removed_dirs, rep.freed_bytes as f64 / (1024.0 * 1024.0));
     Ok(())
 }
 
 pub fn cmd_cache_gc(ctx: &CliCtx, max_gb: u64) -> Result<()> {
     let repo = ctx.open_repo()?;
     let rep = CacheManager::evict_lru(&repo, 3usize, max_gb * 1024 * 1024 * 1024)?;
-    if ctx.json {
-        return ctx.emit_json(&rep);
-    }
-    for p in &rep.in_use_skipped {
-        println!("in use, skipped: {p}");
-    }
-    println!(
-        "Cache GC: evicted {} entries, removed {} unpacked trees, freed {:.2} MiB",
-        rep.evicted_cache_entries,
-        rep.cleaned_unpacked_dirs,
-        rep.freed_bytes as f64 / (1024.0 * 1024.0)
-    );
-    Ok(())
+    ctx.emit_or(&rep, || {
+        for p in &rep.in_use_skipped { println!("in use, skipped: {p}"); }
+        println!("Cache GC: evicted {} entries, removed {} unpacked trees, freed {:.2} MiB",
+            rep.evicted_cache_entries, rep.cleaned_unpacked_dirs, rep.freed_bytes as f64 / (1024.0 * 1024.0));
+    })
 }
 
 pub fn cmd_cache_cc(ctx: &CliCtx, args: Vec<String>) -> Result<i32> {
     let project = ctx.require_project()?;
-    if let Some(code) = crate::cc_daemon::try_exec_via_cc_daemon(&ctx.home, &project, &args) {
-        return Ok(code);
-    }
+    if let Some(code) = crate::cc_daemon::try_exec_via_cc_daemon(&ctx.home, &project, &args) { return Ok(code); }
     let repo = ctx.open_repo()?;
     let remote = layr_net::PeerActionCache::from_repo(&repo).ok().flatten();
-    Ok(ActionCache::exec_compiler_with_remote(
-        &repo.pool,
-        &repo.db,
-        &args,
-        remote
-            .as_ref()
-            .map(|r| r as &dyn layr_cache::ActionCacheRemote),
-    ))
+    Ok(ActionCache::exec_compiler_with_remote(&repo.pool, &repo.db, &args, remote.as_ref().map(|r| r as &dyn layr_cache::ActionCacheRemote)))
 }
 
-pub fn cmd_cache_retest(
-    ctx: &CliCtx,
-    test_name: String,
-    inputs: Vec<PathBuf>,
-    command: Vec<String>,
-) -> Result<i32> {
-    let repo = ctx.open_repo()?;
-    let line_name = ctx.active_line();
-    let line = repo
-        .get_line(&line_name)?
-        .ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+pub fn cmd_cache_retest(ctx: &CliCtx, test_name: String, inputs: Vec<PathBuf>, command: Vec<String>) -> Result<i32> {
+    let (repo, _, line) = ctx.open_line()?;
     let root = PathBuf::from(&line.path);
-    let input_paths = if inputs.is_empty() {
-        vec![PathBuf::from(".")]
-    } else {
-        inputs
-    };
+    let input_paths = if inputs.is_empty() { vec![PathBuf::from(".")] } else { inputs };
     let hash = TestCache::hash_inputs(&root, &input_paths)?;
-    let lookup = TestCache::check_by_hash(&repo.pool, &repo.db, &test_name, &hash)?;
-    if lookup.is_cached_pass() {
+    if TestCache::check_by_hash(&repo.pool, &repo.db, &test_name, &hash)?.is_cached_pass() {
         println!("[retest] CACHED_PASS {test_name} (hash {})", short_oid(&hash));
         return Ok(0);
     }
-    if command.is_empty() {
-        bail!("retest miss for '{test_name}' and no command provided after `--`");
-    }
+    if command.is_empty() { bail!("retest miss for '{test_name}' and no command provided after `--`"); }
     let started = std::time::Instant::now();
-    let out = Command::new(&command[0])
-        .args(&command[1..])
-        .current_dir(&root)
-        .output()?;
+    let out = Command::new(&command[0]).args(&command[1..]).current_dir(&root).output()?;
     let code = out.status.code().unwrap_or(1);
-    let duration_ms = started.elapsed().as_millis() as u64;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    if !stdout.is_empty() {
-        print!("{stdout}");
-    }
-    if !stderr.is_empty() {
-        eprint!("{stderr}");
-    }
-    let status = if code == 0 {
-        layr_cache::TestStatus::Pass
-    } else {
-        layr_cache::TestStatus::Fail
-    };
-    TestCache::record_with_hash(
-        &repo.pool,
-        &repo.db,
-        &test_name,
-        &hash,
-        status,
-        code,
-        duration_ms,
-        stdout,
-        stderr,
-    )?;
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
+    if !stdout.is_empty() { print!("{stdout}"); }
+    if !stderr.is_empty() { eprint!("{stderr}"); }
+    let status = if code == 0 { layr_cache::TestStatus::Pass } else { layr_cache::TestStatus::Fail };
+    TestCache::record_with_hash(&repo.pool, &repo.db, &test_name, &hash, status, code, started.elapsed().as_millis() as u64, stdout, stderr)?;
     Ok(code)
 }

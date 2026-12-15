@@ -312,19 +312,12 @@ async fn handle_grpc(
     let msg = strip_grpc_frame(&body);
 
     let (grpc_status, grpc_msg, resp_proto): (u32, String, Vec<u8>) = match path.as_str() {
-        "/containerd.services.snapshots.v1.Snapshots/Prepare" => {
-            let (key, parent, labels) = decode_prepare_req(msg);
+        "/containerd.services.snapshots.v1.Snapshots/Prepare"
+        | "/containerd.services.snapshots.v1.Snapshots/View" => {
+            let kind = if path.ends_with("/Prepare") { 2 } else { 1 };
+            let (key, parent, labels) = decode_key_pair_labels_req(msg);
             let st = state.clone();
-            match tokio::task::spawn_blocking(move || st.prepare_or_view(key, parent, labels, 2)).await {
-                Ok(Ok(mounts)) => (0, String::new(), encode_mounts_resp(&mounts)),
-                Ok(Err(e)) => (13, format!("{e:#}"), Vec::new()),
-                Err(e) => (13, format!("panic: {e}"), Vec::new()),
-            }
-        }
-        "/containerd.services.snapshots.v1.Snapshots/View" => {
-            let (key, parent, labels) = decode_prepare_req(msg);
-            let st = state.clone();
-            match tokio::task::spawn_blocking(move || st.prepare_or_view(key, parent, labels, 1)).await {
+            match tokio::task::spawn_blocking(move || st.prepare_or_view(key, parent, labels, kind)).await {
                 Ok(Ok(mounts)) => (0, String::new(), encode_mounts_resp(&mounts)),
                 Ok(Err(e)) => (13, format!("{e:#}"), Vec::new()),
                 Err(e) => (13, format!("panic: {e}"), Vec::new()),
@@ -338,7 +331,7 @@ async fn handle_grpc(
             }
         }
         "/containerd.services.snapshots.v1.Snapshots/Commit" => {
-            let (name, key, labels) = decode_commit_req(msg);
+            let (name, key, labels) = decode_key_pair_labels_req(msg);
             match state.commit(name, key, labels) {
                 Ok(()) => (0, String::new(), Vec::new()),
                 Err(e) => (13, format!("{e:#}"), Vec::new()),
@@ -513,16 +506,16 @@ fn decode_map_entry(entry: &[u8]) -> Option<(String, String)> {
     if k.is_empty() { None } else { Some((k, v)) }
 }
 
-/// PrepareSnapshotRequest / ViewSnapshotRequest:
-///   1: snapshotter (string), 2: key (string), 3: parent (string), 4: labels (map<string,string>)
-fn decode_prepare_req(buf: &[u8]) -> (String, String, BTreeMap<String, String>) {
-    let mut key = String::new();
-    let mut parent = String::new();
+/// Prepare/View (`2: key, 3: parent, 4: labels`) and Commit (`2: name, 3: key, 4: labels`) share
+/// identical wire layout.
+fn decode_key_pair_labels_req(buf: &[u8]) -> (String, String, BTreeMap<String, String>) {
+    let mut first = String::new();
+    let mut second = String::new();
     let mut labels = BTreeMap::new();
     for (f, bytes) in decode_pb_fields(buf) {
         match f {
-            2 => key = String::from_utf8_lossy(&bytes).to_string(),
-            3 => parent = String::from_utf8_lossy(&bytes).to_string(),
+            2 => first = String::from_utf8_lossy(&bytes).to_string(),
+            3 => second = String::from_utf8_lossy(&bytes).to_string(),
             4 => {
                 if let Some((k, v)) = decode_map_entry(&bytes) {
                     labels.insert(k, v);
@@ -531,27 +524,7 @@ fn decode_prepare_req(buf: &[u8]) -> (String, String, BTreeMap<String, String>) 
             _ => {}
         }
     }
-    (key, parent, labels)
-}
-
-/// CommitSnapshotRequest: 1: snapshotter, 2: name, 3: key, 4: labels
-fn decode_commit_req(buf: &[u8]) -> (String, String, BTreeMap<String, String>) {
-    let mut name = String::new();
-    let mut key = String::new();
-    let mut labels = BTreeMap::new();
-    for (f, bytes) in decode_pb_fields(buf) {
-        match f {
-            2 => name = String::from_utf8_lossy(&bytes).to_string(),
-            3 => key = String::from_utf8_lossy(&bytes).to_string(),
-            4 => {
-                if let Some((k, v)) = decode_map_entry(&bytes) {
-                    labels.insert(k, v);
-                }
-            }
-            _ => {}
-        }
-    }
-    (name, key, labels)
+    (first, second, labels)
 }
 
 /// Stat/Mounts/Remove/Usage requests all carry `key` in field 2!

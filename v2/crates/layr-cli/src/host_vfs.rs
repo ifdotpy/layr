@@ -169,49 +169,30 @@ fn hub_key(project: &str, line_name: &str) -> String {
 }
 
 /// Build stacked `LayerSpec` list for a project's `layer_heads` (`main` first, then encrypted private layers).
-pub fn resolve_layer_specs(
-    home: &Path,
-    project: &str,
-    layer_heads: &BTreeMap<String, String>,
-) -> Result<Vec<LayerSpec>> {
+pub fn resolve_layer_specs(home: &Path, project: &str, layer_heads: &BTreeMap<String, String>) -> Result<Vec<LayerSpec>> {
     let repo = Repo::open(home, project)?;
     let keys = repo.all_layer_keys().unwrap_or_default();
     let mut specs = Vec::new();
-
-    // 1. Canonical Git `main` layer
-    if let Some(main_oid) = layer_heads.get("main") {
-        if let Some(commit) = repo.get_commit(main_oid)? {
-            let tree_oid = GitOid::from_hex(&commit.tree_id)?;
-            specs.push(LayerSpec::git("main", tree_oid, commit.timestamp));
-        }
+    if let Some(main_oid) = layer_heads.get("main") && let Some(commit) = repo.get_commit(main_oid)? {
+        specs.push(LayerSpec::git("main", GitOid::from_hex(&commit.tree_id)?, commit.timestamp));
     }
-
-    // 2. Stacked git / private / custom layers on top
     for layer in repo.list_layers()? {
-        if layer.name == "main" {
-            continue;
-        }
-        let Some(oid) = layer_heads.get(&layer.name) else {
-            continue;
-        };
-        let Some(commit) = repo.get_commit(oid)? else {
-            continue;
-        };
+        if layer.name == "main" { continue; }
+        let Some(oid) = layer_heads.get(&layer.name) else { continue; };
+        let Some(commit) = repo.get_commit(oid)? else { continue; };
         if layer.visibility.is_git_backed() || commit.tree_id.len() == 40 {
-            let tree_oid = GitOid::from_hex(&commit.tree_id)?;
-            specs.push(LayerSpec::git(layer.name.clone(), tree_oid, commit.timestamp));
+            specs.push(LayerSpec::git(layer.name, GitOid::from_hex(&commit.tree_id)?, commit.timestamp));
         } else {
             let tree_id = ObjectId::from_hex(&commit.tree_id)?;
             if let Some(ks) = keys.get(&layer.name)
                 && let Some(key) = ks.iter().find(|k| repo.pool.get_private_object(k, &layer.name, "tree", &tree_id).is_ok()).or_else(|| ks.first())
             {
-                specs.push(LayerSpec::encrypted(layer.name.clone(), tree_id, key.clone()));
+                specs.push(LayerSpec::encrypted(layer.name, tree_id, key.clone()));
             } else {
-                specs.push(LayerSpec::layr(layer.name.clone(), tree_id));
+                specs.push(LayerSpec::layr(layer.name, tree_id));
             }
         }
     }
-
     Ok(specs)
 }
 
@@ -260,30 +241,13 @@ pub struct VfsHostState {
 
 impl VfsHostState {
     pub fn new(home: PathBuf) -> Self {
-        let hub = Arc::new(FuseHub::new(
-            Arc::new(TreeCache::new()),
-            Arc::new(OverlapRegistry::new()),
-        ));
+        let hub = Arc::new(FuseHub::new(Arc::new(TreeCache::new()), Arc::new(OverlapRegistry::new())));
         let sync = Arc::new(crate::sync_loop::SyncCoordinator::new(home.clone()));
         sync.attach_overlap_registry(hub.overlap_registry());
         let vfs_backend = if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() {
-            if fuse_uring_available() {
-                "linux-fuse3-uring".to_string()
-            } else {
-                "linux-fuse3-devfuse".to_string()
-            }
-        } else if cfg!(target_os = "macos") {
-            "macos-fskit".to_string()
-        } else {
-            "materialized".to_string()
-        };
-        Self {
-            home,
-            hub,
-            vfs_backend,
-            sync,
-            trash_reaper: Arc::new(TrashReaperSignal::new()),
-        }
+            if fuse_uring_available() { "linux-fuse3-uring" } else { "linux-fuse3-devfuse" }
+        } else if cfg!(target_os = "macos") { "macos-fskit" } else { "materialized" }.to_string();
+        Self { home, hub, vfs_backend, sync, trash_reaper: Arc::new(TrashReaperSignal::new()) }
     }
 }
 
@@ -393,6 +357,15 @@ async fn handle_control_req(
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
     };
 
+    macro_rules! body_json {
+        ($ty:ty) => {
+            match serde_json::from_slice::<$ty>(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+            }
+        };
+    }
+
     let ok_json = || json_resp(StatusCode::OK, &serde_json::json!({ "ok": true }));
     let blocking_ok = |res: Result<Result<()>, tokio::task::JoinError>| match res {
         Ok(Ok(())) => ok_json(),
@@ -411,89 +384,81 @@ async fn handle_control_req(
                 checked_unmount: true, trash_reaper: state.trash_reaper.is_active(),
             },
         ),
-        (Method::POST, "/_host/mount") => match serde_json::from_slice::<MountLineRequest>(&body_bytes) {
-            Ok(r) => blocking_ok(tokio::task::spawn_blocking(move || mount_line_blocking(&state, r, None)).await),
-            Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
-        },
-        (Method::POST, "/_host/unmount") => match serde_json::from_slice::<UnmountLineRequest>(&body_bytes) {
-            Ok(r) => {
-                let key = hub_key(&r.project, &r.line_name);
-                match tokio::task::spawn_blocking(move || -> Result<UnmountStatus> {
-                    let gate = mount_gate(&state.home)?;
-                    gate.lock_shared()?;
-                    state.hub.unmount_line_checked(&key, r.expected_token.as_deref())
-                }).await {
-                    Ok(Ok(UnmountStatus::Detached { token_checked })) => {
-                        json_resp(StatusCode::OK, &serde_json::json!({ "ok": true, "token_checked": token_checked }))
-                    }
-                    Ok(Ok(UnmountStatus::NotMounted)) => err_resp(StatusCode::NOT_FOUND, format!("line '{}' not mounted", r.line_name)),
-                    Ok(Ok(UnmountStatus::Stale)) => err_resp(StatusCode::CONFLICT, format!("line '{}' changed concurrently while closing", r.line_name)),
-                    Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-                    Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        (Method::POST, "/_host/mount") => {
+            let r = body_json!(MountLineRequest);
+            blocking_ok(tokio::task::spawn_blocking(move || mount_line_blocking(&state, r, None)).await)
+        }
+        (Method::POST, "/_host/unmount") => {
+            let r = body_json!(UnmountLineRequest);
+            let key = hub_key(&r.project, &r.line_name);
+            match tokio::task::spawn_blocking(move || -> Result<UnmountStatus> {
+                let gate = mount_gate(&state.home)?;
+                gate.lock_shared()?;
+                state.hub.unmount_line_checked(&key, r.expected_token.as_deref())
+            }).await {
+                Ok(Ok(UnmountStatus::Detached { token_checked })) => {
+                    json_resp(StatusCode::OK, &serde_json::json!({ "ok": true, "token_checked": token_checked }))
                 }
+                Ok(Ok(UnmountStatus::NotMounted)) => err_resp(StatusCode::NOT_FOUND, format!("line '{}' not mounted", r.line_name)),
+                Ok(Ok(UnmountStatus::Stale)) => err_resp(StatusCode::CONFLICT, format!("line '{}' changed concurrently while closing", r.line_name)),
+                Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+                Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
             }
-            Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
-        },
-        (Method::POST, "/_host/recover") => match serde_json::from_slice::<RecoverLineRequest>(&body_bytes) {
-            Ok(r) => blocking_ok(tokio::task::spawn_blocking(move || {
+        }
+        (Method::POST, "/_host/recover") => {
+            let r = body_json!(RecoverLineRequest);
+            blocking_ok(tokio::task::spawn_blocking(move || {
                 let repo = Repo::open(&state.home, &r.project)?;
                 recovery::recover_line(&state, &repo, &r.line_name, true)
-            }).await),
-            Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
-        },
+            }).await)
+        }
         (Method::POST, "/_host/reap") => {
             state.trash_reaper.notify();
             ok_json()
         }
-        (Method::POST, "/_host/checkpoint") => match serde_json::from_slice::<CheckpointRequest>(&body_bytes) {
-            Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
-            Ok(r) => {
-                let key = hub_key(&r.project, &r.line_name);
-                match state.hub.get_line(&key) {
-                    None => err_resp(StatusCode::NOT_FOUND, format!("line '{key}' not mounted")),
-                    Some(vfs) => match vfs.checkpoint(&r.label) {
-                        Ok(epoch) => json_resp(StatusCode::OK, &CheckpointResponse { epoch }),
-                        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-                    },
-                }
+        (Method::POST, "/_host/checkpoint") => {
+            let r = body_json!(CheckpointRequest);
+            let key = hub_key(&r.project, &r.line_name);
+            let Some(vfs) = state.hub.get_line(&key) else {
+                return err_resp(StatusCode::NOT_FOUND, format!("line '{key}' not mounted"));
+            };
+            match vfs.checkpoint(&r.label) {
+                Ok(epoch) => json_resp(StatusCode::OK, &CheckpointResponse { epoch }),
+                Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
             }
-        },
-        (Method::POST, "/_host/rollback") => match serde_json::from_slice::<RollbackRequest>(&body_bytes) {
-            Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
-            Ok(r) => {
-                let key = hub_key(&r.project, &r.line_name);
-                let Some(vfs) = state.hub.get_line(&key) else {
-                    return err_resp(StatusCode::NOT_FOUND, format!("line '{key}' not mounted"));
-                };
-                let Some(target) = r.epoch.or_else(|| vfs.epochs().iter().rev().find(|e| e.frozen).map(|e| e.epoch_id)) else {
-                    return err_resp(StatusCode::BAD_REQUEST, "no checkpoints saved on live mount");
-                };
-                match state.hub.rollback_line(&key, target) {
-                    Ok(_) => json_resp(StatusCode::OK, &CheckpointResponse { epoch: target }),
-                    Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-                }
+        }
+        (Method::POST, "/_host/rollback") => {
+            let r = body_json!(RollbackRequest);
+            let key = hub_key(&r.project, &r.line_name);
+            let Some(vfs) = state.hub.get_line(&key) else {
+                return err_resp(StatusCode::NOT_FOUND, format!("line '{key}' not mounted"));
+            };
+            let Some(target) = r.epoch.or_else(|| vfs.epochs().iter().rev().find(|e| e.frozen).map(|e| e.epoch_id)) else {
+                return err_resp(StatusCode::BAD_REQUEST, "no checkpoints saved on live mount");
+            };
+            match state.hub.rollback_line(&key, target) {
+                Ok(_) => json_resp(StatusCode::OK, &CheckpointResponse { epoch: target }),
+                Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
             }
-        },
-        (Method::POST, "/_host/fork") => match serde_json::from_slice::<ForkLineRequest>(&body_bytes) {
-            Ok(r) => blocking_ok(tokio::task::spawn_blocking(move || fork_line_blocking(&state, r)).await),
-            Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
-        },
-        (Method::POST, "/_host/switch-base") => match serde_json::from_slice::<SwitchBaseRequest>(&body_bytes) {
-            Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
-            Ok(r) => {
-                let key = hub_key(&r.project, &r.line_name);
-                let Some(vfs) = state.hub.get_line(&key) else {
-                    return err_resp(StatusCode::NOT_FOUND, format!("line '{key}' not mounted"));
-                };
-                match resolve_layer_specs(&state.home, &r.project, &r.layer_heads)
-                    .and_then(|specs| state.hub.switch_base_line(&key, specs, Some(r.baseline_mtime), r.reset_upper, &r.clear_paths))
-                    .and_then(|_| recovery::save_baseline(&vfs))
-                {
-                    Ok(_) => ok_json(),
-                    Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-                }
+        }
+        (Method::POST, "/_host/fork") => {
+            let r = body_json!(ForkLineRequest);
+            blocking_ok(tokio::task::spawn_blocking(move || fork_line_blocking(&state, r)).await)
+        }
+        (Method::POST, "/_host/switch-base") => {
+            let r = body_json!(SwitchBaseRequest);
+            let key = hub_key(&r.project, &r.line_name);
+            let Some(vfs) = state.hub.get_line(&key) else {
+                return err_resp(StatusCode::NOT_FOUND, format!("line '{key}' not mounted"));
+            };
+            match resolve_layer_specs(&state.home, &r.project, &r.layer_heads)
+                .and_then(|specs| state.hub.switch_base_line(&key, specs, Some(r.baseline_mtime), r.reset_upper, &r.clear_paths))
+                .and_then(|_| recovery::save_baseline(&vfs))
+            {
+                Ok(_) => ok_json(),
+                Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
             }
-        },
+        }
         (Method::GET, "/_host/overlaps") => {
             let params = parse_query(&query);
             let (project, line) = (params.get("project").cloned().unwrap_or_default(), params.get("line").cloned().unwrap_or_default());
@@ -560,18 +525,15 @@ fn percent_encode(s: &str) -> String {
 }
 
 fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
+    let (bytes, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(v) = u8::from_str_radix(hex_str, 16) {
-                    out.push(v);
-                    i += 3;
-                    continue;
-                }
-            }
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(v) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -684,6 +646,7 @@ pub fn save_host_state(home: &Path, st: &HostStateFile) -> Result<()> {
 fn blocking_client() -> Result<reqwest::blocking::Client> {
     Ok(reqwest::blocking::Client::builder()
         .no_proxy()
+        .tls_certs_only(std::iter::empty())
         .connect_timeout(std::time::Duration::from_millis(500))
         .timeout(std::time::Duration::from_secs(10))
         .build()?)
@@ -1282,28 +1245,18 @@ pub fn write_macos_fskit_manifest(home: &Path, req: &MountLineRequest, register:
 }
 
 fn build_fskit_layers_json(home: &Path, project: &str, layer_heads: &BTreeMap<String, String>) -> Result<String> {
-    let repo = Repo::open(home, project)?;
-    let keys = repo.all_layer_keys().unwrap_or_default();
-    let mut specs = Vec::new();
-    if let Some(oid) = layer_heads.get("main") && let Some(c) = repo.get_commit(oid)? {
-        specs.push(serde_json::json!({ "kind": "git", "name": "main", "root_tree": c.tree_id, "default_mtime": c.timestamp }));
-    }
-    for layer in repo.list_layers()? {
-        if layer.name == "main" { continue; }
-        let Some(oid) = layer_heads.get(&layer.name) else { continue; };
-        let Some(c) = repo.get_commit(oid)? else { continue; };
-        if layer.visibility.is_git_backed() || c.tree_id.len() == 40 {
-            specs.push(serde_json::json!({ "kind": "git", "name": layer.name, "root_tree": c.tree_id, "default_mtime": c.timestamp }));
-        } else if let Some(ks) = keys.get(&layer.name)
-            && let Some(key) = ObjectId::from_hex(&c.tree_id).ok()
-                .and_then(|tid| ks.iter().find(|k| repo.pool.get_private_object(k, &layer.name, "tree", &tid).is_ok()))
-                .or_else(|| ks.first())
-        {
-            specs.push(serde_json::json!({ "kind": "encrypted", "name": layer.name, "root_tree": c.tree_id, "key_base64": key.to_base64() }));
-        } else {
-            specs.push(serde_json::json!({ "kind": "layr", "name": layer.name, "root_tree": c.tree_id }));
-        }
-    }
+    use layr_vfs_core::LayerSource;
+    let specs: Vec<serde_json::Value> = resolve_layer_specs(home, project, layer_heads)?.into_iter().map(|spec| match spec.source {
+        LayerSource::GitTree { root_tree, default_mtime } => serde_json::json!({
+            "kind": "git", "name": spec.name, "root_tree": root_tree.to_hex(), "default_mtime": default_mtime,
+        }),
+        LayerSource::EncryptedTree { root_tree, key, .. } => serde_json::json!({
+            "kind": "encrypted", "name": spec.name, "root_tree": root_tree.to_hex(), "key_base64": key.to_base64(),
+        }),
+        LayerSource::LayrTree { root_tree } => serde_json::json!({
+            "kind": "layr", "name": spec.name, "root_tree": root_tree.to_hex(),
+        }),
+    }).collect();
     Ok(serde_json::to_string(&specs)?)
 }
 

@@ -18,7 +18,7 @@ pub mod vfs;
 pub use access_log::{VfsAccessRecorder, VfsAccessTrace};
 pub use chunk_cache::{
     AssetBudgetStats, AssetEvictionStats, AssetHydrationBudget, ChunkCache, ChunkCacheKey,
-    ChunkCacheStats, DEFAULT_CHUNK_CACHE_BYTES,
+    ChunkCacheStats, StampedLru, DEFAULT_CHUNK_CACHE_BYTES,
 };
 pub use epoch::{EpochInfo, EpochManager, OverlaySnapshot};
 pub use fd_cache::{FdCache, FdCacheStats, FdMode, DEFAULT_FD_CACHE_CAPACITY};

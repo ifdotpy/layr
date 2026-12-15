@@ -205,7 +205,7 @@ fn fork_and_close_scale_as_o_1_db_work_with_zero_hashing() {
         SqlWriteTxns: Scaling::Const,
     });
 
-    // Warm the freshly forked lines past the racy-ctime window so clean `close` hits stat_cache.
+    // Warm the new line's stat_cache once, then close must do zero hashing and O(N) stat calls.
     wait_past_racy_ctime_window(forked_sec);
     fx100.layr(&fx100.line("feat"), ["status", "--json"]).ok().unwrap();
     fx200.layr(&fx200.line("feat"), ["status", "--json"]).ok().unwrap();
