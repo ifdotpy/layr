@@ -106,13 +106,14 @@ for a in "$@"; do
     -o) out=$a; prev=; continue ;;
     -MF) mf=$a; prev=; continue ;;
     -MQ|-MT) tgt=$a; prev=; continue ;;
+    -isysroot) prev=; continue ;;
     -mllvm) case "$a" in -*) ;; *) echo "bad -mllvm value $a" >&2; exit 7 ;; esac; prev=; continue ;;
   esac
   case "$a" in
     --version) echo "layr test stub clang 1.0"; exit 0 ;;
     -E) mode=E ;;
     -c) mode=C ;;
-    -o|-MF|-MQ|-MT|-mllvm) prev=$a ;;
+    -o|-MF|-MQ|-MT|-mllvm|-isysroot) prev=$a ;;
     -MD|-MMD|-M) md=1 ;;
     --warning-suppression-mappings=*) supp=${a#*=} ;;
     -*) ;;
@@ -432,4 +433,116 @@ __attribute__((objc_root_class)) @interface Box { id item; } - (int)value; @end
     assert_eq!(fs::read(a.join("obj/a.o")).unwrap(), object);
     let stats = ActionCache::stats(&checkout.repo.db).unwrap();
     assert_eq!((stats.hits, stats.misses, stats.passthroughs), (1, 1, 0));
+}
+
+// Two commands from `ninja -t commands` (Chromium, macOS arm64), with fewer -D and -W flags.
+const ICU_FLAGS: &str = "-DU_COMMON_IMPLEMENTATION -DCR_CLANG_REVISION=\"llvmorg-23-init-19482-g53d18800-1\" -DNDEBUG -I../.. \
+    -Igen -fno-delete-null-pointer-checks -fno-strict-overflow -fno-ident -fno-math-errno \
+    -fno-strict-aliasing -fstack-protector -fcolor-diagnostics -fdiagnostics-show-inlining-chain \
+    -fmerge-all-constants -fcrash-diagnostics-dir=../clang-crashreports -fno-lifetime-dse -mllvm \
+    -instcombine-lower-dbg-declare=0 -mllvm -split-threshold-for-reg-with-hint=0 -ffp-contract=off \
+    -fcomplete-member-pointers --target=arm64-apple-macos -mno-outline -Wno-builtin-macro-redefined \
+    -D__DATE__= -D__TIME__= -D__TIMESTAMP__= -ffile-compilation-dir=. -no-canonical-prefixes \
+    --warning-suppression-mappings=../../build/config/warning_suppression.txt \
+    -ftrivial-auto-var-init=pattern -O2 -fno-omit-frame-pointer -g0 -isysroot ../../build/sdk \
+    -mmacos-version-min=13.0 -fsanitize=array-bounds -fsanitize-trap=array-bounds \
+    -fsanitize-ignore-for-ubsan-feature=array-bounds -Wno-unsafe-buffer-usage-in-static-sized-array \
+    -fsanitize=return -fsanitize-trap=return -fsanitize-ignore-for-ubsan-feature=return -fvisibility=hidden \
+    -Wheader-hygiene -Wall -Wno-c++11-narrowing -Werror -std=c++23 -Wno-trigraphs -fno-exceptions \
+    -nostdinc++ -isystem../../third_party/libc++/src/include -isystem../../third_party/libc++abi/src/include \
+    -fvisibility-inlines-hidden -frtti -Wno-invalid-offsetof \
+    -fmodule-name=//third_party/icu:icuuc_private_Private";
+const LIBCXXABI_FLAGS: &str = "-DLIBCXXABI_SILENT_TERMINATE -D_LIBCPP_CONSTINIT=constinit -DNDEBUG -I../../third_party/libc++/src/src \
+    -I../.. -Igen -fno-delete-null-pointer-checks -fno-strict-overflow -fno-ident -fno-math-errno \
+    -fno-strict-aliasing -fstack-protector -fcolor-diagnostics -fdiagnostics-show-inlining-chain \
+    -fmerge-all-constants -fcrash-diagnostics-dir=../clang-crashreports -fno-lifetime-dse -mllvm \
+    -instcombine-lower-dbg-declare=0 -mllvm -split-threshold-for-reg-with-hint=0 -ffp-contract=off \
+    -fcomplete-member-pointers --target=arm64-apple-macos -mno-outline -Wno-builtin-macro-redefined \
+    -D__DATE__= -D__TIME__= -D__TIMESTAMP__= -ffile-compilation-dir=. -no-canonical-prefixes \
+    --warning-suppression-mappings=../../build/config/warning_suppression.txt \
+    -ftrivial-auto-var-init=pattern -O2 -fno-omit-frame-pointer -g0 -isysroot ../../build/sdk \
+    -mmacos-version-min=13.0 -fsanitize=array-bounds -fsanitize-trap=array-bounds \
+    -fsanitize-ignore-for-ubsan-feature=array-bounds -Wno-unsafe-buffer-usage-in-static-sized-array \
+    -fsanitize=return -fsanitize-trap=return -fsanitize-ignore-for-ubsan-feature=return -Wheader-hygiene \
+    -Wall -Werror -fstrict-aliasing -Wundef -Wno-ignored-attributes -fPIC -fvisibility=default -std=c++23 \
+    -Wno-trigraphs -nostdinc++ -isystem../../third_party/libc++/src/include \
+    -isystem../../third_party/libc++abi/src/include -Wno-invalid-offsetof -fexceptions -frtti -std=c++26 \
+    -fmodule-name=//buildtools/third_party/libc++abi:libc++abi_Private";
+
+#[test]
+fn chromium_rtti_and_exception_targets_miss_then_hit() {
+    for (name, flags) in [("icu", ICU_FLAGS), ("libcxxabi", LIBCXXABI_FLAGS)] {
+        let checkout = Checkout::new(name);
+        let compiler = stub_compiler(&checkout.root);
+        let a = checkout.out("A");
+        let args = command(&compiler, &flags.split_whitespace().collect::<Vec<_>>());
+        assert_eq!(checkout.build(&a, &args), Ok("miss"), "{name}");
+        let object = fs::read(a.join("obj/a.o")).unwrap();
+        fs::remove_file(a.join("obj/a.o")).unwrap();
+        assert_eq!(checkout.build(&a, &args), Ok("hit"), "{name}");
+        assert_eq!(fs::read(a.join("obj/a.o")).unwrap(), object);
+    }
+}
+
+// The last flag of an on/off pair wins in the compiler, so the key must keep
+// the command order. A set of flags would share one object between both orders.
+#[test]
+fn opposite_flags_are_accepted_and_keyed_in_command_order() {
+    let checkout = Checkout::new("order");
+    let ctx = ActionExecCtx { cwd: checkout.out("A"), ..ActionExecCtx::from_current_process() };
+    let source = blake3::hash(b"");
+    let key = |flags: &[&str]| {
+        let parsed = checkout.parse(&command("clang++", flags)).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
+        compute_direct_key("clang++\0stub", &parsed, &source, &ctx)
+    };
+    for (a, b) in [
+        ("-std=c++23", "-std=c++26"),
+        ("-fno-strict-aliasing", "-fstrict-aliasing"),
+        ("-fno-exceptions", "-fexceptions"),
+        ("-fno-rtti", "-frtti"),
+        ("-fno-common", "-fcommon"),
+        ("-fno-omit-frame-pointer", "-fomit-frame-pointer"),
+        ("-ffunction-sections", "-fno-function-sections"),
+        ("-fdata-sections", "-fno-data-sections"),
+        ("-fvisibility-inlines-hidden", "-fno-visibility-inlines-hidden"),
+        ("-fvisibility=hidden", "-fvisibility=default"),
+        ("-fno-math-errno", "-fmath-errno"),
+        ("-fno-delete-null-pointer-checks", "-fdelete-null-pointer-checks"),
+        ("-fno-strict-overflow", "-fstrict-overflow"),
+        ("-fno-ident", "-fident"),
+        ("-fmerge-all-constants", "-fno-merge-all-constants"),
+        ("-fno-lifetime-dse", "-flifetime-dse"),
+        ("-fcomplete-member-pointers", "-fno-complete-member-pointers"),
+        ("-fdiagnostics-show-inlining-chain", "-fno-diagnostics-show-inlining-chain"),
+        ("-mno-outline", "-moutline"),
+        ("-fPIC", "-fno-PIC"),
+        ("-fpic", "-fno-pic"),
+        ("-fPIE", "-fno-PIE"),
+        ("-fpie", "-fno-pie"),
+        ("-fobjc-weak", "-fno-objc-weak"),
+        ("-fblocks", "-fno-blocks"),
+    ] {
+        let keys = [key(&[]), key(&[a]), key(&[b]), key(&[a, b]), key(&[b, a])];
+        for (i, x) in keys.iter().enumerate() {
+            assert!(!keys[..i].contains(x), "{a} and {b} share a key");
+        }
+    }
+
+    if !system_clang() {
+        return;
+    }
+    // A real compiler: each order has its own object, and a hit returns that object.
+    fs::write(checkout.root.join("src/a.cc"), "long value() { return __cplusplus; }\n").unwrap();
+    let a = checkout.out("A");
+    let old_last = command("clang++", &["-std=c++20", "-std=c++17"]);
+    let new_last = command("clang++", &["-std=c++17", "-std=c++20"]);
+    let build = |args: &[String], want: &'static str| {
+        assert_eq!(checkout.build(&a, args), Ok(want));
+        let object = fs::read(a.join("obj/a.o")).unwrap();
+        fs::remove_file(a.join("obj/a.o")).unwrap();
+        object
+    };
+    let (old, new) = (build(&old_last, "miss"), build(&new_last, "miss"));
+    assert_ne!(old, new);
+    assert_eq!((build(&old_last, "hit"), build(&new_last, "hit")), (old, new));
 }
