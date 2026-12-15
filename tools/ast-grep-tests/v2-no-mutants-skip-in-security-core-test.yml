@@ -1,0 +1,38 @@
+id: v2-no-mutants-skip-in-security-core
+valid:
+  - |
+    pub fn seal(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
+        let _ = "mutants::skip";
+        plaintext.to_vec()
+    }
+invalid:
+  - |
+    #[mutants::skip]
+    pub fn seal(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
+        plaintext.to_vec()
+    }
+  - |
+    #[mutants :: skip]
+    pub fn seal_spaced() {}
+  - |
+    #[::mutants::skip]
+    pub fn seal_rooted() {}
+  - |
+    #![mutants::skip]
+    pub fn seal_inner() {}
+  - |
+    #[mutants/**/::skip]
+    pub fn seal_block_comment() {}
+  - |
+    #[mutants:: // bypass
+    skip]
+    pub fn seal_line_comment() {}
+  - |
+    #[cfg_attr(test, mutants::skip)]
+    pub fn verify_sig() -> bool { true }
+  - |
+    #[cfg_attr(test, mutants/* */::skip)]
+    pub fn verify_sig_comment() -> bool { true }
+  - |
+    #[cfg_attr(test, ::mutants/* */::/* */skip)]
+    pub fn verify_sig_rooted_comment() -> bool { true }

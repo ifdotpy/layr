@@ -28,7 +28,8 @@ pub struct TestConfig {
     #[serde(default)]
     pub strict: bool,
     /// If true, golden files and generated README tables are updated in place.
-    #[serde(default)]
+    /// Controlled exclusively via `UPDATE_EXPECT=1` (cannot be committed in `testkit.toml`).
+    #[serde(skip)]
     pub update_expect: bool,
 }
 
@@ -103,6 +104,9 @@ mod tests {
 
         let err = toml::from_str::<TestConfig>(r#"required_backends = ["btrsf"]"#).unwrap_err();
         assert!(err.to_string().contains("unknown variant"), "{err}");
+
+        let err = toml::from_str::<TestConfig>("update_expect = true\n").unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
     }
 
     #[test]

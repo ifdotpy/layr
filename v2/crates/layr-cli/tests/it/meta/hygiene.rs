@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 
 use layr_objects::cost::Cost;
 use syn::visit::{self, Visit};
-use syn::{Attribute, Expr, ExprCall, ExprPath, Item, ItemFn, ItemImpl, ItemMod};
+use syn::{
+    Attribute, Expr, ExprCall, ExprPath, ImplItemFn, Item, ItemConst, ItemFn, ItemImpl, ItemMod,
+    ItemStatic, ItemTrait, TraitItemFn,
+};
 
 const CLOSED_PILLARS: &[&str] = &["caches", "fs", "network", "surface", "vcs", "workflows"];
 const MAX_SCENARIO_DIR_DEPTH: usize = 3;
@@ -104,6 +107,27 @@ fn check_dir_depth_and_orphans(dir: &Path, depth: usize, errors: &mut Vec<String
             continue;
         }
         if meta.is_dir() {
+            if name == "snapshots" {
+                if depth < 2 {
+                    errors.push(format!(
+                        "snapshots/ directory is only permitted inside area/scenario dirs (depth >= 2): {}",
+                        path.display()
+                    ));
+                    continue;
+                }
+                // Co-located `insta` snapshot directories may contain ONLY `.snap` files (no `.rs` or subdirs).
+                for snap_entry in fs::read_dir(&path).unwrap() {
+                    let sp = snap_entry.unwrap().path();
+                    let sm = fs::symlink_metadata(&sp).unwrap();
+                    if !sm.is_file() || sp.extension().and_then(|e| e.to_str()) != Some("snap") {
+                        errors.push(format!(
+                            "snapshots/ directory may contain only .snap files: {}",
+                            sp.display()
+                        ));
+                    }
+                }
+                continue;
+            }
             on_disk.insert(name);
             check_dir_depth_and_orphans(&path, depth + 1, errors);
         } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
@@ -200,6 +224,72 @@ fn is_permanently_disabled_cfg(attr: &Attribute) -> bool {
     disabled
 }
 
+/// Three-valued logic for evaluating `#[cfg(...)]` under production compilation (`test = false`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProdCfg {
+    /// Definitely compiles in production (e.g., `not(test)`, `all()`).
+    True,
+    /// Definitely excluded in production (e.g., `test`, `all(test, not(feature = "x"))`, `any()`).
+    False,
+    /// Depends on platform/feature flags (may compile in production, e.g., `unix`, `feature = "x"`).
+    Unknown,
+}
+
+impl ProdCfg {
+    fn not(self) -> Self {
+        match self {
+            ProdCfg::True => ProdCfg::False,
+            ProdCfg::False => ProdCfg::True,
+            ProdCfg::Unknown => ProdCfg::Unknown,
+        }
+    }
+
+    fn and(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (ProdCfg::False, _) | (_, ProdCfg::False) => ProdCfg::False,
+            (ProdCfg::True, ProdCfg::True) => ProdCfg::True,
+            _ => ProdCfg::Unknown,
+        }
+    }
+
+    fn or(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (ProdCfg::True, _) | (_, ProdCfg::True) => ProdCfg::True,
+            (ProdCfg::False, ProdCfg::False) => ProdCfg::False,
+            _ => ProdCfg::Unknown,
+        }
+    }
+}
+
+fn eval_cfg_ast(meta: &syn::Meta) -> ProdCfg {
+    match meta {
+        syn::Meta::Path(p) => {
+            if p.is_ident("test") {
+                ProdCfg::False
+            } else {
+                ProdCfg::Unknown
+            }
+        }
+        syn::Meta::NameValue(_) => ProdCfg::Unknown,
+        syn::Meta::List(list) => {
+            let Ok(nested) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) else {
+                return ProdCfg::Unknown;
+            };
+            if list.path.is_ident("all") {
+                nested.iter().fold(ProdCfg::True, |acc, m| acc.and(eval_cfg_ast(m)))
+            } else if list.path.is_ident("any") {
+                nested.iter().fold(ProdCfg::False, |acc, m| acc.or(eval_cfg_ast(m)))
+            } else if list.path.is_ident("not") {
+                nested.first().map(eval_cfg_ast).unwrap_or(ProdCfg::Unknown).not()
+            } else {
+                ProdCfg::Unknown
+            }
+        }
+    }
+}
+
 fn is_test_attr(attr: &Attribute) -> bool {
     if attr.path().is_ident("test") {
         return true;
@@ -207,37 +297,12 @@ fn is_test_attr(attr: &Attribute) -> bool {
     if !attr.path().is_ident("cfg") {
         return false;
     }
-    fn check_meta(meta: syn::meta::ParseNestedMeta<'_>) -> syn::Result<bool> {
-        if meta.path.is_ident("test") {
-            return Ok(true);
-        }
-        if meta.path.is_ident("all") {
-            let mut found = false;
-            meta.parse_nested_meta(|nested| {
-                if check_meta(nested)? {
-                    found = true;
-                }
-                Ok(())
-            })?;
-            return Ok(found);
-        }
-        if meta.input.peek(syn::token::Paren) {
-            let _content;
-            syn::parenthesized!(_content in meta.input);
-            let _: syn::Expr = _content.parse().unwrap_or_else(|_| syn::parse_quote!(()));
-        } else if meta.input.peek(syn::Token![=]) {
-            let _: syn::Expr = meta.value()?.parse()?;
-        }
-        Ok(false)
-    }
-    let mut matched = false;
-    let _ = attr.parse_nested_meta(|meta| {
-        if check_meta(meta)? {
-            matched = true;
-        }
-        Ok(())
-    });
-    matched
+    let Ok(nested) = attr.parse_args_with(
+        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+    ) else {
+        return false;
+    };
+    nested.len() == 1 && eval_cfg_ast(&nested[0]) == ProdCfg::False
 }
 
 fn has_test_attr(attrs: &[Attribute]) -> bool {
@@ -312,6 +377,41 @@ impl<'ast> Visit<'ast> for CostCallCollector {
             return;
         }
         visit::visit_item_impl(self, node);
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast ImplItemFn) {
+        if has_test_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_impl_item_fn(self, node);
+    }
+
+    fn visit_item_trait(&mut self, node: &'ast ItemTrait) {
+        if has_test_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_item_trait(self, node);
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'ast TraitItemFn) {
+        if has_test_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_trait_item_fn(self, node);
+    }
+
+    fn visit_item_const(&mut self, node: &'ast ItemConst) {
+        if has_test_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_item_const(self, node);
+    }
+
+    fn visit_item_static(&mut self, node: &'ast ItemStatic) {
+        if has_test_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_item_static(self, node);
     }
 
     fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
@@ -436,4 +536,31 @@ fn every_cost_counter_is_instrumented_in_production_code() {
         missing.is_empty(),
         "Cost counters defined in layr-objects/src/cost.rs have no production inc()/add() call site: {missing:?}"
     );
+}
+
+#[test]
+fn cfg_predicate_classification_handles_nested_logic() {
+    let cases = [
+        ("#[cfg(test)] fn f() {}", true),
+        ("#[cfg(test,)] fn f() {}", true),
+        ("#[cfg(all(test, not(feature = \"x\")))] fn f() {}", true),
+        ("#[cfg(all(test, not(feature = \"x\")),)] fn f() {}", true),
+        ("#[cfg(all(not(feature = \"x\"), test))] fn f() {}", true),
+        ("#[cfg(not(not(test)))] fn f() {}", true),
+        ("#[cfg(any(test, all(test, unix)))] fn f() {}", true),
+        ("#[cfg(any())] fn f() {}", true),
+        ("#[cfg(any(test, unix))] fn f() {}", false),
+        ("#[cfg(not(test))] fn f() {}", false),
+        ("#[cfg(unix)] fn f() {}", false),
+        ("#[cfg(all(unix, not(test)))] fn f() {}", false),
+    ];
+    for (src, expected_test_only) in cases {
+        let file = syn::parse_file(src).unwrap_or_else(|e| panic!("parse `{src}`: {e}"));
+        let Item::Fn(f) = &file.items[0] else { panic!("expected fn") };
+        assert_eq!(
+            has_test_attr(&f.attrs),
+            expected_test_only,
+            "misclassified `{src}`"
+        );
+    }
 }

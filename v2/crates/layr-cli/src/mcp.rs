@@ -765,6 +765,8 @@ mod tests {
         assert!(!names.contains(&"layr_blame"), "layr_blame is folded into layr_why");
         assert!(!names.contains(&"layr_sys_stats"), "layr_sys_stats is CLI-only");
 
+        insta::assert_json_snapshot!("mcp_tools_list", list["result"]);
+
         // Notifications must produce no reply.
         assert!(handle_mcp_line(
             &ctx,

@@ -335,7 +335,9 @@ pub fn check_version_output(adapter_name: &str, op: &str, version_output: &str) 
     let trimmed = version_output.trim_start();
     let gates = if adapter_id == "exec" && op == "identity" {
         let manifest = builtin_manifests().get("exec");
-        let prog = if trimmed.starts_with("Apple clang version ") {
+        let prog = if trimmed.starts_with("Apple clang version ")
+            || trimmed.starts_with("Apple LLVM version ")
+        {
             Some("apple-clang")
         } else if trimmed.contains("clang version ") || matches!(canonical, "clang" | "clang++") {
             Some("clang")

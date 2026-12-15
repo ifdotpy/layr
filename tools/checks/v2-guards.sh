@@ -18,10 +18,15 @@ metadata = json.loads(subprocess.check_output([
     "cargo", "metadata", "--locked", "--no-deps", "--format-version=1", "--manifest-path", "v2/Cargo.toml",
 ]))
 core = next(p for p in metadata["packages"] if p["name"] == "layr-core")
-allowed = set(metadata["metadata"]["layers"]["layr-core"]["dependencies"])
-unexpected = {d["name"] for d in core["dependencies"]} - allowed
-if unexpected:
-    sys.exit(f"layr-core: unlisted dependencies {sorted(unexpected)}. Keep tool-specific code in adapters.")
+layer_meta = metadata["metadata"]["layers"]["layr-core"]
+allowed_prod = set(layer_meta["dependencies"])
+allowed_dev = set(layer_meta.get("dev_dependencies", []))
+unexpected_prod = {d["name"] for d in core["dependencies"] if d["kind"] != "dev"} - allowed_prod
+unexpected_dev = {d["name"] for d in core["dependencies"] if d["kind"] == "dev"} - (allowed_prod | allowed_dev)
+if unexpected_prod:
+    sys.exit(f"layr-core: unlisted production dependencies {sorted(unexpected_prod)}. Keep tool-specific code in adapters.")
+if unexpected_dev:
+    sys.exit(f"layr-core: unlisted dev dependencies {sorted(unexpected_dev)}.")
 PYTHON
 
 echo "==> 3. CLI help (-h and --help) compactness budget"

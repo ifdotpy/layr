@@ -1,0 +1,12 @@
+---
+source: crates/layr-cli/tests/it/scenarios/surface/cli/json_contracts.rs
+expression: status_val
+---
+{
+  "changes_by_layer": {},
+  "layer_heads": {
+    "main": "[oid]"
+  },
+  "line": "main",
+  "overlaps": {}
+}

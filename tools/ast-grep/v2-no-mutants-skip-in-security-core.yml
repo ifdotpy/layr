@@ -1,0 +1,35 @@
+id: v2-no-mutants-skip-in-security-core
+language: Rust
+severity: error
+message: Do not suppress mutation testing with `#[mutants::skip]` inside security-critical core modules (`crypto.rs`, `layer.rs`, `peer.rs`, `repo_gc.rs`).
+files:
+  - v2/crates/layr-objects/src/crypto.rs
+  - v2/crates/layr-core/src/layer.rs
+  - v2/crates/layr-net/src/peer.rs
+  - v2/crates/layr-core/src/repo_gc.rs
+rule:
+  any:
+    - kind: attribute_item
+      has:
+        stopBy: end
+        any:
+          - pattern: mutants::skip
+          - pattern: ::mutants::skip
+          - kind: identifier
+            regex: '^skip$'
+            follows:
+              stopBy: end
+              kind: identifier
+              regex: '^mutants$'
+    - kind: inner_attribute_item
+      has:
+        stopBy: end
+        any:
+          - pattern: mutants::skip
+          - pattern: ::mutants::skip
+          - kind: identifier
+            regex: '^skip$'
+            follows:
+              stopBy: end
+              kind: identifier
+              regex: '^mutants$'

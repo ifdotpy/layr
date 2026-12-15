@@ -1,0 +1,395 @@
+---
+source: crates/layr-cli/src/mcp.rs
+expression: "list[\"result\"]"
+---
+{
+  "tools": [
+    {
+      "description": "Status, next steps and overlaps.",
+      "inputSchema": {
+        "properties": {
+          "cwd": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "layr_status"
+    },
+    {
+      "description": "Line origins, reviews, checks and sibling edits.",
+      "inputSchema": {
+        "properties": {
+          "cwd": {
+            "type": "string"
+          },
+          "end_line": {
+            "type": "integer"
+          },
+          "layer": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "rev": {
+            "type": "string"
+          },
+          "start_line": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "layr_why"
+    },
+    {
+      "description": "Read a file, log_ref or commit.",
+      "inputSchema": {
+        "properties": {
+          "cwd": {
+            "type": "string"
+          },
+          "end_line": {
+            "type": "integer"
+          },
+          "layer": {
+            "type": "string"
+          },
+          "log_ref": {
+            "type": "string"
+          },
+          "max_bytes": {
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "rev": {
+            "type": "string"
+          },
+          "start_line": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "layr_show"
+    },
+    {
+      "description": "List changes or inspect one by id.",
+      "inputSchema": {
+        "properties": {
+          "cwd": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "layr_review"
+    },
+    {
+      "description": "Fork from a revision, run:<id> or live from_line. Omit name to list.",
+      "inputSchema": {
+        "properties": {
+          "cwd": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "from_line": {
+            "type": "string"
+          },
+          "mount": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "no_private": {
+            "type": "boolean"
+          },
+          "read_only": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "layr_fork"
+    },
+    {
+      "description": "Drop workspace. force discards edits, reason records why.",
+      "inputSchema": {
+        "properties": {
+          "cwd": {
+            "type": "string"
+          },
+          "force": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "layr_close"
+    },
+    {
+      "description": "Commit with message, checkpoint without, or save artifact.",
+      "inputSchema": {
+        "properties": {
+          "artifact": {
+            "type": "string"
+          },
+          "checkpoint": {
+            "type": "boolean"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "layer": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "name": "layr_snap"
+    },
+    {
+      "description": "Undo with expected_op_id, list log or restore checkpoint.",
+      "inputSchema": {
+        "properties": {
+          "checkpoint": {
+            "type": "integer"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "expected_op_id": {
+            "type": "string"
+          },
+          "log": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "layr_undo"
+    },
+    {
+      "description": "Use path or start with stat. Expand compact ranges via hunk ID.N with the same filters.",
+      "inputSchema": {
+        "properties": {
+          "compact": {
+            "type": "boolean"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "full": {
+            "type": "boolean"
+          },
+          "hunk": {
+            "type": "string"
+          },
+          "layer": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "rev1": {
+            "type": "string"
+          },
+          "rev2": {
+            "type": "string"
+          },
+          "stat": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "layr_diff"
+    },
+    {
+      "description": "Filtered commit log.",
+      "inputSchema": {
+        "properties": {
+          "author": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "grep": {
+            "type": "string"
+          },
+          "layer": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "revset": {
+            "type": "string"
+          },
+          "since": {
+            "type": "string"
+          },
+          "until": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "layr_log"
+    },
+    {
+      "description": "Check edits with work. bg returns id. Read by id and cursor. compare REV/id. minimize line.",
+      "inputSchema": {
+        "properties": {
+          "artifact": {
+            "type": "string"
+          },
+          "bg": {
+            "type": "boolean"
+          },
+          "cancel": {
+            "type": "boolean"
+          },
+          "check": {
+            "type": "string"
+          },
+          "command": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "compare": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "integer"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "exclusive": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "memo": {
+            "type": "string"
+          },
+          "minimize": {
+            "type": "string"
+          },
+          "no_lease": {
+            "type": "boolean"
+          },
+          "no_private": {
+            "type": "boolean"
+          },
+          "on_peer": {
+            "type": "string"
+          },
+          "rev": {
+            "type": "string"
+          },
+          "sandbox": {
+            "type": "boolean"
+          },
+          "slots": {
+            "type": "integer"
+          },
+          "wait": {
+            "type": "boolean"
+          },
+          "work": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "layr_run"
+    },
+    {
+      "description": "Land with expect CAS. message snaps, rebase rebases, close drops source.",
+      "inputSchema": {
+        "properties": {
+          "close": {
+            "type": "boolean"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "expect": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "preview": {
+            "type": "boolean"
+          },
+          "queue": {
+            "type": "boolean"
+          },
+          "rebase": {
+            "type": "boolean"
+          },
+          "rev": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "layr_land"
+    }
+  ]
+}

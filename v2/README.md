@@ -16,6 +16,14 @@ Side-by-side implementation of the Layr v2 architecture (`docs/adr/0001`–`0008
 | `layr-collab` | Lightweight `Change`, unified signed immutable Ed25519 `Attachment` (`check`/`review`/`artifact`/`screenshot`), merge gate, Atomic Merge-with-Warm-Cache |
 | `layr-run` | Unified ephemeral `Workspace::run` (local, `--check`, `--on <peer>`), automated `bisect`, and `drain_merge_queue` |
 | `layr-cli` | Single binary `layr2` + `layr-cc` multicall + thin `layr2 host` + `layr2 import-v1` non-destructive migrator |
+| `layr-testkit` | Dev-only integration harness (`Sandbox`, `Template`, `Backend`/`Caps`, deterministic `Cost` contracts, `TestConfig`) |
+
+## Testing & Adapter Governance
+
+- Scenario hierarchy, living READMEs, and testkit rules: [`crates/layr-cli/tests/it/README.md`](crates/layr-cli/tests/it/README.md)
+- Supported build-cache adapters, version gates, and L0 format corpora (generated): [`SUPPORTED_ADAPTERS.md`](SUPPORTED_ADAPTERS.md) (`adapters.json`)
+- Stateful property models (`proptest`): [`crates/layr-core/tests/it/model_conflict/README.md`](crates/layr-core/tests/it/model_conflict/README.md), [`crates/layr-core/tests/it/model_repo/README.md`](crates/layr-core/tests/it/model_repo/README.md), [`crates/layr-vfs-core/tests/it/model_vfs/README.md`](crates/layr-vfs-core/tests/it/model_vfs/README.md)
+- Guards & mutation testing: `bash tools/checks/v2-guards.sh` and `.cargo/mutants.toml`
 
 ## Working across lines
 

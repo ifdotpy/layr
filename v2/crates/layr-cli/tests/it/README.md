@@ -7,11 +7,11 @@ Single integration test binary for `layr-cli`, organized by semantic hierarchy
 
 1. **Scenario vs crate test:** starts the `layr` binary or daemon -> `v2/crates/layr-cli/tests/it/scenarios/`; pure library API or stateful model -> `v2/crates/<crate>/tests/it/`.
 2. **Depth cap = 3:** `pillar / area / scenario.rs`. A scenario becomes a folder (`scenario/{mod.rs, README.md, ...}`) only when it needs its own diagram or fixtures; it is still the leaf at level 3.
-3. **Pillars are closed, areas are open:** pillars are `vcs`, `fs`, `caches`, `workflows`, `network`, `surface` (enforced by `meta/hygiene.rs` in Stage 5). Each area has a `README.md` with invariant, diagram, `<!-- tests:begin/end -->` table (auto-synced in Stage 5), and `Code:` paths.
-4. **Tools (real vs shim):** format parsing -> L0 adapter corpus (`adapters/<tool>/formats/`, Stage 4); CLI & version transitions -> shell shims in `Sandbox`; real compilers/package managers -> L1 scenarios (`canary-v2.yml`, Stage 4).
+3. **Pillars are closed, areas are open:** pillars are `vcs`, `fs`, `caches`, `workflows`, `network`, `surface` (enforced by `meta/hygiene.rs`). Each area has a `README.md` with invariant, diagram, `<!-- tests:begin/end -->` table (auto-synced by `meta/readme_sync.rs`), and `Code:` paths.
+4. **Tools (real vs shim):** format parsing -> L0 adapter corpus (`adapters/<tool>/formats/`); CLI & version transitions -> shell shims in `Sandbox`; real compilers/package managers -> L1 scenarios (`canary-v2.yml`).
 5. **Backends & config:** all test settings live in [`v2/.config/testkit.toml`](../../../../.config/testkit.toml) (`layr_testkit::TestConfig`), not ad-hoc env vars (`nextest --profile ci` / `--profile ci-<backend>` enables strict backend enforcement; `UPDATE_EXPECT=1` updates goldens/tables). Declare backend matrices via `layr_testkit::backends!` (`plain`, `btrfs`, `overlayfs`, `fuse`, `apfs`, `fskit`) and express differences only via `Caps`, never `match backend`. CI selects with `cargo nextest run --profile ci-btrfs -E 'test(/::btrfs$/)'`.
-6. **Cost contracts (Stage 3):** deterministic counts via explicit CLI flag `--cost-out <path>` / `layr debug cost` (`layr-objects::cost`), never wall-clock milliseconds. Golden `.cost.json` files live next to their scenario (`UPDATE_EXPECT=1`).
-7. **Adapter version gates (Stage 4):** `from` inclusive (`>=`), `until` exclusive (`<`), `except` exact `[major, minor, patch]`, sourced strictly from `v2/crates/layr-cache/src/adapters/<tool>/adapter.toml`.
+6. **Cost contracts:** deterministic counts via explicit CLI flag `--cost-out <path>` / `layr debug cost` (`layr-objects::cost`), never wall-clock milliseconds. Golden `.cost.json` files live next to their scenario (`UPDATE_EXPECT=1`).
+7. **Adapter version gates:** `from` inclusive (`>=`), `until` exclusive (`<`), `except` exact `[major, minor, patch]`, sourced strictly from `v2/crates/layr-cache/src/adapters/<tool>/adapter.toml`.
 8. **v1 shell tests (`tests/t*.sh`):** frozen (no new tests). When a v2 scenario replaces a v1 test, delete the v1 file in the same change and note `Replaces: tNNN` in the area `README.md`.
 
 ## Pillars
