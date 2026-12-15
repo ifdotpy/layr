@@ -402,23 +402,9 @@ fn dir_apparent_bytes(dir: &Path) -> u64 {
 }
 
 fn read_active_mount_points() -> Option<HashSet<PathBuf>> {
-    #[allow(unused_mut)]
-    let mut out = HashSet::new();
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        for line in fs::read("/proc/self/mountinfo").ok()?.split(|&b| b == b'\n') {
-            let Some(mp) = line.split(|&b| b == b' ').filter(|s| !s.is_empty()).nth(4) else { continue; };
-            let (mut buf, mut i) = (Vec::with_capacity(mp.len()), 0);
-            while i < mp.len() {
-                if mp[i] == b'\\' && i + 3 < mp.len()
-                    && let Ok(v) = std::str::from_utf8(&mp[i + 1..i + 4]).ok().and_then(|s| u8::from_str_radix(s, 8).ok()).ok_or(())
-                { buf.push(v); i += 4; } else { buf.push(mp[i]); i += 1; }
-            }
-            out.insert(PathBuf::from(std::ffi::OsString::from_vec(buf)));
-        }
-    }
-    Some(out)
+    layr_objects::mountinfo::read()
+        .ok()
+        .map(|rows| rows.into_iter().map(|r| r.mount_point).collect())
 }
 
 #[cfg(unix)]

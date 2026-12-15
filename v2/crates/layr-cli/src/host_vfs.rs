@@ -883,11 +883,14 @@ pub fn host_try_mount_line(home: &Path, req: &MountLineRequest) -> Result<bool> 
 }
 
 pub fn host_try_unmount_line(home: &Path, project: &str, line_name: &str) -> Result<bool> {
-    Ok(host_unmount_checked(home, project, line_name, None)? != Detach::Absent)
+    Ok(matches!(
+        host_unmount_checked(home, project, line_name, None)?,
+        Detach::Unchecked | Detach::Checked
+    ))
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Detach { Absent, Unchecked, Checked }
+pub enum Detach { Absent, Unchecked, Checked, Stale }
 
 fn map_detach_reply(line_name: &str, status: u16, body: Option<&serde_json::Value>) -> Result<Detach> {
     match (status, body) {
@@ -897,12 +900,29 @@ fn map_detach_reply(line_name: &str, status: u16, body: Option<&serde_json::Valu
             Detach::Unchecked
         }),
         (404, _) => Ok(Detach::Absent),
-        (409, _) => bail!("line '{line_name}' changed concurrently while closing; retry"),
+        (409, _) => Ok(Detach::Stale),
         _ => {
             let detail = body.and_then(|v| v["error"].as_str()).unwrap_or("unmount failed");
             bail!("could not safely detach LayrFS line '{line_name}': {detail}")
         }
     }
+}
+
+fn reconcile_timeout_health(
+    mounted_lines: Option<&[String]>,
+    key: &str,
+    line_name: &str,
+) -> Result<Detach> {
+    let Some(lines) = mounted_lines else {
+        bail!("layr host stopped responding while unmounting '{line_name}'");
+    };
+    if lines.iter().any(|k| k == key) {
+        bail!("layr host timed out unmounting '{line_name}'; it is still mounted, retry");
+    }
+    // Absence from `mounted_lines` after a timeout does not prove our token-checked request
+    // performed the unmount (a concurrent unchecked detach or shutdown could have removed it).
+    // Fail closed by reporting `Unchecked` so non-forced close refuses without verification.
+    Ok(Detach::Unchecked)
 }
 
 pub fn host_unmount_checked(home: &Path, project: &str, line_name: &str, expected_token: Option<&str>) -> Result<Detach> {
@@ -953,6 +973,11 @@ pub fn host_unmount_checked(home: &Path, project: &str, line_name: &str, expecte
     {
         Ok(r) => r,
         Err(e) if e.is_connect() => return Ok(Detach::Absent),
+        Err(e) if e.is_timeout() => {
+            let key = hub_key(project, line_name);
+            let h = health_at(&st);
+            return reconcile_timeout_health(h.as_ref().map(|h| h.mounted_lines.as_slice()), &key, line_name);
+        }
         Err(e) => bail!("failed to reach layr host to unmount '{line_name}': {e}"),
     };
     let status = resp.status().as_u16();
@@ -1284,3 +1309,27 @@ fn build_fskit_layers_json(home: &Path, project: &str, layer_heads: &BTreeMap<St
 
 #[cfg(all(test, unix))]
 mod fskit_tests;
+
+#[cfg(test)]
+mod detach_unit_tests {
+    use super::*;
+
+    #[test]
+    fn map_detach_reply_returns_stale_on_409() {
+        assert_eq!(map_detach_reply("l", 409, None).unwrap(), Detach::Stale);
+        assert_eq!(map_detach_reply("l", 404, None).unwrap(), Detach::Absent);
+        assert_eq!(
+            map_detach_reply("l", 200, Some(&serde_json::json!({ "ok": true, "token_checked": true }))).unwrap(),
+            Detach::Checked
+        );
+    }
+
+    #[test]
+    fn reconcile_timeout_health_handles_all_outcomes() {
+        let mounted = vec!["p/a".to_owned()];
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(reconcile_timeout_health(Some(&empty), "p/a", "a").unwrap(), Detach::Unchecked);
+        assert!(reconcile_timeout_health(Some(&mounted), "p/a", "a").unwrap_err().to_string().contains("still mounted"));
+        assert!(reconcile_timeout_health(None, "p/a", "a").unwrap_err().to_string().contains("stopped responding"));
+    }
+}

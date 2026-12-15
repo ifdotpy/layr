@@ -82,50 +82,30 @@ fn empty_mount_inode(point: &Path) -> Result<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn check_mount(point: &Path, key: &str) -> Result<()> {
-    // A killed FUSE server leaves a disconnected kernel mount. Only detach
-    // this line's own stale mount, never a live server or another filesystem.
-    let escape = |s: &str| s.replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011").replace('\n', "\\012");
-    let path = escape(point.to_str().context("invalid mount path")?);
-    let source = format!("fuse.layrfs layr:{} ", escape(key));
-    let raw = fs::read("/proc/self/mountinfo")?;
-    let table = String::from_utf8_lossy(&raw);
-    let mut mounts = table.lines().filter(|row| row.split_ascii_whitespace().nth(4) == Some(&path));
-    let Some(row) = mounts.next() else {
-        return Ok(());
-    };
-    // FUSE can serve cached attributes AND directory entries after a crash.
-    // STATFS requires a live connection. Only ENOTCONN proves it is gone.
-    let cpath = std::ffi::CString::new(point.as_os_str().as_encoded_bytes())?;
-    let mut stat = std::mem::MaybeUninit::uninit();
-    if mounts.next().is_some()
-        || !row.split_once(" - ").is_some_and(|(_, fs)| fs.starts_with(&source))
-        || unsafe { libc::statfs(cpath.as_ptr(), stat.as_mut_ptr()) } == 0
-        || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOTCONN)
-    {
-        bail!("refusing to replace existing mount {}", point.display());
-    }
-    let stale_dev = row.split_ascii_whitespace().nth(2).map(str::to_owned);
-    // Lazy detach (`-z`) handles disconnected mounts even when a shell still holds CWD inside them.
-    let mut detached = false;
-    for bin in ["fusermount3", "fusermount"] {
-        if std::process::Command::new(bin).args(["-u", "-q", "-z", "--"]).arg(point).status().is_ok_and(|s| s.success()) {
-            detached = true;
-            break;
+pub(crate) fn detach_dead_mount(point: &Path, key: &str) -> Result<()> {
+    // A killed FUSE server leaves a disconnected kernel mount (ENOTCONN). Canonicalize
+    // through the parent when `point` itself fails with ENOTCONN, then detach each
+    // disconnected `layr:<key>` connection stacked at `canonical` (aliases first, primary last).
+    // Scoping by `(canonical, top.dev)` ensures we never touch another `LAYR_HOME` that uses
+    // the same `<project>/<line>` key, while alias-first detach keeps `canonical` present on
+    // partial failure so retries and the core mount guard always see surviving aliases.
+    // Always canonicalize the parent and join the leaf name without following a leaf symlink
+    // (works both when `point` returns ENOTCONN and if `lines/<name>` was swapped for a symlink).
+    let parent = point.parent().context("missing mount parent")?;
+    let name = point.file_name().context("missing mount name")?;
+    let canonical = fs::canonicalize(parent)?.join(name);
+    for _ in 0..8 {
+        let rows = layr_objects::mountinfo::read().context("read /proc/self/mountinfo")?;
+        let Some(top) = rows.iter().rfind(|r| r.mount_point == canonical) else {
+            return Ok(());
+        };
+        if !top.is_layr_source(key) {
+            bail!("refusing to replace existing mount {}", canonical.display());
         }
+        layr_vfs_fuse::detach_dead_layr_mounts(&canonical, top.dev, key)
+            .with_context(|| format!("could not unmount disconnected line {}", canonical.display()))?;
     }
-    let after_bytes = fs::read("/proc/self/mountinfo")?;
-    let after = String::from_utf8_lossy(&after_bytes);
-    let still_present = after.lines().any(|r| {
-        let mut cols = r.split_ascii_whitespace();
-        let dev = cols.nth(2);
-        let mp = cols.nth(1);
-        mp == Some(path.as_str()) || (stale_dev.is_some() && dev == stale_dev.as_deref())
-    });
-    if !detached || still_present {
-        bail!("could not unmount disconnected line {}", point.display());
-    }
-    Ok(())
+    bail!("too many stacked mounts at {}", canonical.display())
 }
 
 fn recovery_metadata(root: &Path, storage: &str, key: &str, strict_journal: bool) -> Result<(PathBuf, MountMetadata)> {
@@ -214,7 +194,7 @@ pub(super) fn recover_line(host: &VfsHostState, repo: &Repo, name: &str, strict_
     let (state, meta) = recovery_metadata(&root, line.storage_key(), &key, strict_journal)?;
     let point = repo.validated_project_subdir("lines").context("invalid lines directory")?.join(name);
     #[cfg(target_os = "linux")]
-    check_mount(&point, &key)?;
+    detach_dead_mount(&point, &key)?;
     if empty_mount_inode(&point)? != meta.mount_inode {
         bail!("mount directory has been replaced: {}", point.display());
     }
@@ -253,8 +233,11 @@ pub fn recover(host: &VfsHostState) -> BTreeMap<String, String> {
         match lines {
             Ok((lines, repo)) => {
                 for line in lines {
+                    // Pre-storage-id FUSE lines have no mount.json and cannot be remounted;
+                    // `layr close --force` retires them without polluting `recovery_errors`.
                     if line.mount_kind == "fuse"
                         && !line.is_attached
+                        && line.storage_id.is_some()
                         && host.hub.get_line(&hub_key(&project, &line.name)).is_none()
                         && let Err(e) = recover_line(host, &repo, &line.name, false)
                     {

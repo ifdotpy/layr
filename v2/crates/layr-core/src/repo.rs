@@ -1834,7 +1834,7 @@ impl Repo {
             if !dg.is_dir() { continue; }
             self.sync_git_alternates_if_stale(&dg);
             if include_stash
-                && crate::git::clean_git_cmd().current_dir(&dg).arg("--git-dir").arg(&dg).args(["rev-parse", "--verify", "-q", "refs/stash"]).status().is_ok_and(|s| s.success())
+                && crate::git::clean_git_cmd().current_dir(&dg).arg("--git-dir").arg(&dg).args(["rev-parse", "--verify", "-q", "refs/stash"]).output().is_ok_and(|o| o.status.success())
             {
                 bail!("line '{}' has native Git stashes; pop or drop them or pass --force", line.name);
             }
@@ -2001,8 +2001,28 @@ impl Repo {
         if !force && !Path::new(&line.path).is_absolute() { bail!("line '{name}' has an ambiguous relative path '{}'; pass --force to remove metadata", line.path); }
         if !force { self.check_line_clean_for_delete(name)?; }
         let managed_opt = self.validated_project_subdir("lines").map(|d| (d.clone(), d.join(name)));
-        if let Some((ref lines_dir, ref managed)) = managed_opt && managed.symlink_metadata().is_ok() && !same_fs_dev(lines_dir, managed) {
-            bail!("line '{name}' is still mounted at '{}'; unmount it before deleting", managed.display());
+        if let Some((ref lines_dir, ref managed)) = managed_opt {
+            match managed.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if force => bail!(
+                    "line '{name}' mount point '{}' is unreadable ({e}); unmount it before deleting",
+                    managed.display()
+                ),
+                Err(e) => bail!(
+                    "line '{name}' mount point '{}' is unreadable ({e}); a dead LayrFS mount may remain, close it with `layr close --force {name}`",
+                    managed.display()
+                ),
+                Ok(_) => {
+                    let still_mounted = !same_fs_dev(lines_dir, managed)
+                        || match layr_objects::mountinfo::read() {
+                            Ok(rows) => rows.iter().any(|r| r.mount_point == *managed),
+                            Err(e) => bail!("cannot read mount table before deleting line '{name}': {e}"),
+                        };
+                    if still_mounted {
+                        bail!("line '{name}' is still mounted at '{}'; unmount it before deleting", managed.display());
+                    }
+                }
+            }
         }
         let line_ref = format!("refs/heads/{name}");
         self.write_op("line_delete", &format!("delete line {name}"), |tx| {
@@ -2014,8 +2034,10 @@ impl Repo {
             Ok(())
         })?;
         let retire = |target: &Path, kind: &str| {
-            if !(defer_trash && crate::repo_gc::move_to_trash(&self.project_dir, target, kind)) {
-                let _ = crate::repo_gc::remove_dir_safe_preserving_dbs(target);
+            let gone = (defer_trash && crate::repo_gc::move_to_trash(&self.project_dir, target, kind))
+                || crate::repo_gc::remove_dir_safe_preserving_dbs(target);
+            if !gone {
+                eprintln!("warning: closed line '{name}', but left {kind} '{}' in place", target.display());
             }
         };
         if !line.is_attached && let Some((lines_dir, managed)) = managed_opt && same_fs_dev(&lines_dir, &managed)
@@ -2025,9 +2047,12 @@ impl Repo {
         {
             retire(&canon_managed, "line");
         }
-        if let Some(ref sid) = line.storage_id {
-            let mut owned_subdirs = vec![("checkpoints", sid.clone())];
-            if line.mount_kind == "fuse" || cfg!(target_os = "macos") { owned_subdirs.push(("vfs-state", sid.clone())); }
+        // `validate_line_name` forbids leading `-` while `new_line_storage_id()` always begins with `-`,
+        // so `storage_key()` is disjoint between legacy (`storage_id = NULL`) and modern lines.
+        let sid = line.storage_key();
+        if line.storage_id.is_some() || Self::validate_line_name(sid).is_ok() {
+            let mut owned_subdirs = vec![("checkpoints", sid.to_owned())];
+            if line.mount_kind == "fuse" || cfg!(target_os = "macos") { owned_subdirs.push(("vfs-state", sid.to_owned())); }
             if line.mount_kind == "fuse" { owned_subdirs.push(("git", format!("{sid}.git"))); }
             for (sub, entry) in owned_subdirs {
                 if let Some(dir) = self.validated_project_subdir(sub) {

@@ -530,7 +530,9 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                 match cmd_vcs::execute_land(&req_ctx, non_empty(a.rev), a.queue, non_empty(a.target), None, a.expect, extra)? {
                     cmd_vcs::LandOutcome::Preview(report, _) => Ok(report.to_string()),
                     cmd_vcs::LandOutcome::Queued(ch) => Ok(serde_json::to_string(&ch)?),
-                    cmd_vcs::LandOutcome::Merged { result, .. } => Ok(serde_json::to_string(&result)?),
+                    cmd_vcs::LandOutcome::Merged { result, closed_line, kept_open_reason } => {
+                        Ok(cmd_vcs::land_merged_json(&result, closed_line, kept_open_reason)?.to_string())
+                    }
                 }
             }
             "layr_close" => {
