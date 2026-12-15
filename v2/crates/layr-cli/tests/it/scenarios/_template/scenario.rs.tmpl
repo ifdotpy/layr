@@ -1,0 +1,10 @@
+// Copy into `scenarios/<pillar>/<area>/<scenario>.rs` and register `mod <scenario>;`.
+use crate::support::{layr_bin, sandbox};
+
+/// <One-line description synced into README.md table.>
+#[test]
+fn scenario_name() -> anyhow::Result<()> {
+    let sb = sandbox("scenario-name");
+    let _out = sb.layr(layr_bin(), None, ["doctor"]).ok()?;
+    Ok(())
+}

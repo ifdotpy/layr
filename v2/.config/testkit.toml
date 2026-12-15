@@ -1,0 +1,9 @@
+# Typed configuration for Layr v2 test suites (`layr-testkit::TestConfig`).
+# All test settings live here rather than ad-hoc environment variables.
+#
+# Standard Rust/nextest signals also respected:
+# - `cargo nextest run --profile ci` sets `NEXTEST_PROFILE=ci` -> enables `strict = true`
+# - `UPDATE_EXPECT=1` updates golden files and generated README tables
+
+strict = false
+required_backends = ["plain"]

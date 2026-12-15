@@ -42,4 +42,5 @@ toml.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+layr-testkit.workspace = true
 layr-vfs-fskit = { path = "../layr-vfs-fskit" }

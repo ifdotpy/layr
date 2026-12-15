@@ -1,0 +1,35 @@
+[profile.default]
+retries = 0
+slow-timeout = { period = "30s", terminate-after = 4 }
+fail-fast = false
+
+# Mount/daemon tests serialize to avoid host-socket or FUSE mount contention;
+# all other tests run fully in parallel.
+[test-groups]
+vfs-mounts = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'test(/::fs::vfs::/) | test(/::caches::workspace::multi_graph_clock::/)'
+test-group = 'vfs-mounts'
+
+[profile.ci]
+retries = 0
+fail-fast = false
+slow-timeout = { period = "45s", terminate-after = 4 }
+
+[profile.ci.junit]
+path = "junit.xml"
+
+# Per-backend strict CI profiles: `NEXTEST_PROFILE=ci-<backend>` makes `layr-testkit`
+# require that backend instead of skipping locally.
+[profile.ci-btrfs]
+inherits = "ci"
+
+[profile.ci-overlayfs]
+inherits = "ci"
+
+[profile.ci-fuse]
+inherits = "ci"
+
+[profile.ci-apfs]
+inherits = "ci"

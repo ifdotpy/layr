@@ -1,0 +1,23 @@
+# surface / cli
+
+**Invariant:** CLI surface preserves legacy aliases, handles broken pipes (`SIGPIPE`) cleanly, and protects cutover invariants.
+
+```text
+[argv] ──normalize──> [clap Cmd] ──> [text / strict JSON / clean SIGPIPE exit]
+```
+
+## Tests
+
+<!-- tests:begin -->
+| Module | Test | Description |
+|---|---|---|
+| `closed_stdout` | `closed_stdout_is_normal_for_text_and_json` | closed stdout is normal for text and json |
+| `cutover_regressions` | `cli_regression_attar_164_cutover_defects` | cli regression attar 164 cutover defects |
+| `testkit_contracts` | `clean_status_strict_json_contract` | strict StatusReport JSON roundtrip and template clone across backends |
+| `unified_aliases` | `e2e_v23_unified_cli_surface_and_legacy_aliases` | e2e v23 unified cli surface and legacy aliases |
+<!-- tests:end -->
+
+## Code
+
+- `v2/crates/layr-cli/src/main.rs`
+- `v2/crates/layr-cli/src/cmd_surface.rs`

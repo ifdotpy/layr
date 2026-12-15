@@ -1070,6 +1070,7 @@ dependencies = [
  "layr-objects",
  "layr-run",
  "layr-run-adapters",
+ "layr-testkit",
  "layr-vfs-core",
  "layr-vfs-fskit",
  "layr-vfs-fuse",
@@ -1235,6 +1236,21 @@ dependencies = [
  "serde",
  "serde_json",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "layr-testkit"
+version = "2.13.4"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "layr-api",
+ "layr-objects",
+ "libc",
+ "serde",
+ "serde_json",
+ "toml",
+ "uuid",
 ]
 
 [[package]]

@@ -14,6 +14,7 @@ members = [
   "crates/layr-run-adapters",
   "crates/layr-node",
   "crates/layr-cli",
+  "crates/layr-testkit",
 ]
 resolver = "2"
 
@@ -34,6 +35,7 @@ layr-collab = { path = "crates/layr-collab" }
 layr-run = { path = "crates/layr-run" }
 layr-run-adapters = { path = "crates/layr-run-adapters" }
 layr-node = { path = "crates/layr-node" }
+layr-testkit = { path = "crates/layr-testkit" }
 
 anyhow = "1"
 base64 = "0.23"
