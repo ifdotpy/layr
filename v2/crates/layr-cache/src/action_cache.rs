@@ -630,8 +630,16 @@ fn object_only_flag(arg: &str) -> bool {
         | "-fstack-protector" | "-fstack-protector-strong" | "-fstack-protector-all"
         | "-fno-stack-protector" | "-fmerge-all-constants" | "-fno-lifetime-dse"
         | "-fcomplete-member-pointers" | "-fdiagnostics-show-inlining-chain" | "-mno-outline"
+        // Opposite forms of the flags above. The last one wins in the compiler, so the key
+        // keeps every flag in command order.
+        | "-fexceptions" | "-frtti" | "-fstrict-aliasing" | "-fcommon" | "-fomit-frame-pointer"
+        | "-fno-function-sections" | "-fno-data-sections" | "-fno-visibility-inlines-hidden"
+        | "-fmath-errno" | "-fdelete-null-pointer-checks" | "-fstrict-overflow" | "-fident"
+        | "-fno-merge-all-constants" | "-flifetime-dse" | "-fno-complete-member-pointers"
+        | "-fno-diagnostics-show-inlining-chain" | "-moutline"
+        | "-fno-PIC" | "-fno-pic" | "-fno-PIE" | "-fno-pie"
         // Objective-C language and code generation modes. Each flag is in the key as written.
-        | "-fobjc-arc" | "-fno-objc-arc" | "-fobjc-weak" | "-fblocks"
+        | "-fno-objc-weak" | "-fno-blocks" | "-fobjc-arc" | "-fno-objc-arc" | "-fobjc-weak" | "-fblocks"
         | "-fobjc-arc-exceptions" | "-fno-objc-arc-exceptions"
     )
         || ["-D", "-U", "-I", "-F", "-iframework", "-isystem", "-iquote", "-idirafter", "-std=", "-stdlib=",
