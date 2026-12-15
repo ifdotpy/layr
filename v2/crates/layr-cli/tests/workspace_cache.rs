@@ -865,3 +865,74 @@ fn empty_ancestor_cache_does_not_dirty_an_exact_graph() -> anyhow::Result<()> {
     fs::remove_dir_all(&home)?;
     Ok(())
 }
+
+/// An ancestor graph with outputs in folders, and an exact graph. The restore creates the
+/// folders and links at fork time, which must not make the ancestor look newer than the exact
+/// graph. Sources added after the ancestor commit must be older than the exact outputs.
+#[test]
+#[cfg(unix)]
+fn folders_of_an_ancestor_cache_do_not_dirty_an_exact_graph() -> anyhow::Result<()> {
+    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipping: ninja unavailable");
+        return Ok(());
+    }
+    let home = std::env::temp_dir().join(format!("ancestor-folders-{}", uuid::Uuid::now_v7()));
+    let repo = layr_core::Repo::init(&home, "demo")?;
+    let main = repo.project_dir.join("lines/main");
+    let run = |cwd: &Path, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_layr")).current_dir(cwd).env("LAYR_HOME", &home)
+            .env("LAYR_ROOT", home.join("root")).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let build = |line: &Path, out_dir: &str| {
+        let out = Command::new("ninja").arg("-C").arg(line.join(out_dir)).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // Every file under `dir` gets one age, as if the build ran `secs` ago.
+    fn age(dir: &Path, secs: u64) -> anyhow::Result<std::time::SystemTime> {
+        let time = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        for e in fs::read_dir(dir)? {
+            let e = e?;
+            if e.file_type()?.is_dir() { age(&e.path(), secs)?; }
+            if e.file_type()?.is_file() { fs::File::options().write(true).open(e.path())?.set_modified(time)?; }
+        }
+        Ok(time)
+    }
+    let rules = |input: &str| format!("rule copy\n  command = cp $in $out\nbuild sub/deep/result: copy ../../{input}\n");
+    fs::write(main.join("layr.toml"), "[caches.a]\npath = \"out/one\"\nadapter = \"gn\"\n[caches.b]\npath = \"out/two\"\nadapter = \"gn\"\n")?;
+    fs::write(main.join("shared"), "first")?;
+    run(&main, &["snap", "-m", "first"]);
+    let (one, two) = (main.join("out/one"), main.join("out/two"));
+    fs::create_dir_all(&one)?;
+    fs::write(one.join("build.ninja"), rules("shared"))?;
+    build(&main, "out/one");
+    std::os::unix::fs::symlink("sub", one.join("link"))?;
+    std::os::unix::fs::symlink("sub/deep/result", one.join("latest"))?;
+    age(&one, 300)?;
+    run(&main, &["cache", "save", "a"]);
+
+    fs::write(main.join("added"), "second")?;
+    fs::write(main.join("shared"), "changed")?;
+    run(&main, &["snap", "-m", "second"]);
+    fs::create_dir_all(&two)?;
+    fs::write(two.join("build.ninja"), rules("added"))?;
+    build(&main, "out/two");
+    let baseline = age(&two, 100)?;
+    run(&main, &["cache", "save", "b"]);
+
+    let report = run(&main, &["fork", "f", "--mount", "all"]);
+    assert!(report.contains("Cache 'a': ancestor") && report.contains("Cache 'b': exact"), "{report}");
+    let line = repo.project_dir.join("lines/f");
+    for source in ["added", "shared", "layr.toml"] {
+        let time = fs::metadata(line.join(source))?.modified()?;
+        assert!(time < baseline, "{source} is newer than the exact entry's baseline");
+    }
+    assert!(build(&line, "out/two").contains("no work to do"));
+    // `shared` changed after the ancestor commit, so that graph must rebuild.
+    assert!(!build(&line, "out/one").contains("no work to do"));
+    assert_eq!(fs::read_to_string(line.join("out/one/sub/deep/result"))?, "changed");
+    fs::remove_dir_all(&home)?;
+    Ok(())
+}
