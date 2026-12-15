@@ -19,7 +19,7 @@ pub type Semver = [u32; 3];
 /// - `from`: inclusive lower bound (`version >= from`)
 /// - `until`: optional exclusive upper bound (`version < until`)
 /// - `except`: exact denied versions
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VersionGate {
     pub op: String,
@@ -31,6 +31,14 @@ pub struct VersionGate {
     pub except: Vec<Semver>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockfile: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detect_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detect_contains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detect_aliases: Vec<String>,
 }
 
 impl VersionGate {
@@ -75,6 +83,16 @@ impl VersionGate {
 pub struct AdapterManifest {
     pub display: String,
     pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub program_aliases: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_path_alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ungated_lockfiles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_lockfile_for_alias: Option<String>,
     pub canary_channel: String,
     pub parses_formats: bool,
     #[serde(default)]
@@ -95,27 +113,27 @@ pub struct ResolvedAdapter {
     pub ops: Vec<VersionGate>,
 }
 
+fn sorted_child_dirs(dir: &Path) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).with_context(|| format!("read dir {}", dir.display()))? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            out.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 /// Load a single adapter manifest from `<adapters_dir>/<id>/adapter.toml` and discover its `formats/*/`.
 pub fn load_adapter_dir(adapters_dir: &Path, id: &str) -> Result<ResolvedAdapter> {
     let dir = adapters_dir.join(id);
     let toml_path = dir.join("adapter.toml");
-    let raw = fs::read_to_string(&toml_path)
-        .with_context(|| format!("read {}", toml_path.display()))?;
-    let manifest: AdapterManifest = toml::from_str(&raw)
-        .with_context(|| format!("parse {}", toml_path.display()))?;
-
+    let raw = fs::read_to_string(&toml_path).with_context(|| format!("read {}", toml_path.display()))?;
+    let manifest: AdapterManifest =
+        toml::from_str(&raw).with_context(|| format!("parse {}", toml_path.display()))?;
     let formats_dir = dir.join("formats");
-    let mut formats = Vec::new();
-    if formats_dir.is_dir() {
-        for entry in fs::read_dir(&formats_dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                formats.push(entry.file_name().to_string_lossy().into_owned());
-            }
-        }
-    }
-    formats.sort();
-
+    let formats = if formats_dir.is_dir() { sorted_child_dirs(&formats_dir)? } else { Vec::new() };
     Ok(ResolvedAdapter {
         id: id.to_string(),
         display: manifest.display,
@@ -130,21 +148,10 @@ pub fn load_adapter_dir(adapters_dir: &Path, id: &str) -> Result<ResolvedAdapter
 
 /// Discover and load all adapter folders directly from `adapters_dir` (sorted by folder name).
 pub fn load_all_from_dir(adapters_dir: &Path) -> Result<Vec<ResolvedAdapter>> {
-    let mut ids = Vec::new();
-    for entry in fs::read_dir(adapters_dir)
-        .with_context(|| format!("read adapters dir {}", adapters_dir.display()))?
-    {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            ids.push(entry.file_name().to_string_lossy().into_owned());
-        }
-    }
-    ids.sort();
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        out.push(load_adapter_dir(adapters_dir, &id)?);
-    }
-    Ok(out)
+    sorted_child_dirs(adapters_dir)?
+        .into_iter()
+        .map(|id| load_adapter_dir(adapters_dir, &id))
+        .collect()
 }
 
 /// Built-in manifests embedded at compile time directly from each adapter's `adapter.toml`,
@@ -198,9 +205,23 @@ pub fn format_versions(adapter_id: &str) -> &'static [u32] {
         .unwrap_or(&[])
 }
 
-/// Resolve all applicable `VersionGate`s for `(adapter_id, canonical_alias, op)`.
-/// For generic `adapter = "node"`, disambiguates via workspace lockfiles (`pnpm-lock.yaml`,
-/// `package-lock.json`) and fails closed if no recognized lockfile is present.
+/// Map a relative cache path (e.g. `"target"`, `"apps/web/node_modules"`) to its declared
+/// adapter alias using `default_paths` in `adapters/*/adapter.toml`, or `"none"`.
+pub fn adapter_for_default_path(rel_path: &str) -> &'static str {
+    let clean = rel_path.trim().trim_matches('/');
+    for (&id, manifest) in builtin_manifests() {
+        for pat in &manifest.default_paths {
+            if clean == pat || clean.ends_with(&format!("/{pat}")) {
+                return manifest.default_path_alias.as_deref().unwrap_or(id);
+            }
+        }
+    }
+    "none"
+}
+
+/// Resolve all applicable `VersionGate`s for `(adapter_id, canonical_alias, op)` purely from
+/// declarative metadata in `adapter.toml` (`program_aliases`, `lockfile`, `ungated_lockfiles`,
+/// `require_lockfile_for_alias`).
 pub fn resolve_gates(
     adapter_id: &str,
     canonical_alias: &str,
@@ -210,24 +231,30 @@ pub fn resolve_gates(
     let Some(manifest) = builtin_manifests().get(adapter_id) else {
         return Ok(Vec::new());
     };
-    let program_hint = match (adapter_id, canonical_alias) {
-        ("exec", "clang++") => "clang",
-        ("cargo", "rust") => "cargo",
-        (_, alias) => alias,
-    };
-    if adapter_id == "node" && op == "relocate" {
-        let mut matched: Vec<&'static VersionGate> = Vec::new();
-        if let Some(g) = manifest
-            .ops
-            .iter()
-            .find(|g| g.op == op && g.program == program_hint)
-        {
-            matched.push(g);
-        }
+    let program_hint = manifest
+        .program_aliases
+        .get(canonical_alias)
+        .map(String::as_str)
+        .unwrap_or(canonical_alias);
+
+    let mut matched: Vec<&'static VersionGate> = manifest
+        .ops
+        .iter()
+        .filter(|g| g.op == op && g.program == program_hint)
+        .collect();
+
+    let lockfile_ops: Vec<&'static VersionGate> = manifest
+        .ops
+        .iter()
+        .filter(|g| g.op == op && g.lockfile.is_some())
+        .collect();
+
+    if !lockfile_ops.is_empty() {
+        let requires_lockfile = manifest.require_lockfile_for_alias.as_deref() == Some(canonical_alias);
         if let Some(root) = workspace_root {
-            for (lockfile, prog) in [("pnpm-lock.yaml", "pnpm"), ("package-lock.json", "npm")] {
-                if root.join(lockfile).is_file()
-                    && let Some(g) = manifest.ops.iter().find(|g| g.op == op && g.program == prog)
+            for g in &lockfile_ops {
+                if let Some(lf) = g.lockfile.as_deref()
+                    && root.join(lf).is_file()
                     && !matched.iter().any(|m| m.program == g.program)
                 {
                     matched.push(g);
@@ -236,36 +263,22 @@ pub fn resolve_gates(
             if !matched.is_empty() {
                 return Ok(matched);
             }
-            if ["yarn.lock", "bun.lock", "bun.lockb"]
-                .iter()
-                .any(|lf| root.join(lf).is_file())
-            {
+            if manifest.ungated_lockfiles.iter().any(|lf| root.join(lf).is_file()) {
                 return Ok(Vec::new());
             }
-            if canonical_alias == "node" {
+            if requires_lockfile {
                 bail!(
-                    "unsupported_version: adapter 'node' cannot resolve package-manager gate without a recognized lockfile in {}",
+                    "unsupported_version: adapter '{adapter_id}' cannot resolve package-manager gate without a recognized lockfile in {}",
                     root.display()
                 );
             }
-        } else if canonical_alias == "node" {
-            bail!("unsupported_version: adapter 'node' requires workspace context to resolve package-manager gate");
+        } else if requires_lockfile {
+            bail!(
+                "unsupported_version: adapter '{adapter_id}' requires workspace context to resolve package-manager gate"
+            );
         }
-        return Ok(matched);
     }
-    if let Some(g) = manifest
-        .ops
-        .iter()
-        .find(|g| g.op == op && g.program == program_hint)
-    {
-        return Ok(vec![g]);
-    }
-    if adapter_id == "exec" {
-        return Ok(Vec::new());
-    }
-    // Distinct binaries under the same adapter (e.g. `siso`/`gn` under `ninja`) must not
-    // inherit another binary's version gate.
-    Ok(Vec::new())
+    Ok(matched)
 }
 
 /// Extract the first `MAJOR.MINOR[.PATCH]` semantic version from a tool's `--version` line.
@@ -324,34 +337,35 @@ pub fn extract_semver(text: &str) -> Option<Semver> {
 /// `(adapter_name, op)`. Fails closed when a gate applies and the version string is
 /// unparseable or outside `[from, until)` / in `except`.
 ///
-/// For `exec`, if `version_output` identifies Apple clang (`Apple clang version ...`) or
-/// upstream LLVM clang (`clang version ...`, even when invoked as `cc`/`c++`), the matching
-/// gate from `exec/adapter.toml` (`apple-clang` or `clang`) is enforced.
+/// When ops declare output-detection rules (`detect_prefixes`, `detect_contains`,
+/// `detect_aliases`) in `adapter.toml`, the first matching gate in declaration order is
+/// enforced (so e.g. Apple clang matches before generic clang).
 pub fn check_version_output(adapter_name: &str, op: &str, version_output: &str) -> Result<()> {
     let lower = adapter_name.to_ascii_lowercase();
     let Some((adapter_id, canonical)) = resolve_alias(&lower) else {
         return Ok(());
     };
     let trimmed = version_output.trim_start();
-    let gates = if adapter_id == "exec" && op == "identity" {
-        let manifest = builtin_manifests().get("exec");
-        let prog = if trimmed.starts_with("Apple clang version ")
-            || trimmed.starts_with("Apple LLVM version ")
-        {
-            Some("apple-clang")
-        } else if trimmed.contains("clang version ") || matches!(canonical, "clang" | "clang++") {
-            Some("clang")
-        } else {
-            None
-        };
-        match (manifest, prog) {
-            (Some(m), Some(p)) => m
-                .ops
-                .iter()
-                .filter(|g| g.op == op && g.program == p)
-                .collect(),
-            _ => Vec::new(),
-        }
+    let manifest = builtin_manifests().get(adapter_id);
+    let has_detectors = manifest.is_some_and(|m| {
+        m.ops.iter().any(|g| {
+            g.op == op
+                && (!g.detect_prefixes.is_empty()
+                    || !g.detect_contains.is_empty()
+                    || !g.detect_aliases.is_empty())
+        })
+    });
+    let gates = if let (true, Some(m)) = (has_detectors, manifest) {
+        m.ops
+            .iter()
+            .find(|g| {
+                g.op == op
+                    && (g.detect_prefixes.iter().any(|p| trimmed.starts_with(p))
+                        || g.detect_contains.iter().any(|c| trimmed.contains(c))
+                        || g.detect_aliases.iter().any(|a| a == canonical))
+            })
+            .into_iter()
+            .collect()
     } else {
         resolve_gates(adapter_id, canonical, op, None)?
     };
@@ -420,29 +434,17 @@ pub fn render_supported_markdown(adapters: &[ResolvedAdapter]) -> String {
     out.push_str("|---|---|---|---|---|---|---|---|\n");
     for a in adapters {
         let aliases = a.aliases.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ");
-        let formats = if a.formats.is_empty() {
-            "—".to_string()
-        } else {
+        let formats = if a.formats.is_empty() { "—".to_string() } else {
             a.formats.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")
         };
         for op in &a.ops {
             let until = op.until.map(fmt_ver).unwrap_or_else(|| "—".to_string());
-            let except = if op.except.is_empty() {
-                "—".to_string()
-            } else {
+            let except = if op.except.is_empty() { "—".to_string() } else {
                 op.except.iter().copied().map(fmt_ver).collect::<Vec<_>>().join(", ")
             };
             out.push_str(&format!(
                 "| `{}` ({}) | {} | `{}` | `{}` | `{}` | {} | {} | {} |\n",
-                a.id,
-                a.display,
-                aliases,
-                op.op,
-                op.program,
-                fmt_ver(op.from),
-                until,
-                except,
-                formats,
+                a.id, a.display, aliases, op.op, op.program, fmt_ver(op.from), until, except, formats,
             ));
         }
     }
@@ -733,6 +735,7 @@ mod tests {
             until: Some([3, 0, 0]),
             except: vec![[2, 5, 1]],
             notes: String::new(),
+            ..Default::default()
         };
         assert!(!g.admits([1, 9, 9]));
         assert!(g.admits([2, 0, 0]));

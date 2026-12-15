@@ -187,6 +187,8 @@ fn count_sql_writes(s: &str, table_upper: &str) -> usize {
             }
         } else if toks[i] == "REPLACE" && i + 2 < toks.len() && toks[i + 1] == "INTO" {
             Some(i + 2)
+        } else if toks[i] == "DELETE" && i + 2 < toks.len() && toks[i + 1] == "FROM" {
+            Some(i + 2)
         } else {
             None
         };

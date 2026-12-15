@@ -11,12 +11,65 @@ pub mod ninja;
 pub mod node;
 pub mod registry;
 
-pub use cargo::{clamp_baseline_mtime, CargoAdapter};
+pub use cargo::CargoAdapter;
 pub use exec::NoopAdapter;
 pub use ninja::NinjaAdapter;
 pub use node::NodeAdapter;
 pub(crate) use exec::ExecutableAdapter;
-pub(crate) use ninja::FutureOutput;
+
+const MTIME_SAFETY_MARGIN_SECS: i64 = 2;
+const UNKNOWN_TOOLCHAIN_SUFFIX: &str = "-unknown";
+
+pub(crate) fn unknown_toolchain(name: &str) -> String {
+    format!("{name}{UNKNOWN_TOOLCHAIN_SUFFIX}")
+}
+
+/// Clamp a cache's recorded baseline timestamp at least `MTIME_SAFETY_MARGIN_SECS` in the past
+/// so newly edited files are strictly newer than cached build timestamps.
+pub fn clamp_baseline_mtime(recorded_baseline: i64) -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let safe_cap = now.saturating_sub(MTIME_SAFETY_MARGIN_SECS).max(1);
+    if recorded_baseline > 0 { recorded_baseline.min(safe_cap) } else { safe_cap }
+}
+
+pub(crate) fn clamp_file_mtime_to_baseline(path: &Path, baseline_mtime: i64, force: bool) -> Result<()> {
+    if baseline_mtime <= 0 { return Ok(()); }
+    let target = UNIX_EPOCH + Duration::from_secs(baseline_mtime as u64);
+    if !force && fs::metadata(path).ok().and_then(|m| m.modified().ok()).is_some_and(|cur| cur <= target) {
+        return Ok(());
+    }
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(path).or_else(|_| fs::File::open(path)) {
+        let _ = f.set_modified(target);
+    }
+    Ok(())
+}
+
+/// An output ahead of the local clock could mask even a newly edited input.
+#[derive(Debug)]
+pub(crate) struct FutureOutput(pub(crate) PathBuf);
+impl std::fmt::Display for FutureOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cached output {} is ahead of the local clock", self.0.display())
+    }
+}
+impl std::error::Error for FutureOutput {}
+
+pub(crate) const CLANG_REVISION: &str = "third_party/llvm-build/Release+Asserts/cr_build_revision";
+pub(crate) const RUST_REVISION: &str = "third_party/rust-toolchain/VERSION";
+
+pub(crate) fn checkout_revisions(root: &Path, paths: &[&str]) -> Option<String> {
+    let mut hash = blake3::Hasher::new();
+    for rel in paths {
+        let path = root.join(rel);
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(meta) if meta.is_file() && (1..=4096).contains(&meta.len()) => {}
+            _ => return None,
+        }
+        hash.update(rel.as_bytes()).update(blake3::hash(&fs::read(path).ok()?).as_bytes());
+    }
+    Some(hash.finalize().to_hex().to_string())
+}
 
 
 use anyhow::{bail, Context, Result};
@@ -57,7 +110,7 @@ impl PlatformKey {
     }
 
     pub fn known(&self) -> bool {
-        !self.toolchain.ends_with("-unknown")
+        !self.toolchain.ends_with(UNKNOWN_TOOLCHAIN_SUFFIX)
     }
 
     pub fn probe_toolchain(adapter: &str) -> String {
@@ -237,8 +290,11 @@ pub trait CacheAdapter: Send + Sync {
     /// Probe the destination, since tool selection may depend on the checkout.
     /// No identity means a plain directory without a toolchain requirement.
     fn identity(&self, _: &str, root: &Path) -> Option<String> {
-        Some(workspace_binary(self.name(), root).unwrap_or_else(|| format!("{}-unknown", self.name())))
+        Some(workspace_binary(self.name(), root).unwrap_or_else(|| unknown_toolchain(self.name())))
     }
+
+    /// Classify a file inside a cache directory into an EROFS placement hotness tier (0 = hottest, 3 = cold).
+    fn hotness_tier(&self, _ancestors: &[&str], _name: &str) -> u8 { 3 }
 
     fn uses_mtime(&self) -> bool { false }
     fn in_workspace(&self) -> bool { false }
@@ -259,6 +315,17 @@ pub trait CacheAdapter: Send + Sync {
 
 pub(crate) const C_DRIVERS: [&str; 6] = ["clang", "clang++", "cc", "c++", "gcc", "g++"];
 
+/// Classify a cache file for EROFS block placement (metadata = tier 0, rest owned by adapter).
+pub fn cache_hotness_tier(adapter: &dyn CacheAdapter, ancestors: &[&str], name: &str) -> u8 {
+    if name == CACHE_META_FILE || name == "CACHEDIR.TAG" { 0 } else { adapter.hotness_tier(ancestors, name) }
+}
+
+/// Resolve the `CacheAdapter` owning a materialized cache directory from its sidecar metadata.
+pub fn adapter_for_cache_dir(dir: &Path) -> Box<dyn CacheAdapter> {
+    let name = CacheOriginMeta::load(dir).ok().flatten().map(|m| m.adapter).unwrap_or_else(|| "cargo".into());
+    adapter_for_name(&name)
+}
+
 /// Resolve an adapter implementation by its `layr.toml` adapter name.
 /// Driven directly from `adapters/*/adapter.toml` via `registry::resolve_alias`.
 pub fn adapter_for_name(name: &str) -> Box<dyn CacheAdapter> {
@@ -273,31 +340,19 @@ pub fn adapter_for_name(name: &str) -> Box<dyn CacheAdapter> {
 }
 
 
-// =============================================================================
-// Helpers
-// =============================================================================
-
 pub(crate) fn normalize_prefix(path: &Path) -> String {
-    let s = path.to_string_lossy().to_string();
-    s.trim_end_matches('/').to_string()
+    path.to_string_lossy().trim_end_matches('/').to_string()
 }
 
 pub(crate) fn set_clean_mtime(path: &Path, orig_mtime: Option<SystemTime>, baseline_mtime: i64) -> Result<()> {
-    let target_time = if baseline_mtime > 0 {
-        UNIX_EPOCH + Duration::from_secs(baseline_mtime as u64)
-    } else if let Some(t) = orig_mtime {
-        t
-    } else {
-        return Ok(());
-    };
-    let f = fs::OpenOptions::new().write(true).open(path)?;
-    let _ = f.set_modified(target_time);
+    let target = if baseline_mtime > 0 { UNIX_EPOCH + Duration::from_secs(baseline_mtime as u64) }
+        else if let Some(t) = orig_mtime { t } else { return Ok(()); };
+    let _ = fs::OpenOptions::new().write(true).open(path)?.set_modified(target);
     Ok(())
 }
 
 pub(crate) fn dir_disk_usage(path: &Path) -> (usize, u64) {
-    let mut files = 0usize;
-    let mut bytes = 0u64;
+    let (mut files, mut bytes) = (0usize, 0u64);
     if let Ok(entries) = fs::read_dir(path) {
         for e in entries.flatten() {
             let p = e.path();
@@ -308,9 +363,7 @@ pub(crate) fn dir_disk_usage(path: &Path) -> (usize, u64) {
                     bytes += sb;
                 } else {
                     files += 1;
-                    if let Ok(m) = fs::symlink_metadata(&p) {
-                        bytes += m.len();
-                    }
+                    bytes += fs::symlink_metadata(&p).map(|m| m.len()).unwrap_or(0);
                 }
             }
         }

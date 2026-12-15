@@ -288,15 +288,13 @@ pub(crate) fn build_mapped_tree(
     }
     let metadata_end_block = next_blk;
 
-    // Assign block addresses to symlinks & regular files ordered by hotness tier:
-    //   Tier 0: Cargo `.fingerprint/**`, `.layr-cache-meta.json`, `CACHEDIR.TAG` (scanned every run)
-    //   Tier 1: `*.rmeta`, `*.d`, `build/**/output`, `build/**/root-output` (rustc incremental reads)
-    //   Tier 2: `*.rlib`, `*.a`, `*.so`, `*.dylib` (linker reads)
-    //   Tier 3: everything else (test/app binaries, misc)
+    // Assign block addresses to symlinks & regular files ordered by adapter-defined hotness tier
+    // (0 = hottest metadata/fingerprints, 3 = cold binaries/misc).
+    let hotness_adapter = layr_cache::adapters::adapter_for_cache_dir(dir);
     let mut data_indices: Vec<(u8, usize)> = Vec::new();
     for (idx, node) in nodes.iter().enumerate() {
         if !matches!(node.payload, NodePayload::Dir { .. }) {
-            let tier = file_hotness_tier(&nodes, idx);
+            let tier = file_hotness_tier(hotness_adapter.as_ref(), &nodes, idx);
             data_indices.push((tier, idx));
         }
     }
@@ -511,51 +509,20 @@ fn finalize_block_image_tree(
     })
 }
 
-/// Classify a file node into a contiguous EROFS placement hotness tier (0 = hottest):
-/// - Tier 0: Cargo `.fingerprint/**`, `.layr-cache-meta.json`, `CACHEDIR.TAG`, `.rustc_info.json`
-/// - Tier 1: `*.rmeta`, `*.d`, `build/**/{output,root-output,invoked.timestamp}`
-/// - Tier 2: `*.rlib`, `*.a`, `*.so`, `*.dylib`
-/// - Tier 3: everything else (test/app binaries, large misc blobs)
-fn file_hotness_tier(nodes: &[FsNode], idx: usize) -> u8 {
-    let name = nodes[idx].name.as_str();
-    if name == ".layr-cache-meta.json"
-        || name == "CACHEDIR.TAG"
-        || name == ".rustc_info.json"
-        || name == ".cargo-lock"
-    {
-        return 0;
-    }
+/// Classify a file node into a contiguous EROFS placement hotness tier (0 = hottest)
+/// by delegating tool-specific rules to the cache directory's `CacheAdapter`.
+fn file_hotness_tier(
+    adapter: &dyn layr_cache::adapters::CacheAdapter,
+    nodes: &[FsNode],
+    idx: usize,
+) -> u8 {
+    let mut ancestors = Vec::new();
     let mut cur = nodes[idx].parent;
-    let mut in_fingerprint = false;
-    let mut in_build = false;
     while cur != 0 {
-        let dir_name = nodes[cur].name.as_str();
-        if dir_name == ".fingerprint" {
-            in_fingerprint = true;
-            break;
-        }
-        if dir_name == "build" {
-            in_build = true;
-        }
+        ancestors.push(nodes[cur].name.as_str());
         cur = nodes[cur].parent;
     }
-    if in_fingerprint {
-        return 0;
-    }
-    if name.ends_with(".rmeta")
-        || name.ends_with(".d")
-        || (in_build && (name == "output" || name == "root-output" || name == "invoked.timestamp"))
-    {
-        return 1;
-    }
-    if name.ends_with(".rlib")
-        || name.ends_with(".a")
-        || name.ends_with(".so")
-        || name.ends_with(".dylib")
-    {
-        return 2;
-    }
-    3
+    layr_cache::adapters::cache_hotness_tier(adapter, &ancestors, nodes[idx].name.as_str())
 }
 
 fn is_mtime_at_or_before(meta: &fs::Metadata, cutoff_secs: i64) -> bool {

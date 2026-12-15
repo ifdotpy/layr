@@ -220,24 +220,8 @@ pub fn prune_home_cache_entries(home: &Path, keep_entries: usize) -> Result<usiz
         if !db_path.is_file() {
             continue;
         }
-        let conn = rusqlite::Connection::open(&db_path)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        let deleted = conn.execute(
-            "DELETE FROM cache_entries
-             WHERE rowid IN (
-                 SELECT rowid FROM (
-                     SELECT rowid,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY cache_name, os, arch, toolchain
-                                ORDER BY created_at DESC, last_used_at DESC, rowid DESC
-                            ) AS rn
-                     FROM cache_entries
-                 )
-                 WHERE rn > ?1
-             )",
-            rusqlite::params![keep_entries as i64],
-        )?;
-        pruned += deleted;
+        pruned += layr_core::ProjectDb::open_existing(&db_path)?
+            .prune_cache_entries_keep(keep_entries)?;
     }
     Ok(pruned)
 }

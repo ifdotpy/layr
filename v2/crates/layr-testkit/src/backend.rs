@@ -169,8 +169,7 @@ fn dir_is_btrfs(dir: &Path) -> bool {
     if unsafe { libc::statfs(cpath.as_ptr(), &mut stat) } != 0 {
         return false;
     }
-    const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
-    stat.f_type as i64 == BTRFS_SUPER_MAGIC
+    stat.f_type as i64 == layr_objects::fsutil::BTRFS_SUPER_MAGIC
 }
 
 #[cfg(not(target_os = "linux"))]

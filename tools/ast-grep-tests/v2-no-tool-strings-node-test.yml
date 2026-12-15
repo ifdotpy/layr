@@ -1,0 +1,20 @@
+id: v2-no-tool-strings-node
+valid:
+  - |
+    fn generic_meta() -> &'static str { ".layr-cache-meta.json" }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn fixture() -> &'static str { "pnpm-lock.yaml" }
+    }
+invalid:
+  - |
+    fn leak_pnpm() -> &'static str { "pnpm-lock.yaml" }
+  - |
+    fn leak_raw() -> &'static str { r#"pnpm-lock.yaml"# }
+  - |
+    fn leak_yarn() -> &'static str { "yarn.lock" }
+  - |
+    fn leak_bun_raw() -> &'static [u8] { br"bun.lockb" }
+  - |
+    fn leak_modules() -> &'static str { ".modules.yaml" }

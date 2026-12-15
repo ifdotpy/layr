@@ -3,8 +3,10 @@
 use anyhow::Result;
 use std::path::Path;
 
-use super::ninja::{checkout_revisions, CLANG_REVISION, RUST_REVISION};
-use super::{CacheAdapter, RelocateContext, RelocateReport};
+use super::{
+    checkout_revisions, unknown_toolchain, CacheAdapter, RelocateContext, RelocateReport,
+    CLANG_REVISION, RUST_REVISION,
+};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopAdapter;
@@ -28,7 +30,7 @@ impl CacheAdapter for ExecutableAdapter {
             let digest = crate::digest_cache::hash_file_blake3_cached(&path).ok()?;
             Some(format!("{ver}:{digest}"))
         };
-        Some(probe().unwrap_or_else(|| format!("{}-unknown", self.0)))
+        Some(probe().unwrap_or_else(|| unknown_toolchain(self.0)))
     }
     fn name(&self) -> &'static str { self.0 }
     fn relocate(&self, ctx: &RelocateContext) -> Result<RelocateReport> { NoopAdapter.relocate(ctx) }

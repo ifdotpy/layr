@@ -1138,7 +1138,6 @@ dependencies = [
  "rand",
  "rayon",
  "rusqlite",
- "rustix",
  "serde",
  "serde_json",
  "toml",

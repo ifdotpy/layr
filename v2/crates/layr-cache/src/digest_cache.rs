@@ -90,46 +90,8 @@ pub(crate) fn dev_has_trusted_ctime(dev: u64, file: &File) -> bool {
     trusted
 }
 
-#[cfg(target_os = "linux")]
 fn probe_trusted_ctime_fs(file: &File) -> bool {
-    // Allowlist local filesystems whose kernel driver monotonically updates `ctime` on
-    // content writes and `utimensat`. Explicitly excludes FUSE (0x65735546, incl. LayrFS)
-    // and network/unknown filesystems.
-    const EXT_SUPER_MAGIC: i64 = 0xEF53;
-    const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
-    const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
-    const TMPFS_MAGIC: i64 = 0x0102_1994;
-    const ZFS_SUPER_MAGIC: i64 = 0x2FC1_2FC1;
-    let Ok(st) = rustix::fs::fstatfs(file) else {
-        return false;
-    };
-    let ftype = st.f_type as i64;
-    matches!(
-        ftype,
-        EXT_SUPER_MAGIC | BTRFS_SUPER_MAGIC | XFS_SUPER_MAGIC | TMPFS_MAGIC | ZFS_SUPER_MAGIC
-    )
-}
-
-#[cfg(target_os = "macos")]
-fn probe_trusted_ctime_fs(file: &File) -> bool {
-    use std::ffi::CStr;
-    use std::os::unix::io::AsRawFd;
-    // SAFETY: `statfs` is a C POD struct initialized by `libc::fstatfs` on a valid open fd.
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) };
-    if rc != 0 {
-        return false;
-    }
-    // SAFETY: `f_fstypename` is a NUL-terminated fixed-size char array populated by macOS `fstatfs`.
-    let name = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }
-        .to_str()
-        .unwrap_or("");
-    matches!(name, "apfs" | "hfs")
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn probe_trusted_ctime_fs(_file: &File) -> bool {
-    false
+    layr_objects::fsutil::file_has_trusted_ctime(file)
 }
 
 /// Hash a file's contents using BLAKE3 with a process-local, racy-safe stat memo on trusted

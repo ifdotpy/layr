@@ -11,6 +11,7 @@ use std::path::Path;
 use std::time::Duration;
 
 pub const DEFAULT_NODE_SOCKET: &str = "/run/layr/api.sock";
+pub const DEFAULT_CACHE_NAME: &str = "target-erofs";
 
 fn unix_http_request(
     socket_path: &Path,

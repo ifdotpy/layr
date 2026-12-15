@@ -106,7 +106,7 @@ enum Cmd {
         expect_tip: Option<String>,
         #[arg(long, hide_short_help = true, help_heading = "Advanced")]
         pod_id: Option<String>,
-        #[arg(long, default_value = "/run/layr/api.sock", hide_short_help = true, help_heading = "Advanced")]
+        #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET, hide_short_help = true, help_heading = "Advanced")]
         socket: PathBuf,
     },
     /// Commit code (`-m`), save 1ms checkpoint (no msg), or snapshot `--artifact`
@@ -579,7 +579,7 @@ enum DaemonCmd {
         /// Optional daemon role filter (`local` or `node`); omit to check both
         #[arg(long)]
         role: Option<String>,
-        #[arg(long, default_value = "/run/layr/api.sock")]
+        #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
         socket: PathBuf,
     },
 }
@@ -929,11 +929,11 @@ enum QueueCmd {
 enum NodeCmd {
     Serve(cmd_surface::NodeServeArgs),
     Mount {
-        #[arg(long, default_value = "/run/layr/api.sock")]
+        #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
         socket: PathBuf,
         #[arg(long)]
         workspace: Option<PathBuf>,
-        #[arg(long, default_value = "target-erofs")]
+        #[arg(long, default_value = layr_node::client::DEFAULT_CACHE_NAME)]
         cache_name: String,
         #[arg(long, default_value = "target")]
         target_path: String,
@@ -955,13 +955,13 @@ enum NodeCmd {
         skip_git_mtime_sync: bool,
     },
     Unmount {
-        #[arg(long, default_value = "/run/layr/api.sock")]
+        #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
         socket: PathBuf,
         #[arg(long)]
         pod_id: String,
     },
     Freeze {
-        #[arg(long, default_value = "/run/layr/api.sock")]
+        #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
         socket: PathBuf,
         #[arg(long)]
         pod_id: String,
@@ -971,7 +971,7 @@ enum NodeCmd {
         push: bool,
     },
     Status {
-        #[arg(long, default_value = "/run/layr/api.sock")]
+        #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
         socket: PathBuf,
     },
 }
@@ -993,7 +993,7 @@ enum SnapshotterCmd {
         socket: PathBuf,
         #[arg(long, default_value = "/mnt/k8s-disks/0/layr-snapshotter")]
         root: PathBuf,
-        #[arg(long, default_value = "/run/layr/api.sock")]
+        #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
         node_socket: PathBuf,
         #[arg(long)]
         peer: Option<String>,
@@ -1017,7 +1017,7 @@ enum MemoCmd {
 #[derive(Subcommand, Debug)]
 enum DebugCmd {
     Freeze {
-        #[arg(long, default_value = "/run/layr/api.sock")]
+        #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
         socket: PathBuf,
         #[arg(long)]
         pod_id: Option<String>,
@@ -1040,7 +1040,7 @@ enum DebugCmd {
         out: PathBuf,
         #[arg(long)]
         remote: Option<String>,
-        #[arg(long, default_value = "/run/layr/api.sock")]
+        #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
         socket: PathBuf,
         #[arg(long)]
         mount: bool,

@@ -1,0 +1,20 @@
+id: v2-no-tool-strings-cargo
+valid:
+  - |
+    fn generic_cache_meta() -> &'static str { ".layr-cache-meta.json" }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn fixture() -> &'static str { ".fingerprint" }
+    }
+invalid:
+  - |
+    fn leak_fp() -> &'static str { ".fingerprint" }
+  - |
+    fn leak_raw() -> &'static str { r#".fingerprint"# }
+  - |
+    fn leak_bytes_raw() -> &'static [u8] { br#".cargo-lock"# }
+  - |
+    fn leak_info() -> &'static str { ".rustc_info.json" }
+  - |
+    fn leak_ts() -> &'static str { "invoked.timestamp" }

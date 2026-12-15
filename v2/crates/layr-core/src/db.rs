@@ -338,6 +338,32 @@ impl ProjectDb {
         &self.path
     }
 
+    /// Prune older `cache_entries` rows beyond the newest `keep_entries` per
+    /// `(cache_name, os, arch, toolchain)` bucket.
+    pub fn prune_cache_entries_keep(&self, keep_entries: usize) -> Result<usize> {
+        if keep_entries == 0 {
+            return Ok(0);
+        }
+        self.write(|tx| {
+            let deleted = tx.execute(
+                "DELETE FROM cache_entries
+                 WHERE rowid IN (
+                     SELECT rowid FROM (
+                         SELECT rowid,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY cache_name, os, arch, toolchain
+                                    ORDER BY created_at DESC, last_used_at DESC, rowid DESC
+                                ) AS rn
+                         FROM cache_entries
+                     )
+                     WHERE rn > ?1
+                 )",
+                rusqlite::params![keep_entries as i64],
+            )?;
+            Ok(deleted)
+        })
+    }
+
     pub fn connect(&self) -> Result<Connection> {
         let mut conn = Connection::open(&self.path)
             .with_context(|| format!("open sqlite {}", self.path.display()))?;

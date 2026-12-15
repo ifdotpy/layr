@@ -1,5 +1,6 @@
 pub mod cost;
 pub mod crypto;
+pub mod fsutil;
 pub mod git_codec;
 pub mod id;
 pub mod mountinfo;

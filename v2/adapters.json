@@ -65,17 +65,10 @@
       "id": "exec",
       "ops": [
         {
-          "except": [],
-          "from": [
-            18,
-            0,
-            0
+          "detect_prefixes": [
+            "Apple clang version ",
+            "Apple LLVM version "
           ],
-          "notes": "Upstream LLVM clang/clang++ (and cc/c++ when backed by clang); hashes tool binary and checkout revision markers.",
-          "op": "identity",
-          "program": "clang"
-        },
-        {
           "except": [],
           "from": [
             16,
@@ -85,6 +78,24 @@
           "notes": "Xcode Apple clang (version numbering differs from upstream LLVM; Apple clang 16+ corresponds to Xcode 16+).",
           "op": "identity",
           "program": "apple-clang"
+        },
+        {
+          "detect_aliases": [
+            "clang",
+            "clang++"
+          ],
+          "detect_contains": [
+            "clang version "
+          ],
+          "except": [],
+          "from": [
+            18,
+            0,
+            0
+          ],
+          "notes": "Upstream LLVM clang/clang++ (and cc/c++ when backed by clang); hashes tool binary and checkout revision markers.",
+          "op": "identity",
+          "program": "clang"
         }
       ],
       "parses_formats": false
@@ -146,6 +157,7 @@
             15,
             0
           ],
+          "lockfile": "pnpm-lock.yaml",
           "notes": "Verifies lockfile BLAKE3 hash and rejects symlink escapes out of workspace.",
           "op": "relocate",
           "program": "pnpm"
@@ -157,6 +169,7 @@
             5,
             1
           ],
+          "lockfile": "package-lock.json",
           "notes": "Verifies package-lock.json freshness and internal symlinks.",
           "op": "relocate",
           "program": "npm"

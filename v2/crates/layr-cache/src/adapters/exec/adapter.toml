@@ -1,20 +1,24 @@
 # Sharded adapter specification for `exec` (folder name is the adapter ID).
 display = "Executable-hashed tools (clang, rustc, python, tsc)"
 aliases = ["clang", "clang++", "cc", "c++", "gcc", "g++", "python", "python3", "vpython3", "rustc", "tsc", "autoninja", "gclient"]
+program_aliases = { "clang++" = "clang" }
 canary_channel = "system"
 parses_formats = false
 format_versions = []
 
 [[ops]]
 op = "identity"
-program = "clang"
-from = [18, 0, 0]
-except = []
-notes = "Upstream LLVM clang/clang++ (and cc/c++ when backed by clang); hashes tool binary and checkout revision markers."
-
-[[ops]]
-op = "identity"
 program = "apple-clang"
+detect_prefixes = ["Apple clang version ", "Apple LLVM version "]
 from = [16, 0, 0]
 except = []
 notes = "Xcode Apple clang (version numbering differs from upstream LLVM; Apple clang 16+ corresponds to Xcode 16+)."
+
+[[ops]]
+op = "identity"
+program = "clang"
+detect_contains = ["clang version "]
+detect_aliases = ["clang", "clang++"]
+from = [18, 0, 0]
+except = []
+notes = "Upstream LLVM clang/clang++ (and cc/c++ when backed by clang); hashes tool binary and checkout revision markers."

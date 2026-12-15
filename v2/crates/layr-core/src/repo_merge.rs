@@ -231,56 +231,11 @@ fn classify_layer_changes<B, C>(
     }
 }
 
-#[cfg(target_os = "linux")]
-fn root_has_trusted_ctime(root: &Path) -> bool {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    const EXT_SUPER_MAGIC: i64 = 0xEF53;
-    const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
-    const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
-    const TMPFS_MAGIC: i64 = 0x0102_1994;
-    const ZFS_SUPER_MAGIC: i64 = 0x2FC1_2FC1;
-    let Ok(cpath) = CString::new(root.as_os_str().as_bytes()) else {
-        return false;
-    };
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statfs(cpath.as_ptr(), &mut st) };
-    if rc != 0 {
-        return false;
-    }
-    let ftype = st.f_type as i64;
-    matches!(
-        ftype,
-        EXT_SUPER_MAGIC | BTRFS_SUPER_MAGIC | XFS_SUPER_MAGIC | TMPFS_MAGIC | ZFS_SUPER_MAGIC
-    )
-}
-
-#[cfg(target_os = "macos")]
-fn root_has_trusted_ctime(root: &Path) -> bool {
-    use std::ffi::{CStr, CString};
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(cpath) = CString::new(root.as_os_str().as_bytes()) else {
-        return false;
-    };
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statfs(cpath.as_ptr(), &mut st) };
-    if rc != 0 {
-        return false;
-    }
-    let fs_name = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    matches!(fs_name.as_str(), "apfs" | "hfs")
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn root_has_trusted_ctime(_root: &Path) -> bool {
-    false
-}
-
 fn trusted_device(root: &Path) -> Option<i64> {
     #[cfg(unix)]
-    if root_has_trusted_ctime(root) { return Some(root.metadata().ok()?.dev() as i64); }
+    if layr_objects::fsutil::path_has_trusted_ctime(root) {
+        return Some(root.metadata().ok()?.dev() as i64);
+    }
     None
 }
 

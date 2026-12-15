@@ -3,15 +3,15 @@
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::SystemTime;
 
-use super::cargo::clamp_file_mtime_to_baseline;
 use super::{
-    clamp_baseline_mtime, executable_path, normalize_prefix, workspace_binary_at,
-    workspace_version, CacheAdapter, CacheOriginMeta, RelocateContext, RelocateReport,
-    CACHE_META_FILE, C_DRIVERS,
+    checkout_revisions, clamp_baseline_mtime, clamp_file_mtime_to_baseline, executable_path,
+    normalize_prefix, workspace_binary_at, workspace_version, CacheAdapter, CacheOriginMeta,
+    FutureOutput, RelocateContext, RelocateReport, CACHE_META_FILE, CLANG_REVISION, C_DRIVERS,
+    RUST_REVISION,
 };
 
 /// reports `baseline_mtime` for `LayrFS` deterministic `mtime` (ADR-0005, ADR-0006).
@@ -48,7 +48,7 @@ impl CacheAdapter for NinjaAdapter {
             };
             Some(format!("{name}:{compiler}:{revisions}:{builder}"))
         };
-        Some(probe().unwrap_or_else(|| format!("{name}-unknown")))
+        Some(probe().unwrap_or_else(|| super::unknown_toolchain(name)))
     }
 
     fn name(&self) -> &'static str { "ninja" }
@@ -65,38 +65,6 @@ impl CacheAdapter for NinjaAdapter {
         Ok(rep)
     }
 }
-
-// Chromium writes these revision files when installing its hermetic compilers.
-// Read them as data. Never execute a binary just because it is in a checkout.
-pub(crate) const CLANG_REVISION: &str = "third_party/llvm-build/Release+Asserts/cr_build_revision";
-pub(crate) const RUST_REVISION: &str = "third_party/rust-toolchain/VERSION";
-
-pub(crate) fn checkout_revisions(root: &Path, paths: &[&str]) -> Option<String> {
-    let mut hash = blake3::Hasher::new();
-    for rel in paths {
-        let path = root.join(rel);
-        match path.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Ok(meta) if meta.is_file() && (1..=4096).contains(&meta.len()) => {}
-            _ => return None,
-        }
-        let bytes = fs::read(path).ok()?;
-        hash.update(rel.as_bytes()).update(blake3::hash(&bytes).as_bytes());
-    }
-    Some(hash.finalize().to_hex().to_string())
-}
-
-/// An output ahead of the local clock could mask even a newly edited input.
-#[derive(Debug)]
-pub(crate) struct FutureOutput(PathBuf);
-
-impl std::fmt::Display for FutureOutput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "cached output {} is ahead of the local clock", self.0.display())
-    }
-}
-
-impl std::error::Error for FutureOutput {}
 
 fn verify_graph(dir: &Path, old: Option<&Path>, ctx: &RelocateContext, baseline: i64, report: &mut RelocateReport) -> Result<()> {
     let root = &ctx.new_root;

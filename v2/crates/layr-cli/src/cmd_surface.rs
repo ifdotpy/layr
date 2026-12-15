@@ -103,7 +103,7 @@ pub struct ImageSpecArgs {
 #[derive(clap::Args, Debug)]
 pub struct NodeServeArgs {
     /// Node daemon CoW Unix socket (`node` role)
-    #[arg(long, default_value = "/run/layr/api.sock")]
+    #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
     pub socket: PathBuf,
     #[arg(long, default_value = "/mnt/k8s-disks/0/layr")]
     pub data_root: PathBuf,
@@ -161,11 +161,11 @@ pub struct ForkOptions {
     pub list: bool,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub remote: Option<String>,
-    #[arg(long, default_value = "/run/layr/api.sock", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET, hide_short_help = true, help_heading = "Advanced")]
     pub socket: PathBuf,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub pod_id: Option<String>,
-    #[arg(long, default_value = "target-erofs", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, default_value = layr_node::client::DEFAULT_CACHE_NAME, hide_short_help = true, help_heading = "Advanced")]
     pub cache_name: String,
     #[arg(long, default_value = "target", hide_short_help = true, help_heading = "Advanced")]
     pub target_path: String,
@@ -300,7 +300,7 @@ pub struct SnapOptions {
     pub image_path: Option<PathBuf>,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub pod_id: Option<String>,
-    #[arg(long, default_value = "/run/layr/api.sock", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET, hide_short_help = true, help_heading = "Advanced")]
     pub socket: PathBuf,
     #[command(flatten)]
     pub img: ImageSpecArgs,
@@ -482,7 +482,7 @@ pub struct UnifiedRunOptions {
     pub memo_options: cmd_node::MemoOptions,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub remote: Option<String>,
-    #[arg(long, default_value = "/run/layr/api.sock", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET, hide_short_help = true, help_heading = "Advanced")]
     pub socket: PathBuf,
     #[arg(last = true)]
     pub command: Vec<String>,

@@ -1,0 +1,25 @@
+id: v2-no-tool-strings-cargo
+language: Rust
+severity: error
+message: Cargo internal cache metadata paths belong exclusively in `v2/crates/layr-cache/src/adapters/cargo/` (or `layr-run-adapters/`).
+files:
+  - v2/crates/**/*.rs
+ignores:
+  - v2/crates/layr-cache/src/adapters/cargo/**
+  - v2/crates/layr-cache/src/rustc_cache.rs
+  - v2/crates/layr-run-adapters/**
+  - v2/crates/layr-testkit/**
+  - '**/tests/**'
+  - '**/*_tests.rs'
+rule:
+  any:
+    - kind: string_literal
+    - kind: raw_string_literal
+  regex: '(\.fingerprint|\.rustc_info\.json|\.cargo-lock|invoked\.timestamp|root-output)'
+  not:
+    inside:
+      kind: mod_item
+      stopBy: end
+      follows:
+        kind: attribute_item
+        regex: '^#\[cfg\(test\)\]'

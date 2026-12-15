@@ -48,7 +48,7 @@ impl NodeAdapter {
 
 impl CacheAdapter for NodeAdapter {
     fn identity(&self, _: &str, root: &Path) -> Option<String> {
-        Some(workspace_version("node", root).unwrap_or_else(|| "node-unknown".into()))
+        Some(workspace_version("node", root).unwrap_or_else(|| super::unknown_toolchain("node")))
     }
 
     fn name(&self) -> &'static str {

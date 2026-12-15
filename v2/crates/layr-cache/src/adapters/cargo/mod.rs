@@ -12,33 +12,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub use super::clamp_baseline_mtime;
+
 use super::{
-    dir_disk_usage, normalize_prefix, set_clean_mtime, workspace_version, CacheAdapter,
-    CacheOriginMeta, RelocateContext, RelocateReport, SweepReport, CACHE_META_FILE,
+    clamp_file_mtime_to_baseline, dir_disk_usage, normalize_prefix,
+    set_clean_mtime, unknown_toolchain, workspace_version, CacheAdapter, CacheOriginMeta,
+    RelocateContext, RelocateReport, SweepReport, CACHE_META_FILE,
 };
 
 /// Relocates Cargo `.d` dep-info files and `.fingerprint/*/*.json` files when a warm
 /// `target/` directory is materialized into a new line path, and sweeps stale units.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CargoAdapter;
-
-/// Clamp a cache's recorded baseline timestamp so it is never in the future relative
-/// to the local clock (at least 2 seconds in the past). This guarantees that newly
-/// checked-out or modified source files (`mtime >= effective_baseline + 2`) are always
-/// strictly newer than every `invoked.timestamp` / artifact in the cache even under
-/// same-second checkouts or cross-pod CI clock skew.
-pub fn clamp_baseline_mtime(recorded_baseline: i64) -> i64 {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let safe_cap = now.saturating_sub(2).max(1);
-    if recorded_baseline > 0 {
-        recorded_baseline.min(safe_cap)
-    } else {
-        safe_cap
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CargoFileKind {
@@ -65,7 +50,28 @@ impl CacheAdapter for CargoAdapter {
     }
 
     fn identity(&self, _: &str, root: &Path) -> Option<String> {
-        Some(workspace_version("rustc", root).unwrap_or_else(|| "rustc-unknown".into()))
+        Some(workspace_version("rustc", root).unwrap_or_else(|| unknown_toolchain("rustc")))
+    }
+
+    fn hotness_tier(&self, ancestors: &[&str], name: &str) -> u8 {
+        if name == ".rustc_info.json" || name == ".cargo-lock" || ancestors.contains(&".fingerprint") {
+            return 0;
+        }
+        if name.ends_with(".rmeta")
+            || name.ends_with(".d")
+            || (ancestors.contains(&"build")
+                && matches!(name, "output" | "root-output" | "invoked.timestamp"))
+        {
+            return 1;
+        }
+        if name.ends_with(".rlib")
+            || name.ends_with(".a")
+            || name.ends_with(".so")
+            || name.ends_with(".dylib")
+        {
+            return 2;
+        }
+        3
     }
 
     fn uses_mtime(&self) -> bool { true }
@@ -379,30 +385,6 @@ fn relocate_plain_path_file(
     fs::write(path, updated.as_bytes()).with_context(|| format!("write {}", path.display()))?;
     set_clean_mtime(path, orig_mtime, baseline_mtime)?;
     Ok(true)
-}
-
-pub(crate) fn clamp_file_mtime_to_baseline(path: &Path, baseline_mtime: i64, force: bool) -> Result<()> {
-    if baseline_mtime <= 0 {
-        return Ok(());
-    }
-    let target = UNIX_EPOCH + Duration::from_secs(baseline_mtime as u64);
-    if !force {
-        if let Ok(meta) = fs::metadata(path) {
-            if let Ok(cur) = meta.modified() {
-                if cur <= target {
-                    return Ok(());
-                }
-            }
-        }
-    }
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .or_else(|_| fs::File::open(path));
-    if let Ok(f) = file {
-        let _ = f.set_modified(target);
-    }
-    Ok(())
 }
 
 fn relocate_dep_info_file(

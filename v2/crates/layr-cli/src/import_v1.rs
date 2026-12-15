@@ -535,13 +535,7 @@ fn migrate_one_target(
                         if clean.is_empty() {
                             continue;
                         }
-                        let adapter = if clean == "target" || clean.ends_with("/target") {
-                            "cargo"
-                        } else if clean == "node_modules" || clean.ends_with("/node_modules") {
-                            "npm"
-                        } else {
-                            "none"
-                        };
+                        let adapter = layr_cache::adapters::registry::adapter_for_default_path(&clean);
                         let cname = clean.replace('/', "-");
                         rcfg.caches.entry(cname).or_insert_with(|| CacheDecl {
                             path: clean,
@@ -555,13 +549,7 @@ fn migrate_one_target(
                 if let Some(cname) = rest.strip_suffix(".folder") {
                     let clean = val_str.trim().trim_matches('/').to_string();
                     if !cname.is_empty() && !clean.is_empty() {
-                        let adapter = if clean == "target" || clean.ends_with("/target") {
-                            "cargo"
-                        } else if clean == "node_modules" || clean.ends_with("/node_modules") {
-                            "npm"
-                        } else {
-                            "none"
-                        };
+                        let adapter = layr_cache::adapters::registry::adapter_for_default_path(&clean);
                         rcfg.caches.entry(cname.to_string()).or_insert_with(|| CacheDecl {
                             path: clean,
                             adapter: adapter.to_string(),
@@ -598,11 +586,12 @@ fn migrate_one_target(
         if let (Some(v1_lines_root), Some(oid)) = (&target.lines_dir, main_oid) {
             let v1_main = v1_lines_root.join("main");
             let main_hex = oid.to_hex();
-            for (cname, rel_path, adapter) in [
-                ("cargo-target", "target", "cargo"),
-                ("artifacts", "artifacts", "none"),
-                ("node-modules", "node_modules", "npm"),
+            for (cname, rel_path) in [
+                ("cargo-target", "target"),
+                ("artifacts", "artifacts"),
+                ("node-modules", "node_modules"),
             ] {
+                let adapter = layr_cache::adapters::registry::adapter_for_default_path(rel_path);
                 let candidate = v1_main.join(rel_path);
                 if candidate.is_dir() && dir_is_non_empty(&candidate) {
                     rcfg.caches

@@ -327,7 +327,7 @@ impl DaemonState {
         if let Some(ref tid) = req.tree_id {
             return Ok((ObjectId::from_hex(tid)?, 0, None));
         }
-        let cache_name = req.cache_name.as_deref().unwrap_or("target-erofs");
+        let cache_name = req.cache_name.as_deref().unwrap_or(crate::client::DEFAULT_CACHE_NAME);
         let peer_url = req
             .remote_url
             .as_deref()
@@ -927,7 +927,7 @@ impl DaemonState {
 
         // Default: shared read-only EROFS (+ optional frozen `from_state` & stacked delta layers)
         // + per-pod NVMe overlayfs!
-        let base_cache_name = req.cache_name.as_deref().or(Some("target-erofs"));
+        let base_cache_name = req.cache_name.as_deref().or(Some(crate::client::DEFAULT_CACHE_NAME));
         let (base_ro, ro_hit, mut prefetched) = self.ensure_shared_ro_erofs(
             tree_id,
             peer_url,
