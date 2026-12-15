@@ -97,6 +97,9 @@ enum Cmd {
         /// Rejection reason recorded for `layr why`
         #[arg(long)]
         reason: Option<String>,
+        /// Close only if the line's `main` head matches this full commit OID
+        #[arg(long = "expect-tip")]
+        expect_tip: Option<String>,
         #[arg(long, hide_short_help = true, help_heading = "Advanced")]
         pod_id: Option<String>,
         #[arg(long, default_value = "/run/layr/api.sock", hide_short_help = true, help_heading = "Advanced")]
@@ -754,6 +757,9 @@ enum LineCmd {
         name: String,
         #[arg(long)]
         force: bool,
+        /// Refuse to close unless the line's main tip matches this 40-char commit OID
+        #[arg(long = "expect-tip")]
+        expect_tip: Option<String>,
     },
     Fork {
         dst: String,
@@ -1366,9 +1372,9 @@ fn run_cli(cli: Cli) -> Result<i32> {
         } => cmd_surface::cmd_new(&ctx, src, name, from_git, full, remote_name, priority)?,
         Cmd::Fork(opts) => cmd_surface::cmd_fork(&ctx, opts)?,
         Cmd::Close { pod_id: Some(pid), socket, .. } => cmd_node::cmd_node_unmount(&ctx, socket, pid)?,
-        Cmd::Close { name, force, reason, .. } => {
+        Cmd::Close { name, force, reason, expect_tip, .. } => {
             let name = name.ok_or_else(|| anyhow::anyhow!("specify a workspace name: `layr close <name>`"))?;
-            cmd_vcs::cmd_line_delete(&ctx, name, force, reason.as_deref())?;
+            cmd_vcs::cmd_line_delete(&ctx, name, force, reason.as_deref(), expect_tip.as_deref())?;
         }
         Cmd::Snap(opts) => cmd_surface::cmd_snap(&ctx, opts)?,
         Cmd::Status { paths } => cmd_vcs::cmd_status(&ctx, paths)?,
@@ -1685,7 +1691,9 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 &[],
             )?,
             LineCmd::List => cmd_vcs::cmd_line_list(&ctx)?,
-            LineCmd::Delete { name, force } => cmd_vcs::cmd_line_delete(&ctx, name, force, None)?,
+            LineCmd::Delete { name, force, expect_tip } => {
+                cmd_vcs::cmd_line_delete(&ctx, name, force, None, expect_tip.as_deref())?
+            }
             LineCmd::Fork { dst, from_line } => cmd_vcs::cmd_line_fork(&ctx, dst, from_line, &[])?,
         },
         Cmd::Checkpoint { sub } => match sub {

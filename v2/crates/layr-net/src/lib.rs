@@ -1567,13 +1567,29 @@ mod tests {
 
         #[cfg(unix)]
         {
-            // Refuse the new graph when a tracked input becomes a symlink.
-            // Roll back the directory already in use before reporting cold.
-            let keep = git_ws.join("target/local");
-            fs::write(&keep, "local").unwrap();
+            // An in-workspace symlink to a tracked source stays warm by bumping its target.
             let changed = git_ws.join("src/changed.rs");
             fs::remove_file(&changed).unwrap();
             std::os::unix::fs::symlink("unchanged.rs", &changed).unwrap();
+            let warm_link = fetch().await.unwrap().unwrap();
+            assert!(warm_link.warm_hit && !warm_link.cold_fallback, "{warm_link:?}");
+            let target_mtime = fs::metadata(git_ws.join("src/unchanged.rs"))
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            assert!(target_mtime > meta.baseline_mtime);
+
+            // Refuse the new graph when a tracked input links outside the workspace.
+            // Roll back the directory already in use before reporting cold.
+            let outside = home_cli.join("outside.rs");
+            fs::write(&outside, "pub fn ext() {}\n").unwrap();
+            let keep = git_ws.join("target/local");
+            fs::write(&keep, "local").unwrap();
+            fs::remove_file(&changed).unwrap();
+            std::os::unix::fs::symlink(&outside, &changed).unwrap();
             let rejected = fetch().await.unwrap().unwrap();
             assert!(rejected.cold_fallback && !rejected.warm_hit && !rejected.exact_hit);
             assert!(rejected.diagnostic.as_deref().unwrap().contains("changed.rs"));

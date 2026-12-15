@@ -1891,7 +1891,7 @@ pub struct SourceMtimeSyncReport {
     pub fail_closed: bool,
 }
 
-type SourcePaths = (Vec<(String, GitOid)>, Vec<String>);
+type SourcePaths = (Vec<(String, GitOid)>, HashSet<String>);
 
 /// All restored graphs share one source tree. An exact hit must never
 /// backdate inputs that changed since another graph's ancestor.
@@ -1918,6 +1918,8 @@ pub struct RestoreBatch {
     restored: Vec<(String, i64, Option<i64>)>,
     /// Timestamps this batch gave to changed paths.
     bumped: BTreeMap<String, SystemTime>,
+    /// Authoritative committed regular source paths keyed by `head`, populated lazily on symlink hits.
+    tracked_sources: Option<(String, HashSet<String>)>,
 }
 
 impl RestoreBatch {
@@ -1952,21 +1954,38 @@ impl RestoreBatch {
         Ok(paths)
     }
 
-    fn mark_changed(&mut self, root: &Path, mut paths: HashSet<String>, time: SystemTime) -> Result<()> {
+    fn mark_changed(
+        &mut self,
+        repo: &Repo,
+        root: &Path,
+        head: Option<&str>,
+        mut paths: HashSet<String>,
+        time: SystemTime,
+    ) -> Result<()> {
         paths.retain(|p| !self.changed.contains(p));
-        bump_changed(root, &paths, time)?;
-        for p in &paths {
+        let tracked = &mut self.tracked_sources;
+        let (_, targets) = bump_changed(root, &paths, time, |rel| {
+            let Some(h) = head else { return Ok(false); };
+            if tracked.as_ref().is_none_or(|(cached_head, _)| cached_head != h) {
+                let set = repo.committed_source_blobs(h)?.into_iter().map(|(p, _)| p).collect();
+                *tracked = Some((h.to_owned(), set));
+            }
+            Ok(tracked.as_ref().is_some_and(|(_, set)| set.contains(rel)))
+        })?;
+        for p in paths.iter().chain(&targets) {
             self.bumped.insert(p.clone(), time);
         }
-        self.changed.extend(paths);
+        self.fixed.extend(targets.iter().cloned());
+        self.changed.extend(paths.into_iter().chain(targets));
         self.dirty.clear();
         Ok(())
     }
 
     fn prepare_live(&mut self, repo: &Repo, root: &Path, origin: Option<&str>) -> Result<()> {
-        let paths = self.changed_inputs(repo, origin, self.head.as_deref())?;
+        let head = self.head.clone();
+        let paths = self.changed_inputs(repo, origin, head.as_deref())?;
         self.fixed.extend(paths.iter().cloned());
-        self.mark_changed(root, paths, SystemTime::now())
+        self.mark_changed(repo, root, head.as_deref(), paths, SystemTime::now())
     }
 
     /// Keep the previous directory available for rollback until all mandatory
@@ -1985,10 +2004,11 @@ impl RestoreBatch {
         self.diffs.insert(warm.to_owned(), diff.clone());
         // Classify every tracked file. A file changed for one cache can be unchanged for another.
         let clean = if scan {
-            Some(classify_sources(root, repo.committed_source_blobs(head)?, &mut fixed))
+            let blobs = repo.committed_source_blobs(head)?;
+            Some(classify_sources(root, &blobs, &mut fixed))
         } else { None };
         self.fixed.extend(fixed.iter().cloned());
-        self.mark_changed(root, fixed.into_iter().chain(diff).collect(), changed_mtime(baseline))?;
+        self.mark_changed(repo, root, Some(head), fixed.into_iter().chain(diff).collect(), changed_mtime(baseline))?;
         if scan { self.clean = clean; }
         Ok(())
     }
@@ -2025,6 +2045,7 @@ impl RestoreBatch {
     pub fn finish(&self, root: &Path) {
         let Some(clean) = &self.clean else { return };
         if self.restored.is_empty() { return; }
+        let Ok(root_dir) = RootDir::open(root) else { return };
         clean.par_iter().for_each(|(rel, time)| {
             if self.fixed.contains(rel) { return; }
             let (mut lower, mut upper) = (None::<i64>, self.live_floor);
@@ -2045,26 +2066,9 @@ impl RestoreBatch {
             if self.live_floor.is_some_and(|ts| *time >= UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64)) { return; }
             if Repo::validate_workspace_rel_path(root, rel).is_err() { return; }
             let expected = self.bumped.get(rel).copied().unwrap_or(*time);
-            let _ = set_regular_file_mtime(&root.join(rel), UNIX_EPOCH + Duration::from_secs(target as u64), Some(expected));
+            let _ = set_regular_file_mtime(&root_dir, Path::new(rel), UNIX_EPOCH + Duration::from_secs(target as u64), Some(expected));
         });
     }
-}
-
-/// Partition regular files by Git tree identity, including mode changes, without reading blobs.
-pub fn diff_commit_changed_paths(repo: &Repo, warm: &str, head: &str) -> Result<Option<SourcePaths>> {
-    let Ok(files) = repo.committed_source_blobs(head) else { return Ok(None); };
-    if warm == head { return Ok(Some((files, Vec::new()))); }
-    let Ok(Some(diff)) = repo.changed_paths_between(warm, head) else { return Ok(None); };
-    let changed: HashSet<_> = diff.into_iter().collect();
-    let (unchanged, modified): (Vec<_>, Vec<_>) = files.into_iter().partition(|(p, _)| !changed.contains(p));
-    Ok(Some((unchanged, modified.into_iter().map(|(p, _)| p).collect())))
-}
-
-pub fn sync_workspace_source_mtimes(
-    repo: &Repo, root: &Path, warm: &str, head: &str, baseline: i64, dirty: &[String],
-) -> Result<SourceMtimeSyncReport> {
-    if baseline <= 0 || !root.is_dir() { return Ok(SourceMtimeSyncReport::default()); }
-    apply_source_mtimes(root, baseline, diff_commit_changed_paths(repo, warm, head)?, dirty)
 }
 
 /// Inspect a native Git checkout without importing its history into Layr.
@@ -2089,14 +2093,14 @@ pub fn sync_workspace_source_mtimes_from_git(
             changed.insert(entry.get(3..)?.to_owned());
         }
         let tree = git(&["ls-tree", "-r", "-z", head])?;
-        let mut unchanged = Vec::new();
+        let mut blobs = Vec::new();
         for entry in std::str::from_utf8(&tree).ok()?.split_terminator('\0') {
             let (header, path) = entry.split_once('\t')?;
             let mut fields = header.split_whitespace();
-            if fields.next()? == "120000" || fields.next()? != "blob" || changed.contains(path) { continue; }
-            unchanged.push((path.to_owned(), GitOid::from_hex(fields.next()?).ok()?));
+            if fields.next()? == "120000" || fields.next()? != "blob" { continue; }
+            blobs.push((path.to_owned(), GitOid::from_hex(fields.next()?).ok()?));
         }
-        Some((unchanged, changed.into_iter().collect()))
+        Some((blobs, changed))
     };
     apply_source_mtimes(root, baseline, paths(), &[])
 }
@@ -2105,45 +2109,177 @@ pub fn sync_workspace_source_mtimes_from_git(
 /// bump every source so an old output cannot mask a broken build.
 fn apply_source_mtimes(root: &Path, baseline: i64, paths: Option<SourcePaths>, dirty: &[String]) -> Result<SourceMtimeSyncReport> {
     let new = changed_mtime(baseline);
-    let Some((unchanged, changed)) = paths else {
+    let Some((blobs, mut changed)) = paths else {
         return Ok(SourceMtimeSyncReport { changed_bumped: bump_all_workspace_files(root, new), fail_closed: true, ..Default::default() });
     };
-    let mut changed: HashSet<_> = changed.into_iter().chain(dirty.iter().cloned()).collect();
-    let clean = classify_sources(root, unchanged, &mut changed);
-    let changed_bumped = bump_changed(root, &changed, new)?;
+    changed.extend(dirty.iter().cloned());
+    let clean = classify_sources(root, &blobs, &mut changed);
+    let mut tracked: Option<HashSet<&str>> = None;
+    let (changed_bumped, targets) = bump_changed(root, &changed, new, |rel| {
+        Ok(tracked
+            .get_or_insert_with(|| blobs.iter().map(|(p, _)| p.as_str()).collect())
+            .contains(rel))
+    })?;
+    changed.extend(targets);
     let unchanged_clamped = clamp_clean(root, &clean, &changed, baseline, None);
     Ok(SourceMtimeSyncReport { unchanged_clamped, changed_bumped, fail_closed: false })
 }
 
-fn classify_sources(root: &Path, files: Vec<(String, GitOid)>, changed: &mut HashSet<String>) -> Vec<(String, SystemTime)> {
-    let (clean, modified): (Vec<_>, Vec<_>) = files.into_par_iter()
+fn classify_sources(root: &Path, files: &[(String, GitOid)], changed: &mut HashSet<String>) -> Vec<(String, SystemTime)> {
+    let (clean, modified): (Vec<_>, Vec<_>) = files.par_iter()
         .filter(|(rel, _)| !changed.contains(rel))
         .partition_map(|(rel, oid)| {
-            let path = root.join(&rel);
-            if Repo::validate_workspace_rel_path(root, &rel).is_ok()
+            let path = root.join(rel);
+            if Repo::validate_workspace_rel_path(root, rel).is_ok()
                 && let Ok(meta) = path.symlink_metadata()
                 && meta.is_file()
                 && let Ok(time) = meta.modified()
-                && fs::read(&path).is_ok_and(|bytes| git_hash(GitObjKind::Blob, &bytes) == oid)
+                && fs::read(&path).is_ok_and(|bytes| git_hash(GitObjKind::Blob, &bytes) == *oid)
             {
-                rayon::iter::Either::Left((rel, time))
+                rayon::iter::Either::Left((rel.clone(), time))
             } else {
-                rayon::iter::Either::Right(rel)
+                rayon::iter::Either::Right(rel.clone())
             }
         });
     changed.extend(modified);
     clean
 }
 
-fn bump_changed(root: &Path, changed: &HashSet<String>, target: SystemTime) -> Result<usize> {
-    changed.par_iter().map(|rel| {
+/// Resolve a direct relative symlink `rel` to its lexical workspace-relative target without
+/// following chained symlinks or non-canonical `dir/..` hops (which a later cache restore could
+/// redirect). Rejects absolute, escaping, non-UTF-8, or unreadable links.
+fn link_source(root: &RootDir, rel: &str) -> Result<String> {
+    use std::path::Component;
+    let raw = read_link_nofollow(root, Path::new(rel))
+        .with_context(|| format!("cannot read input link '{rel}'"))?;
+    let raw_bytes = raw.as_os_str().as_encoded_bytes();
+    if raw_bytes.ends_with(b"/")
+        || raw_bytes.ends_with(b"/.")
+        || raw_bytes == b"."
+        || (cfg!(windows) && (raw_bytes.ends_with(b"\\") || raw_bytes.ends_with(b"\\.")))
+    {
+        bail!("input link '{rel}' targets a directory path");
+    }
+    let mut parts: Vec<&std::ffi::OsStr> = Path::new(rel)
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    let mut descended = false;
+    for c in raw.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir if !descended => {
+                if parts.pop().is_none() {
+                    bail!("input link '{rel}' leaves the workspace");
+                }
+            }
+            Component::ParentDir => {
+                bail!("input link '{rel}' uses a non-canonical '..' segment after a directory");
+            }
+            Component::Normal(s) => {
+                descended = true;
+                parts.push(s);
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                bail!("input link '{rel}' leaves the workspace");
+            }
+        }
+    }
+    if parts.is_empty() {
+        bail!("input link '{rel}' resolves to the workspace root");
+    }
+    let mut rel_target = String::new();
+    for (i, part) in parts.iter().enumerate() {
+        let s = part
+            .to_str()
+            .with_context(|| format!("input link '{rel}' resolves to a non-UTF-8 path"))?;
+        if i > 0 { rel_target.push('/'); }
+        #[cfg(windows)]
+        rel_target.push_str(&s.replace('\\', "/"));
+        #[cfg(not(windows))]
+        rel_target.push_str(s);
+    }
+    Ok(rel_target)
+}
+
+/// A build stats what a link resolves to. Validate every changed link first (failing closed on
+/// external, dangling, multi-hop, directory, symlinked-ancestor, or untracked targets without
+/// mutating any file mtime), then bump all changed regular inputs and resolved tracked targets.
+fn bump_changed(
+    root: &Path,
+    changed: &HashSet<String>,
+    time: SystemTime,
+    mut is_source: impl FnMut(&str) -> Result<bool>,
+) -> Result<(usize, Vec<String>)> {
+    let root_dir = RootDir::open(root)?;
+    let links = std::sync::Mutex::new(Vec::new());
+    let regulars = std::sync::Mutex::new(Vec::new());
+    // Read-only classification pass: detect all symlinks before mutating any mtime.
+    changed.par_iter().try_for_each(|rel| -> Result<()> {
         Repo::validate_workspace_rel_path(root, rel)?;
-        set_regular_file_mtime(&root.join(rel), target, None)
-            .map(usize::from).with_context(|| format!("cannot mark changed input '{rel}' newer than cached outputs"))
-    }).sum()
+        match probe_path_nofollow(&root_dir, Path::new(rel))
+            .with_context(|| format!("cannot inspect changed input '{rel}'"))?
+        {
+            PathKind::Symlink => links.lock().unwrap().push(rel.as_str()),
+            PathKind::Regular => regulars.lock().unwrap().push(rel.as_str()),
+            PathKind::Other => {}
+        }
+        Ok(())
+    })?;
+
+    let links = links.into_inner().unwrap();
+    let mut targets = Vec::new();
+    if !links.is_empty() {
+        let mut seen = HashSet::new();
+        for rel in links {
+            let target = link_source(&root_dir, rel)?;
+            if !is_source(&target)? {
+                bail!("cannot mark '{rel}' newer: it links to '{target}', which is not a tracked source file");
+            }
+            Repo::validate_workspace_rel_path(root, &target)?;
+            if !seen.insert(target.clone()) { continue; }
+            match probe_path_nofollow(&root_dir, Path::new(&target))
+                .with_context(|| format!("cannot inspect '{target}' (via '{rel}')"))?
+            {
+                PathKind::Regular => targets.push(target),
+                PathKind::Symlink => bail!("cannot mark '{rel}' newer: target '{target}' is a symbolic link"),
+                PathKind::Other => bail!("cannot mark '{rel}' newer: target '{target}' is not a regular file"),
+            }
+        }
+    }
+
+    let regulars = regulars.into_inner().unwrap();
+    let mut bumped: usize = regulars.par_iter().map(|rel| {
+        match set_regular_file_mtime(&root_dir, Path::new(rel), time, None)
+            .with_context(|| format!("cannot mark changed input '{rel}' newer than cached outputs"))?
+        {
+            SetMtime::Updated => Ok(1),
+            SetMtime::Skipped => Ok(0),
+            SetMtime::Symlink => bail!("cannot mark changed input '{rel}': input became a symbolic link"),
+        }
+    }).sum::<Result<usize>>()?;
+
+    for target in &targets {
+        match set_regular_file_mtime(&root_dir, Path::new(target), time, None)
+            .with_context(|| format!("cannot mark '{target}' newer than cached outputs"))?
+        {
+            SetMtime::Updated => {
+                if !changed.contains(target) { bumped += 1; }
+            }
+            SetMtime::Skipped => bail!("cannot mark '{target}' newer: target is not a regular file"),
+            SetMtime::Symlink => bail!("cannot mark '{target}' newer: target became a symbolic link"),
+        }
+    }
+    Ok((bumped, targets))
 }
 
 fn clamp_clean(root: &Path, clean: &[(String, SystemTime)], changed: &HashSet<String>, baseline: i64, live_floor: Option<i64>) -> usize {
+    let Ok(root_dir) = RootDir::open(root) else { return 0 };
     let oldest = live_floor.map_or(baseline, |ts| baseline.min(ts)).max(1);
     let old = UNIX_EPOCH + Duration::from_secs((oldest - 1) as u64);
     // Failing to lower a clean timestamp can only cause extra work. Never
@@ -2152,7 +2288,7 @@ fn clamp_clean(root: &Path, clean: &[(String, SystemTime)], changed: &HashSet<St
         !changed.contains(rel)
             && live_floor.is_none_or(|ts| *time < UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64))
             && Repo::validate_workspace_rel_path(root, rel).is_ok()
-            && set_regular_file_mtime(&root.join(rel), old, Some(*time)).unwrap_or(false)
+            && matches!(set_regular_file_mtime(&root_dir, Path::new(rel), old, Some(*time)), Ok(SetMtime::Updated))
     }).count()
 }
 
@@ -2162,33 +2298,276 @@ fn changed_mtime(baseline: i64) -> SystemTime {
     SystemTime::now().max(UNIX_EPOCH + Duration::from_secs(baseline.saturating_add(2).max(0) as u64))
 }
 
-// A build stats a link's target. Never alter it or assume changing the
-// link's own timestamp would invalidate a build. Deleted files need no bump.
-fn regular_input(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
-    match path.symlink_metadata() {
-        Ok(m) if m.is_symlink() => Err(std::io::Error::other("input is a symbolic link")),
-        Ok(m) => Ok(m.is_file().then_some(m)),
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetMtime {
+    Updated,
+    Skipped,
+    Symlink,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathKind {
+    Regular,
+    Symlink,
+    Other,
+}
+
+/// Pinned workspace root descriptor (`O_NOFOLLOW`) reused across all files in a batch so replacing
+/// the workspace root cannot redirect timestamp updates outside the workspace.
+#[cfg(unix)]
+struct RootDir(std::os::fd::OwnedFd);
+
+#[cfg(unix)]
+impl RootDir {
+    fn open(root: &Path) -> std::io::Result<Self> {
+        use std::ffi::CString;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let root_c = CString::new(root.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "root path contains NUL byte"))?;
+        // SAFETY: `root_c` is NUL-terminated; returned descriptor is immediately wrapped in `OwnedFd`.
+        let fd = unsafe {
+            libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
+    }
+}
+
+#[cfg(not(unix))]
+struct RootDir(PathBuf);
+
+#[cfg(not(unix))]
+impl RootDir {
+    fn open(root: &Path) -> std::io::Result<Self> {
+        Ok(Self(root.to_path_buf()))
+    }
+}
+
+#[cfg(unix)]
+enum OpenRegular {
+    File(fs::File),
+    Skipped,
+    Symlink,
+}
+
+/// Walk all parent directories of `rel` under `root` via `openat(..., O_DIRECTORY | O_NOFOLLOW)`,
+/// returning `(parent_dir_fd_or_none_for_root, leaf_component)` or `None` if an ancestor is missing.
+#[cfg(unix)]
+fn open_parent_dir(root: &RootDir, rel: &Path) -> std::io::Result<Option<(Option<std::os::fd::OwnedFd>, std::ffi::CString)>> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(s) => {
+                if s == ".git" {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "path enters .git"));
+                }
+                parts.push(
+                    CString::new(s.as_bytes())
+                        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL byte"))?,
+                );
+            }
+            Component::CurDir => {}
+            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid workspace relative path")),
+        }
+    }
+    let Some(leaf) = parts.pop() else {
+        return Ok(None);
+    };
+    let mut owned_dir: Option<OwnedFd> = None;
+
+    for parent in parts {
+        let dir_fd = owned_dir.as_ref().map_or(root.0.as_raw_fd(), AsRawFd::as_raw_fd);
+        // SAFETY: `dir_fd` is a valid directory fd and `parent` is a NUL-terminated single component.
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                parent.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::ENOENT) => Ok(None),
+                Some(libc::ENOTDIR) => {
+                    // POSIX permits `ENOTDIR` or `ELOOP` for `O_DIRECTORY | O_NOFOLLOW` on a symlink.
+                    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                    // SAFETY: `dir_fd` is valid, `parent` is NUL-terminated, `st` is writable.
+                    let is_link = unsafe {
+                        libc::fstatat(dir_fd, parent.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) == 0
+                            && (st.assume_init().st_mode & libc::S_IFMT) == libc::S_IFLNK
+                    };
+                    if is_link {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "ancestor component is a symbolic link",
+                        ))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Some(libc::ELOOP) => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "ancestor component is a symbolic link",
+                )),
+                _ => Err(err),
+            };
+        }
+        owned_dir = Some(unsafe { OwnedFd::from_raw_fd(fd) });
+    }
+    Ok(Some((owned_dir, leaf)))
+}
+
+#[cfg(unix)]
+fn read_link_nofollow(root: &RootDir, rel: &Path) -> std::io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStringExt;
+    let Some((owned_dir, leaf)) = open_parent_dir(root, rel)? else {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    };
+    let dir_fd = owned_dir.as_ref().map_or(root.0.as_raw_fd(), AsRawFd::as_raw_fd);
+    let mut buf = vec![0u8; 4096];
+    loop {
+        // SAFETY: `dir_fd` is a valid directory fd, `leaf` is NUL-terminated, `buf` is writable.
+        let n = unsafe { libc::readlinkat(dir_fd, leaf.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let n = n as usize;
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(PathBuf::from(std::ffi::OsString::from_vec(buf)));
+        }
+        buf.resize(buf.len().saturating_mul(2), 0);
+    }
+}
+
+#[cfg(not(unix))]
+fn read_link_nofollow(root: &RootDir, rel: &Path) -> std::io::Result<PathBuf> {
+    fs::read_link(root.0.join(rel))
+}
+
+/// Pin `rel` under `root` via step-by-step `openat(..., O_NOFOLLOW)` so swapping an ancestor or
+/// leaf component cannot escape the workspace or race with the expected-mtime check.
+#[cfg(unix)]
+fn open_regular_nofollow(root: &RootDir, rel: &Path) -> std::io::Result<OpenRegular> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let Some((owned_dir, leaf)) = open_parent_dir(root, rel)? else {
+        return Ok(OpenRegular::Skipped);
+    };
+    let dir_fd = owned_dir.as_ref().map_or(root.0.as_raw_fd(), AsRawFd::as_raw_fd);
+    // `O_NONBLOCK` prevents blocking if a FIFO sits at the leaf before `fstat` rejects it.
+    // SAFETY: `dir_fd` is a valid directory fd and `leaf` is a NUL-terminated single component.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ELOOP) => Ok(OpenRegular::Symlink),
+            Some(libc::ENOENT | libc::ENOTDIR) => Ok(OpenRegular::Skipped),
+            _ => Err(err),
+        };
+    }
+    // SAFETY: `fd` is a newly opened descriptor owned exclusively by this `File`.
+    Ok(OpenRegular::File(unsafe { fs::File::from_raw_fd(fd) }))
+}
+
+#[cfg(unix)]
+fn probe_path_nofollow(root: &RootDir, rel: &Path) -> std::io::Result<PathKind> {
+    match open_regular_nofollow(root, rel)? {
+        OpenRegular::Symlink => Ok(PathKind::Symlink),
+        OpenRegular::Skipped => Ok(PathKind::Other),
+        OpenRegular::File(f) => Ok(if f.metadata()?.is_file() { PathKind::Regular } else { PathKind::Other }),
+    }
+}
+
+#[cfg(not(unix))]
+fn probe_path_nofollow(root: &RootDir, rel: &Path) -> std::io::Result<PathKind> {
+    match root.0.join(rel).symlink_metadata() {
+        Ok(m) if m.is_symlink() => Ok(PathKind::Symlink),
+        Ok(m) if m.is_file() => Ok(PathKind::Regular),
+        Ok(_) => Ok(PathKind::Other),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(PathKind::Other),
         Err(e) => Err(e),
     }
 }
 
-fn set_regular_file_mtime(path: &Path, target: SystemTime, expected: Option<SystemTime>) -> std::io::Result<bool> {
-    let Some(meta) = regular_input(path)? else { return Ok(false); };
+#[cfg(unix)]
+fn set_fd_mtime(file: &fs::File, target: SystemTime) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let d = target.duration_since(UNIX_EPOCH).map_err(std::io::Error::other)?;
+    let tv_sec: libc::time_t = d.as_secs().try_into().map_err(std::io::Error::other)?;
+    let times = [
+        libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
+        libc::timespec { tv_sec, tv_nsec: d.subsec_nanos() as libc::c_long },
+    ];
+    // SAFETY: `file` is an open descriptor and `times` points to two initialized `timespec` values.
+    if unsafe { libc::futimens(file.as_raw_fd(), times.as_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Update a regular file's mtime without following symlinks.
+/// On Unix, descriptor-relative traversal (`openat(..., O_NOFOLLOW)` + `fstat` + `futimens`)
+/// pins the target inode so ancestor/leaf symlink swaps cannot escape the workspace and
+/// read-only (`0444`) files work. Callers (`bump_changed`) resolve symlinks explicitly.
+#[cfg(unix)]
+fn set_regular_file_mtime(root: &RootDir, rel: &Path, target: SystemTime, expected: Option<SystemTime>) -> std::io::Result<SetMtime> {
+    let file = match open_regular_nofollow(root, rel)? {
+        OpenRegular::File(f) => f,
+        OpenRegular::Skipped => return Ok(SetMtime::Skipped),
+        OpenRegular::Symlink => return Ok(SetMtime::Symlink),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() { return Ok(SetMtime::Skipped); }
     let current = meta.modified()?;
-    if expected.is_some_and(|time| current != time) { return Ok(false); }
-    if current == target { return Ok(true); }
-    let file = fs::OpenOptions::new().write(true).open(path)?;
-    file.set_modified(target)?;
+    if expected.is_some_and(|time| current != time) { return Ok(SetMtime::Skipped); }
+    if current == target { return Ok(SetMtime::Updated); }
+    set_fd_mtime(&file, target)?;
     if expected.is_none() && file.metadata()?.modified()? < target {
         return Err(std::io::Error::other("filesystem did not retain the required modification time"));
     }
-    Ok(true)
+    Ok(SetMtime::Updated)
+}
+
+#[cfg(not(unix))]
+fn set_regular_file_mtime(root: &RootDir, rel: &Path, target: SystemTime, expected: Option<SystemTime>) -> std::io::Result<SetMtime> {
+    let path = root.0.join(rel);
+    let meta = match path.symlink_metadata() {
+        Ok(m) if m.is_symlink() => return Ok(SetMtime::Symlink),
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return Ok(SetMtime::Skipped),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(SetMtime::Skipped),
+        Err(e) => return Err(e),
+    };
+    let current = meta.modified()?;
+    if expected.is_some_and(|time| current != time) { return Ok(SetMtime::Skipped); }
+    if current == target { return Ok(SetMtime::Updated); }
+    fs::OpenOptions::new().write(true).open(&path)?.set_modified(target)?;
+    if expected.is_none() && path.symlink_metadata()?.modified()? < target {
+        return Err(std::io::Error::other("filesystem did not retain the required modification time"));
+    }
+    Ok(SetMtime::Updated)
 }
 
 fn bump_all_workspace_files(dir: &Path, target: SystemTime) -> usize {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(root_dir) = RootDir::open(dir) else { return 0 };
+    fn walk(root: &Path, sub: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(root.join(sub)) else {
             return;
         };
         for entry in entries.flatten() {
@@ -2196,20 +2575,252 @@ fn bump_all_workspace_files(dir: &Path, target: SystemTime) -> usize {
             if name == ".git" {
                 continue;
             }
-            let p = entry.path();
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
+            let rel = if sub.as_os_str().is_empty() { PathBuf::from(&name) } else { sub.join(&name) };
             if ft.is_symlink() {
                 continue;
             } else if ft.is_dir() {
-                walk(&p, out);
+                walk(root, &rel, out);
             } else if ft.is_file() {
-                out.push(p);
+                out.push(rel);
             }
         }
     }
     let mut files = Vec::new();
-    walk(dir, &mut files);
-    files.par_iter().filter(|p| set_regular_file_mtime(p, target, None).unwrap_or(false)).count()
+    walk(dir, Path::new(""), &mut files);
+    files.par_iter().filter(|rel| matches!(set_regular_file_mtime(&root_dir, rel, target, None), Ok(SetMtime::Updated))).count()
+}
+
+#[cfg(test)]
+mod symlink_mtime_tests {
+    use super::*;
+
+    fn tmp_ws(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "layr-mtime-{tag}-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn tracked(root: &Path, rel: &str, bytes: &[u8]) -> (String, GitOid) {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() { fs::create_dir_all(parent).unwrap(); }
+        fs::write(&p, bytes).unwrap();
+        (rel.to_owned(), git_hash(GitObjKind::Blob, bytes))
+    }
+
+    fn set_mtime(root: &Path, rel: &str, t: SystemTime) {
+        let rd = RootDir::open(root).unwrap();
+        set_regular_file_mtime(&rd, Path::new(rel), t, None).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changed_link_bumps_tracked_target_and_never_backdates_it() {
+        let root = tmp_ws("link-bump");
+        let a = tracked(&root, "runtime/ui/attar-host/native-sink.js", b"export const x = 1;\n");
+        let b = tracked(&root, "src/lib.rs", b"pub fn ok() {}\n");
+        let link = root.join("ports/etcher/port/ui/attar-host/native-sink.js");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("../../../../../runtime/ui/attar-host/native-sink.js", &link).unwrap();
+
+        let baseline = layr_core::now_unix() - 60;
+        let old = UNIX_EPOCH + Duration::from_secs((baseline - 10) as u64);
+        set_mtime(&root, &a.0, old);
+        set_mtime(&root, &b.0, old);
+        let link_lstat_before = link.symlink_metadata().unwrap().modified().unwrap();
+
+        let mut changed = HashSet::new();
+        changed.insert("ports/etcher/port/ui/attar-host/native-sink.js".to_owned());
+        let rep = apply_source_mtimes(&root, baseline, Some((vec![a.clone(), b.clone()], changed)), &[]).unwrap();
+        assert!(!rep.fail_closed);
+        assert_eq!(rep.changed_bumped, 1);
+        assert_eq!(rep.unchanged_clamped, 1);
+        assert!(root.join(&a.0).metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
+        assert_eq!(root.join(&b.0).metadata().unwrap().modified().unwrap(), UNIX_EPOCH + Duration::from_secs((baseline - 1) as u64));
+        assert_eq!(link.symlink_metadata().unwrap().modified().unwrap(), link_lstat_before);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_changed_link_fails_closed() {
+        let root = tmp_ws("dangling");
+        let link = root.join("dangling.js");
+        std::os::unix::fs::symlink("missing/target.js", &link).unwrap();
+        let baseline = layr_core::now_unix() - 60;
+        let mut changed = HashSet::new();
+        changed.insert("dangling.js".to_owned());
+        assert!(apply_source_mtimes(&root, baseline, Some((Vec::new(), changed)), &[]).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_directory_output_and_loop_links_fail_closed() {
+        let root = tmp_ws("fail-closed");
+        let outside = tmp_ws("outside");
+        let ext_file = outside.join("secret.txt");
+        fs::write(&ext_file, b"ext").unwrap();
+        let baseline = layr_core::now_unix() - 60;
+        let old = UNIX_EPOCH + Duration::from_secs((baseline - 10) as u64);
+        set_mtime(&outside, "secret.txt", old);
+
+        // 1. External target
+        std::os::unix::fs::symlink(&ext_file, root.join("ext_link")).unwrap();
+        let mut c1 = HashSet::new();
+        c1.insert("ext_link".to_owned());
+        assert!(apply_source_mtimes(&root, baseline, Some((Vec::new(), c1)), &[]).is_err());
+        assert_eq!(ext_file.metadata().unwrap().modified().unwrap(), old);
+
+        // 2. Directory target (even if the directory path itself appears in `changed`)
+        fs::create_dir_all(root.join("dir_target")).unwrap();
+        std::os::unix::fs::symlink("dir_target", root.join("dir_link")).unwrap();
+        let mut c2 = HashSet::new();
+        c2.insert("dir_link".to_owned());
+        c2.insert("dir_target".to_owned());
+        let tracked_dir = ("dir_target".to_owned(), git_hash(GitObjKind::Blob, b"former-file"));
+        assert!(apply_source_mtimes(&root, baseline, Some((vec![tracked_dir], c2)), &[]).is_err());
+
+        // 3. Untracked output file target (never modified, even when also listed in `changed`)
+        fs::create_dir_all(root.join("out")).unwrap();
+        let out_file = root.join("out/result");
+        fs::write(&out_file, b"cached").unwrap();
+        set_mtime(&root, "out/result", old);
+        std::os::unix::fs::symlink("out/result", root.join("out_link")).unwrap();
+        let mut c3 = HashSet::new();
+        c3.insert("out_link".to_owned());
+        assert!(apply_source_mtimes(&root, baseline, Some((Vec::new(), c3.clone())), &[]).is_err());
+        assert_eq!(out_file.metadata().unwrap().modified().unwrap(), old);
+        c3.insert("out/result".to_owned());
+        assert!(apply_source_mtimes(&root, baseline, Some((Vec::new(), c3)), &[]).is_err());
+        assert_eq!(out_file.metadata().unwrap().modified().unwrap(), old);
+
+        // 4. Symlink loop
+        std::os::unix::fs::symlink("loop_b", root.join("loop_a")).unwrap();
+        std::os::unix::fs::symlink("loop_a", root.join("loop_b")).unwrap();
+        let mut c4 = HashSet::new();
+        c4.insert("loop_a".to_owned());
+        assert!(apply_source_mtimes(&root, baseline, Some((Vec::new(), c4)), &[]).is_err());
+
+        // 5. Ancestor symlink rejected by descriptor-relative traversal
+        std::os::unix::fs::symlink(&outside, root.join("anc_link")).unwrap();
+        let rd = RootDir::open(&root).unwrap();
+        assert!(set_regular_file_mtime(&rd, Path::new("anc_link/secret.txt"), SystemTime::now(), None).is_err());
+        assert_eq!(ext_file.metadata().unwrap().modified().unwrap(), old);
+
+        // 6. Chained symlink traversing an intermediate symlink (e.g. inside a replaceable cache dir)
+        let real_src = tracked(&root, "src.rs", b"pub fn a() {}\n");
+        set_mtime(&root, &real_src.0, old);
+        fs::create_dir_all(root.join("out/b")).unwrap();
+        std::os::unix::fs::symlink("../../src.rs", root.join("out/b/redirect")).unwrap();
+        std::os::unix::fs::symlink("out/b/redirect", root.join("chain_link")).unwrap();
+        let mut c6 = HashSet::new();
+        c6.insert("chain_link".to_owned());
+        assert!(apply_source_mtimes(&root, baseline, Some((vec![real_src.clone()], c6)), &[]).is_err());
+        assert_eq!(root.join(&real_src.0).metadata().unwrap().modified().unwrap(), old);
+
+        // 7. Non-canonical `dir/..` hop through a directory that a cache restore could replace with a symlink
+        std::os::unix::fs::symlink("out/b/../../src.rs", root.join("dotdot_link")).unwrap();
+        let mut c7 = HashSet::new();
+        c7.insert("dotdot_link".to_owned());
+        assert!(apply_source_mtimes(&root, baseline, Some((vec![real_src.clone()], c7)), &[]).is_err());
+        assert_eq!(root.join(&real_src.0).metadata().unwrap().modified().unwrap(), old);
+
+        // 8. Directory-requiring suffixes (`src.rs/` and `src.rs/.`) fail with ENOTDIR at runtime
+        std::os::unix::fs::symlink("src.rs/", root.join("slash_link")).unwrap();
+        let mut c8 = HashSet::new();
+        c8.insert("slash_link".to_owned());
+        assert!(apply_source_mtimes(&root, baseline, Some((vec![real_src.clone()], c8)), &[]).is_err());
+        assert_eq!(root.join(&real_src.0).metadata().unwrap().modified().unwrap(), old);
+
+        std::os::unix::fs::symlink("src.rs/.", root.join("slash_dot_link")).unwrap();
+        let mut c9 = HashSet::new();
+        c9.insert("slash_dot_link".to_owned());
+        assert!(apply_source_mtimes(&root, baseline, Some((vec![real_src.clone()], c9)), &[]).is_err());
+        assert_eq!(root.join(&real_src.0).metadata().unwrap().modified().unwrap(), old);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_literal_backslash_target_is_not_normalized_to_slash() {
+        let root = tmp_ws("backslash");
+        let literal = tracked(&root, r"a\b", b"literal\n");
+        let nested = tracked(&root, "a/b", b"nested\n");
+        std::os::unix::fs::symlink(r"a\b", root.join("link")).unwrap();
+
+        let baseline = layr_core::now_unix() - 60;
+        let old = UNIX_EPOCH + Duration::from_secs((baseline - 10) as u64);
+        set_mtime(&root, &literal.0, old);
+        set_mtime(&root, &nested.0, old);
+
+        let mut changed = HashSet::new();
+        changed.insert("link".to_owned());
+        let rep = apply_source_mtimes(&root, baseline, Some((vec![literal.clone(), nested.clone()], changed)), &[]).unwrap();
+        assert_eq!(rep.changed_bumped, 1);
+        assert_eq!(rep.unchanged_clamped, 1);
+        // `a\b` must be bumped, while `a/b` stays clamped old.
+        assert!(root.join(&literal.0).metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
+        assert_eq!(root.join(&nested.0).metadata().unwrap().modified().unwrap(), UNIX_EPOCH + Duration::from_secs((baseline - 1) as u64));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fallback_walk_bumps_non_utf8_filenames() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let root = tmp_ws("non-utf8");
+        let name = OsStr::from_bytes(b"bad-\xff-name.rs");
+        let path = root.join(name);
+        fs::write(&path, b"fn x() {}\n").unwrap();
+        let baseline = layr_core::now_unix() - 60;
+        let old = UNIX_EPOCH + Duration::from_secs((baseline - 10) as u64);
+        let rd = RootDir::open(&root).unwrap();
+        set_regular_file_mtime(&rd, Path::new(name), old, None).unwrap();
+
+        let rep = apply_source_mtimes(&root, baseline, None, &[]).unwrap();
+        assert!(rep.fail_closed);
+        assert_eq!(rep.changed_bumped, 1);
+        assert!(path.metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_inputs_take_timestamps() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp_ws("readonly");
+        let clean = tracked(&root, "clean.rs", b"pub const C: u8 = 1;\n");
+        let dirty = tracked(&root, "dirty.rs", b"pub const D: u8 = 2;\n");
+        let clean_path = root.join(&clean.0);
+        let dirty_path = root.join(&dirty.0);
+        let baseline = layr_core::now_unix() - 60;
+        let old = UNIX_EPOCH + Duration::from_secs((baseline - 10) as u64);
+        set_mtime(&root, &clean.0, old);
+        set_mtime(&root, &dirty.0, old);
+        fs::set_permissions(&clean_path, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&dirty_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let mut changed = HashSet::new();
+        changed.insert(dirty.0.clone());
+        let rep = apply_source_mtimes(&root, baseline, Some((vec![clean.clone(), dirty.clone()], changed)), &[]).unwrap();
+        assert_eq!(rep.changed_bumped, 1);
+        assert_eq!(rep.unchanged_clamped, 1);
+        assert!(dirty_path.metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
+        assert_eq!(clean_path.metadata().unwrap().modified().unwrap(), UNIX_EPOCH + Duration::from_secs((baseline - 1) as u64));
+
+        let _ = fs::set_permissions(&clean_path, fs::Permissions::from_mode(0o644));
+        let _ = fs::set_permissions(&dirty_path, fs::Permissions::from_mode(0o644));
+        let _ = fs::remove_dir_all(&root);
+    }
 }

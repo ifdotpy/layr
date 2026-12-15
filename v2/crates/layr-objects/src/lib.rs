@@ -1,6 +1,7 @@
 pub mod crypto;
 pub mod git_codec;
 pub mod id;
+pub mod mountinfo;
 pub mod pool;
 pub mod reflink;
 

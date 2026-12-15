@@ -1305,13 +1305,18 @@ pub(crate) fn execute_land(
     let mut closed_line = None;
     let mut kept_open_reason = None;
     if let Some(target_to_close) = close_target {
-        match close_line_checked_at_tip(ctx, &repo, &target_to_close, false, Some(&landed_src_oid))? {
-            CloseOutcome::Closed => closed_line = Some(target_to_close),
-            CloseOutcome::TipMoved(cur_tip) => {
+        match close_line_checked_at_tip(ctx, &repo, &target_to_close, false, Some(&landed_src_oid)) {
+            Ok(CloseOutcome::Closed) => closed_line = Some(target_to_close),
+            Ok(CloseOutcome::TipMoved(cur_tip)) => {
                 kept_open_reason = Some(format!(
                     "kept '{target_to_close}' open: tip ({}) differs from landed revision ({})",
                     cur_tip.as_deref().map(short_oid).unwrap_or_else(|| "<none>".to_string()),
                     short_oid(&landed_src_oid)
+                ));
+            }
+            Err(err) => {
+                kept_open_reason = Some(format!(
+                    "kept '{target_to_close}' open: close failed after landing: {err:#}"
                 ));
             }
         }
@@ -1321,6 +1326,17 @@ pub(crate) fn execute_land(
         closed_line,
         kept_open_reason,
     })
+}
+
+pub(crate) fn land_merged_json(
+    result: &layr_core::MergeResult,
+    closed_line: Option<String>,
+    kept_open_reason: Option<String>,
+) -> Result<serde_json::Value> {
+    let mut v = serde_json::to_value(result)?;
+    if let Some(closed) = closed_line { v["closed_line"] = closed.into(); }
+    if let Some(note) = kept_open_reason { v["kept_open_reason"] = note.into(); }
+    Ok(v)
 }
 
 pub fn cmd_merge(
@@ -1365,7 +1381,7 @@ pub fn cmd_merge(
             kept_open_reason,
         } => {
             if ctx.json {
-                ctx.emit_json(&res)?;
+                ctx.emit_json(&land_merged_json(&res, closed_line, kept_open_reason)?)?;
                 return Ok(0);
             }
             print_union_merged(&res.union_merged);
@@ -1831,41 +1847,61 @@ fn close_line_checked_at_tip(
         if defer { crate::host_vfs::host_notify_reap(&ctx.home); }
         return Ok(CloseOutcome::Closed);
     }
-    let token = if native {
-        if force { None } else { check_native_view(repo, &lr)? }
-    } else if lr.is_attached {
-        let token = crate::host_vfs::fskit_monitor(repo, name)?.map(|fm| fm.token);
-        if token.is_none() && !force { bail!("mount the FSKit project before closing '{name}'"); }
-        token
-    } else {
-        let mut tok = host_try_fsmonitor(&ctx.home, &repo.project, name, "0").map(|fm| fm.token);
-        if !force && tok.is_none() {
-            let orig_id = (lr.storage_id.clone(), lr.mount_kind.clone(), lr.is_attached);
-            drop(ws_lock);
-            let recovered = crate::host_vfs::host_try_recover_line(&ctx.home, &repo.project, name)?;
-            ws_lock = repo.lock_line_workspace(name)?;
-            lr = repo.get_line(name)?.ok_or_else(|| anyhow!("line '{name}' not found"))?;
-            if (lr.storage_id.clone(), lr.mount_kind.clone(), lr.is_attached) != orig_id {
-                bail!("line '{name}' was replaced concurrently while recovering; retry");
-            }
-            if let Some(moved) = tip_moved(&lr) { return Ok(moved); }
-            if recovered { tok = host_try_fsmonitor(&ctx.home, &repo.project, name, "0").map(|fm| fm.token); }
+    let refresh_token = |lr: &layr_core::LineRecord| -> Result<Option<String>> {
+        if native {
+            if force { Ok(None) } else { check_native_view(repo, lr) }
+        } else if lr.is_attached {
+            let token = crate::host_vfs::fskit_monitor(repo, name)?.map(|fm| fm.token);
+            if token.is_none() && !force { bail!("mount the FSKit project before closing '{name}'"); }
+            Ok(token)
+        } else {
+            Ok(host_try_fsmonitor(&ctx.home, &repo.project, name, "0").map(|fm| fm.token))
         }
-        tok
     };
+    let mut token = refresh_token(&lr)?;
+    if !native && !lr.is_attached && !force && token.is_none() {
+        if lr.storage_id.is_none() {
+            bail!("line '{name}' is a legacy LayrFS line (no storage id) and cannot be remounted to verify cleanliness; pass --force to close it");
+        }
+        let orig_id = (lr.storage_id.clone(), lr.mount_kind.clone(), lr.is_attached);
+        drop(ws_lock);
+        let recovered = crate::host_vfs::host_try_recover_line(&ctx.home, &repo.project, name)?;
+        ws_lock = repo.lock_line_workspace(name)?;
+        lr = repo.get_line(name)?.ok_or_else(|| anyhow!("line '{name}' not found"))?;
+        if (lr.storage_id.clone(), lr.mount_kind.clone(), lr.is_attached) != orig_id {
+            bail!("line '{name}' was replaced concurrently while recovering; retry");
+        }
+        if let Some(moved) = tip_moved(&lr) { return Ok(moved); }
+        if recovered { token = refresh_token(&lr)?; }
+    }
     // Probe reaper availability BEFORE the final cleanliness check (no HTTP wait after detach).
     let defer = host_health(&ctx.home).is_some_and(|h| h.trash_reaper);
-    if !force {
-        if !native && token.is_none() {
-            bail!("line '{name}' is an offline LayrFS line; start or restart `layr host` to verify cleanliness or pass --force");
+    let mut attempt = 0;
+    let detached = loop {
+        attempt += 1;
+        if !force {
+            if !native && token.is_none() {
+                bail!("line '{name}' is an offline LayrFS line; start or restart `layr host` to verify cleanliness or pass --force");
+            }
+            // On a mounted line the scan sees ignored files and reverted edits.
+            repo.check_line_clean_for_delete_unlocked(name)?;
         }
-        // On a mounted line the scan sees ignored files and reverted edits.
-        repo.check_line_clean_for_delete_unlocked(name)?;
-    }
-    let expected = if force { None } else { token.as_deref() };
-    let detached = crate::host_vfs::host_unmount_checked(&ctx.home, &repo.project, name, expected)?;
+        let expected = if force { None } else { token.as_deref() };
+        match crate::host_vfs::host_unmount_checked(&ctx.home, &repo.project, name, expected)? {
+            Detach::Stale if attempt < 3 => token = refresh_token(&lr)?,
+            Detach::Stale => bail!("line '{name}' kept changing concurrently while closing; retry"),
+            d => break d,
+        }
+    };
     if detached == Detach::Absent && token.is_some() {
         bail!("failed to unmount live LayrFS line '{name}', refusing to delete active mount");
+    }
+    #[cfg(target_os = "linux")]
+    if detached == Detach::Absent && !native && !lr.is_attached && force {
+        if let Some(lines_dir) = repo.validated_project_subdir("lines") {
+            let key = format!("{}/{name}", repo.project);
+            crate::host_vfs::recovery::detach_dead_mount(&lines_dir.join(name), &key)?;
+        }
     }
     if !force && detached != Detach::Checked {
         if native {
@@ -1878,16 +1914,39 @@ fn close_line_checked_at_tip(
         }
     }
     // Re-check external native Git state after detach (Git writes bypass FUSE fsmonitor).
-    if !force && !native { repo.check_line_git_clean_unlocked(&lr)?; }
+    if !force && !native {
+        repo.check_line_git_clean_unlocked(&lr).with_context(|| {
+            format!("line '{name}' was detached and is now offline; restart `layr host` to remount it or pass --force")
+        })?;
+    }
     crate::host_vfs::delete_with_fskit_manifest(repo, name, defer)?;
     drop(ws_lock);
     if defer { crate::host_vfs::host_notify_reap(&ctx.home); }
     Ok(CloseOutcome::Closed)
 }
 
-pub fn cmd_line_delete(ctx: &CliCtx, name: String, force: bool, reason: Option<&str>) -> Result<()> {
+fn validate_expect_tip(exp: &str) -> Result<&str> {
+    if exp.len() != 40 || !exp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        bail!("invalid --expect-tip '{exp}': expected a full 40-character lowercase hex commit OID");
+    }
+    Ok(exp)
+}
+
+pub fn cmd_line_delete(
+    ctx: &CliCtx, name: String, force: bool, reason: Option<&str>, expect_tip: Option<&str>,
+) -> Result<()> {
+    let expected = expect_tip.map(validate_expect_tip).transpose()?;
     let repo = ctx.open_repo()?;
-    let (_, warning) = discard(&repo, &name, reason, || close_line_checked(ctx, &repo, &name, force))?;
+    let (_, warning) = discard(&repo, &name, reason, || {
+        match close_line_checked_at_tip(ctx, &repo, &name, force, expected)? {
+            CloseOutcome::Closed => Ok(()),
+            CloseOutcome::TipMoved(cur) => bail!(
+                "kept '{name}' open: tip ({}) differs from --expect-tip ({})",
+                cur.as_deref().map(short_oid).unwrap_or_else(|| "<none>".to_string()),
+                expected.map(short_oid).unwrap_or_default()
+            ),
+        }
+    })?;
     if let Some(e) = warning { eprintln!("warning: line closed, but failed to record --reason note: {e}"); }
     if ctx.json { return ctx.emit_json(&serde_json::json!({ "closed": name, "force": force })); }
     println!("Deleted line '{name}'");

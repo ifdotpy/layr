@@ -109,7 +109,7 @@ fn legacy_native_line_cannot_drop_volume_edits_live_or_offline() -> Result<()> {
     write_macos_fskit_manifest(&repo.home, &req, || Ok(()))?;
     let clean = fskit_monitor(&repo, "old")?.unwrap();
     assert_eq!(volume.create("old", "unsaved"), 0);
-    assert!(host_unmount_checked(&repo.home, "p", "old", Some(&clean.token)).is_err());
+    assert_eq!(host_unmount_checked(&repo.home, "p", "old", Some(&clean.token))?, Detach::Stale);
     assert!(cmd_vcs::close_line_checked(&ctx, &repo, "old", false).is_err());
     assert!(cmd_vcs::fork_line(&repo, "copy".into(), "old".into(), &[]).is_err());
     assert!(repo.get_line("copy")?.is_none());

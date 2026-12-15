@@ -143,8 +143,9 @@ build extra: copy ../../extra
         run(&["cache", "save", name]);
     }
     let retarget = |kind: &str| -> anyhow::Result<()> {
-        // Ninja stats the target. Backdating a newly selected target would
-        // make the previous copy look fresh, even if the link itself is new.
+        // Ninja stats the target. Bumping a tracked in-workspace target keeps
+        // warm caches valid and forces Ninja to rebuild; external and directory
+        // links still fail closed as `mtime_unavailable`.
         fs::rename(main.join("input"), main.join("original"))?;
         std::os::unix::fs::symlink("original", main.join("input"))?;
         run(&["snap", "-m", "use a link"]);
@@ -164,22 +165,53 @@ build extra: copy ../../extra
                 let output = command().current_dir(&dir).args(["snap", "-m", "redirect"]).output()?;
                 assert!(output.status.success(), "{output:?}");
             }
-            let report = run(&["fork", &child, "--from-line", &parent, "--mount", "b"]);
-            assert!(report.contains("mtime_unavailable"), "{report}");
-            assert!(!main.with_file_name(&child).join("out/two/result").exists());
+            let mount_sel = if case == "committed" { "all" } else { "b" };
+            let report = run(&["fork", &child, "--from-line", &parent, "--mount", mount_sel]);
+            assert!(!report.contains("mtime_unavailable"), "{report}");
+            let child_dir = main.with_file_name(&child);
+            assert!(child_dir.join("out/two/result").exists(), "{report}");
+            assert!(
+                child_dir.join("extra").metadata()?.modified()? > child_dir.join("out/two/result").metadata()?.modified()?,
+                "target 'extra' must stay newer than cached outputs after finish()"
+            );
+            build(&child_dir, "two");
+            assert_eq!(fs::read_to_string(child_dir.join("out/two/result"))?, "base");
+            assert!(build(&child_dir, "two").contains("no work to do"));
+            if case == "committed" {
+                build(&child_dir, "one");
+                assert_eq!(fs::read_to_string(child_dir.join("out/one/result"))?, "base");
+            }
         }
         fs::remove_file(main.join("input"))?;
         std::os::unix::fs::symlink("extra", main.join("input"))?;
         let warm = command().args(["cache", "warm", "b"]).output()?;
-        assert!(!warm.status.success() && String::from_utf8_lossy(&warm.stderr).contains("mtime_unavailable"), "{warm:?}");
-        assert_eq!(fs::read_to_string(main.join("out/two/result"))?, "two");
+        assert!(warm.status.success(), "{warm:?}");
+        build(&main, "two");
+        assert_eq!(fs::read_to_string(main.join("out/two/result"))?, "base");
         run(&["snap", "-m", "redirect input"]);
         let name = format!("{kind}-link");
         let text = run(&["fork", &name, "--mount", "b"]);
         let line = repo.project_dir.join("lines").join(&name);
-        assert!(text.contains("mtime_unavailable"), "{text}");
-        assert!(!line.join("out/two/result").exists());
+        assert!(!text.contains("mtime_unavailable"), "{text}");
+        assert!(line.join("out/two/result").exists());
         assert_eq!(fs::read_link(line.join("input"))?, Path::new("extra"));
+        build(&line, "two");
+        assert_eq!(fs::read_to_string(line.join("out/two/result"))?, "base");
+
+        // External and directory targets must still fail closed.
+        let outside = home.join(format!("{kind}-outside-input"));
+        fs::write(&outside, "outside")?;
+        fs::create_dir_all(main.join("link_dir"))?;
+        for (tag, target) in [("ext", outside.as_path()), ("dir", Path::new("link_dir"))] {
+            fs::remove_file(main.join("input"))?;
+            std::os::unix::fs::symlink(target, main.join("input"))?;
+            let blocked = command().args(["cache", "warm", "b"]).output()?;
+            assert!(
+                !blocked.status.success() && String::from_utf8_lossy(&blocked.stderr).contains("mtime_unavailable"),
+                "{tag}: {blocked:?}"
+            );
+        }
+        let _ = fs::remove_dir(main.join("link_dir"));
         fs::remove_file(main.join("input"))?;
         fs::rename(main.join("original"), main.join("input"))?;
         run(&["snap", "-m", "restore input"]);
@@ -232,12 +264,18 @@ build extra: copy ../../extra
             }
         }
         // A rename keeps the old timestamp from the warm checkout. Both
-        // live and committed replacements must invalidate the copied build.
+        // live and committed replacements (including read-only 0444 sources)
+        // must invalidate the copied build.
         for stage in ["dirty", "committed"] {
             let parent = format!("{kind}-move-{stage}");
             let child = format!("{parent}-copy");
             run(&["fork", &parent, "--mount", "b"]);
             let dir = main.with_file_name(&parent);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(dir.join("replacement"), fs::Permissions::from_mode(0o444))?;
+            }
             fs::rename(dir.join("replacement"), dir.join("input"))?;
             if stage == "committed" {
                 let out = command().current_dir(&dir).args(["snap", "-m", "replace"]).output()?;
@@ -933,6 +971,74 @@ fn folders_of_an_ancestor_cache_do_not_dirty_an_exact_graph() -> anyhow::Result<
     // `shared` changed after the ancestor commit, so that graph must rebuild.
     assert!(!build(&line, "out/one").contains("no work to do"));
     assert_eq!(fs::read_to_string(line.join("out/one/sub/deep/result"))?, "changed");
+    fs::remove_dir_all(&home)?;
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn five_cargo_caches_stay_warm_after_unrelated_workspace_symlink_is_committed() -> anyhow::Result<()> {
+    let home = std::env::temp_dir().join(format!("five-cargo-symlink-{}", uuid::Uuid::now_v7()));
+    let repo = layr_core::Repo::init(&home, "demo")?;
+    let main = repo.project_dir.join("lines/main");
+    let run = |cwd: &Path, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_layr"))
+            .current_dir(cwd)
+            .env("LAYR_HOME", &home)
+            .env("LAYR_ROOT", home.join("root"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    fs::write(
+        main.join("layr.toml"),
+        concat!(
+            "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n",
+            "[caches.cargo_runtime]\npath = \"runtime/target\"\nadapter = \"cargo\"\n",
+            "[caches.cargo_runtime_attar]\npath = \"runtime/attar/target\"\nadapter = \"cargo\"\n",
+            "[caches.cargo_placement]\npath = \"compiler/placement/target\"\nadapter = \"cargo\"\n",
+            "[caches.cargo_keytar_fixture]\npath = \"tools/tests/fixtures/keytar-runtime-owner/target\"\nadapter = \"cargo\"\n",
+        ),
+    )?;
+    fs::create_dir_all(main.join("runtime/ui/attar-host"))?;
+    fs::write(main.join("runtime/ui/attar-host/native-sink.js"), "export const ok = true;\n")?;
+    fs::write(main.join("src.rs"), "pub fn main() {}\n")?;
+    run(&main, &["snap", "-m", "base"]);
+
+    let names = [
+        ("cargo", "target"),
+        ("cargo_runtime", "runtime/target"),
+        ("cargo_runtime_attar", "runtime/attar/target"),
+        ("cargo_placement", "compiler/placement/target"),
+        ("cargo_keytar_fixture", "tools/tests/fixtures/keytar-runtime-owner/target"),
+    ];
+    for (cname, rel) in names {
+        let dir = main.join(rel).join("debug");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("artifact.rlib"), b"compiled")?;
+        run(&main, &["cache", "save", cname]);
+    }
+
+    // Commit the exact relative symlink pattern that previously caused all 5 Cargo caches to fall back cold.
+    let link_path = main.join("ports/etcher/port/ui/attar-host/native-sink.js");
+    fs::create_dir_all(link_path.parent().unwrap())?;
+    std::os::unix::fs::symlink("../../../../../runtime/ui/attar-host/native-sink.js", &link_path)?;
+    run(&main, &["snap", "-m", "add etcher symlink"]);
+
+    let report = run(&main, &["--json", "fork", "feature", "--mount", "all"]);
+    assert!(!report.contains("mtime_unavailable"), "{report}");
+    let v: serde_json::Value = serde_json::from_str(&report)?;
+    let caches = v["caches"].as_object().expect("caches object in fork --json");
+    assert_eq!(caches.len(), 5, "{report}");
+    for (cname, c) in caches {
+        assert!(
+            c.as_str().is_some_and(|s| s.starts_with("ancestor ")),
+            "expected ancestor warm hit for {cname}: {c}"
+        );
+    }
+
     fs::remove_dir_all(&home)?;
     Ok(())
 }
