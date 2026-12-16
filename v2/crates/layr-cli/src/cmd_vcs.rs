@@ -575,6 +575,22 @@ pub(crate) fn compact_attachments_json(atts: &[layr_collab::AttachmentRecord]) -
     })).collect()
 }
 
+pub(crate) fn query_show_commit(
+    ctx: &CliCtx,
+    rev: &str,
+    layer: Option<&str>,
+) -> Result<(layr_core::CommitRecord, Vec<String>, Vec<layr_collab::AttachmentRecord>)> {
+    let (repo, line, layer_name) = (ctx.open_repo()?, ctx.active_line(), layer.unwrap_or("main"));
+    let oid = repo.resolve_exact_rev(Some(&line), layer_name, rev)?;
+    let c = repo.get_commit(&oid)?.ok_or_else(|| anyhow!("commit {oid} not found"))?;
+    let changed_files = match repo.commit_changed_paths(&c)? {
+        Some(paths) => paths,
+        None => repo.read_commit_files(&c).map(|m| m.into_keys().collect()).unwrap_or_default(),
+    };
+    let atts = layr_collab::list_attachments(&repo, Some("commit"), Some(&c.oid), None).unwrap_or_default();
+    Ok((c, changed_files, atts))
+}
+
 pub fn cmd_show(ctx: &CliCtx, rev: String, layer: Option<String>) -> Result<()> {
     // Support `<rev>:<path>` exact-state file reading without materializing a workspace (#165).
     if let Some((rev_part, path_part)) = rev.split_once(':') {
@@ -582,14 +598,7 @@ pub fn cmd_show(ctx: &CliCtx, rev: String, layer: Option<String>) -> Result<()> 
         if ctx.json { ctx.emit_json(&file.into_dto())?; } else { crate::output(|out| out.write_all(&file.bytes)); }
         return Ok(());
     }
-    let (repo, line, layer_name) = (ctx.open_repo()?, ctx.active_line(), layer.unwrap_or_else(|| "main".to_string()));
-    let oid = repo.resolve_exact_rev(Some(&line), &layer_name, &rev)?;
-    let c = repo.get_commit(&oid)?.ok_or_else(|| anyhow!("commit {oid} not found"))?;
-    let changed_files = match repo.commit_changed_paths(&c)? {
-        Some(paths) => paths,
-        None => repo.read_commit_files(&c).map(|m| m.into_keys().collect()).unwrap_or_default(),
-    };
-    let atts = layr_collab::list_attachments(&repo, Some("commit"), Some(&c.oid), None).unwrap_or_default();
+    let (c, changed_files, atts) = query_show_commit(ctx, &rev, layer.as_deref())?;
     if ctx.json {
         return ctx.emit_json(&serde_json::json!({ "commit": c, "changed_files": changed_files, "attachments": compact_attachments_json(&atts) }));
     }
@@ -1642,9 +1651,7 @@ fn set_line_active_epoch(repo: &Repo, line_name: &str, epoch: u64) -> Result<()>
 }
 
 pub(crate) fn execute_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> Result<serde_json::Value> {
-    let repo = ctx.open_repo()?;
-    let line_name = ctx.active_line();
-    let line_pre = repo.get_line(&line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+    let (repo, line_name, line_pre) = ctx.open_line()?;
     let ckpt_root = repo.project_dir.join("checkpoints").join(line_pre.storage_key());
     let label = message.clone().unwrap_or_default();
     let _ws_lock = repo.lock_line_workspace(&line_name)?;

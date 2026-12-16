@@ -4,6 +4,11 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Format helper: convert a byte count to MiB.
+pub fn mib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
 /// Resolved CLI context: `~/.layr` home, active project name, active line name, and cwd.
 #[derive(Clone, Debug)]
 pub struct CliCtx {
@@ -105,15 +110,19 @@ impl CliCtx {
         ))
     }
 
-    pub fn open_repo(&self) -> Result<Repo> {
-        let project = self.require_project()?;
-        let mut repo = Repo::open(&self.home, &project)?;
-        if let Ok(cascade) = layr_net::ReadThroughCascade::from_repo(&repo) {
-            if !cascade.is_empty() {
-                repo.pool = repo.pool.with_fetcher(std::sync::Arc::new(cascade));
-            }
+    pub fn open_repo_with_cascade(home: &Path, project: &str) -> Result<Repo> {
+        let mut repo = Repo::open(home, project)?;
+        if let Ok(cascade) = layr_net::ReadThroughCascade::from_repo(&repo)
+            && !cascade.is_empty()
+        {
+            repo.pool = repo.pool.with_fetcher(std::sync::Arc::new(cascade));
         }
         Ok(repo)
+    }
+
+    pub fn open_repo(&self) -> Result<Repo> {
+        let project = self.require_project()?;
+        Self::open_repo_with_cascade(&self.home, &project)
     }
 
     pub fn active_line(&self) -> String {

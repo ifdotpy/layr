@@ -196,46 +196,24 @@ fn build_origin_evidence(
     // Perform a single short SQLite read snapshot per distinct origin OID.
     let (linked_changes, related_commits, raw_attachments) = repo.db.read(|conn| -> Result<_> {
         // 1. Changes whose `head_oid` or `source_head_oid` equals this commit, OR whose `change_id` matches.
-        let mut ch_stmt = conn.prepare(
-            "SELECT id, change_id, target_ref, head_oid, source_head_oid, expected_target_oid, title, description, status, author_peer, created_at, updated_at
+        let mut ch_stmt = conn.prepare(&format!(
+            "SELECT {}
              FROM changes
              WHERE head_oid = ?1 OR source_head_oid = ?1 OR change_id = ?2
              ORDER BY created_at ASC",
-        )?;
-        let ch_rows = ch_stmt.query_map(params![origin_oid, &change_id], |r| {
-            let st: String = r.get(8)?;
-            Ok(ChangeRecord {
-                id: r.get(0)?,
-                change_id: r.get(1)?,
-                target_ref: r.get(2)?,
-                head_oid: r.get(3)?,
-                source_head_oid: r.get(4)?,
-                expected_target_oid: r.get(5)?,
-                title: r.get(6)?,
-                description: r.get(7)?,
-                status: ChangeStatus::from_str(&st),
-                author_peer: r.get(9)?,
-                queue_seq: None,
-                created_at: r.get(10)?,
-                updated_at: r.get(11)?,
-            })
-        })?;
-        let mut changes = Vec::new();
-        for r in ch_rows {
-            changes.push(r?);
-        }
+            crate::CHANGE_COLS,
+        ))?;
+        let changes: Vec<ChangeRecord> = ch_stmt
+            .query_map(params![origin_oid, &change_id], crate::change_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
 
         // 2. Sibling commits sharing the same `change_id` in this layer (e.g. pre-rebase revisions).
         let mut sib_stmt = conn.prepare(
             "SELECT oid FROM commits WHERE layer = ?1 AND change_id = ?2 AND oid != ?3 ORDER BY timestamp ASC",
         )?;
-        let sib_rows = sib_stmt.query_map(params![layer, &change_id, origin_oid], |r| {
-            r.get::<_, String>(0)
-        })?;
-        let mut siblings = Vec::new();
-        for r in sib_rows {
-            siblings.push(r?);
-        }
+        let siblings: Vec<String> = sib_stmt
+            .query_map(params![layer, &change_id, origin_oid], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
 
         // 3. Collect all relevant target IDs for attachment lookup.
         let mut commit_targets: Vec<(String, WhyBasis)> = vec![(origin_oid.to_owned(), WhyBasis::ExactCommit)];

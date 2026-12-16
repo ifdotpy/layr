@@ -124,7 +124,7 @@ done
 if [ -n "$md" ] && [ -n "$mf" ]; then printf '%s: %s %s\n' "$tgt" "$src" "$(dirname "$src")/a.h" > "$mf"; fi
 case "$mode" in
   E) cat "$src" "$(dirname "$src")/a.h" ;;
-  C) { echo OBJ; cat "$src" "$(dirname "$src")/a.h" "$supp"; } > "$out" ;;
+  C) { echo OBJ; cat "$src" "$(dirname "$src")/a.h"; if [ -n "$supp" ]; then cat "$supp"; fi; } > "$out" ;;
   *) exit 1 ;;
 esac
 "#).unwrap();
@@ -545,4 +545,78 @@ fn opposite_flags_are_accepted_and_keyed_in_command_order() {
     let (old, new) = (build(&old_last, "miss"), build(&new_last, "miss"));
     assert_ne!(old, new);
     assert_eq!((build(&old_last, "hit"), build(&new_last, "hit")), (old, new));
+}
+
+#[test]
+fn chromium_x86_isa_signed_zeros_and_ext_tsp_flags_cache_and_distinguish_keys() {
+    let checkout = Checkout::new("x86-isa-ext-tsp");
+    let compiler = stub_compiler(&checkout.root);
+    let a = checkout.out("A");
+    let flags = [
+        "-mllvm", "-enable-ext-tsp-block-placement=1",
+        "-fno-signed-zeros",
+        "-mmmx", "-msse2", "-msse3", "-mssse3", "-msse4.1", "-msse4.2", "-mavx", "-mavx2",
+    ];
+    let args = command(&compiler, &flags);
+    assert_eq!(checkout.build(&a, &args), Ok("miss"));
+    let obj = fs::read(a.join("obj/a.o")).unwrap();
+    fs::remove_file(a.join("obj/a.o")).unwrap();
+    assert_eq!(checkout.build(&a, &args), Ok("hit"));
+    assert_eq!(fs::read(a.join("obj/a.o")).unwrap(), obj);
+
+    // Opposite/variant values must produce distinct keys and unknown flags must still pass through.
+    let ctx = ActionExecCtx { cwd: a.clone(), ..ActionExecCtx::from_current_process() };
+    let src = blake3::hash(b"");
+    let key = |f: &[&str]| {
+        let p = checkout.parse(&command("clang++", f)).unwrap_or_else(|e| panic!("{f:?}: {e}"));
+        compute_direct_key("clang++\0stub", &p, &src, &ctx)
+    };
+    assert_ne!(key(&["-fno-signed-zeros"]), key(&["-fsigned-zeros"]));
+    assert_ne!(key(&["-msse2"]), key(&["-mavx2"]));
+    assert_ne!(key(&["-mavx2"]), key(&["-mno-avx2"]));
+    assert_ne!(
+        key(&["-mllvm", "-enable-ext-tsp-block-placement=1"]),
+        key(&["-mllvm", "-enable-ext-tsp-block-placement=0"]),
+    );
+    assert!(checkout.parse(&command("clang++", &["-mllvm", "-print-after-all"])).is_err());
+    assert!(checkout.parse(&command("clang++", &["-mllvm", "-enable-ext-tsp-block-placement=/tmp/x"])).is_err());
+    assert!(checkout.parse(&command("clang++", &["-mllvm", "-enable-ext-tsp-block-placement=2"])).is_err());
+    assert!(checkout.parse(&command("clang++", &["-mno-bogus-isa"])).is_err());
+    // Host-dependent CPU targets must pass through even alongside newly supported flags.
+    for host_flag in ["-march=native", "-mcpu=native", "-mtune=native", "-march=native+avx2", "-march="] {
+        assert!(checkout.parse(&command("clang++", &["-fno-signed-zeros", "-mavx2", host_flag])).is_err());
+    }
+    assert!(checkout.parse(&command("clang++", &["-march=x86-64-v3", "-fno-signed-zeros"])).is_ok());
+
+    // Confirm ISA toggles reach preprocess_args so target macros affect preprocessing.
+    let parsed_avx = checkout.parse(&command("clang++", &["-msse2", "-mavx2"])).unwrap();
+    assert!(parsed_avx.preprocess_args.iter().any(|a| a == "-mavx2"));
+
+    if !system_clang() || !cfg!(target_arch = "x86_64") {
+        return;
+    }
+    // Real clang++: -mavx2 defines __AVX2__ during -E, compiles a distinct object from -mno-avx2,
+    // and invalidates when a conditionally included `#ifdef __AVX2__` header changes.
+    fs::write(checkout.root.join("src/avx2_only.h"), "#define AVX2_LANE 256\n").unwrap();
+    fs::write(
+        checkout.root.join("src/a.cc"),
+        "#ifdef __AVX2__\n#include \"avx2_only.h\"\nint lane_width() { return AVX2_LANE; }\n#else\nint lane_width() { return 128; }\n#endif\n",
+    ).unwrap();
+    let sse = command("clang++", &["-mllvm", "-enable-ext-tsp-block-placement=1", "-fno-signed-zeros", "-msse2", "-mno-avx2"]);
+    let avx = command("clang++", &["-mllvm", "-enable-ext-tsp-block-placement=1", "-fno-signed-zeros", "-msse2", "-mavx2"]);
+    let compile_and_read = |cmd: &[String], want: &'static str| {
+        assert_eq!(checkout.build(&a, cmd), Ok(want));
+        let bytes = fs::read(a.join("obj/a.o")).unwrap();
+        fs::remove_file(a.join("obj/a.o")).unwrap();
+        bytes
+    };
+    let (sse_obj, avx_obj) = (compile_and_read(&sse, "miss"), compile_and_read(&avx, "miss"));
+    assert_ne!(sse_obj, avx_obj);
+    assert_eq!((compile_and_read(&sse, "hit"), compile_and_read(&avx, "hit")), (sse_obj.clone(), avx_obj));
+
+    // Editing avx2_only.h must invalidate -mavx2 while keeping -mno-avx2 warm.
+    fs::write(checkout.root.join("src/avx2_only.h"), "#define AVX2_LANE 512\n").unwrap();
+    assert_eq!(compile_and_read(&sse, "hit"), sse_obj);
+    let avx_v2 = compile_and_read(&avx, "miss");
+    assert_eq!(compile_and_read(&avx, "hit"), avx_v2);
 }

@@ -1,4 +1,4 @@
-use crate::context::CliCtx;
+use crate::context::{mib, CliCtx};
 use crate::host_vfs::{
     host_health, host_try_fsmonitor, host_try_mount_line, host_try_unmount_line, MountLineRequest,
 };
@@ -279,15 +279,11 @@ pub fn cmd_protect(ctx: &CliCtx, ref_name: Option<String>, checks: Vec<String>, 
         if ctx.json { return ctx.emit_json(&serde_json::json!({ "ref_name": full, "checks": next_checks, "require_review": next_review })); }
         println!("Protected {full} (checks={:?}, require_review={next_review})", next_checks);
     } else {
-        let rows: Vec<(String, String, bool)> = repo.db.read(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT ref_name, checks_json, require_approval FROM protections ORDER BY ref_name",
-            )?;
-            let mapped = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? != 0))
-            })?;
-            Ok(mapped.collect::<rusqlite::Result<Vec<_>>>()?)
-        })?;
+        let rows: Vec<(String, String, bool)> = repo.db.query_vec(
+            "SELECT ref_name, checks_json, require_approval FROM protections ORDER BY ref_name",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+        )?;
         if ctx.json {
             let items: Vec<serde_json::Value> = rows
                 .into_iter()
@@ -380,11 +376,7 @@ pub fn cmd_cache_save(
         let head = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
         (repo, root, head)
     } else {
-        let repo = ctx.open_repo()?;
-        let line_name = ctx.active_line();
-        let line = repo
-            .get_line(&line_name)?
-            .ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+        let (repo, line_name, line) = ctx.open_line()?;
         let head = line
             .layer_heads
             .get("main")
@@ -423,7 +415,7 @@ pub fn cmd_cache_save(
                 println!(
                     "Swept '{cname}': removed {} files, freed {:.2} MiB",
                     srep.removed_files,
-                    srep.freed_bytes as f64 / (1024.0 * 1024.0)
+                    mib(srep.freed_bytes)
                 );
             }
             let mut entry = None;
@@ -464,20 +456,18 @@ pub fn cmd_cache_save(
             saved += 1;
         }
     }
-    if ctx.json {
-        return ctx.emit_json(&serde_json::json!({ "saved": results }));
-    }
-    if saved == 0 {
-        println!("No matching cache directories found in layr.toml / workspace '{}'.", root.display());
-    }
-    Ok(())
+    ctx.emit_or(&serde_json::json!({ "saved": results }), || {
+        if saved == 0 {
+            println!("No matching cache directories found in layr.toml / workspace '{}'.", root.display());
+        }
+    })
 }
 
 fn print_save_eviction(ev: &layr_cache::SaveEviction) {
     for e in &ev.evicted {
         println!(
             "evicted: {} {} ({} {}, {:.2} MiB): {}",
-            e.cache_name, short_oid(&e.commit_oid), e.os, e.arch, e.bytes as f64 / (1024.0 * 1024.0), e.reason
+            e.cache_name, short_oid(&e.commit_oid), e.os, e.arch, mib(e.bytes), e.reason
         );
     }
     for p in &ev.in_use_skipped {
@@ -674,7 +664,7 @@ pub fn cmd_cache_stats(ctx: &CliCtx) -> Result<()> {
         return ctx.emit_json(&serde_json::json!({ "caches": st, "action_cache": cc, "rustc_cache": rc }));
     }
     println!("Build caches: {} entries, {:.2} MiB total ({} unpacked trees)",
-        st.cache_entry_count, st.total_bytes as f64 / (1024.0 * 1024.0), st.unpacked_dir_count);
+        st.cache_entry_count, mib(st.total_bytes), st.unpacked_dir_count);
     println!("{}", format_action_cache_line("layr-cc", cc.stored_entries, cc.hits, cc.misses, cc.direct_hits, cc.remote_hits, cc.remote_errors));
     if cc.passthroughs > 0 {
         println!("Uncached (layr-cc): {} commands; top reasons:", cc.passthroughs);
@@ -710,17 +700,17 @@ pub fn cmd_cache_sweep(ctx: &CliCtx, name: Option<String>, dry_run: bool, grace_
     }
     print_run_state_sweep(&runs);
     for (cname, rep) in swept {
-        println!("Swept '{cname}': removed {} files, freed {:.2} MiB", rep.removed_files, rep.freed_bytes as f64 / (1024.0 * 1024.0));
+        println!("Swept '{cname}': removed {} files, freed {:.2} MiB", rep.removed_files, mib(rep.freed_bytes));
     }
     Ok(())
 }
 
 pub(crate) fn print_run_state_sweep(rep: &layr_core::RunStateSweep) {
     let verb = if rep.dry_run { "would remove" } else { "removed" };
-    for r in &rep.removed { println!("run state {verb}: {} ({:.2} MiB)", r.path, r.bytes as f64 / (1024.0 * 1024.0)); }
+    for r in &rep.removed { println!("run state {verb}: {} ({:.2} MiB)", r.path, mib(r.bytes)); }
     for s in &rep.skipped { println!("run state skipped: {} ({})", s.path, s.reason); }
     if !rep.removed.is_empty() {
-        println!("Run state: {verb} {} dirs, {:.2} MiB", rep.removed.len(), rep.freed_bytes as f64 / (1024.0 * 1024.0));
+        println!("Run state: {verb} {} dirs, {:.2} MiB", rep.removed.len(), mib(rep.freed_bytes));
     }
 }
 
@@ -728,7 +718,7 @@ pub fn cmd_cache_clean(ctx: &CliCtx) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line_name = ctx.active_line();
     let rep = CacheManager::clean_line_caches(&repo, &line_name)?;
-    println!("Cleaned line '{line_name}' caches: removed {} dirs, freed {:.2} MiB", rep.removed_dirs, rep.freed_bytes as f64 / (1024.0 * 1024.0));
+    println!("Cleaned line '{line_name}' caches: removed {} dirs, freed {:.2} MiB", rep.removed_dirs, mib(rep.freed_bytes));
     Ok(())
 }
 
@@ -738,7 +728,7 @@ pub fn cmd_cache_gc(ctx: &CliCtx, max_gb: u64) -> Result<()> {
     ctx.emit_or(&rep, || {
         for p in &rep.in_use_skipped { println!("in use, skipped: {p}"); }
         println!("Cache GC: evicted {} entries, removed {} unpacked trees, freed {:.2} MiB",
-            rep.evicted_cache_entries, rep.cleaned_unpacked_dirs, rep.freed_bytes as f64 / (1024.0 * 1024.0));
+            rep.evicted_cache_entries, rep.cleaned_unpacked_dirs, mib(rep.freed_bytes));
     })
 }
 

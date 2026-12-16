@@ -465,6 +465,29 @@ enum McpCmd {
     Serve,
 }
 
+#[derive(clap::Args, Debug, Clone)]
+struct PairArgs {
+    #[arg(long, default_value = "0.0.0.0:7420")]
+    listen: String,
+    #[arg(long = "layer", value_delimiter = ',')]
+    layers: Vec<String>,
+    #[arg(long, default_value_t = 600)]
+    ttl: u64,
+    #[arg(long)]
+    pair_project: Option<String>,
+}
+
+#[derive(clap::Args, Debug, Clone)]
+struct SweepArgs {
+    name: Option<String>,
+    /// List what would be removed; remove nothing
+    #[arg(long)]
+    dry_run: bool,
+    /// Keep run state younger than this many seconds
+    #[arg(long, default_value_t = 3600)]
+    grace_secs: u64,
+}
+
 #[derive(Subcommand, Debug)]
 enum TrustCmd {
     /// Show this machine's Ed25519/X25519 peer identity
@@ -474,26 +497,11 @@ enum TrustCmd {
         /// Preset capability role: `reader` (`read`), `contributor` (`read,write`), or `admin` (`read,write,run`)
         #[arg(long, default_value = "contributor")]
         role: String,
-        #[arg(long, default_value = "0.0.0.0:7420")]
-        listen: String,
-        #[arg(long = "layer", value_delimiter = ',')]
-        layers: Vec<String>,
-        #[arg(long, default_value_t = 600)]
-        ttl: u64,
-        #[arg(long)]
-        pair_project: Option<String>,
+        #[command(flatten)]
+        pair: PairArgs,
     },
     /// Start a one-time LAN pairing session (`peer serve --pair`)
-    Pair {
-        #[arg(long, default_value = "0.0.0.0:7420")]
-        listen: String,
-        #[arg(long = "layer", value_delimiter = ',')]
-        layers: Vec<String>,
-        #[arg(long, default_value_t = 600)]
-        ttl: u64,
-        #[arg(long)]
-        pair_project: Option<String>,
-    },
+    Pair(PairArgs),
     /// Join a remote peer using its one-time pairing code
     Join {
         addr: String,
@@ -570,15 +578,7 @@ enum SysCmd {
         max_cache_gb: Option<u64>,
     },
     /// Sweep stale build-cache artifacts and state left by finished runs
-    Sweep {
-        name: Option<String>,
-        /// List what would be removed; remove nothing
-        #[arg(long)]
-        dry_run: bool,
-        /// Keep run state younger than this many seconds
-        #[arg(long, default_value_t = 3600)]
-        grace_secs: u64,
-    },
+    Sweep(SweepArgs),
     /// Show build-cache and action-cache stats
     Stats,
     /// Diagnose storage, identity, Git interop, and VFS
@@ -589,18 +589,7 @@ enum SysCmd {
         sub: ConfigCmd,
     },
     /// Self-update `layr` with SHA-256 verification
-    Update {
-        #[arg(long, default_value = "https://cloud.layr.ws/p/layr")]
-        source: String,
-        #[arg(long)]
-        version: Option<String>,
-        #[arg(long)]
-        check: bool,
-        #[arg(long)]
-        force: bool,
-        #[arg(long)]
-        target: Option<PathBuf>,
-    },
+    Update(cmd_release::SelfUpdateArgs),
     /// Print layr version
     Version,
     /// Watch live file overlaps across workspaces
@@ -808,15 +797,7 @@ enum CacheCmd {
     FetchWarm(cmd_collab::FetchWarmArgs),
     Stats,
     /// Sweep stale build-cache artifacts and state left by finished runs
-    Sweep {
-        name: Option<String>,
-        /// List what would be removed; remove nothing
-        #[arg(long)]
-        dry_run: bool,
-        /// Keep run state younger than this many seconds
-        #[arg(long, default_value_t = 3600)]
-        grace_secs: u64,
-    },
+    Sweep(SweepArgs),
     Clean,
     Gc {
         #[arg(long, default_value_t = 20)]
@@ -1053,15 +1034,7 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
     let code = match project_opt
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("no project"))
-        .and_then(|p| {
-            let mut repo = layr_core::Repo::open(&home, p)?;
-            if let Ok(cascade) = layr_net::ReadThroughCascade::from_repo(&repo) {
-                if !cascade.is_empty() {
-                    repo.pool = repo.pool.with_fetcher(std::sync::Arc::new(cascade));
-                }
-            }
-            Ok(repo)
-        }) {
+        .and_then(|p| context::CliCtx::open_repo_with_cascade(&home, p)) {
         Ok(repo) => {
             let remote = layr_net::PeerActionCache::from_repo(&repo).ok().flatten();
             let remote_ref = remote
@@ -1369,21 +1342,12 @@ fn run_cli(cli: Cli) -> Result<i32> {
         Cmd::Push(opts) => cmd_surface::cmd_push_unified(&ctx, opts)?,
         Cmd::Trust { sub } => match sub {
             TrustCmd::Id => cmd_net::cmd_peer_id(&ctx)?,
-            TrustCmd::Invite {
-                role,
-                listen,
-                layers,
-                ttl,
-                pair_project,
-            } => cmd_net::cmd_trust_invite(&ctx, role, listen, layers, ttl, pair_project)?,
-            TrustCmd::Pair {
-                listen,
-                layers,
-                ttl,
-                pair_project,
-            } => cmd_net::cmd_peer_serve(
+            TrustCmd::Invite { role, pair } => {
+                cmd_net::cmd_trust_invite(&ctx, role, pair.listen, pair.layers, pair.ttl, pair.pair_project)?
+            }
+            TrustCmd::Pair(pair) => cmd_net::cmd_peer_serve(
                 &ctx,
-                cmd_net::PeerServeOptions::for_pairing(listen, None, layers, ttl, pair_project),
+                cmd_net::PeerServeOptions::for_pairing(pair.listen, None, pair.layers, pair.ttl, pair.pair_project),
             )?,
             TrustCmd::Join { addr, code, layers } => cmd_net::cmd_peer_join(&ctx, addr, code, layers)?,
             TrustCmd::Peers => cmd_net::cmd_peer_list(&ctx)?,
@@ -1423,7 +1387,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 grace_secs,
                 max_cache_gb,
             } => cmd_net::cmd_gc(&ctx, stats, grace_secs, max_cache_gb)?,
-            SysCmd::Sweep { name, dry_run, grace_secs } => cmd_collab::cmd_cache_sweep(&ctx, name, dry_run, grace_secs)?,
+            SysCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs)?,
             SysCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
             SysCmd::Doctor => cmd_net::cmd_doctor(&ctx)?,
             SysCmd::Config { sub } => match sub {
@@ -1431,13 +1395,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 ConfigCmd::Set { key, value } => cmd_vcs::cmd_config_set(&ctx, key, value)?,
                 ConfigCmd::List => cmd_vcs::cmd_config_list(&ctx)?,
             },
-            SysCmd::Update {
-                source,
-                version,
-                check,
-                force,
-                target,
-            } => cmd_surface::cmd_sys_update(&ctx, source, version, check, force, target)?,
+            SysCmd::Update(args) => cmd_release::cmd_self_update(&ctx, args)?,
             SysCmd::Version => cmd_surface::print_version(),
             SysCmd::Watch { once, interval_ms } => cmd_vcs::cmd_watch(&ctx, once, interval_ms)?,
         },
@@ -1516,7 +1474,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             CacheCmd::Warm { name } => cmd_collab::cmd_cache_warm(&ctx, name)?,
             CacheCmd::FetchWarm(args) => cmd_collab::cmd_cache_fetch_warm(&ctx, args)?,
             CacheCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
-            CacheCmd::Sweep { name, dry_run, grace_secs } => cmd_collab::cmd_cache_sweep(&ctx, name, dry_run, grace_secs)?,
+            CacheCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs)?,
             CacheCmd::Clean => cmd_collab::cmd_cache_clean(&ctx)?,
             CacheCmd::Gc { max_gb } => cmd_collab::cmd_cache_gc(&ctx, max_gb)?,
             CacheCmd::Cc { args } => return cmd_collab::cmd_cache_cc(&ctx, args),

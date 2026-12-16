@@ -440,17 +440,17 @@ impl RustcActionCache {
                 Ok(ActionExecOutcome::Passthrough { exit_code: code })
             }
             RustcLookupOutcome::Miss(prepared) => {
-                let exit_code = run_passthrough(compiler, compiler_args)?;
-                if exit_code != 0 {
-                    let _ = bump_counter(db, CounterKind::Miss);
-                    return Ok(ActionExecOutcome::Miss {
-                        key: prepared.direct_key,
-                        object_id: ObjectId::ZERO,
-                        exit_code,
-                    });
-                }
-                match Self::store_prepared_with_manifest(pool, db, &prepared)? {
-                    Some(stored) => {
+                crate::cache_common::run_and_store_miss(
+                    compiler,
+                    compiler_args,
+                    prepared.direct_key.clone(),
+                    || {
+                        let _ = bump_counter(db, CounterKind::Miss);
+                    },
+                    || {
+                        let Some(stored) = Self::store_prepared_with_manifest(pool, db, &prepared)? else {
+                            return Ok(None);
+                        };
                         if let Some(rem) = remote {
                             // Replicate output bundle first, then Direct Mode manifest so readers
                             // fetching `rdm:` always find the referenced `rc:` bundle on the peer.
@@ -459,31 +459,19 @@ impl RustcActionCache {
                                 &stored.action_oid,
                                 &stored.action_payload,
                             );
-                            let manifest_ok = if bundle_ok {
-                                rem.put_action(
+                            let manifest_ok = bundle_ok
+                                && rem.put_action(
                                     &stored.direct_key,
                                     &stored.manifest_oid,
                                     &stored.manifest_payload,
-                                )
-                            } else {
-                                false
-                            };
-                            if !bundle_ok || !manifest_ok {
+                                );
+                            if !manifest_ok {
                                 Self::record_remote_error(db);
                             }
                         }
-                        Ok(ActionExecOutcome::Miss {
-                            key: stored.action_key,
-                            object_id: stored.action_oid,
-                            exit_code: 0,
-                        })
-                    }
-                    None => Ok(ActionExecOutcome::Miss {
-                        key: prepared.direct_key,
-                        object_id: ObjectId::ZERO,
-                        exit_code: 0,
-                    }),
-                }
+                        Ok(Some((stored.action_key, stored.action_oid)))
+                    },
+                )
             }
         }
     }
@@ -1284,7 +1272,7 @@ fn restore_bundle_atomic(abs_base: &Path, files: &[BundleFile]) -> Result<()> {
     for f in files {
         let rel = validate_rel_path_str(&f.rel_path)?;
         let dest = abs_base.join(rel);
-        write_output_file_atomic(&dest, &f.bytes, f.executable)?;
+        crate::cache_common::write_output_file_atomic(&dest, &f.bytes, "layr-rustc", f.executable)?;
     }
     Ok(())
 }
@@ -1302,10 +1290,6 @@ fn is_file_executable(path: &Path) -> bool {
         let _ = path;
         false
     }
-}
-
-fn write_output_file_atomic(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
-    crate::cache_common::write_output_file_atomic(path, bytes, "layr-rustc", executable)
 }
 
 // =============================================================================

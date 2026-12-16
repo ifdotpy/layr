@@ -1,7 +1,7 @@
 //! CLI handlers for `layr node ...` (Phase 1 EKS NodeDaemon CoW mounts, 32-byte job handoff,
 //! `PGDATA` block-CoW forks) and `layr cache save --erofs` / `save-ext4`.
 
-use crate::context::CliCtx;
+use crate::context::{mib, CliCtx};
 use anyhow::{anyhow, bail, Context, Result};
 use layr_cache::PlatformKey;
 use layr_core::{now_unix, short_oid, Repo};
@@ -205,8 +205,8 @@ pub fn cmd_node_status(ctx: &CliCtx, socket: PathBuf) -> Result<()> {
             rep.mem_hits,
             rep.nvme_hits,
             rep.remote_fetches,
-            rep.bytes_fetched as f64 / (1024.0 * 1024.0),
-            rep.nvme_pool_bytes as f64 / (1024.0 * 1024.0),
+            mib(rep.bytes_fetched),
+            mib(rep.nvme_pool_bytes),
         );
     })
 }

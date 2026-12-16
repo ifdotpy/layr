@@ -4,7 +4,7 @@
 pub mod why;
 pub use why::{explain_why, notes_for_path};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use layr_core::{now_unix, CommitRecord, Repo};
 use layr_objects::ObjectId;
 use rusqlite::{params, OptionalExtension};
@@ -140,7 +140,7 @@ pub fn attach(
 ) -> Result<AttachmentRecord> {
     let mut blobs = Vec::new();
     for p in blob_paths {
-        let bytes = std::fs::read(p)?;
+        let bytes = std::fs::read(p).with_context(|| format!("read attachment file {}", p.display()))?;
         let id = repo.pool.put_blob(&bytes)?;
         blobs.push(id);
     }
@@ -309,9 +309,9 @@ pub fn open_change_with_expect(
     Ok(rec)
 }
 
-const CHANGE_COLS: &str = "id, change_id, target_ref, head_oid, source_head_oid, expected_target_oid, title, description, status, author_peer, queue_seq, created_at, updated_at";
+pub(crate) const CHANGE_COLS: &str = "id, change_id, target_ref, head_oid, source_head_oid, expected_target_oid, title, description, status, author_peer, queue_seq, created_at, updated_at";
 
-fn change_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeRecord> {
+pub(crate) fn change_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeRecord> {
     let st: String = r.get(8)?;
     Ok(ChangeRecord {
         id: r.get(0)?,
@@ -545,7 +545,7 @@ pub fn attach_release_files(repo: &Repo, tag_ref: &str, files: &[&Path]) -> Resu
     let mut file_meta = Vec::new();
     let mut blobs = Vec::new();
     for p in files {
-        let bytes = std::fs::read(p)?;
+        let bytes = std::fs::read(p).with_context(|| format!("read release file {}", p.display()))?;
         let sha256 = hex::encode(blake3::hash(&bytes).as_bytes());
         let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
         let oid = repo.pool.put_blob(&bytes)?;
@@ -1267,6 +1267,15 @@ mod tests {
         assert!(set_change_status(&repo, &c52.id, ChangeStatus::Closed, None).is_err(), "close must reject already-merged change");
         assert!(set_change_status(&repo, &c52.id, ChangeStatus::Open, None).is_err(), "reopen must reject already-merged change");
         assert!(queue_change(&repo, &c52.id).is_err(), "queue_change must reject already-merged change");
+
+        let missing = home.join("does-not-exist-shot.png");
+        let err = attach_screenshot(&repo, "commit", &landed.oid, &missing, "missing")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("does-not-exist-shot.png"),
+            "missing attachment error must name file path, got: {err}"
+        );
 
         let _ = fs::remove_dir_all(&home);
     }

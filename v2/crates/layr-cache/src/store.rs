@@ -1667,14 +1667,12 @@ impl CacheManager {
         if history.is_none() && limit_gb.is_none() {
             return Ok(out);
         }
-        let rows: Vec<CacheEntryRecord> = repo.db.read(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at
-                 FROM cache_entries WHERE cache_name = ?1",
-            )?;
-            let rows = stmt.query_map(params![saved.cache_name], cache_entry_from_row)?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })?;
+        let rows: Vec<CacheEntryRecord> = repo.db.query_vec(
+            "SELECT commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at
+             FROM cache_entries WHERE cache_name = ?1",
+            params![saved.cache_name],
+            cache_entry_from_row,
+        )?;
         let now = now_unix();
         let key = |r: &CacheEntryRecord| (r.commit_oid.clone(), r.os.clone(), r.arch.clone(), r.toolchain.clone());
         let protected = |r: &CacheEntryRecord| key(r) == key(saved) || r.last_used_at >= now - EVICT_PROTECT_RECENT_SECS;

@@ -203,16 +203,13 @@ pub(crate) fn dep_matches_unbumpable<'a>(
 }
 
 pub(crate) fn lookup_action_oid(db: &ProjectDb, key: &str) -> Result<Option<ObjectId>> {
-    db.read(|conn| {
-        let mut stmt = conn.prepare("SELECT object_id FROM action_cache WHERE key = ?1")?;
-        let mut rows = stmt.query(params![key])?;
-        if let Some(r) = rows.next()? {
-            let s: String = r.get(0)?;
-            Ok(ObjectId::from_hex(&s).ok())
-        } else {
-            Ok(None)
-        }
-    })
+    Ok(db
+        .query_opt(
+            "SELECT object_id FROM action_cache WHERE key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )?
+        .and_then(|s| ObjectId::from_hex(&s).ok()))
 }
 
 pub(crate) fn upsert_action_row(
@@ -394,6 +391,33 @@ pub(crate) fn write_json_file<T: Serialize>(path: &Path, value: &T, tag: &str) {
     if let Ok(bytes) = serde_json::to_vec(value) {
         let _ = write_output_file_atomic(path, &bytes, tag, false);
     }
+}
+
+pub(crate) fn run_and_store_miss(
+    compiler: &str,
+    compiler_args: &[String],
+    fallback_key: String,
+    on_compile_failed: impl FnOnce(),
+    store_and_push: impl FnOnce() -> Result<Option<(String, ObjectId)>>,
+) -> Result<crate::action_cache::ActionExecOutcome> {
+    let exit_code = run_passthrough(compiler, compiler_args)?;
+    if exit_code != 0 {
+        on_compile_failed();
+        return Ok(crate::action_cache::ActionExecOutcome::Miss {
+            key: fallback_key,
+            object_id: ObjectId::ZERO,
+            exit_code,
+        });
+    }
+    let (key, object_id) = match store_and_push()? {
+        Some(stored) => stored,
+        None => (fallback_key, ObjectId::ZERO),
+    };
+    Ok(crate::action_cache::ActionExecOutcome::Miss {
+        key,
+        object_id,
+        exit_code: 0,
+    })
 }
 
 pub(crate) fn exec_with_passthrough(

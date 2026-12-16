@@ -339,28 +339,19 @@ impl ActionCache {
             depfile: parsed.dep_file.as_ref().map(|_| pp.depfile),
         };
         let restore = |obj_bytes: &[u8]| -> Result<()> {
-            if let (Some(dest), Some(text)) = (&parsed.dep_file, &prepared.depfile) {
-                write_output_file_atomic(&resolve_under(&ctx.cwd, dest), text.as_bytes())?;
-            }
-            write_output_file_atomic(&resolve_under(&ctx.cwd, &prepared.output_file), obj_bytes)?;
+            restore_cc_outputs(
+                &ctx.cwd,
+                parsed.dep_file.as_deref(),
+                prepared.depfile.as_deref(),
+                &prepared.output_file,
+                obj_bytes,
+            )?;
             let _ = store_direct_manifest(pool, db, &prepared);
             Ok(())
         };
 
-        // 1. Lookup in local `action_cache`
-        if let Some(oid) = lookup_action_oid(db, &key)?
-            && let Ok(raw) = pool.get_blob(&oid)
-            && let Ok(obj_bytes) = decode_artifact(&raw)
-        {
-            restore(&obj_bytes)?;
-            touch_action_keys(db, &[&key]);
-            let _ = bump_counter(db, CounterKind::Hit);
-            return Ok(ActionLookupOutcome::Hit { key, object_id: oid });
-        }
-
-        // 1b. Local L1 miss -> check configured Layr peer remote(s) read-through.
-        if let Some(oid) = fetch_remote_artifact(pool, db, remote, &key, CounterKind::RemoteHit, &restore)? {
-            return Ok(ActionLookupOutcome::Hit { key, object_id: oid });
+        if let Some(object_id) = lookup_or_fetch_artifact(pool, db, remote, &key, None, &restore)? {
+            return Ok(ActionLookupOutcome::Hit { key, object_id });
         }
 
         Ok(ActionLookupOutcome::Miss(prepared))
@@ -420,34 +411,23 @@ impl ActionCache {
                 Ok(ActionExecOutcome::Passthrough { exit_code: code })
             }
             ActionLookupOutcome::Miss(prepared) => {
-                let exit_code = run_passthrough(compiler, compiler_args)?;
-                if exit_code != 0 {
-                    let _ = bump_counter(db, CounterKind::Miss);
-                    return Ok(ActionExecOutcome::Miss {
-                        key: prepared.action_key,
-                        object_id: ObjectId::ZERO,
-                        exit_code,
-                    });
-                }
-                match Self::store_prepared(pool, db, &prepared)? {
-                    Some((key, oid, payload)) => {
-                        if let Some(rem) = remote {
-                            if !rem.put_action(&key, &oid, &payload) {
-                                Self::record_remote_error(db);
-                            }
+                crate::cache_common::run_and_store_miss(
+                    compiler,
+                    compiler_args,
+                    prepared.action_key.clone(),
+                    || {
+                        let _ = bump_counter(db, CounterKind::Miss);
+                    },
+                    || {
+                        let Some((key, oid, payload)) = Self::store_prepared(pool, db, &prepared)? else {
+                            return Ok(None);
+                        };
+                        if let Some(rem) = remote && !rem.put_action(&key, &oid, &payload) {
+                            Self::record_remote_error(db);
                         }
-                        Ok(ActionExecOutcome::Miss {
-                            key,
-                            object_id: oid,
-                            exit_code: 0,
-                        })
-                    }
-                    None => Ok(ActionExecOutcome::Miss {
-                        key: prepared.action_key,
-                        object_id: ObjectId::ZERO,
-                        exit_code: 0,
-                    }),
-                }
+                        Ok(Some((key, oid)))
+                    },
+                )
             }
         }
     }
@@ -566,6 +546,7 @@ fn object_only_flag(arg: &str) -> bool {
         | "-ffunction-sections" | "-fdata-sections" | "-fno-omit-frame-pointer"
         | "-fvisibility-inlines-hidden" | "-fno-strict-aliasing" | "-fno-common"
         | "-fcolor-diagnostics" | "-fno-color-diagnostics" | "-fno-math-errno"
+        | "-fno-signed-zeros" | "-fsigned-zeros"
         | "-frecord-command-line" | "-frecord-gcc-switches" | "-grecord-command-line"
         | "-gno-record-command-line" | "-gno-record-gcc-switches" | "-fno-record-command-line"
         | "-fno-record-gcc-switches" | "-grecord-gcc-switches"
@@ -590,11 +571,26 @@ fn object_only_flag(arg: &str) -> bool {
         | "-fobjc-arc-exceptions" | "-fno-objc-arc-exceptions"
     )
         || ["-D", "-U", "-I", "-F", "-iframework", "-isystem", "-iquote", "-idirafter", "-std=", "-stdlib=",
-            "--target=", "--sysroot=", "-march=", "-mcpu=", "-mtune=", "-fvisibility=",
+            "--target=", "--sysroot=", "-fvisibility=",
             "-fdebug-prefix-map=", "-ffile-prefix-map=", "-fmacro-prefix-map=", "-gdwarf-"]
             .iter().any(|prefix| arg.starts_with(prefix))
+        || x86_isa_flag(arg)
         || warning_flag(arg)
         || object_only_value_flag(arg)
+}
+
+// Explicit deterministic x86 SIMD/ISA toggles (positive `-m<feat>` and negative `-mno-<feat>`).
+// Every flag is kept in both the cache key and the `-E` command so target macros (`__AVX2__`,
+// `__SSE4_1__`, etc.) match the compiled object.
+const X86_ISA_FEATURES: &[&str] = &[
+    "mmx", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2",
+    "avx", "avx2", "fma", "f16c", "bmi", "bmi2", "popcnt", "aes", "pclmul", "sha",
+];
+
+fn x86_isa_flag(arg: &str) -> bool {
+    arg.strip_prefix("-mno-")
+        .or_else(|| arg.strip_prefix("-m"))
+        .is_some_and(|feat| X86_ISA_FEATURES.contains(&feat))
 }
 
 // `-Wa,`, `-Wl,` and `-Wp,` pass options to other tools and always contain a
@@ -629,6 +625,11 @@ fn object_only_value_flag(arg: &str) -> bool {
         "-fsanitize" | "-fsanitize-trap" | "-fsanitize-ignore-for-ubsan-feature" => {
             value.split(',').all(|check| UBSAN_CHECKS.contains(&check))
         }
+        // Explicit CPU targets are deterministic; `native` (and `native+...`) depends on host CPU.
+        "-march" | "-mcpu" | "-mtune" => {
+            let base = value.split('+').next().unwrap_or("");
+            !base.is_empty() && !base.eq_ignore_ascii_case("native")
+        }
         // Names the module that the source belongs to. Without -fmodules or a
         // module map flag (neither is accepted), Clang reads no module maps.
         "-fmodule-name" => !value.is_empty(),
@@ -642,7 +643,15 @@ fn object_only_value_flag(arg: &str) -> bool {
 // `-mllvm` takes one LLVM option as the next argument. Accept only options that
 // tune code generation. Others can write files or print pass output.
 fn mllvm_option(value: &str) -> bool {
-    ["-instcombine-lower-dbg-declare=", "-split-threshold-for-reg-with-hint="].iter().any(|prefix| {
+    if let Some(v) = value.strip_prefix("-enable-ext-tsp-block-placement=") {
+        return matches!(v, "0" | "1" | "true" | "false");
+    }
+    [
+        "-instcombine-lower-dbg-declare=",
+        "-split-threshold-for-reg-with-hint=",
+    ]
+    .iter()
+    .any(|prefix| {
         value.strip_prefix(prefix).is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric()))
     })
 }
@@ -1229,50 +1238,87 @@ fn try_direct_mode_hit(
     // 3. Direct manifest verified! Resolve compiled `.o` from local L1 or remote peer.
     let key = manifest.action_key;
     let restore = |obj_bytes: &[u8]| -> Result<()> {
-        if let Some(dest) = &parsed.dep_file {
-            let text = manifest.depfile.as_ref().context("missing direct depfile")?;
-            write_output_file_atomic(&resolve_under(&ctx.cwd, dest), text.as_bytes())?;
-        }
-        write_output_file_atomic(&resolve_under(&ctx.cwd, &parsed.output_file), obj_bytes)
+        restore_cc_outputs(
+            &ctx.cwd,
+            parsed.dep_file.as_deref(),
+            manifest.depfile.as_deref(),
+            &parsed.output_file,
+            obj_bytes,
+        )
     };
-    if let Some(oid) = lookup_action_oid(db, &key)?
-        && let Ok(raw) = pool.get_blob(&oid)
-        && let Ok(obj_bytes) = decode_artifact(&raw)
+    if let Some(object_id) =
+        lookup_or_fetch_artifact(pool, db, remote, &key, Some(direct_key), &restore)?
     {
-        restore(&obj_bytes)?;
-        touch_action_keys(db, &[&key, direct_key]);
-        let _ = bump_counter(db, CounterKind::DirectHit);
-        return Ok(Some(ActionExecOutcome::Hit { key, object_id: oid }));
-    }
-
-    if let Some(oid) = fetch_remote_artifact(pool, db, remote, &key, CounterKind::DirectRemoteHit, &restore)? {
-        return Ok(Some(ActionExecOutcome::Hit { key, object_id: oid }));
+        return Ok(Some(ActionExecOutcome::Hit { key, object_id }));
     }
 
     Ok(None)
 }
 
-fn fetch_remote_artifact(
+fn restore_cc_outputs(
+    cwd: &Path,
+    dep_file: Option<&Path>,
+    dep_text: Option<&str>,
+    output_file: &Path,
+    obj_bytes: &[u8],
+) -> Result<()> {
+    if let Some(dest) = dep_file {
+        let text = dep_text.context("missing depfile content")?;
+        crate::cache_common::write_output_file_atomic(
+            &resolve_under(cwd, dest),
+            text.as_bytes(),
+            "layr-cc",
+            false,
+        )?;
+    }
+    crate::cache_common::write_output_file_atomic(
+        &resolve_under(cwd, output_file),
+        obj_bytes,
+        "layr-cc",
+        false,
+    )
+}
+
+fn lookup_or_fetch_artifact(
     pool: &ObjectPool,
     db: &ProjectDb,
     remote: Option<&dyn ActionCacheRemote>,
     key: &str,
-    hit_counter: CounterKind,
+    direct_key: Option<&str>,
     restore: &dyn Fn(&[u8]) -> Result<()>,
 ) -> Result<Option<ObjectId>> {
+    let (local_counter, remote_counter) = if direct_key.is_some() {
+        (CounterKind::DirectHit, CounterKind::DirectRemoteHit)
+    } else {
+        (CounterKind::Hit, CounterKind::RemoteHit)
+    };
+    if let Some(oid) = lookup_action_oid(db, key)?
+        && let Ok(raw) = pool.get_blob(&oid)
+        && let Ok(obj_bytes) = decode_artifact(&raw)
+    {
+        restore(&obj_bytes)?;
+        match direct_key {
+            Some(dk) => touch_action_keys(db, &[key, dk]),
+            None => touch_action_keys(db, &[key]),
+        }
+        let _ = bump_counter(db, local_counter);
+        return Ok(Some(oid));
+    }
     let Some((oid, raw_len, obj_bytes)) = crate::cache_common::fetch_remote_verified(
         pool,
         remote,
         key,
         None,
         decode_artifact,
-        || { let _ = bump_counter(db, CounterKind::RemoteError); },
+        || {
+            let _ = bump_counter(db, CounterKind::RemoteError);
+        },
     ) else {
         return Ok(None);
     };
     restore(&obj_bytes)?;
     upsert_action_row(db, key, &oid, raw_len as i64)?;
-    let _ = bump_counter(db, hit_counter);
+    let _ = bump_counter(db, remote_counter);
     Ok(Some(oid))
 }
 
@@ -1480,10 +1526,6 @@ fn compiler_version_fingerprint(
         Err(_) => format!("{}|{}|{}", resolved.display(), len, mtime_secs),
     };
     Some(format!("{identity}\n{combined}"))
-}
-
-fn write_output_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    crate::cache_common::write_output_file_atomic(path, bytes, "layr-cc", false)
 }
 
 // =============================================================================

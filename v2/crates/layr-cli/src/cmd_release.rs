@@ -10,6 +10,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PublicReleaseFile {
@@ -51,21 +52,17 @@ fn read_optional_bearer_token(token_file: Option<&Path>) -> Result<Option<String
         }
         return Ok(Some(tok));
     }
-    if let Ok(p) = std::env::var("LAYR_GATEWAY_TOKEN_FILE") {
-        if !p.trim().is_empty() {
-            if let Ok(raw) = fs::read_to_string(p.trim()) {
-                let tok = raw.trim().to_string();
-                if !tok.is_empty() {
-                    return Ok(Some(tok));
-                }
-            }
-        }
+    if let Ok(p) = std::env::var("LAYR_GATEWAY_TOKEN_FILE")
+        && !p.trim().is_empty()
+        && let Ok(raw) = fs::read_to_string(p.trim())
+        && !raw.trim().is_empty()
+    {
+        return Ok(Some(raw.trim().to_string()));
     }
-    if let Ok(tok) = std::env::var("LAYR_GATEWAY_TOKEN") {
-        let tok = tok.trim().to_string();
-        if !tok.is_empty() {
-            return Ok(Some(tok));
-        }
+    if let Ok(tok) = std::env::var("LAYR_GATEWAY_TOKEN")
+        && !tok.trim().is_empty()
+    {
+        return Ok(Some(tok.trim().to_string()));
     }
     Ok(None)
 }
@@ -194,6 +191,86 @@ pub fn extract_tar_gz_member(tar_gz: &[u8], member_basename: &str) -> Result<Vec
     bail!("release archive did not contain regular file '{member_basename}'")
 }
 
+struct ReleasePublisher {
+    client: reqwest::Client,
+    origin: String,
+    project: String,
+    tag: String,
+    token: Option<String>,
+    peer: Option<LocalPeerConfig>,
+}
+
+impl ReleasePublisher {
+    async fn upload(
+        &self,
+        name: &str,
+        bytes: Vec<u8>,
+        use_v2: bool,
+        allow_v1_fallback: bool,
+    ) -> Result<bool> {
+        let v2_path = format!("/v2/p/{}/release/{}/{name}", self.project, self.tag);
+        let v2_url = format!("{}{v2_path}", self.origin);
+        let v1_url = format!(
+            "{}/v1/p/{}/objects/public/release/{}/{name}",
+            self.origin, self.project, self.tag
+        );
+        if use_v2 {
+            let mut req = self
+                .client
+                .put(&v2_url)
+                .header("Content-Type", "application/octet-stream")
+                .header("Content-Length", bytes.len().to_string());
+            if let Some(tok) = self.token.as_deref() {
+                req = req.header("Authorization", format!("Bearer {tok}"));
+            }
+            if let Some(p) = self.peer.as_ref()
+                && let Ok(auth) = sign_request(p, "PUT", &v2_path, &bytes)
+            {
+                req = req
+                    .header(HEADER_PEER, auth.peer_id)
+                    .header(HEADER_TS, auth.ts)
+                    .header(HEADER_SIG, auth.sig);
+            }
+            let resp = req
+                .body(bytes.clone())
+                .send()
+                .await
+                .with_context(|| format!("PUT {v2_url}"))?;
+            let code = resp.status().as_u16();
+            if matches!(code, 200 | 201 | 204 | 409 | 412) {
+                return Ok(true);
+            }
+            if !allow_v1_fallback || (code != 404 && code != 405) {
+                let body = resp.text().await.unwrap_or_default();
+                bail!("PUT {v2_url} failed (HTTP {code}): {body}");
+            }
+        }
+        let Some(tok) = self.token.as_deref() else {
+            bail!(
+                "gateway does not expose /v2/p/{}/release/* and no Bearer token was provided for v1 fallback",
+                self.project
+            );
+        };
+        let resp = self
+            .client
+            .put(&v1_url)
+            .header("Authorization", format!("Bearer {tok}"))
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Length", bytes.len().to_string())
+            .header("If-None-Match", "*")
+            .body(bytes)
+            .send()
+            .await
+            .with_context(|| format!("PUT {v1_url}"))?;
+        let code = resp.status().as_u16();
+        if matches!(code, 200 | 201 | 204 | 409 | 412) {
+            return Ok(false);
+        }
+        let body = resp.text().await.unwrap_or_default();
+        bail!("PUT {v1_url} failed (HTTP {code}): {body}");
+    }
+}
+
 /// Publish public release files directly to Layr Cloud over parallel HTTP/2 without layr-v1 or `.age`.
 pub fn cmd_release_publish(
     ctx: &CliCtx,
@@ -227,11 +304,10 @@ pub fn cmd_release_publish(
             .ok_or_else(|| anyhow!("invalid file name: {}", path.display()))?
             .to_string();
         let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let digest = sha256_hex(&bytes);
         let entry = PublicReleaseFile {
             name: name.clone(),
             size: bytes.len() as u64,
-            sha256: digest,
+            sha256: sha256_hex(&bytes),
         };
         prepared.push((name, bytes, entry));
     }
@@ -242,122 +318,34 @@ pub fn cmd_release_publish(
     let origin_c = origin.clone();
     let project_c = project.clone();
     let list_result: PublicReleaseList = rt.block_on(async move {
-        let origin = origin_c;
-        let project = project_c;
-        let client = layr_net::build_http_client_with_timeouts(std::time::Duration::from_secs(120), None)?;
+        let client = layr_net::build_http_client_with_timeouts(
+            std::time::Duration::from_secs(120),
+            None,
+        )?;
+        let pub_ctx = Arc::new(ReleasePublisher {
+            client,
+            origin: origin_c,
+            project: project_c,
+            tag,
+            token,
+            peer: local_peer,
+        });
 
-        // Probe whether the gateway exposes native `/v2/p/<project>/release/<tag>/<file>`
-        // or falls back to `/v1/p/<project>/objects/public/release/<tag>/<file>`.
-        // Upload the first file first so endpoint detection is deterministic, then upload the rest in parallel.
+        // Upload the first file first so v2/v1 endpoint detection is deterministic, then upload the rest in parallel.
         let mut iter = prepared.into_iter();
         let first = iter.next().expect("non-empty files");
         let rest: Vec<_> = iter.collect();
 
-        async fn upload_one(
-            client: &reqwest::Client,
-            origin: &str,
-            project: &str,
-            tag: &str,
-            token: Option<&str>,
-            peer: Option<&LocalPeerConfig>,
-            name: &str,
-            bytes: Vec<u8>,
-            use_v2: bool,
-            allow_v1_fallback: bool,
-        ) -> Result<bool> {
-            let v2_path = format!("/v2/p/{project}/release/{tag}/{name}");
-            let v2_url = format!("{origin}{v2_path}");
-            let v1_url = format!("{origin}/v1/p/{project}/objects/public/release/{tag}/{name}");
-            if use_v2 {
-                let mut req = client
-                    .put(&v2_url)
-                    .header("Content-Type", "application/octet-stream")
-                    .header("Content-Length", bytes.len().to_string());
-                if let Some(tok) = token {
-                    req = req.header("Authorization", format!("Bearer {tok}"));
-                }
-                if let Some(p) = peer {
-                    if let Ok(auth) = sign_request(p, "PUT", &v2_path, &bytes) {
-                        req = req
-                            .header(HEADER_PEER, auth.peer_id)
-                            .header(HEADER_TS, auth.ts)
-                            .header(HEADER_SIG, auth.sig);
-                    }
-                }
-                let resp = req
-                    .body(bytes.clone())
-                    .send()
-                    .await
-                    .with_context(|| format!("PUT {v2_url}"))?;
-                let code = resp.status().as_u16();
-                if matches!(code, 200 | 201 | 204 | 409 | 412) {
-                    return Ok(true);
-                }
-                if !allow_v1_fallback || (code != 404 && code != 405) {
-                    let body = resp.text().await.unwrap_or_default();
-                    bail!("PUT {v2_url} failed (HTTP {code}): {body}");
-                }
-            }
-            let Some(tok) = token else {
-                bail!("gateway does not expose /v2/p/{project}/release/* and no Bearer token was provided for v1 fallback");
-            };
-            let resp = client
-                .put(&v1_url)
-                .header("Authorization", format!("Bearer {tok}"))
-                .header("Content-Type", "application/octet-stream")
-                .header("Content-Length", bytes.len().to_string())
-                .header("If-None-Match", "*")
-                .body(bytes)
-                .send()
-                .await
-                .with_context(|| format!("PUT {v1_url}"))?;
-            let code = resp.status().as_u16();
-            if matches!(code, 200 | 201 | 204 | 409 | 412) {
-                return Ok(false);
-            }
-            let body = resp.text().await.unwrap_or_default();
-            bail!("PUT {v1_url} failed (HTTP {code}): {body}");
-        }
-
         let mut entries_map: BTreeMap<String, PublicReleaseFile> = BTreeMap::new();
-        let use_v2_endpoint = upload_one(
-            &client,
-            &origin,
-            &project,
-            &tag,
-            token.as_deref(),
-            local_peer.as_ref(),
-            &first.0,
-            first.1,
-            true,
-            true,
-        )
-        .await?;
+        let use_v2 = pub_ctx.upload(&first.0, first.1, true, true).await?;
         entries_map.insert(first.2.name.clone(), first.2);
 
         let mut handles = Vec::with_capacity(rest.len());
         for (name, bytes, entry) in rest {
             entries_map.insert(entry.name.clone(), entry);
-            let client = client.clone();
-            let origin = origin.clone();
-            let project = project.clone();
-            let tag = tag.clone();
-            let token = token.clone();
-            let peer = local_peer.clone();
+            let p = Arc::clone(&pub_ctx);
             handles.push(tokio::spawn(async move {
-                upload_one(
-                    &client,
-                    &origin,
-                    &project,
-                    &tag,
-                    token.as_deref(),
-                    peer.as_ref(),
-                    &name,
-                    bytes,
-                    use_v2_endpoint,
-                    false,
-                )
-                .await
+                p.upload(&name, bytes, use_v2, false).await
             }));
         }
         for h in handles {
@@ -366,65 +354,55 @@ pub fn cmd_release_publish(
 
         let mut merged_state = state;
         if append {
-            let list_get_url = format!("{origin}/p/{project}/release/{tag}");
-            let resp = client
+            let list_get_url = format!(
+                "{}/p/{}/release/{}",
+                pub_ctx.origin, pub_ctx.project, pub_ctx.tag
+            );
+            if let Ok(r) = pub_ctx
+                .client
                 .get(&list_get_url)
                 .header("Accept", "application/json")
                 .header("Cache-Control", "no-cache")
                 .send()
-                .await;
-            if let Ok(r) = resp {
-                if r.status().is_success() {
-                    if let Ok(existing) = r.json::<PublicReleaseList>().await {
-                        if merged_state.is_none() {
-                            merged_state = existing.state;
-                        }
-                        for f in existing.files {
-                            entries_map.entry(f.name.clone()).or_insert(f);
-                        }
-                    }
+                .await
+                && r.status().is_success()
+                && let Ok(existing) = r.json::<PublicReleaseList>().await
+            {
+                if merged_state.is_none() {
+                    merged_state = existing.state;
+                }
+                for f in existing.files {
+                    entries_map.entry(f.name.clone()).or_insert(f);
                 }
             }
         }
 
         let list = PublicReleaseList {
-            version: tag.clone(),
+            version: pub_ctx.tag.clone(),
             state: merged_state,
             files: entries_map.into_values().collect(),
         };
         let list_bytes = serde_json::to_vec(&list)?;
-        upload_one(
-            &client,
-            &origin,
-            &project,
-            &tag,
-            token.as_deref(),
-            local_peer.as_ref(),
-            "files.json",
-            list_bytes,
-            use_v2_endpoint,
-            false,
-        )
-        .await?;
+        pub_ctx.upload("files.json", list_bytes, use_v2, false).await?;
 
         Ok::<PublicReleaseList, anyhow::Error>(list)
     })?;
 
-    if ctx.json {
-        ctx.emit_json(&serde_json::json!({
+    ctx.emit_or(
+        &serde_json::json!({
             "version": list_result.version,
             "url": format!("{origin}/p/{project}/release/{}", list_result.version),
             "files": list_result.files.len(),
-        }))?;
-    } else {
-        println!(
-            "Published {} ({} files) to {origin}/p/{project}/release/{}",
-            list_result.version,
-            list_result.files.len(),
-            list_result.version
-        );
-    }
-    Ok(())
+        }),
+        || {
+            println!(
+                "Published {} ({} files) to {origin}/p/{project}/release/{}",
+                list_result.version,
+                list_result.files.len(),
+                list_result.version
+            );
+        },
+    )
 }
 
 /// Self-update the `layr` binary from Layr Cloud (or custom release URL) with SHA-256 verification.
@@ -437,14 +415,28 @@ fn release_ref(version: Option<&str>) -> String {
     }
 }
 
-pub fn cmd_self_update(
-    ctx: &CliCtx,
-    source: String,
-    version: Option<String>,
-    check_only: bool,
-    force: bool,
-    target: Option<PathBuf>,
-) -> Result<()> {
+#[derive(clap::Args, Debug, Clone)]
+pub struct SelfUpdateArgs {
+    #[arg(long, default_value = "https://cloud.layr.ws/p/layr")]
+    pub source: String,
+    #[arg(long)]
+    pub version: Option<String>,
+    #[arg(long)]
+    pub check: bool,
+    #[arg(long)]
+    pub force: bool,
+    #[arg(long)]
+    pub target: Option<PathBuf>,
+}
+
+pub fn cmd_self_update(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<()> {
+    let SelfUpdateArgs {
+        source,
+        version,
+        check: check_only,
+        force,
+        target,
+    } = args;
     let base = source.trim().trim_end_matches('/');
     let current = env!("CARGO_PKG_VERSION");
     let platform = host_platform_slug()?;
@@ -479,34 +471,27 @@ pub fn cmd_self_update(
         };
 
     if !needs_update {
-        if ctx.json {
-            ctx.emit_json(&serde_json::json!({
+        return ctx.emit_or(
+            &serde_json::json!({
                 "updated": false,
                 "current": current,
                 "latest": list.version,
                 "platform": platform,
-            }))?;
-        } else {
-            println!("layr {current} is already up to date (latest: {})", list.version);
-        }
-        return Ok(());
+            }),
+            || println!("layr {current} is already up to date (latest: {})", list.version),
+        );
     }
 
     if check_only {
-        if ctx.json {
-            ctx.emit_json(&serde_json::json!({
+        return ctx.emit_or(
+            &serde_json::json!({
                 "update_available": true,
                 "current": current,
                 "latest": list.version,
                 "platform": platform,
-            }))?;
-        } else {
-            println!(
-                "Update available: layr {current} -> {} ({platform})",
-                list.version
-            );
-        }
-        return Ok(());
+            }),
+            || println!("Update available: layr {current} -> {} ({platform})", list.version),
+        );
     }
 
     let suffix = format!("-{platform}.tar.gz");
@@ -605,24 +590,24 @@ pub fn cmd_self_update(
         }
     }
 
-    if ctx.json {
-        ctx.emit_json(&serde_json::json!({
+    ctx.emit_or(
+        &serde_json::json!({
             "updated": true,
             "previous": current,
             "version": list.version,
             "platform": platform,
             "path": exe_path.display().to_string(),
             "sha256": asset.sha256,
-        }))?;
-    } else {
-        println!(
-            "Updated layr {current} -> {} at {} (verified SHA-256 {})",
-            list.version,
-            exe_path.display(),
-            &asset.sha256[..12]
-        );
-    }
-    Ok(())
+        }),
+        || {
+            println!(
+                "Updated layr {current} -> {} at {} (verified SHA-256 {})",
+                list.version,
+                exe_path.display(),
+                &asset.sha256[..12]
+            );
+        },
+    )
 }
 
 #[cfg(test)]

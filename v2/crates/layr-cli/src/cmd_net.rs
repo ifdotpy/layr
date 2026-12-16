@@ -1,6 +1,6 @@
 pub mod lifecycle;
 
-use crate::context::CliCtx;
+use crate::context::{mib, CliCtx};
 use crate::host_vfs::{
     bind_host_control_server, health_at, load_host_state, save_host_state, HostStateFile,
     VfsHostState,
@@ -121,9 +121,9 @@ fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
         }
         warmed_files += 1;
     }
-    let cap_note = if capped { format!(", capped at {:.2} MiB", max_bytes.unwrap_or(0) as f64 / (1024.0 * 1024.0)) } else { String::new() };
+    let cap_note = if capped { format!(", capped at {:.2} MiB", mib(max_bytes.unwrap_or(0))) } else { String::new() };
     println!("Prewarmed pool page cache: {warmed_files} files ({:.2} MiB{cap_note}) in {:.2}s",
-        warmed_bytes as f64 / (1024.0 * 1024.0), started.elapsed().as_secs_f64());
+        mib(warmed_bytes), started.elapsed().as_secs_f64());
 }
 
 pub fn prune_home_cache_entries(home: &Path, keep_entries: usize) -> Result<usize> {
@@ -215,7 +215,7 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
                         Ok((prune_home_cache_entries(&h, keep)?, Repo::gc_all_projects(&h, grace)?))
                     }).await {
                         Ok(Ok((pruned, rep))) => println!("Background GC: pruned {pruned} cache entries, scanned {} objects, deleted {}, freed {:.2} MiB (kept {:.2} MiB)",
-                            rep.scanned_objects, rep.deleted_objects, rep.freed_bytes as f64 / (1024.0 * 1024.0), rep.kept_bytes as f64 / (1024.0 * 1024.0)),
+                            rep.scanned_objects, rep.deleted_objects, mib(rep.freed_bytes), mib(rep.kept_bytes)),
                         Ok(Err(e)) => eprintln!("Background GC error: {e:#}"),
                         Err(e) => eprintln!("Background GC task panicked: {e}"),
                     }
@@ -349,7 +349,12 @@ pub struct RemoteAddArgs {
 
 pub fn cmd_remote_add(ctx: &CliCtx, args: RemoteAddArgs) -> Result<()> {
     let RemoteAddArgs { name, url, priority, layers, caches, sync, local } = args;
-    let policy = match caches.as_str() { "never" => CacheSyncPolicy::Never, "auto" => CacheSyncPolicy::Auto, _ => CacheSyncPolicy::OnDemand };
+    let policy = match caches.trim().to_ascii_lowercase().as_str() {
+        "never" | "off" => CacheSyncPolicy::Never,
+        "auto" => CacheSyncPolicy::Auto,
+        "on-demand" | "ondemand" => CacheSyncPolicy::OnDemand,
+        other => bail!("invalid --caches policy '{other}' (expected 'on-demand', 'auto', 'never', or 'off')"),
+    };
     let (sync_mode, sync_str) = match sync.trim().to_ascii_lowercase().as_str() {
         "manual" => (SyncMode::Manual, "manual"),
         "continuous" => (SyncMode::Continuous, "continuous"),
@@ -564,24 +569,19 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
     let line_name = ctx.active_line();
     if let Some(mut line) = repo.get_line(&line_name)? {
         let updates = collect_ff_layer_updates(&repo, &line, true, ctx.json)?;
-        if line.mount_kind == "lazy" {
-            for (lname, oid) in updates { line.layer_heads.insert(lname, oid); }
-            line.layer_heads.retain(|l, o| repo.is_layer_head_readable(l, o));
-            repo.sync_line_workspace_from_trees(&line, &std::collections::BTreeMap::new())?;
-            repo.db.write(|tx| {
-                tx.execute("UPDATE lines SET layer_heads_json = ?1, mount_kind = 'native', dirty_paths_json = '[]' WHERE name = ?2",
-                    rusqlite::params![serde_json::to_string(&line.layer_heads)?, line_name])?;
-                Ok(())
-            })?;
-            repo.refresh_line_git(&line_name)?;
-        } else if !updates.is_empty() {
-            if repo.workspace_changes(&line_name)?.values().all(Vec::is_empty) {
-                let old_heads = line.layer_heads.clone();
+        let is_lazy = line.mount_kind == "lazy";
+        if is_lazy || !updates.is_empty() {
+            let can_advance = is_lazy || repo.workspace_changes(&line_name)?.values().all(Vec::is_empty);
+            if can_advance {
+                let old_heads = if is_lazy { std::collections::BTreeMap::new() } else { line.layer_heads.clone() };
                 for (lname, oid) in updates { line.layer_heads.insert(lname, oid); }
+                if is_lazy { line.layer_heads.retain(|l, o| repo.is_layer_head_readable(l, o)); }
                 repo.sync_line_workspace_from_trees(&line, &old_heads)?;
                 repo.db.write(|tx| {
-                    tx.execute("UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]' WHERE name = ?2",
-                        rusqlite::params![serde_json::to_string(&line.layer_heads)?, line_name])?;
+                    tx.execute(
+                        "UPDATE lines SET layer_heads_json = ?1, mount_kind = CASE WHEN mount_kind = 'lazy' THEN 'native' ELSE mount_kind END, dirty_paths_json = '[]' WHERE name = ?2",
+                        rusqlite::params![serde_json::to_string(&line.layer_heads)?, line_name],
+                    )?;
                     Ok(())
                 })?;
                 repo.refresh_line_git(&line_name)?;
@@ -781,11 +781,13 @@ pub fn cmd_host_start(
                         };
                         if let Err(e) = crate::cmd_release::cmd_self_update(
                             &bg_ctx,
-                            "https://cloud.layr.ws/p/layr".into(),
-                            None,
-                            false,
-                            false,
-                            None,
+                            crate::cmd_release::SelfUpdateArgs {
+                                source: "https://cloud.layr.ws/p/layr".into(),
+                                version: None,
+                                check: false,
+                                force: false,
+                                target: None,
+                            },
                         ) {
                             eprintln!("[layr host] autoupdate check skipped: {e}");
                         }
@@ -935,7 +937,7 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
     }), || {
         println!("Layr v2 Doctor\n  Home:       {}\n  Peer:       {} ({})\n  Git:        {git_ver}\n  VFS:        {vfs_info}\n  Projects:   {} ({:?})\n  Remotes:    {}\n  ObjectPool: {blob_count} blobs + {git_count} git objects ({:.2} MiB)",
             ctx.home.display(), cfg.peer.name, cfg.peer.id, projects.len(), projects, cfg.remotes.len(),
-            (blob_bytes + git_bytes) as f64 / (1024.0 * 1024.0));
+            mib(blob_bytes + git_bytes));
     })
 }
 
@@ -943,12 +945,12 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
     if stats_only {
         let ((blob_count, blob_bytes), (git_count, git_bytes)) = pool_object_stats(&ctx.home);
         println!("ObjectPool: {blob_count} blobs ({:.2} MiB) + {git_count} git objects ({:.2} MiB)",
-            blob_bytes as f64 / (1024.0 * 1024.0), git_bytes as f64 / (1024.0 * 1024.0));
+            mib(blob_bytes), mib(git_bytes));
         if let Ok(project) = ctx.require_project()
             && let Ok((proj_dir, conn)) = Repo::open_project_db_readonly(&ctx.home, &project)
         {
             let cst = CacheManager::stats_with_conn(&proj_dir, &conn)?;
-            println!("Project '{project}' caches: {} entries ({:.2} MiB)", cst.cache_entry_count, cst.total_bytes as f64 / (1024.0 * 1024.0));
+            println!("Project '{project}' caches: {} entries ({:.2} MiB)", cst.cache_entry_count, mib(cst.total_bytes));
         }
         return Ok(());
     }
@@ -959,7 +961,7 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
             let rep = CacheManager::evict_lru(&repo, 3usize, gb * 1024 * 1024 * 1024)?;
             if !ctx.json {
                 for p in &rep.in_use_skipped { println!("in use, skipped [{proj}]: {p}"); }
-                println!("Cache LRU [{proj}]: evicted {} entries, freed {:.2} MiB", rep.evicted_cache_entries, rep.freed_bytes as f64 / (1024.0 * 1024.0));
+                println!("Cache LRU [{proj}]: evicted {} entries, freed {:.2} MiB", rep.evicted_cache_entries, mib(rep.freed_bytes));
             }
         }
         let runs = repo.sweep_orphan_run_state(grace, false)?;
@@ -969,13 +971,13 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
         }
         let orphan = CacheManager::clean_orphaned_cache_dirs(&repo, grace)?;
         if !ctx.json && orphan.removed_dirs > 0 {
-            println!("Orphaned cache dirs [{proj}]: removed {} dirs, freed {:.2} MiB", orphan.removed_dirs, orphan.freed_bytes as f64 / (1024.0 * 1024.0));
+            println!("Orphaned cache dirs [{proj}]: removed {} dirs, freed {:.2} MiB", orphan.removed_dirs, mib(orphan.freed_bytes));
         }
     }
     let rep = Repo::gc_all_projects(&ctx.home, grace)?;
     ctx.emit_or(&rep, || {
         println!("Cross-project GC: scanned {} objects, deleted {}, freed {:.2} MiB (kept {:.2} MiB)",
-            rep.scanned_objects, rep.deleted_objects, rep.freed_bytes as f64 / (1024.0 * 1024.0), rep.kept_bytes as f64 / (1024.0 * 1024.0));
+            rep.scanned_objects, rep.deleted_objects, mib(rep.freed_bytes), mib(rep.kept_bytes));
     })
 }
 
@@ -1067,5 +1069,101 @@ mod tests {
         assert!(cmd_gc(&ctx_cwd, true, 0, None).is_err(), "corrupt/missing cache table must propagate error");
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn remote_add_parses_caches_policy_strictly() {
+        let home = std::env::temp_dir().join(format!(
+            "layr-remote-caches-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let ctx = CliCtx::explicit(Some(home.clone()), None, None, true, home.clone()).unwrap();
+
+        let mk = |name: &str, caches: &str| RemoteAddArgs {
+            name: name.into(),
+            url: "peer://127.0.0.1:7420".into(),
+            priority: 50,
+            layers: vec![],
+            caches: caches.into(),
+            sync: "manual".into(),
+            local: false,
+        };
+
+        cmd_remote_add(&ctx, mk("r-off", "off")).unwrap();
+        cmd_remote_add(&ctx, mk("r-never", "never")).unwrap();
+        cmd_remote_add(&ctx, mk("r-auto", "auto")).unwrap();
+        cmd_remote_add(&ctx, mk("r-ondemand", "on-demand")).unwrap();
+        assert!(cmd_remote_add(&ctx, mk("r-bad", "bogus")).is_err());
+
+        let cfg = GlobalConfig::load_or_init(&home).unwrap();
+        assert_eq!(cfg.remotes["r-off"].caches, CacheSyncPolicy::Never);
+        assert_eq!(cfg.remotes["r-never"].caches, CacheSyncPolicy::Never);
+        assert_eq!(cfg.remotes["r-auto"].caches, CacheSyncPolicy::Auto);
+        assert_eq!(cfg.remotes["r-ondemand"].caches, CacheSyncPolicy::OnDemand);
+        assert!(!cfg.remotes.contains_key("r-bad"));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_preserves_non_lazy_mount_kind() {
+        let base = std::env::temp_dir().join(format!(
+            "layr-pull-mount-kind-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let bare = base.join("origin.git");
+        let seed = base.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            assert!(std::process::Command::new("git").current_dir(dir).args(args).status().unwrap().success());
+        };
+        assert!(std::process::Command::new("git").args(["init", "--bare", bare.to_str().unwrap()]).status().unwrap().success());
+        git(&seed, &["init", "-b", "main"]);
+        git(&seed, &["config", "user.name", "Test"]);
+        git(&seed, &["config", "user.email", "test@example.com"]);
+        std::fs::write(seed.join("a.txt"), "v1\n").unwrap();
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "-m", "init"]);
+        git(&seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git(&seed, &["push", "-u", "origin", "main"]);
+
+        let home = base.join("home");
+        let ctx = CliCtx::explicit(Some(home.clone()), Some("demo".into()), Some("main".into()), true, base.clone()).unwrap();
+        cmd_clone(&ctx, bare.to_string_lossy().into_owned(), "demo".into(), false, "origin".into(), 10).unwrap();
+
+        // Simulate an online attached FUSE line (`.git` symlink -> `<project>/git/<storage_key>.git`).
+        let repo = Repo::open(&home, "demo").unwrap();
+        let line_before = repo.get_line("main").unwrap().unwrap();
+        let ws = PathBuf::from(&line_before.path);
+        std::fs::create_dir_all(repo.project_dir.join("git")).unwrap();
+        let managed_git = repo.validated_project_subdir("git").unwrap().join(format!("{}.git", line_before.storage_key()));
+        std::fs::rename(ws.join(".git"), &managed_git).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&managed_git, ws.join(".git")).unwrap();
+        repo.db.write(|tx| {
+            tx.execute("UPDATE lines SET mount_kind = 'fuse', is_attached = 1 WHERE name = 'main'", [])?;
+            Ok(())
+        }).unwrap();
+        drop(repo);
+
+        std::fs::write(seed.join("a.txt"), "v2\n").unwrap();
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "-m", "v2"]);
+        git(&seed, &["push", "origin", "main"]);
+
+        cmd_pull(&ctx, Some("origin".into()), false).unwrap();
+
+        let repo = Repo::open(&home, "demo").unwrap();
+        let line = repo.get_line("main").unwrap().unwrap();
+        assert_eq!(line.mount_kind, "fuse", "pull must preserve mount_kind on non-lazy lines");
+        assert_eq!(std::fs::read_to_string(Path::new(&line.path).join("a.txt")).unwrap(), "v2\n");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

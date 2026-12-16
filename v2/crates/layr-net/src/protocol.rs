@@ -466,14 +466,10 @@ pub fn read_project_meta_snapshot(
     fn query_rows<T>(
         conn: &rusqlite::Connection,
         sql: &str,
-        mut f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+        f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Vec<T>> {
         let mut stmt = conn.prepare(sql)?;
-        let mut out = Vec::new();
-        for row in stmt.query_map([], |r| f(r))? {
-            out.push(row?);
-        }
-        Ok(out)
+        Ok(stmt.query_map([], f)?.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     let (commits, cache_entries, action_cache, changes, attachments) = repo.db.read(|conn| {

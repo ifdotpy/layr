@@ -489,11 +489,7 @@ impl ProjectDb {
         self.read(|conn| {
             let mut stmt = conn.prepare(sql)?;
             let rows = stmt.query_map(params, map)?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r?);
-            }
-            Ok(out)
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
 

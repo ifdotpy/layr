@@ -2289,6 +2289,19 @@ async fn stream_write_blob_batch(
     .map_err(|e| anyhow!("stream_write_blob_batch panicked: {e}"))?
 }
 
+fn dedup_object_ids(ids: impl IntoIterator<Item = ObjectId>) -> Vec<ObjectId> {
+    let iter = ids.into_iter();
+    let mut seen = HashSet::with_capacity(iter.size_hint().0);
+    iter.filter(|id| seen.insert(*id)).collect()
+}
+
+fn decode_raw_chunk(cid: &ObjectId, frame: &[u8], owner: &ObjectId) -> Result<Vec<u8>> {
+    match decode_and_verify_blob_frame(cid, frame)? {
+        DecodedBlobFrame::Raw(part) => Ok(part),
+        DecodedBlobFrame::Chunked(_) => bail!("nested chunked blob {cid} inside {owner}"),
+    }
+}
+
 /// Single-pass in-place CI cache restore (`layr cache fetch-warm`):
 /// Resolves Git ancestry directly from `workspace` (no `layr init --from-git` or source copy),
 /// fetches the nearest warm cache tree from `remote_url` (`peer://` or `s3://`), verifies
@@ -2440,13 +2453,7 @@ pub fn stream_fetch_and_warm_cache(
 
             while !pending_dirs.is_empty() {
                 let wave = std::mem::take(&mut pending_dirs);
-                let unique_ids: Vec<ObjectId> = {
-                    let mut seen = HashSet::with_capacity(wave.len());
-                    wave.iter()
-                        .map(|(id, _)| *id)
-                        .filter(|id| seen.insert(*id))
-                        .collect()
-                };
+                let unique_ids = dedup_object_ids(wave.iter().map(|(id, _)| *id));
                 let frames = fetch_raw_blob_frames(&backend, unique_ids, concurrency).await?;
                 blobs_fetched.fetch_add(frames.len(), Ordering::Relaxed);
 
@@ -2468,12 +2475,7 @@ pub fn stream_fetch_and_warm_cache(
                                 let cf = chunk_frames
                                     .get(cid)
                                     .ok_or_else(|| anyhow!("missing tree chunk {cid}"))?;
-                                match decode_and_verify_blob_frame(cid, cf)? {
-                                    DecodedBlobFrame::Raw(part) => assembled.extend_from_slice(&part),
-                                    DecodedBlobFrame::Chunked(_) => {
-                                        bail!("nested chunked blob inside tree {tid}")
-                                    }
-                                }
+                                assembled.extend_from_slice(&decode_raw_chunk(cid, cf, &tid)?);
                             }
                             assembled
                         }
@@ -2573,37 +2575,18 @@ pub fn stream_fetch_and_warm_cache(
 
             // 4d. Stream-assemble any >4 MiB chunked files (fetch chunks in parallel, write sequentially).
             for (file_oid, manifest) in chunked_files {
-                let unique_chunks: Vec<ObjectId> = {
-                    let mut seen = HashSet::with_capacity(manifest.chunks.len());
-                    manifest
-                        .chunks
-                        .iter()
-                        .copied()
-                        .filter(|c| seen.insert(*c))
-                        .collect()
-                };
+                let unique_chunks = dedup_object_ids(manifest.chunks.iter().copied());
                 let chunk_frames =
                     fetch_raw_blob_frames(&backend, unique_chunks, concurrency).await?;
                 blobs_fetched.fetch_add(chunk_frames.len(), Ordering::Relaxed);
                 let dm = dest_map.clone();
                 let bw = bytes_written.clone();
                 tokio::task::spawn_blocking(move || -> Result<()> {
-                    let mut decoded_chunks: HashMap<ObjectId, Vec<u8>> =
-                        HashMap::with_capacity(chunk_frames.len());
                     let pairs: Vec<(ObjectId, Vec<u8>)> = chunk_frames.into_iter().collect();
-                    let decoded: Vec<Result<(ObjectId, Vec<u8>)>> = pairs
+                    let decoded_chunks: HashMap<ObjectId, Vec<u8>> = pairs
                         .into_par_iter()
-                        .map(|(cid, frame)| match decode_and_verify_blob_frame(&cid, &frame)? {
-                            DecodedBlobFrame::Raw(part) => Ok((cid, part)),
-                            DecodedBlobFrame::Chunked(_) => {
-                                bail!("nested chunked blob {cid} inside {file_oid}")
-                            }
-                        })
-                        .collect();
-                    for res in decoded {
-                        let (cid, part) = res?;
-                        decoded_chunks.insert(cid, part);
-                    }
+                        .map(|(cid, frame)| Ok((cid, decode_raw_chunk(&cid, &frame, &file_oid)?)))
+                        .collect::<Result<HashMap<_, _>>>()?;
                     if let Some(dests) = dm.get(&file_oid) {
                         for dest in dests {
                             let mut f = fs::File::create(&dest.path)

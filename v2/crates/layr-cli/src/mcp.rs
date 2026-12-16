@@ -343,15 +343,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                     }
                     return Ok(serde_json::to_string(&dto)?);
                 }
-                let repo = req_ctx.open_repo()?;
-                let line = req_ctx.active_line();
-                let oid = repo.resolve_exact_rev(Some(&line), layer.as_deref().unwrap_or("main"), &rev)?;
-                let c = repo.get_commit(&oid)?.ok_or_else(|| anyhow!("commit {oid} not found"))?;
-                let changed_files = match repo.commit_changed_paths(&c)? {
-                    Some(paths) => paths,
-                    None => repo.read_commit_files(&c).map(|m| m.into_keys().collect()).unwrap_or_default(),
-                };
-                let atts = list_attachments(&repo, Some("commit"), Some(&c.oid), None).unwrap_or_default();
+                let (c, changed_files, atts) = cmd_vcs::query_show_commit(&req_ctx, &rev, layer.as_deref())?;
                 Ok(serde_json::to_string(&json!({
                     "commit": c, "changed_files": changed_files, "attachments": cmd_vcs::compact_attachments_json(&atts),
                 }))?)

@@ -8,7 +8,6 @@
 use crate::cmd_collab;
 use crate::cmd_net;
 use crate::cmd_node;
-use crate::cmd_release;
 use crate::cmd_vcs;
 use crate::context::CliCtx;
 use anyhow::{anyhow, bail, Result};
@@ -881,16 +880,4 @@ pub fn print_version() {
         std::env::consts::OS,
         std::env::consts::ARCH
     );
-}
-
-/// `layr sys update` helper delegating to `cmd_release::cmd_self_update`.
-pub fn cmd_sys_update(
-    ctx: &CliCtx,
-    source: String,
-    version: Option<String>,
-    check: bool,
-    force: bool,
-    target: Option<PathBuf>,
-) -> Result<()> {
-    cmd_release::cmd_self_update(ctx, source, version, check, force, target)
 }
