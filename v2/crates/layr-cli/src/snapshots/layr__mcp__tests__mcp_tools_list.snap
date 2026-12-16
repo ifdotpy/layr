@@ -8,6 +8,9 @@ expression: "list[\"result\"]"
       "description": "Status, next steps and overlaps.",
       "inputSchema": {
         "properties": {
+          "all_overlaps": {
+            "type": "boolean"
+          },
           "cwd": {
             "type": "string"
           },

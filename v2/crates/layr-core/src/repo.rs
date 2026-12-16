@@ -825,6 +825,11 @@ impl Repo {
             .map(|(path, leaf)| (path, leaf.oid)).collect())
     }
 
+    pub fn committed_symlinks(&self, commit: &str) -> Result<HashSet<String>> {
+        Ok(self.read_commit_git_entries(commit)?.into_iter()
+            .filter(|(_, leaf)| leaf.is_symlink()).map(|(path, _)| path).collect())
+    }
+
     /// Encrypt and write a flat map of private layer files into `~/.layr/objects/blobs/`.
     pub fn write_private_tree_from_flat(
         &self,
@@ -2104,40 +2109,20 @@ impl Repo {
 
     /// Pre-flight check: fail if transitioning from `old_heads` to `new_heads` would overwrite
     /// an untracked file on disk.
-    fn check_untracked_collisions(
-        &self,
-        line: &LineRecord,
-        old_files: &BTreeMap<String, FlatFile>,
-        new_files: &BTreeMap<String, FlatFile>,
-    ) -> Result<()> {
+    fn check_untracked_collisions(&self, line: &LineRecord, old_files: &BTreeMap<String, FlatFile>, new_files: &BTreeMap<String, FlatFile>) -> Result<()> {
         let root = Path::new(&line.path);
         for (rel, nf) in new_files {
-            if old_files.contains_key(rel) {
-                continue;
-            }
+            if old_files.contains_key(rel) { continue; }
             let dst = root.join(rel);
-            let Ok(meta) = fs::symlink_metadata(&dst) else {
-                continue;
-            };
-            if self.is_managed_cache_symlink(&dst) {
-                continue;
-            }
+            let Ok(meta) = fs::symlink_metadata(&dst) else { continue; };
+            if self.is_managed_cache_symlink(&dst) { continue; }
             let matches = if meta.file_type().is_symlink() && nf.symlink {
-                fs::read_link(&dst)
-                    .map(|t| t.as_os_str().as_encoded_bytes() == nf.bytes.as_slice())
-                    .unwrap_or(false)
+                fs::read_link(&dst).is_ok_and(|t| t.as_os_str().as_encoded_bytes() == nf.bytes.as_slice())
             } else if meta.is_file() && !nf.symlink {
-                fs::read(&dst)
-                    .map(|b| b == nf.bytes)
-                    .unwrap_or(false)
-            } else {
-                false
-            };
+                fs::read(&dst).is_ok_and(|b| b == nf.bytes)
+            } else { false };
             if !matches {
-                bail!(
-                    "untracked file '{rel}' in line '{}' would be overwritten; commit, move, or remove it first",
-                    line.name
-                );
+                bail!("untracked file '{rel}' in line '{}' would be overwritten; commit, move, or remove it first", line.name);
             }
         }
         Ok(())
@@ -2145,35 +2130,20 @@ impl Repo {
 
     /// Refuse writing through any symlinked ancestor directory or non-directory ancestor
     /// obstruction inside `root` (unless that ancestor is scheduled for deletion in `deleted_paths`).
-    pub fn ensure_ancestors_traversable(
-        root: &Path,
-        rel: &str,
-        deleted_paths: &BTreeSet<&str>,
-    ) -> Result<()> {
-        let mut cur = root.to_path_buf();
-        let mut rel_anc = String::new();
+    pub fn ensure_ancestors_traversable(root: &Path, rel: &str, deleted_paths: &BTreeSet<&str>) -> Result<()> {
         let parts: Vec<&str> = rel.split('/').collect();
-        if parts.len() <= 1 {
-            return Ok(());
-        }
+        if parts.len() <= 1 { return Ok(()); }
+        let (mut cur, mut rel_anc) = (root.to_path_buf(), String::new());
         for comp in &parts[..parts.len() - 1] {
-            if !rel_anc.is_empty() {
-                rel_anc.push('/');
-            }
+            if !rel_anc.is_empty() { rel_anc.push('/'); }
             rel_anc.push_str(comp);
             cur.push(comp);
             if let Ok(meta) = fs::symlink_metadata(&cur) {
                 if meta.file_type().is_symlink() {
-                    bail!(
-                        "refusing to write '{rel}' through symlinked directory '{}'",
-                        cur.display()
-                    );
+                    bail!("refusing to write '{rel}' through symlinked directory '{}'", cur.display());
                 }
                 if !meta.is_dir() && !deleted_paths.contains(rel_anc.as_str()) {
-                    bail!(
-                        "refusing to write '{rel}': ancestor '{}' is a non-directory file",
-                        rel_anc
-                    );
+                    bail!("refusing to write '{rel}': ancestor '{rel_anc}' is a non-directory file");
                 }
             }
         }
@@ -2758,6 +2728,10 @@ impl Repo {
     }
 
     pub fn status_with_live(&self, line_name: &str, live: impl Fn(&str) -> Option<HashSet<String>>) -> Result<StatusReport> {
+        self.status_with_options(line_name, true, live)
+    }
+
+    pub fn status_with_options(&self, line_name: &str, all_overlaps: bool, live: impl Fn(&str) -> Option<HashSet<String>>) -> Result<StatusReport> {
         self.repair_pending_workspace(line_name)?;
         let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         let (changes_by_layer, all_dirty) = self.status_fast_native(&line)?;
@@ -2772,11 +2746,11 @@ impl Repo {
         }
         let mut status = StatusReport {
             line: line.name, layer_heads: line.layer_heads, changes_by_layer,
-            overlaps: BTreeMap::new(), unlanded_overlaps: BTreeMap::new(), uncovered_lines: Vec::new(),
+            overlaps: BTreeMap::new(), unlanded_overlaps: BTreeMap::new(), stale_overlap_lines: Vec::new(), uncovered_lines: Vec::new(),
             unlanded_paths: Vec::new(), base_ahead: 0, ahead_commits: Vec::new(), head_has_conflicts: false,
             base_behind: 0, latest_checkpoint: None, checks_at_head: Vec::new(), next: Vec::new(),
         };
-        self.fill_line_status(&mut status, live)?;
+        self.fill_line_status(&mut status, all_overlaps, live)?;
         Ok(status)
     }
 
@@ -3032,7 +3006,7 @@ impl Repo {
     }
 
     pub fn commit_unlocked(&self, line_name: &str, opts: CommitOptions) -> Result<Vec<CommitRecord>> {
-        if opts.message.trim().is_empty() {
+        if opts.message.trim().is_empty() && (!opts.amend || !opts.message.is_empty()) {
             bail!("commit message cannot be empty (pass -m <message>)");
         }
         self.repair_pending_workspace_unlocked(line_name)?;
@@ -3145,16 +3119,27 @@ impl Repo {
                 } else {
                     false
                 };
-                let (parents, cid) = if opts.amend && let Some(ref hc) = head_c {
-                    (hc.parents.iter().filter_map(|p| GitOid::from_hex(p).ok()).collect(), Some(hc.change_id.clone()))
+                let (parents, cid, commit_msg) = if opts.amend {
+                    let hc = head_c.as_ref().ok_or_else(|| anyhow!("cannot amend: line '{line_name}' has no commit on layer '{layer_name}'"))?;
+                    let msg = if opts.message.is_empty() { hc.message.as_str() } else { opts.message.as_str() };
+                    (hc.parents.iter().filter_map(|p| GitOid::from_hex(p).ok()).collect(), Some(hc.change_id.clone()), msg)
                 } else {
-                    (head_oid.iter().filter_map(|h| GitOid::from_hex(h).ok()).collect(), (layer_name == crate::layer::MAIN_LAYER).then(|| line.change_id.clone()))
+                    (head_oid.iter().filter_map(|h| GitOid::from_hex(h).ok()).collect(), (layer_name == crate::layer::MAIN_LAYER).then(|| line.change_id.clone()), opts.message.as_str())
                 };
                 let on_base = (layer_name != crate::layer::MAIN_LAYER)
-                    .then(|| line.layer_heads.get(crate::layer::MAIN_LAYER).and_then(|s| GitOid::from_hex(s).ok()))
+                    .then(|| {
+                        if opts.amend && opts.message.is_empty()
+                            && head_c.as_ref().is_some_and(|hc| hc.message.contains("Layr-Base:"))
+                        {
+                            head_c.as_ref().and_then(|hc| hc.on_base)
+                        } else {
+                            None
+                        }
+                        .or_else(|| line.layer_heads.get(crate::layer::MAIN_LAYER).and_then(|s| GitOid::from_hex(s).ok()))
+                    })
                     .flatten();
                 let rec = self.create_git_layer_commit_from_entries(
-                    layer_name, &entries, parents, on_base, &opts.message,
+                    layer_name, &entries, parents, on_base, commit_msg,
                     &author_name, &author_email, cid, None,
                     !remaining_conflicts.is_empty() || remaining_tree_conflict,
                 )?;
@@ -3190,21 +3175,17 @@ impl Repo {
                 merged
             };
 
-            let resolve_parents = |layer: &str| -> Result<(Vec<String>, Option<String>)> {
-                if opts.amend {
-                    if let Some(head_oid) = line.layer_heads.get(layer) {
-                        let hc = self.get_commit(head_oid)?.ok_or_else(|| anyhow!("missing head commit for '{layer}'"))?;
-                        return Ok((hc.parents, Some(hc.change_id)));
-                    }
-                } else if let Some(head_oid) = line.layer_heads.get(layer) {
-                    return Ok((vec![head_oid.clone()], (layer == "main").then(|| line.change_id.clone())));
-                }
-                Ok((Vec::new(), (layer == "main").then(|| line.change_id.clone())))
+            let (parent_hex, commit_msg, priv_cid) = if opts.amend {
+                let head_oid = line.layer_heads.get(layer_name).ok_or_else(|| anyhow!("cannot amend: line '{line_name}' has no commit on layer '{layer_name}'"))?;
+                let hc = self.get_commit(head_oid)?.ok_or_else(|| anyhow!("missing head commit for '{layer_name}'"))?;
+                let msg = if opts.message.is_empty() { hc.message } else { opts.message.clone() };
+                (hc.parents, msg, Some(hc.change_id))
+            } else {
+                (line.layer_heads.get(layer_name).cloned().into_iter().collect(), opts.message.clone(), None)
             };
-            let (parent_hex, _) = resolve_parents(layer_name)?;
             let on_base = line.layer_heads.get(crate::layer::MAIN_LAYER).and_then(|s| GitOid::from_hex(s).ok());
             let ps: Vec<ObjectId> = parent_hex.iter().filter_map(|p| ObjectId::from_hex(p).ok()).collect();
-            let rec = self.create_private_commit(layer_name, &target_files, ps, on_base, &opts.message, &format!("{author_name} <{author_email}>"), None)?;
+            let rec = self.create_private_commit(layer_name, &target_files, ps, on_base, &commit_msg, &format!("{author_name} <{author_email}>"), priv_cid)?;
             line.layer_heads.insert(layer_name.clone(), rec.oid.clone());
             created.push(rec);
         }
@@ -3213,7 +3194,8 @@ impl Repo {
         // so sibling lines' overlap radar stays accurate immediately after `snap`.
         line.change_id = new_change_id();
         let now = now_unix();
-        self.write_op("commit", &format!("commit on {line_name}: {}", opts.message), |tx| {
+        let summary_msg = created.first().map_or(opts.message.as_str(), |c| c.message.lines().next().unwrap_or(""));
+        self.write_op("commit", &format!("commit on {line_name}: {summary_msg}"), |tx| {
             let changed = tx.execute(
                 "UPDATE lines SET layer_heads_json = ?1, change_id = ?2, dirty_paths_json = '[]'
                  WHERE name = ?3 AND layer_heads_json = ?4",
@@ -4967,7 +4949,19 @@ impl Repo {
         };
         if head.trim() == MAIN_REF && line.name != "main" && line.mount_kind == "fuse"
             && refs.iter().any(|r| r.name == MAIN_REF && Some(&r.target_oid) != line.layer_heads.get("main")) {
-            eprintln!("warning: main is checked out in live line '{line_name}', preserving HEAD");
+            let age = crate::model::format_age(now_unix() - line.created_at);
+            let sq = |s: &str| if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b':' | b'@')) {
+                s.to_owned()
+            } else {
+                format!("'{}'", s.replace('\'', "'\\''"))
+            };
+            let qname = sq(line_name);
+            let hint = if self.vfs_offline(&line) {
+                format!("run `layr close {qname}` or remount and detach HEAD")
+            } else {
+                format!("run `layr close {qname}` or `git -C {} checkout --detach`", sq(&line.path))
+            };
+            eprintln!("warning: main is checked out in live line '{line_name}' ({age} old), preserving HEAD — {hint}");
         }
         refs.retain(|r| owned(&r.name));
         let prune: Vec<_> = removed.iter().filter(|(name, _)| owned(name) && (names.is_empty() || refs.is_empty())).cloned().collect();

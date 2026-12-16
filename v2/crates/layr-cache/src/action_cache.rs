@@ -1116,7 +1116,7 @@ fn parse_makefile_deps(text: &str) -> Vec<String> {
         return Vec::new();
     };
     let mut deps = Vec::new();
-    tokenize_makefile_prereqs(&first_rule[ci + 1..], |tok| deps.push(tok));
+    tokenize_makefile_prereqs(&first_rule[ci + 1..], true, |tok| deps.push(tok));
     deps
 }
 

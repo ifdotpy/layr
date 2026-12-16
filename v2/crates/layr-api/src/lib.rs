@@ -79,6 +79,9 @@ pub struct StatusReport {
     /// Subset of overlaps with only committed changes, without confirmed working edits.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unlanded_overlaps: BTreeMap<String, Vec<String>>,
+    /// Sibling lines inactive >7d that also touch dirty paths (folded unless `--all-overlaps`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_overlap_lines: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncovered_lines: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -395,6 +398,7 @@ mod tests {
             changes_by_layer: BTreeMap::new(),
             overlaps: BTreeMap::new(),
             unlanded_overlaps: BTreeMap::new(),
+            stale_overlap_lines: Vec::new(),
             uncovered_lines: Vec::new(),
             head_has_conflicts: false,
             unlanded_paths: Vec::new(),

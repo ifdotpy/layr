@@ -245,30 +245,73 @@ pub(crate) struct WorkspaceProbe {
     device: std::cell::OnceCell<Option<i64>>,
     filter: std::cell::OnceCell<WorkspaceFilter>,
     gitlinks: Option<BTreeMap<String, GitOid>>,
+    pub(crate) latest_dirty_mtime: i64,
+    pub(crate) uncertain_dirty: bool,
 }
 
 impl WorkspaceProbe {
+    pub(crate) fn note_meta(&mut self, root: &Path, meta: &fs::Metadata) {
+        if let Ok(d) = meta.modified().and_then(|t| t.duration_since(UNIX_EPOCH).map_err(std::io::Error::other)) {
+            self.latest_dirty_mtime = self.latest_dirty_mtime.max(d.as_secs() as i64);
+        }
+        #[cfg(unix)]
+        if self.device.get_or_init(|| trusted_device(root)).is_some() {
+            self.latest_dirty_mtime = self.latest_dirty_mtime.max(meta.ctime());
+        } else {
+            self.uncertain_dirty = true;
+        }
+    }
+
+    pub(crate) fn note_closest_ancestor(&mut self, root: &Path, path: &Path) {
+        let mut cur = path.parent();
+        while let Some(dir) = cur {
+            if !dir.starts_with(root) { break; }
+            if let Ok(meta) = dir.symlink_metadata() {
+                self.note_meta(root, &meta);
+                return;
+            }
+            cur = dir.parent();
+        }
+        self.uncertain_dirty = true;
+    }
+
     pub fn dirty(&mut self, repo: &Repo, conn: &rusqlite::Connection, line: &LineRecord,
                  layer: &str, rel: &str, leaf: Option<&GitTreeLeaf>) -> Result<bool> {
         let root = Path::new(&line.path);
-        if Repo::ensure_no_symlink_ancestors(root, rel).is_err() { return Ok(leaf.is_some()); }
         let path = root.join(rel);
+        if Repo::ensure_no_symlink_ancestors(root, rel).is_err() {
+            if leaf.is_some() {
+                self.note_closest_ancestor(root, &path);
+                self.uncertain_dirty = true;
+            }
+            return Ok(leaf.is_some());
+        }
         let meta = match path.symlink_metadata() {
             Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(leaf.is_some()),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                if leaf.is_some() { self.note_closest_ancestor(root, &path); }
+                return Ok(leaf.is_some());
+            }
             Err(e) => return Err(e.into()),
         };
         if meta.is_dir() {
-            if layer != "main" || leaf.is_some_and(|l| !l.is_gitlink()) { return Ok(leaf.is_some()); }
+            if layer != "main" || leaf.is_some_and(|l| !l.is_gitlink()) {
+                if leaf.is_some() { self.note_meta(root, &meta); }
+                return Ok(leaf.is_some());
+            }
             if self.gitlinks.is_none() {
                 self.gitlinks = Some(repo.read_synced_staged_gitlinks(root, line.layer_heads.get(layer).map(String::as_str))?.unwrap_or_default());
             }
-            return Ok(self.gitlinks.as_ref().and_then(|m| m.get(rel)).is_some_and(|id| Some(id) != leaf.map(|l| &l.oid)));
+            let dirty = self.gitlinks.as_ref().and_then(|m| m.get(rel)).is_some_and(|id| Some(id) != leaf.map(|l| &l.oid));
+            if dirty { self.note_meta(root, &meta); }
+            return Ok(dirty);
         }
         let Some(leaf) = leaf else {
             let filter = self.filter.get_or_init(|| WorkspaceFilter::load(repo, root, HashSet::new(), HashSet::new()));
-            return Ok((meta.is_file() || meta.is_symlink()) && !Path::new(rel).ancestors().any(|p| filter.cache_paths.contains(p.to_string_lossy().as_ref()))
-                && (layer != "main" || !filter.ignored(&path, false)));
+            let dirty = (meta.is_file() || meta.is_symlink()) && !Path::new(rel).ancestors().any(|p| filter.cache_paths.contains(p.to_string_lossy().as_ref()))
+                && (layer != "main" || !filter.ignored(&path, false));
+            if dirty { self.note_meta(root, &meta); }
+            return Ok(dirty);
         };
         if meta.is_file() {
             use rusqlite::OptionalExtension;
@@ -280,10 +323,14 @@ impl WorkspaceProbe {
                 )?.query_row(params![line.name, rel], StatEntry::from_row).optional()?
                 && entry.matches(&stat)
             {
-                return Ok(entry.git_oid != leaf.oid.to_hex() || GitTreeLeaf::from_git_mode(stat.mode as u32, leaf.oid) != *leaf);
+                let dirty = entry.git_oid != leaf.oid.to_hex() || GitTreeLeaf::from_git_mode(stat.mode as u32, leaf.oid) != *leaf;
+                if dirty { self.note_meta(root, &meta); }
+                return Ok(dirty);
             }
         }
-        Ok(!Repo::disk_matches_tree_leaf(&path, leaf))
+        let dirty = !Repo::disk_matches_tree_leaf(&path, leaf);
+        if dirty { self.note_meta(root, &meta); }
+        Ok(dirty)
     }
 }
 
@@ -291,27 +338,13 @@ impl Repo {
     /// Read a canonical Git tree recursively into lightweight `(mode, oid, symlink)` entries
     /// WITHOUT decompressing any blob objects.
     pub(crate) fn read_git_tree_entries(&self, tree_oid: &GitOid) -> Result<BTreeMap<String, GitTreeLeaf>> {
-        fn walk(
-            pool: &ObjectPool,
-            oid: &GitOid,
-            prefix: &str,
-            out: &mut BTreeMap<String, GitTreeLeaf>,
-        ) -> Result<()> {
+        fn walk(pool: &ObjectPool, oid: &GitOid, prefix: &str, out: &mut BTreeMap<String, GitTreeLeaf>) -> Result<()> {
             let (kind, raw) = pool.get_git_object(oid)?;
-            if kind != GitObjKind::Tree {
-                bail!("expected git tree at {oid}, got {kind:?}");
-            }
+            if kind != GitObjKind::Tree { bail!("expected git tree at {oid}, got {kind:?}"); }
             for e in decode_git_tree(&raw)? {
-                let path = if prefix.is_empty() {
-                    e.name.clone()
-                } else {
-                    format!("{prefix}/{}", e.name)
-                };
-                if e.is_dir() {
-                    walk(pool, &e.oid, &path, out)?;
-                } else {
-                    out.insert(path, GitTreeLeaf::from_git_mode(e.mode, e.oid));
-                }
+                let is_dir = e.is_dir();
+                let path = if prefix.is_empty() { e.name } else { format!("{prefix}/{}", e.name) };
+                if is_dir { walk(pool, &e.oid, &path, out)?; } else { out.insert(path, GitTreeLeaf::from_git_mode(e.mode, e.oid)); }
             }
             Ok(())
         }
@@ -321,33 +354,21 @@ impl Repo {
     }
 
     pub(crate) fn read_commit_git_entries(&self, commit_oid: &str) -> Result<BTreeMap<String, GitTreeLeaf>> {
-        let c = self
-            .get_commit(commit_oid)?
-            .ok_or_else(|| anyhow!("commit '{commit_oid}' not found"))?;
-        let tid = GitOid::from_hex(&c.tree_id)?;
-        self.read_git_tree_entries(&tid)
+        let c = self.get_commit(commit_oid)?.ok_or_else(|| anyhow!("commit '{commit_oid}' not found"))?;
+        self.read_git_tree_entries(&GitOid::from_hex(&c.tree_id)?)
     }
 
     /// Build a canonical Git tree hierarchy directly from `GitTreeLeaf` entries without touching
     /// unchanged blobs.
-    pub(crate) fn write_git_tree_from_entries<'a>(
-        &self,
-        entries: impl IntoIterator<Item = (&'a String, &'a GitTreeLeaf)>,
-    ) -> Result<GitOid> {
+    pub(crate) fn write_git_tree_from_entries<'a>(&self, entries: impl IntoIterator<Item = (&'a String, &'a GitTreeLeaf)>) -> Result<GitOid> {
         #[derive(Default)]
-        struct DirNode<'a> {
-            files: BTreeMap<&'a str, &'a GitTreeLeaf>,
-            dirs: BTreeMap<&'a str, DirNode<'a>>,
-        }
+        struct DirNode<'a> { files: BTreeMap<&'a str, &'a GitTreeLeaf>, dirs: BTreeMap<&'a str, DirNode<'a>> }
         fn flush(pool: &ObjectPool, node: &DirNode<'_>, prefix: &str) -> Result<GitOid> {
             let mut list = Vec::with_capacity(node.files.len() + node.dirs.len());
-            for (&name, leaf) in &node.files {
-                list.push(GitTreeEntry { mode: leaf.git_mode(), name: name.into(), oid: leaf.oid });
-            }
+            for (&name, leaf) in &node.files { list.push(GitTreeEntry { mode: leaf.git_mode(), name: name.into(), oid: leaf.oid }); }
             for (&name, sub) in &node.dirs {
                 if node.files.contains_key(name) { bail!("file/directory path conflict at '{prefix}{name}'"); }
-                let oid = flush(pool, sub, &format!("{prefix}{name}/"))?;
-                list.push(GitTreeEntry { mode: 0o040000, name: name.into(), oid });
+                list.push(GitTreeEntry { mode: 0o040000, name: name.into(), oid: flush(pool, sub, &format!("{prefix}{name}/"))? });
             }
             pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&list))
         }
@@ -356,26 +377,16 @@ impl Repo {
             let mut parts = path.split('/').filter(|s| !s.is_empty());
             let Some(name) = parts.next_back() else { continue; };
             let mut node = &mut root;
-            for dir in parts {
-                node = node.dirs.entry(dir).or_default();
-            }
+            for dir in parts { node = node.dirs.entry(dir).or_default(); }
             node.files.insert(name, leaf);
         }
         flush(&self.pool, &root, "")
     }
 
-    pub(crate) fn read_blob_bytes(&self, oid: &GitOid) -> Result<Vec<u8>> {
-        Ok(self.pool.get_git_object(oid)?.1)
-    }
+    pub(crate) fn read_blob_bytes(&self, oid: &GitOid) -> Result<Vec<u8>> { Ok(self.pool.get_git_object(oid)?.1) }
 
     pub(crate) fn leaf_to_flat_file(&self, leaf: &GitTreeLeaf) -> Result<FlatFile> {
-        let bytes = self.read_blob_bytes(&leaf.oid)?;
-        Ok(FlatFile {
-            mode: leaf.mode & 0o777,
-            bytes,
-            symlink: leaf.is_symlink(),
-            mtime: 0,
-        })
+        Ok(FlatFile { mode: leaf.mode & 0o777, bytes: self.read_blob_bytes(&leaf.oid)?, symlink: leaf.is_symlink(), mtime: 0 })
     }
 
     /// Lazy 3-way merge on Git tree OIDs: decompresses blobs ONLY for paths modified on both sides.

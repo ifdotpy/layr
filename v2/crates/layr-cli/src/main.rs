@@ -114,7 +114,10 @@ enum Cmd {
     Snap(cmd_surface::SnapOptions),
     /// Workspace status & overlaps (pass `<paths...>` for sibling radar + path notes)
     Status {
-        /// Optional repo paths to check sibling overlaps and recorded notes
+        /// Include stale (>7d) overlaps
+        #[arg(long)]
+        all_overlaps: bool,
+        /// Repo paths for sibling radar & notes
         paths: Vec<String>,
     },
     /// Unified diff (auto-summarizes large diffs; pass `--full` or paths)
@@ -1380,7 +1383,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             cmd_vcs::cmd_line_delete(&ctx, name, force, reason.as_deref(), expect_tip.as_deref())?;
         }
         Cmd::Snap(opts) => cmd_surface::cmd_snap(&ctx, opts)?,
-        Cmd::Status { paths } => cmd_vcs::cmd_status(&ctx, paths)?,
+        Cmd::Status { all_overlaps, paths } => cmd_vcs::cmd_status(&ctx, paths, all_overlaps)?,
         Cmd::Diff(opts) => {
             let body = opts.render(&ctx, false)?;
             print!("{body}");

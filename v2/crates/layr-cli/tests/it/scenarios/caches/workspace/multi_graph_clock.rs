@@ -918,6 +918,7 @@ fn folders_of_an_ancestor_cache_do_not_dirty_an_exact_graph() -> anyhow::Result<
     Ok(())
 }
 
+/// Unrelated workspace symlinks keep all 5 Cargo caches warm while referenced symlinks invalidate only their unit.
 #[test]
 #[cfg(unix)]
 fn five_cargo_caches_stay_warm_after_unrelated_workspace_symlink_is_committed() -> anyhow::Result<()> {
@@ -940,6 +941,7 @@ fn five_cargo_caches_stay_warm_after_unrelated_workspace_symlink_is_committed() 
     fs::write(main.join("src.rs"), "pub fn main() {}\n")?;
     run(&main, &["snap", "-m", "base"]);
 
+    let (h1, h2) = ("0123456789abcdef", "fedcba9876543210");
     let names = [
         ("cargo", "target"),
         ("cargo_runtime", "runtime/target"),
@@ -948,17 +950,27 @@ fn five_cargo_caches_stay_warm_after_unrelated_workspace_symlink_is_committed() 
         ("cargo_keytar_fixture", "tools/tests/fixtures/keytar-runtime-owner/target"),
     ];
     for (cname, rel) in names {
-        let dir = main.join(rel).join("debug");
-        fs::create_dir_all(&dir)?;
-        fs::write(dir.join("artifact.rlib"), b"compiled")?;
+        let dbg = main.join(rel).join("debug");
+        for (k, h, dep) in [("app", h1, "src.rs"), ("reader", h2, "ext-data.txt")] {
+            fs::create_dir_all(dbg.join("deps"))?;
+            fs::create_dir_all(dbg.join(format!(".fingerprint/{k}-{h}")))?;
+            fs::write(dbg.join(format!("deps/{k}-{h}.d")), format!("deps/{k}-{h}.rlib: {dep}\n"))?;
+            fs::write(dbg.join(format!(".fingerprint/{k}-{h}/lib-{k}.json")), r#"{"local":[]}"#)?;
+        }
         run(&main, &["cache", "save", cname]);
     }
 
-    // Commit the exact relative symlink pattern that previously caused all 5 Cargo caches to fall back cold.
+    // Commit unrelated relative, directory, chained, dangling, and external symlinks.
+    let outside = home.join("ext-unrelated.js");
+    fs::write(&outside, "export const ext = 1;\n")?;
     let link_path = main.join("ports/etcher/port/ui/attar-host/native-sink.js");
     fs::create_dir_all(link_path.parent().unwrap())?;
     std::os::unix::fs::symlink("../../../../../runtime/ui/attar-host/native-sink.js", &link_path)?;
-    run(&main, &["snap", "-m", "add etcher symlink"]);
+    std::os::unix::fs::symlink("../../runtime/ui", main.join("ports/etcher/ui-dir"))?;
+    std::os::unix::fs::symlink("port/ui/attar-host/native-sink.js", main.join("ports/etcher/chained.js"))?;
+    std::os::unix::fs::symlink("missing/dangling.js", main.join("ports/etcher/dangling.js"))?;
+    std::os::unix::fs::symlink(&outside, main.join("ports/etcher/external.js"))?;
+    run(&main, &["snap", "-m", "add unrelated etcher symlinks"]);
 
     let report = run(&main, &["--json", "fork", "feature", "--mount", "all"]);
     assert!(!report.contains("mtime_unavailable"), "{report}");
@@ -966,11 +978,22 @@ fn five_cargo_caches_stay_warm_after_unrelated_workspace_symlink_is_committed() 
     let caches = v["caches"].as_object().expect("caches object in fork --json");
     assert_eq!(caches.len(), 5, "{report}");
     for (cname, c) in caches {
-        assert!(
-            c.as_str().is_some_and(|s| s.starts_with("ancestor ")),
-            "expected ancestor warm hit for {cname}: {c}"
-        );
+        assert!(c.as_str().is_some_and(|s| s.starts_with("ancestor ")), "expected warm hit for {cname}: {c}");
     }
+
+    // Now commit an external symlink referenced ONLY by `reader`'s `.d` file: `cargo` stays warm,
+    // invalidating `reader` surgically while keeping `app` intact.
+    let ext_data = home.join("ext-data-target.txt");
+    fs::write(&ext_data, "data\n")?;
+    std::os::unix::fs::symlink(&ext_data, main.join("ext-data.txt"))?;
+    run(&main, &["snap", "-m", "add referenced external symlink"]);
+    let rep2 = run(&main, &["--json", "fork", "surgical", "--mount", "cargo"]);
+    assert!(!rep2.contains("mtime_unavailable"), "{rep2}");
+    let v2: serde_json::Value = serde_json::from_str(&rep2)?;
+    assert!(v2["caches"]["cargo"].as_str().is_some_and(|s| s.starts_with("ancestor ")), "{rep2}");
+    let target = repo.project_dir.join("lines/surgical/target/debug/.fingerprint");
+    assert!(!target.join(format!("reader-{h2}")).exists(), "referenced unit must be invalidated");
+    assert!(target.join(format!("app-{h1}/lib-app.json")).is_file(), "unrelated unit must stay warm");
 
     fs::remove_dir_all(&home)?;
     Ok(())

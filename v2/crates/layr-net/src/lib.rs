@@ -1267,7 +1267,7 @@ mod tests {
         .unwrap();
         fs::write(
             target_fixture.join("debug/deps/app.d"),
-            format!("{old_root}/target/debug/deps/app: {old_root}/src/unchanged.rs\n"),
+            format!("{old_root}/target/debug/deps/app: {old_root}/src/unchanged.rs {old_root}/src/changed.rs\n"),
         )
         .unwrap();
         fs::write(

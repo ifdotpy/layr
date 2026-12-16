@@ -30,8 +30,11 @@ Side-by-side implementation of the Layr v2 architecture (`docs/adr/0001`–`0008
 - `status` checks the edited paths in sibling workspaces. It labels unsaved edits
   `also dirty in` and committed changes still pending against main `unlanded in`.
   JSON includes the latter in both `overlaps` and `unlanded_overlaps`, and lists
-  workspaces without live coverage in `uncovered_lines`. The `last_dirty` count in
-  `line list` is the last observation and can be stale.
+  workspaces without live coverage in `uncovered_lines`. Sibling lines inactive
+  for more than 7 days (no commits or dirty edits in 7d) fold into a single
+  summary line (`stale_overlap_lines` in JSON); pass `--all-overlaps` (or MCP
+  `all_overlaps: true`) to expand them. The `last_dirty` count in `line list` is
+  the last observation and can be stale.
 - `fork --from-line` isolates managed build directories, including unsaved outputs.
   With `--mount all`, inspect `caches` in JSON for exact or ancestor hits, preserved
   builds, cold starts and missing declarations. A copied build must pass the
@@ -42,7 +45,10 @@ Side-by-side implementation of the Layr v2 architecture (`docs/adr/0001`–`0008
   The snapshot includes recent outputs in managed caches, selected by file
   modification time at command start. GC keeps snapshots while their local
   manifests exist. Checks can keep their own logs longer.
-- `snap --amend` (also spelled `commit --amend`) refuses with exit code 2 when
+- `snap --amend` (also spelled `commit --amend`) reuses the layer HEAD's full
+  commit message and trailers (such as `Co-Authored-By:`) whenever `-m` is
+  omitted, including with positional path filters (`layr snap --amend <path>`).
+  Passing `-m` replaces the message. It refuses with exit code 2 when
   the head commit is already held elsewhere: by a branch ref other than the
   line's own (for example `refs/heads/main` after `land`), by a `refs/remotes/*`
   or `refs/tags/*` ref, or by the head of another line. The message names the
@@ -162,8 +168,14 @@ for a marked, incompatible directory and leaves it untouched. Start a clean
 build in a new directory before saving again.
 
 An older build needs changed inputs to have newer timestamps than its outputs.
-If a write policy, changed symlink or future-dated graph output prevents
-that, `fork` skips the affected cache and reports `mtime_unavailable`.
+Direct relative symlinks to tracked regular files bump their target's timestamp;
+unbumpable symlinks (directory, chained, dangling, external, or untracked) are
+verified against each adapter's dependency graph (`CargoAdapter` checks `.d`,
+`RerunIfChanged`, and `.fingerprint/*/dep-*` and surgically invalidates only
+referenced units while leaving unrelated symlinks and sibling crates warm;
+`NinjaAdapter` checks `.ninja` / `.ninja_deps`). Only when an unbumpable
+symlink affects the graph (or a write policy / future-dated output blocks
+verification) does `fork` skip the affected cache and report `mtime_unavailable`.
 Rebuild it on the new line.
 A manual `cache warm` fails and leaves that directory in place. The write
 policy stays in force.

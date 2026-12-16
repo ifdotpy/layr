@@ -960,23 +960,12 @@ impl Repo {
 
     /// Pre-edit overlap awareness: find sibling lines (dirty or committed-but-unlanded)
     /// and open/queued changes currently touching `rel_path`.
-    pub fn who_else(
-        &self,
-        active_line: &str,
-        rel_path: &str,
-        live_covered: Option<&HashMap<String, bool>>,
-    ) -> Result<WhoElseReport> {
+    pub fn who_else(&self, active_line: &str, rel_path: &str, live_covered: Option<&HashMap<String, bool>>) -> Result<WhoElseReport> {
         let norm = normalize_repo_path(rel_path)?;
         let layer = self.resolve_layer_for_path(&norm, None)?;
         let lines = self.list_lines()?;
-        let active_head = lines
-            .iter()
-            .find(|l| l.name == active_line)
-            .and_then(|l| l.layer_heads.get("main"))
-            .cloned();
-        let mut by_line: BTreeMap<String, WhoElseSource> = BTreeMap::new();
-        let mut uncovered_lines: Vec<String> = Vec::new();
-        let mut covered_heads: HashSet<String> = HashSet::new();
+        let active_head = lines.iter().find(|l| l.name == active_line).and_then(|l| l.layer_heads.get("main")).cloned();
+        let (mut by_line, mut uncovered_lines, mut covered_heads) = (BTreeMap::new(), Vec::new(), HashSet::new());
 
         let mut query = LineQuery::new(self, "refs/heads/main")?;
         for line in lines.iter().filter(|l| l.name != active_line) {
@@ -986,7 +975,6 @@ impl Repo {
                 if let Some(head) = line.layer_heads.get("main") { covered_heads.insert(head.clone()); }
             }
         }
-
         // Also check open/queued changes touching `norm` (main layer) so already-closed or remote
         // queued work is still visible before editing.
         if layer == "main" {
@@ -994,27 +982,15 @@ impl Repo {
                 "SELECT id, head_oid FROM changes WHERE status IN ('open', 'queued')
                  AND EXISTS (SELECT 1 FROM json_each(paths_json) WHERE value = ?1)",
             )?;
-            let hits = stmt.query_map([&norm], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            for hit in hits {
+            for hit in stmt.query_map([&norm], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
                 let (id, head) = hit?;
                 if active_head.as_ref() != Some(&head) && !covered_heads.contains(&head) {
                     by_line.insert(format!("change:{id}"), WhoElseSource::Queued);
                 }
             }
         }
-
-        let matches = by_line
-            .into_iter()
-            .map(|(line, source)| WhoElseEntry { line, source })
-            .collect();
-
-        Ok(WhoElseReport {
-            path: norm,
-            active_line: active_line.to_string(),
-            matches,
-            uncovered_lines,
-            notes: Vec::new(),
-        })
+        let matches = by_line.into_iter().map(|(line, source)| WhoElseEntry { line, source }).collect();
+        Ok(WhoElseReport { path: norm, active_line: active_line.to_string(), matches, uncovered_lines, notes: Vec::new() })
     }
 
     /// Compute line summaries only for consumers that need committed path lists.
@@ -1031,7 +1007,7 @@ impl Repo {
         Ok(lines)
     }
 
-    pub(crate) fn fill_line_status(&self, st: &mut layr_api::StatusReport, live: impl Fn(&str) -> Option<HashSet<String>>) -> Result<()> {
+    pub(crate) fn fill_line_status(&self, st: &mut layr_api::StatusReport, all_overlaps: bool, live: impl Fn(&str) -> Option<HashSet<String>>) -> Result<()> {
         let mut query = LineQuery::new(self, "refs/heads/main")?;
         if let Some(head) = st.layer_heads.get("main") {
             st.head_has_conflicts = query.conn.query_row("SELECT has_conflicts FROM commits WHERE oid = ?1",
@@ -1052,18 +1028,61 @@ impl Repo {
             }
         }
         if st.changes_by_layer.is_empty() { return Ok(()); }
+        let stale_before = crate::model::now_unix() - crate::model::STALE_OVERLAP_SECS;
         for line in self.list_lines()?.iter().filter(|l| l.name != st.line) {
             let dirty = if line.mount_kind == "fuse" { live(&line.name) } else { None };
+            let root = Path::new(&line.path);
             let mut probe = WorkspaceProbe::default();
+            let mut hits: Vec<(&str, WhoElseSource)> = Vec::new();
             for (layer, files) in &st.changes_by_layer {
                 for file in files {
-                    let path = &file.path;
-                    let live = dirty.as_ref().map(|paths| paths.contains(path));
-                    if let Some(source) = query.source(line, layer, path, live, &mut probe, &mut st.uncovered_lines) {
-                        st.overlaps.entry(path.clone()).or_default().push(line.name.clone());
-                        if source == WhoElseSource::Unlanded {
-                            st.unlanded_overlaps.entry(path.clone()).or_default().push(line.name.clone());
+                    let path = file.path.as_str();
+                    let live_hit = dirty.as_ref().map(|paths| paths.contains(path));
+                    if let Some(source) = query.source(line, layer, path, live_hit, &mut probe, &mut st.uncovered_lines) {
+                        // Live FUSE lines have in-memory dirty upper-layer edits (whose chmod/whiteout
+                        // activity cannot be bounded by mtime alone); keep active live dirty hits visible.
+                        if source == WhoElseSource::Live { probe.uncertain_dirty = true; }
+                        hits.push((path, source));
+                    }
+                }
+            }
+            if hits.is_empty() { continue; }
+            let mut activity = line.created_at.max(probe.latest_dirty_mtime);
+            if !all_overlaps && !probe.uncertain_dirty && activity < stale_before {
+                let mut ts_stmt = query.conn.prepare_cached("SELECT timestamp FROM commits WHERE oid = ?1")?;
+                for oid in line.layer_heads.values() {
+                    if let Some(ts) = ts_stmt.query_row([oid], |r| r.get::<_, i64>(0)).optional()? {
+                        activity = activity.max(ts);
+                    }
+                }
+            }
+            if !all_overlaps && !probe.uncertain_dirty && activity < stale_before {
+                // Check non-overlapping dirty files before declaring the whole sibling inactive >7d.
+                if let Some(live_paths) = &dirty {
+                    if !live_paths.is_empty() { probe.uncertain_dirty = true; }
+                } else if line.mount_kind == "native" && root.is_dir() {
+                    match self.status_fast_native(line) {
+                        Ok((_, extra_dirty)) => {
+                            for rel in extra_dirty {
+                                let full = root.join(&rel);
+                                match full.symlink_metadata() {
+                                    Ok(m) => probe.note_meta(root, &m),
+                                    Err(_) => probe.note_closest_ancestor(root, &full),
+                                }
+                            }
                         }
+                        Err(_) => probe.uncertain_dirty = true,
+                    }
+                }
+                activity = activity.max(probe.latest_dirty_mtime);
+            }
+            if !all_overlaps && !probe.uncertain_dirty && activity < stale_before {
+                st.stale_overlap_lines.push(line.name.clone());
+            } else {
+                for (path, source) in hits {
+                    st.overlaps.entry(path.to_owned()).or_default().push(line.name.clone());
+                    if source == WhoElseSource::Unlanded {
+                        st.unlanded_overlaps.entry(path.to_owned()).or_default().push(line.name.clone());
                     }
                 }
             }

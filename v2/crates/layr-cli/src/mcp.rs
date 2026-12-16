@@ -43,7 +43,7 @@ static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
     json!({
         "tools": [
             { "name": "layr_status", "description": "Status, next steps and overlaps.",
-              "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "cwd": { "type": "string" } } } },
+              "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "all_overlaps": { "type": "boolean" }, "cwd": { "type": "string" } } } },
             { "name": "layr_why", "description": "Line origins, reviews, checks and sibling edits.",
               "inputSchema": { "type": "object", "required": ["path"], "properties": {
                 "path": { "type": "string" }, "rev": { "type": "string" }, "start_line": { "type": "integer" },
@@ -151,7 +151,7 @@ fn de_args<T: for<'de> Deserialize<'de>>(args: &Value) -> Result<T> {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct StatusArgs { path: Option<String> }
+struct StatusArgs { path: Option<String>, all_overlaps: bool }
 
 #[derive(Deserialize)]
 struct WhyArgs {
@@ -280,7 +280,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                         return Ok(serde_json::to_string(&cmd_vcs::query_who_else(&req_ctx, &norm)?)?);
                     }
                 }
-                Ok(serde_json::to_string(&cmd_vcs::query_status(&req_ctx)?.1)?)
+                Ok(serde_json::to_string(&cmd_vcs::query_status_opts(&req_ctx, a.all_overlaps)?.1)?)
             }
             "layr_why" | "layr_blame" => {
                 let a: WhyArgs = de_args(args)?;
@@ -465,6 +465,9 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                     let entry = CacheManager::save_declared(&repo, root, Some(&line), head, &artifact, decl, &platform)?;
                     return Ok(serde_json::to_string(&entry)?);
                 }
+                if a.amend && a.message.as_deref().is_some_and(|m| m.trim().is_empty()) {
+                    anyhow::bail!("commit message cannot be empty");
+                }
                 let message = non_empty(a.message);
                 let layer = non_empty(a.layer);
                 let mut paths = Vec::new();
@@ -487,13 +490,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                 }
                 let msg = match message {
                     Some(m) => m,
-                    None if a.amend => {
-                        let lname = layer.as_deref().unwrap_or("main");
-                        let head = repo.resolve_single_rev(Some(&line), lname, "@")?
-                            .ok_or_else(|| anyhow!("cannot amend: line '{line}' has no commit on layer '{lname}'"))?;
-                        repo.get_commit(&head)?.map(|c| c.message)
-                            .ok_or_else(|| anyhow!("cannot amend: commit {head} not found"))?
-                    }
+                    None if a.amend => String::new(),
                     None => anyhow::bail!("missing `message` for snapshot"),
                 };
                 let commits = cmd_vcs::execute_commit_and_sync(

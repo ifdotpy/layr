@@ -392,16 +392,64 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
 
     // Fix positional arg ambiguity: when `-m <msg>` is passed alongside positional path(s)
     // (`layr snap -m "msg" src/a.rs`), clap puts the first path into `opts.message`.
+    // Similarly, `layr snap --amend <path>` (without `-m`) treats an existing/dirty workspace
+    // path as a path filter and preserves HEAD's existing commit message + trailers.
     let mut paths = opts.paths;
+    let mut pre_resolved = false;
+    let resolve_amend_path = |raw: &str| -> Result<Option<Option<String>>> {
+        if raw.is_empty() { bail!("commit message cannot be empty"); }
+        let repo = ctx.open_repo()?;
+        let line = ctx.active_line();
+        let line_rec = repo.get_line(&line)?.ok_or_else(|| anyhow!("line '{line}' not found"))?;
+        let line_root = PathBuf::from(&line_rec.path);
+        let slash = raw.replace('\\', "/");
+        let p = Path::new(&slash);
+        let explicit_path = p.is_absolute()
+            || p.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::CurDir));
+        if explicit_path {
+            return Ok(Some(cmd_vcs::resolve_cli_repo_path(ctx, &repo, &line, raw)?));
+        }
+        let st = repo.status(&line)?;
+        let dirty_match = |cand: &str| {
+            let prefix = format!("{cand}/");
+            st.changes_by_layer.values().flatten().any(|f| f.path == cand || f.path.starts_with(&prefix))
+        };
+        if let Some(norm) = cmd_vcs::resolve_cli_repo_path(ctx, &repo, &line, raw).ok().flatten()
+            && (dirty_match(&norm) || line_root.join(&norm).symlink_metadata().is_ok())
+        {
+            return Ok(Some(Some(norm)));
+        }
+        Ok(None)
+    };
     let effective_msg = match (message_flag, opts.message) {
         (Some(m), Some(first_path)) => {
             paths.insert(0, first_path);
             Some(m)
         }
         (Some(m), None) => Some(m),
+        (None, Some(first)) if opts.amend => {
+            if let Some(resolved_opt) = resolve_amend_path(&first)? {
+                let repo = ctx.open_repo()?;
+                let line = ctx.active_line();
+                let mut norm_paths = Vec::with_capacity(paths.len() + 1);
+                if let Some(norm) = resolved_opt { norm_paths.push(norm); }
+                for raw in paths {
+                    if raw.is_empty() { bail!("path cannot be empty"); }
+                    if let Some(p) = cmd_vcs::resolve_cli_repo_path(ctx, &repo, &line, &raw)? { norm_paths.push(p); }
+                }
+                paths = norm_paths;
+                pre_resolved = true;
+                None
+            } else {
+                Some(first)
+            }
+        }
         (None, Some(m)) => Some(m),
         (None, None) => None,
     };
+    if effective_msg.as_deref().is_some_and(|m| m.lines().next().is_none_or(|l| l.trim().is_empty())) {
+        bail!("commit message cannot be empty");
+    }
 
     // 2. Lightweight working-copy checkpoint (`--checkpoint`, or bare `layr snap` with no message)
     if opts.checkpoint
@@ -414,25 +462,15 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
     }
 
     // 3. Standard code snapshot (moves HEAD with layer routing + leak guard).
-    // `layr snap --amend` with no `-m` reuses HEAD's existing commit message.
+    // Empty message with `--amend` instructs `Repo::commit` to preserve HEAD's message & trailers.
     let message = match effective_msg {
         Some(m) => m,
-        None if opts.amend => {
-            let repo = ctx.open_repo()?;
-            let line = ctx.active_line();
-            let lname = opts.layer.as_deref().unwrap_or("main");
-            let head_oid = repo
-                .resolve_single_rev(Some(&line), lname, "@")?
-                .ok_or_else(|| anyhow!("cannot amend: line '{line}' has no commit on layer '{lname}'"))?;
-            repo.get_commit(&head_oid)?
-                .map(|c| c.message)
-                .ok_or_else(|| anyhow!("cannot amend: commit {head_oid} not found"))?
-        }
+        None if opts.amend => String::new(),
         None => bail!(
             "provide a snapshot message: `layr snap \"fix planner\"` (or omit flags for a checkpoint)"
         ),
     };
-    cmd_vcs::cmd_commit(ctx, message, opts.layer, opts.amend, opts.allow_mixed, paths)
+    cmd_vcs::cmd_commit(ctx, message, opts.layer, opts.amend, opts.allow_mixed, paths, pre_resolved)
 }
 
 #[derive(clap::Args, Debug, Default, serde::Serialize, serde::Deserialize)]

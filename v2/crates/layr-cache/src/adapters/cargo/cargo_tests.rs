@@ -226,3 +226,77 @@ fn real_build_script_dtrace_file_restores_warm() {
     let warm = build(target.parent().unwrap());
     assert!(warm < cold, "warm {warm}, cold {cold}");
 }
+
+#[cfg(unix)]
+#[test]
+fn verify_unbumpable_cargo_binary_dep_rerun_manifest_and_ninja_edges() {
+    use crate::adapters::{CargoAdapter, NinjaAdapter, CacheAdapter, RelocateContext};
+    let tmp = std::env::temp_dir().join(format!("layr-verify-unbump-{}", rand::random::<u64>()));
+    let (old_ws, new_ws, cache, ncache) = (tmp.join("old"), tmp.join("new"), tmp.join("target"), tmp.join("out"));
+    fs::create_dir_all(new_ws.join("crates/app/assets")).unwrap();
+    fs::create_dir_all(new_ws.join("crates/chain/data")).unwrap();
+    fs::create_dir_all(new_ws.join("ninc")).unwrap();
+    let ext = tmp.join("ext.txt");
+    fs::write(&ext, b"ext").unwrap();
+    std::os::unix::fs::symlink(&ext, new_ws.join("crates/chain/data/b.txt")).unwrap();
+    std::os::unix::fs::symlink("b.txt", new_ws.join("crates/chain/data/a.txt")).unwrap();
+    std::os::unix::fs::symlink(&ext, new_ws.join("ninc/c2.h")).unwrap();
+    std::os::unix::fs::symlink("c2.h", new_ws.join("ninc/chain.h")).unwrap();
+
+    // Build a Cargo binary dep-info v1 with checksum + kind=1 absolute old_ws path + kind=0 package path.
+    let mut bin = Vec::new();
+    let push_str = |v: &mut Vec<u8>, s: &str| { v.extend_from_slice(&(s.len() as u32).to_le_bytes()); v.extend_from_slice(s.as_bytes()); };
+    bin.extend_from_slice(&1u32.to_le_bytes()); bin.extend_from_slice(b"\xff\x01");
+    bin.extend_from_slice(&2u32.to_le_bytes());
+    bin.push(1); push_str(&mut bin, &format!("{}/crates/chain/src/../data/a.txt", old_ws.display()));
+    bin.push(1); bin.extend_from_slice(&42u64.to_le_bytes()); push_str(&mut bin, "deadbeef");
+    bin.push(0); push_str(&mut bin, "src/lib.rs"); bin.push(0);
+    bin.extend_from_slice(&0u32.to_le_bytes());
+
+    let (u_bin, u_rerun, u_clean) = (
+        cache.join(format!("debug/.fingerprint/chain-{H1}")),
+        cache.join(format!("debug/.fingerprint/app-{H2}")),
+        cache.join("debug/.fingerprint/clean-1111111111111111"),
+    );
+    for u in [&u_bin, &u_rerun, &u_clean] { fs::create_dir_all(u).unwrap(); }
+    fs::write(u_bin.join("dep-lib-chain"), &bin).unwrap();
+    fs::write(u_rerun.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["assets"]}}]}"#).unwrap();
+    fs::write(u_clean.join("lib-clean.json"), r#"{"local":[{"Precalculated":"0.6.2"}]}"#).unwrap();
+    let ctx = RelocateContext { old_root: Some(old_ws.clone()), new_root: new_ws.clone(), cache_dir: cache.clone(), cache_rel_path: "target".into(), baseline_mtime: 100 };
+
+    // 1. Relocate rewrites kind=1 absolute old_ws path in binary dep-* while preserving checksum & format.
+    CargoAdapter.relocate(&ctx).unwrap();
+    let relocated = fs::read(u_bin.join("dep-lib-chain")).unwrap();
+    assert!(relocated.windows(new_ws.to_string_lossy().len()).any(|w| w == new_ws.to_string_lossy().as_bytes()));
+    assert!(!relocated.windows(old_ws.to_string_lossy().len()).any(|w| w == old_ws.to_string_lossy().as_bytes()));
+
+    // 2. Unrelated symlink & sibling crate under shared `crates/` stay intact; `.cargo` fails closed;
+    // chained symlink, direct retarget (`bumped_links`), and subdir `RerunIfChanged` invalidate only their units.
+    fs::write(u_clean.join("dep-lib-clean"), {
+        let mut d = Vec::new();
+        d.extend_from_slice(&1u32.to_le_bytes()); d.extend_from_slice(b"\xff\x01");
+        d.extend_from_slice(&1u32.to_le_bytes()); d.push(2); push_str(&mut d, "crates/unrelated/src/lib.rs"); d.push(0);
+        d.extend_from_slice(&0u32.to_le_bytes()); d
+    }).unwrap();
+    assert!(CargoAdapter.verify_unbumpable(&ctx, &["ui/unrelated.js".into()], &[]).unwrap().is_empty());
+    assert!(CargoAdapter.verify_unbumpable(&ctx, &[".cargo".into()], &[]).is_err());
+    let w = CargoAdapter.verify_unbumpable(&ctx, &["crates/app/assets/link".into()], &["crates/chain/data/b.txt".into()]).unwrap();
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert!(!u_bin.exists() && !u_rerun.exists() && u_clean.exists());
+
+    // 3. Ninja: unrelated stays warm; mid-token `$` continuation, `|` without spaces, arbitrary `subninja` extension,
+    // exact root symlink target, chained symlink, retained `.d`, and `.siso_fs_state` fail closed.
+    fs::create_dir_all(ncache.join("obj")).unwrap();
+    std::os::unix::fs::symlink(&new_ws, new_ws.join("ws_root_alias")).unwrap();
+    fs::write(ncache.join("build.ninja"), "build note.txt: copy ../nd$\n    ata/n.txt|../ws_root_alias/hdr.h\nsubninja obj/edges.inc\n").unwrap();
+    fs::write(ncache.join("obj/edges.inc"), "build o.o: cc ../ninc/chain.h\n").unwrap();
+    fs::write(ncache.join("o.o.d"), "o.o: ../inc/h.h\n").unwrap();
+    let nctx = RelocateContext { old_root: None, new_root: new_ws.clone(), cache_dir: ncache.clone(), cache_rel_path: "out".into(), baseline_mtime: 100 };
+    assert!(NinjaAdapter.verify_unbumpable(&nctx, &["ui/unrelated.js".into()], &[]).unwrap().is_empty());
+    for hit in ["ndata/n.txt", "hdr.h", "ninc/c2.h", "inc/h.h"] {
+        assert!(NinjaAdapter.verify_unbumpable(&nctx, &[hit.into()], &[]).is_err(), "ninja missed {hit}");
+    }
+    fs::write(ncache.join(".siso_fs_state"), b"siso").unwrap();
+    assert!(NinjaAdapter.verify_unbumpable(&nctx, &["ui/unrelated.js".into()], &[]).is_err());
+    let _ = fs::remove_dir_all(&tmp);
+}

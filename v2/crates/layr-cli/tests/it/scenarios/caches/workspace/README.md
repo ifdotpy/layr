@@ -23,7 +23,7 @@
 | `multi_graph_clock` | `close_from_inside_cwd_recovers_offline_and_retires_cache_fast` | close from inside cwd recovers offline and retires cache fast |
 | `multi_graph_clock` | `each_restored_graph_sees_its_own_unchanged_sources` | Two caches restored from two commits in one fork. A source that changed since one |
 | `multi_graph_clock` | `empty_ancestor_cache_does_not_dirty_an_exact_graph` | #486 follow-up: an inherited cache entry with no output files must not keep changed |
-| `multi_graph_clock` | `five_cargo_caches_stay_warm_after_unrelated_workspace_symlink_is_committed` | five cargo caches stay warm after unrelated workspace symlink is committed |
+| `multi_graph_clock` | `five_cargo_caches_stay_warm_after_unrelated_workspace_symlink_is_committed` | Unrelated workspace symlinks keep all 5 Cargo caches warm while referenced symlinks invalidate only their unit. |
 | `multi_graph_clock` | `folders_of_an_ancestor_cache_do_not_dirty_an_exact_graph` | An ancestor graph with outputs in folders, and an exact graph. The restore creates the |
 | `multi_graph_clock` | `relative_build_graph_survives_restore_and_fork` | relative build graph survives restore and fork |
 | `multi_graph_clock` | `run_work_slot_warms_repeats_without_touching_source_cache` | Repeated `layr run --work` reuses its isolated per-line `run-work` cache slot (even across |

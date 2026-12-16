@@ -79,3 +79,71 @@ fn amend_refuses_to_rewrite_held_history() {
     assert!(help.lines().any(|l| l.trim_start().starts_with("snap") && l.contains("[alias: commit]")), "{help}");
     let _ = fs::remove_dir_all(&home);
 }
+
+/// `snap --amend` without `-m` preserves full multiline messages, trailers, and Change-IDs across paths, deleted dirs, and layers.
+#[test]
+fn amend_without_message_preserves_multiline_body_and_trailers() {
+    let home = tmp_dir("amend-trailers");
+    layr_ok(&home, None, &["new", "app"]);
+    let main = home.join("projects/app/lines/main");
+    fs::create_dir_all(main.join("sub")).unwrap();
+    fs::write(main.join("a.txt"), "base\n").unwrap();
+    fs::write(main.join("sub/c.txt"), "sub\n").unwrap();
+    fs::write(main.join("b.txt"), "keep\n").unwrap();
+    layr_ok(&home, Some(&main), &["snap", "-m", "base"]);
+    layr_ok(&home, Some(&main), &["layer", "create", "notes", "--visibility", "private", "--paths", "*.note"]);
+    layr_ok(&home, Some(&main), &["fork", "feat"]);
+    let feat = home.join("projects/app/lines/feat");
+
+    let full_msg = "feat: keep trailers\n\nBody paragraph.\n\nCo-Authored-By: Luna <luna@example.com>";
+    fs::write(feat.join("a.txt"), "v1\n").unwrap();
+    layr_ok(&home, Some(&feat), &["snap", "-m", full_msg]);
+    let layer_head = |layer: &str| {
+        let repo = layr_core::Repo::open(&home, "app").unwrap();
+        let oid = repo.get_line("feat").unwrap().unwrap().layer_heads[layer].clone();
+        repo.get_commit(&oid).unwrap().unwrap()
+    };
+    assert_eq!(layer_head("main").message, full_msg);
+
+    // 1. Bare amend, positional modified path, deleted subdir path (from subdir cwd), and deleted dir filter all preserve trailers.
+    fs::write(feat.join("a.txt"), "v2\n").unwrap();
+    layr_ok(&home, Some(&feat), &["snap", "--amend"]);
+    assert_eq!(layer_head("main").message, full_msg);
+    fs::write(feat.join("a.txt"), "v3\n").unwrap();
+    fs::write(feat.join("b.txt"), "dirty-other\n").unwrap();
+    layr_ok(&home, Some(&feat), &["snap", "--amend", "a.txt"]);
+    assert_eq!(layer_head("main").message, full_msg);
+    assert!(layr_ok(&home, Some(&feat), &["status"]).contains("b.txt"));
+    fs::remove_file(feat.join("sub/c.txt")).unwrap();
+    layr_ok(&home, Some(&feat.join("sub")), &["snap", "--amend", "c.txt"]);
+    assert_eq!(layer_head("main").message, full_msg);
+    fs::write(feat.join("sub/c.txt"), "readded\n").unwrap();
+    layr_ok(&home, Some(&feat), &["snap", "--amend", "sub"]);
+    fs::remove_dir_all(feat.join("sub")).unwrap();
+    layr_ok(&home, Some(&feat), &["snap", "--amend", "sub"]);
+    assert_eq!(layer_head("main").message, full_msg);
+    assert!(layr_ok(&home, Some(&feat), &["status"]).contains("b.txt"), "deleted dir filter must not sweep unrelated b.txt");
+
+    // 2. Clean existing dir (`docs`) is a path filter (keeps trailers & `b.txt` dirty); empty/whitespace `-m`, `../outside`, and unborn layer fail.
+    fs::create_dir_all(feat.join("docs")).unwrap();
+    layr_ok(&home, Some(&feat), &["snap", "--amend", "docs"]);
+    assert_eq!(layer_head("main").message, full_msg);
+    assert!(layr_ok(&home, Some(&feat), &["status"]).contains("b.txt"));
+    assert!(!run_layr(&home, Some(&feat), &["snap", "--amend", "-m", ""]).status.success());
+    assert!(!run_layr(&home, Some(&feat), &["snap", "--amend", "-m", "   "]).status.success());
+    assert!(!run_layr(&home, Some(&feat), &["snap", "--amend", "../outside"]).status.success());
+    assert!(!run_layr(&home, Some(&feat), &["snap", "--amend", "--layer", "notes"]).status.success());
+    layr_ok(&home, Some(&feat), &["snap", "--amend", "-m", "feat: replaced"]);
+    assert_eq!(layer_head("main").message, "feat: replaced");
+
+    // 3. Private layer amend preserves multiline message, trailers, and Change-ID.
+    fs::write(feat.join("secret.note"), "v1\n").unwrap();
+    layr_ok(&home, Some(&feat), &["snap", "--layer", "notes", "-m", full_msg]);
+    let before_priv = layer_head("notes");
+    fs::write(feat.join("secret.note"), "v2\n").unwrap();
+    layr_ok(&home, Some(&feat), &["snap", "--amend", "--layer", "notes"]);
+    let after_priv = layer_head("notes");
+    assert_eq!(after_priv.message, full_msg);
+    assert_eq!(after_priv.change_id, before_priv.change_id);
+    let _ = fs::remove_dir_all(&home);
+}

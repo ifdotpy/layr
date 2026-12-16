@@ -33,18 +33,11 @@ pub(crate) fn action_cache_prefix_totals(db: &ProjectDb, like_pattern: &str) -> 
 
 /// Find the first unescaped rule colon in a Makefile `.d` line (skipping Windows `C:\...` drive colons).
 pub(crate) fn find_makefile_rule_colon(line: &str) -> Option<usize> {
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
+    let (bytes, mut i) = (line.as_bytes(), 0usize);
     while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-            continue;
-        }
+        if bytes[i] == b'\\' { i += 2; continue; }
         if bytes[i] == b':' {
-            if i == 1 && bytes[0].is_ascii_alphabetic() && matches!(bytes.get(2), Some(b'/' | b'\\')) {
-                i += 1;
-                continue;
-            }
+            if i == 1 && bytes[0].is_ascii_alphabetic() && matches!(bytes.get(2), Some(b'/' | b'\\')) { i += 1; continue; }
             return Some(i);
         }
         i += 1;
@@ -52,28 +45,161 @@ pub(crate) fn find_makefile_rule_colon(line: &str) -> Option<usize> {
     None
 }
 
-/// Tokenize the prerequisite list after `:` in a Makefile `.d` rule, unescaping `\ `, `\#`, `\\`, `\:`.
-pub(crate) fn tokenize_makefile_prereqs(rest: &str, mut on_tok: impl FnMut(String)) {
-    let mut cur = String::new();
-    let mut chars = rest.chars().peekable();
-    while let Some(ch) = chars.next() {
+fn is_ninja_sep_char(c: char) -> bool {
+    c.is_ascii_control() || c == ' ' || matches!(c, '#' | '$' | '*' | ';' | '<' | '>' | '^' | '`' | '|')
+}
+
+fn is_ninja_sep_at(rem: &str) -> bool {
+    rem.is_empty() || (!rem.starts_with("$$") && rem.chars().next().is_some_and(is_ninja_sep_char))
+}
+
+/// Find the rule colon in a Ninja depfile line (`:` followed by EOF or a Ninja separator).
+pub(crate) fn find_ninja_rule_colon(line: &str) -> Option<usize> {
+    line.char_indices().find(|&(i, c)| c == ':' && is_ninja_sep_at(&line[i + 1..])).map(|(i, _)| i)
+}
+
+/// Tokenize the prerequisite list after `:` in a Makefile `.d` rule.
+/// When `ninja` is true, matches Ninja's `DepfileParser` escapes and separators.
+pub(crate) fn tokenize_makefile_prereqs(rest: &str, ninja: bool, mut on_tok: impl FnMut(String)) {
+    let (mut cur, mut iter) = (String::new(), rest.chars());
+    let mut flush = |cur: &mut String| {
+        if ninja && cur.ends_with(':') { cur.pop(); }
+        if !cur.is_empty() { on_tok(std::mem::take(cur)); }
+    };
+    while let Some(ch) = iter.next() {
         if ch == '\\' {
-            if chars.peek().is_some_and(|&n| matches!(n, ' ' | '#' | '\\' | ':')) {
-                cur.push(chars.next().unwrap());
+            if ninja {
+                let mut n = 1usize;
+                while iter.as_str().starts_with('\\') { iter.next(); n += 1; }
+                match iter.as_str().chars().next() {
+                    Some(' ') if n % 2 == 1 => { cur.extend(std::iter::repeat_n('\\', n / 2)); cur.push(iter.next().unwrap()); }
+                    Some(' ') => cur.extend(std::iter::repeat_n('\\', n)),
+                    Some('#') => { cur.extend(std::iter::repeat_n('\\', n - 1)); cur.push('#'); iter.next(); }
+                    Some(':') => {
+                        iter.next();
+                        if iter.as_str().is_empty() || iter.as_str().starts_with([' ', '\t', '\r', '\n']) { cur.extend(std::iter::repeat_n('\\', n)); }
+                        else { cur.extend(std::iter::repeat_n('\\', n - 1)); cur.push(':'); }
+                    }
+                    Some('\r') if n == 1 => { iter.next(); flush(&mut cur); }
+                    Some(c) if !matches!(c, '\r' | '\n') => { cur.extend(std::iter::repeat_n('\\', n)); cur.push(c); iter.next(); }
+                    _ => cur.extend(std::iter::repeat_n('\\', n)),
+                }
                 continue;
             }
+            if iter.as_str().chars().next().is_some_and(|n| matches!(n, ' ' | '#' | '\\' | ':')) { cur.push(iter.next().unwrap()); continue; }
             cur.push(ch);
-        } else if ch.is_ascii_whitespace() {
-            if !cur.is_empty() {
-                on_tok(std::mem::take(&mut cur));
+        } else if ninja && ch == '$' && iter.as_str().starts_with('$') { cur.push(iter.next().unwrap()); }
+        else if (!ninja && ch.is_ascii_whitespace()) || (ninja && is_ninja_sep_char(ch)) { flush(&mut cur); }
+        else { cur.push(ch); }
+    }
+    flush(&mut cur);
+}
+
+fn is_unbumpable_or_ancestor<'a>(rel: &str, unbumpable: &'a [String]) -> Option<&'a str> {
+    unbumpable.iter().map(String::as_str).find(|&u| u == rel || rel.starts_with(&format!("{u}/")))
+}
+
+fn path_overlaps_unbumpable<'a>(norm: &str, unbumpable: &'a [String], suffix_mode: bool) -> Option<&'a str> {
+    unbumpable.iter().map(String::as_str).find(|&u| {
+        u == norm || u.starts_with(&format!("{norm}/")) || norm.starts_with(&format!("{u}/"))
+            || (suffix_mode
+                && (u.ends_with(&format!("/{norm}")) || norm.ends_with(&format!("/{u}"))
+                    || u.contains(&format!("/{norm}/")) || norm.contains(&format!("/{u}/"))))
+    })
+}
+
+/// Follow an on-disk path component-by-component (up to 16 symlink hops) to detect if an
+/// unchanged alias or `..` step traverses any path in `unbumpable`.
+pub(crate) fn symlink_chain_hits<'a>(root: &Path, start: &str, unbumpable: &'a [String]) -> Option<&'a str> {
+    let root_s = root.to_string_lossy();
+    let root_p = root_s.trim_end_matches('/');
+    let mut cur = start.to_owned();
+    for _ in 0..16 {
+        let mut built = Vec::new();
+        let mut redirected = None;
+        let segs: Vec<&str> = cur.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+        for (i, seg) in segs.iter().enumerate() {
+            if *seg == ".." {
+                if built.pop().is_none() { return unbumpable.first().map(String::as_str); }
+                continue;
             }
-        } else {
-            cur.push(ch);
+            built.push(*seg);
+            let rel = built.join("/");
+            let hit = if i + 1 == segs.len() {
+                path_overlaps_unbumpable(&rel, unbumpable, false)
+            } else {
+                is_unbumpable_or_ancestor(&rel, unbumpable)
+            };
+            if let Some(u) = hit { return Some(u); }
+            let full = root.join(&rel);
+            let Ok(meta) = full.symlink_metadata() else { continue };
+            if meta.file_type().is_symlink() {
+                let Ok(target) = fs::read_link(&full) else { return unbumpable.first().map(String::as_str); };
+                let t = target.to_string_lossy();
+                let mut next_parts: Vec<String> = if t.starts_with('/') {
+                    let t_trim = t.trim_end_matches('/');
+                    if t_trim == root_p {
+                        Vec::new()
+                    } else if let Some(r) = t_trim.strip_prefix(root_p).and_then(|r| r.strip_prefix('/')) {
+                        vec![r.to_owned()]
+                    } else {
+                        return None;
+                    }
+                } else {
+                    let mut p: Vec<String> = built[..built.len() - 1].iter().map(|s| (*s).to_owned()).collect();
+                    p.push(t.into_owned());
+                    p
+                };
+                if i + 1 < segs.len() { next_parts.push(segs[i + 1..].join("/")); }
+                redirected = Some(next_parts.join("/"));
+                break;
+            }
+        }
+        match redirected {
+            Some(next) => cur = next,
+            None => return None,
         }
     }
-    if !cur.is_empty() {
-        on_tok(cur);
+    unbumpable.first().map(String::as_str)
+}
+
+/// Normalize a dep-file path against the workspace root (and optional relative base dir) and
+/// test whether it overlaps any repo-relative unbumpable changed path (exact, parent, child,
+/// or traversed symlink).
+pub(crate) fn dep_matches_unbumpable<'a>(
+    raw: &str, root: &Path, root_prefix: &str, old_prefix: Option<&str>, base_rel: Option<&str>,
+    unbumpable: &'a [String], allow_suffix: bool,
+) -> Option<&'a str> {
+    let win = cfg!(windows)
+        || old_prefix.is_some_and(|p| p.contains('\\'))
+        || (raw.len() >= 3 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':' && raw.as_bytes()[2] == b'\\');
+    let norm_raw: Cow<'_, str> = if win { Cow::Owned(raw.replace('\\', "/")) } else { Cow::Borrowed(raw) };
+    let root_p = root_prefix.trim_end_matches('/');
+    let old_p = old_prefix.map(|o| o.trim_end_matches('/'));
+    let s = norm_raw.trim_end_matches('/');
+    if s.is_empty() { return None; }
+    if s == root_p || old_p == Some(s) { return unbumpable.first().map(String::as_str); }
+    let rel = s.strip_prefix(root_p).and_then(|r| r.strip_prefix('/'))
+        .or_else(|| old_p.and_then(|o| s.strip_prefix(o)).and_then(|r| r.strip_prefix('/')));
+    if rel.is_none() && s.starts_with('/') { return None; }
+    let joined = match (rel, base_rel) {
+        (Some(r), _) => r.to_owned(),
+        (None, Some(b)) if !b.is_empty() => format!("{b}/{s}"),
+        (None, _) => s.to_owned(),
+    };
+    if let Some(u) = symlink_chain_hits(root, &joined, unbumpable) { return Some(u); }
+    let mut parts: Vec<&str> = Vec::new();
+    let mut had_leading_parent = false;
+    for seg in joined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => if parts.pop().is_none() { had_leading_parent = true; },
+            other => parts.push(other),
+        }
     }
+    if parts.is_empty() { return unbumpable.first().map(String::as_str); }
+    let norm = parts.join("/");
+    path_overlaps_unbumpable(&norm, unbumpable, allow_suffix || had_leading_parent)
 }
 
 pub(crate) fn lookup_action_oid(db: &ProjectDb, key: &str) -> Result<Option<ObjectId>> {

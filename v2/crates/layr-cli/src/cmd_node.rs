@@ -3,7 +3,7 @@
 
 use crate::context::CliCtx;
 use anyhow::{anyhow, bail, Context, Result};
-use layr_cache::{sync_workspace_source_mtimes_from_git, PlatformKey};
+use layr_cache::PlatformKey;
 use layr_core::{now_unix, short_oid, Repo};
 use layr_node::{
     build_erofs_tree_to_pool, build_raw_ext4_tree_to_pool, compose_and_publish_image,
@@ -126,10 +126,18 @@ pub fn cmd_node_mount(
         // A failed timestamp check must not replace the current build.
         if !skip_git_mtime_sync && rep.baseline_mtime > 0
             && let (Some(head), Some(warm)) = (&head_oid, &rep.commit_oid)
-            && let Err(e) = sync_workspace_source_mtimes_from_git(ws, warm, head, rep.baseline_mtime)
         {
-            node_unmount(&socket, &req.pod_id)?;
-            return Err(e);
+            let check = layr_cache::sync_workspace_source_mtimes_from_git_checked(
+                ws, warm, head, rep.baseline_mtime, |unbumpable, bumped_links| {
+                    layr_cache::verify_unbumpable_dir(
+                        Path::new(&rep.merged_path), ws, &target_path, None, rep.baseline_mtime, None, unbumpable, bumped_links,
+                    ).map(|_| ())
+                },
+            );
+            if let Err(e) = check {
+                node_unmount(&socket, &req.pod_id)?;
+                return Err(e);
+            }
         }
         let link_path = ws.join(&target_path);
         if let Some(parent) = link_path.parent() {

@@ -967,7 +967,7 @@ fn parse_rustc_dep_info(text: &str) -> Option<ParsedDepInfo> {
             continue;
         }
         outputs.insert(PathBuf::from(&trimmed[..ci]));
-        tokenize_makefile_prereqs(rest, |tok| {
+        tokenize_makefile_prereqs(rest, false, |tok| {
             if seen.insert(tok.clone()) {
                 out.push(tok);
             }

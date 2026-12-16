@@ -263,6 +263,15 @@ pub struct LayerPinRecord {
     pub pinned_at: i64,
 }
 
+pub const STALE_OVERLAP_SECS: i64 = 7 * 86_400;
+
+pub fn format_age(age_secs: i64) -> String {
+    let s = age_secs.max(0);
+    if s >= 86_400 { format!("{}d", s / 86_400) }
+    else if s >= 3_600 { format!("{}h", s / 3_600) }
+    else { format!("{}m", (s / 60).max(1)) }
+}
+
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -44,15 +44,13 @@ pub(crate) fn clamp_file_mtime_to_baseline(path: &Path, baseline_mtime: i64, for
     Ok(())
 }
 
-/// An output ahead of the local clock could mask even a newly edited input.
+/// Cached output ahead of the clock or changed input whose mtime cannot be verified.
 #[derive(Debug)]
-pub(crate) struct FutureOutput(pub(crate) PathBuf);
-impl std::fmt::Display for FutureOutput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "cached output {} is ahead of the local clock", self.0.display())
-    }
+pub(crate) struct MtimeUnavailable(pub(crate) String);
+impl std::fmt::Display for MtimeUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
 }
-impl std::error::Error for FutureOutput {}
+impl std::error::Error for MtimeUnavailable {}
 
 pub(crate) const CLANG_REVISION: &str = "third_party/llvm-build/Release+Asserts/cr_build_revision";
 pub(crate) const RUST_REVISION: &str = "third_party/rust-toolchain/VERSION";
@@ -308,10 +306,18 @@ pub trait CacheAdapter: Send + Sync {
     /// Returning `Err` signals `CacheManager` to fall back cleanly to a cold cache directory.
     fn relocate(&self, ctx: &RelocateContext) -> Result<RelocateReport>;
 
-    /// Remove stale/orphaned artifacts inside `cache_dir` while preserving live units.
-    fn sweep(&self, _cache_dir: &Path) -> Result<SweepReport> {
-        Ok(SweepReport::default())
+    /// Handle changed inputs whose mtime could not be bumped (e.g. directory, dangling, or
+    /// external symlinks) plus changed direct symlinks (`bumped_links`) whose canonical dep-info
+    /// path may still point at the pre-retarget file. Default fails closed for `unbumpable`.
+    fn verify_unbumpable(&self, _ctx: &RelocateContext, unbumpable: &[String], _bumped_links: &[String]) -> Result<Vec<String>> {
+        if !unbumpable.is_empty() && self.uses_mtime() {
+            bail!(MtimeUnavailable(format!("cannot mark changed input '{}' newer than cached outputs", unbumpable[0])));
+        }
+        Ok(Vec::new())
     }
+
+    /// Remove stale/orphaned artifacts inside `cache_dir` while preserving live units.
+    fn sweep(&self, _cache_dir: &Path) -> Result<SweepReport> { Ok(SweepReport::default()) }
 }
 
 pub(crate) const C_DRIVERS: [&str; 6] = ["clang", "clang++", "cc", "c++", "gcc", "g++"];
@@ -354,18 +360,16 @@ pub(crate) fn set_clean_mtime(path: &Path, orig_mtime: Option<SystemTime>, basel
 
 pub(crate) fn dir_disk_usage(path: &Path) -> (usize, u64) {
     let (mut files, mut bytes) = (0usize, 0u64);
-    if let Ok(entries) = fs::read_dir(path) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if let Ok(ft) = e.file_type() {
-                if ft.is_dir() {
-                    let (sf, sb) = dir_disk_usage(&p);
-                    files += sf;
-                    bytes += sb;
-                } else {
-                    files += 1;
-                    bytes += fs::symlink_metadata(&p).map(|m| m.len()).unwrap_or(0);
-                }
+    for e in fs::read_dir(path).into_iter().flatten().flatten() {
+        let p = e.path();
+        if let Ok(ft) = e.file_type() {
+            if ft.is_dir() {
+                let (sf, sb) = dir_disk_usage(&p);
+                files += sf;
+                bytes += sb;
+            } else {
+                files += 1;
+                bytes += fs::symlink_metadata(&p).map(|m| m.len()).unwrap_or(0);
             }
         }
     }
