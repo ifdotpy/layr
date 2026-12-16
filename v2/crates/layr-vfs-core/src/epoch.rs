@@ -192,28 +192,7 @@ impl EpochManager {
         }
     }
 
-    /// Freeze the current active epoch with `snapshot` and open a fresh writable epoch on top.
-    /// Returns the frozen checkpoint epoch ID.
-    pub fn push_checkpoint(&mut self, mut snapshot: OverlaySnapshot) -> VfsResult<u64> {
-        let frozen_id = self.active_epoch;
-        snapshot.epoch_id = frozen_id;
-        self.frozen_epochs.insert(frozen_id);
-        for e in &snapshot.entries {
-            if let SnapshotEntryKind::UpperFile { upper_epoch, .. } = e.kind {
-                self.frozen_epochs.insert(upper_epoch);
-            }
-        }
-        self.snapshots.insert(frozen_id, snapshot);
-
-        let new_active = self.next_epoch_id;
-        self.next_epoch_id = self.next_epoch_id.saturating_add(1);
-        self.active_epoch = new_active;
-        self.ensure_epoch_dir(new_active)?;
-        Ok(frozen_id)
-    }
-
-    /// Replay a journaled `EpochPush` with an explicit epoch ID.
-    pub fn replay_push_checkpoint(&mut self, epoch_id: u64, mut snapshot: OverlaySnapshot) -> VfsResult<()> {
+    fn freeze_snapshot(&mut self, epoch_id: u64, mut snapshot: OverlaySnapshot) {
         snapshot.epoch_id = epoch_id;
         self.frozen_epochs.insert(epoch_id);
         for e in &snapshot.entries {
@@ -222,7 +201,9 @@ impl EpochManager {
             }
         }
         self.snapshots.insert(epoch_id, snapshot);
-        let new_active = epoch_id.saturating_add(1);
+    }
+
+    fn activate_epoch(&mut self, new_active: u64) -> VfsResult<()> {
         self.active_epoch = new_active;
         if new_active >= self.next_epoch_id {
             self.next_epoch_id = new_active.saturating_add(1);
@@ -231,39 +212,50 @@ impl EpochManager {
         Ok(())
     }
 
-    /// Roll back to `target_epoch`, discarding snapshots newer than `target_epoch` and
-    /// opening a fresh writable epoch on top (while keeping `target_epoch` frozen so it
-    /// can be rolled back to again!).
-    pub fn rollback(&mut self, target_epoch: u64) -> VfsResult<(OverlaySnapshot, u64)> {
+    fn take_target_and_prune_stale(&mut self, target_epoch: u64, remove_dirs: bool) -> VfsResult<OverlaySnapshot> {
         let snap = self
             .snapshots
             .get(&target_epoch)
             .cloned()
             .ok_or_else(|| VfsError::InvalidInput(format!("unknown epoch {target_epoch}")))?;
-
-        // Discard snapshots strictly newer than target_epoch
-        let stale_epochs: Vec<u64> = self
-            .snapshots
-            .keys()
-            .copied()
-            .filter(|&e| e > target_epoch)
-            .collect();
-        for e in &stale_epochs {
-            self.snapshots.remove(e);
-            self.frozen_epochs.remove(e);
-            let _ = fs::remove_dir_all(self.epochs_dir.join(format!("e_{e}")));
+        let stale: Vec<u64> = self.snapshots.keys().copied().filter(|&e| e > target_epoch).collect();
+        for e in stale {
+            self.snapshots.remove(&e);
+            self.frozen_epochs.remove(&e);
+            if remove_dirs {
+                let _ = fs::remove_dir_all(self.epochs_dir.join(format!("e_{e}")));
+            }
         }
+        Ok(snap)
+    }
 
-        // Remove the discarded active epoch if it was never frozen
+    /// Freeze the current active epoch with `snapshot` and open a fresh writable epoch on top.
+    /// Returns the frozen checkpoint epoch ID.
+    pub fn push_checkpoint(&mut self, snapshot: OverlaySnapshot) -> VfsResult<u64> {
+        let frozen_id = self.active_epoch;
+        self.freeze_snapshot(frozen_id, snapshot);
+        let new_active = self.next_epoch_id;
+        self.activate_epoch(new_active)?;
+        Ok(frozen_id)
+    }
+
+    /// Replay a journaled `EpochPush` with an explicit epoch ID.
+    pub fn replay_push_checkpoint(&mut self, epoch_id: u64, snapshot: OverlaySnapshot) -> VfsResult<()> {
+        self.freeze_snapshot(epoch_id, snapshot);
+        self.activate_epoch(epoch_id.saturating_add(1))
+    }
+
+    /// Roll back to `target_epoch`, discarding snapshots newer than `target_epoch` and
+    /// opening a fresh writable epoch on top (while keeping `target_epoch` frozen so it
+    /// can be rolled back to again!).
+    pub fn rollback(&mut self, target_epoch: u64) -> VfsResult<(OverlaySnapshot, u64)> {
+        let snap = self.take_target_and_prune_stale(target_epoch, true)?;
         let old_active = self.active_epoch;
         if old_active > target_epoch && !self.frozen_epochs.contains(&old_active) {
             let _ = fs::remove_dir_all(self.epochs_dir.join(format!("e_{old_active}")));
         }
-
         let new_active = self.next_epoch_id;
-        self.next_epoch_id = self.next_epoch_id.saturating_add(1);
-        self.active_epoch = new_active;
-        self.ensure_epoch_dir(new_active)?;
+        self.activate_epoch(new_active)?;
         Ok((snap, new_active))
     }
 
@@ -271,41 +263,15 @@ impl EpochManager {
     /// active epoch wrote files in a higher epoch ID than the last surviving frozen checkpoint).
     pub fn ensure_active_epoch_at_least(&mut self, epoch: u64) -> VfsResult<()> {
         if epoch > self.active_epoch && !self.frozen_epochs.contains(&epoch) {
-            self.active_epoch = epoch;
-            if epoch >= self.next_epoch_id {
-                self.next_epoch_id = epoch.saturating_add(1);
-            }
-            self.ensure_epoch_dir(epoch)?;
+            self.activate_epoch(epoch)?;
         }
         Ok(())
     }
 
     /// Replay a journaled `EpochRollback` deterministically.
-    pub fn replay_rollback(
-        &mut self,
-        target_epoch: u64,
-        new_active_epoch: u64,
-    ) -> VfsResult<OverlaySnapshot> {
-        let snap = self
-            .snapshots
-            .get(&target_epoch)
-            .cloned()
-            .ok_or_else(|| VfsError::InvalidInput(format!("unknown epoch {target_epoch}")))?;
-        let stale: Vec<u64> = self
-            .snapshots
-            .keys()
-            .copied()
-            .filter(|&e| e > target_epoch)
-            .collect();
-        for e in stale {
-            self.snapshots.remove(&e);
-            self.frozen_epochs.remove(&e);
-        }
-        self.active_epoch = new_active_epoch;
-        if new_active_epoch >= self.next_epoch_id {
-            self.next_epoch_id = new_active_epoch.saturating_add(1);
-        }
-        self.ensure_epoch_dir(new_active_epoch)?;
+    pub fn replay_rollback(&mut self, target_epoch: u64, new_active_epoch: u64) -> VfsResult<OverlaySnapshot> {
+        let snap = self.take_target_and_prune_stale(target_epoch, false)?;
+        self.activate_epoch(new_active_epoch)?;
         Ok(snap)
     }
 

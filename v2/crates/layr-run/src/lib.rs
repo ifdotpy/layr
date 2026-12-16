@@ -552,7 +552,7 @@ fn run_local(
         warm.reports.iter().for_each(warn_restore);
         warm.cache_dirs
     } else {
-        repo.materialize_line_layers(&ephemeral_line)?;
+        repo.materialize_fresh_line_layers(&ephemeral_line)?;
         repo.sync_workspace_git(&run_root, &run_root.join(".git"), "main", Some(commit_oid))?;
         if let Some(input) = work { repo.apply_work_tree(&ephemeral_line, input)?; }
         let mut dirs = Vec::new();
@@ -597,8 +597,9 @@ fn run_local(
     // post-exec mutation detection has zero false positives on cold starts and catches `touch -r` / deletes.
     let pre_exec_tracked: Option<Vec<(String, layr_objects::GitOid, Option<(u64, u64, u64, i64, i64, i64, i64)>)>> =
         if work_slot_src.is_some() && !spec.keep_workspace && !materialized_caches.is_empty() {
+            use rayon::prelude::*;
             repo.committed_source_blobs(commit_oid).ok().map(|blobs| {
-                blobs.into_iter().filter(|(rel, _)| !slot_dirty.contains(rel)).map(|(rel, oid)| {
+                blobs.into_par_iter().filter(|(rel, _)| !slot_dirty.contains(rel)).map(|(rel, oid)| {
                     let st = fs::symlink_metadata(run_root.join(&rel)).ok().filter(|m| m.is_file()).map(file_stat_tuple);
                     (rel, oid, st)
                 }).collect()
@@ -677,12 +678,15 @@ fn run_local(
         hook(&run_root, spec, exit_code, &managed);
     }
 
+    let stage = spec.preview.is_some() && gate.is_some();
+    let will_save_caches = exit_code == 0 && spec.save_caches && (publish || stage) && !materialized_caches.is_empty();
     if let Some((ref src_name, ref src_sk)) = work_slot_src
         && !spec.keep_workspace
         && !materialized_caches.is_empty()
         && let Some(tracked) = pre_exec_tracked
     {
-        for (rel, expected_oid, pre) in tracked {
+        use rayon::prelude::*;
+        let mutated: Vec<String> = tracked.into_par_iter().filter_map(|(rel, expected_oid, pre)| {
             let p = run_root.join(&rel);
             let post = fs::symlink_metadata(&p).ok().filter(|m| m.is_file()).map(file_stat_tuple);
             let unchanged = match (pre, post) {
@@ -693,8 +697,9 @@ fn run_local(
                 }
                 _ => false,
             };
-            if !unchanged { slot_dirty.insert(rel); }
-        }
+            (!unchanged).then_some(rel)
+        }).collect();
+        slot_dirty.extend(mutated);
         for (name, decl, dir) in &materialized_caches {
             let (pfx, key) = CacheManager::work_slot_key(commit_oid, spec.sandbox.no_private, name);
             let _ = CacheManager::save_work_slot(
@@ -706,8 +711,7 @@ fn run_local(
     let mut saved_caches = Vec::new();
     let mut cache_failed = false;
     // A preview can stage inputs for the next check but never publishes a root.
-    let stage = spec.preview.is_some() && gate.is_some();
-    if exit_code == 0 && spec.save_caches && (publish || stage) && !materialized_caches.is_empty() {
+    if will_save_caches {
         let protected = gate.is_some();
         let save = || -> Result<()> {
             let barrier = Repo::snapshot_barrier(&repo.home)?;

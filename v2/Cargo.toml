@@ -56,6 +56,7 @@ hyper-util = { version = "0.1", features = ["full"] }
 ignore = "0.4"
 insta = { version = "1", features = ["json", "redactions"] }
 libc = "0.2"
+memchr = "2"
 proptest = "1"
 rand = "0.10"
 rayon = "1"
@@ -106,7 +107,7 @@ strip = "symbols"
 [workspace.metadata.layers.layr-core]
 dependencies = [
   "anyhow", "base64", "blake3", "ed25519-dalek", "globset", "hex", "ignore",
-  "layr-api", "layr-objects", "libc", "rand", "rayon", "rusqlite", "serde",
-  "serde_json", "similar", "toml", "uuid", "x25519-dalek",
+  "layr-api", "layr-objects", "libc", "memchr", "rand", "rayon", "rusqlite",
+  "serde", "serde_json", "similar", "toml", "uuid", "x25519-dalek",
 ]
 dev_dependencies = ["proptest"]

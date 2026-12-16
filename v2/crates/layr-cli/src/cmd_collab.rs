@@ -93,32 +93,21 @@ pub fn print_run(repo: &Repo, res: &layr_run::RunResult, state_id: Option<&str>)
             short_oid(&res.commit_oid),
             short_oid(res.reused_from_commit.as_deref().unwrap_or("")),
         );
-        if let Some(ref att) = res.check_attachment_id {
-            eprintln!("[layr run] signed check attachment: {att}");
-        }
     } else {
         if let Some(id) = state_id { eprintln!("[layr run] frozen state_id={id}"); }
-        if !res.stdout.is_empty() {
-            print!("{}", res.stdout);
-        }
-        if !res.stderr.is_empty() {
-            eprint!("{}", res.stderr);
-        }
+        if !res.stdout.is_empty() { print!("{}", res.stdout); }
+        if !res.stderr.is_empty() { eprint!("{}", res.stderr); }
         let backend = if run_host(repo).is_some() && res.runner_peer == repo.global_cfg.peer.id { "/fuse3" } else { "" };
         eprintln!(
             "[layr run{backend}] commit={} peer={} exit={} duration={}ms caches_saved={}",
-            short_oid(&res.commit_oid),
-            res.runner_peer,
-            res.exit_code,
-            res.duration_ms,
-            res.saved_caches.len()
+            short_oid(&res.commit_oid), res.runner_peer, res.exit_code, res.duration_ms, res.saved_caches.len(),
         );
-        if let Some(ref att) = res.check_attachment_id {
-            eprintln!("[layr run] signed check attachment: {att}");
-        }
-        if let Some(ref ws) = res.workspace_path {
-            eprintln!("[layr run] workspace kept at: {ws}");
-        }
+    }
+    if let Some(ref att) = res.check_attachment_id {
+        eprintln!("[layr run] signed check attachment: {att}");
+    }
+    if !res.skipped_unchanged && let Some(ref ws) = res.workspace_path {
+        eprintln!("[layr run] workspace kept at: {ws}");
     }
 }
 
@@ -605,10 +594,21 @@ pub(crate) fn warm_line(
     repo: &layr_core::Repo, line: &layr_core::LineRecord, names: &[String], source: Option<&layr_core::LineRecord>,
     explicit: bool,
 ) -> Result<CacheOutcomes> {
+    warm_line_mode(repo, line, names, source, explicit, false)
+}
+
+pub(crate) fn warm_line_mode(
+    repo: &layr_core::Repo, line: &layr_core::LineRecord, names: &[String], source: Option<&layr_core::LineRecord>,
+    explicit: bool, fresh_checkout: bool,
+) -> Result<CacheOutcomes> {
     let root = Path::new(&line.path);
     let config = repo.load_effective_config(Some(root))?;
     let mut outcomes = BTreeMap::new();
-    let mut batch = layr_cache::store::RestoreBatch::for_workspace(source.unwrap_or(line));
+    let mut batch = if fresh_checkout && source.is_none() {
+        layr_cache::store::RestoreBatch::for_snapshot(line)
+    } else {
+        layr_cache::store::RestoreBatch::for_workspace(source.unwrap_or(line))
+    };
     batch.explicit = explicit;
     for (name, decl) in config.caches {
         let selected = layr_cache::restore_selected(names, &name, source.is_some());

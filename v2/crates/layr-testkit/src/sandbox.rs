@@ -299,25 +299,30 @@ impl Cmd {
     }
 
     /// Run a `layr` command with `--cost-out <tmp>` placed **before** the subcommand
-    /// (so `--` and child commands never swallow it), returning `(Outcome, CostSnapshot)`
+    /// (so `--` and child commands never swallow it), returning `(Outcome, MeasuredCost)`
     /// regardless of exit code. Fails immediately if called on a non-`layr` `Sandbox::cmd()`.
-    pub fn measure_any(mut self) -> Result<(Outcome, crate::CostSnapshot)> {
+    pub fn measure_any(mut self) -> Result<(Outcome, crate::MeasuredCost)> {
         let Some(dir) = self.cost_file_dir.clone() else {
             bail!("Cmd::measure() can only be called on Sandbox::layr(), not arbitrary Sandbox::cmd()");
         };
+        verify_real_layr_binary(Path::new(self.cmd.get_program()), &dir)?;
         let cost_path = dir.join(format!(".cost-{}.json", uuid::Uuid::now_v7().simple()));
         self.prefix_args.push(OsString::from("--cost-out"));
         self.prefix_args.push(cost_path.clone().into_os_string());
         let out_res = self.run();
-        let snap_res = fs::read_to_string(&cost_path)
-            .with_context(|| format!("read cost snapshot {}", cost_path.display()))
-            .and_then(|s| serde_json::from_str::<crate::CostSnapshot>(&s).map_err(Into::into));
+        let report_res = fs::read_to_string(&cost_path)
+            .with_context(|| format!("read cost report {}", cost_path.display()))
+            .and_then(|s| serde_json::from_str::<layr_objects::cost::CostReport>(&s).map_err(Into::into));
         let _ = fs::remove_file(&cost_path);
-        Ok((out_res?, snap_res?))
+        let (out, report) = (out_res?, report_res?);
+        let audit_ok = out.success
+            || (report.command == "daemon" && out.json_value().is_ok_and(|v| v.get("running").is_some()));
+        let measured = crate::cost::record_measured(report.counters, &report.command, audit_ok);
+        Ok((out, measured))
     }
 
     /// Like `measure_any`, additionally asserting exit status 0.
-    pub fn measure(self) -> Result<(Outcome, crate::CostSnapshot)> {
+    pub fn measure(self) -> Result<(Outcome, crate::MeasuredCost)> {
         let (out, snap) = self.measure_any()?;
         Ok((out.ensure_success()?, snap))
     }
@@ -329,6 +334,41 @@ impl Cmd {
         let out = self.ok()?;
         parse_canonical_json(&out.stdout)
     }
+}
+
+fn verify_real_layr_binary(prog: &Path, sandbox_root: &Path) -> Result<()> {
+    if !prog.is_absolute() {
+        bail!("Cmd::measure() requires an absolute path to the compiled `layr` binary, got {}", prog.display());
+    }
+    let canon = fs::canonicalize(prog)
+        .with_context(|| format!("resolve layr binary {}", prog.display()))?;
+    let expected_name = if cfg!(windows) { "layr.exe" } else { "layr" };
+    if canon.file_name().and_then(|s| s.to_str()) != Some(expected_name) {
+        bail!("Cmd::measure() requires the `{expected_name}` binary, got {}", prog.display());
+    }
+    if let Ok(sb_canon) = fs::canonicalize(sandbox_root) && canon.starts_with(&sb_canon) {
+        bail!("Cmd::measure() refuses sandbox-local shim binary {}", canon.display());
+    }
+    let Some(env_bin) = std::env::var_os("CARGO_BIN_EXE_layr") else {
+        bail!("Cmd::measure() requires CARGO_BIN_EXE_layr to verify the compiled `{expected_name}` binary");
+    };
+    let expected = fs::canonicalize(&env_bin)
+        .with_context(|| format!("resolve CARGO_BIN_EXE_layr {:?}", env_bin))?;
+    if canon != expected {
+        bail!(
+            "Cmd::measure() requires the compiled CARGO_BIN_EXE_layr ({}), got {}",
+            expected.display(),
+            canon.display()
+        );
+    }
+    let mut head = [0u8; 2];
+    if let Ok(mut f) = fs::File::open(&canon)
+        && std::io::Read::read_exact(&mut f, &mut head).is_ok()
+        && &head == b"#!"
+    {
+        bail!("Cmd::measure() refuses script shim {}", canon.display());
+    }
+    Ok(())
 }
 
 pub struct Outcome {

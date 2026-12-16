@@ -569,18 +569,34 @@ pub fn cmd_log(ctx: &CliCtx, revset: Option<String>, layer: String, limit: usize
     })
 }
 
+fn resolve_file_ctx(
+    ctx: &CliCtx,
+    path: &str,
+    explicit_layer: Option<&str>,
+    rev: Option<&str>,
+) -> Result<(Repo, String, String, String, String)> {
+    let repo = ctx.open_repo()?;
+    let line = ctx.active_line();
+    let norm = resolve_cli_repo_path(ctx, &repo, &line, path)?
+        .ok_or_else(|| anyhow!("path '{path}' refers to the workspace root, not a file"))?;
+    let (layer, oid) = match rev {
+        Some(r) => {
+            let layer = repo.resolve_layer_for_path(&norm, explicit_layer)?;
+            let oid = repo.resolve_exact_rev(Some(&line), &layer, r)?;
+            (layer, oid)
+        }
+        None => (repo.resolve_layer_for_path(&norm, explicit_layer).unwrap_or_else(|_| "main".into()), String::new()),
+    };
+    Ok((repo, line, norm, layer, oid))
+}
+
 pub fn query_show_file(
     ctx: &CliCtx,
     rev: &str,
     path: &str,
     explicit_layer: Option<&str>,
 ) -> Result<layr_core::RawFileAtRev> {
-    let repo = ctx.open_repo()?;
-    let line = ctx.active_line();
-    let norm = resolve_cli_repo_path(ctx, &repo, &line, path)?
-        .ok_or_else(|| anyhow!("path '{path}' refers to the workspace root, not a file"))?;
-    let layer = repo.resolve_layer_for_path(&norm, explicit_layer)?;
-    let oid = repo.resolve_exact_rev(Some(&line), &layer, rev)?;
+    let (repo, _, norm, _, oid) = resolve_file_ctx(ctx, path, explicit_layer, Some(rev))?;
     repo.read_file_at(&oid, &norm)
 }
 
@@ -665,12 +681,7 @@ pub fn query_blame_at(
     explicit_layer: Option<&str>,
     range: Option<(usize, usize)>,
 ) -> Result<layr_api::BlameAtRev> {
-    let repo = ctx.open_repo()?;
-    let line = ctx.active_line();
-    let norm = resolve_cli_repo_path(ctx, &repo, &line, path)?
-        .ok_or_else(|| anyhow!("path '{path}' refers to the workspace root, not a file"))?;
-    let layer = repo.resolve_layer_for_path(&norm, explicit_layer)?;
-    let oid = repo.resolve_exact_rev(Some(&line), &layer, rev.unwrap_or("@"))?;
+    let (repo, _, norm, _, oid) = resolve_file_ctx(ctx, path, explicit_layer, Some(rev.unwrap_or("@")))?;
     repo.blame_at(&oid, &norm, range)
 }
 
@@ -705,13 +716,9 @@ pub fn cmd_blame(
 }
 
 pub fn query_who_else(ctx: &CliCtx, path: &str) -> Result<layr_api::WhoElseReport> {
-    let repo = ctx.open_repo()?;
-    let line = ctx.active_line();
-    let norm = resolve_cli_repo_path(ctx, &repo, &line, path)?
-        .ok_or_else(|| anyhow!("path '{path}' refers to the workspace root, not a file"))?;
+    let (repo, line, norm, layer, _) = resolve_file_ctx(ctx, path, None, None)?;
     let live = host_try_who_else(&ctx.home, &repo.project, &norm);
     let mut rep = repo.who_else(&line, &norm, live.as_ref())?;
-    let layer = repo.resolve_layer_for_path(&norm, None).unwrap_or_else(|_| "main".to_string());
     rep.notes = layr_collab::notes_for_path(&repo, &norm, &layer).unwrap_or_default();
     Ok(rep)
 }
@@ -773,12 +780,7 @@ pub fn query_why(
     explicit_layer: Option<&str>,
     range: Option<(usize, usize)>,
 ) -> Result<layr_api::WhyReport> {
-    let repo = Repo::open(&ctx.home, &ctx.require_project()?)?;
-    let line = ctx.active_line();
-    let norm = resolve_cli_repo_path(ctx, &repo, &line, path)?
-        .ok_or_else(|| anyhow!("path '{path}' refers to the workspace root, not a file"))?;
-    let layer = repo.resolve_layer_for_path(&norm, explicit_layer)?;
-    let oid = repo.resolve_exact_rev(Some(&line), &layer, rev)?;
+    let (repo, line, norm, _, oid) = resolve_file_ctx(ctx, path, explicit_layer, Some(rev))?;
     let mut rep = layr_collab::explain_why(&repo, &oid, &norm, range)?;
     // Embed active sibling edits/unlanded/queued status so pre-edit context takes 1 call.
     let live = host_try_who_else(&ctx.home, &repo.project, &norm);
@@ -1552,10 +1554,11 @@ pub(crate) fn create_line_with_policy(
     if has_write_policy {
         bail!("write policy requires a live LayrFS host (Linux FUSE3 or a mounted macOS FSKit project)");
     }
+    let fresh_checkout = attach_path.is_none() && !replay;
     let (line, mut caches) = repo.create_native_line(&name, from.as_deref(), attach_path.as_deref(), !no_private, None,
         |line| {
             let cache_existed = repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
-            let outcomes = crate::cmd_collab::warm_line(repo, line, mounts, None, false)?;
+            let outcomes = crate::cmd_collab::warm_line_mode(repo, line, mounts, None, false, fresh_checkout)?;
             if !cache_existed { repo.mark_line_cache_owner(line); }
             Ok(outcomes)
         })?;
@@ -2177,7 +2180,12 @@ fn ensure_no_dir_collision(dp: &Path, removable: &std::collections::HashSet<Path
     Ok(())
 }
 
-fn check_overlay_collisions(src: &Path, dst: &Path, is_isolated_tree: bool, removable: &std::collections::HashSet<PathBuf>) -> Result<()> {
+fn walk_overlay_entries(
+    src: &Path,
+    dst: &Path,
+    is_isolated_tree: bool,
+    mut on_entry: impl FnMut(&Path, &Path, &fs::Metadata) -> Result<()>,
+) -> Result<()> {
     if !src.is_dir() { return Ok(()); }
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -2185,39 +2193,40 @@ fn check_overlay_collisions(src: &Path, dst: &Path, is_isolated_tree: bool, remo
         if !is_isolated_tree && (fname == ".checkpoint.json" || fname == ".epoch.json" || fname == ".tombstones") { continue; }
         let (sp, dp) = (entry.path(), dst.join(&fname));
         let meta = fs::symlink_metadata(&sp)?;
-        if meta.is_dir() && !meta.file_type().is_symlink() {
-            if dp.is_dir() { check_overlay_collisions(&sp, &dp, is_isolated_tree, removable)?; }
-        } else {
-            ensure_no_dir_collision(&dp, removable)?;
-        }
+        on_entry(&sp, &dp, &meta)?;
     }
     Ok(())
 }
 
-fn copy_overlay_dir(src: &Path, dst: &Path, is_isolated_tree: bool) -> Result<()> {
-    if !src.is_dir() { return Ok(()); }
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let fname = entry.file_name();
-        if !is_isolated_tree && (fname == ".checkpoint.json" || fname == ".epoch.json" || fname == ".tombstones") { continue; }
-        let (sp, dp) = (entry.path(), dst.join(&fname));
-        let meta = fs::symlink_metadata(&sp)?;
+fn check_overlay_collisions(src: &Path, dst: &Path, is_isolated_tree: bool, removable: &std::collections::HashSet<PathBuf>) -> Result<()> {
+    walk_overlay_entries(src, dst, is_isolated_tree, |sp, dp, meta| {
         if meta.is_dir() && !meta.file_type().is_symlink() {
-            if fs::symlink_metadata(&dp).is_ok_and(|m| !m.is_dir() || m.file_type().is_symlink()) { let _ = fs::remove_file(&dp); }
-            fs::create_dir_all(&dp)?;
-            copy_overlay_dir(&sp, &dp, is_isolated_tree)?;
+            if dp.is_dir() { check_overlay_collisions(sp, dp, is_isolated_tree, removable)?; }
+        } else {
+            ensure_no_dir_collision(dp, removable)?;
+        }
+        Ok(())
+    })
+}
+
+fn copy_overlay_dir(src: &Path, dst: &Path, is_isolated_tree: bool) -> Result<()> {
+    walk_overlay_entries(src, dst, is_isolated_tree, |sp, dp, meta| {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            if fs::symlink_metadata(dp).is_ok_and(|m| !m.is_dir() || m.file_type().is_symlink()) { let _ = fs::remove_file(dp); }
+            fs::create_dir_all(dp)?;
+            copy_overlay_dir(sp, dp, is_isolated_tree)?;
         } else if meta.file_type().is_symlink() || meta.is_file() {
             if let Some(p) = dp.parent() { fs::create_dir_all(p)?; }
-            if fs::symlink_metadata(&dp).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) { Repo::remove_empty_dir_tree(&dp)?; }
+            if fs::symlink_metadata(dp).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) { Repo::remove_empty_dir_tree(dp)?; }
             if meta.file_type().is_symlink() {
                 #[cfg(unix)]
-                { let _ = fs::remove_file(&dp); std::os::unix::fs::symlink(fs::read_link(&sp)?, &dp)?; }
+                { let _ = fs::remove_file(dp); std::os::unix::fs::symlink(fs::read_link(sp)?, dp)?; }
             } else {
-                layr_objects::reflink_file(&sp, &dp)?;
+                layr_objects::reflink_file(sp, dp)?;
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub fn cmd_ref_set(ctx: &CliCtx, name: String, rev: String, layer: String, immutable: bool) -> Result<()> {
@@ -2473,8 +2482,12 @@ pub fn cmd_config_get(ctx: &CliCtx, key: String) -> Result<()> {
     } else {
         bail!("unsupported config key '{key}' (use check.<name>, protect.<ref>, cache.<name>, git.origin, user.name, or user.email)");
     };
-    if ctx.json { return ctx.emit_json(&serde_json::json!({ "key": key, "value": value })); }
-    println!("{value}");
+    print_config_value(ctx, &key, &value)
+}
+
+fn print_config_set(ctx: &CliCtx, key: &str, value: &str) -> Result<()> {
+    if ctx.json { return ctx.emit_json(&serde_json::json!({ "ok": true, "key": key, "value": value })); }
+    println!("Set {key} = {value}");
     Ok(())
 }
 
@@ -2489,15 +2502,9 @@ pub fn cmd_config_set(ctx: &CliCtx, key: String, value: String) -> Result<()> {
         }
         let mut cfg = layr_core::GlobalConfig::load_or_init(&ctx.home)?;
         let author = cfg.author.get_or_insert_with(Default::default);
-        if field == "name" {
-            author.name = value.clone();
-        } else {
-            author.email = value.clone();
-        }
+        if field == "name" { author.name = value.clone(); } else { author.email = value.clone(); }
         cfg.save(&ctx.home)?;
-        if ctx.json { return ctx.emit_json(&serde_json::json!({ "ok": true, "key": key, "value": value })); }
-        println!("Set {key} = {value}");
-        return Ok(());
+        return print_config_set(ctx, &key, &value);
     }
     let repo = ctx.open_repo()?;
     if key == GIT_ORIGIN_KEY {
@@ -2523,9 +2530,7 @@ pub fn cmd_config_set(ctx: &CliCtx, key: String, value: String) -> Result<()> {
     let tmp = local_path.with_extension(format!("toml.tmp.{}", std::process::id()));
     fs::write(&tmp, rendered)?;
     fs::rename(&tmp, &local_path)?;
-    if ctx.json { return ctx.emit_json(&serde_json::json!({ "ok": true, "key": key, "value": value })); }
-    println!("Set {key} = {value}");
-    Ok(())
+    print_config_set(ctx, &key, &value)
 }
 
 /// `layr sys config set git.origin <url>`: the URL of `origin` in every line's `.git/config`. An

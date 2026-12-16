@@ -249,16 +249,9 @@ impl ActionCache {
         args: &[String],
         remote: Option<&dyn ActionCacheRemote>,
     ) -> i32 {
-        match Self::exec_compiler_detailed_with_remote(pool, db, args, remote) {
-            Ok(outcome) => outcome.exit_code(),
-            Err(_) => {
-                // On any unexpected internal cache error, never break the build: pass through.
-                if args.is_empty() {
-                    return 1;
-                }
-                run_passthrough(&args[0], &args[1..]).unwrap_or(1)
-            }
-        }
+        crate::cache_common::exec_with_passthrough(args, || {
+            Self::exec_compiler_detailed_with_remote(pool, db, args, remote)
+        })
     }
 
     /// Detailed variant returning whether the command was a `Hit`, `Miss`, or `Passthrough`.
@@ -1267,24 +1260,20 @@ fn fetch_remote_artifact(
     hit_counter: CounterKind,
     restore: &dyn Fn(&[u8]) -> Result<()>,
 ) -> Result<Option<ObjectId>> {
-    let Some(rem) = remote else { return Ok(None); };
-    match rem.get_action(key) {
-        RemoteActionGet::Hit(expected_oid, raw) => {
-            if let Ok(obj_bytes) = decode_artifact(&raw)
-                && let Ok(stored_oid) = pool.put_blob(&raw)
-                && stored_oid == expected_oid
-            {
-                restore(&obj_bytes)?;
-                upsert_action_row(db, key, &stored_oid, raw.len() as i64)?;
-                let _ = bump_counter(db, hit_counter);
-                return Ok(Some(stored_oid));
-            }
-            let _ = bump_counter(db, CounterKind::RemoteError);
-        }
-        RemoteActionGet::Error => { let _ = bump_counter(db, CounterKind::RemoteError); }
-        RemoteActionGet::Miss => {}
-    }
-    Ok(None)
+    let Some((oid, raw_len, obj_bytes)) = crate::cache_common::fetch_remote_verified(
+        pool,
+        remote,
+        key,
+        None,
+        decode_artifact,
+        || { let _ = bump_counter(db, CounterKind::RemoteError); },
+    ) else {
+        return Ok(None);
+    };
+    restore(&obj_bytes)?;
+    upsert_action_row(db, key, &oid, raw_len as i64)?;
+    let _ = bump_counter(db, hit_counter);
+    Ok(Some(oid))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1347,10 +1336,7 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
     let cache_path = db.path().with_file_name(PROFILE_DIGESTS_FILE_NAME);
     let path_key = canon.to_string_lossy().to_string();
     if safe_to_cache {
-        let map: BTreeMap<String, CachedProfileDigest> = fs::read_to_string(&cache_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let map: BTreeMap<String, CachedProfileDigest> = crate::cache_common::read_json_file(&cache_path);
         if let Some(entry) = map.get(&path_key)
             && (entry.dev, entry.ino, entry.size, entry.mtime_secs, entry.mtime_nanos, entry.ctime_secs, entry.ctime_nanos)
                 == (stat_key.dev, stat_key.ino, stat_key.size, stat_key.mtime_secs, stat_key.mtime_nanos, stat_key.ctime_secs, stat_key.ctime_nanos)
@@ -1388,10 +1374,7 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
         }
         let lock = PROFILE_DIGESTS_LOCK.get_or_init(|| Mutex::new(()));
         if let Ok(_guard) = lock.lock() {
-            let mut map: BTreeMap<String, CachedProfileDigest> = fs::read_to_string(&cache_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
+            let mut map: BTreeMap<String, CachedProfileDigest> = crate::cache_common::read_json_file(&cache_path);
             map.insert(
                 path_key,
                 CachedProfileDigest {
@@ -1405,9 +1388,7 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
                     blake3: digest.clone(),
                 },
             );
-            if let Ok(bytes) = serde_json::to_vec(&map) {
-                let _ = crate::cache_common::write_output_file_atomic(&cache_path, &bytes, "prof", false);
-            }
+            crate::cache_common::write_json_file(&cache_path, &map, "prof");
         }
     }
     Some(digest)
@@ -1462,11 +1443,7 @@ fn compiler_version_fingerprint(
 
     let cache_path = db.path().with_file_name(COMPILER_DIGESTS_FILE_NAME);
     let path_key = format!("{compiler}\0{}", resolved.display());
-    let mut map: std::collections::BTreeMap<String, CachedCompilerDigest> =
-        fs::read_to_string(&cache_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+    let mut map: BTreeMap<String, CachedCompilerDigest> = crate::cache_common::read_json_file(&cache_path);
 
     if let Some(entry) = map.get(&path_key).cloned()
         && (entry.len, entry.mtime_secs, entry.mtime_nanos) == (len, mtime_secs, mtime_nanos)
@@ -1479,9 +1456,7 @@ fn compiler_version_fingerprint(
             let mut updated = entry.clone();
             updated.version_output = Some(combined.clone());
             map.insert(path_key, updated);
-            if let Ok(bytes) = serde_json::to_vec(&map) {
-                let _ = crate::cache_common::write_output_file_atomic(&cache_path, &bytes, "comp", false);
-            }
+            crate::cache_common::write_json_file(&cache_path, &map, "comp");
         }
         return Some(format!("blake3:{}\n{combined}", entry.blake3));
     }
@@ -1496,16 +1471,10 @@ fn compiler_version_fingerprint(
                     mtime_secs,
                     mtime_nanos,
                     blake3: digest.clone(),
-                    version_output: if is_native {
-                        Some(combined.clone())
-                    } else {
-                        None
-                    },
+                    version_output: is_native.then(|| combined.clone()),
                 },
             );
-            if let Ok(bytes) = serde_json::to_vec(&map) {
-                let _ = crate::cache_common::write_output_file_atomic(&cache_path, &bytes, "comp", false);
-            }
+            crate::cache_common::write_json_file(&cache_path, &map, "comp");
             format!("blake3:{digest}")
         }
         Err(_) => format!("{}|{}|{}", resolved.display(), len, mtime_secs),

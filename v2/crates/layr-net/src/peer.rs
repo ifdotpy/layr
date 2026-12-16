@@ -98,30 +98,26 @@ pub fn register_peer(db: &ProjectDb, peer: &PeerRecord) -> Result<()> {
     })
 }
 
+fn peer_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PeerRecord> {
+    let caps_s: String = r.get(4)?;
+    Ok(PeerRecord {
+        peer_id: r.get(0)?,
+        name: r.get(1)?,
+        pub_sign: r.get(2)?,
+        pub_box: r.get(3)?,
+        caps: serde_json::from_str(&caps_s).unwrap_or_default(),
+        added_at: r.get(5)?,
+    })
+}
+
 /// List all registered peers in `meta.sqlite`, ordered by `added_at` then `name`.
 pub fn list_peers(db: &ProjectDb) -> Result<Vec<PeerRecord>> {
-    db.read(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT peer_id, name, pub_sign, pub_box, caps_json, added_at
-             FROM peers ORDER BY added_at ASC, name ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let caps_s: String = r.get(4)?;
-            Ok(PeerRecord {
-                peer_id: r.get(0)?,
-                name: r.get(1)?,
-                pub_sign: r.get(2)?,
-                pub_box: r.get(3)?,
-                caps: serde_json::from_str(&caps_s).unwrap_or_default(),
-                added_at: r.get(5)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
-    })
+    db.query_vec(
+        "SELECT peer_id, name, pub_sign, pub_box, caps_json, added_at
+         FROM peers ORDER BY added_at ASC, name ASC",
+        [],
+        peer_from_row,
+    )
 }
 
 /// Fetch a single `PeerRecord` by `peer_id` from `meta.sqlite`.
@@ -132,19 +128,7 @@ pub fn get_peer(db: &ProjectDb, peer_id: &str) -> Result<Option<PeerRecord>> {
              FROM peers WHERE peer_id = ?1",
         )?;
         let mut rows = stmt.query(params![peer_id])?;
-        if let Some(r) = rows.next()? {
-            let caps_s: String = r.get(4)?;
-            Ok(Some(PeerRecord {
-                peer_id: r.get(0)?,
-                name: r.get(1)?,
-                pub_sign: r.get(2)?,
-                pub_box: r.get(3)?,
-                caps: serde_json::from_str(&caps_s).unwrap_or_default(),
-                added_at: r.get(5)?,
-            }))
-        } else {
-            Ok(None)
-        }
+        Ok(rows.next()?.map(peer_from_row).transpose()?)
     })
 }
 
@@ -167,6 +151,15 @@ fn for_each_project_db(home: &Path, mut f: impl FnMut(&str, ProjectDb) -> Result
     Ok(())
 }
 
+fn propagate_if_home_peers_db(db: &ProjectDb, mut f: impl FnMut(ProjectDb) -> Result<()>) -> Result<()> {
+    if db.path().file_name() == Some(OsStr::new("peers.sqlite"))
+        && let Some(home) = db.path().parent()
+    {
+        for_each_project_db(home, |_, pdb| f(pdb))?;
+    }
+    Ok(())
+}
+
 fn update_peer_caps_in_db(db: &ProjectDb, peer_id: &str, caps: &[String]) -> Result<()> {
     let caps_json = serde_json::to_string(caps)?;
     db.write(|tx| {
@@ -179,66 +172,51 @@ fn update_peer_caps_in_db(db: &ProjectDb, peer_id: &str, caps: &[String]) -> Res
 /// When called on the home-wide `peers.sqlite`, also removes the peer from all project DBs.
 pub fn revoke_peer(db: &ProjectDb, peer_id: &str) -> Result<bool> {
     let mut removed = remove_peer(db, peer_id)?;
-    if db.path().file_name() == Some(OsStr::new("peers.sqlite"))
-        && let Some(home) = db.path().parent()
-    {
-        for_each_project_db(home, |_, pdb| {
-            if remove_peer(&pdb, peer_id)? { removed = true; }
-            Ok(())
-        })?;
-    }
+    propagate_if_home_peers_db(db, |pdb| {
+        if remove_peer(&pdb, peer_id)? { removed = true; }
+        Ok(())
+    })?;
     Ok(removed)
+}
+
+fn mutate_peer_caps(
+    db: &ProjectDb,
+    peer_id: &str,
+    mut transform: impl FnMut(&mut Vec<String>),
+) -> Result<PeerRecord> {
+    let mut peer = get_peer(db, peer_id)?
+        .ok_or_else(|| anyhow!("peer '{peer_id}' not found in registry"))?;
+    transform(&mut peer.caps);
+    update_peer_caps_in_db(db, peer_id, &peer.caps)?;
+    propagate_if_home_peers_db(db, |pdb| {
+        if let Some(mut proj_peer) = get_peer(&pdb, peer_id)? {
+            transform(&mut proj_peer.caps);
+            update_peer_caps_in_db(&pdb, peer_id, &proj_peer.caps)?;
+        }
+        Ok(())
+    })?;
+    Ok(peer)
 }
 
 /// Add declarative capabilities (`read`, `write`, `admin`, `run`, `layer:<name>`) to a peer.
 pub fn grant_caps(db: &ProjectDb, peer_id: &str, caps: &[String]) -> Result<PeerRecord> {
-    let mut peer = get_peer(db, peer_id)?
-        .ok_or_else(|| anyhow!("peer '{peer_id}' not found in registry"))?;
     let add: Vec<&str> = caps.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-    let mut set: BTreeSet<String> = peer.caps.into_iter().collect();
-    for c in &add { set.insert((*c).to_string()); }
-    peer.caps = set.into_iter().collect();
-    update_peer_caps_in_db(db, peer_id, &peer.caps)?;
-    if db.path().file_name() == Some(OsStr::new("peers.sqlite"))
-        && let Some(home) = db.path().parent()
-    {
-        for_each_project_db(home, |_, pdb| {
-            if let Some(mut proj_peer) = get_peer(&pdb, peer_id)? {
-                let mut pset: BTreeSet<String> = proj_peer.caps.into_iter().collect();
-                for c in &add { pset.insert((*c).to_string()); }
-                proj_peer.caps = pset.into_iter().collect();
-                update_peer_caps_in_db(&pdb, peer_id, &proj_peer.caps)?;
-            }
-            Ok(())
-        })?;
-    }
-    Ok(peer)
+    mutate_peer_caps(db, peer_id, |cur| {
+        let mut set: BTreeSet<String> = std::mem::take(cur).into_iter().collect();
+        for c in &add { set.insert((*c).to_string()); }
+        *cur = set.into_iter().collect();
+    })
 }
 
 /// Revoke capabilities from a peer. Returns the peer's remaining capabilities.
 /// Fails if the peer is not found in `db`. When called on `peers.sqlite`, propagates to all projects.
 pub fn revoke_caps(db: &ProjectDb, peer_id: &str, caps_to_remove: &[String]) -> Result<Vec<String>> {
-    let mut peer = get_peer(db, peer_id)?
-        .ok_or_else(|| anyhow!("peer '{peer_id}' not found in registry"))?;
     let revoke: BTreeSet<&str> = caps_to_remove.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
     let should_remove = |c: &str| {
         revoke.contains(c)
             || c.strip_prefix("layer:").and_then(|rest| rest.rsplit_once('/')).is_some_and(|(_, lname)| revoke.contains(format!("layer:{lname}").as_str()))
     };
-    peer.caps.retain(|c| !should_remove(c));
-    update_peer_caps_in_db(db, peer_id, &peer.caps)?;
-    if db.path().file_name() == Some(OsStr::new("peers.sqlite"))
-        && let Some(home) = db.path().parent()
-    {
-        for_each_project_db(home, |_, pdb| {
-            if let Some(mut proj_peer) = get_peer(&pdb, peer_id)? {
-                proj_peer.caps.retain(|c| !should_remove(c));
-                update_peer_caps_in_db(&pdb, peer_id, &proj_peer.caps)?;
-            }
-            Ok(())
-        })?;
-    }
-    Ok(peer.caps)
+    Ok(mutate_peer_caps(db, peer_id, |cur| cur.retain(|c| !should_remove(c)))?.caps)
 }
 
 /// Result of rotating a private layer's symmetric 32-byte encryption key.

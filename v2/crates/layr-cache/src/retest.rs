@@ -263,18 +263,7 @@ impl TestCache {
         let oid = pool.put_blob(&bytes)?;
         let key = Self::cache_key(test_name, input_hash);
 
-        db.write(|tx| {
-            tx.execute(
-                "INSERT INTO action_cache(key, object_id, bytes, created_at, last_used_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(key) DO UPDATE SET
-                    object_id = excluded.object_id,
-                    bytes = excluded.bytes,
-                    last_used_at = excluded.last_used_at",
-                params![&key, oid.to_hex(), bytes.len() as i64, now, now],
-            )?;
-            Ok(())
-        })?;
+        crate::cache_common::upsert_action_row(db, &key, &oid, bytes.len() as i64)?;
 
         Ok(rec)
     }

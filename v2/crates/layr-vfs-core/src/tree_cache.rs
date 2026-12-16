@@ -351,3 +351,45 @@ impl TreeCache {
         }
     }
 }
+
+#[cfg(test)]
+mod cost_contract_tests {
+    use super::*;
+    use layr_objects::cost::{self, Cost};
+    use layr_objects::{encode_git_tree, GitTreeEntry};
+
+    #[test]
+    fn tree_cache_hits_and_misses_cost_contract() {
+        let dir = std::env::temp_dir().join(format!(
+            "layr-tree-cache-cost-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = ObjectPool::open(&dir).unwrap();
+        let blob_oid = pool.put_git_object(GitObjKind::Blob, b"hello").unwrap();
+        let tree_raw = encode_git_tree(&[GitTreeEntry {
+            mode: 0o100644,
+            name: "a.txt".into(),
+            oid: blob_oid,
+        }]);
+        let tree_oid = pool.put_git_object(GitObjKind::Tree, &tree_raw).unwrap();
+
+        cost::enable();
+        let before = cost::snapshot();
+        let cache = TreeCache::new();
+        let tref = LowerTreeRef::Git(tree_oid);
+        let t1 = cache.get_tree(&pool, &tref).unwrap();
+        let t2 = cache.get_tree(&pool, &tref).unwrap();
+        let t3 = cache.get_tree(&pool, &tref).unwrap();
+        assert!(Arc::ptr_eq(&t1, &t2) && Arc::ptr_eq(&t2, &t3));
+
+        let st = cache.stats();
+        assert_eq!(st.tree_misses, 1, "cold lookup must miss once");
+        assert_eq!(st.tree_hits, 2, "warm lookups must hit without re-decoding");
+        let after = cost::snapshot();
+        assert!(after.get(Cost::TreeCacheMisses) >= before.get(Cost::TreeCacheMisses) + 1);
+        assert!(after.get(Cost::TreeCacheHits) >= before.get(Cost::TreeCacheHits) + 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

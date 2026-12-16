@@ -17,7 +17,7 @@ pub mod template;
 
 pub use backend::{Backend, Caps};
 pub use config::TestConfig;
-pub use cost::{Cost, CostSnapshot, Scaling, assert_cost_golden};
+pub use cost::{Cost, CostSnapshot, MeasuredCost, Scaling, assert_cost_golden};
 pub use layr_api as api;
 pub use proc::ChildGuard;
 pub use sandbox::{Cmd, Outcome, Sandbox};

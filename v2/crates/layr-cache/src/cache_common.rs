@@ -257,15 +257,64 @@ pub(crate) fn write_output_file_atomic(
     Ok(())
 }
 
-pub(crate) fn read_json_counters<T: DeserializeOwned + Default>(
-    db: &ProjectDb,
-    file_name: &str,
-) -> T {
-    let path: PathBuf = db.path().with_file_name(file_name);
+pub(crate) fn read_json_file<T: DeserializeOwned + Default>(path: &Path) -> T {
     fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
+}
+
+pub(crate) fn write_json_file<T: Serialize>(path: &Path, value: &T, tag: &str) {
+    if let Ok(bytes) = serde_json::to_vec(value) {
+        let _ = write_output_file_atomic(path, &bytes, tag, false);
+    }
+}
+
+pub(crate) fn exec_with_passthrough(
+    args: &[String],
+    detailed: impl FnOnce() -> Result<crate::action_cache::ActionExecOutcome>,
+) -> i32 {
+    match detailed() {
+        Ok(outcome) => outcome.exit_code(),
+        Err(_) => {
+            if args.is_empty() {
+                return 1;
+            }
+            run_passthrough(&args[0], &args[1..]).unwrap_or(1)
+        }
+    }
+}
+
+pub(crate) fn fetch_remote_verified<T>(
+    pool: &layr_objects::ObjectPool,
+    remote: Option<&dyn crate::action_cache::ActionCacheRemote>,
+    key: &str,
+    skip_oid: Option<ObjectId>,
+    decode: impl FnOnce(&[u8]) -> Result<T>,
+    on_error: impl FnOnce(),
+) -> Option<(ObjectId, usize, T)> {
+    let rem = remote?;
+    match rem.get_action(key) {
+        crate::action_cache::RemoteActionGet::Hit(expected_oid, raw) if skip_oid != Some(expected_oid) => {
+            if let Ok(decoded) = decode(&raw)
+                && let Ok(stored_oid) = pool.put_blob(&raw)
+                && stored_oid == expected_oid
+            {
+                return Some((stored_oid, raw.len(), decoded));
+            }
+            on_error();
+        }
+        crate::action_cache::RemoteActionGet::Error => on_error(),
+        crate::action_cache::RemoteActionGet::Hit(..) | crate::action_cache::RemoteActionGet::Miss => {}
+    }
+    None
+}
+
+pub(crate) fn read_json_counters<T: DeserializeOwned + Default>(
+    db: &ProjectDb,
+    file_name: &str,
+) -> T {
+    read_json_file(&db.path().with_file_name(file_name))
 }
 
 // Each compiler wrapper is a separate process. Lock a stable sibling because

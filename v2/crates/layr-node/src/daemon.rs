@@ -706,6 +706,15 @@ impl DaemonState {
         }
     }
 
+    fn touch_ro_mount(&self, key: &str) -> Option<Arc<SharedRoMount>> {
+        let mounts = self.ro_mounts.lock().unwrap();
+        let existing = mounts.get(key)?.clone();
+        existing
+            .last_used_seq
+            .store(self.ro_use_seq.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        Some(existing)
+    }
+
     fn ensure_shared_ro_erofs(
         &self,
         tree_id: ObjectId,
@@ -715,19 +724,13 @@ impl DaemonState {
         cache_name: Option<&str>,
     ) -> Result<(Arc<SharedRoMount>, bool, usize)> {
         let key = tree_id.to_hex();
-        if let Some(existing) = self.ro_mounts.lock().unwrap().get(&key).cloned() {
-            existing
-                .last_used_seq
-                .store(self.ro_use_seq.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        if let Some(existing) = self.touch_ro_mount(&key) {
             return Ok((existing, true, 0));
         }
 
         // Serialize cold RO mounts per node so 7 concurrent pods share one single block+EROFS attach!
         let _guard = self.ro_mount_lock.lock().unwrap();
-        if let Some(existing) = self.ro_mounts.lock().unwrap().get(&key).cloned() {
-            existing
-                .last_used_seq
-                .store(self.ro_use_seq.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        if let Some(existing) = self.touch_ro_mount(&key) {
             return Ok((existing, true, 0));
         }
 
@@ -774,62 +777,51 @@ impl DaemonState {
         fs::create_dir_all(&pod_dir)?;
         fs::create_dir_all(&merged_path)?;
 
-        if req.mode == "cow-block" {
-            // Writable 64 KiB block-CoW ext4 mount (ideal for PGDATA — zero 500 MB file copy-up!)
-            let (manifest, base_dev, prefetched) = self.load_block_device(
-                tree_id,
-                peer_url,
-                s3_url,
-                Some(&req.project),
-                req.cache_name.as_deref(),
-            )?;
-            let _ = base_dev.prefetch_hot_chunks();
-            let cow_path = pod_dir.join("cow.blk");
-            let cow_dev = Arc::new(CowBlockDevice::create(base_dev.clone(), cow_path)?);
-            let block_dev = self.attach_block_device(cow_dev)?;
-            mount_fs("ext4", block_dev.dev_path(), &merged_path, "rw,noatime,nodiratime")?;
-
-            let baseline = if manifest.baseline_mtime > 0 {
-                manifest.baseline_mtime
-            } else {
-                fallback_baseline
-            };
-            self.pod_mounts.lock().unwrap().insert(
-                req.pod_id.clone(),
-                PodMount {
-                    merged_path: merged_path.clone(),
-                    upper_path: None,
-                    pod_dir,
-                    devices: vec![base_dev],
-                    ro_keys: Vec::new(),
-                    is_cow: true,
-                    _cow_dev: Some(block_dev),
-                },
-            );
-            return Ok(MountResponse {
+        let finish_mount = |pod_mount: PodMount,
+                            upper_path: Option<String>,
+                            manifest_baseline: i64,
+                            total_bytes: u64,
+                            shared_ro_hit: bool,
+                            metadata_chunks_fetched: usize| {
+            self.pod_mounts.lock().unwrap().insert(req.pod_id.clone(), pod_mount);
+            MountResponse {
                 ok: true,
                 pod_id: req.pod_id,
                 tree_id: tree_id.to_hex(),
                 commit_oid: matched_commit,
                 merged_path: merged_path.to_string_lossy().to_string(),
-                upper_path: None,
-                baseline_mtime: baseline,
-                total_bytes: manifest.total_bytes,
-                shared_ro_hit: false,
-                metadata_chunks_fetched: prefetched,
+                upper_path,
+                baseline_mtime: if manifest_baseline > 0 { manifest_baseline } else { fallback_baseline },
+                total_bytes,
+                shared_ro_hit,
+                metadata_chunks_fetched,
                 mount_ms: t0.elapsed().as_millis() as u64,
-            });
+            }
+        };
+
+        if req.mode == "cow-block" {
+            // Writable 64 KiB block-CoW ext4 mount (ideal for PGDATA — zero 500 MB file copy-up!)
+            let (manifest, base_dev, prefetched) = self.load_block_device(
+                tree_id, peer_url, s3_url, Some(&req.project), req.cache_name.as_deref(),
+            )?;
+            let _ = base_dev.prefetch_hot_chunks();
+            let cow_dev = Arc::new(CowBlockDevice::create(base_dev.clone(), pod_dir.join("cow.blk"))?);
+            let block_dev = self.attach_block_device(cow_dev)?;
+            mount_fs("ext4", block_dev.dev_path(), &merged_path, "rw,noatime,nodiratime")?;
+            return Ok(finish_mount(
+                PodMount {
+                    merged_path: merged_path.clone(), upper_path: None, pod_dir,
+                    devices: vec![base_dev], ro_keys: Vec::new(), is_cow: true, _cow_dev: Some(block_dev),
+                },
+                None, manifest.baseline_mtime, manifest.total_bytes, false, prefetched,
+            ));
         }
 
         // Default: shared read-only EROFS (+ optional frozen `from_state` & stacked delta layers)
         // + per-pod NVMe overlayfs!
         let base_cache_name = req.cache_name.as_deref().or(Some(crate::client::DEFAULT_CACHE_NAME));
         let (base_ro, ro_hit, mut prefetched) = self.ensure_shared_ro_erofs(
-            tree_id,
-            peer_url,
-            s3_url,
-            Some(&req.project),
-            base_cache_name,
+            tree_id, peer_url, s3_url, Some(&req.project), base_cache_name,
         )?;
         let mut devices: Vec<Arc<ChunkedBlockDevice>> = Vec::new();
         let mut ro_keys: Vec<String> = vec![tree_id.to_hex()];
@@ -839,11 +831,7 @@ impl DaemonState {
                 match self.resolve_from_state_erofs_tree_id(state_id, peer_url, s3_url)? {
                     Some(state_erofs_id) => {
                         let (state_ro, _, state_pf) = self.ensure_shared_ro_erofs(
-                            state_erofs_id,
-                            peer_url,
-                            s3_url,
-                            Some(&req.project),
-                            None,
+                            state_erofs_id, peer_url, s3_url, Some(&req.project), None,
                         )?;
                         prefetched += state_pf;
                         devices.push(state_ro.device.clone());
@@ -859,11 +847,7 @@ impl DaemonState {
         for extra_hex in req.extra_lower_trees.iter().rev() {
             let extra_id = ObjectId::from_hex(extra_hex)?;
             let (extra_ro, _, extra_pf) = self.ensure_shared_ro_erofs(
-                extra_id,
-                peer_url,
-                s3_url,
-                Some(&req.project),
-                None,
+                extra_id, peer_url, s3_url, Some(&req.project), None,
             )?;
             prefetched += extra_pf;
             devices.push(extra_ro.device.clone());
@@ -872,16 +856,13 @@ impl DaemonState {
         }
         devices.push(base_ro.device.clone());
         let lower_dirs: Vec<String> = build_overlay_lowerdirs(
-            &base_ro.mount_point,
-            from_state_dir.as_deref(),
-            &extra_lower_paths,
+            &base_ro.mount_point, from_state_dir.as_deref(), &extra_lower_paths,
         )
         .into_iter()
         .map(|p| p.to_string_lossy().to_string())
         .collect();
 
-        let upper_dir = pod_dir.join("upper");
-        let work_dir = pod_dir.join("work");
+        let (upper_dir, work_dir) = (pod_dir.join("upper"), pod_dir.join("work"));
         fs::create_dir_all(&upper_dir)?;
         fs::create_dir_all(&work_dir)?;
 
@@ -892,45 +873,18 @@ impl DaemonState {
 
         let opts = format!(
             "lowerdir={},upperdir={},workdir={},index=off,metacopy=off",
-            lower_dirs.join(":"),
-            upper_dir.display(),
-            work_dir.display(),
+            lower_dirs.join(":"), upper_dir.display(), work_dir.display(),
         );
         mount_fs("overlay", Path::new("overlay"), &merged_path, &opts)?;
 
-        let baseline = if base_ro.manifest.baseline_mtime > 0 {
-            base_ro.manifest.baseline_mtime
-        } else {
-            fallback_baseline
-        };
-        let total_bytes = base_ro.manifest.total_bytes;
-
-        self.pod_mounts.lock().unwrap().insert(
-            req.pod_id.clone(),
+        let upper_str = Some(upper_dir.to_string_lossy().to_string());
+        Ok(finish_mount(
             PodMount {
-                merged_path: merged_path.clone(),
-                upper_path: Some(upper_dir.clone()),
-                pod_dir,
-                devices,
-                ro_keys,
-                is_cow: false,
-                _cow_dev: None,
+                merged_path: merged_path.clone(), upper_path: Some(upper_dir), pod_dir,
+                devices, ro_keys, is_cow: false, _cow_dev: None,
             },
-        );
-
-        Ok(MountResponse {
-            ok: true,
-            pod_id: req.pod_id,
-            tree_id: tree_id.to_hex(),
-            commit_oid: matched_commit,
-            merged_path: merged_path.to_string_lossy().to_string(),
-            upper_path: Some(upper_dir.to_string_lossy().to_string()),
-            baseline_mtime: baseline,
-            total_bytes,
-            shared_ro_hit: ro_hit,
-            metadata_chunks_fetched: prefetched,
-            mount_ms: t0.elapsed().as_millis() as u64,
-        })
+            upper_str, base_ro.manifest.baseline_mtime, base_ro.manifest.total_bytes, ro_hit, prefetched,
+        ))
     }
 
     fn handle_unmount(&self, pod_id: &str) -> Result<bool> {

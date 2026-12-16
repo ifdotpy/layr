@@ -893,12 +893,18 @@ pub fn cmd_host_stop(ctx: &CliCtx) -> Result<()> {
     Ok(())
 }
 
+fn pool_object_stats(home: &Path) -> ((u64, u64), (u64, u64)) {
+    let obj_root = home.join("objects");
+    (
+        layr_objects::ObjectPool::subdir_stats_readonly(&obj_root, "blobs"),
+        layr_objects::ObjectPool::subdir_stats_readonly(&obj_root, "git"),
+    )
+}
+
 pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
     let cfg = GlobalConfig::load_or_init(&ctx.home)?;
     let projects = Repo::list_projects(&ctx.home)?;
-    let obj_root = ctx.home.join("objects");
-    let (blob_count, blob_bytes) = layr_objects::ObjectPool::subdir_stats_readonly(&obj_root, "blobs");
-    let (git_count, git_bytes) = layr_objects::ObjectPool::subdir_stats_readonly(&obj_root, "git");
+    let ((blob_count, blob_bytes), (git_count, git_bytes)) = pool_object_stats(&ctx.home);
     let git_ver = std::process::Command::new("git").arg("--version").output().ok()
         .and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_string()).unwrap_or_else(|| "missing".into());
     let vfs_info = if cfg!(target_os = "macos") {
@@ -925,9 +931,7 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
 
 pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Option<u64>) -> Result<()> {
     if stats_only {
-        let obj_root = ctx.home.join("objects");
-        let (blob_count, blob_bytes) = layr_objects::ObjectPool::subdir_stats_readonly(&obj_root, "blobs");
-        let (git_count, git_bytes) = layr_objects::ObjectPool::subdir_stats_readonly(&obj_root, "git");
+        let ((blob_count, blob_bytes), (git_count, git_bytes)) = pool_object_stats(&ctx.home);
         println!("ObjectPool: {blob_count} blobs ({:.2} MiB) + {git_count} git objects ({:.2} MiB)",
             blob_bytes as f64 / (1024.0 * 1024.0), git_bytes as f64 / (1024.0 * 1024.0));
         if let Ok(project) = ctx.require_project()

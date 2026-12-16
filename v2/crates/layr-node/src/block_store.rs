@@ -1228,23 +1228,19 @@ impl ChunkedBlockDevice {
         let mut fetched = 0usize;
         for batch in missing.chunks(64) {
             let frames = self.fetcher.fetch_batch_with_tier(&self.rt, batch)?;
-            let frame_vec: Vec<(ObjectId, Vec<u8>, FetchTier)> = frames
+            let decoded: Vec<Result<(ObjectId, Arc<Vec<u8>>, Vec<u8>, FetchTier)>> = frames
                 .into_iter()
-                .map(|(oid, (frame, tier))| (oid, frame, tier))
-                .collect();
-            let decoded: Vec<Result<(ObjectId, Vec<u8>, Vec<u8>, FetchTier)>> = frame_vec
+                .collect::<Vec<_>>()
                 .into_par_iter()
-                .map(|(oid, frame, tier)| {
-                    match decode_and_verify_blob_frame(&oid, &frame)? {
-                        DecodedBlobFrame::Raw(payload) => Ok((oid, payload, frame, tier)),
-                        _ => bail!("expected raw chunk frame for {oid}"),
-                    }
+                .map(|(oid, (frame, tier))| match decode_and_verify_blob_frame(&oid, &frame)? {
+                    DecodedBlobFrame::Raw(payload) => Ok((oid, Arc::new(payload), frame, tier)),
+                    _ => bail!("expected raw chunk frame for {oid}"),
                 })
                 .collect();
             for item in decoded {
                 let (oid, payload, frame, tier) = item?;
                 self.stats.record_remote_hit(tier, frame.len() as u64);
-                self.lru.lock().unwrap().insert(oid, Arc::new(payload));
+                self.lru.lock().unwrap().insert(oid, payload);
                 let _ = self.nvme_tx.try_send((oid, frame));
                 fetched += 1;
             }

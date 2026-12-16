@@ -65,6 +65,8 @@ define_costs! {
     ActionHits,
     ActionMisses,
     ActionPassthroughs,
+    // CLI invocation sentinel (layr-cli/src/main.rs, incremented when --cost-out is active)
+    CliInvocations,
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -129,9 +131,15 @@ pub fn snapshot() -> CostSnapshot {
     CostSnapshot(map)
 }
 
-/// Write the current cost snapshot atomically via an exclusively created unique
-/// sibling temp file (never overwrites unrelated files, cleans up on any error).
-pub fn write_snapshot(path: &Path) -> Result<()> {
+/// CLI cost report emitted by `--cost-out <path>`, pairing the clap-resolved
+/// top-level command name with its deterministic counter snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CostReport {
+    pub command: String,
+    pub counters: CostSnapshot,
+}
+
+fn write_json_atomic(path: &Path, body: &str) -> Result<()> {
     use std::io::Write;
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -140,7 +148,6 @@ pub fn write_snapshot(path: &Path) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let body = format!("{}\n", serde_json::to_string_pretty(&snapshot())?);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".layr-cost-{}-{seq}.tmp", std::process::id()));
 
@@ -161,6 +168,18 @@ pub fn write_snapshot(path: &Path) -> Result<()> {
         return Err(err);
     }
     Ok(())
+}
+
+/// Write the current cost snapshot atomically via an exclusively created unique
+/// sibling temp file (never overwrites unrelated files, cleans up on any error).
+pub fn write_snapshot(path: &Path) -> Result<()> {
+    write_json_atomic(path, &format!("{}\n", serde_json::to_string_pretty(&snapshot())?))
+}
+
+/// Write the clap-resolved top-level command name and current cost snapshot atomically.
+pub fn write_report(path: &Path, command: &str) -> Result<()> {
+    let report = CostReport { command: command.to_string(), counters: snapshot() };
+    write_json_atomic(path, &format!("{}\n", serde_json::to_string_pretty(&report)?))
 }
 
 #[cfg(test)]

@@ -79,6 +79,16 @@ mod tests {
         p
     }
 
+    fn test_node_cfg(dir: &std::path::Path) -> NodeDaemonConfig {
+        NodeDaemonConfig {
+            socket_path: dir.join("node.sock"),
+            data_root: dir.join("data"),
+            mount_root: dir.join("mounts"),
+            layr_home: dir.join("home"),
+            ..NodeDaemonConfig::default()
+        }
+    }
+
     #[test]
     fn erofs_roundtrip_large_dir_symlink_and_chunked_nbd_read() {
         let dir = tmp_dir("erofs-nbd");
@@ -533,13 +543,7 @@ mod tests {
         let dir = tmp_dir("prom-metrics");
         let rt = tokio::runtime::Runtime::new().unwrap();
 
-        let cfg = NodeDaemonConfig {
-            socket_path: dir.join("node.sock"),
-            data_root: dir.join("data"),
-            mount_root: dir.join("mounts"),
-            layr_home: dir.join("home"),
-            ..NodeDaemonConfig::default()
-        };
+        let cfg = test_node_cfg(&dir);
         assert_eq!(cfg.metrics_listen, None);
 
         let state = Arc::new(DaemonState::new(cfg.clone(), rt.handle().clone()).unwrap());
@@ -784,14 +788,7 @@ mod tests {
         assert_eq!(rbuf, wbuf);
 
         // 5. Verify NodeHealthResponse reports resolved block_backend.
-        let cfg = NodeDaemonConfig {
-            socket_path: dir.join("node.sock"),
-            data_root: dir.join("data"),
-            mount_root: dir.join("mounts"),
-            layr_home: dir.join("home"),
-            block_backend: BlockBackendMode::Nbd,
-            ..NodeDaemonConfig::default()
-        };
+        let cfg = NodeDaemonConfig { block_backend: BlockBackendMode::Nbd, ..test_node_cfg(&dir) };
         let st = DaemonState::new(cfg, rt.handle().clone()).unwrap();
         assert_eq!(st.handle_health().block_backend, "nbd");
 
@@ -836,13 +833,7 @@ mod tests {
         // 2. Verify DaemonState::resolve_from_state_dir materializes both EROFS & cache Tree states!
         let dir = tmp_dir("from-state");
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let cfg = NodeDaemonConfig {
-            socket_path: dir.join("node.sock"),
-            data_root: dir.join("data"),
-            mount_root: dir.join("mounts"),
-            layr_home: dir.join("home"),
-            ..NodeDaemonConfig::default()
-        };
+        let cfg = test_node_cfg(&dir);
         let state_daemon = DaemonState::new(cfg.clone(), rt.handle().clone()).unwrap();
 
         // 2a. Frozen EROFS delta tree (`node freeze` format)
@@ -1016,13 +1007,7 @@ mod tests {
     fn from_state_erofs_detection_state_dir_pruning_and_lazy_hotset_window() {
         let dir = tmp_dir("v253-universal");
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let cfg = NodeDaemonConfig {
-            socket_path: dir.join("node.sock"),
-            data_root: dir.join("data"),
-            mount_root: dir.join("mounts"),
-            layr_home: dir.join("home"),
-            ..NodeDaemonConfig::default()
-        };
+        let cfg = test_node_cfg(&dir);
         let state = DaemonState::new(cfg.clone(), rt.handle().clone()).unwrap();
 
         // 1. EROFS tree -> `resolve_from_state_erofs_tree_id` returns `Some(tree_id)` for lazy NBD mount.
@@ -1173,15 +1158,9 @@ mod tests {
         let cfg = NodeDaemonConfig {
             socket_path: dir.join("api.sock"),
             data_root: dir.join("node-data"),
-            mount_root: dir.join("mounts"),
-            layr_home: dir.join("home"),
-            peer_url: None,
-            s3_prefix: None,
             mem_cache_mb: 16,
-            default_uid: 1000,
-            default_gid: 1000,
             block_backend: BlockBackendMode::Nbd,
-            metrics_listen: None,
+            ..test_node_cfg(&dir)
         };
         let state = DaemonState::new(cfg, rt.handle().clone()).unwrap();
         assert_eq!(state.handle_health().nvme_pool_bytes, 0);

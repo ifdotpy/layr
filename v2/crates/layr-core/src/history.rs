@@ -23,11 +23,30 @@ pub(crate) type GitStep = Option<(GitOid, u32)>;
 
 fn count_bytes_needle(hay: &[u8], needle: &[u8]) -> usize {
     if needle.is_empty() || hay.len() < needle.len() { return 0; }
+    count_with_finder(hay, &memchr::memmem::Finder::new(needle))
+}
+
+fn count_with_finder(hay: &[u8], finder: &memchr::memmem::Finder<'_>) -> usize {
+    let nlen = finder.needle().len();
+    if nlen == 0 || hay.len() < nlen { return 0; }
     let (mut n, mut i) = (0, 0);
-    while i + needle.len() <= hay.len() {
-        if &hay[i..i + needle.len()] == needle { n += 1; i += needle.len(); } else { i += 1; }
+    while let Some(pos) = finder.find(&hay[i..]) {
+        n += 1;
+        i += pos + nlen;
     }
     n
+}
+
+fn git_tree_name_cmp(an: &[u8], am: u32, bn: &[u8], bm: u32) -> std::cmp::Ordering {
+    let n = an.len().min(bn.len());
+    match an[..n].cmp(&bn[..n]) {
+        std::cmp::Ordering::Equal => {
+            let ca = an.get(n).copied().or_else(|| (am == 0o040000).then_some(b'/')).unwrap_or(0);
+            let cb = bn.get(n).copied().or_else(|| (bm == 0o040000).then_some(b'/')).unwrap_or(0);
+            ca.cmp(&cb)
+        }
+        o => o,
+    }
 }
 type StepCache<'a> = HashMap<(GitOid, &'a str), GitStep>;
 
@@ -74,6 +93,124 @@ impl CommitGraph {
             self.nodes[id].parents = Some(parents.iter().map(|p| self.id(p)).collect());
         }
         Ok(self.nodes[id].parents.as_deref().unwrap())
+    }
+
+    /// Exact O(branch) fast path when `main` has a 1-parent chain `m_0 -> ... -> m_k` (`k <= max_steps`)
+    /// intercepting every ancestor path from `head` (zero timestamp assumptions).
+    /// Because `m_0..m_{k-1}` each have 1 parent, `ancestors(main) = {m_0..m_{k-1}} ∪ ancestors(m_k)`, so any
+    /// node `v` above the chain cannot lie in `ancestors(m_k)` (that would form a cycle `m_k ->* v ->* m_j ->* m_k`),
+    /// and `{m_0..m_{min_idx-1}}` are exclusively reachable from `main`.
+    fn try_linear_main_fast_path(
+        &mut self,
+        stmt: &mut rusqlite::Statement,
+        head_id: usize,
+        main_id: usize,
+        max_steps: usize,
+    ) -> Result<Option<(usize, usize, Vec<Arc<str>>)>> {
+        let mut chain_idx: HashMap<usize, usize> = HashMap::from([(main_id, 0)]);
+        let (mut chain_tail, mut chain_can_extend) = (main_id, true);
+        let extend_once = |g: &mut Self, stmt: &mut rusqlite::Statement, idx: &mut HashMap<usize, usize>, tail: &mut usize, open: &mut bool| -> Result<Option<usize>> {
+            if !*open || idx.len() > max_steps { return Ok(None); }
+            let mp = g.parents(stmt, *tail)?;
+            if mp.len() == 1 && idx.insert(mp[0], idx.len()).is_none() {
+                *tail = mp[0];
+                return Ok(Some(mp[0]));
+            }
+            *open = false;
+            Ok(None)
+        };
+
+        // Lazy lockstep probe + exact verification against `chain_idx`.
+        // `self.nodes` caches parents, so re-walking after a chain hit executes zero extra SQL.
+        let mut expanded_in_probe = HashSet::from([head_id]);
+        loop {
+            let (mut queue, mut seen) = (VecDeque::from([head_id]), HashSet::from([head_id]));
+            let (mut head_only, mut min_idx, mut unresolved, mut chain_hit_expanded) = (Vec::new(), None::<usize>, false, false);
+            while let Some(id) = queue.pop_front() {
+                if let Some(&idx) = chain_idx.get(&id) {
+                    min_idx = Some(min_idx.map_or(idx, |m| m.min(idx)));
+                    continue;
+                }
+                if head_only.len() >= max_steps { unresolved = true; break; }
+                head_only.push(id);
+                let parents: Vec<usize> = self.parents(stmt, id)?.to_vec();
+                if parents.is_empty() { unresolved = true; break; }
+                for p in parents {
+                    if let Some(&idx) = chain_idx.get(&p) {
+                        min_idx = Some(min_idx.map_or(idx, |m| m.min(idx)));
+                    } else if seen.insert(p) {
+                        expanded_in_probe.insert(p);
+                        queue.push_back(p);
+                    }
+                }
+                if !queue.is_empty()
+                    && let Some(next) = extend_once(self, stmt, &mut chain_idx, &mut chain_tail, &mut chain_can_extend)?
+                    && expanded_in_probe.contains(&next)
+                {
+                    chain_hit_expanded = true;
+                    break;
+                }
+            }
+            if !unresolved && !chain_hit_expanded && let Some(behind) = min_idx {
+                let top = head_only.iter().take(3).map(|&i| self.nodes[i].oid.clone()).collect();
+                return Ok(Some((head_only.len(), behind, top)));
+            }
+            if chain_hit_expanded { continue; }
+            if extend_once(self, stmt, &mut chain_idx, &mut chain_tail, &mut chain_can_extend)?.is_none() {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn mark_ancestors(
+        &mut self,
+        stmt: &mut rusqlite::Statement,
+        start: usize,
+        bit: u8,
+        marks: &mut Vec<u8>,
+    ) -> Result<Vec<usize>> {
+        let mut queue = VecDeque::from([start]);
+        let mut order = Vec::new();
+        while let Some(id) = queue.pop_front() {
+            if marks.len() <= id {
+                marks.resize(self.nodes.len(), 0);
+            }
+            if marks[id] & bit != 0 {
+                continue;
+            }
+            marks[id] |= bit;
+            order.push(id);
+            let parents: Vec<usize> = self.parents(stmt, id)?.to_vec();
+            queue.extend(parents);
+        }
+        Ok(order)
+    }
+
+    /// Exact Git-compatible symmetric commit count (`git rev-list --left-right --count main...head`)
+    /// plus up to 3 commits exclusively reachable from `head` (strictly O(V+E), skew-proof).
+    fn ahead_behind(&mut self, conn: &rusqlite::Connection, head: &str, main: &str) -> Result<(usize, usize, Vec<Arc<str>>)> {
+        let (head_id, main_id) = (self.id(head), self.id(main));
+        if head_id == main_id {
+            return Ok((0, 0, Vec::new()));
+        }
+        let mut stmt = conn.prepare_cached(Self::PARENTS)?;
+        if let Some(res) = self.try_linear_main_fast_path(&mut stmt, head_id, main_id, 64)? {
+            return Ok(res);
+        }
+        let mut marks = Vec::new();
+        marks.resize(self.nodes.len(), 0u8);
+        let head_order = self.mark_ancestors(&mut stmt, head_id, 1, &mut marks)?;
+        let main_order = self.mark_ancestors(&mut stmt, main_id, 2, &mut marks)?;
+        marks.resize(self.nodes.len(), 0);
+        let ahead = head_order.iter().filter(|&&id| marks[id] == 1).count();
+        let behind = main_order.iter().filter(|&&id| marks[id] == 2).count();
+        let top = head_order
+            .into_iter()
+            .filter(|&id| marks[id] == 1)
+            .take(3)
+            .map(|id| self.nodes[id].oid.clone())
+            .collect();
+        Ok((ahead, behind, top))
     }
 
     fn merge_base(&mut self, conn: &rusqlite::Connection, a: &str, b: &str) -> Result<Option<String>> {
@@ -394,6 +531,50 @@ impl Repo {
     pub(crate) fn resolve_git_path_oid(&self, root: &str, path: &str) -> Result<GitStep> {
         self.resolve_git_path_cached(root, path, &mut HashMap::new())
     }
+}
+
+pub(crate) struct ShardedBlobCounts {
+    shards: [std::sync::Mutex<HashMap<GitOid, usize>>; 16],
+}
+
+impl Default for ShardedBlobCounts {
+    fn default() -> Self {
+        Self { shards: std::array::from_fn(|_| std::sync::Mutex::new(HashMap::new())) }
+    }
+}
+
+impl ShardedBlobCounts {
+    fn get(&self, oid: &GitOid) -> Option<usize> {
+        self.shards[(oid.0[0] & 0x0f) as usize].lock().unwrap().get(oid).copied()
+    }
+    fn insert(&self, oid: GitOid, count: usize) {
+        self.shards[(oid.0[0] & 0x0f) as usize].lock().unwrap().insert(oid, count);
+    }
+}
+
+impl Repo {
+    pub(crate) fn filter_git_pickaxe_batch(
+        &self,
+        batch: Vec<(CommitRecord, Vec<String>)>,
+        nb: &[u8],
+        norm_paths: &[String],
+        shared_blobs: &ShardedBlobCounts,
+    ) -> Vec<Result<Option<CommitRecord>>> {
+        use rayon::prelude::*;
+        batch
+            .into_par_iter()
+            .map_init(
+                || (HashMap::new(), HashMap::new()),
+                |(sc, bc), (c, ptrees)| {
+                    if self.git_commit_matches_pickaxe_shared(&c.tree_id, &ptrees, nb, norm_paths, sc, bc, Some(shared_blobs))? {
+                        Ok(Some(c))
+                    } else {
+                        Ok(None)
+                    }
+                },
+            )
+            .collect()
+    }
 
     pub(crate) fn git_commit_matches_pickaxe<'p>(
         &self,
@@ -404,19 +585,34 @@ impl Repo {
         step_cache: &mut StepCache<'p>,
         blob_cache: &mut HashMap<GitOid, usize>,
     ) -> Result<bool> {
+        self.git_commit_matches_pickaxe_shared(tree_id, parent_trees, nb, norm_paths, step_cache, blob_cache, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn git_commit_matches_pickaxe_shared<'p>(
+        &self,
+        tree_id: &str,
+        parent_trees: &[String],
+        nb: &[u8],
+        norm_paths: &'p [String],
+        step_cache: &mut StepCache<'p>,
+        blob_cache: &mut HashMap<GitOid, usize>,
+        shared_blobs: Option<&ShardedBlobCounts>,
+    ) -> Result<bool> {
         if parent_trees.iter().any(|pt| pt == tree_id) { return Ok(false); }
+        let finder = memchr::memmem::Finder::new(nb);
         let mut differs = |pt: Option<&str>| -> Result<bool> {
             if !norm_paths.is_empty() {
                 for p in norm_paths {
                     let ce = self.resolve_git_path_cached(tree_id, p, step_cache)?;
                     let oe = match pt { Some(t) => self.resolve_git_path_cached(t, p, step_cache)?, None => None };
-                    if self.git_entry_pickaxe_diff(ce, oe, nb, blob_cache)? { return Ok(true); }
+                    if self.git_entry_pickaxe_diff(ce, oe, &finder, blob_cache, shared_blobs)? { return Ok(true); }
                 }
                 Ok(false)
             } else {
                 let ce = Some((GitOid::from_hex(tree_id)?, 0o040000));
                 let oe = pt.map(GitOid::from_hex).transpose()?.map(|id| (id, 0o040000));
-                self.git_entry_pickaxe_diff(ce, oe, nb, blob_cache)
+                self.git_entry_pickaxe_diff(ce, oe, &finder, blob_cache, shared_blobs)
             }
         };
         if parent_trees.is_empty() { return differs(None); }
@@ -424,14 +620,19 @@ impl Repo {
         Ok(true)
     }
 
-    fn git_entry_pickaxe_diff(&self, cur: GitStep, old: GitStep, nb: &[u8], cache: &mut HashMap<GitOid, usize>) -> Result<bool> {
+    fn git_entry_pickaxe_diff(&self, cur: GitStep, old: GitStep, finder: &memchr::memmem::Finder<'_>, cache: &mut HashMap<GitOid, usize>, shared: Option<&ShardedBlobCounts>) -> Result<bool> {
         if cur == old { return Ok(false); }
         let mut count_blob = |oid: GitOid| -> Result<usize> {
             if let Some(&n) = cache.get(&oid) { return Ok(n); }
+            if let Some(s) = shared && let Some(n) = s.get(&oid) {
+                cache.insert(oid, n);
+                return Ok(n);
+            }
             let (kind, bytes) = self.pool.get_git_object(&oid)?;
             if kind != GitObjKind::Blob { bail!("expected Git blob {oid}, got {kind:?}"); }
-            let n = count_bytes_needle(&bytes, nb);
+            let n = count_with_finder(&bytes, finder);
             cache.insert(oid, n);
+            if let Some(s) = shared { s.insert(oid, n); }
             Ok(n)
         };
         let is_dir = |e: GitStep| matches!(e, Some((_, 0o040000)));
@@ -442,23 +643,55 @@ impl Repo {
         }
         if let Some((id, _)) = cur.filter(|&(_, m)| m != 0o040000 && m != 0o160000) && count_blob(id)? > 0 { return Ok(true); }
         if let Some((id, _)) = old.filter(|&(_, m)| m != 0o040000 && m != 0o160000) && count_blob(id)? > 0 { return Ok(true); }
-        let load_dir = |e: GitStep| -> Result<HashMap<Vec<u8>, (GitOid, u32)>> {
-            let Some((id, _)) = e.filter(|&(_, m)| m == 0o040000) else { return Ok(HashMap::new()); };
+        let load_raw = |e: GitStep| -> Result<Option<Vec<u8>>> {
+            let Some((id, _)) = e.filter(|&(_, m)| m == 0o040000) else { return Ok(None); };
             let (kind, raw) = self.pool.get_git_object(&id)?;
             if kind != GitObjKind::Tree { bail!("expected Git tree {id}, got {kind:?}"); }
-            let mut map = HashMap::new();
-            for entry in layr_objects::git_tree_entries(&raw) {
-                let (name, oid, mode) = entry?;
-                map.insert(name.to_vec(), (oid, mode));
-            }
-            Ok(map)
+            Ok(Some(raw))
         };
-        let (cm, om) = (load_dir(cur)?, load_dir(old)?);
-        for (n, &ce) in &cm {
-            if self.git_entry_pickaxe_diff(Some(ce), om.get(n).copied(), nb, cache)? { return Ok(true); }
+        fn parse_entries(raw: &[u8]) -> Result<Vec<(&[u8], GitOid, u32)>> {
+            let mut out = Vec::new();
+            let mut sorted = true;
+            for entry in layr_objects::git_tree_entries(raw) {
+                let (name, oid, mode) = entry?;
+                if sorted && let Some(&(pn, _, pm)) = out.last() && git_tree_name_cmp(pn, pm, name, mode).is_gt() {
+                    sorted = false;
+                }
+                out.push((name, oid, mode));
+            }
+            if !sorted { out.sort_by(|a, b| git_tree_name_cmp(a.0, a.2, b.0, b.2)); }
+            Ok(out)
         }
-        for (n, &oe) in &om {
-            if !cm.contains_key(n) && self.git_entry_pickaxe_diff(None, Some(oe), nb, cache)? { return Ok(true); }
+        let (craw, oraw) = (load_raw(cur)?, load_raw(old)?);
+        let cm = match craw.as_deref() { Some(r) => parse_entries(r)?, None => Vec::new() };
+        let om = match oraw.as_deref() { Some(r) => parse_entries(r)?, None => Vec::new() };
+        let (mut i, mut j) = (0, 0);
+        while i < cm.len() || j < om.len() {
+            match (cm.get(i), om.get(j)) {
+                (Some(&(cn, cid, cmod)), Some(&(on, oid, omod))) => match git_tree_name_cmp(cn, cmod, on, omod) {
+                    std::cmp::Ordering::Equal => {
+                        if self.git_entry_pickaxe_diff(Some((cid, cmod)), Some((oid, omod)), finder, cache, shared)? { return Ok(true); }
+                        i += 1; j += 1;
+                    }
+                    std::cmp::Ordering::Less => {
+                        if self.git_entry_pickaxe_diff(Some((cid, cmod)), None, finder, cache, shared)? { return Ok(true); }
+                        i += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        if self.git_entry_pickaxe_diff(None, Some((oid, omod)), finder, cache, shared)? { return Ok(true); }
+                        j += 1;
+                    }
+                },
+                (Some(&(_, cid, cmod)), None) => {
+                    if self.git_entry_pickaxe_diff(Some((cid, cmod)), None, finder, cache, shared)? { return Ok(true); }
+                    i += 1;
+                }
+                (None, Some(&(_, oid, omod))) => {
+                    if self.git_entry_pickaxe_diff(None, Some((oid, omod)), finder, cache, shared)? { return Ok(true); }
+                    j += 1;
+                }
+                (None, None) => break,
+            }
         }
         Ok(false)
     }
@@ -804,24 +1037,17 @@ impl Repo {
             st.head_has_conflicts = query.conn.query_row("SELECT has_conflicts FROM commits WHERE oid = ?1",
                 [head], |r| r.get(0)).optional()?.unwrap_or(false);
             st.unlanded_paths = query.unlanded(head)?;
-            let base = query.base(head)?;
-            if let Some(main) = &query.main && main != head {
-                let mut stmt = query.conn.prepare("SELECT parents_json, message_blob FROM commits WHERE oid = ?1")?;
-                for (start, count, limit) in [(head, &mut st.base_ahead, usize::MAX), (main, &mut st.base_behind, 1000)] {
-                    let mut oid = start.clone();
-                    let mut seen = HashSet::new();
-                    while oid != base && *count < limit && seen.insert(oid.clone()) {
-                        let Some((raw, msg)) = stmt.query_row([&oid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))).optional()? else { break };
-                        *count += 1;
-                        if start == head && st.ahead_commits.len() < 3 {
-                            st.ahead_commits.push(layr_api::CompactCommit {
-                                oid: crate::short_oid(&oid),
-                                subject: String::from_utf8_lossy(&msg).lines().next().unwrap_or("").trim().to_owned(),
-                            });
-                        }
-                        let Some(parent) = serde_json::from_str::<Vec<String>>(&raw)?.into_iter().next() else { break };
-                        oid = parent;
-                    }
+            if let Some(main) = query.main.clone() && main != *head {
+                let (ahead, behind, top_oids) = query.graph.ahead_behind(&query.conn, head, &main)?;
+                st.base_ahead = ahead;
+                st.base_behind = behind;
+                let mut msg_stmt = query.conn.prepare_cached("SELECT message_blob FROM commits WHERE oid = ?1")?;
+                for oid in top_oids {
+                    let msg: Vec<u8> = msg_stmt.query_row([oid.as_ref()], |r| r.get(0)).optional()?.unwrap_or_default();
+                    st.ahead_commits.push(layr_api::CompactCommit {
+                        oid: crate::short_oid(&oid),
+                        subject: String::from_utf8_lossy(&msg).lines().next().unwrap_or("").trim().to_owned(),
+                    });
                 }
             }
         }

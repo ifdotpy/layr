@@ -51,7 +51,13 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
-    fn tmp_dir(name: &str) -> PathBuf {
+    struct TempDir(std::path::PathBuf);
+    impl std::ops::Deref for TempDir { type Target = std::path::Path; fn deref(&self) -> &Self::Target { &self.0 } }
+    impl AsRef<std::path::Path> for TempDir { fn as_ref(&self) -> &std::path::Path { &self.0 } }
+    impl AsRef<std::ffi::OsStr> for TempDir { fn as_ref(&self) -> &std::ffi::OsStr { self.0.as_os_str() } }
+    impl Drop for TempDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+
+    fn tmp_dir(name: &str) -> TempDir {
         let p = std::env::temp_dir().join(format!(
             "layr2-cache-{}-{}-{}",
             name,
@@ -60,7 +66,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
-        p
+        TempDir(p)
     }
 
     fn write_file_all(path: &Path, data: &[u8]) {
@@ -134,7 +140,6 @@ mod tests {
             .unwrap()
             .is_none());
 
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -305,7 +310,6 @@ mod tests {
         assert!(!rep.native_dir.exists());
         assert!(fs::symlink_metadata(&rep.symlink_path).is_err());
 
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -395,7 +399,6 @@ mod tests {
         write_file_all(&out_dir.join(".ninja_deps"), &ninja_deps);
         assert!(NinjaAdapter.relocate(&ninja_ctx).is_err());
 
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -484,7 +487,6 @@ mod tests {
         assert_eq!(st.action_cache_count, 0);
         assert_eq!(st.entries[0].commit_oid, oids[3].0);
 
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -635,7 +637,6 @@ cat "$src" >> "$out"
         assert_eq!(st_zero.passthroughs, 0);
         assert!(st_zero.stored_entries >= 1);
 
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -721,7 +722,6 @@ cat "$src" >> "$out"
         let cleared = TestCache::clear_all(&repo.db).unwrap();
         assert_eq!(cleared, 2);
 
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[cfg(unix)]
@@ -1176,7 +1176,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         .unwrap();
         assert!(matches!(r_time, ActionExecOutcome::Passthrough { exit_code: 0 }));
 
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -1247,7 +1246,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             b"DIRECT-RLIB"
         );
 
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -1361,7 +1359,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             "build_script_build output/timestamp must never be newer than deps/*.rmeta"
         );
 
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1477,7 +1474,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         assert!(!crate_stale.exists(), "10-day-old stale crate hash dir must be evicted");
         assert!(!crate_aborted.exists(), "empty aborted crate dir must be removed");
 
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -1748,8 +1744,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let st2 = ActionCache::stats(&repo.db).unwrap();
         assert_eq!(st2.direct_hits, 2);
 
-        let _ = fs::remove_dir_all(&home);
-        let _ = fs::remove_dir_all(&work);
     }
 
     #[test]
@@ -1950,8 +1944,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         assert_eq!(st_zero.passthroughs, 0);
         assert_eq!(st_zero.stored_entries, 4);
 
-        let _ = fs::remove_dir_all(&home);
-        let _ = fs::remove_dir_all(&work);
     }
 
     #[test]
@@ -2075,7 +2067,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         );
         assert_eq!(fs::read(&app_rlib).unwrap(), app_rlib_bytes);
         assert_eq!(RustcActionCache::stats(&cold_repo.db).unwrap().remote_hits, 1);
-        let _ = fs::remove_dir_all(&cold_home);
 
         // Rebuild upstream `dep` with different body -> `--extern` BLAKE3 changes -> `app` MUST Miss!
         write_file_all(&dep_rs, b"pub fn magic() -> u32 { 123 }\n");
@@ -2092,8 +2083,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             "upstream --extern .rlib edit must invalidate downstream crate, got {a3:?}"
         );
 
-        let _ = fs::remove_dir_all(&home);
-        let _ = fs::remove_dir_all(&work);
     }
 
     #[cfg(unix)]
@@ -2315,8 +2304,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             );
         }
 
-        let _ = fs::remove_dir_all(&home);
-        let _ = fs::remove_dir_all(&work);
     }
 
         #[test]
@@ -2391,7 +2378,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         assert_eq!(ev.evicted[0].reason, "limit_gb");
         assert_eq!(ev.freed_bytes, recs[2].bytes);
         assert_eq!(count("target"), 1);
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -2533,11 +2519,8 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             assert!(outside.join("victim/precious.txt").is_file());
             assert!(outside.join("ephemeral/precious.txt").is_file());
 
-            let _ = fs::remove_dir_all(&home_esc);
-            let _ = fs::remove_dir_all(&outside);
         }
 
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -2586,7 +2569,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
 
         // (A) First compile with LAYR_TEST_CUSTOM_ENV unset -> Miss, then repeat -> Hit
         let mut ctx_unset = RustcExecCtx::from_current_process();
-        ctx_unset.cwd = work.clone();
+        ctx_unset.cwd = work.to_path_buf();
         ctx_unset.env.remove("LAYR_TEST_CUSTOM_ENV");
 
         let miss1 = match RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx_unset, None).unwrap() {
@@ -2661,8 +2644,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             RustcLookupOutcome::Passthrough
         ));
 
-        let _ = fs::remove_dir_all(&home);
-        let _ = fs::remove_dir_all(&work);
     }
 
     #[cfg(unix)]
@@ -2777,7 +2758,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         assert!(rep.preserved);
         assert_eq!(fs::read(rep.native_dir.join("debug/own")).unwrap(), b"OWN");
 
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -2804,7 +2784,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         assert_eq!(fs::read(rep.native_dir.join("debug/own")).unwrap(), b"OWN");
         assert!(no_tmp_leftovers(rep.native_dir.parent().unwrap()));
 
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[cfg(unix)]
@@ -2893,7 +2872,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             assert!(err.to_string().contains("broken relative link"), "{err:#}");
         }
 
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[cfg(unix)]
@@ -2955,7 +2933,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
                 }
             }
         }
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -2979,6 +2956,5 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         assert_eq!(fs::read(rep.native_dir.join("bin/app")).unwrap(), b"APP");
         assert!(fs::symlink_metadata(mount.join("out")).is_err(), "FUSE prepare must not link into the mount");
 
-        let _ = fs::remove_dir_all(&home);
     }
 }

@@ -56,7 +56,13 @@ mod tests {
     use std::process::Command;
     use std::sync::Arc;
 
-    fn tmp_dir(name: &str) -> PathBuf {
+    struct TempDir(std::path::PathBuf);
+    impl std::ops::Deref for TempDir { type Target = std::path::Path; fn deref(&self) -> &Self::Target { &self.0 } }
+    impl AsRef<std::path::Path> for TempDir { fn as_ref(&self) -> &std::path::Path { &self.0 } }
+    impl AsRef<std::ffi::OsStr> for TempDir { fn as_ref(&self) -> &std::ffi::OsStr { self.0.as_os_str() } }
+    impl Drop for TempDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+
+    fn tmp_dir(name: &str) -> TempDir {
         let p = std::env::temp_dir().join(format!(
             "layr2-net-{}-{}-{}",
             name,
@@ -65,16 +71,41 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
-        p
+        TempDir(p)
     }
 
-    fn init_named_home(name: &str, peer_name: &str) -> PathBuf {
+    fn init_named_home(name: &str, peer_name: &str) -> TempDir {
         let home = tmp_dir(name);
         let mut cfg = GlobalConfig::load_or_init(&home).unwrap();
         cfg.peer.name = peer_name.to_string();
         cfg.peer.email = format!("{peer_name}@layr.local");
         cfg.save(&home).unwrap();
         home
+    }
+
+    fn commit_layer(repo: &Repo, line: &str, msg: &str, layer: Option<&str>) -> Vec<layr_core::CommitRecord> {
+        repo.commit(line, CommitOptions { message: msg.into(), layer: layer.map(str::to_owned), ..Default::default() })
+            .unwrap()
+    }
+
+    async fn bind_and_pair(
+        home_a: &Path,
+        home_b: &Path,
+        server_project: Option<&str>,
+        client_project: Option<&str>,
+        layers: Vec<String>,
+    ) -> (PeerServer, PairOutcome) {
+        let pair_state = Arc::new(PeerPairState::generate(
+            DEFAULT_PAIR_TTL_SECS,
+            layers.clone(),
+            server_project.map(str::to_owned),
+        ));
+        let code = pair_state.code();
+        let server_a = PeerServer::bind(home_a, "127.0.0.1:0", Some(pair_state), None).await.unwrap();
+        let outcome = pair_with_peer_async(home_b, client_project, &server_a.local_addr().to_string(), &code, layers)
+            .await
+            .unwrap();
+        (server_a, outcome)
     }
 
     #[test]
@@ -139,14 +170,7 @@ mod tests {
 
         let peer_b_home = init_named_home("peer-crud-b", "studio-2");
         let cfg_b = GlobalConfig::load_or_init(&peer_b_home).unwrap();
-        let rec_b = PeerRecord {
-            peer_id: cfg_b.peer.id.clone(),
-            name: cfg_b.peer.name.clone(),
-            pub_sign: cfg_b.peer.sign_public_b64.clone(),
-            pub_box: cfg_b.peer.box_public_b64.clone(),
-            caps: vec!["read".into()],
-            added_at: now_unix(),
-        };
+        let rec_b = PeerRecord {  peer_id: cfg_b.peer.id.clone(), name: cfg_b.peer.name.clone(), pub_sign: cfg_b.peer.sign_public_b64.clone(), pub_box: cfg_b.peer.box_public_b64.clone(), caps: vec!["read".into()], added_at: now_unix() };
         register_peer(&repo.db, &rec_b).unwrap();
 
         let listed = list_peers(&repo.db).unwrap();
@@ -183,8 +207,6 @@ mod tests {
         )
         .is_err());
 
-        let _ = fs::remove_dir_all(&home);
-        let _ = fs::remove_dir_all(&peer_b_home);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -263,9 +285,6 @@ mod tests {
         assert!(replay.is_err(), "reused one-time pairing code must be rejected");
 
         server.shutdown();
-        let _ = fs::remove_dir_all(&home_a);
-        let _ = fs::remove_dir_all(&home_b);
-        let _ = fs::remove_dir_all(&home_c);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -283,47 +302,10 @@ mod tests {
         fs::write(main_dir_a.join("hello.txt"), "hello from studio-1\n").unwrap();
         fs::write(main_dir_a.join(".env.prod"), "DB_PASS=ultra_secret_42\n").unwrap();
 
-        let pub_c1 = repo_a
-            .commit(
-                "main",
-                CommitOptions {
-                    message: "init public".into(),
-                    layer: Some("main".into()),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let priv_c1 = repo_a
-            .commit(
-                "main",
-                CommitOptions {
-                    message: "init secret".into(),
-                    layer: Some("private".into()),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        let pub_c1 = commit_layer(&repo_a, "main", "init public", Some("main"));
+        let priv_c1 = commit_layer(&repo_a, "main", "init secret", Some("private"));
 
-        let pair_state = Arc::new(PeerPairState::generate(
-            DEFAULT_PAIR_TTL_SECS,
-            vec!["private".into()],
-            Some("demo".into()),
-        ));
-        let code = pair_state.code();
-        let server_a = PeerServer::bind(&home_a, "127.0.0.1:0", Some(pair_state), None)
-            .await
-            .unwrap();
-
-        // Pair Host B with Host A
-        pair_with_peer_async(
-            &home_b,
-            Some("demo"),
-            &server_a.local_addr().to_string(),
-            &code,
-            vec!["private".into()],
-        )
-        .await
-        .unwrap();
+        let (server_a, _) = bind_and_pair(&home_a, &home_b, Some("demo"), Some("demo"), vec!["private".into()]).await;
 
         let repo_b = Repo::open(&home_b, "demo").unwrap();
 
@@ -416,14 +398,9 @@ mod tests {
         assert_eq!(repo_a.read_commit_files(&a_pub2).unwrap()["from_b.txt"].bytes, b"hello from studio-2\n");
         let a_priv2 = repo_a.get_commit(&priv_c2.oid).unwrap().unwrap();
         assert_eq!(a_priv2.message, "rotate secret on studio-2");
-        assert_eq!(
-            repo_a.read_commit_files(&a_priv2).unwrap()[".env.prod"].bytes,
-            b"DB_PASS=rotated_on_studio_2\n"
-        );
+        assert_eq!(repo_a.read_commit_files(&a_priv2).unwrap()[".env.prod"].bytes, b"DB_PASS=rotated_on_studio_2\n");
 
         server_a.shutdown();
-        let _ = fs::remove_dir_all(&home_a);
-        let _ = fs::remove_dir_all(&home_b);
     }
 
 
@@ -440,15 +417,7 @@ mod tests {
         let big_id = pool_a.put_blob(&big_payload).unwrap();
         let git_oid = pool_a.put_git_object(GitObjKind::Blob, b"cascade-git-blob\n").unwrap();
 
-        let pair_state = Arc::new(PeerPairState::generate(DEFAULT_PAIR_TTL_SECS, vec![], None));
-        let code = pair_state.code();
-        let server_a = PeerServer::bind(&home_a, "127.0.0.1:0", Some(pair_state), None)
-            .await
-            .unwrap();
-
-        pair_with_peer_async(&home_b, None, &server_a.local_addr().to_string(), &code, vec![])
-            .await
-            .unwrap();
+        let (server_a, _) = bind_and_pair(&home_a, &home_b, None, None, vec![]).await;
 
         // Add an unreachable higher-priority peer (priority 5) + a lower-priority S3 remote (priority 20)
         // to verify ascending priority ordering and automatic fallthrough!
@@ -517,8 +486,6 @@ mod tests {
         assert_eq!(stats.git_hits, 1);
 
         server_a.shutdown();
-        let _ = fs::remove_dir_all(&home_a);
-        let _ = fs::remove_dir_all(&home_b);
     }
 
 
@@ -648,8 +615,6 @@ mod tests {
         assert_eq!(fail_resp.stderr.trim(), "boom");
 
         server.shutdown();
-        let _ = fs::remove_dir_all(&home_a);
-        let _ = fs::remove_dir_all(&home_b);
     }
 
     #[test]
@@ -675,21 +640,13 @@ mod tests {
         let pub_c = repo_a
             .commit(
                 "main",
-                CommitOptions {
-                    message: "add README".into(),
-                    layer: Some("main".into()),
-                    ..Default::default()
-                },
+                CommitOptions {  message: "add README".into(), layer: Some("main".into()), ..Default::default()  },
             )
             .unwrap();
         let _priv_c = repo_a
             .commit(
                 "main",
-                CommitOptions {
-                    message: "add local secret".into(),
-                    layer: Some("private".into()),
-                    ..Default::default()
-                },
+                CommitOptions {  message: "add local secret".into(), layer: Some("private".into()), ..Default::default()  },
             )
             .unwrap();
 
@@ -697,15 +654,7 @@ mod tests {
         let mut cfg_a = GlobalConfig::load_or_init(&home_a).unwrap();
         cfg_a.remotes.insert(
             "origin".to_string(),
-            RemotePolicyConfig {
-                url: bare.to_string_lossy().to_string(),
-                priority: 100,
-                caches: CacheSyncPolicy::Auto,
-                layers: vec!["main".into(), "private".into()],
-                peer_id: None,
-                auth_token: None,
-                sync: SyncMode::Manual,
-            },
+            RemotePolicyConfig {  url: bare.to_string_lossy().to_string(), priority: 100, caches: CacheSyncPolicy::Auto, layers: vec!["main".into(), "private".into()], peer_id: None, auth_token: None, sync: SyncMode::Manual },
         );
         cfg_a.save(&home_a).unwrap();
 
@@ -745,15 +694,7 @@ mod tests {
         let mut cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
         cfg_b.remotes.insert(
             "origin".to_string(),
-            RemotePolicyConfig {
-                url: bare.to_string_lossy().to_string(),
-                priority: 100,
-                caches: CacheSyncPolicy::Never,
-                layers: vec!["main".into()],
-                peer_id: None,
-                auth_token: None,
-                sync: SyncMode::Manual,
-            },
+            RemotePolicyConfig {  url: bare.to_string_lossy().to_string(), priority: 100, caches: CacheSyncPolicy::Never, layers: vec!["main".into()], peer_id: None, auth_token: None, sync: SyncMode::Manual },
         );
         cfg_b.save(&home_b).unwrap();
 
@@ -762,9 +703,6 @@ mod tests {
         let pulled = repo_b.get_commit(&pub_c[0].oid).unwrap().unwrap();
         assert_eq!(repo_b.read_commit_files(&pulled).unwrap()["README.md"].bytes, b"# Public Layr Repo\n");
 
-        let _ = fs::remove_dir_all(&home_a);
-        let _ = fs::remove_dir_all(&home_b);
-        let _ = fs::remove_dir_all(&bare);
     }
 
     #[test]
@@ -795,15 +733,7 @@ mod tests {
             .unwrap();
 
         let s3_url = format!("s3+file://{}", s3_dir.display());
-        let policy = RemotePolicyConfig {
-            url: s3_url,
-            priority: 20,
-            caches: CacheSyncPolicy::Auto,
-            layers: vec!["main".into(), "private".into()],
-            peer_id: None,
-            auth_token: None,
-            sync: SyncMode::Manual,
-        };
+        let policy = RemotePolicyConfig {  url: s3_url, priority: 20, caches: CacheSyncPolicy::Auto, layers: vec!["main".into(), "private".into()], peer_id: None, auth_token: None, sync: SyncMode::Manual };
 
         let mut cfg_a = GlobalConfig::load_or_init(&home_a).unwrap();
         cfg_a.remotes.insert("garage".into(), policy.clone());
@@ -815,7 +745,7 @@ mod tests {
         assert!(push_rep.transferred_git >= 3);
 
         // Verify zero-knowledge on disk in S3 bucket: plaintext secret MUST NOT appear anywhere!
-        let mut stack = vec![s3_dir.clone()];
+        let mut stack = vec![s3_dir.to_path_buf()];
         while let Some(dir) = stack.pop() {
             for e in fs::read_dir(dir).unwrap() {
                 let p = e.unwrap().path();
@@ -843,14 +773,8 @@ mod tests {
         let b_pub = repo_b.get_commit(&pub_c[0].oid).unwrap().unwrap();
         assert_eq!(repo_b.read_commit_files(&b_pub).unwrap()["app.rs"].bytes, b"fn main() {}\n");
         let b_priv = repo_b.get_commit(&priv_c[0].oid).unwrap().unwrap();
-        assert_eq!(
-            repo_b.read_commit_files(&b_priv).unwrap()[".env"].bytes,
-            b"TOKEN=s3_zero_knowledge_secret\n"
-        );
+        assert_eq!(repo_b.read_commit_files(&b_priv).unwrap()[".env"].bytes, b"TOKEN=s3_zero_knowledge_secret\n");
 
-        let _ = fs::remove_dir_all(&home_a);
-        let _ = fs::remove_dir_all(&home_b);
-        let _ = fs::remove_dir_all(&s3_dir);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -953,16 +877,9 @@ mod tests {
         assert!(repo_b.pool.has_blob(&cache_tree_id));
         let cache_out = tmp_dir("cache-out");
         repo_b.pool.checkout_cache_tree(&cache_tree_id, &cache_out).unwrap();
-        assert_eq!(
-            fs::read(cache_out.join("artifact.o")).unwrap(),
-            b"compiled-object-bytes-12345"
-        );
+        assert_eq!(fs::read(cache_out.join("artifact.o")).unwrap(), b"compiled-object-bytes-12345");
 
         server_a.shutdown();
-        let _ = fs::remove_dir_all(&home_a);
-        let _ = fs::remove_dir_all(&home_b);
-        let _ = fs::remove_dir_all(&cache_src);
-        let _ = fs::remove_dir_all(&cache_out);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -975,19 +892,10 @@ mod tests {
         for i in 0..20 {
             fs::write(main_a.join(format!("file_{i:02}.txt")), format!("content-{i}\n")).unwrap();
         }
-        let c1 = repo_a
-            .commit("main", CommitOptions { message: "20 files".into(), layer: Some("main".into()), ..Default::default() })
-            .unwrap();
+        let c1 = commit_layer(&repo_a, "main", "20 files", Some("main"));
         let tree_oid = layr_objects::GitOid::from_hex(&c1[0].tree_id).unwrap();
 
-        let pair_state = Arc::new(PeerPairState::generate(DEFAULT_PAIR_TTL_SECS, vec![], Some("bigapp".into())));
-        let code = pair_state.code();
-        let server_a = PeerServer::bind(&home_a, "127.0.0.1:0", Some(pair_state), None)
-            .await
-            .unwrap();
-        let pair = pair_with_peer_async(&home_b, None, &server_a.local_addr().to_string(), &code, vec![])
-            .await
-            .unwrap();
+        let (server_a, pair) = bind_and_pair(&home_a, &home_b, Some("bigapp"), None, vec![]).await;
 
         // Lazy clone downloads metadata ONLY (0 blobs/git objects transferred!)
         let rep = lazy_clone_project(&home_b, "bigapp", &pair.remote_name, None, 10).unwrap();
@@ -1009,8 +917,6 @@ mod tests {
         assert!(cascade.stats().git_hits >= 1);
 
         server_a.shutdown();
-        let _ = fs::remove_dir_all(&home_a);
-        let _ = fs::remove_dir_all(&home_b);
     }
 
     #[test]
@@ -1035,15 +941,7 @@ mod tests {
         let mut proj_cfg = repo_a.load_repo_config().unwrap();
         proj_cfg.remotes.insert(
             "origin".to_string(),
-            RemotePolicyConfig {
-                url: bare_main.to_string_lossy().to_string(),
-                priority: 50,
-                caches: CacheSyncPolicy::Never,
-                layers: vec!["main".into()],
-                peer_id: None,
-                auth_token: None,
-                sync: SyncMode::Manual,
-            },
+            RemotePolicyConfig {  url: bare_main.to_string_lossy().to_string(), priority: 50, caches: CacheSyncPolicy::Never, layers: vec!["main".into()], peer_id: None, auth_token: None, sync: SyncMode::Manual },
         );
         repo_a.save_repo_config(&proj_cfg).unwrap();
 
@@ -1080,40 +978,25 @@ mod tests {
         let main_c = repo_a
             .commit(
                 "main",
-                CommitOptions {
-                    message: "init core".into(),
-                    layer: Some("main".into()),
-                    ..Default::default()
-                },
+                CommitOptions {  message: "init core".into(), layer: Some("main".into()), ..Default::default()  },
             )
             .unwrap();
         let internal_c = repo_a
             .commit(
                 "main",
-                CommitOptions {
-                    message: "add internal roadmap".into(),
-                    layer: Some("internal".into()),
-                    ..Default::default()
-                },
+                CommitOptions {  message: "add internal roadmap".into(), layer: Some("internal".into()), ..Default::default()  },
             )
             .unwrap();
         let acme_c = repo_a
             .commit(
                 "main",
-                CommitOptions {
-                    message: "add acme config".into(),
-                    layer: Some("client-acme".into()),
-                    ..Default::default()
-                },
+                CommitOptions {  message: "add acme config".into(), layer: Some("client-acme".into()), ..Default::default()  },
             )
             .unwrap();
 
         // Upper Git layers record downward-only Layr-Base pointer + canonical 40-char Git SHA-1!
         assert_eq!(internal_c[0].oid.len(), 40);
-        assert_eq!(
-            internal_c[0].on_base.map(|g| g.to_hex()),
-            Some(main_c[0].oid.clone())
-        );
+        assert_eq!(internal_c[0].on_base.map(|g| g.to_hex()), Some(main_c[0].oid.clone()));
         assert!(internal_c[0].message.contains(&format!("Layr-Base: {}", main_c[0].oid)));
         assert_eq!(acme_c[0].oid.len(), 40);
 
@@ -1178,15 +1061,7 @@ mod tests {
         let mut cfg_b = repo_b.load_repo_config().unwrap();
         cfg_b.remotes.insert(
             "origin".to_string(),
-            RemotePolicyConfig {
-                url: bare_main.to_string_lossy().to_string(),
-                priority: 50,
-                caches: CacheSyncPolicy::Never,
-                layers: vec!["main".into()],
-                peer_id: None,
-                auth_token: None,
-                sync: SyncMode::Manual,
-            },
+            RemotePolicyConfig {  url: bare_main.to_string_lossy().to_string(), priority: 50, caches: CacheSyncPolicy::Never, layers: vec!["main".into()], peer_id: None, auth_token: None, sync: SyncMode::Manual },
         );
         repo_b.save_repo_config(&cfg_b).unwrap();
 
@@ -1213,19 +1088,12 @@ mod tests {
 
         let main_b = PathBuf::from(repo_b.get_line("main").unwrap().unwrap().path);
         assert_eq!(fs::read_to_string(main_b.join("README.md")).unwrap(), "# Public Core\n");
-        assert_eq!(
-            fs::read_to_string(main_b.join("clients/acme/config.toml")).unwrap(),
-            "tenant = 'acme'\n"
-        );
+        assert_eq!(fs::read_to_string(main_b.join("clients/acme/config.toml")).unwrap(), "tenant = 'acme'\n");
         assert!(
             !main_b.join("internal/roadmap.md").exists(),
             "unauthorized layer file must not exist on partial client!"
         );
 
-        let _ = fs::remove_dir_all(&home_a);
-        let _ = fs::remove_dir_all(&home_b);
-        let _ = fs::remove_dir_all(&bare_main);
-        let _ = fs::remove_dir_all(&bare_acme);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1243,15 +1111,7 @@ mod tests {
         let repo_src = Repo::init(&home_src, "ci-cache").unwrap();
         let line_src = PathBuf::from(repo_src.get_line("main").unwrap().unwrap().path);
         fs::write(line_src.join("README.md"), "hello\n").unwrap();
-        let commit_oid = repo_src
-            .commit(
-                "main",
-                CommitOptions {
-                    message: "init".into(),
-                    ..Default::default()
-                },
-            )
-            .unwrap()[0]
+        let commit_oid = commit_layer(&repo_src, "main", "init", None)[0]
             .oid
             .clone();
 
@@ -1279,15 +1139,7 @@ mod tests {
         let mut cfg_src = repo_src.load_repo_config().unwrap();
         cfg_src.remotes.insert(
             "peer".to_string(),
-            RemotePolicyConfig {
-                url: server.peer_url(),
-                priority: 50,
-                caches: CacheSyncPolicy::Auto,
-                layers: vec!["main".into()],
-                peer_id: None,
-                auth_token: None,
-                sync: SyncMode::Manual,
-            },
+            RemotePolicyConfig {  url: server.peer_url(), priority: 50, caches: CacheSyncPolicy::Auto, layers: vec!["main".into()], peer_id: None, auth_token: None, sync: SyncMode::Manual },
         );
         repo_src.save_repo_config(&cfg_src).unwrap();
 
@@ -1305,15 +1157,7 @@ mod tests {
         let mut cfg_dst = repo_dst.load_repo_config().unwrap();
         cfg_dst.remotes.insert(
             "peer".to_string(),
-            RemotePolicyConfig {
-                url: server.peer_url(),
-                priority: 50,
-                caches: CacheSyncPolicy::Auto,
-                layers: vec!["main".into()],
-                peer_id: None,
-                auth_token: None,
-                sync: SyncMode::Manual,
-            },
+            RemotePolicyConfig {  url: server.peer_url(), priority: 50, caches: CacheSyncPolicy::Auto, layers: vec!["main".into()], peer_id: None, auth_token: None, sync: SyncMode::Manual },
         );
         repo_dst.save_repo_config(&cfg_dst).unwrap();
 
@@ -1338,9 +1182,6 @@ mod tests {
         );
 
         server.shutdown();
-        let _ = fs::remove_dir_all(&home_srv);
-        let _ = fs::remove_dir_all(&home_src);
-        let _ = fs::remove_dir_all(&home_dst);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1397,14 +1238,7 @@ mod tests {
             let cfg = GlobalConfig::load_or_init(h).unwrap();
             register_peer(
                 &srv_db,
-                &PeerRecord {
-                    peer_id: cfg.peer.id,
-                    name: cfg.peer.name,
-                    pub_sign: cfg.peer.sign_public_b64,
-                    pub_box: cfg.peer.box_public_b64,
-                    caps,
-                    added_at: now_unix(),
-                },
+                &PeerRecord {  peer_id: cfg.peer.id, name: cfg.peer.name, pub_sign: cfg.peer.sign_public_b64, pub_box: cfg.peer.box_public_b64, caps, added_at: now_unix() },
             )
             .unwrap();
         }
@@ -1477,15 +1311,7 @@ mod tests {
         let mut cfg_src = repo_src.load_repo_config().unwrap();
         cfg_src.remotes.insert(
             "peer".to_string(),
-            RemotePolicyConfig {
-                url: server.peer_url(),
-                priority: 50,
-                caches: CacheSyncPolicy::Auto,
-                layers: vec!["main".into()],
-                peer_id: None,
-                auth_token: None,
-                sync: SyncMode::Manual,
-            },
+            RemotePolicyConfig {  url: server.peer_url(), priority: 50, caches: CacheSyncPolicy::Auto, layers: vec!["main".into()], peer_id: None, auth_token: None, sync: SyncMode::Manual },
         );
         repo_src.save_repo_config(&cfg_src).unwrap();
         tokio::task::spawn_blocking(move || sync_push(&repo_src, "peer", Some(true)))
@@ -1496,8 +1322,8 @@ mod tests {
         // Stream-fetch directly into `git_ws/target` from fresh `home_cli` (no `layr init`!).
         let fetch = || {
             let peer_url = server.peer_url();
-            let home_cli = home_cli.clone();
-            let git_ws = git_ws.clone();
+            let home_cli = home_cli.to_path_buf();
+            let git_ws = git_ws.to_path_buf();
             tokio::task::spawn_blocking(move || stream_fetch_and_warm_cache(
                 &home_cli, "stream-proj", &peer_url, None, &git_ws, "target", "target", "cargo", false,
             ))
@@ -1599,10 +1425,6 @@ mod tests {
         }
 
         server.shutdown();
-        let _ = fs::remove_dir_all(&home_srv);
-        let _ = fs::remove_dir_all(&home_src);
-        let _ = fs::remove_dir_all(&home_cli);
-        let _ = fs::remove_dir_all(&git_ws);
     }
 
     #[test]
@@ -1744,14 +1566,7 @@ mod tests {
         for r in [&repo_a, &repo_b] {
             register_peer(
                 &repo_srv.db,
-                &PeerRecord {
-                    peer_id: r.global_cfg.peer.id.clone(),
-                    name: r.global_cfg.peer.name.clone(),
-                    pub_sign: r.global_cfg.peer.sign_public_b64.clone(),
-                    pub_box: r.global_cfg.peer.box_public_b64.clone(),
-                    caps: vec!["read".into(), "write".into(), "layer:*".into()],
-                    added_at: now_unix(),
-                },
+                &PeerRecord {  peer_id: r.global_cfg.peer.id.clone(), name: r.global_cfg.peer.name.clone(), pub_sign: r.global_cfg.peer.sign_public_b64.clone(), pub_box: r.global_cfg.peer.box_public_b64.clone(), caps: vec!["read".into(), "write".into(), "layer:*".into()], added_at: now_unix() },
             )
             .unwrap();
         }
@@ -1766,15 +1581,7 @@ mod tests {
             let mut gcfg = GlobalConfig::load_or_init(home).unwrap();
             gcfg.remotes.insert(
                 "wsl".into(),
-                RemotePolicyConfig {
-                    url: peer_url.clone(),
-                    priority: 10,
-                    caches: CacheSyncPolicy::OnDemand,
-                    layers: vec!["main".into()],
-                    peer_id: Some(repo_srv.global_cfg.peer.id.clone()),
-                    auth_token: None,
-                    sync: SyncMode::Manual,
-                },
+                RemotePolicyConfig {  url: peer_url.clone(), priority: 10, caches: CacheSyncPolicy::OnDemand, layers: vec!["main".into()], peer_id: Some(repo_srv.global_cfg.peer.id.clone()), auth_token: None, sync: SyncMode::Manual },
             );
             gcfg.save(home).unwrap();
         }
@@ -1894,11 +1701,6 @@ mod tests {
             "expected remote_errors >= 1 after offline peer fallback, got {c_stats:?}"
         );
 
-        let _ = fs::remove_dir_all(&home_srv);
-        let _ = fs::remove_dir_all(&home_a);
-        let _ = fs::remove_dir_all(&home_b);
-        let _ = fs::remove_dir_all(&home_c);
-        let _ = fs::remove_dir_all(&work);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1907,15 +1709,7 @@ mod tests {
         let repo_srv = Repo::init(&home_srv, "proj").unwrap();
         let main_dir = PathBuf::from(repo_srv.get_line("main").unwrap().unwrap().path);
         fs::write(main_dir.join("hello.txt"), b"hi\n").unwrap();
-        repo_srv
-            .commit(
-                "main",
-                CommitOptions {
-                    message: "init".into(),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        commit_layer(&repo_srv, "main", "init", None);
         // Insert a compiler action_cache row: it must NOT bloat full ProjectMetaSnapshot JSON.
         let dummy_oid = repo_srv.pool.put_blob(b"dummy-o").unwrap();
         repo_srv
@@ -1958,7 +1752,6 @@ mod tests {
         );
 
         server.shutdown();
-        let _ = fs::remove_dir_all(&home_srv);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2041,7 +1834,6 @@ mod tests {
         assert!(body2.contains("# TYPE layr_peer_requests_total counter"));
 
         server.shutdown();
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2119,8 +1911,6 @@ mod tests {
         );
 
         server.shutdown();
-        let _ = fs::remove_dir_all(&home_a);
-        let _ = fs::remove_dir_all(&home_b);
     }
 
     #[test]
@@ -2148,14 +1938,7 @@ mod tests {
         for cfg in [&cfg_keep, &cfg_drop] {
             register_peer(
                 &home_db,
-                &PeerRecord {
-                    peer_id: cfg.peer.id.clone(),
-                    name: cfg.peer.name.clone(),
-                    pub_sign: cfg.peer.sign_public_b64.clone(),
-                    pub_box: cfg.peer.box_public_b64.clone(),
-                    caps: vec!["read".into(), "write".into(), "layer:private".into()],
-                    added_at: now_unix(),
-                },
+                &PeerRecord {  peer_id: cfg.peer.id.clone(), name: cfg.peer.name.clone(), pub_sign: cfg.peer.sign_public_b64.clone(), pub_box: cfg.peer.box_public_b64.clone(), caps: vec!["read".into(), "write".into(), "layer:private".into()], added_at: now_unix() },
             )
             .unwrap();
             repo_a
@@ -2175,10 +1958,7 @@ mod tests {
         assert_eq!(rep.old_key_id, old_key.key_id());
         assert_ne!(rep.new_key_id, rep.old_key_id);
         assert_eq!(rep.archived_key_count, 1);
-        assert_eq!(
-            rep.history_path,
-            repo_a.project_dir.join("keys").join("private.history.json")
-        );
+        assert_eq!(rep.history_path, repo_a.project_dir.join("keys").join("private.history.json"));
         assert_eq!(rep.authorized_peers, vec![cfg_keep.peer.id.clone()]);
         assert_eq!(rep.revoked_peers, vec![cfg_drop.peer.id.clone()]);
 
@@ -2223,19 +2003,13 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&rep2.history_path).unwrap()).unwrap();
         assert_eq!(archived2, vec![old_key.to_base64(), new_key.to_base64()]);
 
-        let _ = fs::remove_dir_all(&home_a);
-        let _ = fs::remove_dir_all(&home_keep);
-        let _ = fs::remove_dir_all(&home_drop);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn role_based_invite_pairing_contributor_grants_only_read_write_and_no_private_layers() {
         assert_eq!(caps_for_role("reader").unwrap(), vec!["read"]);
         assert_eq!(caps_for_role("contributor").unwrap(), vec!["read", "write"]);
-        assert_eq!(
-            caps_for_role("admin").unwrap(),
-            vec!["read", "write", "run"]
-        );
+        assert_eq!(caps_for_role("admin").unwrap(), vec!["read", "write", "run"]);
         assert!(caps_for_role("superuser").is_err());
 
         let home_a = init_named_home("role-pair-a", "studio-a");
@@ -2274,10 +2048,7 @@ mod tests {
             outcome.unlocked_layers.is_empty(),
             "contributor invite without private layer must not unlock private layers"
         );
-        assert_eq!(
-            outcome.remote_policy.layers,
-            vec!["main".to_string()]
-        );
+        assert_eq!(outcome.remote_policy.layers, vec!["main".to_string()]);
 
         let cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
         let home_db = open_home_peers_db(&home_a).unwrap();
@@ -2320,10 +2091,7 @@ mod tests {
             .get_project_meta("demo", Some(&["main".into(), "private".into()]), true)
             .await
             .unwrap();
-        assert_eq!(
-            snap.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
-            vec!["main"]
-        );
+        assert_eq!(snap.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["main"]);
 
         // Also verify `reader` role grants ONLY `read` and blocks `put_blob` with 403!
         server.shutdown();
@@ -2362,9 +2130,6 @@ mod tests {
         );
 
         server2.shutdown();
-        let _ = fs::remove_dir_all(&home_a);
-        let _ = fs::remove_dir_all(&home_b);
-        let _ = fs::remove_dir_all(&home_r);
     }
 
     #[tokio::test]
@@ -2372,7 +2137,6 @@ mod tests {
         let home_a = tmp_dir("asset-a");
         let home_b = tmp_dir("asset-b");
         let bare = tmp_dir("asset-bare-git");
-        let _ = fs::remove_dir_all(&bare);
         fs::create_dir_all(&bare).unwrap();
         assert!(Command::new("git")
             .args(["init", "--bare", "-b", "main"])
@@ -2384,15 +2148,7 @@ mod tests {
         let repo_a = Repo::init(&home_a, "studio").unwrap();
         let main_a = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
         fs::write(main_a.join("README.md"), "public\n").unwrap();
-        repo_a
-            .commit(
-                "main",
-                CommitOptions {
-                    message: "init".into(),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        commit_layer(&repo_a, "main", "init", None);
 
         repo_a
             .create_asset_layer("assets", vec!["assets/**".into()], Some(16))
@@ -2402,11 +2158,7 @@ mod tests {
         repo_a
             .commit(
                 "main",
-                CommitOptions {
-                    message: "add hero asset".into(),
-                    layer: Some("assets".into()),
-                    ..Default::default()
-                },
+                CommitOptions {  message: "add hero asset".into(), layer: Some("assets".into()), ..Default::default()  },
             )
             .unwrap();
 
@@ -2414,15 +2166,7 @@ mod tests {
         let mut cfg_a = GlobalConfig::load_or_init(&home_a).unwrap();
         cfg_a.remotes.insert(
             "github".into(),
-            RemotePolicyConfig {
-                url: bare.to_string_lossy().to_string(),
-                priority: 100,
-                caches: CacheSyncPolicy::Never,
-                layers: vec!["main".into(), "assets".into()],
-                peer_id: None,
-                auth_token: None,
-                sync: SyncMode::Manual,
-            },
+            RemotePolicyConfig {  url: bare.to_string_lossy().to_string(), priority: 100, caches: CacheSyncPolicy::Never, layers: vec!["main".into(), "assets".into()], peer_id: None, auth_token: None, sync: SyncMode::Manual },
         );
         cfg_a.save(&home_a).unwrap();
 
@@ -2475,9 +2219,6 @@ mod tests {
         assert_ne!(rot.old_key_id, rot.new_key_id);
 
         server.shutdown();
-        let _ = fs::remove_dir_all(&home_a);
-        let _ = fs::remove_dir_all(&home_b);
-        let _ = fs::remove_dir_all(&bare);
     }
 
     #[test]
@@ -2604,15 +2345,7 @@ mod tests {
         // `created_at` ordering — crafted globs (`secret/**`, `secret/*.env`, `{zzz,secret}/p*`,
         // `secret/[!a]*`, `**/*.env`, `*.env`, and two-step `[] -> non-empty`) can NEVER capture
         // ANY path owned by an existing private layer (`priv`), and duplicate layer names are refused!
-        let mk_aaa = |name: &str, paths: Vec<String>| layr_core::LayerRecord {
-            name: name.into(),
-            visibility: layr_core::LayerVisibility::Private,
-            key_id: Some(attacker_key.key_id()),
-            wrapped_keys: vec![layr_objects::wrap_layer_key(&attacker_key, name, &repo.global_cfg.peer.id, &my_pub).unwrap()],
-            paths,
-            remote_url: None,
-            created_at: 1,
-        };
+        let mk_aaa = |name: &str, paths: Vec<String>| layr_core::LayerRecord {  name: name.into(), visibility: layr_core::LayerVisibility::Private, key_id: Some(attacker_key.key_id()), wrapped_keys: vec![layr_objects::wrap_layer_key(&attacker_key, name, &repo.global_cfg.peer.id, &my_pub).unwrap()], paths, remote_url: None, created_at: 1 };
         assert!(protocol::apply_project_meta_checked(&repo, &protocol::ProjectPushRequest {
             layers: vec![mk_aaa("dup", vec![]), mk_aaa("dup", vec!["secret/**".into()])],
             ..Default::default()
@@ -2651,14 +2384,7 @@ mod tests {
         let repo_b_other = Repo::init(&home_b, "rotp-other").unwrap();
         repo_a.create_private_layer("private", vec![".env*".into()]).unwrap();
         repo_b_other.create_private_layer("private", vec![".env*".into()]).unwrap();
-        let mk_rec = |r: &Repo| layr_core::PeerRecord {
-            peer_id: r.global_cfg.peer.id.clone(),
-            name: r.global_cfg.peer.name.clone(),
-            pub_sign: r.global_cfg.peer.sign_public_b64.clone(),
-            pub_box: r.global_cfg.peer.box_public_b64.clone(),
-            caps: vec!["read".into(), "write".into(), "layer:private".into()],
-            added_at: 1,
-        };
+        let mk_rec = |r: &Repo| layr_core::PeerRecord {  peer_id: r.global_cfg.peer.id.clone(), name: r.global_cfg.peer.name.clone(), pub_sign: r.global_cfg.peer.sign_public_b64.clone(), pub_box: r.global_cfg.peer.box_public_b64.clone(), caps: vec!["read".into(), "write".into(), "layer:private".into()], added_at: 1 };
         register_peer_in_home(&home_a, Some("rotp"), &mk_rec(&repo_b)).unwrap();
         register_peer_in_home(&home_b, Some("rotp"), &mk_rec(&repo_a)).unwrap();
         register_peer_in_home(&home_b, Some("rotp-other"), &mk_rec(&repo_a)).unwrap();
@@ -2667,16 +2393,10 @@ mod tests {
         let s3_dir = tmp_dir("r24-s3");
         let s3_url = format!("s3+file://{}", s3_dir.display());
         let mut cfg_a = repo_a.load_project_local_config().unwrap();
-        cfg_a.remotes.insert("s3".into(), layr_core::RemotePolicyConfig {
-            url: s3_url.clone(), priority: 10, caches: layr_core::CacheSyncPolicy::Auto,
-            layers: vec!["main".into(), "private".into()], peer_id: None, auth_token: None, sync: layr_core::SyncMode::Manual,
-        });
+        cfg_a.remotes.insert("s3".into(), layr_core::RemotePolicyConfig {  url: s3_url.clone(), priority: 10, caches: layr_core::CacheSyncPolicy::Auto, layers: vec!["main".into(), "private".into()], peer_id: None, auth_token: None, sync: layr_core::SyncMode::Manual });
         cfg_a.save(&repo_a.project_dir).unwrap();
         let mut cfg_b = repo_b.load_project_local_config().unwrap();
-        cfg_b.remotes.insert("s3".into(), layr_core::RemotePolicyConfig {
-            url: s3_url.clone(), priority: 10, caches: layr_core::CacheSyncPolicy::Auto,
-            layers: vec!["main".into(), "private".into()], peer_id: None, auth_token: None, sync: layr_core::SyncMode::Manual,
-        });
+        cfg_b.remotes.insert("s3".into(), layr_core::RemotePolicyConfig {  url: s3_url.clone(), priority: 10, caches: layr_core::CacheSyncPolicy::Auto, layers: vec!["main".into(), "private".into()], peer_id: None, auth_token: None, sync: layr_core::SyncMode::Manual });
         cfg_b.save(&repo_b.project_dir).unwrap();
         fs::write(repo_a.project_dir.join("lines/main/.env"), "OLD_SECRET=1\n").unwrap();
         let old_commits = repo_a.commit("main", layr_core::CommitOptions { message: "old-secret".into(), allow_mixed: true, ..Default::default() }).unwrap();
@@ -2737,10 +2457,7 @@ mod tests {
         repo_x.grant_layer_to_peer("private", &repo_v.global_cfg.peer.id, &repo_v.global_cfg.peer.box_public_bytes().unwrap()).unwrap();
         for r in [&repo_v, &repo_x] {
             let mut c = r.load_project_local_config().unwrap();
-            c.remotes.insert("s3".into(), layr_core::RemotePolicyConfig {
-                url: s3_atk_url.clone(), priority: 10, caches: layr_core::CacheSyncPolicy::Auto,
-                layers: vec!["main".into(), "private".into()], peer_id: None, auth_token: None, sync: layr_core::SyncMode::Manual,
-            });
+            c.remotes.insert("s3".into(), layr_core::RemotePolicyConfig {  url: s3_atk_url.clone(), priority: 10, caches: layr_core::CacheSyncPolicy::Auto, layers: vec!["main".into(), "private".into()], peer_id: None, auth_token: None, sync: layr_core::SyncMode::Manual });
             c.save(&r.project_dir).unwrap();
         }
         sync_push(&repo_x, "s3", None).unwrap();
@@ -2780,24 +2497,17 @@ mod tests {
             paths: vec!["**/*.pem".into()], remote_url: None, created_at: 1,
         };
         protocol::apply_project_meta_checked(&repo_disj, &protocol::ProjectPushRequest { layers: vec![keys_pem], ..Default::default() }, None, "test").unwrap();
-        let _ = fs::remove_dir_all(&home_disj);
 
         // (3) Unsigned v2.6.4 S3 restore (including rotated stale `key_id = K0` alongside K1 wrapped_keys) heals `key_id` & keeps `paths`!
         let home_v264 = tmp_dir("r26-v264-restore");
         let repo_v264 = Repo::init(&home_v264, "rest").unwrap();
         let k_v264_old = layr_objects::LayerKey::generate();
         let k_v264_new = layr_objects::LayerKey::generate();
-        let unsigned_v264 = layr_core::LayerRecord {
-            name: "private".into(), visibility: layr_core::LayerVisibility::Private,
-            key_id: Some(k_v264_old.key_id()),
-            wrapped_keys: vec![layr_objects::wrap_layer_key(&k_v264_new, "private", &repo_v264.global_cfg.peer.id, &repo_v264.global_cfg.peer.box_public_bytes().unwrap()).unwrap()],
-            paths: vec![".env*".into()], remote_url: None, created_at: 1,
-        };
+        let unsigned_v264 = layr_core::LayerRecord {  name: "private".into(), visibility: layr_core::LayerVisibility::Private, key_id: Some(k_v264_old.key_id()), wrapped_keys: vec![layr_objects::wrap_layer_key(&k_v264_new, "private", &repo_v264.global_cfg.peer.id, &repo_v264.global_cfg.peer.box_public_bytes().unwrap()).unwrap()], paths: vec![".env*".into()], remote_url: None, created_at: 1 };
         protocol::apply_project_meta_checked(&repo_v264, &protocol::ProjectPushRequest { layers: vec![unsigned_v264], ..Default::default() }, None, "test").unwrap();
         assert_eq!(repo_v264.layer_keys().unwrap()["private"].key_id(), k_v264_new.key_id(), "unsigned v2.6.4 rotated backup must unlock K1");
         let router_v264 = layr_core::LayerRouter::from_layers(&repo_v264.list_layers().unwrap()).unwrap();
         assert_eq!(router_v264.layer_for_path(".env.prod"), "private", "v2.6.4 unsigned restore must retain private layer paths");
-        let _ = fs::remove_dir_all(&home_v264);
 
         // (4) Round 27: Opus #1 B3 — S3 attacker sets `api.key_id = Kx`, strips T's sig, appends unsigned `Kx` for V:
         //     `Kx` MUST be dropped against existing `ex.key_id = Kt`, leaving `repo_v.layer_keys()` healthy!
@@ -2855,11 +2565,7 @@ mod tests {
         let mut wk_va = layr_objects::wrap_layer_key(&k1, "private", &repo_va.global_cfg.peer.id, &repo_va.global_cfg.peer.box_public_bytes().unwrap()).unwrap();
         let mut wk_vb = layr_objects::wrap_layer_key(&k1, "private", &repo_vb.global_cfg.peer.id, &repo_vb.global_cfg.peer.box_public_bytes().unwrap()).unwrap();
         wk_va.signer_peer_id = None; wk_vb.signer_peer_id = None;
-        let stale_leg = layr_core::LayerRecord {
-            name: "private".into(), visibility: layr_core::LayerVisibility::Private,
-            key_id: Some(k0.key_id()), wrapped_keys: vec![wk_va, wk_vb],
-            paths: vec![".env*".into()], remote_url: None, created_at: 1,
-        };
+        let stale_leg = layr_core::LayerRecord {  name: "private".into(), visibility: layr_core::LayerVisibility::Private, key_id: Some(k0.key_id()), wrapped_keys: vec![wk_va, wk_vb], paths: vec![".env*".into()], remote_url: None, created_at: 1 };
         for r in [&repo_va, &repo_vb] {
             r.db.write(|tx| Repo::merge_wire_layer_tx(tx, &stale_leg, true, false, false)).unwrap();
         }
@@ -3017,23 +2723,12 @@ mod tests {
         let repo_r36_p2 = Repo::init(&home_r36, "r36p2").unwrap();
         repo_r36_p2.create_private_layer("private", vec![".env*".into()]).unwrap();
         let hdb36 = open_home_peers_db(&home_r36).unwrap();
-        register_peer(&hdb36, &PeerRecord {
-            peer_id: repo_r37_att.global_cfg.peer.id.clone(), name: "c".into(),
-            pub_sign: repo_r37_att.global_cfg.peer.sign_public_b64.clone(), pub_box: repo_r37_att.global_cfg.peer.box_public_b64.clone(),
-            caps: vec!["read".into(), "write".into(), "layer:r36p/private".into()], added_at: now_unix(),
-        }).unwrap();
+        register_peer(&hdb36, &PeerRecord {  peer_id: repo_r37_att.global_cfg.peer.id.clone(), name: "c".into(), pub_sign: repo_r37_att.global_cfg.peer.sign_public_b64.clone(), pub_box: repo_r37_att.global_cfg.peer.box_public_b64.clone(), caps: vec!["read".into(), "write".into(), "layer:r36p/private".into()], added_at: now_unix() }).unwrap();
         assert!(rotate_private_layer_key(&repo_r36, "private").unwrap().authorized_peers.contains(&repo_r37_att.global_cfg.peer.id));
         assert!(rotate_private_layer_key(&repo_r36_p2, "private").unwrap().authorized_peers.is_empty(), "project-scoped layer grant must not leak to another project");
-        let _ = fs::remove_dir_all(&home_r37_att);
-        let _ = fs::remove_dir_all(&home_r36);
-        let _ = fs::remove_dir_all(&home_leg32);
         for d in [&home_gl29, &home_inv, &home_new] { let _ = fs::remove_dir_all(d); }
         for d in [&s3_r28, &home_c28, &home_va, &home_vb, &home_vd] { let _ = fs::remove_dir_all(d); }
 
-        let _ = fs::remove_dir_all(&s3_atk);
-        let _ = fs::remove_dir_all(&home_v);
-        let _ = fs::remove_dir_all(&home_x);
-        let _ = fs::remove_dir_all(&home_t);
 
         // (3) Contributor pairing -> `grant_caps` propagates to project DB -> rotate -> B adopts K1 via grantor trust!
         let home_pa = tmp_dir("r25-contrib-a");
@@ -3055,8 +2750,6 @@ mod tests {
         let lp_rot = repo_pa.get_layer("private").unwrap().unwrap();
         protocol::apply_project_meta_checked(&repo_pb, &protocol::ProjectPushRequest { layers: vec![lp_rot], ..Default::default() }, None, "test").unwrap();
         assert_eq!(repo_pb.layer_keys().unwrap()["private"].key_id(), rot_cp.new_key_id, "contributor must accept rotation from its layer grantor");
-        let _ = fs::remove_dir_all(&home_pa);
-        let _ = fs::remove_dir_all(&home_pb);
 
         // Round 40: peer-synced new queued changes get MAX(queue_seq)+1 (never NULL jumping ahead),
         // and re-syncing an already-queued change with a newer timestamp preserves its queue_seq!
@@ -3189,14 +2882,8 @@ mod tests {
         protocol::apply_project_meta_checked(&repo_q40, &protocol::ProjectPushRequest { changes: vec![inc_none], ..Default::default() }, None, "test").unwrap();
         let kept: Option<String> = repo_q40.db.query_opt("SELECT expected_target_oid FROM changes WHERE id = 'r51_keep'", [], |r| r.get(0)).unwrap().unwrap();
         assert_eq!(kept.as_deref(), Some("deadbeef"), "incoming None must never erase local --expect CAS guard");
-        let _ = fs::remove_dir_all(&home_q40);
 
-        let _ = fs::remove_dir_all(&s3_dir);
-        let _ = fs::remove_dir_all(&home_a);
-        let _ = fs::remove_dir_all(&home_b);
-        let _ = fs::remove_dir_all(&home_c);
 
-        let _ = fs::remove_dir_all(&home);
     }
 
     /// #497: refs received by sync. A push from a peer must not move a branch that a local
@@ -3216,10 +2903,7 @@ mod tests {
         let x = snap("main", "x.txt"); // the local main line and refs/heads/main
         let y = snap("side", "y.txt"); // a sibling of x on base
         repo.set_ref("main", "refs/heads/mirror", &x, false).unwrap(); // no line holds it
-        let peer = PeerRecord {
-            peer_id: "p-remote".into(), name: "kukuka".into(), pub_sign: String::new(), pub_box: String::new(),
-            caps: vec!["read".into(), "write".into()], added_at: 1,
-        };
+        let peer = PeerRecord {  peer_id: "p-remote".into(), name: "kukuka".into(), pub_sign: String::new(), pub_box: String::new(), caps: vec!["read".into(), "write".into()], added_at: 1 };
         let refs = |name: &str, oid: &str| protocol::ProjectPushRequest {
             refs: vec![layr_core::RefRecord { layer: "main".into(), name: name.into(), target_oid: oid.into(), immutable: false, updated_at: 2 }],
             ..Default::default()
@@ -3265,7 +2949,6 @@ mod tests {
         let resp = protocol::apply_project_meta_checked(&repo, &refs("refs/heads/side", &y), Some(&peer), "peer kukuka").unwrap();
         assert!(resp.refused_refs.is_empty(), "{resp:?}");
         assert_eq!(head("refs/heads/side"), y);
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

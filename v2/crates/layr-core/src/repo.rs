@@ -352,41 +352,41 @@ impl Repo {
         Self::open_dir(&home, project_dir, project.to_string())
     }
 
+    fn ensure_project_not_cloning(project_dir: &Path, project: &str) -> Result<()> {
+        if project_dir.join(CloneProjectGuard::LOCK_FILE).symlink_metadata().is_ok() {
+            bail!("project '{project}' is currently being cloned; wait for clone to finish");
+        }
+        Ok(())
+    }
+
+    fn validate_open_project_db(project_dir: &Path, project: &str) -> Result<PathBuf> {
+        let db_path = project_dir.join("meta.sqlite");
+        if !ProjectDb::is_layr_project_db(&db_path) {
+            bail!("layr project '{project}' not found at {}", project_dir.display());
+        }
+        Self::ensure_project_not_cloning(project_dir, project)?;
+        Ok(db_path)
+    }
+
     /// Open a validated project's `meta.sqlite` strictly read-only without initializing `ObjectPool`
     /// or running schema migrations. Respects project-name validation, DB identity, and clone guards.
     pub fn open_project_db_readonly(home: impl AsRef<Path>, project: &str) -> Result<(PathBuf, rusqlite::Connection)> {
         Self::validate_open_project_name(project)?;
         let home = Self::abs_home_path(home.as_ref())?;
         let project_dir = home.join("projects").join(project);
-        let db_path = project_dir.join("meta.sqlite");
-        if !ProjectDb::is_layr_project_db(&db_path) {
-            bail!("layr project '{project}' not found at {}", project_dir.display());
-        }
-        if project_dir.join(CloneProjectGuard::LOCK_FILE).symlink_metadata().is_ok() {
-            bail!("project '{project}' is currently being cloned; wait for clone to finish");
-        }
+        let db_path = Self::validate_open_project_db(&project_dir, project)?;
         let conn = ProjectDb::open_probe(&db_path)
             .ok_or_else(|| anyhow!("cannot open layr project '{project}' database read-only"))?;
-        if project_dir.join(CloneProjectGuard::LOCK_FILE).symlink_metadata().is_ok() {
-            bail!("project '{project}' is currently being cloned; wait for clone to finish");
-        }
+        Self::ensure_project_not_cloning(&project_dir, project)?;
         Ok((project_dir, conn))
     }
 
     pub(crate) fn open_dir(home: &Path, project_dir: PathBuf, project: String) -> Result<Self> {
-        let db_path = project_dir.join("meta.sqlite");
-        if !ProjectDb::is_layr_project_db(&db_path) {
-            bail!("layr project '{project}' not found at {}", project_dir.display());
-        }
-        if project_dir.join(CloneProjectGuard::LOCK_FILE).symlink_metadata().is_ok() {
-            bail!("project '{project}' is currently being cloned; wait for clone to finish");
-        }
+        let db_path = Self::validate_open_project_db(&project_dir, &project)?;
         let global_cfg = GlobalConfig::load_or_init(home)?;
         let pool = ObjectPool::open(home.join("objects"))?;
         let db = ProjectDb::open_existing(&db_path)?;
-        if project_dir.join(CloneProjectGuard::LOCK_FILE).symlink_metadata().is_ok() {
-            bail!("project '{project}' is currently being cloned; wait for clone to finish");
-        }
+        Self::ensure_project_not_cloning(&project_dir, &project)?;
         Ok(Self { home: home.to_path_buf(), project, project_dir, pool, db, global_cfg })
     }
 
@@ -798,15 +798,19 @@ impl Repo {
 
     /// Read a canonical Git tree recursively into a flat file map.
     pub fn read_git_tree_flat(&self, tree_oid: &GitOid) -> Result<BTreeMap<String, FlatFile>> {
-        let mut out = BTreeMap::new();
-        for (path, leaf) in self.read_git_tree_entries(tree_oid)? {
-            if leaf.is_gitlink() {
-                continue;
-            }
-            let (_bk, bytes) = self.pool.get_git_object(&leaf.oid)?;
-            out.insert(path, FlatFile { mode: leaf.mode & 0o777, bytes, symlink: leaf.is_symlink(), mtime: 0 });
-        }
-        Ok(out)
+        let leaves: Vec<(String, GitTreeLeaf)> = self
+            .read_git_tree_entries(tree_oid)?
+            .into_iter()
+            .filter(|(_, leaf)| !leaf.is_gitlink())
+            .collect();
+        let files: Vec<(String, FlatFile)> = leaves
+            .into_par_iter()
+            .map(|(path, leaf)| {
+                let (_bk, bytes) = self.pool.get_git_object(&leaf.oid)?;
+                Ok((path, FlatFile { mode: leaf.mode & 0o777, bytes, symlink: leaf.is_symlink(), mtime: 0 }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(files.into_iter().collect())
     }
 
     /// List the file paths of a Git tree without reading any blob.
@@ -949,47 +953,45 @@ impl Repo {
         self.create_git_layer_commit("main", files, parents, None, message, author_name, author_email, change_id, timestamp)
     }
 
+    fn insert_commit_row(&self, rec: &CommitRecord, msg_blob: &[u8], raw_git: Option<&[u8]>) -> Result<()> {
+        let parents_json = serde_json::to_string(&rec.parents)?;
+        let on_base = rec.on_base.map(|g| g.to_hex());
+        self.db.write(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO commits(oid, layer, change_id, parents_json, tree_id, on_base, author, message_blob, has_conflicts, timestamp, raw_git)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![rec.oid, rec.layer, rec.change_id, parents_json, rec.tree_id, on_base, rec.author, msg_blob, i32::from(rec.has_conflicts), rec.timestamp, raw_git],
+            )?;
+            Ok(())
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_git_commit_record(
         &self, layer_name: &str, tree_oid: GitOid, parents: Vec<GitOid>, on_base: Option<GitOid>,
         message: &str, author_name: &str, author_email: &str,
         change_id: Option<String>, timestamp: Option<i64>, has_conflicts: bool,
     ) -> Result<CommitRecord> {
-        let ts = timestamp.unwrap_or_else(now_unix);
-        let cid = change_id.unwrap_or_else(new_change_id);
+        let (ts, cid) = (timestamp.unwrap_or_else(now_unix), change_id.unwrap_or_else(new_change_id));
         let effective_on_base = if layer_name == "main" { None } else { on_base };
         let git_message = match effective_on_base {
-            Some(base_oid) if !message.contains("Layr-Base:") => {
-                format!("{}\n\nLayr-Base: {}", message.trim_end(), base_oid.to_hex())
-            }
+            Some(base_oid) if !message.contains("Layr-Base:") => format!("{}\n\nLayr-Base: {}", message.trim_end(), base_oid.to_hex()),
             _ => message.to_string(),
         };
-        let git_commit = GitCommitData {
+        let raw_git = encode_git_commit(&GitCommitData {
             tree: tree_oid, parents: parents.clone(),
             author_name: author_name.to_string(), author_email: author_email.to_string(),
             timestamp: ts, tz_offset: "+0000".to_string(),
             message: git_message.clone(), change_id: Some(cid.clone()),
-        };
-        let raw_git = encode_git_commit(&git_commit);
+        });
         let oid = self.pool.put_git_object(GitObjKind::Commit, &raw_git)?;
-        let parent_strs: Vec<String> = parents.iter().map(|p| p.to_hex()).collect();
         let rec = CommitRecord {
             oid: oid.to_hex(), layer: layer_name.to_string(), change_id: cid,
-            parents: parent_strs.clone(), tree_id: tree_oid.to_hex(), on_base: effective_on_base,
-            author: format!("{author_name} <{author_email}>"), message: git_message, has_conflicts, timestamp: ts,
+            parents: parents.iter().map(|p| p.to_hex()).collect(), tree_id: tree_oid.to_hex(),
+            on_base: effective_on_base, author: format!("{author_name} <{author_email}>"),
+            message: git_message, has_conflicts, timestamp: ts,
         };
-        self.db.write(|tx| {
-            tx.execute(
-                "INSERT OR IGNORE INTO commits(oid, layer, change_id, parents_json, tree_id, on_base, author, message_blob, has_conflicts, timestamp, raw_git)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    rec.oid, layer_name, rec.change_id, serde_json::to_string(&parent_strs)?,
-                    rec.tree_id, effective_on_base.map(|g| g.to_hex()), rec.author,
-                    rec.message.as_bytes(), i32::from(rec.has_conflicts), rec.timestamp, raw_git
-                ],
-            )?;
-            Ok(())
-        })?;
+        self.insert_commit_row(&rec, rec.message.as_bytes(), Some(&raw_git))?;
         Ok(rec)
     }
 
@@ -1009,77 +1011,34 @@ impl Repo {
 
     /// Create an encrypted commit on a private upper layer (strictly downward-only `on_base`).
     pub fn create_private_commit(
-        &self,
-        layer_name: &str,
-        files: &BTreeMap<String, FlatFile>,
-        parents: Vec<ObjectId>,
-        on_base: Option<GitOid>,
-        message: &str,
-        author: &str,
-        change_id: Option<String>,
+        &self, layer_name: &str, files: &BTreeMap<String, FlatFile>, parents: Vec<ObjectId>,
+        on_base: Option<GitOid>, message: &str, author: &str, change_id: Option<String>,
     ) -> Result<CommitRecord> {
         if layer_name == "main" {
             bail!("use create_main_commit for public layer 'main'");
         }
         let keys = self.layer_keys()?;
-        let key = keys
-            .get(layer_name)
-            .ok_or_else(|| anyhow!("local peer does not hold key for private layer '{layer_name}'"))?;
+        let key = keys.get(layer_name).ok_or_else(|| anyhow!("local peer does not hold key for private layer '{layer_name}'"))?;
         let tree_id = self.write_private_tree_from_flat(layer_name, key, files)?;
-        let ts = now_unix();
-        let cid = change_id.unwrap_or_else(new_change_id);
+        let (ts, cid) = (now_unix(), change_id.unwrap_or_else(new_change_id));
         let has_conflicts = files.values().any(|f| !f.symlink && contains_conflict_markers(&f.bytes));
-        let payload = PrivateCommitPayload {
-            change_id: cid.clone(),
-            parents: parents.clone(),
-            tree_id,
-            on_base,
-            author: author.to_string(),
-            message: message.to_string(),
-            has_conflicts,
-            timestamp: ts,
-        };
-        let encoded = serde_json::to_vec(&payload)?;
+        let encoded = serde_json::to_vec(&PrivateCommitPayload {
+            change_id: cid.clone(), parents: parents.clone(), tree_id, on_base,
+            author: author.to_string(), message: message.to_string(), has_conflicts, timestamp: ts,
+        })?;
         let oid = self.pool.put_private_object(key, layer_name, "commit", &encoded)?;
         let enc_msg = key.encrypt(layer_name, "msg", message.as_bytes())?;
-        let parent_strs: Vec<String> = parents.iter().map(|p| p.to_hex()).collect();
         let rec = CommitRecord {
-            oid: oid.to_hex(),
-            layer: layer_name.to_string(),
-            change_id: cid,
-            parents: parent_strs.clone(),
-            tree_id: tree_id.to_hex(),
-            on_base,
-            author: author.to_string(),
-            message: message.to_string(),
-            has_conflicts,
-            timestamp: ts,
+            oid: oid.to_hex(), layer: layer_name.to_string(), change_id: cid,
+            parents: parents.iter().map(|p| p.to_hex()).collect(), tree_id: tree_id.to_hex(),
+            on_base, author: author.to_string(), message: message.to_string(), has_conflicts, timestamp: ts,
         };
-        self.db.write(|tx| {
-            tx.execute(
-                "INSERT OR IGNORE INTO commits(oid, layer, change_id, parents_json, tree_id, on_base, author, message_blob, has_conflicts, timestamp, raw_git)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)",
-                params![
-                    rec.oid,
-                    layer_name,
-                    rec.change_id,
-                    serde_json::to_string(&parent_strs)?,
-                    rec.tree_id,
-                    on_base.map(|g| g.to_hex()),
-                    rec.author,
-                    enc_msg,
-                    if rec.has_conflicts { 1 } else { 0 },
-                    rec.timestamp
-                ],
-            )?;
-            Ok(())
-        })?;
+        self.insert_commit_row(&rec, &enc_msg, None)?;
         Ok(rec)
     }
 
-    // -------------------------------------------------------------------------
-    // Refs (Unified: heads/*, tags/*, stash/*, keep/*)
-    // -------------------------------------------------------------------------
+    const UPSERT_REF_SQL: &'static str = "INSERT INTO refs(layer, name, target_oid, immutable, updated_at) VALUES(?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(layer, name) DO UPDATE SET target_oid=excluded.target_oid, immutable=MAX(refs.immutable, excluded.immutable), updated_at=excluded.updated_at";
 
     pub fn upsert_ref_tx(tx: &rusqlite::Connection, layer: &str, name: &str, oid: &str, immutable: bool, now: i64) -> Result<()> {
         crate::git::validate_git_ref_name(name)?;
@@ -1089,11 +1048,7 @@ impl Repo {
         if let Some((cur_oid, 1)) = existing && cur_oid != oid {
             bail!("ref '{name}' in layer '{layer}' is immutable");
         }
-        tx.execute(
-            "INSERT INTO refs(layer, name, target_oid, immutable, updated_at) VALUES(?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(layer, name) DO UPDATE SET target_oid=excluded.target_oid, immutable=MAX(refs.immutable, excluded.immutable), updated_at=excluded.updated_at",
-            params![layer, name, oid, i32::from(immutable), now],
-        )?;
+        tx.execute(Self::UPSERT_REF_SQL, params![layer, name, oid, i32::from(immutable), now])?;
         Ok(())
     }
 
@@ -2396,20 +2351,9 @@ impl Repo {
                 true,
             )?;
         }
-        let old_files = self.collect_heads_files(old_heads)?;
-        let new_files = self.collect_heads_files(new_heads)?;
-        self.check_untracked_collisions(line, &old_files, &new_files)?;
-        self.check_dirty_tracked_collisions(line, &old_files, &new_files, None)?;
-        let deleted_set: BTreeSet<&str> = old_files.keys().filter(|k| !new_files.contains_key(*k)).map(String::as_str).collect();
+        let (old_files, _new_files, deleted_owned) = self.preflight_flat_tree_transition(line, old_heads, new_heads)?;
+        let deleted_set: BTreeSet<&str> = deleted_owned.iter().map(String::as_str).collect();
         let root = Path::new(&line.path);
-        for rel in &deleted_set {
-            Self::ensure_ancestors_traversable(root, rel, &deleted_set)?;
-        }
-        for (rel, f) in &new_files {
-            if !old_files.get(rel).is_some_and(|of| Self::flat_file_same_content(of, f)) {
-                Self::ensure_ancestors_traversable(root, rel, &deleted_set)?;
-            }
-        }
         let mut target_line = line.clone();
         target_line.layer_heads = new_heads.clone();
         for gl in self.main_gitlink_dirs(&target_line)? {
@@ -2419,6 +2363,41 @@ impl Repo {
             if let Ok(md) = p.symlink_metadata() && (md.file_type().is_symlink() || !md.is_dir()) {
                 bail!("untracked file '{gl}' in line '{}' would be overwritten by submodule; move or remove it first", line.name);
             }
+        }
+        Ok(())
+    }
+
+    fn preflight_flat_tree_transition(
+        &self,
+        line: &LineRecord,
+        old_heads: &BTreeMap<String, String>,
+        new_heads: &BTreeMap<String, String>,
+    ) -> Result<(BTreeMap<String, FlatFile>, BTreeMap<String, FlatFile>, BTreeSet<String>)> {
+        let old_files = self.collect_heads_files(old_heads)?;
+        let new_files = self.collect_heads_files(new_heads)?;
+        self.check_untracked_collisions(line, &old_files, &new_files)?;
+        self.check_dirty_tracked_collisions(line, &old_files, &new_files, None)?;
+        let deleted_owned: BTreeSet<String> = old_files.keys().filter(|k| !new_files.contains_key(*k)).cloned().collect();
+        let deleted_refs: BTreeSet<&str> = deleted_owned.iter().map(String::as_str).collect();
+        let root = Path::new(&line.path);
+        for rel in &deleted_refs {
+            Self::ensure_ancestors_traversable(root, rel, &deleted_refs)?;
+        }
+        for (rel, f) in &new_files {
+            if !old_files.get(rel).is_some_and(|of| Self::flat_file_same_content(of, f)) {
+                Self::ensure_ancestors_traversable(root, rel, &deleted_refs)?;
+            }
+        }
+        Ok((old_files, new_files, deleted_owned))
+    }
+
+    fn remove_tracked_file_and_prune(&self, root: &Path, rel: &str, kind: &str) -> Result<()> {
+        let p = root.join(rel);
+        if p.symlink_metadata().is_ok() && !self.is_managed_cache_symlink(&p) {
+            if let Err(e) = fs::remove_file(&p) && e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e).with_context(|| format!("remove {kind} file {}", p.display()));
+            }
+            Self::prune_empty_parents(root, &p);
         }
         Ok(())
     }
@@ -2445,28 +2424,10 @@ impl Repo {
         }
         let root = Path::new(&line.path);
         fs::create_dir_all(root)?;
-        let old_files = self.collect_heads_files(old_heads)?;
-        let new_files = self.collect_heads_files(&line.layer_heads)?;
-        self.check_untracked_collisions(line, &old_files, &new_files)?;
-        self.check_dirty_tracked_collisions(line, &old_files, &new_files, None)?;
-
-        let deleted_set: BTreeSet<&str> = old_files.keys().filter(|k| !new_files.contains_key(*k)).map(String::as_str).collect();
-        for rel in &deleted_set {
-            Self::ensure_ancestors_traversable(root, rel, &deleted_set)?;
-        }
-        for (rel, f) in &new_files {
-            if !old_files.get(rel).is_some_and(|of| Self::flat_file_same_content(of, f)) {
-                Self::ensure_ancestors_traversable(root, rel, &deleted_set)?;
-            }
-        }
-        for rel in &deleted_set {
-            let p = root.join(rel);
-            if p.symlink_metadata().is_ok() && !self.is_managed_cache_symlink(&p) {
-                if let Err(e) = fs::remove_file(&p) && e.kind() != std::io::ErrorKind::NotFound {
-                    return Err(e).with_context(|| format!("remove deleted tracked file {}", p.display()));
-                }
-                Self::prune_empty_parents(root, &p);
-            }
+        let (old_files, new_files, deleted_owned) = self.preflight_flat_tree_transition(line, old_heads, &line.layer_heads)?;
+        let deleted_refs: BTreeSet<&str> = deleted_owned.iter().map(String::as_str).collect();
+        for rel in &deleted_refs {
+            self.remove_tracked_file_and_prune(root, rel, "deleted tracked")?;
         }
         for (rel, f) in &new_files {
             if !old_files.get(rel).is_some_and(|of| Self::flat_file_same_content(of, f)) {
@@ -2474,7 +2435,7 @@ impl Repo {
             }
         }
         for gl in self.main_gitlink_dirs(line)? {
-            Self::ensure_ancestors_traversable(root, &gl, &deleted_set)?;
+            Self::ensure_ancestors_traversable(root, &gl, &deleted_refs)?;
             fs::create_dir_all(root.join(gl))?;
         }
         Ok(())
@@ -2508,15 +2469,27 @@ impl Repo {
         self.populate_line(line, false)
     }
 
+    /// Fast materialization into a freshly created empty directory (skips per-file collision checks).
+    pub fn materialize_fresh_line_layers(&self, line: &LineRecord) -> Result<()> {
+        self.populate_line(line, true)
+    }
+
     fn populate_line(&self, line: &LineRecord, fresh: bool) -> Result<()> {
         let root = Path::new(&line.path);
         fs::create_dir_all(root)?;
         let new_files = self.collect_heads_files(&line.layer_heads)?;
+        if fresh {
+            let mut dirs = BTreeSet::new();
+            for rel in new_files.keys() {
+                if let Some(par) = Path::new(rel).parent() && !par.as_os_str().is_empty() {
+                    dirs.insert(par);
+                }
+            }
+            for d in dirs { fs::create_dir_all(root.join(d))?; }
+        }
         new_files.par_iter().try_for_each(|(rel, f)| -> Result<()> {
             if !fresh { return Self::write_flat_file(line, rel, f); }
-            let dst = root.join(rel);
-            fs::create_dir_all(dst.parent().context("missing workspace parent")?)?;
-            f.write_to(&dst, true)?;
+            f.write_to(&root.join(rel), true)?;
             Ok(())
         })?;
         for gl in self.main_gitlink_dirs(line)? {
@@ -3253,11 +3226,7 @@ impl Repo {
             )?;
             if changed != 1 { bail!("line '{line_name}' changed concurrently during commit; retry"); }
             for rec in &created {
-                let ref_name = if rec.layer == crate::layer::MAIN_LAYER {
-                    line.attached_ref.clone().unwrap_or_else(|| format!("refs/heads/{line_name}"))
-                } else {
-                    format!("refs/layers/{}/heads/{line_name}", rec.layer)
-                };
+                let ref_name = Self::line_layer_ref(line_name, line.attached_ref.as_deref(), &rec.layer);
                 Self::verify_ref_can_advance_tx(tx, &rec.layer, &ref_name, orig_heads.get(&rec.layer).map(String::as_str), line_name)?;
                 Self::upsert_ref_tx(tx, &rec.layer, &ref_name, &rec.oid, false, now)?;
             }
@@ -3476,10 +3445,7 @@ impl Repo {
             .cloned()
             .ok_or_else(|| anyhow!("line '{line_name}' has no commits yet"))?;
 
-        let ref_name = line
-            .attached_ref
-            .clone()
-            .unwrap_or_else(|| format!("refs/heads/{}", line.name));
+        let ref_name = Self::line_attached_ref(&line);
         let base_ref_oid = self.get_ref("main", &ref_name)?.map(|r| r.target_oid);
 
         let expected_target_oid = if let Some(exp_rev) = expected_target_rev {
@@ -3584,10 +3550,7 @@ impl Repo {
                 cur_line_head.unwrap_or("<none>")
             )));
         }
-        let ref_name = line
-            .attached_ref
-            .clone()
-            .unwrap_or_else(|| format!("refs/heads/{}", line.name));
+        let ref_name = Self::line_attached_ref(&line);
         let cur_ref_oid = self.get_ref("main", &ref_name)?.map(|r| r.target_oid);
         if let Some(exp_ref) = expected_ref_old {
             if cur_ref_oid.as_deref() != Some(exp_ref) {
@@ -3625,11 +3588,7 @@ impl Repo {
             &prep.candidate_oid,
             Some(&prep.op_summary),
         )?;
-        self.sync_line_workspace_from_trees(&line, &prep.old_heads)?;
-        self.refresh_line_git_unlocked(&prep.line_name)?;
-        self.clear_workspace_sync_pending(&prep.line_name, &updated_heads)?;
-        drop(_ws_lock);
-        if ref_name == MAIN_REF { self.sync_main_mirrors(); }
+        self.finish_workspace_head_sync(&line, &prep.old_heads, &updated_heads, _ws_lock, &ref_name)?;
         Ok(MergeResult {
             commit_oid: prep.candidate_oid,
             base_oid: Some(expected_old.to_string()),
@@ -3736,9 +3695,7 @@ impl Repo {
                             .map(|b| self.read_commit_git_entries(&b)).transpose()?.unwrap_or_default();
                         let (auto_merged, _, _, _, _) = self.merge_git_tree_entries(&lca, &p1, &p2)?;
                         let actual = self.read_git_tree_entries(&GitOid::from_hex(&c.tree_id)?)?;
-                        if actual.len() != auto_merged.len()
-                            || actual.iter().any(|(k, v)| auto_merged.get(k).is_none_or(|av| !av.same_as(v)))
-                        {
+                        if !Self::same_git_tree_entries(&actual, &auto_merged) {
                             bail!("cannot rebase merge commit {} with manual merge-only edits; merge instead", short_oid(&c.oid));
                         }
                     }
@@ -3783,10 +3740,7 @@ impl Repo {
             }
             // As `git rebase` does: a commit whose change is already in the target
             // becomes empty, so drop it. A commit that was empty from the start stays.
-            let same = |a: &BTreeMap<_, crate::repo_merge::GitTreeLeaf>, b: &BTreeMap<_, crate::repo_merge::GitTreeLeaf>| {
-                a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| w.same_as(v)))
-            };
-            if conflicted.is_empty() && !c.has_conflicts && same(&merged, &onto_entries) && !same(&c_entries, &parent_entries) {
+            if conflicted.is_empty() && !c.has_conflicts && Self::same_git_tree_entries(&merged, &onto_entries) && !Self::same_git_tree_entries(&c_entries, &parent_entries) {
                 dropped.push(c.oid.clone());
                 continue;
             }
@@ -3868,10 +3822,7 @@ impl Repo {
             .resolve_single_rev(Some(line_name), "main", rev)?
             .ok_or_else(|| anyhow!("cannot resolve '{rev}'"))?;
         let pick_c = self.get_commit(&pick_oid)?.ok_or_else(|| anyhow!("commit not found"))?;
-        let parent_entries = match pick_c.parents.first() {
-            Some(p) => self.read_commit_git_entries(p)?,
-            None => BTreeMap::new(),
-        };
+        let parent_entries = self.read_first_parent_git_entries(&pick_c)?;
         let pick_entries = self.read_git_tree_entries(&GitOid::from_hex(&pick_c.tree_id)?)?;
         self.apply_three_way_main_op(
             line_name, "cherry-picking", "cherry-pick", &format!("cherry-pick {rev} onto {line_name}"),
@@ -3904,8 +3855,52 @@ impl Repo {
         )
     }
 
+    fn same_git_tree_entries(
+        a: &BTreeMap<String, crate::repo_merge::GitTreeLeaf>,
+        b: &BTreeMap<String, crate::repo_merge::GitTreeLeaf>,
+    ) -> bool {
+        a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| w.same_as(v)))
+    }
+
+    fn read_first_parent_git_entries(&self, c: &CommitRecord) -> Result<BTreeMap<String, crate::repo_merge::GitTreeLeaf>> {
+        match c.parents.first() {
+            Some(p) => self.read_commit_git_entries(p),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
+    fn line_layer_ref(line_name: &str, attached_ref: Option<&str>, layer: &str) -> String {
+        if layer == crate::layer::MAIN_LAYER {
+            attached_ref.map(str::to_owned).unwrap_or_else(|| format!("refs/heads/{line_name}"))
+        } else {
+            format!("refs/layers/{layer}/heads/{line_name}")
+        }
+    }
+
+    fn line_attached_ref(line: &LineRecord) -> String {
+        Self::line_layer_ref(&line.name, line.attached_ref.as_deref(), crate::layer::MAIN_LAYER)
+    }
+
+    fn finish_workspace_head_sync(
+        &self,
+        line: &LineRecord,
+        old_heads: &BTreeMap<String, String>,
+        new_heads: &BTreeMap<String, String>,
+        ws_lock: fs::File,
+        ref_name: &str,
+    ) -> Result<()> {
+        self.sync_line_workspace_from_trees(line, old_heads)?;
+        self.refresh_line_git_unlocked(&line.name)?;
+        self.clear_workspace_sync_pending(&line.name, new_heads)?;
+        drop(ws_lock);
+        if ref_name == MAIN_REF {
+            self.sync_main_mirrors();
+        }
+        Ok(())
+    }
+
     pub(crate) fn update_line_main_head(&self, line: &LineRecord, new_oid: &str) -> Result<()> {
-        let (now, ref_name) = (now_unix(), line.attached_ref.clone().unwrap_or_else(|| format!("refs/heads/{}", line.name)));
+        let (now, ref_name) = (now_unix(), Self::line_attached_ref(line));
         self.db.write(|tx| {
             tx.execute("UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]' WHERE name = ?2",
                 params![serde_json::to_string(&line.layer_heads)?, line.name])?;
@@ -3919,7 +3914,7 @@ impl Repo {
         let _ws_lock = self.lock_line_workspace(&line.name)?;
         self.verify_main_commit_routing_safe(line, old_heads.get(crate::MAIN_LAYER).map(String::as_str), new_oid)?;
         self.check_tree_transition_safe(line, old_heads, &line.layer_heads)?;
-        let (now, ref_name) = (now_unix(), line.attached_ref.clone().unwrap_or_else(|| format!("refs/heads/{}", line.name)));
+        let (now, ref_name) = (now_unix(), Self::line_attached_ref(line));
         let old_heads_json = serde_json::to_string(old_heads)?;
         let expected_main = old_heads.get("main").map(String::as_str);
         let cur_heads = self.write_op(op_kind, op_summary, |tx| {
@@ -3940,19 +3935,14 @@ impl Repo {
             Self::upsert_ref_tx(tx, "main", &ref_name, new_oid, false, now)?;
             Ok(cur_heads)
         })?;
-        self.sync_line_workspace_from_trees(line, old_heads)?;
-        self.refresh_line_git_unlocked(&line.name)?;
-        self.clear_workspace_sync_pending(&line.name, &cur_heads)?;
-        drop(_ws_lock);
-        if ref_name == MAIN_REF { self.sync_main_mirrors(); }
-        Ok(())
+        self.finish_workspace_head_sync(line, old_heads, &cur_heads, _ws_lock, &ref_name)
     }
 
     pub(crate) fn update_line_main_head_cas(
         &self, line: &LineRecord, caches: &[WarmCacheAttach],
         expected_line_oid: &str, expected_ref_oid: Option<&str>, new_oid: &str, op_summary: Option<&str>,
     ) -> Result<BTreeMap<String, String>> {
-        let (now, ref_name) = (now_unix(), line.attached_ref.clone().unwrap_or_else(|| format!("refs/heads/{}", line.name)));
+        let (now, ref_name) = (now_unix(), Self::line_attached_ref(line));
         self.db.write(|tx| {
             let before = op_summary.map(|_| Self::snapshot_state_json_tx(tx)).transpose()?;
             let cur_heads_json: String = tx.query_row("SELECT layer_heads_json FROM lines WHERE name = ?1", params![line.name], |r| r.get(0))
@@ -4008,7 +3998,7 @@ impl Repo {
         let stashed_heads = l2.layer_heads.clone();
         let stashed_heads_json = serde_json::to_string(&stashed_heads)?;
         l2.layer_heads.insert("main".into(), prev.clone());
-        let (now, line_ref) = (now_unix(), l2.attached_ref.clone().unwrap_or_else(|| format!("refs/heads/{line_name}")));
+        let (now, line_ref) = (now_unix(), Self::line_attached_ref(&l2));
         self.write_op("stash_push", &format!("stash push {line_name}"), |tx| {
             let changed = tx.execute(
                 "UPDATE lines SET layer_heads_json = ?1, dirty_paths_json = '[]', pending_from_heads_json = ?2
@@ -4020,12 +4010,8 @@ impl Repo {
             Self::upsert_ref_tx(tx, "main", &stash_ref, &stash_oid, false, now)?;
             Self::upsert_ref_tx(tx, "main", &line_ref, &prev, false, now)
         })?;
-        self.sync_line_workspace_from_trees(&l2, &stashed_heads)?;
-        self.refresh_line_git_unlocked(line_name)?;
-        self.clear_workspace_sync_pending(line_name, &l2.layer_heads)?;
         // A concurrent workspace refresh could have seen the temporary commit.
-        drop(_ws_lock);
-        if line_ref == MAIN_REF { self.sync_main_mirrors(); }
+        self.finish_workspace_head_sync(&l2, &stashed_heads, &l2.layer_heads, _ws_lock, &line_ref)?;
         Ok(stash_ref)
     }
 
@@ -4064,10 +4050,7 @@ impl Repo {
         let stash_c = self
             .get_commit(&chosen.target_oid)?
             .ok_or_else(|| anyhow!("stash commit '{}' not found", chosen.target_oid))?;
-        let base_entries = match stash_c.parents.first() {
-            Some(p) => self.read_commit_git_entries(p)?,
-            None => BTreeMap::new(),
-        };
+        let base_entries = self.read_first_parent_git_entries(&stash_c)?;
         let stash_entries = self.read_commit_git_entries(&chosen.target_oid)?;
         let head_oid = line.layer_heads.get("main").cloned();
         let head_entries = match &head_oid {
@@ -4182,15 +4165,8 @@ impl Repo {
         // Phase 1: remove deleted paths FIRST (handles case-only renames on case-insensitive APFS
         // and directory-to-file swaps cleanly).
         for rel in &stash_changed {
-            if merged.contains_key(rel) {
-                continue;
-            }
-            let dst = root.join(rel);
-            if dst.symlink_metadata().is_ok() && !self.is_managed_cache_symlink(&dst) {
-                if let Err(e) = fs::remove_file(&dst) && e.kind() != std::io::ErrorKind::NotFound {
-                    return Err(e).with_context(|| format!("remove stashed deleted file {}", dst.display()));
-                }
-                Self::prune_empty_parents(root, &dst);
+            if !merged.contains_key(rel) {
+                self.remove_tracked_file_and_prune(root, rel, "stashed deleted")?;
             }
         }
         // Phase 2: write added/modified files (including conflict-marked files).
@@ -4309,50 +4285,35 @@ impl Repo {
                 let name_prefix = format!("{name} <");
                 let (id_name, id_email) = self.repo.global_cfg.commit_identity();
                 let id_expected = format!("{id_name} <{id_email}>");
-                let rows = self.repo.db.query_vec(
-                    "SELECT oid, author FROM commits WHERE layer = ?1 ORDER BY timestamp DESC",
-                    params![self.layer],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                )?;
-                Ok(rows
-                    .into_iter()
-                    .filter(|(_, a)| a == &expected || a == &id_expected || a.starts_with(&name_prefix) || a == name)
-                    .map(|(oid, _)| oid)
-                    .collect())
+                self.filter_by_author(|a| a == expected || a == id_expected || a.starts_with(&name_prefix) || a == name)
             }
             fn author_commits(&self, pattern: &str) -> Result<Vec<String>> {
                 let needle = pattern.to_lowercase();
+                self.filter_by_author(|a| a.to_lowercase().contains(&needle))
+            }
+            fn grep_commits(&self, pattern: &str) -> Result<Vec<String>> {
+                let needle = pattern.to_lowercase();
+                self.filter_all_commits(|c| Ok(c.message.to_lowercase().contains(&needle)))
+            }
+            fn file_commits(&self, prefix: &str) -> Result<Vec<String>> {
+                let norm = crate::history::normalize_repo_path(prefix)?;
+                self.filter_all_commits(|c| self.repo.commit_touches_path_prefix(c, &norm))
+            }
+        }
+        impl Ctx<'_> {
+            fn filter_by_author(&self, mut pred: impl FnMut(&str) -> bool) -> Result<Vec<String>> {
                 let rows = self.repo.db.query_vec(
                     "SELECT oid, author FROM commits WHERE layer = ?1 ORDER BY timestamp DESC",
                     params![self.layer],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                 )?;
-                Ok(rows
-                    .into_iter()
-                    .filter(|(_, a)| a.to_lowercase().contains(&needle))
-                    .map(|(oid, _)| oid)
-                    .collect())
+                Ok(rows.into_iter().filter(|(_, a)| pred(a)).map(|(oid, _)| oid).collect())
             }
-            fn grep_commits(&self, pattern: &str) -> Result<Vec<String>> {
-                let needle = pattern.to_lowercase();
+            fn filter_all_commits(&self, mut pred: impl FnMut(&CommitRecord) -> Result<bool>) -> Result<Vec<String>> {
                 let mut out = Vec::new();
                 for oid in self.all_commits()? {
-                    if let Some(c) = self.repo.get_commit(&oid)? {
-                        if c.message.to_lowercase().contains(&needle) {
-                            out.push(oid);
-                        }
-                    }
-                }
-                Ok(out)
-            }
-            fn file_commits(&self, prefix: &str) -> Result<Vec<String>> {
-                let norm = crate::history::normalize_repo_path(prefix)?;
-                let mut out = Vec::new();
-                for oid in self.all_commits()? {
-                    if let Some(c) = self.repo.get_commit(&oid)? {
-                        if self.repo.commit_touches_path_prefix(&c, &norm)? {
-                            out.push(oid);
-                        }
+                    if let Some(c) = self.repo.get_commit(&oid)? && pred(&c)? {
+                        out.push(oid);
                     }
                 }
                 Ok(out)
@@ -4448,7 +4409,8 @@ impl Repo {
         let mut by_oid: std::collections::HashMap<String, CommitRecord> = std::collections::HashMap::new();
         let mut deferred: Vec<CommitRecord> = Vec::new();
         let mut out = Vec::with_capacity(limit.min(64));
-        let mut blob_count_cache: std::collections::HashMap<GitOid, usize> = std::collections::HashMap::new();
+        let mut pickaxe_batch: Vec<(CommitRecord, Vec<String>)> = Vec::new();
+        let shared_blobs = crate::history::ShardedBlobCounts::default();
         self.db.read(|conn| {
             let mut stmt = conn.prepare(&format!("SELECT {} FROM commits WHERE oid = ?1", Self::COMMIT_COLS))?;
             let mut load = |oid: &str| -> Result<Option<CommitRecord>> {
@@ -4465,78 +4427,92 @@ impl Repo {
                 heap.push((ts, seq, start_oid.to_string()));
                 seq = seq.saturating_sub(1);
             }
+            let mut pickaxe_batch_target = limit.clamp(1, 8);
+            let flush_pickaxe = |batch: &mut Vec<(CommitRecord, Vec<String>)>, out: &mut Vec<CommitRecord>, nb: &[u8]| -> Result<bool> {
+                if batch.is_empty() { return Ok(out.len() >= limit); }
+                for item in self.filter_git_pickaxe_batch(std::mem::take(batch), nb, norm_paths, &shared_blobs) {
+                    if let Some(hc) = item? {
+                        out.push(hc);
+                        if out.len() >= limit { return Ok(true); }
+                    }
+                }
+                Ok(false)
+            };
             while let Some((_ts, _s, oid)) = heap.pop() {
                 let Some(c) = by_oid.get(&oid).cloned() else { continue };
-                let mut parent_trees: Vec<String> = Vec::with_capacity(c.parents.len());
-                for p in &c.parents {
-                    if seen.insert(p.clone()) {
-                        if let Some(pc) = load(p)? {
-                            let pts = pc.timestamp;
-                            parent_trees.push(pc.tree_id.clone());
-                            by_oid.insert(p.clone(), pc);
-                            heap.push((pts, seq, p.clone()));
-                            seq = seq.saturating_sub(1);
-                        } else if needle.is_some() {
-                            bail!("missing parent commit '{p}'");
-                        }
-                    } else if let Some(pc) = by_oid.get(p) {
-                        parent_trees.push(pc.tree_id.clone());
-                    } else if needle.is_some() {
-                        bail!("missing parent commit '{p}'");
+                let step = (|| -> Result<Option<Vec<String>>> {
+                    let mut parent_trees: Vec<String> = Vec::with_capacity(c.parents.len());
+                    for p in &c.parents {
+                        let pc = if seen.insert(p.clone()) {
+                            if let Some(pc) = load(p)? {
+                                heap.push((pc.timestamp, seq, p.clone()));
+                                seq = seq.saturating_sub(1);
+                                by_oid.insert(p.clone(), pc);
+                                by_oid.get(p)
+                            } else { None }
+                        } else {
+                            by_oid.get(p)
+                        };
+                        if let Some(pc) = pc { parent_trees.push(pc.tree_id.clone()); }
+                        else if needle.is_some() { bail!("missing parent commit '{p}'"); }
                     }
-                }
-                if since_ts.is_some_and(|s| c.timestamp < s) {
-                    continue;
-                }
-                if until_ts.is_some_and(|u| c.timestamp > u) {
-                    continue;
-                }
-                if author_lc.is_some_and(|a| !c.author.to_lowercase().contains(a)) {
-                    continue;
-                }
-                if grep_lc.is_some_and(|g| !c.message.to_lowercase().contains(g)) {
-                    continue;
-                }
-                if !inline_filter {
-                    deferred.push(c);
-                    continue;
-                }
-                if !norm_paths.is_empty() {
-                    // Empty commit shortcut: identical tree to any parent is TREESAME for all paths.
-                    if parent_trees.iter().any(|pt| pt == &c.tree_id) {
-                        continue;
+                    if since_ts.is_some_and(|s| c.timestamp < s)
+                        || until_ts.is_some_and(|u| c.timestamp > u)
+                        || author_lc.is_some_and(|a| !c.author.to_lowercase().contains(a))
+                        || grep_lc.is_some_and(|g| !c.message.to_lowercase().contains(g))
+                    {
+                        return Ok(None);
                     }
-                    let mut cur_entries = Vec::with_capacity(norm_paths.len());
-                    for p in norm_paths {
-                        cur_entries.push(self.resolve_git_path_cached(&c.tree_id, p, &mut step_cache)?);
-                    }
-                    let hit = if parent_trees.is_empty() {
-                        cur_entries.iter().any(|e| e.is_some())
-                    } else {
-                        let mut differs_from_all = true;
-                        for pt in &parent_trees {
-                            let mut same_all = true;
-                            for (p, cur_e) in norm_paths.iter().zip(&cur_entries) {
-                                if &self.resolve_git_path_cached(pt, p, &mut step_cache)? != cur_e {
-                                    same_all = false;
-                                    break;
+                    if !inline_filter { deferred.push(c.clone()); return Ok(None); }
+                    if !norm_paths.is_empty() {
+                        if parent_trees.iter().any(|pt| pt == &c.tree_id) { return Ok(None); }
+                        let mut cur_entries = Vec::with_capacity(norm_paths.len());
+                        for p in norm_paths { cur_entries.push(self.resolve_git_path_cached(&c.tree_id, p, &mut step_cache)?); }
+                        let hit = if parent_trees.is_empty() {
+                            cur_entries.iter().any(|e| e.is_some())
+                        } else {
+                            let mut differs_from_all = true;
+                            for pt in &parent_trees {
+                                let mut same_all = true;
+                                for (p, cur_e) in norm_paths.iter().zip(&cur_entries) {
+                                    if &self.resolve_git_path_cached(pt, p, &mut step_cache)? != cur_e {
+                                        same_all = false;
+                                        break;
+                                    }
                                 }
+                                if same_all { differs_from_all = false; break; }
                             }
-                            if same_all { differs_from_all = false; break; }
+                            differs_from_all
+                        };
+                        if !hit { return Ok(None); }
+                    }
+                    Ok(Some(parent_trees))
+                })();
+                let parent_trees = match step {
+                    Ok(Some(pt)) => pt,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        if let Some(n) = needle && flush_pickaxe(&mut pickaxe_batch, &mut out, n.as_bytes())? { break; }
+                        return Err(e);
+                    }
+                };
+                if let Some(needle) = needle {
+                    if !parent_trees.iter().any(|pt| pt == &c.tree_id) {
+                        pickaxe_batch.push((c, parent_trees));
+                        if pickaxe_batch.len() >= pickaxe_batch_target {
+                            if flush_pickaxe(&mut pickaxe_batch, &mut out, needle.as_bytes())? { break; }
+                            pickaxe_batch_target = (pickaxe_batch_target * 2).min(256);
                         }
-                        differs_from_all
-                    };
-                    if !hit { continue; }
-                }
-                if let Some(needle) = needle
-                    && !self.git_commit_matches_pickaxe(&c.tree_id, &parent_trees, needle.as_bytes(), norm_paths, &mut step_cache, &mut blob_count_cache)?
-                {
+                    }
                     continue;
                 }
                 out.push(c);
                 if out.len() >= limit {
                     break;
                 }
+            }
+            if let Some(needle) = needle && out.len() < limit {
+                let _ = flush_pickaxe(&mut pickaxe_batch, &mut out, needle.as_bytes())?;
             }
             Ok(())
         })?;
@@ -4627,11 +4603,7 @@ impl Repo {
     /// or another line's head in the same layer.
     /// Amending would then rewrite history that someone else stands on.
     fn ensure_amend_rewrites_nothing_held(&self, line: &LineRecord, layer: &str, head: &str) -> Result<()> {
-        let own_ref = if layer == crate::layer::MAIN_LAYER {
-            line.attached_ref.clone().unwrap_or_else(|| format!("refs/heads/{}", line.name))
-        } else {
-            format!("refs/layers/{layer}/heads/{}", line.name)
-        };
+        let own_ref = Self::line_layer_ref(&line.name, line.attached_ref.as_deref(), layer);
         // The remote copy of a line's own branch (`refs/remotes/<remote>/<line>`) is not a holder:
         // `push --force` already guards rewriting it. The `main` line has no such exception.
         let own_remote_suffix = (line.name != "main" && layer == crate::layer::MAIN_LAYER).then(|| format!("/{}", line.name));
@@ -4701,14 +4673,7 @@ impl Repo {
             }
         }
         gate(cur.as_ref().map(|(old, _)| old.as_str()))?;
-        tx.execute(
-            "INSERT INTO refs(layer, name, target_oid, immutable, updated_at) VALUES(?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(layer, name) DO UPDATE SET
-               target_oid = excluded.target_oid,
-               immutable = MAX(refs.immutable, excluded.immutable),
-               updated_at = excluded.updated_at",
-            params![r.layer, r.name, r.target_oid, i32::from(r.immutable), r.updated_at],
-        )?;
+        tx.execute(Self::UPSERT_REF_SQL, params![r.layer, r.name, r.target_oid, i32::from(r.immutable), r.updated_at])?;
         Ok(match cur {
             Some((old, _)) if old == r.target_oid => SyncRefOutcome::Unchanged,
             other => SyncRefOutcome::Applied { old: other.map(|(old, _)| old) },
@@ -4721,12 +4686,7 @@ impl Repo {
         let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?)))?;
         for row in rows {
             let (name, attached, heads_json) = row?;
-            let owned = if layer == crate::layer::MAIN_LAYER {
-                attached.unwrap_or_else(|| format!("refs/heads/{name}"))
-            } else {
-                format!("refs/layers/{layer}/heads/{name}")
-            };
-            if owned != ref_name { continue; }
+            if Self::line_layer_ref(&name, attached.as_deref(), layer) != ref_name { continue; }
             let heads: BTreeMap<String, String> = serde_json::from_str(&heads_json).unwrap_or_default();
             if let Some(head) = heads.get(layer) { return Ok(Some((name, head.clone()))); }
         }

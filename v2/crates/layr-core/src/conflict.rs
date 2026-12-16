@@ -102,6 +102,12 @@ fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOut
     let mut oi = 0usize;
     let mut ti = 0usize;
 
+    let emit_hunk = |h: &Hunk, base_pos: &mut usize, out: &mut Vec<String>| {
+        emit_range(&base_lines, *base_pos, h.base_start, out);
+        out.extend(h.replacement.iter().cloned());
+        *base_pos = h.base_end;
+    };
+
     while oi < ours_hunks.len() || ti < theirs_hunks.len() {
         let next_o = ours_hunks.get(oi);
         let next_t = theirs_hunks.get(ti);
@@ -110,19 +116,13 @@ fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOut
             (Some(oh), Some(th)) => {
                 // Non-overlapping: ours strictly before theirs
                 if oh.base_end <= th.base_start && !(oh.base_start == oh.base_end && oh.base_start == th.base_start) {
-                    emit_range(&base_lines, base_pos, oh.base_start, &mut out);
-                    out.extend(oh.replacement.iter().cloned());
-                    base_pos = oh.base_end;
+                    emit_hunk(oh, &mut base_pos, &mut out);
                     oi += 1;
                 } else if th.base_end <= oh.base_start && !(th.base_start == th.base_end && th.base_start == oh.base_start) {
-                    emit_range(&base_lines, base_pos, th.base_start, &mut out);
-                    out.extend(th.replacement.iter().cloned());
-                    base_pos = th.base_end;
+                    emit_hunk(th, &mut base_pos, &mut out);
                     ti += 1;
                 } else if oh == th {
-                    emit_range(&base_lines, base_pos, oh.base_start, &mut out);
-                    out.extend(oh.replacement.iter().cloned());
-                    base_pos = oh.base_end;
+                    emit_hunk(oh, &mut base_pos, &mut out);
                     oi += 1;
                     ti += 1;
                 } else {
@@ -175,15 +175,11 @@ fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOut
                 }
             }
             (Some(oh), None) => {
-                emit_range(&base_lines, base_pos, oh.base_start, &mut out);
-                out.extend(oh.replacement.iter().cloned());
-                base_pos = oh.base_end;
+                emit_hunk(oh, &mut base_pos, &mut out);
                 oi += 1;
             }
             (None, Some(th)) => {
-                emit_range(&base_lines, base_pos, th.base_start, &mut out);
-                out.extend(th.replacement.iter().cloned());
-                base_pos = th.base_end;
+                emit_hunk(th, &mut base_pos, &mut out);
                 ti += 1;
             }
             (None, None) => break,

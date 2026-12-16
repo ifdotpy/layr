@@ -20,7 +20,7 @@
 //!   `(dev, ino, size, mtime)` in-memory cache and restores all output files atomically with
 //!   ZERO `rustc` subprocess spawns.
 
-use crate::action_cache::{ActionCacheRemote, ActionExecOutcome, RemoteActionGet};
+use crate::action_cache::{ActionCacheRemote, ActionExecOutcome};
 use crate::cache_common::{
     action_cache_prefix_totals, command_version_output, find_makefile_rule_colon,
     is_native_executable_binary, lookup_action_oid, read_json_counters, resolve_under,
@@ -223,15 +223,9 @@ impl RustcActionCache {
         args: &[String],
         remote: Option<&dyn ActionCacheRemote>,
     ) -> i32 {
-        match Self::exec_rustc_detailed_with_remote(pool, db, args, remote) {
-            Ok(outcome) => outcome.exit_code(),
-            Err(_) => {
-                if args.is_empty() {
-                    return 1;
-                }
-                run_passthrough(&args[0], &args[1..]).unwrap_or(1)
-            }
-        }
+        crate::cache_common::exec_with_passthrough(args, || {
+            Self::exec_rustc_detailed_with_remote(pool, db, args, remote)
+        })
     }
 
     /// Detailed variant returning whether the command was a `Hit`, `Miss`, or `Passthrough`.
@@ -1151,24 +1145,19 @@ fn try_match_manifest(
             return Ok(Some((key, oid)));
         }
 
-        if let Some(rem) = remote {
-            match rem.get_action(&key) {
-                RemoteActionGet::Hit(expected_oid, raw) => {
-                    if let Ok(files) = decode_bundle(&raw)
-                        && let Ok(stored_oid) = pool.put_blob(&raw)
-                        && stored_oid == expected_oid
-                    {
-                        restore_bundle_atomic(abs_base, &files)?;
-                        upsert_action_row(db, &key, &stored_oid, raw.len() as i64)?;
-                        touch_action_keys(db, &[direct_key]);
-                        let _ = bump_counter(db, CounterKind::RemoteHit);
-                        return Ok(Some((key, stored_oid)));
-                    }
-                    let _ = bump_counter(db, CounterKind::RemoteError);
-                }
-                RemoteActionGet::Error => { let _ = bump_counter(db, CounterKind::RemoteError); }
-                RemoteActionGet::Miss => {}
-            }
+        if let Some((stored_oid, raw_len, files)) = crate::cache_common::fetch_remote_verified(
+            pool,
+            remote,
+            &key,
+            None,
+            decode_bundle,
+            || { let _ = bump_counter(db, CounterKind::RemoteError); },
+        ) {
+            restore_bundle_atomic(abs_base, &files)?;
+            upsert_action_row(db, &key, &stored_oid, raw_len as i64)?;
+            touch_action_keys(db, &[direct_key]);
+            let _ = bump_counter(db, CounterKind::RemoteHit);
+            return Ok(Some((key, stored_oid)));
         }
 
         // Exact dep set matched this entry, so no other entry can match.
@@ -1197,21 +1186,16 @@ fn try_direct_mode_hit(
 
     // Read-through remote Direct Mode manifest (`rdm:<direct_key>`) so cold ephemeral CI runners
     // can discover and fetch compiled `rc:<action_key>` bundles pushed by sibling pods.
-    if let Some(rem) = remote {
-        match rem.get_action(direct_key) {
-            RemoteActionGet::Hit(expected_oid, raw) if local_oid != Some(expected_oid) => {
-                if let Ok(manifest) = serde_json::from_slice::<RustcDirectManifest>(&raw)
-                    && let Ok(stored_oid) = pool.put_blob(&raw)
-                    && stored_oid == expected_oid
-                {
-                    let _ = upsert_action_row(db, direct_key, &stored_oid, raw.len() as i64);
-                    return try_match_manifest(pool, db, &abs_base, direct_key, &manifest, ctx, remote);
-                }
-                let _ = bump_counter(db, CounterKind::RemoteError);
-            }
-            RemoteActionGet::Error => { let _ = bump_counter(db, CounterKind::RemoteError); }
-            RemoteActionGet::Hit(..) | RemoteActionGet::Miss => {}
-        }
+    if let Some((stored_oid, raw_len, manifest)) = crate::cache_common::fetch_remote_verified(
+        pool,
+        remote,
+        direct_key,
+        local_oid,
+        |raw| serde_json::from_slice::<RustcDirectManifest>(raw).map_err(Into::into),
+        || { let _ = bump_counter(db, CounterKind::RemoteError); },
+    ) {
+        let _ = upsert_action_row(db, direct_key, &stored_oid, raw_len as i64);
+        return try_match_manifest(pool, db, &abs_base, direct_key, &manifest, ctx, remote);
     }
     Ok(None)
 }
@@ -1510,10 +1494,7 @@ fn rustc_version_fingerprint(
     }
 
     let cache_path = db.path().with_file_name(RUSTC_DIGESTS_FILE_NAME);
-    let mut map: BTreeMap<String, CachedRustcDigest> = fs::read_to_string(&cache_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let mut map: BTreeMap<String, CachedRustcDigest> = crate::cache_common::read_json_file(&cache_path);
 
     if safe_to_memo
         && let Some(entry) = map.get(&path_key).cloned()
@@ -1540,14 +1521,7 @@ fn rustc_version_fingerprint(
                     version_output: Some(combined.clone()),
                 };
                 map.insert(path_key.clone(), entry.clone());
-                if let Ok(bytes) = serde_json::to_vec(&map) {
-                    let _ = crate::cache_common::write_output_file_atomic(
-                        &cache_path,
-                        &bytes,
-                        "layr-rustc-digests",
-                        false,
-                    );
-                }
+                crate::cache_common::write_json_file(&cache_path, &map, "layr-rustc-digests");
                 if let Ok(mut guard) = mem_cache.write() {
                     guard.insert(path_key, entry);
                 }

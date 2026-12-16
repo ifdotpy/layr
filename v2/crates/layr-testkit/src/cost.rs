@@ -1,8 +1,253 @@
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::ops::Deref;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 pub use layr_objects::cost::{Cost, CostSnapshot};
+
+/// Upper ceiling for a bound or slack to count as non-vacuous in runtime cost audits.
+const MAX_NON_VACUOUS_BOUND: u64 = 10_000;
+
+/// Process-wide unique audit ID counter so `MeasuredCost` instances sent across threads
+/// can never collide with another thread's audit table entries.
+static NEXT_AUDIT_ID: AtomicU64 = AtomicU64::new(1);
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::CostSnapshot {}
+    impl Sealed for super::MeasuredCost {}
+    impl<T: Sealed + ?Sized> Sealed for &T {}
+}
+
+/// Unforgeable measured cost snapshot returned by `Cmd::measure()` / `Cmd::measure_any()`.
+/// Derefs to `CostSnapshot` for counter inspection, while carrying a private per-invocation
+/// audit ID so assertions credit only the exact CLI execution that produced it.
+#[derive(Debug)]
+pub struct MeasuredCost {
+    snap: CostSnapshot,
+    audit_id: Option<u64>,
+}
+
+impl Deref for MeasuredCost {
+    type Target = CostSnapshot;
+    fn deref(&self) -> &Self::Target { &self.snap }
+}
+
+impl AsRef<CostSnapshot> for MeasuredCost {
+    fn as_ref(&self) -> &CostSnapshot { &self.snap }
+}
+
+/// Sealed trait allowing `assert_cost!` / `assert_scaling!` to accept both plain
+/// `CostSnapshot` (never credited in audits) and `MeasuredCost` (credited by unique ID).
+#[doc(hidden)]
+pub trait CostAssertionArg: sealed::Sealed {
+    fn cost_snapshot(&self) -> &CostSnapshot;
+    fn cost_audit_id(&self) -> Option<u64>;
+}
+
+impl CostAssertionArg for CostSnapshot {
+    fn cost_snapshot(&self) -> &CostSnapshot { self }
+    fn cost_audit_id(&self) -> Option<u64> { None }
+}
+
+impl CostAssertionArg for MeasuredCost {
+    fn cost_snapshot(&self) -> &CostSnapshot { &self.snap }
+    fn cost_audit_id(&self) -> Option<u64> { self.audit_id }
+}
+
+impl<T: CostAssertionArg + ?Sized> CostAssertionArg for &T {
+    fn cost_snapshot(&self) -> &CostSnapshot { (**self).cost_snapshot() }
+    fn cost_audit_id(&self) -> Option<u64> { (**self).cost_audit_id() }
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum CostOp {
+    Eq,
+    Le,
+    Ge,
+    Lt,
+    Gt,
+}
+
+impl CostOp {
+    #[doc(hidden)]
+    pub fn from_token(tok: &str) -> Self {
+        match tok {
+            "==" => Self::Eq,
+            "<=" => Self::Le,
+            ">=" => Self::Ge,
+            "<" => Self::Lt,
+            ">" => Self::Gt,
+            other => panic!("unsupported cost comparison operator: {other}"),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Eq => "==",
+            Self::Le => "<=",
+            Self::Ge => ">=",
+            Self::Lt => "<",
+            Self::Gt => ">",
+        }
+    }
+
+    fn eval(self, got: u64, want: u64) -> bool {
+        match self {
+            Self::Eq => got == want,
+            Self::Le => got <= want,
+            Self::Ge => got >= want,
+            Self::Lt => got < want,
+            Self::Gt => got > want,
+        }
+    }
+
+    fn is_non_vacuous(self, cost: Cost, want: u64) -> bool {
+        if cost == Cost::CliInvocations {
+            return false;
+        }
+        match self {
+            Self::Eq | Self::Gt => true,
+            Self::Le | Self::Lt => want < MAX_NON_VACUOUS_BOUND,
+            Self::Ge => want >= 1,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CostAuditState {
+    active: bool,
+    measured: HashMap<u64, (String, CostSnapshot)>,
+    verified: BTreeSet<String>,
+}
+
+thread_local! {
+    static COST_AUDIT: RefCell<CostAuditState> = RefCell::new(CostAuditState::default());
+}
+
+/// Begin recording real runtime-verified CLI cost contracts on this thread.
+pub fn begin_cost_audit() {
+    COST_AUDIT.with(|a| {
+        let mut s = a.borrow_mut();
+        s.active = true;
+        s.measured.clear();
+        s.verified.clear();
+    });
+}
+
+/// Finish the active cost audit and return the set of top-level CLI commands that actually
+/// executed via `layr` and passed at least one non-vacuous `assert_cost!` or `assert_scaling!`.
+pub fn finish_cost_audit() -> BTreeSet<String> {
+    COST_AUDIT.with(|a| {
+        let mut s = a.borrow_mut();
+        s.active = false;
+        s.measured.clear();
+        std::mem::take(&mut s.verified)
+    })
+}
+
+pub(crate) fn record_measured(snap: CostSnapshot, top_cmd: &str, eligible: bool) -> MeasuredCost {
+    let audit_id = if eligible && snap.get(Cost::CliInvocations) >= 1 && !top_cmd.is_empty() {
+        COST_AUDIT.with(|a| {
+            let mut s = a.borrow_mut();
+            if !s.active {
+                return None;
+            }
+            let id = NEXT_AUDIT_ID.fetch_add(1, Ordering::Relaxed);
+            s.measured.insert(id, (top_cmd.to_string(), snap.clone()));
+            Some(id)
+        })
+    } else {
+        None
+    };
+    MeasuredCost { snap, audit_id }
+}
+
+/// Validate all cost bounds (panicking on violation) and, when at least one bound is
+/// non-vacuous and `arg` is a real `MeasuredCost` from the active audit, credit its command.
+#[doc(hidden)]
+pub fn check_and_record_cost<T: CostAssertionArg>(arg: &T, checks: &[(Cost, CostOp, u64)]) {
+    let s = arg.cost_snapshot();
+    let mut fails = Vec::new();
+    let mut has_real_bound = false;
+    for &(cost, op, want) in checks {
+        let got = s.get(cost);
+        if op.is_non_vacuous(cost, want) {
+            has_real_bound = true;
+        }
+        if !op.eval(got, want) {
+            fails.push(format!("{cost:?}: got {got}, expected {} {want}", op.as_str()));
+        }
+    }
+    if !fails.is_empty() {
+        panic!("cost contract broken:\n  {}\nfull snapshot:\n{:#?}", fails.join("\n  "), s);
+    }
+    if !has_real_bound || s.get(Cost::CliInvocations) == 0 {
+        return;
+    }
+    if let Some(id) = arg.cost_audit_id() {
+        COST_AUDIT.with(|a| {
+            let mut st = a.borrow_mut();
+            if st.active
+                && let Some((cmd, stored)) = st.measured.get(&id)
+                && stored == s
+            {
+                let cmd = cmd.clone();
+                st.verified.insert(cmd);
+            }
+        });
+    }
+}
+
+/// Validate all scaling rules (panicking on violation) and, when at least one rule is
+/// non-vacuous and `a`/`b` are two distinct `MeasuredCost`s of the same command, credit it.
+#[doc(hidden)]
+pub fn check_and_record_scaling<A: CostAssertionArg, B: CostAssertionArg>(
+    a: &A,
+    b: &B,
+    checks: &[(Cost, Scaling)],
+) {
+    let (sa, sb) = (a.cost_snapshot(), b.cost_snapshot());
+    let mut fails = Vec::new();
+    let mut has_real_scaling = false;
+    for &(cost, rule) in checks {
+        if cost != Cost::CliInvocations && rule.is_non_vacuous() {
+            has_real_scaling = true;
+        }
+        if let Err(msg) = rule.check(cost, sa.get(cost), sb.get(cost)) {
+            fails.push(msg);
+        }
+    }
+    if !fails.is_empty() {
+        panic!(
+            "scaling contract broken:\n  {}\nsnapshot(N):\n{:#?}\nsnapshot(2N):\n{:#?}",
+            fails.join("\n  "),
+            sa,
+            sb
+        );
+    }
+    if !has_real_scaling || sa.get(Cost::CliInvocations) == 0 || sb.get(Cost::CliInvocations) == 0 {
+        return;
+    }
+    if let (Some(ia), Some(ib)) = (a.cost_audit_id(), b.cost_audit_id()) && ia != ib {
+        COST_AUDIT.with(|audit| {
+            let mut st = audit.borrow_mut();
+            if st.active
+                && let (Some((ca, sta)), Some((cb, stb))) = (st.measured.get(&ia), st.measured.get(&ib))
+                && ca == cb
+                && sta == sa
+                && stb == sb
+            {
+                let cmd = ca.clone();
+                st.verified.insert(cmd);
+            }
+        });
+    }
+}
 
 /// Scaling rule comparing cost counters between input sizes `N` and `2N`.
 #[derive(Clone, Copy, Debug)]
@@ -16,6 +261,15 @@ pub enum Scaling {
 }
 
 impl Scaling {
+    #[doc(hidden)]
+    pub fn is_non_vacuous(self) -> bool {
+        match self {
+            Self::Const => true,
+            Self::Sublinear { max_delta } => max_delta < MAX_NON_VACUOUS_BOUND,
+            Self::Linear { slack } => slack < MAX_NON_VACUOUS_BOUND,
+        }
+    }
+
     pub fn check(self, cost: Cost, a: u64, b: u64) -> std::result::Result<(), String> {
         match self {
             Self::Const if b == a => Ok(()),
@@ -80,7 +334,7 @@ fn normalize_snapshot(s: &CostSnapshot) -> CostSnapshot {
     CostSnapshot(s.0.iter().filter(|&(_, &v)| v > 0).map(|(&k, &v)| (k, v)).collect())
 }
 
-/// Assert deterministic bounds on one or more `Cost` counters from a `CostSnapshot`.
+/// Assert deterministic bounds on one or more `Cost` counters from a `CostSnapshot` or `MeasuredCost`.
 ///
 /// Example:
 /// ```ignore
@@ -93,26 +347,10 @@ fn normalize_snapshot(s: &CostSnapshot) -> CostSnapshot {
 #[macro_export]
 macro_rules! assert_cost {
     ($snap:expr, { $($c:ident $op:tt $v:expr),* $(,)? }) => {{
-        let s: &$crate::CostSnapshot = &$snap;
-        let mut fails: ::std::vec::Vec<::std::string::String> = ::std::vec::Vec::new();
-        $(
-            let got: u64 = s.get($crate::Cost::$c);
-            let want: u64 = $v;
-            if !(got $op want) {
-                fails.push(format!(
-                    "{:?}: got {got}, expected {} {want}",
-                    $crate::Cost::$c,
-                    stringify!($op),
-                ));
-            }
-        )*
-        if !fails.is_empty() {
-            panic!(
-                "cost contract broken:\n  {}\nfull snapshot:\n{:#?}",
-                fails.join("\n  "),
-                s
-            );
-        }
+        $crate::cost::check_and_record_cost(
+            &$snap,
+            &[$(($crate::Cost::$c, $crate::cost::CostOp::from_token(stringify!($op)), $v as u64)),*],
+        );
     }};
 }
 
@@ -120,27 +358,11 @@ macro_rules! assert_cost {
 #[macro_export]
 macro_rules! assert_scaling {
     ($a:expr, $b:expr, { $($c:ident : $rule:expr),* $(,)? }) => {{
-        let sa: &$crate::CostSnapshot = &$a;
-        let sb: &$crate::CostSnapshot = &$b;
-        let mut fails: ::std::vec::Vec<::std::string::String> = ::std::vec::Vec::new();
-        $(
-            let rule: $crate::Scaling = $rule;
-            if let Err(msg) = rule.check(
-                $crate::Cost::$c,
-                sa.get($crate::Cost::$c),
-                sb.get($crate::Cost::$c),
-            ) {
-                fails.push(msg);
-            }
-        )*
-        if !fails.is_empty() {
-            panic!(
-                "scaling contract broken:\n  {}\nsnapshot(N):\n{:#?}\nsnapshot(2N):\n{:#?}",
-                fails.join("\n  "),
-                sa,
-                sb
-            );
-        }
+        $crate::cost::check_and_record_scaling(
+            &$a,
+            &$b,
+            &[$(($crate::Cost::$c, $rule)),*],
+        );
     }};
 }
 
@@ -213,5 +435,60 @@ mod tests {
         let mut diff = BTreeMap::new();
         diff.insert(Cost::FilesHashed, 2);
         assert!(assert_cost_golden_with_update(&golden, &CostSnapshot(diff), false).is_err());
+    }
+
+    #[test]
+    fn runtime_cost_audit_rejects_vacuous_forged_and_colliding_bypasses() {
+        let mut raw_map = BTreeMap::new();
+        raw_map.insert(Cost::CliInvocations, 1);
+        raw_map.insert(Cost::DbOpens, 4);
+        let fabricated_identical = CostSnapshot(raw_map.clone());
+        let zero_const: u64 = 0;
+
+        begin_cost_audit();
+        let m_trust = record_measured(CostSnapshot(raw_map.clone()), "trust", true);
+        let m_sys = record_measured(CostSnapshot(raw_map.clone()), "sys", true);
+        let m_trust2 = record_measured(CostSnapshot(raw_map.clone()), "trust", true);
+
+        // 1. Default and fabricated-identical CostSnapshots have no audit ID -> NOT credited
+        let fake = CostSnapshot::default();
+        assert_cost!(fake, { DbOpens == 0 });
+        assert_cost!(fabricated_identical, { DbOpens <= 10 });
+        assert_scaling!(fabricated_identical, m_trust, { DbOpens: Scaling::Const });
+        // 2. Vacuous >= 0 (including computed 0 + 0), absurd <= 10_000 / u64::MAX, sentinel CliInvocations -> NOT credited
+        assert_cost!(m_trust, { DbOpens >= 0 + zero_const });
+        assert_cost!(m_trust, { DbOpens <= 10_000 });
+        assert_cost!(m_trust, { DbOpens <= u64::MAX });
+        assert_cost!(m_trust, { CliInvocations == 1 });
+        // 3. Self-scaling (same audit ID), cross-command scaling, absurd slack, sentinel scaling -> NOT credited
+        assert_scaling!(m_trust, m_trust, { DbOpens: Scaling::Const });
+        assert_scaling!(m_trust, m_sys, { DbOpens: Scaling::Const });
+        assert_scaling!(m_trust, m_trust2, { DbOpens: Scaling::Linear { slack: 10_000 } });
+        assert_scaling!(m_trust, m_trust2, { CliInvocations: Scaling::Const });
+        assert!(finish_cost_audit().is_empty(), "vacuous/forged/mismatched assertions must never credit a command");
+
+        // 4. Unique measurement identity: identical counters for `trust` and `sys` credit ONLY `trust` when asserting `m_trust`!
+        begin_cost_audit();
+        let m_trust = record_measured(CostSnapshot(raw_map.clone()), "trust", true);
+        let _m_sys_identical = record_measured(CostSnapshot(raw_map.clone()), "sys", true);
+        assert_cost!(m_trust, { DbOpens <= 10 });
+        let verified = finish_cost_audit();
+        assert!(verified.contains("trust"));
+        assert!(!verified.contains("sys"), "asserting on `trust` must NEVER credit `sys` with identical counters");
+
+        // 5. Cross-thread MeasuredCost uses process-wide unique IDs and never collides with another thread's audit!
+        let foreign_map = raw_map.clone();
+        let foreign = std::thread::spawn(move || {
+            begin_cost_audit();
+            let m = record_measured(CostSnapshot(foreign_map), "why", true);
+            let _ = finish_cost_audit();
+            m
+        })
+        .join()
+        .unwrap();
+        begin_cost_audit();
+        let _local = record_measured(CostSnapshot(raw_map), "trust", true);
+        assert_cost!(foreign, { DbOpens <= 10 });
+        assert!(finish_cost_audit().is_empty(), "cross-thread MeasuredCost must never collide with local audit IDs");
     }
 }

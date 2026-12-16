@@ -334,153 +334,6 @@ fn decode_frames(buf: &[u8]) -> (Vec<JournalOp>, usize) {
     (ops, pos)
 }
 
-fn push_str(out: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(bytes);
-}
-
-fn push_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn push_u64(out: &mut Vec<u8>, v: u64) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn push_i64(out: &mut Vec<u8>, v: i64) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn encode_op(op: &JournalOp) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64);
-    match op {
-        JournalOp::Write {
-            path,
-            upper_file,
-            epoch,
-            size,
-            mtime,
-            mode,
-        } => {
-            out.push(TAG_WRITE);
-            push_str(&mut out, path);
-            push_str(&mut out, upper_file);
-            push_u64(&mut out, *epoch);
-            push_u64(&mut out, *size);
-            push_i64(&mut out, *mtime);
-            push_u32(&mut out, *mode);
-        }
-        JournalOp::Create {
-            path,
-            upper_file,
-            epoch,
-            mode,
-            mtime,
-        } => {
-            out.push(TAG_CREATE);
-            push_str(&mut out, path);
-            push_str(&mut out, upper_file);
-            push_u64(&mut out, *epoch);
-            push_u32(&mut out, *mode);
-            push_i64(&mut out, *mtime);
-        }
-        JournalOp::Mkdir {
-            path,
-            mode,
-            mtime,
-            opaque,
-        } => {
-            out.push(TAG_MKDIR);
-            push_str(&mut out, path);
-            push_u32(&mut out, *mode);
-            push_i64(&mut out, *mtime);
-            out.push(u8::from(*opaque));
-        }
-        JournalOp::Unlink { path } => {
-            out.push(TAG_UNLINK);
-            push_str(&mut out, path);
-        }
-        JournalOp::Rmdir { path } => {
-            out.push(TAG_RMDIR);
-            push_str(&mut out, path);
-        }
-        JournalOp::Rename { from, to } => {
-            out.push(TAG_RENAME);
-            push_str(&mut out, from);
-            push_str(&mut out, to);
-        }
-        JournalOp::Symlink {
-            path,
-            target,
-            mtime,
-        } => {
-            out.push(TAG_SYMLINK);
-            push_str(&mut out, path);
-            push_str(&mut out, target);
-            push_i64(&mut out, *mtime);
-        }
-        JournalOp::ManagedLink { path, target } => {
-            out.push(TAG_MANAGED_LINK);
-            push_str(&mut out, path);
-            push_str(&mut out, target);
-        }
-        JournalOp::RemoveManagedLink { path } => {
-            out.push(TAG_REMOVE_MANAGED_LINK);
-            push_str(&mut out, path);
-        }
-        JournalOp::Chmod { path, mode } => {
-            out.push(TAG_CHMOD);
-            push_str(&mut out, path);
-            push_u32(&mut out, *mode);
-        }
-        JournalOp::Truncate {
-            path,
-            upper_file,
-            epoch,
-            size,
-            mtime,
-        } => {
-            out.push(TAG_TRUNCATE);
-            push_str(&mut out, path);
-            push_str(&mut out, upper_file);
-            push_u64(&mut out, *epoch);
-            push_u64(&mut out, *size);
-            push_i64(&mut out, *mtime);
-        }
-        JournalOp::SetMtime {
-            path,
-            mtime,
-            mtime_nsec,
-        } => {
-            out.push(TAG_SET_MTIME);
-            push_str(&mut out, path);
-            push_i64(&mut out, *mtime);
-            push_u32(&mut out, *mtime_nsec);
-        }
-        JournalOp::EpochPush {
-            epoch_id,
-            label,
-            timestamp,
-        } => {
-            out.push(TAG_EPOCH_PUSH);
-            push_u64(&mut out, *epoch_id);
-            push_str(&mut out, label);
-            push_i64(&mut out, *timestamp);
-        }
-        JournalOp::EpochRollback { target_epoch, new_active_epoch } => {
-            out.push(TAG_EPOCH_ROLLBACK);
-            push_u64(&mut out, *target_epoch);
-            push_u64(&mut out, *new_active_epoch);
-        }
-        JournalOp::Demote { path } => {
-            out.push(TAG_DEMOTE);
-            push_str(&mut out, path);
-        }
-    }
-    out
-}
-
 struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -500,107 +353,81 @@ impl<'a> Cursor<'a> {
         self.pos = end;
         Some(slice)
     }
+}
 
-    fn read_u8(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
+trait JournalField: Sized {
+    fn encode_to(&self, out: &mut Vec<u8>);
+    fn decode_from(c: &mut Cursor<'_>) -> Option<Self>;
+}
+
+impl JournalField for bool {
+    fn encode_to(&self, out: &mut Vec<u8>) { out.push(u8::from(*self)); }
+    fn decode_from(c: &mut Cursor<'_>) -> Option<Self> { Some(c.take(1)?[0] != 0) }
+}
+impl JournalField for u32 {
+    fn encode_to(&self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
+    fn decode_from(c: &mut Cursor<'_>) -> Option<Self> { Some(u32::from_le_bytes(c.take(4)?.try_into().ok()?)) }
+}
+impl JournalField for u64 {
+    fn encode_to(&self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
+    fn decode_from(c: &mut Cursor<'_>) -> Option<Self> { Some(u64::from_le_bytes(c.take(8)?.try_into().ok()?)) }
+}
+impl JournalField for i64 {
+    fn encode_to(&self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
+    fn decode_from(c: &mut Cursor<'_>) -> Option<Self> { Some(i64::from_le_bytes(c.take(8)?.try_into().ok()?)) }
+}
+impl JournalField for String {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        let bytes = self.as_bytes();
+        (bytes.len() as u32).encode_to(out);
+        out.extend_from_slice(bytes);
     }
-
-    fn read_u32(&mut self) -> Option<u32> {
-        let b = self.take(4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn read_u64(&mut self) -> Option<u64> {
-        let b = self.take(8)?;
-        Some(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
-    fn read_i64(&mut self) -> Option<i64> {
-        let b = self.take(8)?;
-        Some(i64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
-    fn read_str(&mut self) -> Option<String> {
-        let len = self.read_u32()? as usize;
-        let b = self.take(len)?;
-        std::str::from_utf8(b).ok().map(ToOwned::to_owned)
+    fn decode_from(c: &mut Cursor<'_>) -> Option<Self> {
+        let len = u32::decode_from(c)? as usize;
+        std::str::from_utf8(c.take(len)?).ok().map(ToOwned::to_owned)
     }
 }
 
-fn decode_op(payload: &[u8]) -> Option<JournalOp> {
-    let mut c = Cursor::new(payload);
-    let tag = c.read_u8()?;
-    let op = match tag {
-        TAG_WRITE => JournalOp::Write {
-            path: c.read_str()?,
-            upper_file: c.read_str()?,
-            epoch: c.read_u64()?,
-            size: c.read_u64()?,
-            mtime: c.read_i64()?,
-            mode: c.read_u32()?,
-        },
-        TAG_CREATE => JournalOp::Create {
-            path: c.read_str()?,
-            upper_file: c.read_str()?,
-            epoch: c.read_u64()?,
-            mode: c.read_u32()?,
-            mtime: c.read_i64()?,
-        },
-        TAG_MKDIR => JournalOp::Mkdir {
-            path: c.read_str()?,
-            mode: c.read_u32()?,
-            mtime: c.read_i64()?,
-            opaque: c.read_u8()? != 0,
-        },
-        TAG_UNLINK => JournalOp::Unlink { path: c.read_str()? },
-        TAG_RMDIR => JournalOp::Rmdir { path: c.read_str()? },
-        TAG_RENAME => JournalOp::Rename {
-            from: c.read_str()?,
-            to: c.read_str()?,
-        },
-        TAG_SYMLINK => JournalOp::Symlink {
-            path: c.read_str()?,
-            target: c.read_str()?,
-            mtime: c.read_i64()?,
-        },
-        TAG_MANAGED_LINK => JournalOp::ManagedLink {
-            path: c.read_str()?,
-            target: c.read_str()?,
-        },
-        TAG_REMOVE_MANAGED_LINK => JournalOp::RemoveManagedLink { path: c.read_str()? },
-        TAG_CHMOD => JournalOp::Chmod {
-            path: c.read_str()?,
-            mode: c.read_u32()?,
-        },
-        TAG_TRUNCATE => JournalOp::Truncate {
-            path: c.read_str()?,
-            upper_file: c.read_str()?,
-            epoch: c.read_u64()?,
-            size: c.read_u64()?,
-            mtime: c.read_i64()?,
-        },
-        TAG_SET_MTIME => JournalOp::SetMtime {
-            path: c.read_str()?,
-            mtime: c.read_i64()?,
-            mtime_nsec: c.read_u32()?,
-        },
-        TAG_EPOCH_PUSH => JournalOp::EpochPush {
-            epoch_id: c.read_u64()?,
-            label: c.read_str()?,
-            timestamp: c.read_i64()?,
-        },
-        TAG_EPOCH_ROLLBACK => JournalOp::EpochRollback {
-            target_epoch: c.read_u64()?,
-            new_active_epoch: c.read_u64()?,
-        },
-        TAG_DEMOTE => JournalOp::Demote { path: c.read_str()? },
-        _ => return None,
+macro_rules! journal_op_codec {
+    ($( $tag:ident => $variant:ident { $( $field:ident ),* $(,)? } ),* $(,)?) => {
+        fn encode_op(op: &JournalOp) -> Vec<u8> {
+            let mut out = Vec::with_capacity(64);
+            match op {
+                $( JournalOp::$variant { $( $field ),* } => {
+                    out.push($tag);
+                    $( $field.encode_to(&mut out); )*
+                } )*
+            }
+            out
+        }
+
+        fn decode_op(payload: &[u8]) -> Option<JournalOp> {
+            let mut c = Cursor::new(payload);
+            let tag = c.take(1)?[0];
+            match tag {
+                $( $tag => Some(JournalOp::$variant { $( $field: JournalField::decode_from(&mut c)? ),* }), )*
+                _ => None,
+            }
+        }
     };
-    Some(op)
+}
+
+journal_op_codec! {
+    TAG_WRITE => Write { path, upper_file, epoch, size, mtime, mode },
+    TAG_CREATE => Create { path, upper_file, epoch, mode, mtime },
+    TAG_MKDIR => Mkdir { path, mode, mtime, opaque },
+    TAG_UNLINK => Unlink { path },
+    TAG_RMDIR => Rmdir { path },
+    TAG_RENAME => Rename { from, to },
+    TAG_SYMLINK => Symlink { path, target, mtime },
+    TAG_MANAGED_LINK => ManagedLink { path, target },
+    TAG_REMOVE_MANAGED_LINK => RemoveManagedLink { path },
+    TAG_CHMOD => Chmod { path, mode },
+    TAG_TRUNCATE => Truncate { path, upper_file, epoch, size, mtime },
+    TAG_SET_MTIME => SetMtime { path, mtime, mtime_nsec },
+    TAG_EPOCH_PUSH => EpochPush { epoch_id, label, timestamp },
+    TAG_EPOCH_ROLLBACK => EpochRollback { target_epoch, new_active_epoch },
+    TAG_DEMOTE => Demote { path },
 }
 
 #[cfg(test)]

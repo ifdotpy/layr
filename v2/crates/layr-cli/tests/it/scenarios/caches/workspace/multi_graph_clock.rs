@@ -33,21 +33,30 @@ impl Drop for Host {
     }
 }
 
+fn layr_cmd(home: &Path, cwd: &Path) -> Command {
+    let mut cmd = Command::new(crate::support::layr_bin());
+    cmd.current_dir(cwd).env("LAYR_HOME", home).env("LAYR_ROOT", home.join("root"));
+    cmd
+}
+
+fn run_layr(home: &Path, cwd: &Path, args: &[&str]) -> String {
+    let out = layr_cmd(home, cwd).args(args).output().unwrap();
+    assert!(out.status.success(), "{args:?} {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn run_ninja(dir: &Path) -> String {
+    let out = Command::new("ninja").arg("-C").arg(dir).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
 #[test]
 fn close_after_land_uses_status_ignore_rules() -> anyhow::Result<()> {
     let home = std::env::temp_dir().join(format!("close-{}", uuid::Uuid::now_v7()));
     let repo = layr_core::Repo::init(&home, "demo")?;
     let main = repo.project_dir.join("lines/main");
-    let command = || {
-        let mut cmd = Command::new(crate::support::layr_bin());
-        cmd.current_dir(&main).env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"));
-        cmd
-    };
-    let run = |cwd: &Path, args: &[&str]| {
-        let out = command().current_dir(cwd).args(args).output().unwrap();
-        assert!(out.status.success(), "{args:?} {out:?}");
-        String::from_utf8(out.stdout).unwrap()
-    };
+    let run = |cwd: &Path, args: &[&str]| run_layr(&home, cwd, args);
     fs::write(main.join("tracked"), "initial")?;
     run(&main, &["snap", "-m", "base"]);
     fs::write(main.join(".gitignore"), "__pycache__/\ntarget/\n.env\ntracked\n")?;
@@ -71,7 +80,7 @@ fn close_after_land_uses_status_ignore_rules() -> anyhow::Result<()> {
                 run(&line, &["land"]);
                 assert!(run(&line, &["status"]).contains("Working copy clean"));
                 fs::write(line.join("tracked"), "edited again")?;
-                assert!(!command().args(["close", &name]).status()?.success());
+                assert!(!layr_cmd(&home, &main).args(["close", &name]).status()?.success());
                 fs::write(line.join("tracked"), &name)?;
                 run(&main, &["close", &name]);
             }
@@ -82,7 +91,7 @@ fn close_after_land_uses_status_ignore_rules() -> anyhow::Result<()> {
     };
     exercise("native")?;
     if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() {
-        let _host = Host::start(command(), &home)?;
+        let _host = Host::start(layr_cmd(&home, &main), &home)?;
         exercise("fuse")?;
     }
     fs::remove_dir_all(&home)?;
@@ -98,16 +107,8 @@ fn all_restored_graphs_share_one_source_clock() -> anyhow::Result<()> {
     let home = std::env::temp_dir().join(format!("multi-cache-{}", uuid::Uuid::now_v7()));
     let repo = layr_core::Repo::init(&home, "demo")?;
     let main = repo.project_dir.join("lines/main");
-    let command = || {
-        let mut cmd = Command::new(crate::support::layr_bin());
-        cmd.current_dir(&main).env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"));
-        cmd
-    };
-    let run = |args: &[&str]| {
-        let out = command().args(args).output().unwrap();
-        assert!(out.status.success(), "{args:?} {out:?}");
-        String::from_utf8(out.stdout).unwrap()
-    };
+    let command = || layr_cmd(&home, &main);
+    let run = |args: &[&str]| run_layr(&home, &main, args);
     fs::write(main.join("layr.toml"), r#"
 [caches.a]
 path = "out/one"
@@ -118,11 +119,7 @@ adapter = "gn"
 "#)?;
     fs::write(main.join("extra"), "base")?;
     fs::write(main.join("replacement"), "new")?;
-    let build = |line: &Path, dir: &str| {
-        let out = Command::new("ninja").arg("-C").arg(line.join("out").join(dir)).output().unwrap();
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout).unwrap()
-    };
+    let build = |line: &Path, dir: &str| run_ninja(&line.join("out").join(dir));
     for (name, value) in [("a", "one"), ("b", "two")] {
         fs::write(main.join("input"), value)?;
         run(&["snap", "-m", value]);
@@ -357,11 +354,7 @@ fn relative_build_graph_survives_restore_and_fork() -> anyhow::Result<()> {
     std::os::unix::fs::symlink(&temp, &home)?;
     let repo = layr_core::Repo::init(&home, "demo")?;
     let line = |name: &str| repo.project_dir.join("lines").join(name);
-    let command = |name: &str| {
-        let mut cmd = Command::new(crate::support::layr_bin());
-        cmd.current_dir(line(name)).env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"));
-        cmd
-    };
+    let command = |name: &str| layr_cmd(&home, &line(name));
     let run = |name: &str, args: &[&str], success| {
         let out = command(name).args(args).output().unwrap();
         assert_eq!(out.status.success(), success, "{args:?} {out:?}");
@@ -519,16 +512,8 @@ def init(ctx):
 "#)?;
     fs::write(root.join("input"), "original")?;
     fs::write(root.join("layr.toml"), "[caches.graph]\npath='out'\nadapter='siso'\n")?;
-    let command = || {
-        let mut cmd = Command::new(crate::support::layr_bin());
-        cmd.current_dir(&root).env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"));
-        cmd
-    };
-    let cli = |args: &[&str]| {
-        let out = command().args(args).output().unwrap();
-        assert!(out.status.success(), "{args:?} {out:?}");
-        String::from_utf8(out.stdout).unwrap()
-    };
+    let command = || layr_cmd(&home, &root);
+    let cli = |args: &[&str]| run_layr(&home, &root, args);
     cli(&["snap", "-m", "base"]);
     fs::create_dir_all(root.join("out/Default"))?;
     fs::write(root.join("out/Default/build.ninja"), "rule cp\n  command = cp $in $out\nbuild copy: cp ../../input\n")?;
@@ -572,16 +557,8 @@ fn close_from_inside_cwd_recovers_offline_and_retires_cache_fast() -> anyhow::Re
     fs::write(main.join(".gitignore"), "*.ign\ntarget/\n")?;
     fs::write(main.join("layr.toml"), "[caches.target]\npath = \"target\"\n")?;
     fs::write(main.join("src.txt"), "base\n")?;
-    let command = || {
-        let mut cmd = Command::new(crate::support::layr_bin());
-        cmd.current_dir(&main).env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"));
-        cmd
-    };
-    let run = |dir: &Path, args: &[&str]| {
-        let out = command().current_dir(dir).args(args).output().unwrap();
-        assert!(out.status.success(), "{args:?} {out:?}");
-        out
-    };
+    let command = || layr_cmd(&home, &main);
+    let run = |dir: &Path, args: &[&str]| run_layr(&home, dir, args);
     run(&main, &["snap", "-m", "base"]);
 
     if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() {
@@ -688,16 +665,7 @@ fn close_cache_owner_and_trash_safety_invariants() -> anyhow::Result<()> {
     fs::write(main.join(".gitignore"), "target/\n")?;
     fs::write(main.join("layr.toml"), "[caches.target]\npath = \"target\"\n")?;
     fs::write(main.join("src.txt"), "base\n")?;
-    let command = || {
-        let mut cmd = Command::new(crate::support::layr_bin());
-        cmd.current_dir(&main).env("LAYR_HOME", &home).env("LAYR_ROOT", home.join("root"));
-        cmd
-    };
-    let run = |dir: &Path, args: &[&str]| {
-        let out = command().current_dir(dir).args(args).output().unwrap();
-        assert!(out.status.success(), "{args:?} {out:?}");
-        out
-    };
+    let run = |dir: &Path, args: &[&str]| run_layr(&home, dir, args);
     run(&main, &["snap", "-m", "base"]);
 
     // 1. Daemonless close cleans synchronously and leaves no `.layr-trash` behind.
@@ -801,17 +769,8 @@ fn each_restored_graph_sees_its_own_unchanged_sources() -> anyhow::Result<()> {
         let home = std::env::temp_dir().join(format!("per-cache-clock-{}", uuid::Uuid::now_v7()));
         let repo = layr_core::Repo::init(&home, "demo")?;
         let main = repo.project_dir.join("lines/main");
-        let run = |cwd: &Path, args: &[&str]| {
-            let out = Command::new(crate::support::layr_bin()).current_dir(cwd).env("LAYR_HOME", &home)
-                .env("LAYR_ROOT", home.join("root")).args(args).output().unwrap();
-            assert!(out.status.success(), "{args:?} {out:?}");
-            String::from_utf8(out.stdout).unwrap()
-        };
-        let build = |line: &Path, dir: &str| {
-            let out = Command::new("ninja").arg("-C").arg(line.join("out").join(dir)).output().unwrap();
-            assert!(out.status.success(), "{out:?}");
-            String::from_utf8(out.stdout).unwrap()
-        };
+        let run = |cwd: &Path, args: &[&str]| run_layr(&home, cwd, args);
+        let build = |line: &Path, dir: &str| run_ninja(&line.join("out").join(dir));
         fs::write(main.join("layr.toml"), "[caches.a]\npath = \"out/one\"\nadapter = \"gn\"\n[caches.b]\npath = \"out/two\"\nadapter = \"gn\"\n")?;
         fs::write(main.join("extra"), "base")?;
         for (name, dir, value, age) in [("a", "one", "first", older_age), ("b", "two", "second", newer_age)] {
@@ -862,17 +821,8 @@ fn empty_ancestor_cache_does_not_dirty_an_exact_graph() -> anyhow::Result<()> {
     let home = std::env::temp_dir().join(format!("empty-ancestor-{}", uuid::Uuid::now_v7()));
     let repo = layr_core::Repo::init(&home, "demo")?;
     let main = repo.project_dir.join("lines/main");
-    let run = |cwd: &Path, args: &[&str]| {
-        let out = Command::new(crate::support::layr_bin()).current_dir(cwd).env("LAYR_HOME", &home)
-            .env("LAYR_ROOT", home.join("root")).args(args).output().unwrap();
-        assert!(out.status.success(), "{args:?} {out:?}");
-        String::from_utf8(out.stdout).unwrap()
-    };
-    let build = |line: &Path| {
-        let out = Command::new("ninja").arg("-C").arg(line.join("out/two")).output().unwrap();
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout).unwrap()
-    };
+    let run = |cwd: &Path, args: &[&str]| run_layr(&home, cwd, args);
+    let build = |line: &Path| run_ninja(&line.join("out/two"));
     fs::write(main.join("layr.toml"), "[caches.a]\npath = \"out/one\"\nadapter = \"cargo\"\n[caches.b]\npath = \"out/two\"\nadapter = \"gn\"\n")?;
     fs::write(main.join("extra"), "base")?;
     fs::write(main.join("input"), "first")?;
@@ -919,17 +869,8 @@ fn folders_of_an_ancestor_cache_do_not_dirty_an_exact_graph() -> anyhow::Result<
     let home = std::env::temp_dir().join(format!("ancestor-folders-{}", uuid::Uuid::now_v7()));
     let repo = layr_core::Repo::init(&home, "demo")?;
     let main = repo.project_dir.join("lines/main");
-    let run = |cwd: &Path, args: &[&str]| {
-        let out = Command::new(crate::support::layr_bin()).current_dir(cwd).env("LAYR_HOME", &home)
-            .env("LAYR_ROOT", home.join("root")).args(args).output().unwrap();
-        assert!(out.status.success(), "{args:?} {out:?}");
-        String::from_utf8(out.stdout).unwrap()
-    };
-    let build = |line: &Path, out_dir: &str| {
-        let out = Command::new("ninja").arg("-C").arg(line.join(out_dir)).output().unwrap();
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout).unwrap()
-    };
+    let run = |cwd: &Path, args: &[&str]| run_layr(&home, cwd, args);
+    let build = |line: &Path, out_dir: &str| run_ninja(&line.join(out_dir));
     // Every file under `dir` gets one age, as if the build ran `secs` ago.
     fn age(dir: &Path, secs: u64) -> anyhow::Result<std::time::SystemTime> {
         let time = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
@@ -983,17 +924,7 @@ fn five_cargo_caches_stay_warm_after_unrelated_workspace_symlink_is_committed() 
     let home = std::env::temp_dir().join(format!("five-cargo-symlink-{}", uuid::Uuid::now_v7()));
     let repo = layr_core::Repo::init(&home, "demo")?;
     let main = repo.project_dir.join("lines/main");
-    let run = |cwd: &Path, args: &[&str]| {
-        let out = Command::new(crate::support::layr_bin())
-            .current_dir(cwd)
-            .env("LAYR_HOME", &home)
-            .env("LAYR_ROOT", home.join("root"))
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{args:?} {out:?}");
-        String::from_utf8(out.stdout).unwrap()
-    };
+    let run = |cwd: &Path, args: &[&str]| run_layr(&home, cwd, args);
     fs::write(
         main.join("layr.toml"),
         concat!(

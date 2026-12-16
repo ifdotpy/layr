@@ -32,7 +32,7 @@ mod mcp;
 mod sync_loop;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use context::CliCtx;
 use std::env;
 use std::path::PathBuf;
@@ -1895,11 +1895,14 @@ fn main() -> ExitCode {
     }
     let argv = normalize_legacy_argv(env::args().collect());
     refuse_git_commit(&argv);
-    let mut cli = Cli::parse_from(argv);
+    let matches = Cli::command().get_matches_from(&argv);
+    let matched_cmd = matches.subcommand_name().unwrap_or("").to_string();
+    let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let json_mode = cli.json;
     let cost_out = cli.cost_out.take();
     if cost_out.is_some() {
         layr_objects::cost::enable();
+        layr_objects::cost::inc(layr_objects::cost::Cost::CliInvocations);
     }
     let res = run_cli(cli).and_then(|code| {
         if let Some(err) = OUTPUT_ERROR.get() && err.kind() != std::io::ErrorKind::BrokenPipe {
@@ -1908,7 +1911,7 @@ fn main() -> ExitCode {
         Ok(code)
     });
     if let Some(ref path) = cost_out
-        && let Err(e) = layr_objects::cost::write_snapshot(path)
+        && let Err(e) = layr_objects::cost::write_report(path, &matched_cmd)
     {
         eprintln!("error: write --cost-out {}: {e:#}", path.display());
         return ExitCode::from(1);
@@ -2247,5 +2250,29 @@ mod surface_tests {
             stale.is_empty(),
             "Stale or already-covered exact leaf entries in UNCOVERED_ALLOWLIST: {stale:?}"
         );
+    }
+
+    /// Verify that `layr --help`'s `Commands:` listing stays 1:1 with `Cli::command()`'s
+    /// visible top-level subcommands, anchoring the runtime cost-contract matrix in
+    /// `tests/it/scenarios/vcs/lines/cost_contracts.rs`.
+    #[test]
+    fn cli_help_lists_every_visible_top_level_command() {
+        let mut cmd = Cli::command();
+        let expected: BTreeSet<String> = cmd
+            .get_subcommands()
+            .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+            .map(|sub| sub.get_name().to_string())
+            .collect();
+        let help = cmd.render_long_help().to_string();
+        let listed: BTreeSet<String> = help
+            .lines()
+            .skip_while(|l| l.trim() != "Commands:")
+            .skip(1)
+            .take_while(|l| !l.trim().is_empty())
+            .filter_map(|l| l.split_whitespace().next())
+            .filter(|&name| name != "help")
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(listed, expected, "layr --help Commands: section drifted from Cli::command()");
     }
 }

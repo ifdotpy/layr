@@ -16,6 +16,7 @@ blake3.workspace = true
 globset.workspace = true
 hex.workspace = true
 libc.workspace = true
+rayon.workspace = true
 rusqlite.workspace = true
 rustix.workspace = true
 serde.workspace = true

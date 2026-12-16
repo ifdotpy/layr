@@ -1559,6 +1559,36 @@ where
     Ok(Some(results))
 }
 
+async fn fetch_items_concurrent<T, F, Fut>(
+    items: Vec<T>,
+    concurrency: usize,
+    fetch_one: F,
+) -> Result<Vec<T>>
+where
+    T: Send + 'static,
+    F: Fn(T) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<Option<T>>> + Send + 'static,
+{
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let fetch_one = Arc::new(fetch_one);
+    let mut set: JoinSet<Result<Option<T>>> = JoinSet::new();
+    for item in items {
+        let permit = sem.clone().acquire_owned().await?;
+        let f = fetch_one.clone();
+        set.spawn(async move {
+            let _permit = permit;
+            f(item).await
+        });
+    }
+    let mut fetched = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Some(item) = res?? {
+            fetched.push(item);
+        }
+    }
+    Ok(fetched)
+}
+
 async fn fetch_git_wave(
     pool: &ObjectPool,
     backend: &PullBackend,
@@ -1583,31 +1613,20 @@ async fn fetch_git_wave(
         remaining = still_missing;
     }
 
-    if remaining.is_empty() {
-        return Ok(fetched);
-    }
-
-    let sem = Arc::new(Semaphore::new(concurrency));
-    let mut set: JoinSet<Result<Option<GitOid>>> = JoinSet::new();
-    for oid in remaining {
-        let permit = sem.clone().acquire_owned().await?;
-        let b = backend.clone();
-        let p = pool.clone();
-        set.spawn(async move {
-            let _permit = permit;
-            if let Some(raw) = b.get_git(oid).await? {
-                tokio::task::spawn_blocking(move || p.put_git_raw(&oid, &raw))
-                    .await
-                    .map_err(|e| anyhow!("put_git_raw panicked: {e}"))??;
-                return Ok(Some(oid));
+    if !remaining.is_empty() {
+        let (b, p) = (backend.clone(), pool.clone());
+        fetched.extend(fetch_items_concurrent(remaining, concurrency, move |oid| {
+            let (b, p) = (b.clone(), p.clone());
+            async move {
+                if let Some(raw) = b.get_git(oid).await? {
+                    tokio::task::spawn_blocking(move || p.put_git_raw(&oid, &raw))
+                        .await
+                        .map_err(|e| anyhow!("put_git_raw panicked: {e}"))??;
+                    return Ok(Some(oid));
+                }
+                Ok(None)
             }
-            Ok(None)
-        });
-    }
-    while let Some(res) = set.join_next().await {
-        if let Some(oid) = res?? {
-            fetched.push(oid);
-        }
+        }).await?);
     }
     Ok(fetched)
 }
@@ -1679,53 +1698,42 @@ async fn fetch_blob_wave(
     let mut fetched = Vec::new();
     let mut remaining = missing;
 
-    if let PullBackend::Peer(client) = backend {
-        if remaining.len() >= 4 {
-            let batch_conc = batch_sync_concurrency(concurrency);
-            let (supported, f1, m1) =
-                fetch_blob_batch_pass(pool, client, remaining, 256, batch_conc).await?;
-            fetched.extend(f1);
-            remaining = m1;
-            // If large blobs caused some 256-blob chunks to hit the server's per-response byte
-            // cap, run a second concurrent batch pass with smaller chunks before falling back
-            // to individual GETs.
-            if supported && remaining.len() >= 4 {
-                let (_, f2, m2) =
-                    fetch_blob_batch_pass(pool, client, remaining, 64, batch_conc).await?;
-                fetched.extend(f2);
-                remaining = m2;
-            }
+    if let PullBackend::Peer(client) = backend
+        && remaining.len() >= 4
+    {
+        let batch_conc = batch_sync_concurrency(concurrency);
+        let (supported, f1, m1) =
+            fetch_blob_batch_pass(pool, client, remaining, 256, batch_conc).await?;
+        fetched.extend(f1);
+        remaining = m1;
+        // If large blobs caused some 256-blob chunks to hit the server's per-response byte
+        // cap, run a second concurrent batch pass with smaller chunks before falling back
+        // to individual GETs.
+        if supported && remaining.len() >= 4 {
+            let (_, f2, m2) =
+                fetch_blob_batch_pass(pool, client, remaining, 64, batch_conc).await?;
+            fetched.extend(f2);
+            remaining = m2;
         }
     }
 
-    if remaining.is_empty() {
-        return Ok(fetched);
-    }
-
-    let sem = Arc::new(Semaphore::new(concurrency));
-    let mut set: JoinSet<Result<Option<(ObjectId, bool)>>> = JoinSet::new();
-    for (id, is_private) in remaining {
-        let permit = sem.clone().acquire_owned().await?;
-        let b = backend.clone();
-        let p = pool.clone();
-        set.spawn(async move {
-            let _permit = permit;
-            if let Some(frame) = b.get_blob(id).await? {
-                tokio::task::spawn_blocking(move || -> Result<()> {
-                    validate_raw_blob_frame(&frame)?;
-                    p.put_blob_raw_frame(&id, &frame, is_private)
-                })
-                .await
-                .map_err(|e| anyhow!("put_blob_raw_frame panicked: {e}"))??;
-                return Ok(Some((id, is_private)));
+    if !remaining.is_empty() {
+        let (b, p) = (backend.clone(), pool.clone());
+        fetched.extend(fetch_items_concurrent(remaining, concurrency, move |(id, is_private)| {
+            let (b, p) = (b.clone(), p.clone());
+            async move {
+                if let Some(frame) = b.get_blob(id).await? {
+                    tokio::task::spawn_blocking(move || -> Result<()> {
+                        validate_raw_blob_frame(&frame)?;
+                        p.put_blob_raw_frame(&id, &frame, is_private)
+                    })
+                    .await
+                    .map_err(|e| anyhow!("put_blob_raw_frame panicked: {e}"))??;
+                    return Ok(Some((id, is_private)));
+                }
+                Ok(None)
             }
-            Ok(None)
-        });
-    }
-    while let Some(res) = set.join_next().await {
-        if let Some(item) = res?? {
-            fetched.push(item);
-        }
+        }).await?);
     }
     Ok(fetched)
 }

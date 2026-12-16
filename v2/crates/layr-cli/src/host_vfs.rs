@@ -365,6 +365,15 @@ async fn handle_control_req(
             }
         };
     }
+    macro_rules! mounted_vfs {
+        ($project:expr, $line:expr) => {{
+            let key = hub_key($project, $line);
+            match state.hub.get_line(&key) {
+                Some(vfs) => (key, vfs),
+                None => return err_resp(StatusCode::NOT_FOUND, format!("line '{key}' not mounted")),
+            }
+        }};
+    }
 
     let ok_json = || json_resp(StatusCode::OK, &serde_json::json!({ "ok": true }));
     let blocking_ok = |res: Result<Result<()>, tokio::task::JoinError>| match res {
@@ -418,10 +427,7 @@ async fn handle_control_req(
         }
         (Method::POST, "/_host/checkpoint") => {
             let r = body_json!(CheckpointRequest);
-            let key = hub_key(&r.project, &r.line_name);
-            let Some(vfs) = state.hub.get_line(&key) else {
-                return err_resp(StatusCode::NOT_FOUND, format!("line '{key}' not mounted"));
-            };
+            let (_, vfs) = mounted_vfs!(&r.project, &r.line_name);
             match vfs.checkpoint(&r.label) {
                 Ok(epoch) => json_resp(StatusCode::OK, &CheckpointResponse { epoch }),
                 Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -429,10 +435,7 @@ async fn handle_control_req(
         }
         (Method::POST, "/_host/rollback") => {
             let r = body_json!(RollbackRequest);
-            let key = hub_key(&r.project, &r.line_name);
-            let Some(vfs) = state.hub.get_line(&key) else {
-                return err_resp(StatusCode::NOT_FOUND, format!("line '{key}' not mounted"));
-            };
+            let (key, vfs) = mounted_vfs!(&r.project, &r.line_name);
             let Some(target) = r.epoch.or_else(|| vfs.epochs().iter().rev().find(|e| e.frozen).map(|e| e.epoch_id)) else {
                 return err_resp(StatusCode::BAD_REQUEST, "no checkpoints saved on live mount");
             };
@@ -447,10 +450,7 @@ async fn handle_control_req(
         }
         (Method::POST, "/_host/switch-base") => {
             let r = body_json!(SwitchBaseRequest);
-            let key = hub_key(&r.project, &r.line_name);
-            let Some(vfs) = state.hub.get_line(&key) else {
-                return err_resp(StatusCode::NOT_FOUND, format!("line '{key}' not mounted"));
-            };
+            let (key, vfs) = mounted_vfs!(&r.project, &r.line_name);
             match resolve_layer_specs(&state.home, &r.project, &r.layer_heads)
                 .and_then(|specs| state.hub.switch_base_line(&key, specs, Some(r.baseline_mtime), r.reset_upper, &r.clear_paths))
                 .and_then(|_| recovery::save_baseline(&vfs))
