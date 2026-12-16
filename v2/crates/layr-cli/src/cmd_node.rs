@@ -8,8 +8,8 @@ use layr_core::{now_unix, short_oid, Repo};
 use layr_node::{
     build_erofs_tree_to_pool, build_raw_ext4_tree_to_pool, compose_and_publish_image,
     debug_freeze, debug_restore, node_freeze, node_health, node_mount, node_unmount,
-    run_memoized, run_node_daemon, run_snapshotter_server, BlockBackendMode, DebugFreezeSpec,
-    FreezeRequest, ImageComposeSpec, MemoRunSpec, MountRequest, NodeDaemonConfig,
+    run_memoized, run_node_daemon, run_snapshotter_server, DebugFreezeSpec,
+    FreezeRequest, ImageComposeSpec, MemoRunSpec, MountRequest,
     SnapshotterConfig, DEFAULT_CACHE_CHUNK_SIZE, DEFAULT_IMAGE_CHUNK_SIZE,
 };
 use layr_objects::ObjectPool;
@@ -17,56 +17,44 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[allow(clippy::too_many_arguments)]
-pub fn cmd_node_serve(
-    ctx: &CliCtx,
-    socket: PathBuf,
-    data_root: PathBuf,
-    mount_root: PathBuf,
-    peer_url: Option<String>,
-    s3_prefix: Option<String>,
-    mem_cache_mb: usize,
-    default_uid: u16,
-    default_gid: u16,
-    metrics_listen: Option<String>,
-    block_backend: String,
-) -> Result<()> {
-    let backend: BlockBackendMode = block_backend.parse()?;
-    let cfg = NodeDaemonConfig {
-        socket_path: socket,
-        data_root,
-        mount_root,
-        layr_home: ctx.home.clone(),
-        peer_url,
-        s3_prefix,
-        mem_cache_mb,
-        default_uid,
-        default_gid,
-        metrics_listen,
-        block_backend: backend,
-    };
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+#[derive(clap::Args, Debug, Clone)]
+pub struct NodeMountArgs {
+    #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
+    pub socket: PathBuf,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long, default_value = layr_node::client::DEFAULT_CACHE_NAME)]
+    pub cache_name: String,
+    #[arg(long, default_value = "target")]
+    pub target_path: String,
+    #[arg(long)]
+    pub pod_id: String,
+    #[arg(long)]
+    pub remote: Option<String>,
+    #[arg(long)]
+    pub s3: Option<String>,
+    #[arg(long)]
+    pub tree_id: Option<String>,
+    #[arg(long = "from-state")]
+    pub from_state: Option<String>,
+    #[arg(long = "extra-lower")]
+    pub extra_lower: Vec<String>,
+    #[arg(long, default_value = "erofs-overlay")]
+    pub mode: String,
+    #[arg(long)]
+    pub skip_git_mtime_sync: bool,
+}
+
+pub fn cmd_node_serve(ctx: &CliCtx, args: crate::cmd_surface::NodeServeArgs) -> Result<()> {
+    let cfg = args.into_daemon_config(ctx.home.clone())?;
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(run_node_daemon(cfg))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn cmd_node_mount(
-    ctx: &CliCtx,
-    socket: PathBuf,
-    workspace: Option<PathBuf>,
-    cache_name: String,
-    target_path: String,
-    pod_id: String,
-    remote: Option<String>,
-    s3: Option<String>,
-    tree_id: Option<String>,
-    from_state: Option<String>,
-    extra_lower: Vec<String>,
-    mode: String,
-    skip_git_mtime_sync: bool,
-) -> Result<()> {
+pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
+    let NodeMountArgs {
+        socket, workspace, cache_name, target_path, pod_id, remote, s3, tree_id, from_state, extra_lower, mode, skip_git_mtime_sync,
+    } = args;
     let project = ctx
         .project
         .clone()
@@ -172,12 +160,9 @@ pub fn cmd_node_mount(
 
 pub fn cmd_node_unmount(ctx: &CliCtx, socket: PathBuf, pod_id: String) -> Result<()> {
     node_unmount(&socket, &pod_id)?;
-    if ctx.json {
-        println!("{}", serde_json::json!({ "ok": true, "pod_id": pod_id }));
-    } else {
+    ctx.emit_or(&serde_json::json!({ "ok": true, "pod_id": pod_id }), || {
         println!("Unmounted pod '{pod_id}'");
-    }
-    Ok(())
+    })
 }
 
 pub fn cmd_node_freeze(
@@ -200,22 +185,17 @@ pub fn cmd_node_freeze(
             push_to_peer: push,
         },
     )?;
-    if ctx.json {
-        ctx.emit_json(&rep)?;
-    } else {
+    ctx.emit_or(&rep, || {
         println!(
             "Froze state {} ({} files, {} bytes, pushed_chunks={}, freeze_ms={})",
             rep.state_id, rep.files, rep.bytes, rep.chunks_pushed, rep.freeze_ms
         );
-    }
-    Ok(())
+    })
 }
 
 pub fn cmd_node_status(ctx: &CliCtx, socket: PathBuf) -> Result<()> {
     let rep = node_health(&socket)?;
-    if ctx.json {
-        ctx.emit_json(&rep)?;
-    } else {
+    ctx.emit_or(&rep, || {
         println!(
             "Layr NodeDaemon v{} ({}): ro_trees={} pod_mounts={} mem_hits={} nvme_hits={} remote_fetches={} fetched_mb={:.1} nvme_pool_mb={:.1}",
             rep.version,
@@ -228,8 +208,7 @@ pub fn cmd_node_status(ctx: &CliCtx, socket: PathBuf) -> Result<()> {
             rep.bytes_fetched as f64 / (1024.0 * 1024.0),
             rep.nvme_pool_bytes as f64 / (1024.0 * 1024.0),
         );
-    }
-    Ok(())
+    })
 }
 
 /// Compile `dir` into an EROFS v1 chunked CAS tree and register it in `cache_entries`
@@ -345,38 +324,27 @@ pub fn cmd_cache_save_ext4(
 // Phase 2: `layr image compose` & `layr snapshotter serve`
 // =============================================================================
 
-#[allow(clippy::too_many_arguments)]
 pub fn cmd_image_compose(
     ctx: &CliCtx,
     layers: Vec<PathBuf>,
-    arch: String,
-    os: String,
-    entrypoint: Vec<String>,
-    cmd: Vec<String>,
-    env: Vec<String>,
-    workdir: String,
-    user: String,
-    remote: Option<String>,
-    s3: Option<String>,
-    push_oci: Option<String>,
-    oci_token: Option<String>,
+    img: crate::cmd_surface::ImageSpecArgs,
 ) -> Result<()> {
     let project = ctx.project.clone().unwrap_or_else(|| "images".to_string());
     let pool = ObjectPool::open(ctx.home.join("objects"))?;
     let spec = ImageComposeSpec {
         layers,
         project,
-        arch,
-        os,
-        entrypoint,
-        cmd,
-        env,
-        workdir,
-        user,
-        peer_url: remote,
-        s3_url: s3,
-        oci_ref: push_oci,
-        oci_auth_token: oci_token,
+        arch: img.oci.arch,
+        os: img.oci.os,
+        entrypoint: img.oci.entrypoint,
+        cmd: img.oci.cmd,
+        env: img.oci.env,
+        workdir: img.oci.workdir,
+        user: img.oci.user,
+        peer_url: img.remote,
+        s3_url: img.s3,
+        oci_ref: img.push_oci,
+        oci_auth_token: img.oci.oci_token,
     };
     let rep = compose_and_publish_image(&ctx.home, &pool, &spec)?;
     if ctx.json {
@@ -488,44 +456,47 @@ pub fn cmd_memo_run(
     Ok(rep.exit_code)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn cmd_debug_freeze(
-    ctx: &CliCtx,
-    socket: PathBuf,
-    pod_id: Option<String>,
-    dir: Option<PathBuf>,
-    workspace: Option<PathBuf>,
-    command: Option<String>,
-    exit_code: Option<i32>,
-    notes: Option<String>,
-    remote: Option<String>,
-) -> Result<()> {
+#[derive(clap::Args, Debug, Clone)]
+pub struct DebugFreezeArgs {
+    #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
+    pub socket: PathBuf,
+    #[arg(long)]
+    pub pod_id: Option<String>,
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub command: Option<String>,
+    #[arg(long)]
+    pub exit_code: Option<i32>,
+    #[arg(long)]
+    pub notes: Option<String>,
+    #[arg(long)]
+    pub remote: Option<String>,
+}
+
+pub fn cmd_debug_freeze(ctx: &CliCtx, args: DebugFreezeArgs) -> Result<()> {
     let project = ctx.project.clone().unwrap_or_else(|| "default".to_string());
     let pool = ObjectPool::open(ctx.home.join("objects"))?;
-    let rep = debug_freeze(
-        &ctx.home,
-        &pool,
-        &DebugFreezeSpec {
-            project,
-            pod_id,
-            node_socket: Some(socket),
-            capture_dir: dir,
-            workspace,
-            command,
-            exit_code,
-            notes,
-            remote_url: remote,
-        },
-    )?;
-    if ctx.json {
-        ctx.emit_json(&rep)?;
-    } else {
+    let spec = DebugFreezeSpec {
+        project,
+        pod_id: args.pod_id,
+        node_socket: Some(args.socket),
+        capture_dir: args.dir,
+        workspace: args.workspace,
+        command: args.command,
+        exit_code: args.exit_code,
+        notes: args.notes,
+        remote_url: args.remote,
+    };
+    let rep = debug_freeze(&ctx.home, &pool, &spec)?;
+    ctx.emit_or(&rep, || {
         println!(
             "Frozen crash snapshot state_id={} ({} files, {} bytes, {} ms)",
-            rep.state_id, rep.file_count, rep.total_bytes, rep.elapsed_ms
+            rep.state_id, rep.file_count, rep.total_bytes, rep.elapsed_ms,
         );
-    }
-    Ok(())
+    })
 }
 
 pub fn cmd_debug_restore(
@@ -548,9 +519,7 @@ pub fn cmd_debug_restore(
         Some(&socket),
         mount,
     )?;
-    if ctx.json {
-        ctx.emit_json(&rep)?;
-    } else {
+    ctx.emit_or(&rep, || {
         println!(
             "Restored crash snapshot {} -> {} (Ed25519: PASS, {} files, mounted={:?}, {} ms)",
             short_oid(&rep.state_id),
@@ -559,6 +528,5 @@ pub fn cmd_debug_restore(
             rep.mounted_path,
             rep.elapsed_ms,
         );
-    }
-    Ok(())
+    })
 }

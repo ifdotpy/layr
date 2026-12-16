@@ -330,10 +330,25 @@ pub fn cmd_layer_rotate(ctx: &CliCtx, layer: String) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn cmd_remote_add(
-    ctx: &CliCtx, name: String, url: String, priority: u32, layers: Vec<String>, caches: String, sync: String, local: bool,
-) -> Result<()> {
+#[derive(clap::Args, Debug, Clone)]
+pub struct RemoteAddArgs {
+    pub name: String,
+    pub url: String,
+    #[arg(long, default_value_t = 50)]
+    pub priority: u32,
+    #[arg(long = "layer", value_delimiter = ',')]
+    pub layers: Vec<String>,
+    #[arg(long, default_value = "auto")]
+    pub caches: String,
+    /// Sync cadence: `manual` (default) or `continuous` (background event-driven daemon sync)
+    #[arg(long, default_value = "manual")]
+    pub sync: String,
+    #[arg(long)]
+    pub local: bool,
+}
+
+pub fn cmd_remote_add(ctx: &CliCtx, args: RemoteAddArgs) -> Result<()> {
+    let RemoteAddArgs { name, url, priority, layers, caches, sync, local } = args;
     let policy = match caches.as_str() { "never" => CacheSyncPolicy::Never, "auto" => CacheSyncPolicy::Auto, _ => CacheSyncPolicy::OnDemand };
     let (sync_mode, sync_str) = match sync.trim().to_ascii_lowercase().as_str() {
         "manual" => (SyncMode::Manual, "manual"),
@@ -579,12 +594,7 @@ pub fn cmd_pull(ctx: &CliCtx, remote: Option<String>, include_caches: bool) -> R
     let gl_rep = sync_pull_git_layers(&repo, &line_name, None, layr_core::MAIN_LAYER, true)?;
     report.synced_git_layers = gl_rep.synced.iter().map(|(l, _)| l.clone()).collect();
     report.skipped_unauthorized_layers = gl_rep.skipped_unauthorized;
-    if ctx.json {
-        ctx.emit_json(&report)?;
-    } else {
-        emit_pull_git_layers_summary(ctx, &format!("Pulled from '{rname}'"), &report)?;
-    }
-    Ok(())
+    emit_pull_git_layers_summary(ctx, &format!("Pulled from '{rname}'"), &report)
 }
 
 fn emit_pull_git_layers_summary(ctx: &CliCtx, headline: &str, report: &layr_net::SyncReport) -> Result<()> {

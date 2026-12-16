@@ -88,3 +88,27 @@ pub fn seed_ninja_c_app(dst: &Path) -> Result<Template> {
         )
     })
 }
+
+/// Initialize a bare Git repository at `path` (for `git://` remote push/pull scenarios).
+pub fn init_bare_git_repo(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)?;
+    let status = std::process::Command::new("git")
+        .args(["init", "--bare", "-q"])
+        .arg(path)
+        .status()?;
+    anyhow::ensure!(status.success(), "git init --bare failed at {}", path.display());
+    Ok(())
+}
+
+/// Write an executable Unix shell shim in `dir/<tool>` reporting `version_line` for `--version`/`-V`/`-v`.
+#[cfg(unix)]
+pub fn write_tool_shim(dir: &Path, tool: &str, version_line: &str) -> Result<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(dir)?;
+    let p = dir.join(tool);
+    fs::write(&p, format!("#!/bin/sh\necho '{version_line}'\n"))?;
+    let mut perms = fs::metadata(&p)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&p, perms)?;
+    Ok(p)
+}

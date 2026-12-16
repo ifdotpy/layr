@@ -25,6 +25,7 @@
 | `multi_graph_clock` | `empty_ancestor_cache_does_not_dirty_an_exact_graph` | #486 follow-up: an inherited cache entry with no output files must not keep changed |
 | `multi_graph_clock` | `five_cargo_caches_stay_warm_after_unrelated_workspace_symlink_is_committed` | Unrelated workspace symlinks keep all 5 Cargo caches warm while referenced symlinks invalidate only their unit. |
 | `multi_graph_clock` | `folders_of_an_ancestor_cache_do_not_dirty_an_exact_graph` | An ancestor graph with outputs in folders, and an exact graph. The restore creates the |
+| `multi_graph_clock` | `nested_node_lockfile_invalidates_cached_node_modules` | Nested `node_modules` caches (`web-npm/node_modules`) stay warm across unrelated symlinks and |
 | `multi_graph_clock` | `relative_build_graph_survives_restore_and_fork` | relative build graph survives restore and fork |
 | `multi_graph_clock` | `run_work_slot_warms_repeats_without_touching_source_cache` | Repeated `layr run --work` reuses its isolated per-line `run-work` cache slot (even across |
 | `multi_graph_clock` | `siso_relocates_its_own_state_in_the_final_directory` | siso relocates its own state in the final directory |
@@ -42,3 +43,5 @@
 - `v2/crates/layr-cache/src/store.rs`
 - `v2/crates/layr-cache/src/adapters/mod.rs`
 - `v2/crates/layr-cache/src/adapters/registry.rs`
+
+Replaces: t351, t353

@@ -718,7 +718,7 @@ fn run_local(
             barrier.lock_shared()?;
             let entries = materialized_caches.iter().map(|(name, decl, dir)| {
                 CacheManager::stage_cache(repo, commit_oid, name, dir, &decl.adapter,
-                    &PlatformKey::for_workspace(&decl.adapter, &run_root), Some(&run_root))
+                    &PlatformKey::for_workspace(&decl.adapter, &run_root), Some(&run_root), Some(std::path::Path::new(&decl.path)))
             }).collect::<Result<Vec<_>>>()?;
             if let Some(gate) = gate {
                 gate.stage(repo, entries)?;

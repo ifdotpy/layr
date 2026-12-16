@@ -451,3 +451,67 @@ fn preprocessed_hits_keep_source_and_header_columns() -> Result<()> {
     fs::remove_dir_all(cwd)?;
     Ok(())
 }
+
+mod depfile_proptests {
+    use crate::cache_common::{
+        find_makefile_rule_colon, find_ninja_rule_colon, tokenize_makefile_prereqs,
+    };
+    use proptest::prelude::*;
+
+    fn escape_ninja_depfile_token(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len() + 4);
+        let bytes = raw.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                b'$' if i > 0 && bytes[i - 1] == b'\\' => out.push('$'),
+                b'$' => out.push_str("$$"),
+                b' ' => {
+                    let mut bs = 0usize;
+                    let mut j = i;
+                    while j > 0 && bytes[j - 1] == b'\\' { bs += 1; j -= 1; }
+                    for _ in 0..bs { out.push('\\'); }
+                    out.push_str("\\ ");
+                }
+                b'#' => out.push_str("\\#"),
+                _ => out.push(b as char),
+            }
+        }
+        out
+    }
+
+    fn ninja_dep_token_strategy() -> impl Strategy<Value = String> {
+        "[a-zA-Z0-9_./$#\\\\ -]{1,20}".prop_filter("valid depfile path", |s| {
+            !s.is_empty()
+                && !s.ends_with(':')
+                && !s.ends_with('\\')
+                && !s.starts_with(' ')
+                && !s.ends_with(' ')
+                && !s.contains("  ")
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn ninja_depfile_lexer_roundtrips_multi_token_rules(
+            target in "[a-zA-Z0-9_./-]{1,12}",
+            deps in prop::collection::vec(ninja_dep_token_strategy(), 1..8),
+        ) {
+            let escaped: Vec<String> = deps.iter().map(|d| escape_ninja_depfile_token(d)).collect();
+            let rule = format!("{target}: {}", escaped.join(" "));
+            let colon = find_ninja_rule_colon(&rule).expect("ninja rule colon");
+            let mut parsed = Vec::new();
+            tokenize_makefile_prereqs(&rule[colon + 1..], true, |tok| parsed.push(tok));
+            prop_assert_eq!(parsed, deps);
+        }
+
+        #[test]
+        fn makefile_depfile_lexer_never_panics_on_arbitrary_input(raw in "\\PC{0,128}") {
+            let _ = find_makefile_rule_colon(&raw);
+            let _ = find_ninja_rule_colon(&raw);
+            let mut n = 0usize;
+            tokenize_makefile_prereqs(&raw, true, |_| n += 1);
+            tokenize_makefile_prereqs(&raw, false, |_| n += 1);
+            prop_assert!(n <= 256);
+        }
+    }
+}

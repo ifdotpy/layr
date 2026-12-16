@@ -2142,6 +2142,12 @@ pub struct StreamWarmReport {
     pub diagnostic: Option<String>,
 }
 
+impl StreamWarmReport {
+    fn cold(cache_dir: PathBuf, transport: impl Into<String>, total_ms: u64) -> Self {
+        Self { cache_dir, transport: transport.into(), total_ms, ..Default::default() }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct StreamFileDest {
     path: PathBuf,
@@ -2353,15 +2359,7 @@ pub fn stream_fetch_and_warm_cache(
             RemoteTransport::S3 { .. } => {
                 let s3 = Arc::new(S3Store::from_transport(&transport, auth_token)?);
                 let Some(snap) = s3.get_project_meta(project)? else {
-                    return Ok(StreamWarmReport {
-                        warm_hit: false,
-                        exact_hit: false,
-                        inherited_from: None,
-                        cache_dir: target_dir,
-                        transport: "s3".to_string(),
-                        total_ms: t_total.elapsed().as_millis() as u64,
-                        ..Default::default()
-                    });
+                    return Ok(StreamWarmReport::cold(target_dir, "s3", t_total.elapsed().as_millis() as u64));
                 };
                 (PullBackend::S3(s3), "s3".to_string(), snap)
             }
@@ -2400,15 +2398,7 @@ pub fn stream_fetch_and_warm_cache(
         });
 
     let Some(entry) = matched else {
-        return Ok(StreamWarmReport {
-            warm_hit: false,
-            exact_hit: false,
-            inherited_from: None,
-            cache_dir: target_dir,
-            transport: transport_label,
-            total_ms: t_total.elapsed().as_millis() as u64,
-            ..Default::default()
-        });
+        return Ok(StreamWarmReport::cold(target_dir, transport_label, t_total.elapsed().as_millis() as u64));
     };
 
     let root_tree_id = ObjectId::from_hex(&entry.tree_id)?;

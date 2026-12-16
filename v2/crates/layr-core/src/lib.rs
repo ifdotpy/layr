@@ -9,6 +9,7 @@ pub mod model;
 pub mod proc_paths;
 pub mod repo;
 mod repo_gc;
+mod repo_lines;
 mod repo_merge;
 pub mod revset;
 pub mod run_delta;

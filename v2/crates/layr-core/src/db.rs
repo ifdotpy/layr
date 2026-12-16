@@ -19,6 +19,16 @@ fn attach_cost_trace(conn: &mut Connection) {
     }
 }
 
+fn configure_conn(conn: &mut Connection, timeout: Duration, rw: bool) -> Result<()> {
+    attach_cost_trace(conn);
+    conn.busy_timeout(timeout)?;
+    if rw {
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+    }
+    Ok(())
+}
+
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
@@ -307,8 +317,7 @@ impl ProjectDb {
         // Once the 16-byte SQLite header matched, ANY open/query error (including NotADatabase on
         // corrupted header bytes like byte 21, DatabaseCorrupt, Busy, or Locked) fails closed (`None`).
         let mut conn = conn.ok()?;
-        attach_cost_trace(&mut conn);
-        conn.busy_timeout(Duration::from_millis(50)).ok()?;
+        configure_conn(&mut conn, Duration::from_millis(50), false).ok()?;
         Some(conn)
     }
 
@@ -323,8 +332,7 @@ impl ProjectDb {
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut conn = Connection::open_with_flags(&path, flags)
             .with_context(|| format!("open existing sqlite {}", path.display()))?;
-        attach_cost_trace(&mut conn);
-        conn.busy_timeout(BUSY_TIMEOUT)?;
+        configure_conn(&mut conn, BUSY_TIMEOUT, false)?;
         let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap_or(0);
         drop(conn);
         let db = Self { path };
@@ -367,10 +375,7 @@ impl ProjectDb {
     pub fn connect(&self) -> Result<Connection> {
         let mut conn = Connection::open(&self.path)
             .with_context(|| format!("open sqlite {}", self.path.display()))?;
-        attach_cost_trace(&mut conn);
-        conn.busy_timeout(BUSY_TIMEOUT)?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
+        configure_conn(&mut conn, BUSY_TIMEOUT, true)?;
         Ok(conn)
     }
 
@@ -390,40 +395,27 @@ impl ProjectDb {
                     .any(|col| col == col_name);
                 Ok(found)
             };
+            const SIMPLE_COLUMN_MIGRATIONS: &[(&str, &str, &str)] = &[
+                ("run_logs", "work_input", "ALTER TABLE run_logs ADD COLUMN work_input TEXT"),
+                ("layers", "remote_url", "ALTER TABLE layers ADD COLUMN remote_url TEXT"),
+                ("changes", "expected_target_oid", "ALTER TABLE changes ADD COLUMN expected_target_oid TEXT"),
+                ("changes", "source_head_oid", "ALTER TABLE changes ADD COLUMN source_head_oid TEXT"),
+                ("changes", "paths_json", "ALTER TABLE changes ADD COLUMN paths_json TEXT NOT NULL DEFAULT '[]'"),
+                ("lines", "unlanded_paths_json", "ALTER TABLE lines ADD COLUMN unlanded_paths_json TEXT NOT NULL DEFAULT '[]'"),
+                ("commits", "conflict_paths_json", "ALTER TABLE commits ADD COLUMN conflict_paths_json TEXT NOT NULL DEFAULT '[]'"),
+                ("lines", "pending_from_heads_json", "ALTER TABLE lines ADD COLUMN pending_from_heads_json TEXT"),
+                ("lines", "storage_id", "ALTER TABLE lines ADD COLUMN storage_id TEXT"),
+                ("changes", "queue_seq", "ALTER TABLE changes ADD COLUMN queue_seq INTEGER"),
+                ("changes", "updated_ms", "ALTER TABLE changes ADD COLUMN updated_ms INTEGER NOT NULL DEFAULT 0"),
+                ("changes", "expect_ms", "ALTER TABLE changes ADD COLUMN expect_ms INTEGER NOT NULL DEFAULT 0"),
+            ];
             if !has_col("run_logs", "run_id")? {
                 tx.execute_batch("ALTER TABLE run_logs ADD COLUMN run_id TEXT;
                     ALTER TABLE run_logs ADD COLUMN report TEXT;
                     CREATE UNIQUE INDEX run_log_ids ON run_logs(run_id);")?;
             }
-            if !has_col("run_logs", "work_input")? {
-                tx.execute("ALTER TABLE run_logs ADD COLUMN work_input TEXT", [])?;
-            }
-            if !has_col("layers", "remote_url")? {
-                tx.execute("ALTER TABLE layers ADD COLUMN remote_url TEXT", [])?;
-            }
-            if !has_col("changes", "expected_target_oid")? {
-                tx.execute("ALTER TABLE changes ADD COLUMN expected_target_oid TEXT", [])?;
-            }
-            if !has_col("changes", "source_head_oid")? {
-                tx.execute("ALTER TABLE changes ADD COLUMN source_head_oid TEXT", [])?;
-            }
-            if !has_col("changes", "paths_json")? {
-                tx.execute("ALTER TABLE changes ADD COLUMN paths_json TEXT NOT NULL DEFAULT '[]'", [])?;
-            }
-            if !has_col("lines", "unlanded_paths_json")? {
-                tx.execute("ALTER TABLE lines ADD COLUMN unlanded_paths_json TEXT NOT NULL DEFAULT '[]'", [])?;
-            }
-            if !has_col("commits", "conflict_paths_json")? {
-                tx.execute(
-                    "ALTER TABLE commits ADD COLUMN conflict_paths_json TEXT NOT NULL DEFAULT '[]'",
-                    [],
-                )?;
-            }
-            if !has_col("lines", "pending_from_heads_json")? {
-                tx.execute("ALTER TABLE lines ADD COLUMN pending_from_heads_json TEXT", [])?;
-            }
-            if !has_col("lines", "storage_id")? {
-                tx.execute("ALTER TABLE lines ADD COLUMN storage_id TEXT", [])?;
+            for &(table, col, sql) in SIMPLE_COLUMN_MIGRATIONS {
+                if !has_col(table, col)? { tx.execute(sql, [])?; }
             }
             if !has_col("lines", "is_attached")? {
                 tx.execute("ALTER TABLE lines ADD COLUMN is_attached INTEGER NOT NULL DEFAULT 0", [])?;
@@ -439,15 +431,10 @@ impl ProjectDb {
                     }
                 }
             }
-            if !has_col("changes", "queue_seq")? {
-                tx.execute("ALTER TABLE changes ADD COLUMN queue_seq INTEGER", [])?;
-            }
             if !has_col("changes", "queued_at")? {
                 tx.execute("ALTER TABLE changes ADD COLUMN queued_at INTEGER", [])?;
                 tx.execute("UPDATE changes SET queued_at = COALESCE(updated_at, created_at) * 1000 WHERE status = 'queued' AND queued_at IS NULL", [])?;
             }
-            if !has_col("changes", "updated_ms")? { tx.execute("ALTER TABLE changes ADD COLUMN updated_ms INTEGER NOT NULL DEFAULT 0", [])?; }
-            if !has_col("changes", "expect_ms")? { tx.execute("ALTER TABLE changes ADD COLUMN expect_ms INTEGER NOT NULL DEFAULT 0", [])?; }
             tx.execute("UPDATE changes SET queued_at = queued_at * 1000 WHERE queued_at IS NOT NULL AND queued_at < 1000000000000", [])?;
             tx.execute_batch("DROP TRIGGER IF EXISTS trg_changes_status_queue; DROP TRIGGER IF EXISTS trg_changes_status_monotonic;")?;
             // Backfill legacy queued changes (e.g. upgraded from v2.6.4) in creation order so new

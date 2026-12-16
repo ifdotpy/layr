@@ -1,0 +1,245 @@
+use super::*;
+
+fn tmp_ws(tag: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!(
+        "layr-mtime-{tag}-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn tracked(root: &Path, rel: &str, bytes: &[u8]) -> (String, GitOid) {
+    let p = root.join(rel);
+    if let Some(parent) = p.parent() { fs::create_dir_all(parent).unwrap(); }
+    fs::write(&p, bytes).unwrap();
+    (rel.to_owned(), git_hash(GitObjKind::Blob, bytes))
+}
+
+fn set_mtime(root: &Path, rel: &str, t: SystemTime) {
+    let rd = RootDir::open(root).unwrap();
+    set_regular_file_mtime(&rd, Path::new(rel), t, None).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn changed_link_bumps_tracked_target_and_never_backdates_it() {
+    let root = tmp_ws("link-bump");
+    let a = tracked(&root, "runtime/ui/attar-host/native-sink.js", b"export const x = 1;\n");
+    let b = tracked(&root, "src/lib.rs", b"pub fn ok() {}\n");
+    let link = root.join("ports/etcher/port/ui/attar-host/native-sink.js");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("../../../../../runtime/ui/attar-host/native-sink.js", &link).unwrap();
+
+    let baseline = layr_core::now_unix() - 60;
+    let old = UNIX_EPOCH + Duration::from_secs((baseline - 10) as u64);
+    set_mtime(&root, &a.0, old);
+    set_mtime(&root, &b.0, old);
+    let link_lstat_before = link.symlink_metadata().unwrap().modified().unwrap();
+
+    let mut changed = HashSet::new();
+    changed.insert("ports/etcher/port/ui/attar-host/native-sink.js".to_owned());
+    let rep = apply_source_mtimes(&root, baseline, Some((vec![a.clone(), b.clone()], changed)), &[]).unwrap();
+    assert!(!rep.fail_closed);
+    assert_eq!(rep.changed_bumped, 1);
+    assert_eq!(rep.unchanged_clamped, 1);
+    assert!(root.join(&a.0).metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
+    assert_eq!(root.join(&b.0).metadata().unwrap().modified().unwrap(), UNIX_EPOCH + Duration::from_secs((baseline - 1) as u64));
+    assert_eq!(link.symlink_metadata().unwrap().modified().unwrap(), link_lstat_before);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_changed_link_fails_closed() {
+    let root = tmp_ws("dangling");
+    let link = root.join("dangling.js");
+    std::os::unix::fs::symlink("missing/target.js", &link).unwrap();
+    let baseline = layr_core::now_unix() - 60;
+    let changed = HashSet::from(["dangling.js".to_owned()]);
+    let rep = apply_source_mtimes(&root, baseline, Some((Vec::new(), changed)), &[]).unwrap();
+    assert_eq!(rep.unbumpable, vec!["dangling.js"]);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn external_directory_output_and_loop_links_fail_closed() {
+    let root = tmp_ws("fail-closed");
+    let outside = tmp_ws("outside");
+    let ext_file = outside.join("secret.txt");
+    fs::write(&ext_file, b"ext").unwrap();
+    let baseline = layr_core::now_unix() - 60;
+    let old = UNIX_EPOCH + Duration::from_secs((baseline - 10) as u64);
+    set_mtime(&outside, "secret.txt", old);
+
+    let check_unbumpable = |blobs: Vec<(String, GitOid)>, paths: &[&str], expect: &str| {
+        let changed: HashSet<String> = paths.iter().map(|s| (*s).to_owned()).collect();
+        let rep = apply_source_mtimes(&root, baseline, Some((blobs, changed)), &[]).unwrap();
+        assert!(rep.unbumpable.iter().any(|u| u == expect), "expected {expect} in {:?}", rep.unbumpable);
+    };
+
+    // 1. External target
+    std::os::unix::fs::symlink(&ext_file, root.join("ext_link")).unwrap();
+    check_unbumpable(Vec::new(), &["ext_link"], "ext_link");
+    assert_eq!(ext_file.metadata().unwrap().modified().unwrap(), old);
+
+    // 2. Directory target (even if the directory path itself appears in `changed`)
+    fs::create_dir_all(root.join("dir_target")).unwrap();
+    std::os::unix::fs::symlink("dir_target", root.join("dir_link")).unwrap();
+    let tracked_dir = ("dir_target".to_owned(), git_hash(GitObjKind::Blob, b"former-file"));
+    check_unbumpable(vec![tracked_dir], &["dir_link", "dir_target"], "dir_link");
+
+    // 3. Untracked output file target (never modified via link)
+    fs::create_dir_all(root.join("out")).unwrap();
+    let out_file = root.join("out/result");
+    fs::write(&out_file, b"cached").unwrap();
+    set_mtime(&root, "out/result", old);
+    std::os::unix::fs::symlink("out/result", root.join("out_link")).unwrap();
+    check_unbumpable(Vec::new(), &["out_link"], "out_link");
+    assert_eq!(out_file.metadata().unwrap().modified().unwrap(), old);
+
+    // 4. Symlink loop
+    std::os::unix::fs::symlink("loop_b", root.join("loop_a")).unwrap();
+    std::os::unix::fs::symlink("loop_a", root.join("loop_b")).unwrap();
+    check_unbumpable(Vec::new(), &["loop_a"], "loop_a");
+
+    // 5. Ancestor symlink rejected by descriptor-relative traversal
+    std::os::unix::fs::symlink(&outside, root.join("anc_link")).unwrap();
+    let rd = RootDir::open(&root).unwrap();
+    assert!(set_regular_file_mtime(&rd, Path::new("anc_link/secret.txt"), SystemTime::now(), None).is_err());
+    assert_eq!(ext_file.metadata().unwrap().modified().unwrap(), old);
+
+    // 6-9. Chained, non-canonical `dir/..`, and trailing-slash links stay unbumpable without touching `src.rs`
+    let real_src = tracked(&root, "src.rs", b"pub fn a() {}\n");
+    set_mtime(&root, &real_src.0, old);
+    fs::create_dir_all(root.join("out/b")).unwrap();
+    std::os::unix::fs::symlink("../../src.rs", root.join("out/b/redirect")).unwrap();
+    for (name, target) in [
+        ("chain_link", "out/b/redirect"),
+        ("dotdot_link", "out/b/../../src.rs"),
+        ("slash_link", "src.rs/"),
+        ("slash_dot_link", "src.rs/."),
+    ] {
+        std::os::unix::fs::symlink(target, root.join(name)).unwrap();
+        check_unbumpable(vec![real_src.clone()], &[name], name);
+        // `src.rs` was not bumped (it was clamped to baseline-1 as unchanged clean source, never >= baseline+2).
+        assert!(root.join(&real_src.0).metadata().unwrap().modified().unwrap() < UNIX_EPOCH + Duration::from_secs(baseline as u64));
+    }
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_literal_backslash_target_is_not_normalized_to_slash() {
+    let root = tmp_ws("backslash");
+    let literal = tracked(&root, r"a\b", b"literal\n");
+    let nested = tracked(&root, "a/b", b"nested\n");
+    std::os::unix::fs::symlink(r"a\b", root.join("link")).unwrap();
+
+    let baseline = layr_core::now_unix() - 60;
+    let old = UNIX_EPOCH + Duration::from_secs((baseline - 10) as u64);
+    set_mtime(&root, &literal.0, old);
+    set_mtime(&root, &nested.0, old);
+
+    let mut changed = HashSet::new();
+    changed.insert("link".to_owned());
+    let rep = apply_source_mtimes(&root, baseline, Some((vec![literal.clone(), nested.clone()], changed)), &[]).unwrap();
+    assert_eq!(rep.changed_bumped, 1);
+    assert_eq!(rep.unchanged_clamped, 1);
+    // `a\b` must be bumped, while `a/b` stays clamped old.
+    assert!(root.join(&literal.0).metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
+    assert_eq!(root.join(&nested.0).metadata().unwrap().modified().unwrap(), UNIX_EPOCH + Duration::from_secs((baseline - 1) as u64));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fallback_walk_bumps_non_utf8_filenames() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let root = tmp_ws("non-utf8");
+    let name = OsStr::from_bytes(b"bad-\xff-name.rs");
+    let path = root.join(name);
+    fs::write(&path, b"fn x() {}\n").unwrap();
+    let baseline = layr_core::now_unix() - 60;
+    let old = UNIX_EPOCH + Duration::from_secs((baseline - 10) as u64);
+    let rd = RootDir::open(&root).unwrap();
+    set_regular_file_mtime(&rd, Path::new(name), old, None).unwrap();
+
+    let rep = apply_source_mtimes(&root, baseline, None, &[]).unwrap();
+    assert!(rep.fail_closed);
+    assert_eq!(rep.changed_bumped, 1);
+    assert!(path.metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_inputs_take_timestamps() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp_ws("readonly");
+    let clean = tracked(&root, "clean.rs", b"pub const C: u8 = 1;\n");
+    let dirty = tracked(&root, "dirty.rs", b"pub const D: u8 = 2;\n");
+    let clean_path = root.join(&clean.0);
+    let dirty_path = root.join(&dirty.0);
+    let baseline = layr_core::now_unix() - 60;
+    let old = UNIX_EPOCH + Duration::from_secs((baseline - 10) as u64);
+    set_mtime(&root, &clean.0, old);
+    set_mtime(&root, &dirty.0, old);
+    fs::set_permissions(&clean_path, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&dirty_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let mut changed = HashSet::new();
+    changed.insert(dirty.0.clone());
+    let rep = apply_source_mtimes(&root, baseline, Some((vec![clean.clone(), dirty.clone()], changed)), &[]).unwrap();
+    assert_eq!(rep.changed_bumped, 1);
+    assert_eq!(rep.unchanged_clamped, 1);
+    assert!(dirty_path.metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
+    assert_eq!(clean_path.metadata().unwrap().modified().unwrap(), UNIX_EPOCH + Duration::from_secs((baseline - 1) as u64));
+
+    let _ = fs::set_permissions(&clean_path, fs::Permissions::from_mode(0o644));
+    let _ = fs::set_permissions(&dirty_path, fs::Permissions::from_mode(0o644));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn summarize_warnings_enforces_byte_cap_and_exact_omitted_count() {
+    assert_eq!(summarize_warnings(&[]), None);
+
+    // Single over-long UTF-8 warning must stay <= 512 bytes and never claim omitted warnings.
+    let single = vec!["ж".repeat(300)];
+    let s1 = summarize_warnings(&single).unwrap();
+    assert!(s1.len() <= MAX_WARNING_SUMMARY_BYTES, "len={}", s1.len());
+    assert!(s1.ends_with("..."), "{s1}");
+    assert!(!s1.contains("more)"), "{s1}");
+
+    // Four long Cargo corruption warnings (>512B total) must not hide an unbumpable-input warning,
+    // even though both start with "invalidated".
+    let cargo_cats = vec![
+        format!("invalidated cargo unit a-0001: corrupted Cargo dep-info (NUL byte) in {}", "a".repeat(220)),
+        format!("invalidated cargo unit b-0002: corrupted Cargo dep-info (NUL byte) in {}", "b".repeat(220)),
+        format!("invalidated cargo unit c-0003: corrupted Cargo dep-info (NUL byte) in {}", "c".repeat(220)),
+        format!("invalidated cargo unit d-0004: corrupted Cargo dep-info (NUL byte) in {}", "d".repeat(220)),
+        "invalidated 3 units (unbumpable input 'shared/active.txt')".into(),
+    ];
+    let s2 = summarize_warnings(&cargo_cats).unwrap();
+    assert!(s2.len() <= MAX_WARNING_SUMMARY_BYTES, "len={}", s2.len());
+    assert!(
+        s2.contains("corrupted Cargo dep-info") && s2.contains("unbumpable input 'shared/active.txt'"),
+        "{s2}"
+    );
+
+    // Huge warning count must stay <= 512 bytes and report exact omitted count.
+    let many: Vec<String> = (0..1_000_000).map(|i| format!("unit-{i:07} invalidated")).collect();
+    let s3 = summarize_warnings(&many).unwrap();
+    assert!(s3.len() <= MAX_WARNING_SUMMARY_BYTES, "len={}", s3.len());
+    let shown = s3.matches("invalidated").count();
+    assert!(shown > 0, "{s3}");
+    let expected_suffix = format!(" (+{} more)", many.len() - shown);
+    assert!(s3.ends_with(&expected_suffix), "got '{s3}', expected suffix '{expected_suffix}'");
+}

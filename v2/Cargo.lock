@@ -1215,6 +1215,7 @@ dependencies = [
  "layr-core",
  "layr-objects",
  "libc",
+ "proptest",
  "rand",
  "rayon",
  "rusqlite",

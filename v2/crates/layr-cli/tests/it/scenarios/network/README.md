@@ -2,4 +2,4 @@
 
 ## Areas
 
-- *(No CLI scenarios yet; see library tests.)*
+- [`sync/`](sync/README.md)

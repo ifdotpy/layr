@@ -11,7 +11,7 @@
 <!-- tests:begin -->
 | Module | Test | Description |
 |---|---|---|
-| — | — | No scenarios yet |
+| `cache_gc_sweep` | `sys_gc_preserves_live_lines_and_sweep_enforces_cargo_floor` | `layr sys gc` preserves live line refs/objects, and `layr sys sweep` enforces Cargo's >=1.100.0 version floor. |
 <!-- tests:end -->
 
 ## Code

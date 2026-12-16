@@ -1049,3 +1049,51 @@ fn run_work_slot_warms_repeats_without_touching_source_cache() -> anyhow::Result
     assert_eq!(after, 1, "sys gc must prune deleted line's .work-slots dir even with no run-* dirs");
     Ok(())
 }
+
+/// Nested `node_modules` caches (`web-npm/node_modules`) stay warm across unrelated symlinks and
+/// degrade cleanly when the subproject's `web-npm/package-lock.json` changes.
+#[cfg(unix)]
+#[test]
+fn nested_node_lockfile_invalidates_cached_node_modules() -> anyhow::Result<()> {
+    let fx = crate::support::RepoFixture::init("nested-node-lock-it", "app");
+    fs::write(fx.main.join("layr.toml"), "[caches.npm]\npath = \"web-npm/node_modules\"\nadapter = \"npm\"\n")?;
+    fs::create_dir_all(fx.main.join("web-npm/node_modules/demo"))?;
+    fs::write(fx.main.join("web-npm/package-lock.json"), r#"{"name":"web","lockfileVersion":3}"#)?;
+    fs::write(fx.main.join("web-npm/node_modules/demo/index.js"), "module.exports = 42;\n")?;
+    fs::write(fx.main.join("README.md"), "root\n")?;
+    fx.layr(&fx.main, ["snap", "-m", "init"]).ok()?;
+
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let shims = fx.sb.dir().join("shims");
+    layr_testkit::fixtures::write_tool_shim(&shims, "npm", "10.5.1")?;
+    layr_testkit::fixtures::write_tool_shim(&shims, "node", "v22.0.0")?;
+    let path_env = format!("{}:{base_path}", shims.display());
+
+    fx.layr(&fx.main, ["cache", "save", "npm"]).env("PATH", &path_env).ok()?;
+
+    // Unrelated symlink keeps the nested npm cache warm (`ancestor`).
+    std::os::unix::fs::symlink("README.md", fx.main.join("unrelated_link"))?;
+    fx.layr(&fx.main, ["snap", "-m", "unrelated symlink"]).ok()?;
+    let warm: serde_json::Value = fx
+        .layr(&fx.main, ["fork", "warm-sub", "--mount", "npm", "--json"])
+        .env("PATH", &path_env)
+        .json()?;
+    assert!(
+        warm["caches"]["npm"].as_str().is_some_and(|s| s.starts_with("ancestor")),
+        "expected warm ancestor nested npm cache after unrelated symlink: {warm}"
+    );
+
+    // Editing `web-npm/package-lock.json` must trigger lockfile-stale cold fallback.
+    fs::write(fx.main.join("web-npm/package-lock.json"), r#"{"name":"web","lockfileVersion":3,"rev":2}"#)?;
+    fx.layr(&fx.main, ["snap", "-m", "bump nested lockfile"]).ok()?;
+    let stale: serde_json::Value = fx
+        .layr(&fx.main, ["fork", "stale-sub", "--mount", "npm", "--json"])
+        .env("PATH", &path_env)
+        .json()?;
+    let npm_status = stale["caches"]["npm"].as_str().unwrap_or("");
+    assert!(
+        npm_status.contains("cold") && npm_status.contains("lockfile stale"),
+        "expected stale nested lockfile cold fallback, got: {stale}"
+    );
+    Ok(())
+}

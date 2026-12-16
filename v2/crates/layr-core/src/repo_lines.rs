@@ -1,0 +1,662 @@
+//! Local line lifecycle (`line new/list/delete/attach/fork`) (ADR-0004).
+
+use crate::db::ProjectDb;
+use crate::layer::LayerRouter;
+use crate::model::*;
+use crate::repo::{
+    find_nested_git_or_project_db, resolve_path_with_symlinks, same_fs_dev, short_oid,
+    NestedHazard, Repo,
+};
+use anyhow::{anyhow, bail, Context, Result};
+use layr_objects::{GitObjKind, GitOid};
+use rusqlite::params;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+impl Repo {
+    pub(crate) const LINE_COLS: &'static str =
+        "name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, storage_id, is_attached, created_at";
+
+    pub(crate) fn line_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LineRecord> {
+        Ok(LineRecord {
+            name: r.get(0)?, path: r.get(1)?, mount_kind: r.get(2)?,
+            layer_heads: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+            active_epoch: r.get::<_, i64>(4)?.max(0) as u64,
+            attached_ref: r.get(5)?, change_id: r.get(6)?,
+            dirty_paths: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+            unlanded_paths: Vec::new(),
+            storage_id: r.get(8)?, is_attached: r.get::<_, i64>(9)? != 0, created_at: r.get(10)?,
+        })
+    }
+
+    pub fn new_line_storage_id() -> String { format!("-{}", uuid::Uuid::now_v7().simple()) }
+
+    pub fn line_checkpoints_dir(&self, line_name: &str) -> PathBuf {
+        let key = self.get_line(line_name).ok().flatten().map(|l| l.storage_key().to_string()).unwrap_or_else(|| line_name.to_string());
+        self.project_dir.join("checkpoints").join(key)
+    }
+
+    pub(crate) fn is_managed_line_parts(&self, name: &str, raw_path: &str, storage_id: Option<&str>, is_attached: bool) -> bool {
+        Self::is_managed_for(&self.home, name, raw_path, storage_id, is_attached)
+    }
+
+    fn is_managed_for(home: &Path, name: &str, raw_path: &str, storage_id: Option<&str>, is_attached: bool) -> bool {
+        if is_attached { return false; }
+        if storage_id.is_some() { return true; }
+        let p = Path::new(raw_path);
+        if !p.is_absolute() || !p.ends_with(Path::new("lines").join(name)) { return false; }
+        let projs = home.join("projects");
+        p.starts_with(&projs) || fs::canonicalize(&projs).ok().is_some_and(|cp| p.starts_with(cp))
+    }
+
+    /// Resolve a line's effective path and attached flag, rebinding managed lines to `<project_dir>/lines/<name>`
+    /// after a home or project relocation. Shared by `Repo::resolve_line` and read-only CLI discovery.
+    pub fn resolve_line_path_for(home: &Path, project_dir: &Path, name: &str, raw_path: &str, storage_id: Option<&str>, is_attached: bool) -> (String, bool) {
+        if Self::is_managed_for(home, name, raw_path, storage_id, is_attached) {
+            (project_dir.join("lines").join(name).to_string_lossy().to_string(), false)
+        } else {
+            (raw_path.to_string(), true)
+        }
+    }
+
+    pub(crate) fn resolve_line(&self, mut l: LineRecord) -> LineRecord {
+        (l.path, l.is_attached) = Self::resolve_line_path_for(&self.home, &self.project_dir, &l.name, &l.path, l.storage_id.as_deref(), l.is_attached);
+        l
+    }
+
+    pub fn get_line(&self, name: &str) -> Result<Option<LineRecord>> {
+        Ok(self.db.query_opt(&format!("SELECT {} FROM lines WHERE name = ?1", Self::LINE_COLS), params![name], Self::line_from_row)?.map(|l| self.resolve_line(l)))
+    }
+
+    pub fn list_lines(&self) -> Result<Vec<LineRecord>> {
+        Ok(self.db.query_vec(
+            &format!("SELECT {} FROM lines ORDER BY CASE WHEN name='main' THEN 0 ELSE 1 END, name", Self::LINE_COLS),
+            [], Self::line_from_row,
+        )?.into_iter().map(|l| self.resolve_line(l)).collect())
+    }
+
+    pub fn line_new(&self, name: &str, rev: Option<&str>, attach_path: Option<&Path>) -> Result<LineRecord> {
+        self.line_new_with_options(name, rev, attach_path, true)
+    }
+
+    /// Validate a workspace line name so it can never traverse outside `<project_dir>/lines/`.
+    pub fn validate_line_name(name: &str) -> Result<()> {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name == ".work-slots"
+            || name.starts_with('-')
+            || name.contains('/')
+            || name.contains('\\')
+            || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            bail!(
+                "invalid line name '{name}': must be a single safe path segment without '/', '\\\\', leading '-', or control characters"
+            );
+        }
+        Ok(())
+    }
+
+    fn check_ref_mutable_for_line(&self, name: &str, oid: Option<&str>) -> Result<()> {
+        if let Some(oid) = oid
+            && let Some(r) = self.get_ref(crate::layer::MAIN_LAYER, &format!("refs/heads/{name}"))?
+            && r.immutable && r.target_oid != oid
+        {
+            bail!("ref 'refs/heads/{name}' in layer '{}' is immutable", crate::layer::MAIN_LAYER);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_path_no_home_or_other_project_overlap(&self, canon: &Path) -> Result<()> {
+        for forbidden in [fs::canonicalize(&self.home).unwrap_or_else(|_| self.home.clone()), fs::canonicalize(&self.project_dir).unwrap_or_else(|_| self.project_dir.clone())] {
+            if canon.starts_with(&forbidden) || forbidden.starts_with(canon) { bail!("refusing to attach inside Layr storage directory '{}'", forbidden.display()); }
+        }
+        for proj in Self::list_projects(&self.home).unwrap_or_default() {
+            if proj == self.project { continue; }
+            let proj_dir = self.home.join("projects").join(&proj);
+            let canon_proj = fs::canonicalize(&proj_dir).unwrap_or_else(|_| proj_dir.clone());
+            if canon.starts_with(&canon_proj) || canon_proj.starts_with(canon) { bail!("refusing to attach inside Layr storage directory '{}'", canon_proj.display()); }
+            if let Ok(db) = ProjectDb::open_existing(proj_dir.join("meta.sqlite")) {
+                for (ex_name, ex_path, sid, is_att) in db.query_vec("SELECT name, path, storage_id, is_attached FROM lines", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)? != 0)))? {
+                    if Self::is_managed_for(&self.home, &ex_name, &ex_path, sid.as_deref(), is_att) { continue; }
+                    let ex_c = fs::canonicalize(&ex_path).unwrap_or_else(|_| PathBuf::from(&ex_path));
+                    if canon.starts_with(&ex_c) || ex_c.starts_with(canon) { bail!("refusing to attach overlapping existing line '{ex_name}' at '{}'", ex_c.display()); }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_and_check_attach_path(&self, attach_path: &Path) -> Result<PathBuf> {
+        let abs_raw = if attach_path.is_absolute() { attach_path.to_path_buf() } else { std::env::current_dir()?.join(attach_path) };
+        let abs_norm = resolve_path_with_symlinks(&abs_raw)?;
+        let (mut cur, mut tail) = (abs_norm.as_path(), Vec::new());
+        while cur.symlink_metadata().is_err() {
+            let (Some(name), Some(par)) = (cur.file_name(), cur.parent()) else { break; };
+            tail.push(name.to_os_string());
+            cur = par;
+        }
+        if tail.is_empty() {
+            let meta = cur.symlink_metadata()?;
+            if meta.file_type().is_symlink() || !meta.is_dir() { bail!("refusing to attach onto non-directory '{}'", abs_norm.display()); }
+            if fs::read_dir(cur)?.next().is_some() { bail!("refusing to attach onto non-empty directory '{}'; --attach requires an empty or nonexistent directory", abs_norm.display()); }
+        } else if !cur.is_dir() {
+            bail!("refusing to attach under non-directory '{}'", cur.display());
+        }
+        let mut canon = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+        for seg in tail.into_iter().rev() { canon.push(seg); }
+        let canon = resolve_path_with_symlinks(&canon)?;
+        self.check_path_no_home_or_other_project_overlap(&canon)?;
+        for ex in self.list_lines()? {
+            let ex_c = fs::canonicalize(&ex.path).unwrap_or_else(|_| PathBuf::from(&ex.path));
+            if canon.starts_with(&ex_c) || ex_c.starts_with(&canon) { bail!("refusing to attach overlapping existing line '{}' at '{}'", ex.name, ex_c.display()); }
+        }
+        Ok(canon)
+    }
+
+    fn persist_new_line_op(&self, kind: &str, summary: &str, rec: &LineRecord) -> Result<()> {
+        self.write_op(kind, summary, |tx| {
+            self.insert_line_row(tx, rec, None)?;
+            if let Some(oid) = rec.layer_heads.get(crate::layer::MAIN_LAYER) {
+                Self::upsert_ref_tx(tx, crate::layer::MAIN_LAYER, &format!("refs/heads/{}", rec.name), oid, false, rec.created_at)?;
+            }
+            Ok(())
+        })?;
+        self.finish_line_creation(rec);
+        Ok(())
+    }
+
+    pub fn line_new_with_options(&self, name: &str, rev: Option<&str>, attach_path: Option<&Path>, include_private: bool) -> Result<LineRecord> {
+        self.create_native_line(name, rev, attach_path, include_private, None, |_| Ok(())).map(|(line, _)| line)
+    }
+
+    pub fn line_fork(&self, src_name: &str, dst_name: &str) -> Result<LineRecord> {
+        let src = self.get_line(src_name)?.ok_or_else(|| anyhow!("source line '{src_name}' not found"))?;
+        self.create_native_line(dst_name, None, None, true, Some(&src), |_| Ok(())).map(|(line, _)| line)
+    }
+
+    pub fn initial_line_heads(&self, name: &str, rev: Option<&str>, include_private: bool) -> Result<BTreeMap<String, String>> {
+        let main_oid = match rev {
+            Some(r) => Some(self.resolve_single_rev(None, crate::layer::MAIN_LAYER, r)?.ok_or_else(|| anyhow!("cannot resolve revision '{r}'"))?),
+            None => self.get_ref(crate::layer::MAIN_LAYER, "refs/heads/main")?.map(|r| r.target_oid),
+        };
+        if self.get_line(crate::layer::MAIN_LAYER)?.is_some_and(|m| m.mount_kind == "lazy")
+            || main_oid.as_ref().is_some_and(|o| GitOid::from_hex(o).ok().is_some_and(|go| !self.pool.has_git(&go)))
+        {
+            bail!("cannot create line '{name}' from lazy (unmaterialized) clone; run `layr pull` to hydrate first");
+        }
+        self.check_ref_mutable_for_line(name, main_oid.as_deref())?;
+        self.resolve_initial_layer_heads(main_oid, include_private)
+    }
+
+    /// Serialize creation and source changes in the same order as multi-line operations.
+    pub fn lock_line_creation(&self, name: &str, source: Option<&LineRecord>) -> Result<Vec<fs::File>> {
+        let mut names = vec![name];
+        if let Some(src) = source { names.push(&src.name); }
+        names.sort_unstable();
+        names.dedup();
+        let locks = names.into_iter().map(|n| self.lock_line_workspace(n)).collect::<Result<_>>()?;
+        if self.get_line(name)?.is_some() { bail!("line '{name}' already exists"); }
+        if let Some(src) = source {
+            self.repair_pending_workspace_unlocked(&src.name)?;
+            if !self.get_line(&src.name)?.is_some_and(|l| l.storage_key() == src.storage_key()
+                && l.path == src.path && l.mount_kind == src.mount_kind
+                && l.layer_heads == src.layer_heads && l.active_epoch == src.active_epoch)
+            {
+                bail!("input_changed: source line moved");
+            }
+        }
+        Ok(locks)
+    }
+
+    fn directory_id(path: &Path) -> Option<(u64, u64, Option<std::time::SystemTime>)> {
+        let m = path.symlink_metadata().ok()?;
+        if !m.is_dir() { return None; }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some((m.dev(), m.ino(), m.created().ok()))
+        }
+        #[cfg(not(unix))]
+        { None }
+    }
+
+    /// Reserve a managed workspace under lock_line_creation. Keep interrupted
+    /// copies intact, including any edits made after the creator was killed.
+    pub fn create_line_dir(&self, name: &str) -> Result<PathBuf> {
+        use std::io::Write;
+        Self::validate_line_name(name)?;
+        let dir = self.project_dir.join("lines");
+        fs::create_dir_all(&dir)?;
+        if !dir.symlink_metadata()?.is_dir() { bail!("untrusted lines directory '{}'", dir.display()); }
+        let path = dir.join(name);
+        let marker = self.line_workspace_lock_path(name).with_extension("creating");
+        let identity = || {
+            let (dev, ino, born) = Self::directory_id(&path)?;
+            serde_json::to_vec(&(dev, ino, born?)).ok()
+        };
+        if marker.try_exists()? {
+            if !marker.symlink_metadata()?.is_file() { bail!("invalid creation marker"); }
+            if path.try_exists()? {
+                if Some(fs::read(&marker)?) != identity() || self.get_line(name)?.is_some() {
+                    bail!("refusing to overwrite occupied destination '{}'", path.display());
+                }
+                let saved = self.project_dir.join(format!("interrupted-{}", uuid::Uuid::now_v7()));
+                fs::rename(&path, &saved)?;
+                eprintln!("warning: preserved interrupted creation of '{name}' at {}", saved.display());
+            }
+            fs::remove_file(&marker)?;
+        }
+        fs::create_dir(&path).with_context(|| format!("cannot create line at occupied destination '{}'", path.display()))?;
+        if let Some(id) = identity()
+            && let Err(e) = fs::File::create_new(marker).and_then(|mut f| f.write_all(&id))
+        {
+            let _ = fs::remove_dir(&path);
+            return Err(e.into());
+        }
+        Ok(path)
+    }
+
+    /// Keep the destination locked and unpublished until workspace preparation succeeds.
+    pub fn create_native_line<T>(&self, name: &str, rev: Option<&str>, attach: Option<&Path>,
+        include_private: bool, source: Option<&LineRecord>, prepare: impl FnOnce(&LineRecord) -> Result<T>,
+    ) -> Result<(LineRecord, T)> {
+        Self::validate_line_name(name)?;
+        let _attach_lock = attach.map(|_| self.lock_home_attach()).transpose()?;
+        let _locks = self.lock_line_creation(name, source)?;
+        let work = rev.and_then(|r| r.strip_prefix("run:")).map(|id| {
+            if source.is_some() || attach.is_some() || !include_private {
+                bail!("run inputs cannot be combined with --from-line, --attach or --no-private");
+            }
+            self.retained_work_input(id)
+        }).transpose()?;
+        let heads = if let Some(input) = &work {
+            self.check_ref_mutable_for_line(name, Some(&input.layer_heads["main"]))?;
+            input.layer_heads.clone()
+        } else if let Some(src) = source {
+            if src.mount_kind == "lazy" { bail!("cannot fork from lazy line '{}'; run layr pull first", src.name); }
+            if src.mount_kind != "native" || attach.is_some() { bail!("native fork requires native lines"); }
+            self.check_ref_mutable_for_line(name, src.layer_heads.get("main").map(String::as_str))?;
+            src.layer_heads.clone()
+        } else { self.initial_line_heads(name, rev, include_private)? };
+        let original = source.map(|src| self.fork_files(src, &[]).map(|files| (src, files))).transpose()?;
+        let (path, existing) = if let Some(p) = attach {
+            let path = self.resolve_and_check_attach_path(p)?;
+            let existing = path.try_exists()?;
+            if !existing {
+                if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
+                fs::create_dir(&path)?;
+            }
+            (path, existing)
+        } else { (self.create_line_dir(name)?, false) };
+        let rec = LineRecord {
+            name: name.into(), path: path.to_string_lossy().into_owned(), mount_kind: "native".into(),
+            layer_heads: heads, active_epoch: source.map_or(0, |s| s.active_epoch), attached_ref: Some(format!("refs/heads/{name}")),
+            change_id: new_change_id(), dirty_paths: Vec::new(), unlanded_paths: Vec::new(),
+            storage_id: Some(Self::new_line_storage_id()), is_attached: attach.is_some(), created_at: now_unix(),
+        };
+        let owned = Self::directory_id(&path);
+        if !path.symlink_metadata()?.is_dir() || fs::read_dir(&path)?.next().is_some() {
+            bail!("refusing to overwrite occupied destination '{}'", path.display());
+        }
+        let result = (|| {
+            let (kind, summary, original) = if let Some((src, files)) = original {
+                let links = layr_objects::reflink::populate_workspace(Path::new(&src.path), &path, &self.project_dir.join("caches"), None)?;
+                ("line_fork", format!("fork {} -> {name}", src.name), Some((src, files, links)))
+            } else {
+                self.populate_line(&rec, true)?;
+                ("line_new", format!("create line {name}"), None)
+            };
+            self.refresh_line_git_for_record(&rec)?;
+            let restored = work.as_ref().map(|w| self.apply_work_entries(&rec, w)).transpose()?;
+            let prepared = prepare(&rec)?;
+            // External editors do not take our locks. Verify the copy before publishing it.
+            if let Some((src, mut before, links)) = original {
+                if self.fork_files(src, &[])? != before { bail!("input_changed: source changed while forking"); }
+                let mut isolated = Vec::new();
+                for (path, target) in links {
+                    let path = path.to_string_lossy().replace('\\', "/");
+                    if let Some(link) = before.remove(&path)
+                        && link != (0o120000, layr_objects::git_hash(GitObjKind::Blob, target.as_os_str().as_encoded_bytes()))
+                    { bail!("input_changed: managed link changed while forking"); }
+                    isolated.push(path);
+                }
+                if self.fork_files(&rec, &isolated)? != before {
+                    bail!("input_changed: copied files or staged submodules differ from source");
+                }
+            }
+            if let Some(entries) = restored && !self.work_files_match(&rec, &entries)? {
+                bail!("input_changed: workspace no longer matches the recorded input");
+            }
+            if Self::directory_id(&path) != owned { bail!("input_changed: workspace directory replaced"); }
+            self.persist_new_line_op(kind, &summary, &rec)?;
+            Ok((rec, prepared))
+        })();
+        if result.is_err() && !existing && owned.is_some() && Self::directory_id(&path) == owned {
+            let _ = fs::remove_dir_all(path);
+        }
+        result
+    }
+
+    fn line_git_dirs(&self, line: &LineRecord) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push = |p: PathBuf| {
+            let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if seen.insert(key) { dirs.push(p); }
+        };
+        push(Path::new(&line.path).join(".git"));
+        if line.mount_kind == "fuse" {
+            push(self.project_dir.join("git").join(format!("{}.git", line.storage_key())));
+        }
+        dirs
+    }
+
+    /// Identify our object pool by directory, including aliases such as
+    /// /tmp and /private/tmp. Only repair a missing Layr pool after a move.
+    pub(crate) fn sync_git_alternates_if_stale(&self, dg: &Path) -> bool {
+        let alt = dg.join("objects/info/alternates");
+        if Self::ensure_no_symlink_ancestors(dg, "objects/info/alternates").is_err()
+            || !alt.symlink_metadata().is_ok_and(|m| m.is_file()) { return false; }
+        let Ok(raw) = fs::read_to_string(&alt) else { return false };
+        let Some(first) = raw.lines().map(Path::new).next() else { return false };
+        let pool = self.pool.git_objects_dir();
+        if first == pool { return true; }
+        if !first.is_absolute() { return false; }
+        if let Ok(actual) = first.canonicalize() { return pool.canonicalize().is_ok_and(|p| p == actual); }
+        if !first.ends_with("objects/git") || !matches!(first.try_exists(), Ok(false)) { return false; }
+        let mut body = format!("{}\n", pool.display());
+        if self.git_packs_dir().is_dir() { body.push_str(&format!("{}\n", self.git_packs_dir().display())); }
+        crate::git::write_alternates_atomic(&alt, &body).is_ok()
+    }
+
+    pub(crate) fn check_no_staged_git_index_edits(
+        &self, line: &LineRecord, head_oid: Option<&str>, include_stash: bool, require_synced: bool,
+    ) -> Result<()> {
+        for dg in self.line_git_dirs(line) {
+            if !dg.is_dir() { continue; }
+            self.sync_git_alternates_if_stale(&dg);
+            if include_stash
+                && crate::git::clean_git_cmd().current_dir(&dg).arg("--git-dir").arg(&dg).args(["rev-parse", "--verify", "-q", "refs/stash"]).output().is_ok_and(|o| o.status.success())
+            {
+                bail!("line '{}' has native Git stashes; pop or drop them or pass --force", line.name);
+            }
+            if !dg.join("index").symlink_metadata().is_ok() { continue; }
+            if require_synced {
+                let marker = dg.join("layr-index-synced");
+                let head_resolved = crate::git::resolve_git_ref_oid(&dg, "HEAD");
+                let ok = match head_oid {
+                    Some(head) => fs::read_to_string(&marker).ok().is_some_and(|s| s.trim() == head)
+                        || (!marker.exists() && head_resolved.as_deref() == Some(head)),
+                    None => !marker.exists() && head_resolved.is_none(),
+                };
+                if !ok { continue; }
+            }
+            if let Some(head) = head_oid {
+                match crate::git::clean_git_cmd().current_dir(&dg).arg("--no-replace-objects").arg("--git-dir").arg(&dg).args(["diff-index", "--cached", "--quiet", head]).status() {
+                    Ok(s) if s.code() == Some(0) => {}
+                    Ok(s) if s.code() == Some(1) => bail!("line '{}' has staged native Git changes in .git/index; commit, unstage, or pass --force", line.name),
+                    _ => bail!("cannot verify staged native Git index for line '{}'; fix .git/index or pass --force", line.name),
+                }
+            } else {
+                match crate::git::clean_git_cmd().current_dir(&dg).arg("--git-dir").arg(&dg).args(["ls-files", "--cached"]).output() {
+                    Ok(o) if o.status.success() && o.stdout.is_empty() => {}
+                    Ok(o) if o.status.success() => bail!("line '{}' has staged native Git changes in .git/index; commit, unstage, or pass --force", line.name),
+                    _ => bail!("cannot verify staged native Git index for line '{}'; fix .git/index or pass --force", line.name),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_synced_staged_gitlinks(&self, root: &Path, head_oid: Option<&str>) -> Result<Option<BTreeMap<String, GitOid>>> {
+        let dg = root.join(".git");
+        if !dg.is_dir() || !dg.join("index").is_file() { return Ok(None); }
+        let synced = match fs::read_to_string(dg.join("layr-index-synced")) {
+            Ok(marker) => Some(marker.trim()) == head_oid,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::git::resolve_git_ref_oid(&dg, "HEAD").as_deref() == head_oid,
+            Err(e) => return Err(e.into()),
+        };
+        if !synced { return Ok(None); }
+        // Index entries are authoritative even without .gitmodules. A nested
+        // repository can be staged directly with git add or git update-index.
+        let out = crate::git::clean_git_cmd().arg("--git-dir").arg(&dg).args(["ls-files", "-s", "-z"]).output()?;
+        if !out.status.success() { bail!("cannot read Git index: {}", String::from_utf8_lossy(&out.stderr).trim()); }
+        let mut map = BTreeMap::new();
+        let data = String::from_utf8_lossy(&out.stdout);
+        let mut links = data.split('\0').filter_map(|row| row.strip_prefix("160000 ")).peekable();
+        if links.peek().is_none() { return Ok(Some(map)); }
+        let router = LayerRouter::from_layers(&self.list_layers()?)?;
+        for l in links {
+            let Some((meta, path)) = l.split_once('\t') else { continue; };
+            let mut parts = meta.split_whitespace();
+            let Some(oid_s) = parts.next() else { continue; };
+            let stage = parts.next().unwrap_or("0");
+            if stage != "0" {
+                bail!("unmerged submodule gitlink '{path}' in .git/index (stage {stage}); resolve with git before snapping");
+            }
+            if let Ok(o) = GitOid::from_hex(oid_s)
+                && router.layer_for_path(path) == crate::layer::MAIN_LAYER
+                && router.layer_for_path(&format!("{path}/x")) == crate::layer::MAIN_LAYER
+            {
+                map.insert(path.to_string(), o);
+            }
+        }
+        Ok(Some(map))
+    }
+
+    pub fn check_line_clean_for_delete(&self, name: &str) -> Result<()> {
+        let _ws_lock = self.lock_line_workspace(name)?;
+        self.check_line_clean_for_delete_unlocked(name)
+    }
+
+    /// Linux mounts each line separately. An attached LayrFS line lives on
+    /// a shared FSKit volume, so check the line-specific Git link instead.
+    pub fn vfs_offline(&self, line: &LineRecord) -> bool {
+        if line.mount_kind != "fuse" { return false; }
+        let root = Path::new(&line.path);
+        if line.is_attached {
+            let Some(git) = self.validated_project_subdir("git") else { return true; };
+            fs::read_link(root.join(".git")).ok() != Some(git.join(format!("{}.git", line.storage_key())))
+        } else {
+            root.parent().is_none_or(|p| same_fs_dev(p, root))
+        }
+    }
+
+    /// Verify native Git state (staged index, stash, native-only refs, detached HEAD, and
+    /// managed `.git` link integrity) for `line` without rescanning working-tree files.
+    pub fn check_line_git_clean_unlocked(&self, line: &LineRecord) -> Result<()> {
+        let name = &line.name;
+        let root_git = Path::new(&line.path).join(".git");
+        if let Ok(meta) = fs::symlink_metadata(&root_git) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                bail!("line '{name}' has an unsupported .git gitfile; resolve it or pass --force");
+            }
+            if line.mount_kind == "fuse" && !self.vfs_offline(line) && !self.is_valid_line_git_dir(line, &root_git) {
+                bail!("line '{name}' has a modified .git link; restore it or pass --force");
+            }
+        }
+        self.check_no_staged_git_index_edits(line, line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), true, false)?;
+        for dg in self.line_git_dirs(line) {
+            if !dg.is_dir() { continue; }
+            let out = crate::git::clean_git_cmd().current_dir(&dg).arg("--git-dir").arg(&dg)
+                .args(["for-each-ref", "--format=%(refname) %(*objectname) %(objectname)", "refs/"]).output()?;
+            if !out.status.success() { bail!("failed to inspect native Git refs in line '{name}'"); }
+            for row in String::from_utf8_lossy(&out.stdout).lines() {
+                let parts: Vec<&str> = row.split_whitespace().collect();
+                if let Some(&rname) = parts.first() && let Some(&peeled_oid) = parts.get(1) {
+                    if rname.starts_with("refs/remotes/") { continue; }
+                    let actual_oid = parts.last().copied().unwrap_or(peeled_oid);
+                    let ref_mismatch = (rname.starts_with("refs/tags/") || actual_oid != peeled_oid)
+                        && self.get_ref(crate::layer::MAIN_LAYER, rname)?.is_none_or(|r| r.target_oid != actual_oid);
+                    if self.get_commit(peeled_oid)?.is_none() || ref_mismatch {
+                        bail!("line '{name}' has native-only Git ref '{rname}' ({}); import it or pass --force", short_oid(actual_oid));
+                    }
+                }
+            }
+            if let Some(h_oid) = crate::git::resolve_git_ref_oid(&dg, "HEAD") && self.get_commit(&h_oid)?.is_none() {
+                bail!("line '{name}' has native-only detached HEAD ({}); import it or pass --force", short_oid(&h_oid));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_line_clean_for_delete_unlocked(&self, name: &str) -> Result<()> {
+        if name == crate::layer::MAIN_LAYER { bail!("cannot delete primary line 'main'"); }
+        let line = self.get_line(name)?.ok_or_else(|| anyhow!("line '{name}' not found"))?;
+        let (changes, _) = self.status_fast_native(&line)?;
+        if changes.values().any(|v| !v.is_empty()) {
+            bail!("line '{name}' has uncommitted changes; commit or pass --force");
+        }
+        let root = Path::new(&line.path);
+        let gl_leaf = crate::repo_merge::GitTreeLeaf { mode: 0o160000, oid: GitOid::ZERO };
+        for gl in self.main_gitlink_dirs(&line)? {
+            if !Self::disk_matches_tree_leaf(&root.join(&gl), &gl_leaf) {
+                bail!("line '{name}' has local files in submodule '{gl}'; remove them or pass --force");
+            }
+        }
+        if root.exists() {
+            match find_nested_git_or_project_db(root) {
+                NestedHazard::None => {}
+                NestedHazard::GitRepo(nested) => {
+                    bail!("line '{name}' contains nested git repository '{nested}'; remove it or pass --force");
+                }
+                NestedHazard::ProjectDb => {
+                    bail!("line '{name}' contains a nested Layr project database; move it out or pass --force");
+                }
+                NestedHazard::Unreadable(dir) => {
+                    bail!("cannot scan '{dir}' while checking line '{name}' for nested repos/databases; fix permissions or pass --force");
+                }
+            }
+        }
+        self.check_line_git_clean_unlocked(&line)
+    }
+
+    pub fn line_delete(&self, name: &str, force: bool) -> Result<()> {
+        self.line_delete_with(name, force, false)
+    }
+
+    /// Delete line `name`; when `defer_trash` is true, retire owned directories via O(1) rename
+    /// into `<project_dir>/.layr-trash/` for asynchronous background sweeping by a live `layr host`.
+    pub fn line_delete_with(&self, name: &str, force: bool, defer_trash: bool) -> Result<()> {
+        if name == crate::layer::MAIN_LAYER { bail!("cannot delete primary line 'main'"); }
+        let line = self.get_line(name)?.ok_or_else(|| anyhow!("line '{name}' not found"))?;
+        if !force && !Path::new(&line.path).is_absolute() { bail!("line '{name}' has an ambiguous relative path '{}'; pass --force to remove metadata", line.path); }
+        if !force { self.check_line_clean_for_delete(name)?; }
+        let managed_opt = self.validated_project_subdir("lines").map(|d| (d.clone(), d.join(name)));
+        if let Some((ref lines_dir, ref managed)) = managed_opt {
+            match managed.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if force => bail!(
+                    "line '{name}' mount point '{}' is unreadable ({e}); unmount it before deleting",
+                    managed.display()
+                ),
+                Err(e) => bail!(
+                    "line '{name}' mount point '{}' is unreadable ({e}); a dead LayrFS mount may remain, close it with `layr close --force {name}`",
+                    managed.display()
+                ),
+                Ok(_) => {
+                    let still_mounted = !same_fs_dev(lines_dir, managed)
+                        || match layr_objects::mountinfo::read() {
+                            Ok(rows) => rows.iter().any(|r| r.mount_point == *managed),
+                            Err(e) => bail!("cannot read mount table before deleting line '{name}': {e}"),
+                        };
+                    if still_mounted {
+                        bail!("line '{name}' is still mounted at '{}'; unmount it before deleting", managed.display());
+                    }
+                }
+            }
+        }
+        let line_ref = format!("refs/heads/{name}");
+        self.write_op("line_delete", &format!("delete line {name}"), |tx| {
+            tx.execute("DELETE FROM lines WHERE name = ?1", params![name])?;
+            if line.attached_ref.as_deref() == Some(line_ref.as_str()) && line_ref != "refs/heads/main" {
+                tx.execute("DELETE FROM refs WHERE layer = 'main' AND name = ?1 AND immutable = 0 AND NOT EXISTS (SELECT 1 FROM lines WHERE attached_ref = ?1)", params![line_ref])?;
+            }
+            tx.execute("DELETE FROM refs WHERE layer != 'main' AND name = ('refs/layers/' || layer || '/heads/' || ?1) AND immutable = 0", params![name])?;
+            Ok(())
+        })?;
+        let retire = |target: &Path, kind: &str| {
+            let gone = (defer_trash && crate::repo_gc::move_to_trash(&self.project_dir, target, kind))
+                || crate::repo_gc::remove_dir_safe_preserving_dbs(target);
+            if !gone {
+                eprintln!("warning: closed line '{name}', but left {kind} '{}' in place", target.display());
+            }
+        };
+        if !line.is_attached && let Some((lines_dir, managed)) = managed_opt && same_fs_dev(&lines_dir, &managed)
+            && fs::symlink_metadata(&managed).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            && let Ok(canon_managed) = fs::canonicalize(&managed)
+            && fs::canonicalize(&line.path).ok().as_deref() == Some(canon_managed.as_path())
+        {
+            retire(&canon_managed, "line");
+        }
+        // `validate_line_name` forbids leading `-` while `new_line_storage_id()` always begins with `-`,
+        // so `storage_key()` is disjoint between legacy (`storage_id = NULL`) and modern lines.
+        let sid = line.storage_key();
+        if line.storage_id.is_some() || Self::validate_line_name(sid).is_ok() {
+            let mut owned_subdirs = vec![("checkpoints", sid.to_owned())];
+            if line.mount_kind == "fuse" || cfg!(target_os = "macos") { owned_subdirs.push(("vfs-state", sid.to_owned())); }
+            if line.mount_kind == "fuse" { owned_subdirs.push(("git", format!("{sid}.git"))); }
+            for (sub, entry) in owned_subdirs {
+                if let Some(dir) = self.validated_project_subdir(sub) {
+                    let target = dir.join(&entry);
+                    if fs::symlink_metadata(&target).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                        && !crate::repo_gc::dir_contains_project_db(&target)
+                    {
+                        retire(&target, sub);
+                    }
+                }
+            }
+        }
+        // Retire the closed line's materialized native caches (`<project_dir>/caches/<name>`):
+        // modern isolated caches carry `.layr-owner == storage_id` and need only a fast declared-link
+        // check before O(1) rename; legacy unmarked caches keep the full deep symlink scan.
+        let mut name_components = Path::new(name).components();
+        if name != "_unpacked" && !name.starts_with('.')
+            && matches!(name_components.next(), Some(std::path::Component::Normal(_)))
+            && name_components.next().is_none()
+            && let Some(canon_caches) = self.validated_caches_root()
+        {
+            let cache_dir = canon_caches.join(name);
+            if let Ok(meta) = fs::symlink_metadata(&cache_dir)
+                && !meta.file_type().is_symlink() && meta.is_dir()
+                && let Ok(canon_target) = fs::canonicalize(&cache_dir)
+                && canon_target.parent() == Some(canon_caches.as_path())
+                && !crate::repo_gc::dir_has_direct_project_db(&canon_target)
+            {
+                let owned_isolated = line.storage_id.as_deref().is_some_and(|sid| {
+                    let marker = canon_target.join(".layr-owner");
+                    let Ok(mm) = fs::symlink_metadata(&marker) else { return false; };
+                    if mm.file_type().is_symlink() || !mm.is_file() { return false; }
+                    #[cfg(unix)]
+                    if std::os::unix::fs::MetadataExt::nlink(&mm) != 1 { return false; }
+                    fs::read_to_string(&marker).ok().is_some_and(|s| s.trim() == sid)
+                });
+                if (owned_isolated || !crate::repo_gc::dir_contains_project_db(&canon_target))
+                    && let Ok(referenced) = self.collect_referenced_cache_scopes(!owned_isolated)
+                    && !referenced.contains(name)
+                {
+                    retire(&canon_target, "cache");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Exclusively stamp a freshly created `<project_dir>/caches/<line>/.layr-owner` with this
+    /// line's `storage_id` so isolated modern caches retire without scanning sibling workspaces
+    /// for pre-2.6.3 undeclared links. Never overwrites an existing file or follows a symlink.
+    pub fn mark_line_cache_owner(&self, line: &LineRecord) {
+        let Some(ref sid) = line.storage_id else { return; };
+        let Some(caches) = self.validated_caches_root() else { return; };
+        let dir = caches.join(&line.name);
+        if fs::symlink_metadata(&dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            && !crate::repo_gc::dir_has_direct_project_db(&dir)
+            && let Ok(mut f) = fs::OpenOptions::new().write(true).create_new(true).open(dir.join(".layr-owner"))
+        {
+            let _ = std::io::Write::write_all(&mut f, sid.as_bytes());
+        }
+    }
+
+}

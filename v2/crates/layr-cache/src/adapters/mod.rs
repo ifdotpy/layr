@@ -300,7 +300,7 @@ pub trait CacheAdapter: Send + Sync {
 
     /// Some adapters verify dependencies in the destination checkout after mount.
     fn needs_workspace(&self) -> bool { false }
-    fn capture_inputs(&self, _root: &Path, _meta: &mut CacheOriginMeta) -> Result<()> { Ok(()) }
+    fn capture_inputs(&self, _root: Option<&Path>, _cache_rel_path: Option<&Path>, _meta: &mut CacheOriginMeta) -> Result<()> { Ok(()) }
 
     /// Validate and (where needed) relocate build metadata in `ctx.cache_dir`.
     /// Returning `Err` signals `CacheManager` to fall back cleanly to a cold cache directory.

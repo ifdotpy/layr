@@ -1172,10 +1172,16 @@ pub(crate) fn undo_with_fuse_sync(
     Ok((op, warning))
 }
 
+fn warn_reason_note(action: &str, err: Option<anyhow::Error>) {
+    if let Some(e) = err {
+        eprintln!("warning: {action}, but failed to record --reason note: {e}");
+    }
+}
+
 pub fn cmd_undo(ctx: &CliCtx, expected_op_id: Option<String>, reason: Option<&str>) -> Result<()> {
     let repo = ctx.open_repo()?;
     let (op, warning) = undo_with_fuse_sync(ctx, &repo, expected_op_id.as_deref(), reason)?;
-    if let Some(e) = warning { eprintln!("warning: undo succeeded, but failed to record --reason note: {e}"); }
+    warn_reason_note("undo succeeded", warning);
     if ctx.json { return ctx.emit_json(&op); }
     println!("Undid op {} [{}]: {}", op.op_id, op.kind, op.summary);
     Ok(())
@@ -1240,11 +1246,25 @@ impl CreatedLine {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn create_line_with_policy(
-    repo: &Repo, mounts: &[String], name: String, from: Option<String>, attach_path: Option<PathBuf>,
-    no_private: bool, read_only: bool, allow_write: Vec<String>, deny_write: Vec<String>,
-) -> Result<CreatedLine> {
+#[derive(clap::Args, Debug, Clone)]
+pub struct LineNewArgs {
+    pub name: String,
+    #[arg(long)]
+    pub from: Option<String>,
+    #[arg(long)]
+    pub attach: Option<PathBuf>,
+    #[arg(long)]
+    pub no_private: bool,
+    #[arg(long)]
+    pub read_only: bool,
+    #[arg(long = "allow-write", value_delimiter = ',')]
+    pub allow_write: Vec<String>,
+    #[arg(long = "deny-write", value_delimiter = ',')]
+    pub deny_write: Vec<String>,
+}
+
+pub(crate) fn create_line_with_policy(repo: &Repo, mounts: &[String], args: LineNewArgs) -> Result<CreatedLine> {
+    let LineNewArgs { name, from, attach: attach_path, no_private, read_only, allow_write, deny_write } = args;
     layr_core::Repo::validate_line_name(&name)?;
     let has_write_policy = read_only || !allow_write.is_empty() || !deny_write.is_empty();
     let write_policy = layr_vfs_core::WritePolicy { read_only, allow_write, deny_write };
@@ -1272,14 +1292,9 @@ pub(crate) fn create_line_with_policy(
     Ok(CreatedLine { line, caches })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn cmd_line_new(
-    ctx: &CliCtx, name: String, from: Option<String>, attach_path: Option<PathBuf>,
-    no_private: bool, read_only: bool, allow_write: Vec<String>, deny_write: Vec<String>, mounts: &[String],
-) -> Result<()> {
+pub fn cmd_line_new(ctx: &CliCtx, args: LineNewArgs, mounts: &[String]) -> Result<()> {
     let repo = ctx.open_repo()?;
-    create_line_with_policy(&repo, mounts, name, from, attach_path, no_private, read_only, allow_write, deny_write)?
-        .emit(ctx, &repo, "Created")
+    create_line_with_policy(&repo, mounts, args)?.emit(ctx, &repo, "Created")
 }
 
 pub fn cmd_line_list(ctx: &CliCtx) -> Result<()> {
@@ -1469,7 +1484,7 @@ pub fn cmd_line_delete(
             ),
         }
     })?;
-    if let Some(e) = warning { eprintln!("warning: line closed, but failed to record --reason note: {e}"); }
+    warn_reason_note("line closed", warning);
     if ctx.json { return ctx.emit_json(&serde_json::json!({ "closed": name, "force": force })); }
     println!("Deleted line '{name}'");
     Ok(())
@@ -1770,7 +1785,7 @@ pub fn cmd_checkpoint_rollback(ctx: &CliCtx, epoch: Option<u32>, reason: Option<
             paths.extend(restored);
             record_rejection(&repo, head.as_deref(), reason, paths)
         });
-        if let Err(e) = note { eprintln!("warning: undo succeeded, but failed to record --reason note: {e}"); }
+        warn_reason_note("undo succeeded", note.err());
     }
     if ctx.json { return ctx.emit_json(&val); }
     let (line_name, target) = (val["line"].as_str().unwrap_or(""), &val["epoch"]);
@@ -1943,10 +1958,31 @@ pub fn cmd_layer_list(ctx: &CliCtx) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_layer_create(
-    ctx: &CliCtx, name: String, paths: Vec<String>, remote: Option<String>,
-    visibility: Option<String>, from_git: Option<PathBuf>, max_cache_gb: Option<u64>,
-) -> Result<()> {
+#[derive(clap::Args, Debug, Clone)]
+pub struct LayerCreateArgs {
+    pub name: String,
+    #[arg(long, value_delimiter = ',')]
+    pub paths: Vec<String>,
+    /// Dedicated Git remote URL for a Git-backed stacked access layer (`visibility = "git"`, ADR-0009)
+    #[arg(long)]
+    pub remote: Option<String>,
+    /// Layer visibility: `git` (dedicated Git remote), `private` (client-side AEAD encrypted), or `asset` (E2EE large-asset layer)
+    #[arg(long)]
+    pub visibility: Option<String>,
+    /// Shorthand alias for `--visibility private`
+    #[arg(long, hide = true)]
+    pub encrypted: bool,
+    /// Import an existing local Git repository into a `visibility = "git"` layer
+    #[arg(long)]
+    pub from_git: Option<PathBuf>,
+    /// Optional local cache limit in GiB for `visibility = "asset"` layers
+    #[arg(long)]
+    pub max_cache_gb: Option<u64>,
+}
+
+pub fn cmd_layer_create(ctx: &CliCtx, args: LayerCreateArgs) -> Result<()> {
+    let LayerCreateArgs { name, paths, remote, visibility, encrypted, from_git, max_cache_gb } = args;
+    let visibility = visibility.or_else(|| encrypted.then(|| "private".to_string()));
     let repo = ctx.open_repo()?;
     let vis = match visibility.as_deref() {
         Some("git") => "git",

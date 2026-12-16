@@ -254,31 +254,7 @@ Global
         fetch_only: bool,
     },
     /// Push to remote (`git://` zero-leak, `peer://`, `s3://`, `oci://`)
-    Push {
-        remote: Option<String>,
-        #[arg(long = "layer", value_delimiter = ',')]
-        layers: Vec<String>,
-        #[arg(long)]
-        caches: bool,
-        #[arg(long)]
-        tags: bool,
-        #[arg(long)]
-        all: bool,
-        #[arg(long = "expect", alias = "expect-head")]
-        expect: Option<String>,
-        /// Git remotes only: push the current line's head to `refs/heads/<BRANCH>` (for a PR)
-        #[arg(long)]
-        branch: Option<String>,
-        /// With `--branch`: allow a non-fast-forward update (with lease)
-        #[arg(long, requires = "branch")]
-        force: bool,
-        #[arg(long)]
-        keep_cache_entries: Option<usize>,
-        #[arg(long = "from", hide_short_help = true, help_heading = "Advanced")]
-        from_dirs: Vec<PathBuf>,
-        #[command(flatten)]
-        oci: cmd_surface::PushOciArgs,
-    },
+    Push(cmd_surface::PushOptions),
 
     // =========================================================================
     // 6. Trust, Unified Daemon, Maintenance & Git Plumbing
@@ -365,23 +341,9 @@ Global
         sub: QueueCmd,
     },
     #[command(hide = true)]
-    Comment {
-        target_id: String,
-        #[arg(long, default_value = "change")]
-        target_kind: String,
-        #[arg(long)]
-        body: String,
-    },
+    Comment(CommentArgs),
     #[command(hide = true)]
-    Screenshot {
-        target_id: String,
-        #[arg(long, default_value = "change")]
-        target_kind: String,
-        #[arg(long)]
-        file: PathBuf,
-        #[arg(long, default_value = "")]
-        caption: String,
-    },
+    Screenshot(AttachArgs),
     #[command(hide = true)]
     Peer {
         #[command(subcommand)]
@@ -434,6 +396,26 @@ Global
 // Primary v2.3 Subcommand Trees
 // =============================================================================
 
+#[derive(clap::Args, Debug)]
+struct CommentArgs {
+    target_id: String,
+    #[arg(long, default_value = "change")]
+    target_kind: String,
+    #[arg(long)]
+    body: String,
+}
+
+#[derive(clap::Args, Debug)]
+struct AttachArgs {
+    target_id: String,
+    #[arg(long, default_value = "change")]
+    target_kind: String,
+    #[arg(long)]
+    file: PathBuf,
+    #[arg(long, default_value = "")]
+    caption: String,
+}
+
 #[derive(Subcommand, Debug)]
 enum ReviewCmd {
     /// Open a reviewable change for the current workspace or revision
@@ -472,23 +454,9 @@ enum ReviewCmd {
         body: String,
     },
     /// Attach a signed comment to a change or commit
-    Comment {
-        target_id: String,
-        #[arg(long, default_value = "change")]
-        target_kind: String,
-        #[arg(long)]
-        body: String,
-    },
+    Comment(CommentArgs),
     /// Attach a signed file/screenshot blob to a change or commit
-    Attach {
-        target_id: String,
-        #[arg(long, default_value = "change")]
-        target_kind: String,
-        #[arg(long)]
-        file: PathBuf,
-        #[arg(long, default_value = "")]
-        caption: String,
-    },
+    Attach(AttachArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -746,21 +714,7 @@ enum StashCmd {
 
 #[derive(Subcommand, Debug)]
 enum LineCmd {
-    New {
-        name: String,
-        #[arg(long)]
-        from: Option<String>,
-        #[arg(long)]
-        attach: Option<PathBuf>,
-        #[arg(long)]
-        no_private: bool,
-        #[arg(long)]
-        read_only: bool,
-        #[arg(long = "allow-write", value_delimiter = ',')]
-        allow_write: Vec<String>,
-        #[arg(long = "deny-write", value_delimiter = ',')]
-        deny_write: Vec<String>,
-    },
+    New(cmd_vcs::LineNewArgs),
     List,
     Delete {
         name: String,
@@ -818,26 +772,7 @@ enum LayerCmd {
     #[command(alias = "ls")]
     List,
     /// Create a stacked Git-backed (`--visibility git`), E2EE private (`--visibility private`), or E2EE asset (`--visibility asset`) layer
-    Create {
-        name: String,
-        #[arg(long, value_delimiter = ',')]
-        paths: Vec<String>,
-        /// Dedicated Git remote URL for a Git-backed stacked access layer (`visibility = "git"`, ADR-0009)
-        #[arg(long)]
-        remote: Option<String>,
-        /// Layer visibility: `git` (dedicated Git remote), `private` (client-side AEAD encrypted), or `asset` (E2EE large-asset layer)
-        #[arg(long)]
-        visibility: Option<String>,
-        /// Shorthand alias for `--visibility private`
-        #[arg(long, hide = true)]
-        encrypted: bool,
-        /// Import an existing local Git repository into a `visibility = "git"` layer
-        #[arg(long)]
-        from_git: Option<PathBuf>,
-        /// Optional local cache limit in GiB for `visibility = "asset"` layers
-        #[arg(long)]
-        max_cache_gb: Option<u64>,
-    },
+    Create(cmd_vcs::LayerCreateArgs),
     /// Grant a peer access to a layer (`layer:<name>`)
     Grant { layer: String, peer_id: String },
     /// Rotate and sign the active E2EE key for a private/asset layer for all authorized peers
@@ -870,19 +805,7 @@ enum CacheCmd {
         workspace: PathBuf,
     },
     Warm { name: Option<String> },
-    FetchWarm {
-        name: Option<String>,
-        #[arg(long)]
-        remote: String,
-        #[arg(long, default_value = ".")]
-        workspace: PathBuf,
-        #[arg(long)]
-        cache_path: Option<String>,
-        #[arg(long)]
-        adapter: Option<String>,
-        #[arg(long)]
-        no_fallback_latest: bool,
-    },
+    FetchWarm(cmd_collab::FetchWarmArgs),
     Stats,
     /// Sweep stale build-cache artifacts and state left by finished runs
     Sweep {
@@ -933,32 +856,7 @@ enum QueueCmd {
 #[derive(Subcommand, Debug)]
 enum NodeCmd {
     Serve(cmd_surface::NodeServeArgs),
-    Mount {
-        #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
-        socket: PathBuf,
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-        #[arg(long, default_value = layr_node::client::DEFAULT_CACHE_NAME)]
-        cache_name: String,
-        #[arg(long, default_value = "target")]
-        target_path: String,
-        #[arg(long)]
-        pod_id: String,
-        #[arg(long)]
-        remote: Option<String>,
-        #[arg(long)]
-        s3: Option<String>,
-        #[arg(long)]
-        tree_id: Option<String>,
-        #[arg(long = "from-state")]
-        from_state: Option<String>,
-        #[arg(long = "extra-lower")]
-        extra_lower: Vec<String>,
-        #[arg(long, default_value = "erofs-overlay")]
-        mode: String,
-        #[arg(long)]
-        skip_git_mtime_sync: bool,
-    },
+    Mount(cmd_node::NodeMountArgs),
     Unmount {
         #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
         socket: PathBuf,
@@ -1021,24 +919,7 @@ enum MemoCmd {
 
 #[derive(Subcommand, Debug)]
 enum DebugCmd {
-    Freeze {
-        #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
-        socket: PathBuf,
-        #[arg(long)]
-        pod_id: Option<String>,
-        #[arg(long)]
-        dir: Option<PathBuf>,
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-        #[arg(long)]
-        command: Option<String>,
-        #[arg(long)]
-        exit_code: Option<i32>,
-        #[arg(long)]
-        notes: Option<String>,
-        #[arg(long)]
-        remote: Option<String>,
-    },
+    Freeze(cmd_node::DebugFreezeArgs),
     Restore {
         state_id: String,
         #[arg(long)]
@@ -1072,21 +953,7 @@ enum PeerCmd {
 
 #[derive(Subcommand, Debug)]
 enum RemoteCmd {
-    Add {
-        name: String,
-        url: String,
-        #[arg(long, default_value_t = 50)]
-        priority: u32,
-        #[arg(long = "layer", value_delimiter = ',')]
-        layers: Vec<String>,
-        #[arg(long, default_value = "auto")]
-        caches: String,
-        /// Sync cadence: `manual` (default) or `continuous` (background event-driven daemon sync)
-        #[arg(long, default_value = "manual")]
-        sync: String,
-        #[arg(long)]
-        local: bool,
-    },
+    Add(cmd_net::RemoteAddArgs),
     #[command(alias = "ls")]
     List,
     #[command(alias = "rm")]
@@ -1428,23 +1295,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
         Cmd::Run(opts) => return cmd_surface::cmd_run_unified(&ctx, opts),
         Cmd::Layer { sub } => match sub {
             LayerCmd::List => cmd_vcs::cmd_layer_list(&ctx)?,
-            LayerCmd::Create {
-                name,
-                paths,
-                remote,
-                visibility,
-                encrypted,
-                from_git,
-                max_cache_gb,
-            } => cmd_vcs::cmd_layer_create(
-                &ctx,
-                name,
-                paths,
-                remote,
-                visibility.or_else(|| encrypted.then(|| "private".to_string())),
-                from_git,
-                max_cache_gb,
-            )?,
+            LayerCmd::Create(args) => cmd_vcs::cmd_layer_create(&ctx, args)?,
             LayerCmd::Grant { layer, peer_id } => cmd_vcs::cmd_layer_grant(&ctx, layer, peer_id)?,
             LayerCmd::Rotate { layer } => cmd_net::cmd_layer_rotate(&ctx, layer)?,
             LayerCmd::Pin { layer, path_glob } => cmd_vcs::cmd_layer_pin(&ctx, layer, path_glob)?,
@@ -1475,17 +1326,8 @@ fn run_cli(cli: Cli) -> Result<i32> {
             Some(ReviewCmd::RequestChanges { change_id, body }) => {
                 cmd_collab::cmd_review(&ctx, change_id, "request-changes".into(), body)?
             }
-            Some(ReviewCmd::Comment {
-                target_id,
-                target_kind,
-                body,
-            }) => cmd_collab::cmd_comment(&ctx, target_kind, target_id, body)?,
-            Some(ReviewCmd::Attach {
-                target_id,
-                target_kind,
-                file,
-                caption,
-            }) => cmd_collab::cmd_screenshot(&ctx, target_kind, target_id, file, caption)?,
+            Some(ReviewCmd::Comment(a)) => cmd_collab::cmd_comment(&ctx, a.target_kind, a.target_id, a.body)?,
+            Some(ReviewCmd::Attach(a)) => cmd_collab::cmd_screenshot(&ctx, a.target_kind, a.target_id, a.file, a.caption)?,
             None => {
                 let cid = change_id.ok_or_else(|| {
                     anyhow::anyhow!("specify a subcommand (`layr review open|ls|approve|comment|attach`)")
@@ -1524,32 +1366,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 cmd_net::cmd_pull(&ctx, remote, caches)?;
             }
         }
-        Cmd::Push {
-            remote,
-            layers,
-            caches,
-            tags,
-            all,
-            expect,
-            branch,
-            force,
-            keep_cache_entries,
-            from_dirs,
-            oci,
-        } => cmd_surface::cmd_push_unified(
-            &ctx,
-            remote,
-            layers,
-            caches,
-            tags,
-            all,
-            expect,
-            branch,
-            force,
-            keep_cache_entries,
-            from_dirs,
-            oci,
-        )?,
+        Cmd::Push(opts) => cmd_surface::cmd_push_unified(&ctx, opts)?,
         Cmd::Trust { sub } => match sub {
             TrustCmd::Id => cmd_net::cmd_peer_id(&ctx)?,
             TrustCmd::Invite {
@@ -1584,15 +1401,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 clear,
             } => cmd_collab::cmd_protect(&ctx, ref_name, checks, require_review, clear)?,
             TrustCmd::Remote { sub } => match sub {
-                RemoteCmd::Add {
-                    name,
-                    url,
-                    priority,
-                    layers,
-                    caches,
-                    sync,
-                    local,
-                } => cmd_net::cmd_remote_add(&ctx, name, url, priority, layers, caches, sync, local)?,
+                RemoteCmd::Add(args) => cmd_net::cmd_remote_add(&ctx, args)?,
                 RemoteCmd::List => cmd_net::cmd_remote_list(&ctx)?,
                 RemoteCmd::Remove { name, local } => cmd_net::cmd_remote_remove(&ctx, name, local)?,
             },
@@ -1679,25 +1488,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             cmd_vcs::LandExtra { allow_conflicts: true, ..Default::default() },
         ),
         Cmd::Line { sub } => match sub {
-            LineCmd::New {
-                name,
-                from,
-                attach,
-                no_private,
-                read_only,
-                allow_write,
-                deny_write,
-            } => cmd_vcs::cmd_line_new(
-                &ctx,
-                name,
-                from,
-                attach,
-                no_private,
-                read_only,
-                allow_write,
-                deny_write,
-                &[],
-            )?,
+            LineCmd::New(args) => cmd_vcs::cmd_line_new(&ctx, args, &[])?,
             LineCmd::List => cmd_vcs::cmd_line_list(&ctx)?,
             LineCmd::Delete { name, force, expect_tip } => {
                 cmd_vcs::cmd_line_delete(&ctx, name, force, None, expect_tip.as_deref())?
@@ -1723,22 +1514,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 workspace,
             } => cmd_node::cmd_cache_save_ext4(&ctx, name, image_path, workspace)?,
             CacheCmd::Warm { name } => cmd_collab::cmd_cache_warm(&ctx, name)?,
-            CacheCmd::FetchWarm {
-                name,
-                remote,
-                workspace,
-                cache_path,
-                adapter,
-                no_fallback_latest,
-            } => cmd_collab::cmd_cache_fetch_warm(
-                &ctx,
-                name,
-                remote,
-                workspace,
-                cache_path,
-                adapter,
-                !no_fallback_latest,
-            )?,
+            CacheCmd::FetchWarm(args) => cmd_collab::cmd_cache_fetch_warm(&ctx, args)?,
             CacheCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
             CacheCmd::Sweep { name, dry_run, grace_secs } => cmd_collab::cmd_cache_sweep(&ctx, name, dry_run, grace_secs)?,
             CacheCmd::Clean => cmd_collab::cmd_cache_clean(&ctx)?,
@@ -1765,59 +1541,11 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 peers,
             } => cmd_collab::cmd_queue_run(&ctx, speculative, max_parallel, peers)?,
         },
-        Cmd::Comment {
-            target_id,
-            target_kind,
-            body,
-        } => cmd_collab::cmd_comment(&ctx, target_kind, target_id, body)?,
-        Cmd::Screenshot {
-            target_id,
-            target_kind,
-            file,
-            caption,
-        } => cmd_collab::cmd_screenshot(&ctx, target_kind, target_id, file, caption)?,
+        Cmd::Comment(a) => cmd_collab::cmd_comment(&ctx, a.target_kind, a.target_id, a.body)?,
+        Cmd::Screenshot(a) => cmd_collab::cmd_screenshot(&ctx, a.target_kind, a.target_id, a.file, a.caption)?,
         Cmd::Node { sub } => match sub {
-            NodeCmd::Serve(n) => cmd_node::cmd_node_serve(
-                &ctx,
-                n.socket,
-                n.data_root,
-                n.mount_root,
-                n.peer,
-                n.s3,
-                n.mem_cache_mb,
-                n.uid,
-                n.gid,
-                n.metrics_listen,
-                n.block_backend,
-            )?,
-            NodeCmd::Mount {
-                socket,
-                workspace,
-                cache_name,
-                target_path,
-                pod_id,
-                remote,
-                s3,
-                tree_id,
-                from_state,
-                extra_lower,
-                mode,
-                skip_git_mtime_sync,
-            } => cmd_node::cmd_node_mount(
-                &ctx,
-                socket,
-                workspace,
-                cache_name,
-                target_path,
-                pod_id,
-                remote,
-                s3,
-                tree_id,
-                from_state,
-                extra_lower,
-                mode,
-                skip_git_mtime_sync,
-            )?,
+            NodeCmd::Serve(n) => cmd_node::cmd_node_serve(&ctx, n)?,
+            NodeCmd::Mount(m) => cmd_node::cmd_node_mount(&ctx, m)?,
             NodeCmd::Unmount { socket, pod_id } => cmd_node::cmd_node_unmount(&ctx, socket, pod_id)?,
             NodeCmd::Freeze {
                 socket,
@@ -1828,10 +1556,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             NodeCmd::Status { socket } => cmd_node::cmd_node_status(&ctx, socket)?,
         },
         Cmd::Image { sub } => match sub {
-            ImageCmd::Compose { layers, img } => cmd_node::cmd_image_compose(
-                &ctx, layers, img.oci.arch, img.oci.os, img.oci.entrypoint, img.oci.cmd, img.oci.env,
-                img.oci.workdir, img.oci.user, img.remote, img.s3, img.push_oci, img.oci.oci_token,
-            )?,
+            ImageCmd::Compose { layers, img } => cmd_node::cmd_image_compose(&ctx, layers, img)?,
         },
         Cmd::Snapshotter { sub } => match sub {
             SnapshotterCmd::Serve {
@@ -1845,18 +1570,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             return cmd_node::cmd_memo_run(&ctx, name, options, remote, layr_run::LeaseMode::Disabled, command);
         }
         Cmd::Debug { sub } => match sub {
-            DebugCmd::Freeze {
-                socket,
-                pod_id,
-                dir,
-                workspace,
-                command,
-                exit_code,
-                notes,
-                remote,
-            } => cmd_node::cmd_debug_freeze(
-                &ctx, socket, pod_id, dir, workspace, command, exit_code, notes, remote,
-            )?,
+            DebugCmd::Freeze(args) => cmd_node::cmd_debug_freeze(&ctx, args)?,
             DebugCmd::Restore {
                 state_id,
                 out,

@@ -1,5 +1,7 @@
 //! Node/pnpm/npm/yarn/bun workspace cache relocation adapter.
 
+mod lockfile;
+
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use std::fs;
@@ -9,40 +11,24 @@ use super::{
     normalize_prefix, workspace_version, CacheAdapter, CacheOriginMeta, RelocateContext,
     RelocateReport,
 };
+use lockfile::{compute_lockfile_hash_for, verify_lockfile, NO_LOCKFILE_SENTINEL};
 
 /// Verifies `node_modules` symlinks and lockfile freshness (ADR-0006).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NodeAdapter;
 
-const NODE_LOCKFILES: &[&str] = &[
-    "pnpm-lock.yaml",
-    "package-lock.json",
-    "yarn.lock",
-    "bun.lock",
-    "bun.lockb",
-];
-
 impl NodeAdapter {
     /// Compute a deterministic BLAKE3 fingerprint of any recognized JS/TS lockfile in `repo_root`.
     pub fn compute_lockfile_hash(repo_root: &Path) -> Result<Option<String>> {
-        let mut hasher = blake3::Hasher::new();
-        let mut found = false;
-        for name in NODE_LOCKFILES {
-            let p = repo_root.join(name);
-            if p.is_file() {
-                found = true;
-                let bytes = fs::read(&p).with_context(|| format!("read {}", p.display()))?;
-                hasher.update(name.as_bytes());
-                hasher.update(&[0u8]);
-                hasher.update(&(bytes.len() as u64).to_le_bytes());
-                hasher.update(&bytes);
-            }
-        }
-        if found {
-            Ok(Some(hex::encode(hasher.finalize().as_bytes())))
-        } else {
-            Ok(None)
-        }
+        compute_lockfile_hash_for(repo_root, None)
+    }
+
+    /// Fingerprint lockfiles from `repo_root` through every ancestor of a nested `node_modules`.
+    pub fn compute_lockfile_hash_for(
+        repo_root: &Path,
+        cache_rel_path: Option<&Path>,
+    ) -> Result<Option<String>> {
+        compute_lockfile_hash_for(repo_root, cache_rel_path)
     }
 }
 
@@ -55,11 +41,25 @@ impl CacheAdapter for NodeAdapter {
         "npm"
     }
 
-    fn needs_workspace(&self) -> bool { true }
+    fn needs_workspace(&self) -> bool {
+        true
+    }
 
-    fn capture_inputs(&self, root: &Path, meta: &mut CacheOriginMeta) -> Result<()> {
+    fn capture_inputs(
+        &self,
+        root: Option<&Path>,
+        cache_rel_path: Option<&Path>,
+        meta: &mut CacheOriginMeta,
+    ) -> Result<()> {
         if meta.lockfile_hash.is_none() {
-            meta.lockfile_hash = Self::compute_lockfile_hash(root)?;
+            let root = root.context("cannot save node cache without a workspace root")?;
+            let rel = cache_rel_path
+                .filter(|p| !p.as_os_str().is_empty())
+                .context("cannot save node cache without a workspace-relative path")?;
+            meta.lockfile_hash = Some(
+                compute_lockfile_hash_for(root, Some(rel))?
+                    .unwrap_or_else(|| NO_LOCKFILE_SENTINEL.to_string()),
+            );
         }
         Ok(())
     }
@@ -75,30 +75,8 @@ impl CacheAdapter for NodeAdapter {
             .clone()
             .or_else(|| origin_meta.as_ref().and_then(|m| m.origin_root.as_deref().map(PathBuf::from)));
 
-        // 1. Verify lockfile freshness if a lockfile hash was recorded
-        let recorded_lock_hash = origin_meta
-            .as_ref()
-            .and_then(|m| m.lockfile_hash.clone())
-            .or_else(|| {
-                let sidecar = ctx.cache_dir.join(".layr-lockfile.blake3");
-                fs::read_to_string(sidecar).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-            });
-        let current_lock_hash = Self::compute_lockfile_hash(&ctx.new_root)?;
-        if let Some(expected) = recorded_lock_hash {
-            match current_lock_hash.as_deref() {
-                Some(actual) if actual == expected => {}
-                Some(actual) => {
-                    bail!(
-                        "node_modules lockfile stale (cached={}, workspace={})",
-                        &expected[..expected.len().min(12)],
-                        &actual[..actual.len().min(12)]
-                    );
-                }
-                None => {
-                    bail!("node_modules cache expects lockfile, but none found in {}", ctx.new_root.display());
-                }
-            }
-        }
+        // 1. Verify lockfile freshness across root, intermediate, and subproject directories.
+        verify_lockfile(&ctx.cache_dir, &ctx.new_root, &ctx.cache_rel_path, origin_meta.as_ref())?;
 
         // 2. Re-point links that leave the cache, then verify every link resolves. Absolute links
         //    under the old root move to the new root. Relative links that climb out of the cache
@@ -192,3 +170,7 @@ fn collect_symlinks(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "node_tests.rs"]
+mod node_tests;

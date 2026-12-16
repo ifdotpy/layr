@@ -127,6 +127,25 @@ pub struct NodeServeArgs {
     pub block_backend: String,
 }
 
+impl NodeServeArgs {
+    pub fn into_daemon_config(self, layr_home: PathBuf) -> Result<NodeDaemonConfig> {
+        let block_backend: BlockBackendMode = self.block_backend.parse()?;
+        Ok(NodeDaemonConfig {
+            socket_path: self.socket,
+            data_root: self.data_root,
+            mount_root: self.mount_root,
+            layr_home,
+            peer_url: self.peer,
+            s3_prefix: self.s3,
+            mem_cache_mb: self.mem_cache_mb,
+            default_uid: self.uid,
+            default_gid: self.gid,
+            metrics_listen: self.metrics_listen,
+            block_backend,
+        })
+    }
+}
+
 #[derive(clap::Args, Debug, Default, serde::Deserialize)]
 #[serde(default)]
 pub struct ForkOptions {
@@ -212,8 +231,10 @@ impl ForkOptions {
         if let Some(source) = self.from_line {
             cmd_vcs::fork_line(repo, name, source, &self.mount)
         } else {
-            cmd_vcs::create_line_with_policy(repo, &self.mount, name, self.from, self.attach,
-                self.no_private, self.read_only, self.allow_write, self.deny_write)
+            cmd_vcs::create_line_with_policy(repo, &self.mount, cmd_vcs::LineNewArgs {
+                name, from: self.from, attach: self.attach, no_private: self.no_private,
+                read_only: self.read_only, allow_write: self.allow_write, deny_write: self.deny_write,
+            })
         }
     }
 }
@@ -248,18 +269,20 @@ pub fn cmd_fork(ctx: &CliCtx, opts: ForkOptions) -> Result<()> {
     if let Some(pod_id) = opts.pod_id {
         return cmd_node::cmd_node_mount(
             ctx,
-            opts.socket,
-            opts.workspace,
-            opts.cache_name,
-            opts.target_path,
-            pod_id,
-            opts.remote,
-            opts.s3,
-            opts.tree_id,
-            opts.from_state,
-            opts.extra_lower,
-            opts.mode,
-            opts.skip_git_mtime_sync,
+            cmd_node::NodeMountArgs {
+                socket: opts.socket,
+                workspace: opts.workspace,
+                cache_name: opts.cache_name,
+                target_path: opts.target_path,
+                pod_id,
+                remote: opts.remote,
+                s3: opts.s3,
+                tree_id: opts.tree_id,
+                from_state: opts.from_state,
+                extra_lower: opts.extra_lower,
+                mode: opts.mode,
+                skip_git_mtime_sync: opts.skip_git_mtime_sync,
+            },
         );
     }
 
@@ -325,14 +348,16 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
                 };
                 return cmd_node::cmd_debug_freeze(
                     ctx,
-                    opts.socket,
-                    opts.pod_id,
-                    dir,
-                    opts.workspace,
-                    None,
-                    None,
-                    opts.notes.or(opts.message).or(message_flag),
-                    opts.img.remote,
+                    cmd_node::DebugFreezeArgs {
+                        socket: opts.socket,
+                        pod_id: opts.pod_id,
+                        dir,
+                        workspace: opts.workspace,
+                        command: None,
+                        exit_code: None,
+                        notes: opts.notes.or(opts.message).or(message_flag),
+                        remote: opts.img.remote,
+                    },
                 );
             }
             "ext4" | "block-cow" => {
@@ -359,21 +384,7 @@ pub fn cmd_snap(ctx: &CliCtx, opts: SnapOptions) -> Result<()> {
                 let erofs = fmt == "erofs";
                 let p = Path::new(&artifact);
                 if erofs && (opts.img.push_oci.is_some() || (p.exists() && opts.workspace.is_none())) {
-                    return cmd_node::cmd_image_compose(
-                        ctx,
-                        vec![p.to_owned()],
-                        opts.img.oci.arch,
-                        opts.img.oci.os,
-                        opts.img.oci.entrypoint,
-                        opts.img.oci.cmd,
-                        opts.img.oci.env,
-                        opts.img.oci.workdir,
-                        opts.img.oci.user,
-                        opts.img.remote,
-                        opts.img.s3,
-                        opts.img.push_oci,
-                        opts.img.oci.oci_token,
-                    );
+                    return cmd_node::cmd_image_compose(ctx, vec![p.to_owned()], opts.img);
                 }
                 return cmd_collab::cmd_cache_save(
                     ctx,
@@ -648,7 +659,11 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
         let code = cmd_node::cmd_memo_run(ctx, memo_name.clone(), opts.memo_options, opts.remote.clone(), lease_mode, opts.command.clone())?;
         if code != 0 && opts.freeze_on_fail {
             let cmd_str = opts.command.join(" ");
-            let _ = cmd_node::cmd_debug_freeze(ctx, opts.socket, None, Some(workspace.clone()), Some(workspace), Some(cmd_str), Some(code), Some(format!("auto-frozen on memo '{memo_name}' failure")), opts.remote);
+            let _ = cmd_node::cmd_debug_freeze(ctx, cmd_node::DebugFreezeArgs {
+                socket: opts.socket, pod_id: None, dir: Some(workspace.clone()), workspace: Some(workspace),
+                command: Some(cmd_str), exit_code: Some(code),
+                notes: Some(format!("auto-frozen on memo '{memo_name}' failure")), remote: opts.remote,
+            });
         }
         return Ok(code);
     }
@@ -717,43 +732,44 @@ impl LandOptions {
     }
 }
 
+#[derive(clap::Args, Debug)]
+pub struct PushOptions {
+    pub remote: Option<String>,
+    #[arg(long = "layer", value_delimiter = ',')]
+    pub layers: Vec<String>,
+    #[arg(long)]
+    pub caches: bool,
+    #[arg(long)]
+    pub tags: bool,
+    #[arg(long)]
+    pub all: bool,
+    #[arg(long = "expect", alias = "expect-head")]
+    pub expect: Option<String>,
+    /// Git remotes only: push the current line's head to `refs/heads/<BRANCH>` (for a PR)
+    #[arg(long)]
+    pub branch: Option<String>,
+    /// With `--branch`: allow a non-fast-forward update (with lease)
+    #[arg(long, requires = "branch")]
+    pub force: bool,
+    #[arg(long)]
+    pub keep_cache_entries: Option<usize>,
+    #[arg(long = "from", hide_short_help = true, help_heading = "Advanced")]
+    pub from_dirs: Vec<PathBuf>,
+    #[command(flatten)]
+    pub oci: PushOciArgs,
+}
+
 /// `layr push` extended with explicit `oci://` image publishing (`layr push oci://... --from <dir>`).
-#[allow(clippy::too_many_arguments)]
-pub fn cmd_push_unified(
-    ctx: &CliCtx,
-    remote: Option<String>,
-    layers: Vec<String>,
-    caches: bool,
-    tags: bool,
-    all: bool,
-    expect: Option<String>,
-    branch: Option<String>,
-    force: bool,
-    keep_cache_entries: Option<usize>,
-    from_dirs: Vec<PathBuf>,
-    oci: PushOciArgs,
-) -> Result<()> {
-    if let Some(ref target) = remote {
-        if let Some(oci_ref) = target.strip_prefix("oci://") {
-            if from_dirs.is_empty() {
-                bail!("pass `--from <rootfs_dir_or_tar>` when pushing an OCI image: `layr push {target} --from ./rootfs`");
-            }
-            return cmd_node::cmd_image_compose(
-                ctx,
-                from_dirs,
-                oci.arch,
-                oci.os,
-                oci.entrypoint,
-                oci.cmd,
-                oci.env,
-                oci.workdir,
-                oci.user,
-                None,
-                None,
-                Some(oci_ref.to_string()),
-                oci.oci_token,
-            );
+pub fn cmd_push_unified(ctx: &CliCtx, opts: PushOptions) -> Result<()> {
+    let PushOptions { remote, layers, caches, tags, all, expect, branch, force, keep_cache_entries, from_dirs, oci } = opts;
+    if let Some(ref target) = remote
+        && let Some(oci_ref) = target.strip_prefix("oci://")
+    {
+        if from_dirs.is_empty() {
+            bail!("pass `--from <rootfs_dir_or_tar>` when pushing an OCI image: `layr push {target} --from ./rootfs`");
         }
+        let img = ImageSpecArgs { remote: None, s3: None, push_oci: Some(oci_ref.to_string()), oci };
+        return cmd_node::cmd_image_compose(ctx, from_dirs, img);
     }
     if let Some(branch) = branch {
         if tags || all || caches || expect.is_some() || !layers.is_empty() {
@@ -813,39 +829,15 @@ pub fn cmd_daemon_start(ctx: &CliCtx, opts: DaemonStartOptions) -> Result<()> {
         "node" => {
             let n = opts.node;
             if !opts.snapshotter {
-                return cmd_node::cmd_node_serve(
-                    ctx,
-                    n.socket,
-                    n.data_root,
-                    n.mount_root,
-                    n.peer,
-                    n.s3,
-                    n.mem_cache_mb,
-                    n.uid,
-                    n.gid,
-                    n.metrics_listen,
-                    n.block_backend,
-                );
+                return cmd_node::cmd_node_serve(ctx, n);
             }
-            let backend: BlockBackendMode = n.block_backend.parse()?;
-            let node_cfg = NodeDaemonConfig {
-                socket_path: n.socket.clone(),
-                data_root: n.data_root,
-                mount_root: n.mount_root,
-                layr_home: ctx.home.clone(),
-                peer_url: n.peer.clone(),
-                s3_prefix: n.s3,
-                mem_cache_mb: n.mem_cache_mb,
-                default_uid: n.uid,
-                default_gid: n.gid,
-                metrics_listen: n.metrics_listen,
-                block_backend: backend,
-            };
+            let (node_socket, default_peer) = (n.socket.clone(), n.peer.clone());
+            let node_cfg = n.into_daemon_config(ctx.home.clone())?;
             let snap_cfg = SnapshotterConfig {
                 socket_path: opts.snapshotter_socket,
                 root_dir: opts.snapshotter_root,
-                node_socket: n.socket,
-                default_peer: n.peer,
+                node_socket,
+                default_peer,
             };
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()

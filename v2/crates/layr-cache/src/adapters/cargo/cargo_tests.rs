@@ -300,3 +300,50 @@ fn verify_unbumpable_cargo_binary_dep_rerun_manifest_and_ninja_edges() {
     assert!(NinjaAdapter.verify_unbumpable(&nctx, &["ui/unrelated.js".into()], &[]).is_err());
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn verify_unbumpable_collapses_many_units_into_compact_summary() {
+    use super::{CacheAdapter, CargoAdapter, RelocateContext};
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+    let root = Cleanup(std::env::temp_dir().join(format!("layr-compact-warn-{}", rand::random::<u64>())));
+    let ws = root.0.join("ws");
+    let cache = root.0.join("cache");
+    fs::create_dir_all(ws.join("shared")).unwrap();
+    fs::write(ws.join("shared/active.txt"), "v1").unwrap();
+
+    for i in 0..12 {
+        let hash = format!("{i:016x}");
+        let fp = cache.join(format!("debug/.fingerprint/pkg{i}-{hash}"));
+        fs::create_dir_all(&fp).unwrap();
+        fs::create_dir_all(cache.join("debug/deps")).unwrap();
+        fs::write(
+            cache.join(format!("debug/deps/libpkg{i}-{hash}.d")),
+            format!("libpkg{i}.rlib: {}/shared/active.txt\n", ws.display()),
+        ).unwrap();
+    }
+    let ctx = RelocateContext {
+        old_root: None, new_root: ws.clone(), cache_dir: cache.clone(),
+        cache_rel_path: "target".into(), baseline_mtime: 100,
+    };
+    let warnings = CargoAdapter.verify_unbumpable(&ctx, &["shared/active.txt".into()], &[]).unwrap();
+    assert_eq!(warnings, vec!["invalidated 12 units (unbumpable input 'shared/active.txt')"]);
+
+    let mut inputs = Vec::new();
+    for i in 0..5 {
+        let hash = format!("aa{i:014x}");
+        let rel = format!("shared/in_{i}.txt");
+        fs::write(ws.join(&rel), "x").unwrap();
+        fs::create_dir_all(cache.join(format!("debug/.fingerprint/m{i}-{hash}"))).unwrap();
+        fs::write(
+            cache.join(format!("debug/deps/libm{i}-{hash}.d")),
+            format!("libm{i}.rlib: {}/{rel}\n", ws.display()),
+        ).unwrap();
+        inputs.push(rel);
+    }
+    let w2 = CargoAdapter.verify_unbumpable(&ctx, &inputs, &[]).unwrap();
+    assert_eq!(w2.len(), 1, "{w2:?}");
+    assert!(w2[0].starts_with("invalidated 5 units (unbumpable inputs: ") && w2[0].ends_with(", +2 more)"), "{w2:?}");
+}

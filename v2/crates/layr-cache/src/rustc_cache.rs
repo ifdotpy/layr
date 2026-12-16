@@ -37,7 +37,7 @@ use layr_objects::{ObjectId, ObjectPool};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{OnceLock, RwLock};
 
@@ -1211,25 +1211,8 @@ struct BundleFile {
 }
 
 fn normalize_rel_path(rel: &Path) -> Result<String> {
-    let mut parts = Vec::new();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(s) => {
-                let st = s
-                    .to_str()
-                    .ok_or_else(|| anyhow!("non-UTF-8 output path component"))?;
-                if st.is_empty() || st.contains('\0') {
-                    bail!("invalid output path component");
-                }
-                parts.push(st);
-            }
-            _ => bail!("disallowed path component in rustc bundle: {}", rel.display()),
-        }
-    }
-    if parts.is_empty() {
-        bail!("empty relative path in rustc bundle");
-    }
-    Ok(parts.join("/"))
+    layr_objects::fsutil::normalize_rel_path(rel, false)
+        .ok_or_else(|| anyhow!("disallowed path component in rustc bundle: {}", rel.display()))
 }
 
 fn validate_rel_path_str(rel_str: &str) -> Result<PathBuf> {

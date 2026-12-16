@@ -1,7 +1,10 @@
 //! Cargo build-cache relocation and sweep adapter.
 
+mod bin_dep;
 #[cfg(test)]
 mod cargo_tests;
+
+use bin_dep::{cargo_binary_dep_hits, relocate_cargo_binary_dep};
 
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -25,6 +28,31 @@ use crate::cache_common::{dep_matches_unbumpable, find_makefile_rule_colon, syml
 /// `target/` directory is materialized into a new line path, and sweeps stale units.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CargoAdapter;
+
+fn remove_cargo_unit(cache_dir: &Path, unit: &Path, invalidated: &mut HashSet<PathBuf>) -> Result<String> {
+    let name = unit.strip_prefix(cache_dir).unwrap_or(unit).display().to_string();
+    if invalidated.insert(unit.to_path_buf()) {
+        fs::remove_dir_all(unit).with_context(|| format!("invalidate Cargo unit {}", unit.display()))?;
+    }
+    Ok(name)
+}
+
+fn summarize_unbumpable_warnings(counts: &BTreeMap<String, usize>) -> Vec<String> {
+    if counts.is_empty() { return Vec::new(); }
+    if counts.len() <= 3 {
+        return counts.iter().map(|(input, &n)| {
+            let noun = if n == 1 { "unit" } else { "units" };
+            format!("invalidated {n} {noun} (unbumpable input '{input}')")
+        }).collect();
+    }
+    let total: usize = counts.values().sum();
+    let sample: Vec<String> = counts.keys().take(3).map(|k| format!("'{k}'")).collect();
+    vec![format!(
+        "invalidated {total} units (unbumpable inputs: {}, +{} more)",
+        sample.join(", "),
+        counts.len() - 3
+    )]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CargoFileKind {
@@ -153,6 +181,7 @@ impl CacheAdapter for CargoAdapter {
         let mut broken = broken.into_inner().unwrap_or_else(|e| e.into_inner());
         broken.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
         let mut invalidated = HashSet::new();
+        let mut corrupt_details = Vec::new();
         for (path, kind, problem) in broken {
             let file = path.strip_prefix(&ctx.cache_dir).unwrap_or(&path).display().to_string();
             let units = if kind == CargoFileKind::Timestamp {
@@ -164,13 +193,16 @@ impl CacheAdapter for CargoAdapter {
                 warnings.push(format!("left {file} unchanged: {problem}"));
             } else {
                 for unit in units {
-                    let name = unit.strip_prefix(&ctx.cache_dir).unwrap_or(&unit).display().to_string();
-                    if invalidated.insert(unit.clone()) {
-                        fs::remove_dir_all(&unit).with_context(|| format!("invalidate Cargo unit {}", unit.display()))?;
-                    }
-                    warnings.push(format!("invalidated cargo unit {name}: {problem} in {file}"));
+                    let name = remove_cargo_unit(&ctx.cache_dir, &unit, &mut invalidated)?;
+                    corrupt_details.push(format!("invalidated cargo unit {name}: {problem} in {file}"));
                 }
             }
+        }
+        if corrupt_details.len() <= 3 {
+            warnings.extend(corrupt_details);
+        } else {
+            let first = corrupt_details[0].split_once(": ").map(|(_, d)| d).unwrap_or(&corrupt_details[0]);
+            warnings.push(format!("invalidated {} units (corrupted Cargo dep-info, e.g. {first})", invalidated.len()));
         }
 
         let mut notes = Vec::new();
@@ -256,7 +288,7 @@ impl CacheAdapter for CargoAdapter {
             bail!(MtimeUnavailable(format!("cannot verify unbumpable input '{}' without Cargo dep-info", unbumpable[0])));
         }
         let mut invalidated = HashSet::new();
-        let mut warnings = Vec::new();
+        let mut counts_by_input: BTreeMap<String, usize> = BTreeMap::new();
         for (units, file, input, target_in_dep) in hits {
             let valid: Vec<PathBuf> = units.into_iter().filter(|u| u.starts_with(&ctx.cache_dir)).collect();
             if valid.is_empty() {
@@ -264,16 +296,15 @@ impl CacheAdapter for CargoAdapter {
                 bail!(MtimeUnavailable(format!("cannot mark changed input '{input}' newer than cached outputs (referenced in {file})")));
             }
             for unit in valid {
-                if !invalidated.insert(unit.clone()) { continue; }
+                if invalidated.contains(&unit) { continue; }
                 if !unit.is_dir() {
                     bail!(MtimeUnavailable(format!("cannot mark changed input '{input}' newer than cached outputs (referenced in {file})")));
                 }
-                let name = unit.strip_prefix(&ctx.cache_dir).unwrap_or(&unit).display().to_string();
-                fs::remove_dir_all(&unit).with_context(|| format!("invalidate Cargo unit {}", unit.display()))?;
-                warnings.push(format!("invalidated cargo unit {name}: unbumpable input '{input}'"));
+                let _ = remove_cargo_unit(&ctx.cache_dir, &unit, &mut invalidated)?;
+                *counts_by_input.entry(input.clone()).or_default() += 1;
             }
         }
-        Ok(warnings)
+        Ok(summarize_unbumpable_warnings(&counts_by_input))
     }
 
     fn sweep(&self, cache_dir: &Path) -> Result<SweepReport> {
@@ -423,6 +454,12 @@ fn cargo_unit_fingerprints(cache_dir: &Path, path: &Path) -> Vec<PathBuf> {
     Vec::new()
 }
 
+fn read_with_mtime(path: &Path) -> Result<(Vec<u8>, Option<SystemTime>)> {
+    let orig_mtime = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?.modified().ok();
+    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    Ok((bytes, orig_mtime))
+}
+
 fn write_relocated(path: &Path, bytes: &[u8], orig_mtime: Option<SystemTime>, baseline: i64) -> Result<bool> {
     fs::write(path, bytes).with_context(|| format!("write {}", path.display()))?;
     set_clean_mtime(path, orig_mtime, baseline)?;
@@ -430,16 +467,14 @@ fn write_relocated(path: &Path, bytes: &[u8], orig_mtime: Option<SystemTime>, ba
 }
 
 fn relocate_plain_path_file(path: &Path, old_prefix: Option<&str>, new_prefix: &str, baseline_mtime: i64) -> Result<bool> {
-    let orig_mtime = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?.modified().ok();
-    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let (bytes, orig_mtime) = read_with_mtime(path)?;
     let (Ok(text), Some(old)) = (std::str::from_utf8(&bytes), old_prefix) else { return Ok(false) };
     if !text.contains(old) { return Ok(false); }
     write_relocated(path, text.replace(old, new_prefix).as_bytes(), orig_mtime, baseline_mtime)
 }
 
 fn relocate_dep_info_file(path: &Path, old_prefix: Option<&str>, new_prefix: &str, baseline_mtime: i64) -> Result<Result<bool, String>> {
-    let orig_mtime = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?.modified().ok();
-    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let (bytes, orig_mtime) = read_with_mtime(path)?;
     if bytes.contains(&0) { return Ok(Err("corrupted Cargo dep-info (NUL byte)".into())); }
     let Ok(text) = std::str::from_utf8(&bytes) else { return Ok(Err("corrupted Cargo dep-info (invalid UTF-8)".into())); };
     if text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).is_some_and(|l| !l.contains(':')) {
@@ -453,9 +488,8 @@ fn relocate_dep_info_file(path: &Path, old_prefix: Option<&str>, new_prefix: &st
 }
 
 fn relocate_fingerprint_json(path: &Path, old_prefix: Option<&str>, new_prefix: &str, baseline_mtime: i64) -> Result<bool> {
-    let orig_mtime = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?.modified().ok();
-    let raw = fs::read_to_string(path).with_context(|| format!("read Cargo fingerprint {}", path.display()))?;
-    let mut val: Value = serde_json::from_str(&raw).with_context(|| format!("corrupted Cargo fingerprint JSON in {}", path.display()))?;
+    let (bytes, orig_mtime) = read_with_mtime(path)?;
+    let mut val: Value = serde_json::from_slice(&bytes).with_context(|| format!("corrupted Cargo fingerprint JSON in {}", path.display()))?;
     let Some(old) = old_prefix else { return Ok(false); };
     if !rewrite_json_strings(&mut val, old, new_prefix) { return Ok(false); }
     write_relocated(path, &serde_json::to_vec(&val)?, orig_mtime, baseline_mtime)
@@ -539,17 +573,8 @@ fn dep_info_hits<'a>(text: &str, root: &Path, new_prefix: &str, old_prefix: Opti
 fn target_already_in_dep(root: &Path, link_rel: &str, text: &str, new_prefix: &str, old_prefix: Option<&str>, ws_rel: Option<&str>) -> bool {
     let Ok(raw) = fs::read_link(root.join(link_rel)) else { return false; };
     let base = Path::new(link_rel).parent().unwrap_or(Path::new("")).join(raw);
-    let mut parts: Vec<String> = Vec::new();
-    for c in base.components() {
-        match c {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => if parts.pop().is_none() { return false; },
-            std::path::Component::Normal(s) => if let Some(s) = s.to_str() { parts.push(s.to_owned()); } else { return false; },
-            _ => return false,
-        }
-    }
-    if parts.is_empty() { return false; }
-    dep_info_hits(text, root, new_prefix, old_prefix, ws_rel, &[parts.join("/")]).is_some()
+    let Some(rel) = layr_objects::fsutil::normalize_rel_path(&base, true) else { return false; };
+    dep_info_hits(text, root, new_prefix, old_prefix, ws_rel, &[rel]).is_some()
 }
 
 fn unit_pkg_from_fingerprint(path: &Path) -> Option<String> {
@@ -662,86 +687,7 @@ fn fingerprint_json_hits(
     None
 }
 
-/// Cargo binary dep-info entry kind (`EncodedDepInfo::serialize` format 1).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BinDepKind { Package, Target, Absolute, Workspace }
-
-fn parse_cargo_binary_dep(data: &[u8]) -> Option<Vec<(BinDepKind, std::ops::Range<usize>)>> {
-    let mut at = 0usize;
-    let take = |at: &mut usize, n: usize| -> Option<std::ops::Range<usize>> {
-        let end = at.checked_add(n).filter(|&e| e <= data.len())?;
-        let r = *at..end; *at = end; Some(r)
-    };
-    let u8_ = |at: &mut usize| take(at, 1).map(|r| data[r.start]);
-    let u32_ = |at: &mut usize| take(at, 4).and_then(|r| Some(u32::from_le_bytes(data[r].try_into().ok()?) as usize));
-    let flag = |at: &mut usize| match u8_(at)? { 0 => Some(false), 1 => Some(true), _ => None };
-    let bytes = |at: &mut usize| { let n = u32_(at)?; take(at, n) };
-    if (u32_(&mut at)?, u8_(&mut at)?, u8_(&mut at)?) != (1, 0xff, 1) { return None; }
-    let mut out = Vec::new();
-    for _ in 0..u32_(&mut at)? {
-        let kind = u8_(&mut at)?;
-        let path = bytes(&mut at)?;
-        if flag(&mut at)? { take(&mut at, 8)?; let c = bytes(&mut at)?; std::str::from_utf8(&data[c]).ok()?; }
-        let abs = data[path.clone()].starts_with(b"/");
-        let k = match (kind, abs) {
-            (0, false) => BinDepKind::Package,
-            (1, false) => BinDepKind::Target,
-            (1, true) => BinDepKind::Absolute,
-            (2, false) => BinDepKind::Workspace,
-            _ => return None,
-        };
-        out.push((k, path));
-    }
-    for _ in 0..u32_(&mut at)? {
-        let k = bytes(&mut at)?; std::str::from_utf8(&data[k]).ok()?;
-        if flag(&mut at)? { let v = bytes(&mut at)?; std::str::from_utf8(&data[v]).ok()?; }
-    }
-    (at == data.len()).then_some(out)
-}
-
-fn relocate_cargo_binary_dep(path: &Path, old: &str, new: &str, baseline: i64) -> Result<Result<bool, String>> {
-    let orig_mtime = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?.modified().ok();
-    let data = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    if !data.windows(old.len()).any(|w| w == old.as_bytes()) { return Ok(Ok(false)); }
-    let Some(entries) = parse_cargo_binary_dep(&data) else {
-        return Ok(Err("unsupported Cargo binary dep-info format".into()));
-    };
-    let mut out = Vec::with_capacity(data.len());
-    let (mut cursor, mut changed) = (0usize, false);
-    for (kind, range) in entries {
-        if kind == BinDepKind::Absolute
-            && let Ok(s) = std::str::from_utf8(&data[range.clone()])
-            && let Some(rest) = s.strip_prefix(old)
-            && (rest.is_empty() || rest.starts_with('/'))
-        {
-            let replaced = format!("{new}{rest}");
-            out.extend_from_slice(&data[cursor..range.start - 4]);
-            out.extend_from_slice(&(replaced.len() as u32).to_le_bytes());
-            out.extend_from_slice(replaced.as_bytes());
-            cursor = range.end;
-            changed = true;
-        }
-    }
-    if !changed { return Ok(Ok(false)); }
-    out.extend_from_slice(&data[cursor..]);
-    Ok(Ok(write_relocated(path, &out, orig_mtime, baseline)?))
-}
-
-fn cargo_binary_dep_hits<'a>(
-    data: &[u8], root: &Path, new_prefix: &str, old_prefix: Option<&str>, ws_rel: Option<&str>, bases: &[String], unbumpable: &'a [String],
-) -> Result<Option<&'a str>> {
-    let entries = parse_cargo_binary_dep(data).ok_or_else(|| anyhow::anyhow!("unsupported Cargo binary dep-info"))?;
-    for (kind, range) in entries {
-        if kind == BinDepKind::Target { continue; }
-        let p = std::str::from_utf8(&data[range])?;
-        if kind == BinDepKind::Package && !bases.is_empty() {
-            for b in bases { if let Some(u) = dep_matches_unbumpable(p, root, new_prefix, old_prefix, Some(b), unbumpable, false) { return Ok(Some(u)); } }
-        } else if let Some(u) = dep_matches_unbumpable(p, root, new_prefix, old_prefix, ws_rel, unbumpable, kind == BinDepKind::Package) {
-            return Ok(Some(u));
-        }
-    }
-    Ok(None)
-}
+// Cargo binary dep-info helpers live in `bin_dep.rs`.
 
 fn sweep_cargo_profile_dir(profile_dir: &Path, origin_baseline: Option<SystemTime>, report: &mut SweepReport) -> Result<()> {
     let fp_root = profile_dir.join(".fingerprint");

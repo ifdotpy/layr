@@ -138,13 +138,12 @@ pub fn execute_bisect_range(
 }
 
 pub fn print_bisect(ctx: &CliCtx, res: &layr_run::BisectResult) -> Result<()> {
-    if ctx.json {
-        ctx.emit_json(res)?;
-    } else {
+    ctx.emit_or(res, || {
         println!("First bad commit: {} (found in {} steps)", res.first_bad_oid, res.steps);
-        for (oid, code) in &res.tested { println!("  {} -> exit {code}", short_oid(oid)); }
-    }
-    Ok(())
+        for (oid, code) in &res.tested {
+            println!("  {} -> exit {code}", short_oid(oid));
+        }
+    })
 }
 
 pub fn cmd_bisect(ctx: &CliCtx, good: String, bad: String, on_peer: Option<String>, command: Vec<String>) -> Result<()> {
@@ -173,18 +172,17 @@ pub fn cmd_change_show(ctx: &CliCtx, id: String) -> Result<()> {
     let repo = ctx.open_repo()?;
     let ch = get_change(&repo, &id)?.ok_or_else(|| anyhow!("change '{id}' not found"))?;
     let atts = list_attachments(&repo, Some("change"), Some(&ch.id), None)?;
-    if ctx.json {
-        println!("{}", serde_json::json!({ "change": ch, "attachments": atts }));
-        return Ok(());
-    }
-    println!("Change:  {}\nStatus:  {}\nHead:    {}\nTarget:  {}\nAuthor:  {}\nTitle:   {}",
-        ch.id, ch.status.as_str(), ch.head_oid, ch.target_ref, ch.author_peer, ch.title);
-    if !ch.description.is_empty() { println!("\n{}", ch.description); }
-    if !atts.is_empty() {
-        println!("\nAttachments ({}):", atts.len());
-        for a in atts { println!("  [{}] {} by {} -> {}", a.kind.as_str(), a.id, a.author_peer, a.payload); }
-    }
-    Ok(())
+    ctx.emit_or(&serde_json::json!({ "change": ch, "attachments": atts }), || {
+        println!(
+            "Change:  {}\nStatus:  {}\nHead:    {}\nTarget:  {}\nAuthor:  {}\nTitle:   {}",
+            ch.id, ch.status.as_str(), ch.head_oid, ch.target_ref, ch.author_peer, ch.title,
+        );
+        if !ch.description.is_empty() { println!("\n{}", ch.description); }
+        if !atts.is_empty() {
+            println!("\nAttachments ({}):", atts.len());
+            for a in &atts { println!("  [{}] {} by {} -> {}", a.kind.as_str(), a.id, a.author_peer, a.payload); }
+        }
+    })
 }
 
 pub fn cmd_change_close(ctx: &CliCtx, id: String) -> Result<()> {
@@ -286,14 +284,9 @@ pub fn cmd_protect(ctx: &CliCtx, ref_name: Option<String>, checks: Vec<String>, 
                 "SELECT ref_name, checks_json, require_approval FROM protections ORDER BY ref_name",
             )?;
             let mapped = stmt.query_map([], |r| {
-                let ra: i64 = r.get(2)?;
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, ra != 0))
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? != 0))
             })?;
-            let mut out = Vec::new();
-            for row in mapped {
-                out.push(row?);
-            }
-            Ok(out)
+            Ok(mapped.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
         if ctx.json {
             let items: Vec<serde_json::Value> = rows
@@ -492,15 +485,24 @@ fn print_save_eviction(ev: &layr_cache::SaveEviction) {
     }
 }
 
-pub fn cmd_cache_fetch_warm(
-    ctx: &CliCtx,
-    name: Option<String>,
-    remote: String,
-    workspace: PathBuf,
-    cache_path: Option<String>,
-    adapter: Option<String>,
-    fallback_latest: bool,
-) -> Result<()> {
+#[derive(clap::Args, Debug, Clone)]
+pub struct FetchWarmArgs {
+    pub name: Option<String>,
+    #[arg(long)]
+    pub remote: String,
+    #[arg(long, default_value = ".")]
+    pub workspace: PathBuf,
+    #[arg(long)]
+    pub cache_path: Option<String>,
+    #[arg(long)]
+    pub adapter: Option<String>,
+    #[arg(long)]
+    pub no_fallback_latest: bool,
+}
+
+pub fn cmd_cache_fetch_warm(ctx: &CliCtx, args: FetchWarmArgs) -> Result<()> {
+    let FetchWarmArgs { name, remote, workspace, cache_path, adapter, no_fallback_latest } = args;
+    let fallback_latest = !no_fallback_latest;
     let project = ctx
         .project
         .clone()
@@ -551,9 +553,7 @@ pub fn cmd_cache_fetch_warm(
         fallback_latest,
     )?;
 
-    if ctx.json {
-        ctx.emit_json(&rep)?;
-    } else {
+    ctx.emit_or(&rep, || {
         println!(
             "Cache '{cname}': warm_hit={} exact={} cold_fallback={} native={} blobs={} bytes={} fetch_ms={} reloc_ms={} total_ms={}",
             rep.warm_hit,
@@ -569,8 +569,7 @@ pub fn cmd_cache_fetch_warm(
         if let Some(ref diag) = rep.diagnostic {
             eprintln!("warning: {diag}");
         }
-    }
-    Ok(())
+    })
 }
 
 pub(crate) type CacheOutcomes = BTreeMap<String, String>;

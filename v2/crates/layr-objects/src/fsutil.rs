@@ -57,3 +57,29 @@ pub fn path_has_trusted_ctime(path: &Path) -> bool {
 pub fn path_has_trusted_ctime(_path: &Path) -> bool {
     false
 }
+
+/// Normalize a strictly workspace-relative path into forward-slash form.
+/// When `allow_parent_pop` is true, `.` is skipped and `..` pops a normal component
+/// (returning `None` if it escapes above root). When false, only normal UTF-8 components
+/// are permitted. Always rejects root/prefix components, NUL bytes, and empty results.
+pub fn normalize_rel_path(path: &Path, allow_parent_pop: bool) -> Option<String> {
+    use std::path::Component;
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(s) => {
+                let st = s.to_str()?;
+                if st.is_empty() || st.contains('\0') {
+                    return None;
+                }
+                parts.push(st);
+            }
+            Component::CurDir if allow_parent_pop => {}
+            Component::ParentDir if allow_parent_pop => {
+                parts.pop()?;
+            }
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
