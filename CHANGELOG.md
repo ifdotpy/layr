@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.14.3](https://github.com/ifdotpy/layr/compare/v2.14.2...v2.14.3) (2026-12-16)
+
+
+### Performance
+
+* **v2:** whitelist Chromium layr-cc codegen/ISA flags and deduplicate CLI/cache/net ([649277b](https://github.com/ifdotpy/layr/commit/649277b10103a4af87a8686c07e095e37d0082bb))
+
 ## [2.14.2](https://github.com/ifdotpy/layr/compare/v2.14.1...v2.14.2) (2026-12-16)
 
 
