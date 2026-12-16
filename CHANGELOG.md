@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.14.2](https://github.com/ifdotpy/layr/compare/v2.14.1...v2.14.2) (2026-12-16)
+
+
+### Bug Fixes
+
+* **v2:** preserve warm caches across symlinks, fold stale overlaps, and harden snap amend ([853453d](https://github.com/ifdotpy/layr/commit/853453dcdb72553c36c7eb706cccbe0e644ae7eb))
+
 ## [2.14.1](https://github.com/ifdotpy/layr/compare/v2.14.0...v2.14.1) (2026-12-16)
 
 
