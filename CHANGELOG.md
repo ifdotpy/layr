@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.14.1](https://github.com/ifdotpy/layr/compare/v2.14.0...v2.14.1) (2026-12-16)
+
+
+### Performance
+
+* **v2:** fix ahead count, optimize pickaxe/fork/work-run, add full runtime cost matrix, and shrink net LOC ([a567d18](https://github.com/ifdotpy/layr/commit/a567d1834d2aebc792cd3ab61ef140c434ce8484))
+
 ## [2.14.0](https://github.com/ifdotpy/layr/compare/v2.13.4...v2.14.0) (2026-12-15)
 
 
