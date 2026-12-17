@@ -456,14 +456,6 @@ impl AssetHydrationBudget {
         }
     }
 
-    pub fn is_hydrated(&self, rel_path: &str) -> bool {
-        self.inner.lock().unwrap().lru.contains_key(rel_path)
-    }
-
-    pub fn is_pinned(&self, rel_path: &str) -> bool {
-        self.inner.lock().unwrap().lru.get(rel_path).is_some_and(|e| e.pinned)
-    }
-
     /// Stop tracking `rel_path` without deleting its disk file.
     pub fn remove(&self, rel_path: &str) -> bool {
         let mut g = self.inner.lock().unwrap();

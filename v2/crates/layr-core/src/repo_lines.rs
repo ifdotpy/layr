@@ -372,35 +372,46 @@ impl Repo {
     }
 
     pub(crate) fn check_no_staged_git_index_edits(
-        &self, line: &LineRecord, head_oid: Option<&str>, include_stash: bool, require_synced: bool,
+        &self, line: &LineRecord, head_oid: Option<&str>, include_stash: bool, require_synced: bool, allow_target: Option<&str>,
     ) -> Result<()> {
         for dg in self.line_git_dirs(line) {
             if !dg.is_dir() { continue; }
             self.sync_git_alternates_if_stale(&dg);
-            if include_stash
-                && crate::git::clean_git_cmd().current_dir(&dg).arg("--git-dir").arg(&dg).args(["rev-parse", "--verify", "-q", "refs/stash"]).output().is_ok_and(|o| o.status.success())
-            {
+            if include_stash && crate::git::clean_git_in(&dg).args(["rev-parse", "--verify", "-q", "refs/stash"]).output().is_ok_and(|o| o.status.success()) {
                 bail!("line '{}' has native Git stashes; pop or drop them or pass --force", line.name);
             }
-            if !dg.join("index").symlink_metadata().is_ok() { continue; }
-            if require_synced {
-                let marker = dg.join("layr-index-synced");
-                let head_resolved = crate::git::resolve_git_ref_oid(&dg, "HEAD");
-                let ok = match head_oid {
-                    Some(head) => fs::read_to_string(&marker).ok().is_some_and(|s| s.trim() == head)
-                        || (!marker.exists() && head_resolved.as_deref() == Some(head)),
-                    None => !marker.exists() && head_resolved.is_none(),
-                };
-                if !ok { continue; }
+            if !dg.join("HEAD").try_exists()? {
+                if crate::git::read_synced_index_head_checked(&dg)?.is_some()
+                    || dg.join("index").symlink_metadata().is_ok()
+                {
+                    bail!("line '{}' is missing .git/HEAD while Git state exists; fix .git or pass --force", line.name);
+                }
+                continue;
             }
-            if let Some(head) = head_oid {
-                match crate::git::clean_git_cmd().current_dir(&dg).arg("--no-replace-objects").arg("--git-dir").arg(&dg).args(["diff-index", "--cached", "--quiet", head]).status() {
+            if !dg.join("index").symlink_metadata().is_ok() { continue; }
+            let compare_oid = if require_synced {
+                let synced = crate::git::read_synced_index_head_checked(&dg)?;
+                let git_head = crate::git::resolve_git_head_checked(&dg)?;
+                if allow_target.is_some() && git_head.as_deref() == allow_target { allow_target.map(str::to_string) }
+                else if synced.as_deref() == head_oid || git_head.as_deref() == head_oid { head_oid.map(str::to_string) }
+                else if synced.is_some() && synced == git_head { synced }
+                else { continue; }
+            } else {
+                head_oid.map(str::to_string)
+            };
+            if let Some(target) = allow_target
+                && crate::git::clean_git_in(&dg).args(["diff-index", "--cached", "--quiet", target]).status().is_ok_and(|s| s.code() == Some(0))
+            {
+                continue;
+            }
+            if let Some(head) = compare_oid.as_deref() {
+                match crate::git::clean_git_in(&dg).args(["diff-index", "--cached", "--quiet", head]).status() {
                     Ok(s) if s.code() == Some(0) => {}
                     Ok(s) if s.code() == Some(1) => bail!("line '{}' has staged native Git changes in .git/index; commit, unstage, or pass --force", line.name),
                     _ => bail!("cannot verify staged native Git index for line '{}'; fix .git/index or pass --force", line.name),
                 }
             } else {
-                match crate::git::clean_git_cmd().current_dir(&dg).arg("--git-dir").arg(&dg).args(["ls-files", "--cached"]).output() {
+                match crate::git::clean_git_in(&dg).args(["ls-files", "--cached"]).output() {
                     Ok(o) if o.status.success() && o.stdout.is_empty() => {}
                     Ok(o) if o.status.success() => bail!("line '{}' has staged native Git changes in .git/index; commit, unstage, or pass --force", line.name),
                     _ => bail!("cannot verify staged native Git index for line '{}'; fix .git/index or pass --force", line.name),
@@ -413,10 +424,9 @@ impl Repo {
     pub(crate) fn read_synced_staged_gitlinks(&self, root: &Path, head_oid: Option<&str>) -> Result<Option<BTreeMap<String, GitOid>>> {
         let dg = root.join(".git");
         if !dg.is_dir() || !dg.join("index").is_file() { return Ok(None); }
-        let synced = match fs::read_to_string(dg.join("layr-index-synced")) {
-            Ok(marker) => Some(marker.trim()) == head_oid,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::git::resolve_git_ref_oid(&dg, "HEAD").as_deref() == head_oid,
-            Err(e) => return Err(e.into()),
+        let synced = match crate::git::read_synced_index_head_checked(&dg)? {
+            Some(m) => Some(m.as_str()) == head_oid,
+            None => crate::git::resolve_git_head_checked(&dg)?.as_deref() == head_oid,
         };
         if !synced { return Ok(None); }
         // Index entries are authoritative even without .gitmodules. A nested
@@ -464,7 +474,93 @@ impl Repo {
         }
     }
 
-    /// Verify native Git state (staged index, stash, native-only refs, detached HEAD, and
+    /// If `rev` targets a line (including parent-suffix expressions like `@~1`, `feat ^`, or
+    /// `refs/heads/<line>`), verify its native Git `HEAD` has not drifted from Layr's `main` head.
+    pub fn check_rev_git_head_synced(&self, line_context: Option<&str>, rev: &str) -> Result<()> {
+        let mut base = rev.trim();
+        while let Some((b, _)) = crate::history::split_parent_suffix(base) {
+            base = b.trim();
+        }
+        let target = if matches!(base, "@" | "HEAD" | "head") {
+            line_context.unwrap_or(crate::layer::MAIN_LAYER)
+        } else {
+            base.strip_prefix("refs/heads/").unwrap_or(base)
+        };
+        if let Some(lr) = self.get_line(target)? {
+            self.check_line_git_head_synced(&lr)?;
+        }
+        Ok(())
+    }
+
+    /// Verify native Git `HEAD` in `line` has not drifted from Layr's recorded `main` head
+    /// (for example via native `git commit`, `git merge`, `git reset`, or `git checkout`).
+    pub fn check_line_git_head_synced(&self, line: &LineRecord) -> Result<()> {
+        let layr_head = line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str);
+        for dg in self.line_git_dirs(line) {
+            match fs::metadata(&dg) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("cannot inspect {}", dg.display())),
+            }
+            let synced_head = crate::git::read_synced_index_head_checked(&dg)?;
+            if !dg.join("HEAD").try_exists()? {
+                if synced_head.is_some() || dg.join("index").symlink_metadata().is_ok() {
+                    bail!("line '{}' ({}) is missing .git/HEAD while Git state exists; restore .git/HEAD or inspect .git",
+                        line.name, line.path);
+                }
+                continue;
+            }
+            let branch_ref = format!("refs/heads/{}", line.name);
+            let raw_head = fs::read_to_string(dg.join("HEAD")).with_context(|| format!("read {}", dg.join("HEAD").display()))?;
+            let trimmed = raw_head.trim();
+            let expect_detached = layr_head.is_some() && crate::git::is_expected_detached_branch(&dg, &branch_ref);
+            let valid_head = if expect_detached { GitOid::from_hex(trimmed).is_ok() } else { trimmed == format!("ref: {branch_ref}") };
+            if !valid_head {
+                bail!(
+                    "line '{}' ({}) has native Git HEAD '{trimmed}' instead of {}; inspect `git status` or run `layr snap -m ...`",
+                    line.name, line.path, if expect_detached { "detached HEAD" } else { &branch_ref },
+                );
+            }
+            let git_head = crate::git::resolve_git_head_checked(&dg)?;
+            if git_head.as_deref() == layr_head {
+                if let Some(ref sh) = synced_head && Some(sh.as_str()) != layr_head {
+                    bail!(
+                        "line '{}' ({}) has inconsistent {} ({}) for HEAD {}; inspect `git status` and run `layr snap -m ...` or realign the index",
+                        line.name, line.path, crate::git::INDEX_SYNCED_MARKER, short_oid(sh),
+                        layr_head.map(short_oid).unwrap_or_else(|| "<unborn>".into()),
+                    );
+                }
+                continue;
+            }
+            let Some(git_oid) = git_head else {
+                if let Some(lh) = layr_head {
+                    bail!(
+                        "line '{}' ({}) has unborn native Git HEAD while Layr head is {}; inside that line run `layr snap -m ...` to snapshot the working tree into Layr, or inspect `git status` and run `git reset --soft {}` to realign HEAD without discarding files",
+                        line.name, line.path, short_oid(lh), short_oid(lh),
+                    );
+                }
+                continue;
+            };
+            let native_unknown = self.get_commit(&git_oid)?.is_none();
+            // A known Layr commit matching `.git/layr-index-synced` is an unrefreshed offline
+            // mirror (Layr moved ahead without touching `.git`), not native Git drift.
+            if !native_unknown && synced_head.as_deref() == Some(git_oid.as_str()) { continue; }
+            if let Some(lh) = layr_head {
+                bail!(
+                    "line '{}' ({}) has native Git HEAD {} differing from Layr head {}; inside that line run `layr snap -m ...` to snapshot the working tree into Layr, or inspect `git status` and run `git reset --soft {}` to realign HEAD without discarding files",
+                    line.name, line.path, short_oid(&git_oid), short_oid(lh), short_oid(lh),
+                );
+            }
+            bail!(
+                "line '{}' ({}) has native Git HEAD {} with no Layr commits; inside that line run `layr snap -m ...` to snapshot the working tree into Layr",
+                line.name, line.path, short_oid(&git_oid),
+            );
+        }
+        Ok(())
+    }
+
+    /// Verify native Git state (staged index, stash, native-only refs, drifted HEAD, and
     /// managed `.git` link integrity) for `line` without rescanning working-tree files.
     pub fn check_line_git_clean_unlocked(&self, line: &LineRecord) -> Result<()> {
         let name = &line.name;
@@ -477,7 +573,7 @@ impl Repo {
                 bail!("line '{name}' has a modified .git link; restore it or pass --force");
             }
         }
-        self.check_no_staged_git_index_edits(line, line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), true, false)?;
+        self.check_no_staged_git_index_edits(line, line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), true, false, None)?;
         for dg in self.line_git_dirs(line) {
             if !dg.is_dir() { continue; }
             let out = crate::git::clean_git_cmd().current_dir(&dg).arg("--git-dir").arg(&dg)
@@ -495,11 +591,8 @@ impl Repo {
                     }
                 }
             }
-            if let Some(h_oid) = crate::git::resolve_git_ref_oid(&dg, "HEAD") && self.get_commit(&h_oid)?.is_none() {
-                bail!("line '{name}' has native-only detached HEAD ({}); import it or pass --force", short_oid(&h_oid));
-            }
         }
-        Ok(())
+        self.check_line_git_head_synced(line).map_err(|e| anyhow!("{e}; or pass --force"))
     }
 
     pub fn check_line_clean_for_delete_unlocked(&self, name: &str) -> Result<()> {
@@ -533,13 +626,9 @@ impl Repo {
         self.check_line_git_clean_unlocked(&line)
     }
 
+    /// Delete line `name`, retiring owned directories via O(1) rename into `<project_dir>/.layr-trash/`
+    /// (falling back to synchronous removal only if atomic trash move is unavailable).
     pub fn line_delete(&self, name: &str, force: bool) -> Result<()> {
-        self.line_delete_with(name, force, false)
-    }
-
-    /// Delete line `name`; when `defer_trash` is true, retire owned directories via O(1) rename
-    /// into `<project_dir>/.layr-trash/` for asynchronous background sweeping by a live `layr host`.
-    pub fn line_delete_with(&self, name: &str, force: bool, defer_trash: bool) -> Result<()> {
         if name == crate::layer::MAIN_LAYER { bail!("cannot delete primary line 'main'"); }
         let line = self.get_line(name)?.ok_or_else(|| anyhow!("line '{name}' not found"))?;
         if !force && !Path::new(&line.path).is_absolute() { bail!("line '{name}' has an ambiguous relative path '{}'; pass --force to remove metadata", line.path); }
@@ -578,7 +667,7 @@ impl Repo {
             Ok(())
         })?;
         let retire = |target: &Path, kind: &str| {
-            let gone = (defer_trash && crate::repo_gc::move_to_trash(&self.project_dir, target, kind))
+            let gone = crate::repo_gc::move_to_trash(&self.project_dir, target, kind)
                 || crate::repo_gc::remove_dir_safe_preserving_dbs(target);
             if !gone {
                 eprintln!("warning: closed line '{name}', but left {kind} '{}' in place", target.display());

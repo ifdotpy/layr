@@ -26,7 +26,7 @@ pub use git::{
     collect_commit_history, collect_snapshot_objects, git_fetch_public, git_ls_remote_oid,
     git_push_public, git_push_public_replace, git_push_public_with_lease,
     git_push_public_with_lease_outcome, import_git_dir_objects, import_git_objects_batch,
-    sync_line_dot_git, sync_line_dot_git_with_alternates, GitPushOutcome,
+    sync_line_dot_git_with_alternates, GitPushOutcome,
 };
 pub use history::{normalize_repo_path, RawFileAtRev};
 pub use layer::{unlock_peer_layers, LayerRouter, MAIN_LAYER};

@@ -21,7 +21,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::net::UnixListener;
 
@@ -594,19 +594,4 @@ fn encode_usage_resp(size: i64, inodes: i64) -> Vec<u8> {
     write_pb_varint(&mut out, 1, size.max(0) as u64);
     write_pb_varint(&mut out, 2, inodes.max(0) as u64);
     out
-}
-
-/// Helper for unit testing: check that an overlay mount list encodes/decodes cleanly.
-pub fn snapshotter_config_snippet(socket: &Path) -> String {
-    format!(
-        r#"
-[proxy_plugins.layr]
-  type = "snapshot"
-  address = "{}"
-
-[plugins.'io.containerd.cri.v1.images']
-  snapshotter = "layr"
-"#,
-        socket.display()
-    )
 }

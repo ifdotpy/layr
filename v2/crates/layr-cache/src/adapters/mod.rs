@@ -110,10 +110,6 @@ impl PlatformKey {
     pub fn known(&self) -> bool {
         !self.toolchain.ends_with(UNKNOWN_TOOLCHAIN_SUFFIX)
     }
-
-    pub fn probe_toolchain(adapter: &str) -> String {
-        Self::for_adapter(adapter).toolchain
-    }
 }
 
 /// Compatibility default for Git workspaces without a cache declaration.

@@ -74,7 +74,7 @@ pub struct TreeCache {
     /// Process-wide bounded LRU cache of decompressed/decrypted lower-layer blobs.
     chunk_cache: Arc<ChunkCache>,
     /// Optional read-through fetcher for proactive directory-level prefetching.
-    prefetcher: RwLock<Option<Arc<dyn ReadThroughFetcher>>>,
+    prefetcher: Option<Arc<dyn ReadThroughFetcher>>,
     tree_hits: AtomicU64,
     tree_misses: AtomicU64,
 }
@@ -99,15 +99,10 @@ impl TreeCache {
             trees: RwLock::new(HashMap::new()),
             git_blob_sizes: RwLock::new(HashMap::new()),
             chunk_cache: Arc::new(ChunkCache::new(DEFAULT_CHUNK_CACHE_BYTES)),
-            prefetcher: RwLock::new(None),
+            prefetcher: None,
             tree_hits: AtomicU64::new(0),
             tree_misses: AtomicU64::new(0),
         }
-    }
-
-    pub fn with_chunk_cache(mut self, chunk_cache: Arc<ChunkCache>) -> Self {
-        self.chunk_cache = chunk_cache;
-        self
     }
 
     pub fn with_chunk_cache_bytes(mut self, max_bytes: usize) -> Self {
@@ -119,13 +114,9 @@ impl TreeCache {
         &self.chunk_cache
     }
 
-    pub fn with_prefetcher(self, fetcher: Arc<dyn ReadThroughFetcher>) -> Self {
-        *self.prefetcher.write().unwrap() = Some(fetcher);
+    pub fn with_prefetcher(mut self, fetcher: Arc<dyn ReadThroughFetcher>) -> Self {
+        self.prefetcher = Some(fetcher);
         self
-    }
-
-    pub fn set_prefetcher(&self, fetcher: Option<Arc<dyn ReadThroughFetcher>>) {
-        *self.prefetcher.write().unwrap() = fetcher;
     }
 
     /// Fetch (or decode/decrypt on miss) an immutable `Arc<Tree>` shared across all lines.
@@ -276,11 +267,6 @@ impl TreeCache {
             .get_or_load(ChunkCacheKey::Blob(*id), || Ok(pool.get_blob(id)?))
     }
 
-    /// Read a plain Layr blob from `ObjectPool` (with transparent read-through on miss).
-    pub fn read_plain_blob(&self, pool: &ObjectPool, id: &ObjectId) -> VfsResult<Vec<u8>> {
-        Ok(self.read_plain_blob_cached(pool, id)?.as_ref().clone())
-    }
-
     /// Read and AEAD-decrypt a private layer blob via [`ChunkCache`] (keyed by full `LayerKey` hash).
     pub fn read_private_blob_cached(
         &self,
@@ -295,27 +281,10 @@ impl TreeCache {
         })
     }
 
-    /// Read and AEAD-decrypt a private layer blob from `ObjectPool`.
-    pub fn read_private_blob(
-        &self,
-        pool: &ObjectPool,
-        key: &LayerKey,
-        layer_name: &str,
-        id: &ObjectId,
-    ) -> VfsResult<Vec<u8>> {
-        Ok(self
-            .read_private_blob_cached(pool, key, layer_name, id)?
-            .as_ref()
-            .clone())
-    }
-
     /// Directory-level read-through prefetch: hints missing immediate blobs/git objects
     /// in a directory to the configured `ReadThroughFetcher` (ADR-0005).
     pub fn prefetch_directory(&self, pool: &ObjectPool, tree: &Tree) {
-        let fetcher = match self.prefetcher.read().unwrap().clone() {
-            Some(f) => f,
-            None => return,
-        };
+        let Some(fetcher) = self.prefetcher.as_ref() else { return; };
 
         let mut missing_git = Vec::new();
         let mut missing_blobs = Vec::new();

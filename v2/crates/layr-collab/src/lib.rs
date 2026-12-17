@@ -660,18 +660,6 @@ pub struct QueueDrainOutcome {
     pub union_merged: Vec<layr_core::UnionMerge>,
 }
 
-/// Atomically advance `target_ref` together with freshly built warm `Cache` entries
-/// and mark the `Change` as `merged` in ONE SQLite WAL transaction (ADR-0006 Atomic Merge-with-Warm-Cache!).
-pub fn atomic_merge_with_warm_cache(
-    repo: &Repo,
-    change: &ChangeRecord,
-    merged_commit: &CommitRecord,
-    warm_caches: &[WarmCacheAttach],
-) -> Result<()> {
-    let expected = change.expected_target_oid.as_deref().map(Some);
-    atomic_merge_with_warm_cache_cas(repo, change, merged_commit, expected, warm_caches)
-}
-
 /// Atomically advance `target_ref` together with warm `Cache` entries, enforcing a compare-and-swap
 /// on `target_ref`'s prior OID inside the SQLite `IMMEDIATE` transaction:
 /// - `expected_old = None`: legacy unconstrained advance (when no base expectation was supplied)
@@ -724,12 +712,16 @@ pub fn atomic_merge_with_warm_cache_cas(
     // marking the change merged: unrelated dirty files are preserved, while colliding dirty edits
     // or untracked files refuse cleanly without mutating state.
     layr_core::git::validate_git_ref_name(&change.target_ref)?;
-    let all_lines = repo.list_lines()?;
+    let mut all_lines = repo.list_lines()?;
+    all_lines.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut _ws_locks = Vec::new();
     let mut attached_updates = Vec::new();
     for line in &all_lines {
         if line.attached_ref.as_deref() == Some(change.target_ref.as_str()) {
-            repo.repair_pending_workspace(&line.name)?;
+            _ws_locks.push(repo.lock_line_workspace(&line.name)?);
+            repo.repair_pending_workspace_unlocked(&line.name)?;
             let live = repo.get_line(&line.name)?.unwrap_or_else(|| line.clone());
+            repo.check_line_git_head_synced(&live)?;
             repo.verify_main_commit_routing_safe(&live, live.layer_heads.get(layr_core::MAIN_LAYER).map(String::as_str), &merged_commit.oid)?;
             let old_heads = live.layer_heads.clone();
             let mut new_line = live;
@@ -841,14 +833,15 @@ pub fn atomic_merge_with_warm_cache_cas(
         Ok(synced_updates)
     })?;
 
-    if change.target_ref == "refs/heads/main" { repo.sync_main_mirrors(); }
-    // Sync attached working trees and refresh native `.git` (fail-closed) after CAS commit,
-    // clearing each line's pending flag via CAS only after both succeed.
+    // Sync attached working trees and refresh native `.git` (fail-closed) under the ordered
+    // workspace locks after CAS commit, clearing each line's pending flag only after both succeed.
     for (new_line, old_heads) in &synced_updates {
         repo.sync_line_workspace_from_trees(new_line, old_heads)?;
-        repo.refresh_line_git(&new_line.name)?;
+        repo.refresh_line_git_cas_unlocked(&new_line.name, Some(old_heads.get(layr_core::MAIN_LAYER).map(String::as_str)))?;
         repo.clear_workspace_sync_pending(&new_line.name, &new_line.layer_heads)?;
     }
+    drop(_ws_locks);
+    if change.target_ref == "refs/heads/main" { repo.sync_main_mirrors(); }
     Ok(())
 }
 
@@ -897,10 +890,11 @@ mod tests {
         let ch_q = queue_change(&repo, &ch.id).unwrap();
         assert_eq!(ch_q.status, ChangeStatus::Queued);
         let cache_blob = repo.pool.put_blob(b"warm-cache-tree").unwrap();
-        atomic_merge_with_warm_cache(
+        atomic_merge_with_warm_cache_cas(
             &repo,
             &ch_q,
             &c2[0],
+            ch_q.expected_target_oid.as_deref().map(Some),
             &[WarmCacheAttach {
                 cache_name: "target".into(),
                 os: "macos".into(),
@@ -998,7 +992,7 @@ mod tests {
         assert_ne!(landed.oid, src_commit.oid);
 
         let ch_q = queue_change(&repo, &ch.id).unwrap();
-        atomic_merge_with_warm_cache(&repo, &ch_q, &landed, &[]).unwrap();
+        atomic_merge_with_warm_cache_cas(&repo, &ch_q, &landed, ch_q.expected_target_oid.as_deref().map(Some), &[]).unwrap();
 
         // Record a FAILING check with the same name on the landed commit
         attach_with_blobs(

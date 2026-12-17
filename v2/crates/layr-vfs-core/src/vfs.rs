@@ -189,7 +189,6 @@ impl LineVfs {
     pub fn begin_access_recording(&self) -> u64 { self.access_recorder.begin_session() }
     /// End a VFS-native access recording session on this line and return its captured trace.
     pub fn end_access_recording(&self, session_id: u64) -> Option<VfsAccessTrace> { self.access_recorder.end_session(session_id) }
-    pub fn live_inode_count(&self) -> usize { self.slab.live_count() }
     pub fn baseline_mtime(&self) -> i64 { self.mtime_policy.baseline_mtime() }
     pub fn set_baseline_mtime(&self, baseline: i64) { self.mtime_policy.set_baseline_mtime(baseline); }
     /// Return the active VFS-level [`WritePolicy`] for this line.
@@ -349,14 +348,15 @@ impl LineVfs {
             }
         }
 
-        // Explicit mtime change
+        // Explicit mtime change (e.g. cache RestoreBatch clamping/bumping untouched tracked files):
+        // notify Git fsmonitor of the stat change without marking content dirty for OverlapRegistry.
         if let Some(new_mtime) = attr.mtime {
             let nsec = attr.mtime_nsec.unwrap_or(0);
             node.mtime.store(new_mtime, Ordering::Release);
             node.mtime_nsec.store(nsec, Ordering::Release);
             node.has_explicit_mtime.store(true, Ordering::Release);
             if let Some(ref p) = path_opt {
-                if !node.state.lock().unwrap().is_managed_link { self.mark_dirty_path(p); }
+                if !node.state.lock().unwrap().is_managed_link { self.fsmonitor.record_change(p); }
                 self.append_journal(&JournalOp::SetMtime { path: p.clone(), mtime: new_mtime, mtime_nsec: nsec })?;
             }
         }
@@ -1133,13 +1133,6 @@ impl LineVfs {
         Ok(targets)
     }
 
-    /// Compact the metadata journal atomically via temp+rename (always retaining `ManagedLink`s!).
-    pub fn compact_journal(&self) -> VfsResult<()> {
-        let _eg = self.epoch_lock.write().unwrap();
-        self.ensure_writable()?;
-        self.compact_journal_locked()
-    }
-
     /// Explicitly close all cached FDs, clear cursors, and unregister from `OverlapRegistry`
     /// (idempotent: takes the registry reference so a late `Drop` never unregisters a replacement line).
     pub fn unmount(&self) {
@@ -1167,16 +1160,18 @@ impl LineVfs {
                         epoch: *upper_epoch, size: *size, mtime: *mtime, mode: *mode,
                     });
                 }
-                SnapshotEntryKind::LowerFileMeta { mode, mtime, mtime_nsec, has_explicit_mtime, .. } => {
-                    ops.push(JournalOp::Chmod { path: entry.rel_path.clone(), mode: *mode });
+                SnapshotEntryKind::LowerFileMeta { mode, mtime, mtime_nsec, has_explicit_mtime, has_explicit_mode, .. } => {
+                    if *has_explicit_mode {
+                        ops.push(JournalOp::Chmod { path: entry.rel_path.clone(), mode: *mode });
+                    }
                     if *has_explicit_mtime {
                         ops.push(JournalOp::SetMtime { path: entry.rel_path.clone(), mtime: *mtime, mtime_nsec: *mtime_nsec });
                     }
                 }
-                SnapshotEntryKind::Dir { mode, mtime, mtime_nsec, in_upper, has_explicit_mtime, opaque, whiteouts, .. } => {
+                SnapshotEntryKind::Dir { mode, mtime, mtime_nsec, in_upper, has_explicit_mtime, has_explicit_mode, opaque, whiteouts, .. } => {
                     if *in_upper || *opaque {
                         ops.push(JournalOp::Mkdir { path: entry.rel_path.clone(), mode: *mode, mtime: *mtime, opaque: *opaque });
-                    } else {
+                    } else if *has_explicit_mode {
                         ops.push(JournalOp::Chmod { path: entry.rel_path.clone(), mode: *mode });
                     }
                     if *has_explicit_mtime {
@@ -1218,7 +1213,7 @@ impl LineVfs {
                         rel_path: rel.clone(),
                         kind: SnapshotEntryKind::Dir {
                             mode, mtime, mtime_nsec: 0, in_upper: true, has_explicit_mtime: false,
-                            opaque: true, whiteouts: HashSet::new(), lower_ref: None,
+                            has_explicit_mode: false, opaque: true, whiteouts: HashSet::new(), lower_ref: None,
                         },
                     });
                     self.materialize_relocated_bindings(&rel, &sub_bindings, &HashSet::new(), existing, epoch, out)?;
@@ -1261,14 +1256,14 @@ impl LineVfs {
         for entry in std::mem::take(&mut snap.entries) {
             let under_opaque = opaque_prefixes.iter().any(|p| entry.rel_path.starts_with(p));
             match entry.kind {
-                SnapshotEntryKind::LowerFileMeta { lower_ref, size, mode, mtime, mtime_nsec, has_explicit_mtime } => {
+                SnapshotEntryKind::LowerFileMeta { lower_ref, size, mode, mtime, mtime_nsec, has_explicit_mtime, has_explicit_mode } => {
                     let matches_cur = !under_opaque && matches!(
                         self.resolve_lower_path(cur_root, &entry.rel_path)?,
                         Some(ResolvedLower::NonDir { entry: ref e, ref binding })
                             if Self::lower_leaf_from_entry(e, &binding.tree_ref).is_some_and(|r| lower_ref_same(&lower_ref, &r))
                     );
                     if matches_cur {
-                        out.push(SnapshotEntry { rel_path: entry.rel_path, kind: SnapshotEntryKind::LowerFileMeta { lower_ref, size, mode, mtime, mtime_nsec, has_explicit_mtime } });
+                        out.push(SnapshotEntry { rel_path: entry.rel_path, kind: SnapshotEntryKind::LowerFileMeta { lower_ref, size, mode, mtime, mtime_nsec, has_explicit_mtime, has_explicit_mode } });
                     } else {
                         let bytes = self.read_lower_blob(Some(&lower_ref))?;
                         let (_, urel, uabs) = self.epochs.read().unwrap().alloc_upper_in_epoch(epoch)?;
@@ -1277,7 +1272,7 @@ impl LineVfs {
                         out.push(SnapshotEntry { rel_path: entry.rel_path, kind: SnapshotEntryKind::UpperFile { upper_rel_path: urel, upper_epoch: epoch, size: bytes.len() as u64, mode, mtime, mtime_nsec } });
                     }
                 }
-                SnapshotEntryKind::Dir { mode, mtime, mtime_nsec, in_upper, has_explicit_mtime, opaque, whiteouts, lower_ref } => {
+                SnapshotEntryKind::Dir { mode, mtime, mtime_nsec, in_upper, has_explicit_mtime, has_explicit_mode, opaque, whiteouts, lower_ref } => {
                     let relocated = !opaque && match &lower_ref {
                         Some(LowerRef::Dirs(b)) if !b.is_empty() => under_opaque || !matches!(
                             self.resolve_lower_path(cur_root, &entry.rel_path)?,
@@ -1289,14 +1284,14 @@ impl LineVfs {
                         opaque_prefixes.push(format!("{}/", entry.rel_path));
                         out.push(SnapshotEntry {
                             rel_path: entry.rel_path.clone(),
-                            kind: SnapshotEntryKind::Dir { mode, mtime, mtime_nsec, in_upper: true, has_explicit_mtime, opaque: true, whiteouts: HashSet::new(), lower_ref: None },
+                            kind: SnapshotEntryKind::Dir { mode, mtime, mtime_nsec, in_upper: true, has_explicit_mtime, has_explicit_mode, opaque: true, whiteouts: HashSet::new(), lower_ref: None },
                         });
                         if let Some(LowerRef::Dirs(b)) = lower_ref {
                             self.materialize_relocated_bindings(&entry.rel_path, &b, &whiteouts, &existing, epoch, &mut out)?;
                         }
                     } else {
                         if opaque { opaque_prefixes.push(format!("{}/", entry.rel_path)); }
-                        out.push(SnapshotEntry { rel_path: entry.rel_path, kind: SnapshotEntryKind::Dir { mode, mtime, mtime_nsec, in_upper, has_explicit_mtime, opaque, whiteouts, lower_ref } });
+                        out.push(SnapshotEntry { rel_path: entry.rel_path, kind: SnapshotEntryKind::Dir { mode, mtime, mtime_nsec, in_upper, has_explicit_mtime, has_explicit_mode, opaque, whiteouts, lower_ref } });
                     }
                 }
                 other => out.push(SnapshotEntry { rel_path: entry.rel_path, kind: other }),
@@ -1974,17 +1969,16 @@ impl LineVfs {
                         let differs_from_parent = match self.resolve_from_lower_layers(parent_bindings, name) {
                             Ok(Some(ResolvedLower::NonDir { ref entry, ref binding })) if entry.kind != EntryKind::Symlink => {
                                 let exp = Self::lower_leaf_from_entry(entry, &binding.tree_ref);
-                                let mode_ok = (mode & 0o777) == (entry.mode & 0o777);
+                                let mode_ok = (mode & PERM_MODE_MASK) == (entry.mode & PERM_MODE_MASK);
                                 !(mode_ok && lref_opt.as_ref().zip(exp.as_ref()).is_some_and(|(a, b)| lower_ref_same(a, b)))
                             }
                             _ => true,
                         };
-                        if let Some(lref) = lref_opt
-                            && (explicit_mtime || differs_from_parent || self.dirty_paths.read().unwrap().contains(&rel_path))
-                        {
+                        let has_explicit_mode = differs_from_parent || self.dirty_paths.read().unwrap().contains(&rel_path);
+                        if let Some(lref) = lref_opt && (explicit_mtime || has_explicit_mode) {
                             out.push(SnapshotEntry {
                                 rel_path,
-                                kind: SnapshotEntryKind::LowerFileMeta { lower_ref: lref, size, mode, mtime, mtime_nsec, has_explicit_mtime: explicit_mtime },
+                                kind: SnapshotEntryKind::LowerFileMeta { lower_ref: lref, size, mode, mtime, mtime_nsec, has_explicit_mtime: explicit_mtime, has_explicit_mode },
                             });
                         }
                     }
@@ -2018,8 +2012,8 @@ impl LineVfs {
                     let mut sub_entries = Vec::new();
                     self.collect_snapshot_children(&rel_path, &sub_children, cur_root, own_bindings, parent_relocated || opaque || is_relocated, &mut sub_entries);
                     let dir_mode_changed = match self.resolve_from_lower_layers(parent_bindings, name) {
-                        Ok(Some(ResolvedLower::Dir { entry, .. })) => (mode & 0o777) != (entry.mode & 0o777),
-                        _ => (mode & 0o777) != 0o755,
+                        Ok(Some(ResolvedLower::Dir { entry, .. })) => (mode & PERM_MODE_MASK) != (mode_or(entry.mode, DEFAULT_DIR_MODE) & PERM_MODE_MASK),
+                        _ => (mode & PERM_MODE_MASK) != DEFAULT_DIR_MODE,
                     };
                     let relocated_lref = is_relocated.then_some(lower_ref).flatten();
                     if in_upper || opaque || !whiteouts.is_empty() || explicit_mtime || dir_mode_changed || !sub_entries.is_empty()
@@ -2027,7 +2021,7 @@ impl LineVfs {
                     {
                         out.push(SnapshotEntry {
                             rel_path,
-                            kind: SnapshotEntryKind::Dir { mode, mtime, mtime_nsec, in_upper, has_explicit_mtime: explicit_mtime, opaque, whiteouts, lower_ref: relocated_lref },
+                            kind: SnapshotEntryKind::Dir { mode, mtime, mtime_nsec, in_upper, has_explicit_mtime: explicit_mtime, has_explicit_mode: dir_mode_changed, opaque, whiteouts, lower_ref: relocated_lref },
                         });
                         out.extend(sub_entries);
                     }
@@ -2531,12 +2525,12 @@ impl LineVfs {
                     upper_rel_path: Some(upper_rel_path.clone()), upper_epoch: Some(*upper_epoch),
                     ..InodeInit::new(FileType::Regular, parent_ino, base.clone(), *mode, *mtime)
                 },
-                SnapshotEntryKind::LowerFileMeta { lower_ref, size, mode, mtime, mtime_nsec, has_explicit_mtime } => InodeInit {
+                SnapshotEntryKind::LowerFileMeta { lower_ref, size, mode, mtime, mtime_nsec, has_explicit_mtime, .. } => InodeInit {
                     size: *size, mtime_nsec: *mtime_nsec, has_explicit_mtime: *has_explicit_mtime,
                     lower_ref: Some(lower_ref.clone()),
                     ..InodeInit::new(FileType::Regular, parent_ino, base.clone(), *mode, *mtime)
                 },
-                SnapshotEntryKind::Dir { mode, mtime, mtime_nsec, in_upper, has_explicit_mtime, opaque, whiteouts, lower_ref } => {
+                SnapshotEntryKind::Dir { mode, mtime, mtime_nsec, in_upper, has_explicit_mtime, opaque, whiteouts, lower_ref, .. } => {
                     whiteouts_opt = Some(whiteouts.clone());
                     let resolved_lref = if lower_ref.is_some() || *opaque {
                         lower_ref.clone()
@@ -2703,7 +2697,6 @@ impl LineVfs {
                             n.mtime_nsec.store(*mtime_nsec, Ordering::Release);
                             n.has_explicit_mtime.store(true, Ordering::Release);
                         }
-                        self.mark_dirty_path(&norm);
                     }
                 }
                 JournalOp::EpochPush { epoch_id, label, timestamp } => {
@@ -2911,6 +2904,9 @@ fn lower_ref_same(a: &LowerRef, b: &LowerRef) -> bool {
         _ => false,
     }
 }
+
+const PERM_MODE_MASK: u32 = 0o7777;
+const DEFAULT_DIR_MODE: u32 = 0o755;
 
 fn lower_dirs_same(a: &[LowerDirBinding], b: &[LowerDirBinding]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.layer_name == y.layer_name && x.tree_ref.cache_key() == y.tree_ref.cache_key())

@@ -651,7 +651,10 @@ impl Repo {
         let router = self.list_layers().ok().and_then(|ls| LayerRouter::from_layers(&ls).ok());
         let is_main = |rel: &str| router.as_ref().is_none_or(|r| r.layer_for_path(rel) == crate::layer::MAIN_LAYER);
         let root = Path::new(&line.path);
-        if old_oid != new_oid { self.check_no_staged_git_index_edits(line, old_oid, false, true)?; }
+        if old_oid != new_oid {
+            let pending_target = self.read_pending_workspace_json(&line.name)?.and(new_oid);
+            self.check_no_staged_git_index_edits(line, old_oid, false, true, pending_target)?;
+        }
         let deleted_paths: BTreeSet<&str> = old_entries.iter()
             .filter(|(rel, of)| is_main(rel) && new_entries.get(*rel).is_none_or(|nf| !of.is_gitlink() && nf.is_gitlink()))
             .map(|(rel, _)| rel.as_str()).collect();

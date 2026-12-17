@@ -124,23 +124,6 @@ impl PeerPairState {
         Self::with_code_and_caps(code, ttl_secs, base_caps, layers, project)
     }
 
-    /// Create a single-use pairing state with a caller-specified code and default capabilities
-    /// (`read`, `write`, `run`).
-    pub fn with_code(
-        code: impl Into<String>,
-        ttl_secs: u64,
-        granted_layers: Vec<String>,
-        project: Option<String>,
-    ) -> Self {
-        Self::with_code_and_caps(
-            code,
-            ttl_secs,
-            vec!["read".into(), "write".into(), "run".into()],
-            granted_layers,
-            project,
-        )
-    }
-
     /// Create a single-use pairing state with a caller-specified code, explicit `base_caps`,
     /// and optional private `granted_layers`.
     pub fn with_code_and_caps(

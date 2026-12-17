@@ -422,6 +422,9 @@ async fn handle_control_req(
             }).await)
         }
         (Method::POST, "/_host/reap") => {
+            if !state.trash_reaper.is_active() {
+                return err_resp(StatusCode::SERVICE_UNAVAILABLE, "trash reaper inactive");
+            }
             state.trash_reaper.notify();
             ok_json()
         }
@@ -966,12 +969,32 @@ pub fn host_try_recover_line(home: &Path, project: &str, line_name: &str) -> Res
     bail!("could not recover offline LayrFS line '{line_name}': {detail}");
 }
 
-/// Best-effort wake of the host's dedicated trash reaper after deferred `line_delete_with`.
-pub fn host_notify_reap(home: &Path) {
-    let Some(st) = load_host_state(home) else { return; };
-    if st.control_addr.parse::<std::net::SocketAddr>().ok().is_none_or(|a| !a.ip().is_loopback()) { return; }
-    if let Ok(cli) = blocking_client() {
-        let _ = cli.post(format!("http://{}/_host/reap", st.control_addr)).send();
+/// Best-effort wake of the host's dedicated trash reaper; returns true when the host accepted it.
+pub fn host_notify_reap(home: &Path) -> bool {
+    let Some(st) = load_host_state(home) else { return false; };
+    if st.control_addr.parse::<std::net::SocketAddr>().ok().is_none_or(|a| !a.ip().is_loopback()) { return false; }
+    blocking_client().ok()
+        .and_then(|cli| cli.post(format!("http://{}/_host/reap", st.control_addr)).send().ok())
+        .is_some_and(|resp| resp.status().is_success())
+}
+
+/// Drain `<project>/.layr-trash` asynchronously via the live host reaper, or a detached
+/// `layr sys sweep --trash-only` worker when no reaper-capable host is running.
+pub fn trigger_trash_reap(home: &Path) {
+    if host_notify_reap(home) { return; }
+    let Ok(exe) = std::env::current_exe() else { return; };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--home").arg(home).args(["sys", "sweep", "--trash-only"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if home.is_dir() { cmd.current_dir(home); }
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    // Reap asynchronously so long-lived callers (e.g. `layr mcp serve`) never accumulate zombies,
+    // while short-lived CLI processes exit immediately and let init/subreaper reap the worker.
+    if let Ok(mut child) = cmd.spawn() {
+        let _ = std::thread::Builder::new().name("layr-trash-reap".into()).spawn(move || { let _ = child.wait(); });
     }
 }
 
@@ -1096,8 +1119,8 @@ fn update_macos_fskit_manifest_heads(
     }, || Ok(()))
 }
 
-pub fn delete_with_fskit_manifest(repo: &Repo, line_name: &str, defer_trash: bool) -> Result<()> {
-    let delete = || repo.line_delete_with(line_name, true, defer_trash);
+pub fn delete_with_fskit_manifest(repo: &Repo, line_name: &str) -> Result<()> {
+    let delete = || repo.line_delete(line_name, true);
     if !repo.project_dir.join("layrfs2-project.json").try_exists()? { return delete(); }
     edit_fskit_lines(&repo.home, &repo.project, |lines| {
         let before = lines.len();

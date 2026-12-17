@@ -13,7 +13,6 @@ use crate::conflict::{contains_conflict_markers, extract_conflict_hunks, Diff};
 use crate::db::{ProjectDb, WarmCacheAttach};
 use crate::git::{
     git_fetch_public, git_push_public_with_lease, import_git_dir_objects,
-    sync_line_dot_git_with_alternates,
 };
 use crate::layer::{unlock_peer_layers, LayerRouter};
 use crate::model::*;
@@ -813,11 +812,6 @@ impl Repo {
         Ok(files.into_iter().collect())
     }
 
-    /// List the file paths of a Git tree without reading any blob.
-    pub fn read_git_tree_paths(&self, tree_oid: &GitOid) -> Result<BTreeSet<String>> {
-        Ok(self.read_git_tree_entries(tree_oid)?.into_keys().collect())
-    }
-
     /// Regular files only. Build-cache timestamp updates must not follow symlinks or gitlinks.
     pub fn committed_source_blobs(&self, commit: &str) -> Result<Vec<(String, GitOid)>> {
         Ok(self.read_commit_git_entries(commit)?.into_iter()
@@ -865,15 +859,6 @@ impl Repo {
         }
         let encoded = tree.encode()?;
         self.pool.put_private_object(key, layer_name, "tree", &encoded)
-    }
-
-    pub fn read_private_tree_flat(
-        &self,
-        layer_name: &str,
-        key: &LayerKey,
-        tree_id: &ObjectId,
-    ) -> Result<BTreeMap<String, FlatFile>> {
-        self.read_private_tree_flat_opt(layer_name, Some(key), tree_id)
     }
 
     fn read_private_tree_flat_opt(
@@ -1666,12 +1651,8 @@ impl Repo {
             );
         }
         if old_heads.get(crate::layer::MAIN_LAYER) != new_heads.get(crate::layer::MAIN_LAYER) {
-            self.check_no_staged_git_index_edits(
-                line,
-                old_heads.get(crate::layer::MAIN_LAYER).map(String::as_str),
-                false,
-                true,
-            )?;
+            let pending_target = self.read_pending_workspace_json(&line.name)?.and(new_heads.get(crate::layer::MAIN_LAYER).map(String::as_str));
+            self.check_no_staged_git_index_edits(line, old_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), false, true, pending_target)?;
         }
         let (old_files, _new_files, deleted_owned) = self.preflight_flat_tree_transition(line, old_heads, new_heads)?;
         let deleted_set: BTreeSet<&str> = deleted_owned.iter().map(String::as_str).collect();
@@ -1699,6 +1680,11 @@ impl Repo {
         let new_files = self.collect_heads_files(new_heads)?;
         self.check_untracked_collisions(line, &old_files, &new_files)?;
         self.check_dirty_tracked_collisions(line, &old_files, &new_files, None)?;
+        let (old_main, new_main) = (old_heads.get("main").map(String::as_str), new_heads.get("main").map(String::as_str));
+        if old_main != new_main {
+            let allow_target = if self.read_pending_workspace_json(&line.name)?.is_some() { new_main } else { None };
+            self.check_no_staged_git_index_edits(line, old_main, false, true, allow_target)?;
+        }
         let deleted_owned: BTreeSet<String> = old_files.keys().filter(|k| !new_files.contains_key(*k)).cloned().collect();
         let deleted_refs: BTreeSet<&str> = deleted_owned.iter().map(String::as_str).collect();
         let root = Path::new(&line.path);
@@ -1903,7 +1889,7 @@ impl Repo {
         Self::lock_file_path(&self.home.join("locks/attach.lock"), "home attach")
     }
 
-    fn read_pending_workspace_json(&self, line_name: &str) -> Result<Option<String>> {
+    pub(crate) fn read_pending_workspace_json(&self, line_name: &str) -> Result<Option<String>> {
         self.db.query_opt("SELECT pending_from_heads_json FROM lines WHERE name = ?1", params![line_name], |r| r.get::<_, Option<String>>(0)).map(|o| o.flatten())
     }
 
@@ -1928,7 +1914,7 @@ impl Repo {
             .with_context(|| format!("parse pending_from_heads_json for line '{line_name}'"))?;
         if let Some(line) = self.get_line(line_name)? {
             self.sync_line_workspace_from_trees(&line, &from_heads)?;
-            self.refresh_line_git_unlocked(line_name)?;
+            self.refresh_line_git_cas_unlocked(line_name, Some(from_heads.get(crate::layer::MAIN_LAYER).map(String::as_str)))?;
             self.clear_workspace_sync_pending(line_name, &line.layer_heads)?;
         }
         Ok(true)
@@ -1939,9 +1925,13 @@ impl Repo {
         self.refresh_line_git_unlocked(line_name)
     }
 
-    fn refresh_line_git_unlocked(&self, line_name: &str) -> Result<()> {
+    pub fn refresh_line_git_cas_unlocked(&self, line_name: &str, expected_old: Option<Option<&str>>) -> Result<()> {
         let Some(line) = self.get_line(line_name)? else { return Ok(()) };
-        self.refresh_line_git_for_record(&line)
+        self.refresh_line_git_for_record_cas(&line, expected_old)
+    }
+
+    pub fn refresh_line_git_unlocked(&self, line_name: &str) -> Result<()> {
+        self.refresh_line_git_cas_unlocked(line_name, None)
     }
 
     /// Register a mounted live FUSE line row using the single canonical `insert_line_row` SQL.
@@ -1979,6 +1969,10 @@ impl Repo {
     /// Populate/sync a Git control directory (`.git` or `<name>.git`) from the shared object pool
     /// and packs alternates. Shared by native lines, live FUSE lines, and ephemeral run workspaces.
     pub fn sync_workspace_git(&self, worktree: &Path, git_dir: &Path, branch: &str, head_oid: Option<&str>) -> Result<()> {
+        self.sync_workspace_git_cas(worktree, git_dir, branch, head_oid, None)
+    }
+
+    fn sync_workspace_git_cas(&self, worktree: &Path, git_dir: &Path, branch: &str, head_oid: Option<&str>, expected_old_head: Option<Option<&str>>) -> Result<()> {
         let mut map = BTreeMap::new();
         for r in self.list_refs(Some("main"), None)? {
             if r.name.starts_with("refs/remotes/") || r.name == MAIN_REF || !Self::mirrorable_ref(&r.name) { continue; }
@@ -1991,7 +1985,7 @@ impl Repo {
         };
         let packs_dir = self.git_packs_dir();
         let extra_alts = if packs_dir.is_dir() { vec![packs_dir] } else { Vec::new() };
-        sync_line_dot_git_with_alternates(worktree, git_dir, &self.pool, branch, head.as_ref(), &map, &extra_alts)?;
+        crate::git::sync_line_dot_git_cas(worktree, git_dir, &self.pool, branch, head.as_ref(), &map, &extra_alts, expected_old_head)?;
         self.sync_shared_refs(git_dir);
         self.sync_git_dir_remotes(git_dir);
         Ok(())
@@ -2052,9 +2046,16 @@ impl Repo {
     }
 
     pub(crate) fn refresh_line_git_for_record(&self, line: &LineRecord) -> Result<()> {
+        self.refresh_line_git_for_record_cas(line, None)
+    }
+
+    fn refresh_line_git_for_record_cas(&self, line: &LineRecord, expected_old: Option<Option<&str>>) -> Result<()> {
         let line_dir = Path::new(&line.path);
         if !line_dir.is_dir() || self.vfs_offline(line) { return Ok(()); }
-        self.sync_workspace_git(line_dir, &line_dir.join(".git"), &line.name, line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str))
+        self.sync_workspace_git_cas(
+            line_dir, &line_dir.join(".git"), &line.name,
+            line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), expected_old,
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -2096,11 +2097,12 @@ impl Repo {
                 Ok(())
             })?;
         }
+        let git_head_warning = self.check_line_git_head_synced(&line).err().map(|e| format!("{e:#}"));
         let mut status = StatusReport {
             line: line.name, layer_heads: line.layer_heads, changes_by_layer,
             overlaps: BTreeMap::new(), unlanded_overlaps: BTreeMap::new(), stale_overlap_lines: Vec::new(), uncovered_lines: Vec::new(),
             unlanded_paths: Vec::new(), base_ahead: 0, ahead_commits: Vec::new(), head_has_conflicts: false,
-            base_behind: 0, latest_checkpoint: None, checks_at_head: Vec::new(), next: Vec::new(),
+            base_behind: 0, latest_checkpoint: None, checks_at_head: Vec::new(), next: Vec::new(), git_head_warning,
         };
         self.fill_line_status(&mut status, all_overlaps, live)?;
         Ok(status)
@@ -2421,6 +2423,10 @@ impl Repo {
         if dirty_layers.iter().any(|l| l == crate::layer::MAIN_LAYER) {
             self.ensure_no_index_only_content(Path::new(&line.path), orig_heads.get(crate::layer::MAIN_LAYER).map(String::as_str), path_filter.is_some(), &path_matches)?;
         }
+        let dg = Path::new(&line.path).join(".git");
+        if dg.is_dir() && !dg.join("HEAD").try_exists()? && (dg.join("index").symlink_metadata().is_ok() || crate::git::read_synced_index_head_checked(&dg).map_or(true, |o| o.is_some())) {
+            bail!("refusing to snap while .git/HEAD is missing and Git state exists");
+        }
         let unlocked_keys = self.layer_keys()?;
         for lname in &dirty_layers {
             if eff_layers.iter().find(|l| l.name == *lname).is_some_and(|l| l.visibility.is_encrypted())
@@ -2584,14 +2590,18 @@ impl Repo {
         let dg = root.join(".git");
         if !dg.is_dir() || !dg.join("index").is_file() { return Ok(()); }
         self.sync_git_alternates_if_stale(&dg);
-        let marker = dg.join("layr-index-synced");
-        let head_resolved = crate::git::resolve_git_ref_oid(&dg, "HEAD");
+        let synced = crate::git::read_synced_index_head_checked(&dg).ok().flatten();
         let eff_head = if let Some(h) = head_oid {
-            let m_oid = fs::read_to_string(&marker).ok().map(|s| s.trim().to_string()).filter(|s| GitOid::from_hex(s).is_ok());
-            if m_oid.as_deref() == Some(h) || (!marker.exists() && head_resolved.as_deref() == Some(h)) { Some(h.to_string()) }
-            else { m_oid.or(head_resolved) }
-        } else if !marker.exists() && head_resolved.is_none() { None } else { return Ok(()); };
-        if head_oid.is_some() && eff_head.is_none() { return Ok(()); }
+            if synced.as_deref() == Some(h) { Some(h.to_string()) }
+            else { synced.or_else(|| crate::git::resolve_git_ref_oid(&dg, "HEAD")) }
+        } else if !dg.join(crate::git::INDEX_SYNCED_MARKER).exists() && crate::git::resolve_git_ref_oid(&dg, "HEAD").is_none() {
+            None
+        } else {
+            return Ok(());
+        };
+        if head_oid.is_some() && eff_head.is_none() {
+            bail!("cannot verify staged .git/index while .git/HEAD and {} are missing; restore .git/HEAD or remove .git/index before snapping", crate::git::INDEX_SYNCED_MARKER);
+        }
 
         let unmerged = crate::git::clean_git_cmd().arg("--git-dir").arg(&dg).args(["ls-files", "-u", "-z"]).output()?;
         if !unmerged.status.success() || !unmerged.stdout.is_empty() {
@@ -2904,14 +2914,12 @@ impl Repo {
             self.ensure_ref_admits_commit(ref_name, &prep.candidate_oid)?;
         }
 
-        line.layer_heads.insert("main".to_string(), prep.candidate_oid.clone());
-        // Verify working-tree safety BEFORE taking the DB transaction, then atomically commit
-        // the new head together with `pending_from_heads_json = prep.old_heads` inside ONE SQLite
-        // IMMEDIATE CAS transaction. Clear `pending_from_heads_json` via CAS only after both
-        // workspace sync and `.git` refresh succeed.
-        // Hold per-line workspace lock across preflight, CAS advance, tree sync, and `.git`
-        // refresh so concurrent `layr status` readers wait cleanly instead of colliding on `.git/index.lock`.
+        // Hold per-line workspace lock across native HEAD check, preflight, CAS advance, tree
+        // sync, and `.git` refresh so concurrent Layr operations wait cleanly and Git ref CAS
+        // rejects intervening native commits.
         let _ws_lock = self.lock_line_workspace(&prep.line_name)?;
+        self.check_line_git_head_synced(&line)?;
+        line.layer_heads.insert("main".to_string(), prep.candidate_oid.clone());
         self.verify_main_commit_routing_safe(&line, Some(expected_old), &prep.candidate_oid)?;
         self.check_tree_transition_safe(&line, &prep.old_heads, &line.layer_heads)?;
         let updated_heads = self.update_line_main_head_cas(
@@ -3224,7 +3232,7 @@ impl Repo {
         ref_name: &str,
     ) -> Result<()> {
         self.sync_line_workspace_from_trees(line, old_heads)?;
-        self.refresh_line_git_unlocked(&line.name)?;
+        self.refresh_line_git_cas_unlocked(&line.name, Some(old_heads.get(crate::layer::MAIN_LAYER).map(String::as_str)))?;
         self.clear_workspace_sync_pending(&line.name, new_heads)?;
         drop(ws_lock);
         if ref_name == MAIN_REF {
@@ -3246,6 +3254,9 @@ impl Repo {
         &self, line: &LineRecord, old_heads: &BTreeMap<String, String>, new_oid: &str, op_kind: &str, op_summary: &str,
     ) -> Result<()> {
         let _ws_lock = self.lock_line_workspace(&line.name)?;
+        let mut orig = line.clone();
+        orig.layer_heads = old_heads.clone();
+        self.check_line_git_head_synced(&orig)?;
         self.verify_main_commit_routing_safe(line, old_heads.get(crate::MAIN_LAYER).map(String::as_str), new_oid)?;
         self.check_tree_transition_safe(line, old_heads, &line.layer_heads)?;
         let (now, ref_name) = (now_unix(), Self::line_attached_ref(line));
@@ -4131,7 +4142,7 @@ impl Repo {
         let (refs, raw_lines) = self.parse_op_snapshot_for(&pre_before_json)?;
         // A closed live workspace comes back as a local directory. Its
         // former FSKit path belongs to the volume, including on later undos.
-        let pre_lines: Vec<LineRecord> = raw_lines.into_iter().map(|mut l| {
+        let mut pre_lines: Vec<LineRecord> = raw_lines.into_iter().map(|mut l| {
             let current = current_mount_kinds.get(&l.name);
             if l.mount_kind == "fuse" && current.is_none_or(|kind| kind != "fuse") {
                 l.is_attached = false;
@@ -4145,6 +4156,9 @@ impl Repo {
             .map(|l| fs::canonicalize(&l.path).unwrap_or_else(|_| resolve_path_with_symlinks(Path::new(&l.path)).unwrap_or_else(|_| PathBuf::from(&l.path)))).collect();
         let _attach_lock = if !ext_lines.is_empty() { Some(self.lock_home_attach()?) } else { None };
         for ep in &ext_lines { self.check_path_no_home_or_other_project_overlap(ep)?; }
+        // Sort alphabetically by line name so multi-line workspace locks follow the same canonical
+        // order as `lock_line_creation` and `atomic_merge_with_warm_cache_cas`.
+        pre_lines.sort_by(|a, b| a.name.cmp(&b.name));
         let (mut ws_locks, empty_heads) = (Vec::new(), BTreeMap::new());
         for l in &pre_lines {
             let prev_opt = current_heads_by_line.get(&l.name);
@@ -4173,12 +4187,12 @@ impl Repo {
                     if dg.join("objects/info/alternates").symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) { bail!("refusing undo: '{}' has symlinked Git alternates", lp.display()); }
                     match crate::git::resolve_git_ref_oid(&dg, "HEAD") {
                         Some(h) if self.get_commit(&h)?.is_none() => bail!("refusing undo: '{}' has native or unrelated Git commit {}", lp.display(), short_oid(&h)),
-                        Some(h) if prev_opt.is_none() || prev_opt.and_then(|p| p.get(crate::layer::MAIN_LAYER)).map(String::as_str) != Some(h.as_str()) => self.check_no_staged_git_index_edits(l, Some(&h), false, false)?,
+                        Some(h) if prev_opt.is_none() || prev_opt.and_then(|p| p.get(crate::layer::MAIN_LAYER)).map(String::as_str) != Some(h.as_str()) => self.check_no_staged_git_index_edits(l, Some(&h), false, false, None)?,
                         Some(_) => {}
                         None => {
-                            let synced = fs::read_to_string(dg.join("layr-index-synced")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-                            if let Some(ref h) = synced && self.get_commit(h)?.is_some() { self.check_no_staged_git_index_edits(l, Some(h), false, false)?; }
-                            else { self.check_no_staged_git_index_edits(l, None, false, false)?; }
+                            let synced = crate::git::read_synced_index_head_checked(&dg).ok().flatten();
+                            if let Some(ref h) = synced && self.get_commit(h)?.is_some() { self.check_no_staged_git_index_edits(l, Some(h), false, false, None)?; }
+                            else { self.check_no_staged_git_index_edits(l, None, false, false, None)?; }
                         }
                     }
                 }
@@ -4224,6 +4238,7 @@ impl Repo {
             Ok((OpLogEntry { seq, op_id, kind, summary, created_at }, lines, sync_from, main_refs_changed, removed_main_refs))
         })?;
 
+        let mut unchanged_refs = Vec::new();
         for l in &lines {
             if let Some(from_opt) = sync_from_by_line.get(&l.name) {
                 match from_opt {
@@ -4235,10 +4250,11 @@ impl Repo {
                 crate::git::prune_git_refs(&Path::new(&l.path).join(".git"), &removed_main_refs);
                 self.clear_workspace_sync_pending(&l.name, &l.layer_heads)?;
             } else if main_refs_changed {
-                let _ = self.sync_line_refs(&l.name, &[], &removed_main_refs);
+                unchanged_refs.push(l.name.as_str());
             }
         }
         drop(ws_locks);
+        for name in unchanged_refs { let _ = self.sync_line_refs(name, &[], &removed_main_refs); }
         Ok(entry)
     }
 
@@ -4356,8 +4372,6 @@ impl Repo {
         git_push_public_with_lease(&self.pool, remote_url, &oid, &ref_name, expected_old_oid)?;
         Ok(oid)
     }
-
-    pub fn fetch_from_git_remote(&self, remote_url: &str, branch: &str) -> Result<GitOid> { self.fetch_from_git_remote_named(None, remote_url, branch) }
 
     fn run_git_stdout(flag: &str, dir: &Path, args: &[&str]) -> Result<String> {
         let out = crate::git::clean_git_cmd().arg(flag).arg(dir).args(args).output()

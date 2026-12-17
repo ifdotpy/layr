@@ -121,6 +121,8 @@ pub fn execute_bisect(
     let repo = ctx.open_repo()?;
     if command.is_empty() { bail!("bisect requires a test command after `--`"); }
     let line = ctx.active_line();
+    repo.check_rev_git_head_synced(Some(&line), good)?;
+    repo.check_rev_git_head_synced(Some(&line), bad)?;
     let resolve = |rev: &str| repo.resolve_exact_rev(Some(&line), "main", rev);
     bisect(&repo, &resolve(good)?, &resolve(bad)?, command, on_peer)
 }
@@ -315,8 +317,11 @@ pub(crate) fn check_cache_source(
         return Ok(());
     }
     if let Some(line) = scope {
-        if !repo.workspace_changes(line)?.is_empty() {
-            bail!("cannot save a build for HEAD with unsaved changes; run `layr snap`, then rebuild and save");
+        let dirty: Vec<String> = repo.workspace_changes(line)?.into_values().flatten().map(|c| format!("{:?}", c.path)).collect();
+        if !dirty.is_empty() {
+            let sample = dirty.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+            let extra = if dirty.len() > 3 { format!(", +{} more", dirty.len() - 3) } else { String::new() };
+            bail!("cannot save a build for HEAD with unsaved changes ({sample}{extra}); run `layr snap`, then rebuild and save");
         }
     } else {
         // A saved build is addressed by the checkout's HEAD, even when
@@ -410,7 +415,7 @@ pub fn cmd_cache_save(
                 layr_cache::CacheOriginMeta::check_save(&dir, Some(Path::new(&decl.path)), &platform)?;
             }
             if sweep {
-                layr_cache::adapters::registry::check_runtime_gate(&decl.adapter, "sweep", &root)?;
+                layr_cache::adapters::registry::check_runtime_gate(&decl.adapter, "sweep", &root, Some(Path::new(&decl.path)))?;
                 let srep = layr_cache::adapter_for_name(&decl.adapter).sweep(&dir)?;
                 println!(
                     "Swept '{cname}': removed {} files, freed {:.2} MiB",
@@ -678,7 +683,32 @@ pub fn cmd_cache_stats(ctx: &CliCtx) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_cache_sweep(ctx: &CliCtx, name: Option<String>, dry_run: bool, grace_secs: u64) -> Result<()> {
+pub fn cmd_cache_sweep(ctx: &CliCtx, name: Option<String>, dry_run: bool, grace_secs: u64, trash_only: bool) -> Result<()> {
+    if trash_only {
+        if !ctx.home.is_dir() { return Ok(()); }
+        let locks = ctx.home.join("locks");
+        let _ = fs::create_dir_all(&locks);
+        let pending = locks.join("trash-sweep.pending");
+        let _ = fs::write(&pending, b"1");
+        let Ok(lock) = fs::OpenOptions::new().create(true).read(true).write(true).open(locks.join("trash-sweep.lock")) else {
+            return Ok(());
+        };
+        let mut failed = std::collections::HashSet::new();
+        loop {
+            if lock.try_lock().is_err() { return Ok(()); }
+            loop {
+                match fs::remove_file(&pending) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Ok(()),
+                }
+                let removed = layr_core::Repo::sweep_all_projects_trash(&ctx.home, None, Some(&mut failed));
+                if removed == 0 && !pending.exists() { break; }
+            }
+            let _ = lock.unlock();
+            if !pending.exists() { return Ok(()); }
+        }
+    }
     let repo = ctx.open_repo()?;
     let runs = repo.sweep_orphan_run_state(std::time::Duration::from_secs(grace_secs), dry_run)?;
     let mut swept = Vec::new();

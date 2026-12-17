@@ -190,6 +190,9 @@ pub(super) fn stop(home: &Path, st: &HostStateFile) -> Result<()> {
         && (!matches!(owner.try_lock(), Err(fs::TryLockError::WouldBlock))
             || fs::read_to_string(home.join(lock))? != st.pid.to_string())
     {
+        if !process_exists(st.pid) {
+            bail!("daemon pid {} is no longer running (stale host.json); run `layr daemon start` to replace it", st.pid);
+        }
         bail!("cannot verify daemon ownership (pid {}), leaving it untouched", st.pid);
     }
     if (legacy || st.vfs_backend != "peer-only") && health_at(st).is_none() {

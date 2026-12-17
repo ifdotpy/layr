@@ -2,8 +2,9 @@
 
 use anyhow::{bail, Context, Result};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
+use crate::adapters::registry::{cache_ancestor_dirs, checked_workspace_file};
 use crate::adapters::CacheOriginMeta;
 
 pub(super) const NO_LOCKFILE_SENTINEL: &str = "none";
@@ -30,40 +31,15 @@ pub(super) fn compute_lockfile_hash_for(
 ) -> Result<Option<String>> {
     let canon_root = fs::canonicalize(repo_root)
         .with_context(|| format!("canonicalize workspace root {}", repo_root.display()))?;
-    let mut dirs: Vec<(String, PathBuf)> = vec![(String::new(), repo_root.to_path_buf())];
-    if let Some(parent) = cache_rel_path.and_then(Path::parent) {
-        let (mut cur, mut prefix) = (PathBuf::new(), String::new());
-        for comp in parent.components() {
-            match comp {
-                Component::Normal(seg) => {
-                    cur.push(seg);
-                    prefix.push_str(&seg.to_string_lossy());
-                    prefix.push('/');
-                    dirs.push((prefix.clone(), repo_root.join(&cur)));
-                }
-                Component::CurDir => {}
-                _ => bail!("invalid node cache relative path {}", parent.display()),
-            }
-        }
-    }
+    let dirs = cache_ancestor_dirs(repo_root, cache_rel_path)?;
     let mut hasher = blake3::Hasher::new();
     let mut found = false;
     for (prefix, dir) in dirs {
         for name in NODE_LOCKFILES {
             let p = dir.join(name);
-            match fs::symlink_metadata(&p) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e).with_context(|| format!("stat {}", p.display())),
-            }
-            let canon_p = fs::canonicalize(&p)
-                .with_context(|| format!("resolve lockfile {}", p.display()))?;
-            if !canon_p.starts_with(&canon_root) {
-                bail!("lockfile {} escapes workspace root", p.display());
-            }
-            if !canon_p.is_file() {
-                bail!("lockfile {} is not a regular file", p.display());
-            }
+            let Some(canon_p) = checked_workspace_file(&canon_root, &p)? else {
+                continue;
+            };
             found = true;
             let bytes = fs::read(&canon_p).with_context(|| format!("read {}", p.display()))?;
             hasher.update(prefix.as_bytes());

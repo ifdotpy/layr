@@ -123,22 +123,11 @@ impl RemoteChunkFetcher {
         }
     }
 
-    pub async fn fetch_batch_async(&self, ids: &[ObjectId]) -> Result<HashMap<ObjectId, Vec<u8>>> {
-        Ok(self.fetch_batch_with_tier_async(ids).await?.into_iter().map(|(id, (f, _))| (id, f)).collect())
-    }
-
     pub fn fetch_batch_with_tier(
         &self, rt: &tokio::runtime::Handle, ids: &[ObjectId],
     ) -> Result<HashMap<ObjectId, (Vec<u8>, FetchTier)>> {
         if ids.is_empty() { return Ok(HashMap::new()); }
         rt.block_on(self.fetch_batch_with_tier_async(ids))
-    }
-
-    pub fn fetch_batch(
-        &self, rt: &tokio::runtime::Handle, ids: &[ObjectId],
-    ) -> Result<HashMap<ObjectId, Vec<u8>>> {
-        if ids.is_empty() { return Ok(HashMap::new()); }
-        rt.block_on(self.fetch_batch_async(ids))
     }
 }
 
@@ -627,7 +616,9 @@ impl HotsetRecorder {
 
     pub fn path(&self) -> PathBuf { hotset_file_path(&self.data_root, &self.tree_id_hex) }
     pub fn window(&self) -> Duration { self.window }
+    #[cfg(test)]
     pub fn is_recording(&self) -> bool { self.recording_active.load(Ordering::Relaxed) }
+    #[cfg(test)]
     pub fn recorded_indices(&self) -> Vec<u32> { self.state.lock().unwrap().order.clone() }
 
     fn spawn_peer_upload(&self, snapshot: Vec<u32>) {
@@ -887,21 +878,10 @@ impl ChunkedBlockDevice {
         }
     }
 
-    /// Attach a self-learning hot-set recorder (`<data_root>/hotsets/<tree_id_hex>.bin`) with the
-    /// default 30-second lazy learning window (starts on first data access) and optional cluster-wide
-    /// peer sharing when `project` is non-empty and a peer client is configured.
-    pub fn with_hotset_peer(
-        self,
-        tree_id_hex: impl Into<String>,
-        data_root: impl Into<PathBuf>,
-        project: Option<&str>,
-    ) -> Self {
-        self.with_hotset_peer_and_cache(tree_id_hex, data_root, project, None)
-    }
-
-    /// Same as [`with_hotset_peer`], plus an optional named cache (`cache_name`, e.g.
-    /// `"target-erofs"`) enabling cross-tree `LHS2` path-based hot-set fallback so the very first
-    /// PR pod after a new warm-cache push on `main` still gets peer-shared hot-set prefetching.
+    /// Attach a self-learning hot-set recorder (`<data_root>/hotsets/<tree_id_hex>.bin`) with an
+    /// optional named cache (`cache_name`, e.g. `"target-erofs"`) enabling cross-tree `LHS2`
+    /// path-based hot-set fallback so the very first PR pod after a new warm-cache push on `main`
+    /// still gets peer-shared hot-set prefetching.
     pub fn with_hotset_peer_and_cache(
         self,
         tree_id_hex: impl Into<String>,
@@ -918,8 +898,7 @@ impl ChunkedBlockDevice {
         )
     }
 
-    /// Attach a self-learning hot-set recorder (`<data_root>/hotsets/<tree_id_hex>.bin`) with the
-    /// default learning window.
+    #[cfg(test)]
     pub fn with_hotset(
         self,
         tree_id_hex: impl Into<String>,
@@ -928,8 +907,7 @@ impl ChunkedBlockDevice {
         self.with_hotset_window_and_peer(tree_id_hex, data_root, HOTSET_RECORD_WINDOW, None, None)
     }
 
-    /// Attach a self-learning hot-set recorder with a custom recording window duration (useful for
-    /// deterministic tests).
+    #[cfg(test)]
     pub fn with_hotset_window(
         self,
         tree_id_hex: impl Into<String>,
@@ -1016,10 +994,8 @@ impl ChunkedBlockDevice {
     pub fn flush_hotset(&self) -> Result<usize> { self.hotset.as_ref().map_or(Ok(0), |r| r.flush()) }
     /// Atomically persist the currently learned hot-set snapshot without closing the window.
     pub fn persist_hotset_snapshot(&self) -> Result<usize> { self.hotset.as_ref().map_or(Ok(0), |r| r.persist_snapshot()) }
-    /// Return the path of the attached hot-set file, if hot-set learning is enabled.
-    pub fn hotset_path(&self) -> Option<PathBuf> { self.hotset.as_ref().map(|r| r.path()) }
 
-    /// Load previously learned hot-set chunk indices for this tree (filtered to valid bounds).
+    #[cfg(test)]
     pub fn load_learned_hotset(&self) -> Result<Vec<usize>> {
         let Some(ref rec) = self.hotset else {
             return Ok(Vec::new());
@@ -1032,7 +1008,7 @@ impl ChunkedBlockDevice {
             .collect())
     }
 
-    /// Return whether `chunk_idx` is currently cached in the in-memory RAM LRU.
+    #[cfg(test)]
     pub fn is_chunk_in_ram(&self, chunk_idx: usize) -> bool {
         let Some(&oid) = self.chunks.get(chunk_idx) else {
             return false;
@@ -1207,13 +1183,6 @@ impl ChunkedBlockDevice {
         });
 
         learned_indices
-    }
-
-    /// Stream learned hot-set + Tier-0/Tier-1 hot data chunks (e.g. Cargo `.fingerprint/**`,
-    /// `*.rmeta`, `*.d`) asynchronously in the background right after mount so Cargo's initial
-    /// scan and metadata loads hit RAM with zero network RTTs.
-    pub fn spawn_prefetch_hot_data(&self) {
-        let _ = self.prefetch_hot_chunks();
     }
 
     fn prefetch_range_sync(&self, start: usize, end: usize) -> Result<usize> {

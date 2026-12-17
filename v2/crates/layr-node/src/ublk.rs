@@ -132,21 +132,13 @@ const fn ublk_ioc(dir: u32, nr: u32, size: usize) -> u32 {
 }
 
 // Raw control command numbers (Linux 6.0+)
-pub const UBLK_CMD_GET_QUEUE_AFFINITY: u32 = 0x01;
-pub const UBLK_CMD_GET_DEV_INFO: u32 = 0x02;
 pub const UBLK_CMD_ADD_DEV: u32 = 0x04;
 pub const UBLK_CMD_DEL_DEV: u32 = 0x05;
 pub const UBLK_CMD_START_DEV: u32 = 0x06;
 pub const UBLK_CMD_STOP_DEV: u32 = 0x07;
 pub const UBLK_CMD_SET_PARAMS: u32 = 0x08;
-pub const UBLK_CMD_GET_PARAMS: u32 = 0x09;
 
-// Ioctl-encoded control command opcodes (`_IOR`/`_IOWR('u', nr, struct ublksrv_ctrl_cmd)`)
-pub const UBLK_U_CMD_GET_DEV_INFO: u32 = ublk_ioc(
-    IOC_READ,
-    UBLK_CMD_GET_DEV_INFO,
-    std::mem::size_of::<UblksrvCtrlCmd>(),
-);
+// Ioctl-encoded control command opcodes (`_IOWR('u', nr, struct ublksrv_ctrl_cmd)`)
 pub const UBLK_U_CMD_ADD_DEV: u32 = ublk_ioc(
     IOC_RDWR,
     UBLK_CMD_ADD_DEV,
@@ -172,16 +164,10 @@ pub const UBLK_U_CMD_SET_PARAMS: u32 = ublk_ioc(
     UBLK_CMD_SET_PARAMS,
     std::mem::size_of::<UblksrvCtrlCmd>(),
 );
-pub const UBLK_U_CMD_GET_PARAMS: u32 = ublk_ioc(
-    IOC_READ,
-    UBLK_CMD_GET_PARAMS,
-    std::mem::size_of::<UblksrvCtrlCmd>(),
-);
 
 // IO command opcodes
 pub const UBLK_IO_FETCH_REQ: u32 = 0x20;
 pub const UBLK_IO_COMMIT_AND_FETCH_REQ: u32 = 0x21;
-pub const UBLK_IO_NEED_GET_DATA: u32 = 0x22;
 
 pub const UBLK_U_IO_FETCH_REQ: u32 = ublk_ioc(
     IOC_RDWR,
@@ -199,11 +185,9 @@ pub const UBLK_IO_OP_READ: u8 = 0;
 pub const UBLK_IO_OP_WRITE: u8 = 1;
 pub const UBLK_IO_OP_FLUSH: u8 = 2;
 pub const UBLK_IO_OP_DISCARD: u8 = 3;
-pub const UBLK_IO_OP_WRITE_SAME: u8 = 4;
 pub const UBLK_IO_OP_WRITE_ZEROES: u8 = 5;
 
 // Device & parameter flags
-pub const UBLK_F_SUPPORT_ZERO_COPY: u64 = 1 << 0;
 pub const UBLK_F_URING_CMD_COMP_IN_TASK: u64 = 1 << 1;
 pub const UBLK_F_CMD_IOCTL_ENCODE: u64 = 1 << 6;
 

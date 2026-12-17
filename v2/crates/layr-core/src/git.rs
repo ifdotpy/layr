@@ -29,9 +29,7 @@ fn git_in(git_dir: &Path) -> Command {
 }
 
 fn rev_parse_oid(git_dir: &Path, spec: &str, label: &str) -> Result<GitOid> {
-    let out = git_in(git_dir)
-        .args(["rev-parse", "--verify", spec])
-        .output()
+    let out = git_in(git_dir).args(["rev-parse", "--verify", spec]).output()
         .with_context(|| format!("git rev-parse {label}"))?;
     if !out.status.success() {
         bail!("git rev-parse {spec} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
@@ -39,12 +37,70 @@ fn rev_parse_oid(git_dir: &Path, spec: &str, label: &str) -> Result<GitOid> {
     GitOid::from_hex(std::str::from_utf8(&out.stdout)?)
 }
 
+pub(crate) const INDEX_SYNCED_MARKER: &str = "layr-index-synced";
+
+pub(crate) fn clean_git_in(dot_git_dir: &Path) -> Command {
+    let mut cmd = clean_git_cmd();
+    cmd.current_dir(dot_git_dir).arg("--no-replace-objects").arg("--git-dir").arg(dot_git_dir);
+    cmd
+}
+
 pub(crate) fn resolve_git_ref_oid(dot_git_dir: &Path, ref_name: &str) -> Option<String> {
-    let out = clean_git_cmd().current_dir(dot_git_dir).arg("--no-replace-objects").arg("--git-dir").arg(dot_git_dir)
-        .args(["rev-parse", "--verify", "-q", ref_name]).output().ok()?;
+    let out = clean_git_in(dot_git_dir).args(["rev-parse", "--verify", "-q", ref_name]).output().ok()?;
     if !out.status.success() { return None; }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!s.is_empty()).then_some(s)
+}
+
+/// Resolve `HEAD` in `dot_git_dir`, returning `Ok(None)` only for an absent or unborn `HEAD`,
+/// and failing closed on unreadable/corrupt `HEAD` or Git execution errors.
+pub(crate) fn resolve_git_head_checked(dot_git_dir: &Path) -> Result<Option<String>> {
+    let head_path = dot_git_dir.join("HEAD");
+    let raw = match fs::read_to_string(&head_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", head_path.display())),
+    };
+    let out = clean_git_in(dot_git_dir).args(["rev-parse", "--verify", "HEAD^{commit}"]).output()
+        .with_context(|| format!("failed to inspect Git HEAD in {}", dot_git_dir.display()))?;
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if GitOid::from_hex(&s).is_ok() { return Ok(Some(s)); }
+        bail!("invalid Git HEAD OID '{s}' in {}", dot_git_dir.display());
+    }
+    if let Some(target) = raw.trim().strip_prefix("ref:") {
+        let target = target.trim();
+        let in_packed = match fs::read_to_string(dot_git_dir.join("packed-refs")) {
+            Ok(p) => p.lines().any(|l| l.split_whitespace().nth(1) == Some(target)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e).with_context(|| format!("cannot read packed-refs in {}", dot_git_dir.display())),
+        };
+        if validate_strict_git_ref_name(target).is_ok() && !dot_git_dir.join(target).try_exists()? && !in_packed {
+            return Ok(None);
+        }
+    }
+    bail!("cannot resolve Git HEAD in {}: {}", dot_git_dir.display(), String::from_utf8_lossy(&out.stderr).trim());
+}
+
+pub(crate) fn is_expected_detached_branch(dot_git_dir: &Path, branch_ref: &str) -> bool {
+    validate_strict_git_ref_name(branch_ref).is_err()
+        || dot_git_dir.join(branch_ref).symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
+/// Read `<dot_git_dir>/layr-index-synced`, failing closed on unreadable, zero, or malformed content.
+pub(crate) fn read_synced_index_head_checked(dot_git_dir: &Path) -> Result<Option<String>> {
+    let path = dot_git_dir.join(INDEX_SYNCED_MARKER);
+    match fs::read_to_string(&path) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            match GitOid::from_hex(trimmed) {
+                Ok(oid) if oid != GitOid::ZERO => Ok(Some(trimmed.to_string())),
+                _ => bail!("corrupt {} in {}", INDEX_SYNCED_MARKER, dot_git_dir.display()),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+    }
 }
 
 /// Path-safety validation for Layr ref names stored in SQLite or synced over the wire.
@@ -70,6 +126,32 @@ pub fn validate_strict_git_ref_name(name: &str) -> Result<()> {
         || rest.split('/').any(|s| s.starts_with('.') || s.ends_with(".lock"))
     {
         bail!("invalid Git ref name '{name}'");
+    }
+    Ok(())
+}
+
+fn update_branch_ref_cas(dot_git_dir: &Path, ref_name: &str, new_oid: &str, expected_old: Option<&str>) -> Result<()> {
+    if ref_name != "HEAD" { validate_strict_git_ref_name(ref_name)?; }
+    let mut cur = dot_git_dir.to_path_buf();
+    for seg in ref_name.split('/') {
+        cur.push(seg);
+        if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            bail!("refusing to write ref '{ref_name}' through symlink '{}'", cur.display());
+        }
+    }
+    let mut cmd = clean_git_in(dot_git_dir);
+    cmd.args(["-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", ref_name, new_oid]);
+    if ref_name != "HEAD" || expected_old.is_some() {
+        cmd.arg(expected_old.map(str::to_string).unwrap_or_else(|| GitOid::ZERO.to_string()));
+    }
+    let out = cmd.output()
+        .with_context(|| format!("spawn git update-ref {ref_name} in {}", dot_git_dir.display()))?;
+    if !out.status.success() {
+        bail!(
+            "git update-ref {ref_name} failed in {} (concurrent native Git update?): {}",
+            dot_git_dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
     Ok(())
 }
@@ -116,22 +198,19 @@ pub(crate) fn write_alternates_atomic(alt_path: &Path, body: &str) -> Result<()>
 }
 
 /// Ensure a line's native `.git/` control directory exists (either directly or linked via
-/// `.layr-git/`), pointing `objects/info/alternates` to `pool.git_objects_dir()`.
-pub fn sync_line_dot_git(line_dir: &Path, dot_git_dir: &Path, pool: &ObjectPool, branch_name: &str, head_oid: Option<&GitOid>, all_main_refs: &BTreeMap<String, GitOid>) -> Result<()> {
-    sync_line_dot_git_with_alternates(line_dir, dot_git_dir, pool, branch_name, head_oid, all_main_refs, &[])
-}
-
-/// Ensure a line's native `.git/` control directory exists (either directly or linked via
 /// `.layr-git/`), pointing `objects/info/alternates` to `pool.git_objects_dir()` plus each
 /// existing directory in `extra_alternates`.
 pub fn sync_line_dot_git_with_alternates(
-    line_dir: &Path,
-    dot_git_dir: &Path,
-    pool: &ObjectPool,
-    branch_name: &str,
-    head_oid: Option<&GitOid>,
-    all_main_refs: &BTreeMap<String, GitOid>,
-    extra_alternates: &[PathBuf],
+    line_dir: &Path, dot_git_dir: &Path, pool: &ObjectPool, branch_name: &str,
+    head_oid: Option<&GitOid>, all_main_refs: &BTreeMap<String, GitOid>, extra_alternates: &[PathBuf],
+) -> Result<()> {
+    sync_line_dot_git_cas(line_dir, dot_git_dir, pool, branch_name, head_oid, all_main_refs, extra_alternates, None)
+}
+
+pub(crate) fn sync_line_dot_git_cas(
+    line_dir: &Path, dot_git_dir: &Path, pool: &ObjectPool, branch_name: &str,
+    head_oid: Option<&GitOid>, all_main_refs: &BTreeMap<String, GitOid>, extra_alternates: &[PathBuf],
+    expected_old_head: Option<Option<&str>>,
 ) -> Result<()> {
     fs::create_dir_all(dot_git_dir.join("objects/info"))?;
     fs::create_dir_all(dot_git_dir.join("refs/heads"))?;
@@ -166,10 +245,51 @@ pub fn sync_line_dot_git_with_alternates(
     // failed, a same-OID retry will still re-run full index synchronization.
     let branch_ref = format!("refs/heads/{branch_name}");
     validate_git_ref_name(&branch_ref)?;
-    let synced_marker = dot_git_dir.join("layr-index-synced");
-    let prev_synced_oid = fs::read_to_string(&synced_marker)
-        .ok()
-        .map(|s| s.trim().to_string());
+    let synced_marker = dot_git_dir.join(INDEX_SYNCED_MARKER);
+    let prev_synced_res = read_synced_index_head_checked(dot_git_dir);
+    let prev_synced_oid = prev_synced_res.as_ref().ok().and_then(|o| o.clone());
+    let head_path = dot_git_dir.join("HEAD");
+    let had_head_file = head_path.exists();
+    let index_exists = dot_git_dir.join("index").symlink_metadata().is_ok();
+    if !had_head_file && (prev_synced_oid.is_some() || index_exists || prev_synced_res.is_err()) {
+        bail!("refusing to overwrite Git state in {} while HEAD is missing", dot_git_dir.display());
+    }
+    let mut validated_cas_old: Option<Option<String>> = None;
+    if let Some(oid) = head_oid && let Some(exp_opt) = expected_old_head {
+        let detached_now = is_expected_detached_branch(dot_git_dir, &branch_ref);
+        let target_ref = if detached_now { "HEAD" } else { &branch_ref };
+        let mut prev_now = resolve_git_ref_oid(dot_git_dir, target_ref);
+        if had_head_file {
+            let cur_head = fs::read_to_string(&head_path).with_context(|| format!("read {}", head_path.display()))?;
+            let trimmed = cur_head.trim();
+            let valid_head = if detached_now {
+                if GitOid::from_hex(trimmed).is_ok() {
+                    if prev_now.is_none() { prev_now = Some(trimmed.to_string()); }
+                    prev_now.as_deref() == Some(trimmed)
+                } else {
+                    prev_now.is_none() && trimmed == format!("ref: {branch_ref}")
+                }
+            } else {
+                trimmed == format!("ref: {branch_ref}")
+            };
+            if !valid_head {
+                bail!("refusing to overwrite unexpected Git HEAD ({trimmed}) in {}", dot_git_dir.display());
+            }
+        }
+        let oid_hex = oid.to_string();
+        let cas_target = match (exp_opt, prev_now.as_deref()) {
+            (None, None) => Some(None),
+            (None, Some(po)) if po == oid_hex => Some(Some(po.to_string())),
+            (Some(_), None) if !had_head_file && prev_synced_oid.is_none() => Some(None),
+            (Some(exp), Some(po)) if po == exp || po == oid_hex || prev_synced_oid.as_deref() == Some(po) => Some(Some(po.to_string())),
+            _ => None,
+        };
+        let Some(old) = cas_target else {
+            bail!("refusing to overwrite concurrent native Git ref '{target_ref}' in {} (expected {:?}, found {:?})",
+                dot_git_dir.display(), exp_opt, prev_now);
+        };
+        validated_cas_old = Some(old);
+    }
 
     // Write refs for `Layer("main")` ONLY, deferring `branch_ref` until after `.git/index`
     // sync succeeds so a failed `read-tree --reset` never advances `branch_ref` and a same-OID
@@ -211,17 +331,28 @@ pub fn sync_line_dot_git_with_alternates(
 
     // A Git ref cannot be both a branch and a namespace (e.g. topic and
     // topic/nested). Keep the line's commit as detached HEAD in that case.
-    let detached = head_oid.is_some() && (validate_strict_git_ref_name(&branch_ref).is_err()
-        || dot_git_dir.join(&branch_ref).symlink_metadata().is_ok_and(|m| m.is_dir()));
+    let detached = head_oid.is_some() && is_expected_detached_branch(dot_git_dir, &branch_ref);
     let prev_oid = resolve_git_ref_oid(dot_git_dir, if detached { "HEAD" } else { &branch_ref });
-    let head_path = dot_git_dir.join("HEAD");
     if let Some(oid) = head_oid {
         let oid_hex = oid.to_string();
-        let index_path = dot_git_dir.join("index");
-        let index_exists = index_path.is_file();
-        // Git needs HEAD before read-tree. Advance an existing tip only after index sync.
-        if !detached || !head_path.exists() {
+        let cas_old = match &validated_cas_old {
+            Some(old) => old.as_deref(),
+            None => prev_oid.as_deref(),
+        };
+        let target_ref = if detached { "HEAD" } else { &branch_ref };
+        let fresh_mirror = !had_head_file && prev_oid.is_none() && !index_exists;
+        // Git needs HEAD before read-tree. On a fresh mirror, publish ref/HEAD before read-tree so
+        // a failed ref update leaves neither HEAD nor index; otherwise advance ref after index sync.
+        struct TempHead<'a>(&'a Path, bool);
+        impl Drop for TempHead<'_> { fn drop(&mut self) { if self.1 { let _ = fs::remove_file(self.0); } } }
+        let mut temp_head = TempHead(&head_path, false);
+        if !detached || !had_head_file {
             fs::write(&head_path, format!("ref: {branch_ref}\n"))?;
+            temp_head.1 = fresh_mirror;
+        }
+        if fresh_mirror {
+            update_branch_ref_cas(dot_git_dir, target_ref, &oid_hex, cas_old)?;
+            temp_head.1 = false;
         }
 
         // Upgrade preservation: if an existing line already has `refs/heads/<branch> == oid_hex`
@@ -233,8 +364,7 @@ pub fn sync_line_dot_git_with_alternates(
         let mut preserve_staged_index = false;
         let mut skip_read_tree = false;
         if upgrade_same_head {
-            let diff_out = clean_git_cmd().current_dir(dot_git_dir).arg("--no-replace-objects").arg("--git-dir").arg(dot_git_dir)
-                .args(["diff-index", "--cached", "--quiet", &oid_hex]).output()
+            let diff_out = clean_git_in(dot_git_dir).args(["diff-index", "--cached", "--quiet", &oid_hex]).output()
                 .with_context(|| format!("spawn git diff-index --cached --quiet {oid_hex} in {}", dot_git_dir.display()))?;
             match diff_out.status.code() {
                 Some(0) => skip_read_tree = true,
@@ -249,8 +379,7 @@ pub fn sync_line_dot_git_with_alternates(
                 || !index_exists);
         if needs_index_sync {
             if !skip_read_tree {
-                let rt_out = clean_git_cmd().current_dir(dot_git_dir).arg("--no-replace-objects").arg("--git-dir").arg(dot_git_dir)
-                    .args(["read-tree", "--reset", &oid_hex]).output()
+                let rt_out = clean_git_in(dot_git_dir).args(["read-tree", "--reset", &oid_hex]).output()
                     .with_context(|| format!("spawn git read-tree --reset {oid_hex} in {}", dot_git_dir.display()))?;
                 if !rt_out.status.success() {
                     bail!("git read-tree --reset {oid_hex} failed in {} (exit {:?}): {}", dot_git_dir.display(), rt_out.status.code(), String::from_utf8_lossy(&rt_out.stderr).trim());
@@ -299,12 +428,14 @@ pub fn sync_line_dot_git_with_alternates(
                     );
                 }
             }
-            fs::write(&synced_marker, format!("{oid_hex}\n"))?;
         }
-        if detached {
-            fs::write(&head_path, format!("{oid_hex}\n"))?;
-        } else {
-            write_git_ref_checked(dot_git_dir, &branch_ref, &oid_hex)?;
+        // Write ref/HEAD (using Git's own ref lock + expected-old-OID CAS) before the sync marker
+        // so concurrent readers never see (DB=new, marker=new, HEAD=old) and native commits win.
+        if !fresh_mirror {
+            update_branch_ref_cas(dot_git_dir, target_ref, &oid_hex, cas_old)?;
+        }
+        if needs_index_sync {
+            fs::write(&synced_marker, format!("{oid_hex}\n"))?;
         }
     } else {
         if prev_oid.is_some() || prev_synced_oid.is_some() {

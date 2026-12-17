@@ -12,13 +12,6 @@ pub struct MergeOutcome {
     pub auto_resolved: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StructuredConflict {
-    pub base: Option<Vec<u8>>,
-    pub ours: Option<Vec<u8>>,
-    pub theirs: Option<Vec<u8>>,
-}
-
 pub const CONFLICT_START: &str = "<<<<<<< ours";
 pub const CONFLICT_BASE: &str = "||||||| base";
 pub const CONFLICT_MID: &str = "=======";

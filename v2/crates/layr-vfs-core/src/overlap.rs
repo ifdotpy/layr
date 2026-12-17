@@ -100,7 +100,7 @@ impl OverlapRegistry {
         self.notify_dirty_listener(line_name, rel_path, seq);
     }
 
-    /// Remove a path from `line_name`'s dirty set in `O(1)`.
+    #[cfg(test)]
     pub fn unmark_dirty(&self, line_name: &str, rel_path: &str) {
         if rel_path.is_empty() {
             return;
@@ -166,7 +166,7 @@ impl OverlapRegistry {
         self.replace_line_dirty(line_name, std::iter::empty::<String>());
     }
 
-    /// Sorted dirty paths currently tracked for `line_name`.
+    #[cfg(test)]
     pub fn dirty_paths_for(&self, line_name: &str) -> Vec<String> {
         let g = self.inner.read().unwrap();
         let mut out: Vec<String> = g
@@ -192,14 +192,6 @@ impl OverlapRegistry {
                     .collect()
             })
             .unwrap_or_default();
-        out.sort();
-        out
-    }
-
-    /// Return all line names currently tracked in this overlap registry.
-    pub fn tracked_lines(&self) -> Vec<String> {
-        let g = self.inner.read().unwrap();
-        let mut out: Vec<String> = g.line_to_paths.keys().cloned().collect();
         out.sort();
         out
     }
@@ -326,7 +318,7 @@ impl FsMonitorLog {
         tick
     }
 
-    /// Record multiple mutated paths under one clock tick (e.g. `rename(from, to)`).
+    #[cfg(test)]
     pub fn record_changes<I, S>(&self, paths: I) -> u64
     where
         I: IntoIterator<Item = S>,

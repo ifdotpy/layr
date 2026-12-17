@@ -332,6 +332,7 @@ fn run_impl(
     repo: &Repo, mut spec: RunSpec, host: Option<&dyn RunHost>, on_failure: Option<FailureHook<'_>>,
     gate: Option<&mut GateCaches>,
 ) -> Result<RunResult> {
+    repo.check_rev_git_head_synced(spec.line_context.as_deref(), &spec.rev)?;
     let commit_oid = repo
         .resolve_single_rev(spec.line_context.as_deref(), "main", &spec.rev)?
         .ok_or_else(|| anyhow!("cannot resolve revision '{}'", spec.rev))?;
@@ -1039,6 +1040,7 @@ impl<'a> QueueTempLineGuard<'a> {
 impl Drop for QueueTempLineGuard<'_> {
     fn drop(&mut self) {
         let _ = self.repo.line_delete(&self.name, true);
+        let _ = self.repo.sweep_trash();
         let _ = fs::remove_file(&self.marker);
     }
 }
@@ -1055,14 +1057,17 @@ fn acquire_queue_drain_lock_and_sweep(repo: &Repo) -> Result<fs::File> {
     lock_file.lock()?;
     // Sweep ONLY temporary lines explicitly marked as queue-owned by a previous crashed drain.
     if let Ok(rd) = fs::read_dir(&lock_dir) {
+        let mut cleaned = false;
         for entry in rd.flatten() {
             let fname = entry.file_name();
             let s = fname.to_string_lossy();
             if let Some(line_name) = s.strip_prefix(".owned-line-") {
                 let _ = repo.line_delete(line_name, true);
                 let _ = fs::remove_file(entry.path());
+                cleaned = true;
             }
         }
+        if cleaned { let _ = repo.sweep_trash(); }
     }
     Ok(lock_file)
 }

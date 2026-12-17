@@ -263,10 +263,10 @@ mod tests {
             .unwrap()
             .set_modified(old_time);
 
-        let sweep = if crate::adapters::registry::check_runtime_gate("cargo", "sweep", &agent_root).is_ok() {
-            CacheManager::sweep_line_cache(&repo, "agent-1", "target", "cargo").unwrap()
+        let sweep = if crate::adapters::registry::check_runtime_gate("cargo", "sweep", &agent_root, Some(Path::new("target"))).is_ok() {
+            CacheManager::sweep_line_cache_path(&repo, "agent-1", "target", "target", "cargo").unwrap()
         } else {
-            let err = CacheManager::sweep_line_cache(&repo, "agent-1", "target", "cargo").unwrap_err();
+            let err = CacheManager::sweep_line_cache_path(&repo, "agent-1", "target", "target", "cargo").unwrap_err();
             assert!(
                 err.to_string().contains("unsupported_version"),
                 "expected unsupported_version when host cargo is below sweep floor, got: {err:#}"
@@ -2809,7 +2809,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let d = decl("node_modules", "pnpm");
         let child = PathBuf::from(repo.line_new("child", Some(&c1), None).unwrap().path);
         let rep = CacheManager::materialize_into_line(&repo, "child", &d, &c1).unwrap();
-        if crate::adapters::registry::check_runtime_gate("pnpm", "relocate", &child).is_ok() {
+        if crate::adapters::registry::check_runtime_gate("pnpm", "relocate", &child, Some(Path::new("node_modules"))).is_ok() {
             assert!(rep.warm_hit, "{:?}", rep.diagnostic);
             assert_eq!(fs::read_link(rep.native_dir.join("demo")).unwrap(), child.join("packages/demo"));
             assert_eq!(
@@ -2903,7 +2903,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             assert!(!warm.managed_links.contains_key("out"));
             warm.finish_mount(&repo, &format!("fuse{i}"), &mount, Some(&c1)).unwrap();
             let ninja_admitted =
-                crate::adapters::registry::check_runtime_gate("ninja", "relocate", &child).is_ok();
+                crate::adapters::registry::check_runtime_gate("ninja", "relocate", &child, Some(Path::new("out"))).is_ok();
             for rep in [&rep, &warm.reports[0]] {
                 if ninja_admitted {
                     assert_eq!(rep.preserved, i == 1, "{:?}", rep.diagnostic);

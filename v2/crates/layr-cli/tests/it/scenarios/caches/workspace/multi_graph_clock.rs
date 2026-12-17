@@ -668,7 +668,7 @@ fn close_cache_owner_and_trash_safety_invariants() -> anyhow::Result<()> {
     let run = |dir: &Path, args: &[&str]| run_layr(&home, dir, args);
     run(&main, &["snap", "-m", "base"]);
 
-    // 1. Daemonless close cleans synchronously and leaves no `.layr-trash` behind.
+    // 1. Daemonless close retires in O(1) to `.layr-trash` and spawns a detached trash sweeper.
     run(&main, &["fork", "daemonless-close"]);
     let dcache = repo.project_dir.join("caches/daemonless-close/target");
     fs::create_dir_all(&dcache)?;
@@ -676,6 +676,11 @@ fn close_cache_owner_and_trash_safety_invariants() -> anyhow::Result<()> {
     run(&main, &["close", "--force", "daemonless-close"]);
     assert!(!repo.project_dir.join("caches/daemonless-close").exists());
     let trash_dir = repo.project_dir.join(".layr-trash");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        if trash_dir.read_dir().map(|mut it| it.next().is_none()).unwrap_or(true) { break; }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
     assert!(trash_dir.read_dir().map(|mut it| it.next().is_none()).unwrap_or(true));
 
     // 2. Legacy project DB at `.layr-trash/meta.sqlite` blocks sweeping completely.
@@ -741,7 +746,7 @@ fn close_cache_owner_and_trash_safety_invariants() -> anyhow::Result<()> {
     let ck_child = repo.project_dir.join("checkpoints").join(ck_line.storage_key()).join("child");
     fs::create_dir_all(&ck_child)?;
     fs::copy(repo.project_dir.join("meta.sqlite"), ck_child.join("meta.sqlite"))?;
-    repo.line_delete_with("ck-deferred", false, true)?;
+    repo.line_delete("ck-deferred", false)?;
     assert!(ck_child.join("meta.sqlite").is_file(), "deferred close must not relocate nested checkpoint DB");
 
     let db_in_git = repo.line_new("db-in-git", None, None)?;

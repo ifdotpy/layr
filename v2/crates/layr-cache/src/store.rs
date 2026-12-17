@@ -103,7 +103,7 @@ pub fn verify_unbumpable_dir(
             "cannot verify unbumpable input '{}' for unknown cache adapter '{name}'", unbumpable[0]
         )));
     }
-    crate::adapters::registry::check_runtime_gate(name, "relocate", workspace_root)?;
+    crate::adapters::registry::check_runtime_gate(name, "relocate", workspace_root, Some(Path::new(cache_rel_path)))?;
     let rctx = RelocateContext {
         old_root: old_root.map(Path::to_path_buf)
             .or_else(|| origin.as_ref().and_then(|o| o.origin_root.as_deref()).map(PathBuf::from)),
@@ -135,7 +135,7 @@ fn relocate_dir(
         cache_rel_path: cache_rel_path.to_string(),
         baseline_mtime: ctx_origin.map_or(entry_baseline_mtime, |o| o.baseline_mtime),
     };
-    crate::adapters::registry::check_runtime_gate(adapter_name, "relocate", workspace_root)?;
+    crate::adapters::registry::check_runtime_gate(adapter_name, "relocate", workspace_root, Some(Path::new(cache_rel_path)))?;
     let rep = adapter_for_name(adapter_name).relocate(&rctx)?;
     let eff_baseline = rep
         .baseline_mtime
@@ -169,84 +169,65 @@ fn relocate_and_verify(
 }
 
 const MAX_WARNING_SUMMARY_BYTES: usize = 512;
+const MAX_WARNING_SUMMARY_ITEMS: usize = 4;
+const WARNING_SUFFIX_RESERVE_BYTES: usize = 32;
+const TRUNCATION_SUFFIX: &str = "...";
 
 fn truncate_diagnostic(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes { return text.to_string(); }
-    let suffix = "...";
-    let end = text.floor_char_boundary(max_bytes.saturating_sub(suffix.len()));
-    format!("{}{suffix}", &text[..end])
-}
-
-fn warning_category(w: &str) -> &str {
-    if w.contains("unbumpable input") {
-        "unbumpable"
-    } else if w.contains("corrupted") {
-        "corrupted"
-    } else {
-        w.split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or("")
-    }
-}
-
-fn round_robin_by_category(warnings: &[String]) -> Vec<&str> {
-    let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    let mut cats: Vec<Vec<&str>> = Vec::new();
-    for w in warnings {
-        let key = warning_category(w);
-        if let Some(&idx) = index.get(key) {
-            if cats[idx].len() < MAX_WARNING_SUMMARY_BYTES { cats[idx].push(w.as_str()); }
-        } else if cats.len() < MAX_WARNING_SUMMARY_BYTES {
-            index.insert(key, cats.len());
-            cats.push(vec![w.as_str()]);
-        }
-    }
-    let mut ordered = Vec::new();
-    for depth in 0..MAX_WARNING_SUMMARY_BYTES {
-        let mut added = false;
-        for list in &cats {
-            if let Some(&item) = list.get(depth) {
-                ordered.push(item);
-                added = true;
-                if ordered.len() >= MAX_WARNING_SUMMARY_BYTES { return ordered; }
-            }
-        }
-        if !added { break; }
-    }
-    ordered
+    let end = text.floor_char_boundary(max_bytes.saturating_sub(TRUNCATION_SUFFIX.len()));
+    format!("{}{TRUNCATION_SUFFIX}", &text[..end])
 }
 
 fn summarize_warnings(warnings: &[String]) -> Option<String> {
     if warnings.is_empty() { return None; }
     let joined = warnings.join("; ");
     if joined.len() <= MAX_WARNING_SUMMARY_BYTES { return Some(joined); }
-    let ordered = round_robin_by_category(warnings);
-    let per_item_cap = if warnings.len() > 1 {
-        (MAX_WARNING_SUMMARY_BYTES - 32) / warnings.len().min(4)
+    fn category(w: &str) -> &str {
+        if w.contains("unbumpable input") { "unbumpable" }
+        else if w.contains("corrupted") { "corrupted" }
+        else { w.split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or("") }
+    }
+    let (mut seen, mut picks) = (std::collections::HashSet::new(), Vec::with_capacity(MAX_WARNING_SUMMARY_ITEMS));
+    for (i, w) in warnings.iter().enumerate() {
+        if seen.insert(category(w)) {
+            picks.push(i);
+            if picks.len() == MAX_WARNING_SUMMARY_ITEMS { break; }
+        }
+    }
+    for i in 0..warnings.len() {
+        if picks.len() == MAX_WARNING_SUMMARY_ITEMS { break; }
+        if !picks.contains(&i) { picks.push(i); }
+    }
+    let per_item = if warnings.len() > 1 {
+        (MAX_WARNING_SUMMARY_BYTES - WARNING_SUFFIX_RESERVE_BYTES) / warnings.len().min(MAX_WARNING_SUMMARY_ITEMS)
     } else {
         MAX_WARNING_SUMMARY_BYTES
     };
     let mut out = String::new();
-    for (idx, w) in ordered.iter().enumerate() {
-        let piece = truncate_diagnostic(w, per_item_cap);
-        let omitted = warnings.len() - idx;
-        let suffix = format!(" (+{omitted} more)");
+    for (shown, &idx) in picks.iter().enumerate() {
+        let piece = truncate_diagnostic(&warnings[idx], per_item);
         let sep = if out.is_empty() { "" } else { "; " };
+        let omitted = warnings.len() - shown;
+        let suffix = format!(" (+{omitted} more)");
         if out.len() + sep.len() + piece.len() + suffix.len() <= MAX_WARNING_SUMMARY_BYTES {
             out.push_str(sep);
             out.push_str(&piece);
-        } else {
-            if out.is_empty() {
-                let rest = warnings.len() - 1;
-                let tail = if rest == 0 { "...".to_string() } else { format!("... (+{rest} more)") };
-                let avail = MAX_WARNING_SUMMARY_BYTES.saturating_sub(tail.len());
-                let end = w.floor_char_boundary(w.len().min(avail));
-                out.push_str(&w[..end]);
-                out.push_str(&tail);
-            } else {
-                out.push_str(&suffix);
-            }
-            return Some(out);
+            continue;
         }
+        if out.is_empty() {
+            let rest = warnings.len() - 1;
+            let tail = if rest == 0 { TRUNCATION_SUFFIX.into() } else { format!("{TRUNCATION_SUFFIX} (+{rest} more)") };
+            let avail = MAX_WARNING_SUMMARY_BYTES.saturating_sub(tail.len());
+            out.push_str(&warnings[idx][..warnings[idx].floor_char_boundary(warnings[idx].len().min(avail))]);
+            out.push_str(&tail);
+        } else {
+            out.push_str(&suffix);
+        }
+        return Some(out);
     }
+    let omitted = warnings.len() - picks.len();
+    if omitted > 0 { out.push_str(&format!(" (+{omitted} more)")); }
     Some(out)
 }
 
@@ -768,19 +749,6 @@ impl CacheManager {
         Self::restore_line(repo, &line, cache_name, cache_decl, commit_oid, platform, direct_unpack)
     }
 
-    pub fn restore_declared(repo: &Repo, line: &LineRecord, name: &str, decl: &CacheDecl) -> Result<MaterializeReport> {
-        Self::restore_staged(repo, line, name, decl, &[])
-    }
-
-    /// The next check in the same gate can use the previous check's private generation.
-    pub fn restore_staged(repo: &Repo, line: &LineRecord, name: &str, decl: &CacheDecl,
-        staged: &[CacheEntryRecord]) -> Result<MaterializeReport> {
-        let mut batch = RestoreBatch::for_workspace(line);
-        let report = Self::restore_for_batch(repo, line, name, decl, staged, &mut batch)?;
-        batch.include(decl, &report);
-        batch.finish(Path::new(&line.path));
-        Ok(report)
-    }
 
     /// Validate changed inputs before publishing a graph. Clamp unchanged
     /// inputs only after every declaration has been considered.
@@ -1164,16 +1132,6 @@ impl CacheManager {
         Ok(rep)
     }
 
-    /// Run a cache adapter's `sweep()` against a line's materialized native cache directory.
-    pub fn sweep_line_cache(
-        repo: &Repo,
-        line_name: &str,
-        cache_name: &str,
-        adapter: &str,
-    ) -> Result<SweepReport> {
-        Self::sweep_line_cache_path(repo, line_name, cache_name, cache_name, adapter)
-    }
-
     /// Run a cache adapter's `sweep()` for a specific declared cache path.
     pub fn sweep_line_cache_path(
         repo: &Repo,
@@ -1191,7 +1149,7 @@ impl CacheManager {
             .map(|l| PathBuf::from(l.path))
             .filter(|p| p.is_dir())
             .ok_or_else(|| anyhow::anyhow!("line '{line_name}' workspace directory not found"))?;
-        crate::adapters::registry::check_runtime_gate(adapter, "sweep", &line_root)?;
+        crate::adapters::registry::check_runtime_gate(adapter, "sweep", &line_root, Some(Path::new(decl_path)))?;
         adapter_for_name(adapter).sweep(&native_dir)
     }
 

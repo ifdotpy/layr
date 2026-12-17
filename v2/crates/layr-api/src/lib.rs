@@ -107,6 +107,9 @@ pub struct StatusReport {
     /// Computed 0-2 suggested next actions based on exact line state.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next: Vec<String>,
+    /// Warning when native Git `HEAD` in this line drifted from Layr's recorded `main` head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_head_warning: Option<String>,
 }
 
 // =============================================================================
@@ -408,6 +411,7 @@ mod tests {
             latest_checkpoint: None,
             checks_at_head: Vec::new(),
             next: Vec::new(),
+            git_head_warning: None,
         };
         let v = serde_json::to_value(&rep).unwrap();
         assert_eq!(v["line"], "main");

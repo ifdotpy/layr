@@ -1184,7 +1184,6 @@ impl PeerServer {
     pub fn local_addr(&self) -> SocketAddr { self.local_addr }
     pub fn http_url(&self) -> String { format!("http://{}", self.local_addr) }
     pub fn peer_url(&self) -> String { format!("peer://{}", self.local_addr) }
-    pub fn pair_code(&self) -> Option<String> { self.pair_state.as_ref().map(|s| s.code()) }
     pub fn pair_state(&self) -> Option<Arc<PeerPairState>> { self.pair_state.clone() }
     /// Gracefully stop accepting new connections.
     pub fn shutdown(mut self) { self.stop_inner(); }

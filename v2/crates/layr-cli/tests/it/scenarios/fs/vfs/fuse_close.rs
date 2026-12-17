@@ -128,8 +128,8 @@ fn dead_host_force_close_detaches_enotconn_mount_and_core_guard_blocks_raw_delet
     // Hard-kill host so the kernel FUSE mount stays behind returning ENOTCONN.
     host.kill_hard();
 
-    // 1. Raw core `line_delete_with(force=true)` must refuse to delete DB row while ENOTCONN mount exists.
-    assert!(repo.line_delete_with("dead-line", true, false).is_err());
+    // 1. Raw core `line_delete(force=true)` must refuse to delete DB row while ENOTCONN mount exists.
+    assert!(repo.line_delete("dead-line", true).is_err());
     assert!(repo.get_line("dead-line")?.is_some());
 
     // 2. Non-forced `layr close` must refuse and leave line + mount intact.

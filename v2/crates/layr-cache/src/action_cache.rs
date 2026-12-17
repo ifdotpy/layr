@@ -547,6 +547,8 @@ fn object_only_flag(arg: &str) -> bool {
         | "-fvisibility-inlines-hidden" | "-fno-strict-aliasing" | "-fno-common"
         | "-fcolor-diagnostics" | "-fno-color-diagnostics" | "-fno-math-errno"
         | "-fno-signed-zeros" | "-fsigned-zeros"
+        | "-funwind-tables" | "-fno-unwind-tables"
+        | "-fasynchronous-unwind-tables" | "-fno-asynchronous-unwind-tables"
         | "-frecord-command-line" | "-frecord-gcc-switches" | "-grecord-command-line"
         | "-gno-record-command-line" | "-gno-record-gcc-switches" | "-fno-record-command-line"
         | "-fno-record-gcc-switches" | "-grecord-gcc-switches"

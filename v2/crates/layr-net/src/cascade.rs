@@ -5,7 +5,7 @@ use crate::protocol::{net_runtime, validate_raw_blob_frame, PeerClient};
 use crate::remote::{effective_remotes, RemoteTransport, S3Store};
 use anyhow::Result;
 use layr_cache::{ActionCacheRemote, RemoteActionGet};
-use layr_core::{CacheSyncPolicy, GlobalConfig, LocalPeerConfig, RemotePolicyConfig, Repo};
+use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo};
 use layr_objects::{GitOid, ObjectId, ObjectPool, ReadThroughFetcher};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -136,24 +136,6 @@ impl ReadThroughCascade {
             prefetch_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         })
-    }
-
-    /// Build a cascade directly from `(name, priority, url)` tuples for programmatic use.
-    pub fn from_remotes(
-        local_peer: LocalPeerConfig,
-        remote_specs: Vec<(String, RemotePolicyConfig)>,
-        objects_dir: Option<PathBuf>,
-    ) -> Result<Self> {
-        let mut cfg = GlobalConfig {
-            peer: local_peer,
-            remotes: Default::default(),
-            defaults: Default::default(),
-            author: None,
-        };
-        for (name, policy) in remote_specs {
-            cfg.remotes.insert(name, policy);
-        }
-        Self::from_config(&cfg, objects_dir)
     }
 
     /// Return the configured remotes in cascade resolution order `(name, priority)`.
@@ -430,7 +412,6 @@ const ACTION_PEER_BACKOFF_SECS: u64 = 15;
 #[derive(Clone, Debug)]
 struct ActionPeerEndpoint {
     name: String,
-    priority: u32,
     client: PeerClient,
     backoff_file: PathBuf,
 }
@@ -489,7 +470,6 @@ impl PeerActionCache {
                         let tag = hex::encode(&blake3::hash(base_url.as_bytes()).as_bytes()[..8]);
                         peers.push(ActionPeerEndpoint {
                             name,
-                            priority: policy.priority,
                             client,
                             backoff_file: backoff_dir.join(format!("action-{tag}.ts")),
                         });
@@ -506,13 +486,6 @@ impl PeerActionCache {
             peers,
             last_degraded: Arc::new(Mutex::new(None)),
         }))
-    }
-
-    pub fn ordered_peer_names(&self) -> Vec<(String, u32)> {
-        self.peers
-            .iter()
-            .map(|p| (p.name.clone(), p.priority))
-            .collect()
     }
 
     /// Return the most recent degraded-mode diagnostic emitted by this instance (for diagnostics/tests).

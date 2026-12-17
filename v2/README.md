@@ -342,6 +342,11 @@ Other merge drivers and other attributes are not supported.
 FUSE lines. Ignored untracked files, including an ignored `.env`, are discarded
 with the line. Unsaved tracked and private changes still prevent closing.
 
+In a LayrFS line, `.git` is a symlink to `<project>/git/<storage-key>.git` so
+Git state stays isolated per line and outside the FUSE overlay. Scripts that
+resolve the checkout root should use `git rev-parse --show-toplevel` rather
+than taking the parent of `git rev-parse --git-common-dir`.
+
 ## Workspaces on macOS
 
 Mount the project with the updated LayrFS extension to create live lines

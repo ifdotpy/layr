@@ -156,3 +156,33 @@ fn e2e_v23_unified_cli_surface_and_legacy_aliases() {
 
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn ls_lines_aliases_and_snap_prints_line_name() {
+    let home = tmp_dir("ls-snap-scope");
+    layr_ok(&home, None, &["init", "app"]);
+    let main_dir = home.join("projects/app/lines/main");
+    fs::write(main_dir.join("a.txt"), "v1\n").unwrap();
+    let main_snap = layr_ok(&home, Some(&main_dir), &["snap", "-m", "main commit"]);
+    assert!(main_snap.starts_with("[main "), "expected [main <sha>], got: {main_snap}");
+
+    layr_ok(&home, Some(&main_dir), &["fork", "feat-ui"]);
+    let feat_dir = home.join("projects/app/lines/feat-ui");
+    fs::write(feat_dir.join("a.txt"), "v2\n").unwrap();
+    let feat_snap = layr_ok(&home, Some(&feat_dir), &["snap", "-m", "feat commit"]);
+    assert!(feat_snap.starts_with("[feat-ui "), "expected [feat-ui <sha>], got: {feat_snap}");
+
+    let fork_list = layr_ok(&home, Some(&main_dir), &["fork", "--list"]);
+    let ls_out = layr_ok(&home, Some(&main_dir), &["ls"]);
+    let lines_out = layr_ok(&home, Some(&main_dir), &["lines"]);
+    assert_eq!(ls_out, fork_list);
+    assert_eq!(lines_out, fork_list);
+    assert!(ls_out.contains("feat-ui"));
+
+    // `layr ls extra` must fail rather than creating a new line named `extra`.
+    let bad = run_layr(&home, Some(&main_dir), &["ls", "extra"]);
+    assert!(!bad.status.success(), "layr ls extra should fail");
+    assert!(!home.join("projects/app/lines/extra").exists());
+
+    let _ = fs::remove_dir_all(&home);
+}

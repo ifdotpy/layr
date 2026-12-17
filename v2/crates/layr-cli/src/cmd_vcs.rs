@@ -224,6 +224,9 @@ pub fn cmd_status(ctx: &CliCtx, paths: Vec<String>, all_overlaps: bool) -> Resul
         let heads: Vec<String> = st.layer_heads.iter().map(|(l, oid)| format!("{l}@{}", short_oid(oid))).collect();
         println!("Heads:   {}", heads.join("  "));
     }
+    if let Some(ref w) = st.git_head_warning {
+        println!("Warning: {w}");
+    }
     if st.base_ahead > 0 || st.base_behind > 0 { println!("vs main: {} ahead, {} behind", st.base_ahead, st.base_behind); }
     if let Some(ref ck) = st.latest_checkpoint {
         println!("Ckpt:    epoch {}{}", ck.epoch, ck.label.as_deref().map(|l| format!(" ({l})")).unwrap_or_default());
@@ -447,7 +450,12 @@ pub fn cmd_commit(ctx: &CliCtx, message: String, layer: Option<String>, amend: b
     ctx.emit_or(&commits, || {
         for c in &commits {
             let base = c.on_base.as_ref().map(|b| format!(" (on base {})", short_oid(&b.to_hex()))).unwrap_or_default();
-            println!("[{} {}]{base} {}", c.layer, short_oid(&c.oid), c.message.lines().next().unwrap_or(""));
+            let scope = if c.layer == layr_core::MAIN_LAYER {
+                line.clone()
+            } else {
+                format!("{line}/{}", c.layer)
+            };
+            println!("[{scope} {}]{base} {}", short_oid(&c.oid), c.message.lines().next().unwrap_or(""));
         }
     })
 }
@@ -801,6 +809,11 @@ pub(crate) fn execute_land(
             bail!("expected target line '{merge_dest_line}' at {exp_oid}, actual {}; source untouched", actual.as_deref().unwrap_or("<missing>"));
         }
     }
+    // Check destination HEAD drift BEFORE `-m` auto-snap so a drifted target never leaves an
+    // orphaned commit on the source line.
+    if !queue && !extra.preview {
+        repo.check_rev_git_head_synced(Some(&line), &merge_dest_line)?;
+    }
     // Composite `-m`: auto-snapshot dirty `main` changes on the active line before landing/queueing.
     if let Some(msg) = extra.message {
         let (_, st) = query_status(ctx)?;
@@ -822,6 +835,7 @@ pub(crate) fn execute_land(
             check_queue_range(&existing.target_ref, &existing.head_oid)?;
             return Ok(LandOutcome::Queued(layr_collab::queue_change_with_expect(&repo, r, expect.as_deref())?));
         }
+        repo.check_rev_git_head_synced(Some(&line), rev_expr)?;
         let raw_target = target_ref.unwrap_or_else(|| "refs/heads/main".to_string());
         // Normalize short target names (e.g. `--target main`) to full attached ref (`refs/heads/main`).
         let q_target = if raw_target.starts_with("refs/") {
@@ -839,6 +853,7 @@ pub(crate) fn execute_land(
     }
 
     let source = rev.as_deref().unwrap_or(&line);
+    repo.check_rev_git_head_synced(Some(&line), source)?;
     let rebase_source_line = if extra.rebase && source != merge_dest_line {
         if repo.get_line(source)?.is_none() { bail!("--rebase requires source '{source}' to be an existing line"); }
         Some(source)
@@ -1384,13 +1399,10 @@ fn close_line_checked_at_tip(
     if let Some(moved) = tip_moved(&lr) { return Ok(moved); }
     let native = lr.mount_kind != "fuse";
     if native && !has_legacy_view(repo, &lr)? {
-        // Probe reaper availability BEFORE the cleanliness check so no blocking HTTP wait widens
-        // the window between checking cleanliness and deleting the line.
-        let defer = host_health(&ctx.home).is_some_and(|h| h.trash_reaper);
         if !force { repo.check_line_clean_for_delete_unlocked(name)?; }
-        repo.line_delete_with(name, true, defer)?;
+        repo.line_delete(name, true)?;
         drop(ws_lock);
-        if defer { crate::host_vfs::host_notify_reap(&ctx.home); }
+        crate::host_vfs::trigger_trash_reap(&ctx.home);
         return Ok(CloseOutcome::Closed);
     }
     let refresh_token = |lr: &layr_core::LineRecord| -> Result<Option<String>> {
@@ -1420,8 +1432,6 @@ fn close_line_checked_at_tip(
         if let Some(moved) = tip_moved(&lr) { return Ok(moved); }
         if recovered { token = refresh_token(&lr)?; }
     }
-    // Probe reaper availability BEFORE the final cleanliness check (no HTTP wait after detach).
-    let defer = host_health(&ctx.home).is_some_and(|h| h.trash_reaper);
     let mut attempt = 0;
     let detached = loop {
         attempt += 1;
@@ -1465,9 +1475,9 @@ fn close_line_checked_at_tip(
             format!("line '{name}' was detached and is now offline; restart `layr host` to remount it or pass --force")
         })?;
     }
-    crate::host_vfs::delete_with_fskit_manifest(repo, name, defer)?;
+    crate::host_vfs::delete_with_fskit_manifest(repo, name)?;
     drop(ws_lock);
-    if defer { crate::host_vfs::host_notify_reap(&ctx.home); }
+    crate::host_vfs::trigger_trash_reap(&ctx.home);
     Ok(CloseOutcome::Closed)
 }
 

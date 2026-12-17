@@ -76,7 +76,9 @@ enum Cmd {
     // =========================================================================
     /// Create project or open remote (`peer://`, `git://`, `s3://`)
     New {
+        /// Project name or remote URL (`peer://`, `git://`, `s3://`)
         src: Option<String>,
+        /// Local project name when opening a remote URL
         name: Option<String>,
         /// Import local Git repo
         #[arg(long)]
@@ -89,7 +91,7 @@ enum Cmd {
         #[arg(long, default_value_t = 10)]
         priority: u32,
     },
-    /// Create or list workspaces from a revision, live line or retained run
+    /// Create or list workspaces (shortcuts: `ls`, `lines`)
     #[command(after_help = "Use the run.id from a local work check to try an edit on the same input.\n  layr fork trial --from run:<id>")]
     Fork(cmd_surface::ForkOptions),
     /// Remove a workspace (pass `--reason` to record rejected approach for `why`)
@@ -486,6 +488,9 @@ struct SweepArgs {
     /// Keep run state younger than this many seconds
     #[arg(long, default_value_t = 3600)]
     grace_secs: u64,
+    /// Internal: drain `.layr-trash` across projects
+    #[arg(long, hide = true, conflicts_with_all = ["name", "dry_run", "grace_secs"])]
+    trash_only: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1151,6 +1156,7 @@ fn normalize_legacy_argv(argv: Vec<String>) -> Vec<String> {
         "watch" | "version" | "doctor" | "gc" | "config" => Some(&["sys", sub]),
         "init" => Some(&["new"]),
         "fetch" => Some(&["pull", "--fetch-only"]),
+        "ls" | "lines" => Some(&["fork", "--list"]),
         _ => None,
     };
     if let Some(prefix) = single {
@@ -1387,7 +1393,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 grace_secs,
                 max_cache_gb,
             } => cmd_net::cmd_gc(&ctx, stats, grace_secs, max_cache_gb)?,
-            SysCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs)?,
+            SysCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs, s.trash_only)?,
             SysCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
             SysCmd::Doctor => cmd_net::cmd_doctor(&ctx)?,
             SysCmd::Config { sub } => match sub {
@@ -1474,7 +1480,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             CacheCmd::Warm { name } => cmd_collab::cmd_cache_warm(&ctx, name)?,
             CacheCmd::FetchWarm(args) => cmd_collab::cmd_cache_fetch_warm(&ctx, args)?,
             CacheCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
-            CacheCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs)?,
+            CacheCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs, s.trash_only)?,
             CacheCmd::Clean => cmd_collab::cmd_cache_clean(&ctx)?,
             CacheCmd::Gc { max_gb } => cmd_collab::cmd_cache_gc(&ctx, max_gb)?,
             CacheCmd::Cc { args } => return cmd_collab::cmd_cache_cc(&ctx, args),
@@ -1630,7 +1636,6 @@ mod surface_tests {
         ("layer grant", "Multi-peer encrypted layer grant covered by layr-core/layr-net tests"),
         ("release", "Release/version bump workflow (covered by unit/release tests)"),
         ("sys config list", "Global config listing command"),
-        ("sys sweep", "Duplicate umbrella alias of `cache sweep`"),
         ("sys update", "Self-updater fetches GitHub releases over the network"),
         ("sys watch", "Long-running file watcher daemon"),
         ("trust grant", "Multi-peer encrypted trust grant requires peer key exchange"),

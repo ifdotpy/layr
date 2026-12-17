@@ -110,14 +110,6 @@ impl CostSnapshot {
     pub fn get(&self, c: Cost) -> u64 {
         self.0.get(&c).copied().unwrap_or(0)
     }
-
-    pub fn merge_from(&mut self, other: &CostSnapshot) {
-        for (&k, &v) in &other.0 {
-            if v > 0 {
-                *self.0.entry(k).or_insert(0) += v;
-            }
-        }
-    }
 }
 
 pub fn snapshot() -> CostSnapshot {
@@ -168,12 +160,6 @@ fn write_json_atomic(path: &Path, body: &str) -> Result<()> {
         return Err(err);
     }
     Ok(())
-}
-
-/// Write the current cost snapshot atomically via an exclusively created unique
-/// sibling temp file (never overwrites unrelated files, cleans up on any error).
-pub fn write_snapshot(path: &Path) -> Result<()> {
-    write_json_atomic(path, &format!("{}\n", serde_json::to_string_pretty(&snapshot())?))
 }
 
 /// Write the clap-resolved top-level command name and current cost snapshot atomically.

@@ -386,7 +386,7 @@ impl RawFileAtRev {
 
 /// Parse trailing Git-style `^`, `^N`, or `~N` parent suffixes (e.g. `HEAD~2`, `abc123^`, `main^~1`).
 /// Picks the rightmost operator so chained suffixes walk recursively from right to left.
-fn split_parent_suffix(rev: &str) -> Option<(&str, Vec<usize>)> {
+pub(crate) fn split_parent_suffix(rev: &str) -> Option<(&str, Vec<usize>)> {
     let tilde = rev.rfind('~');
     let caret = rev.rfind('^');
     match (tilde, caret) {

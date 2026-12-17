@@ -27,13 +27,6 @@ impl MtimePolicy {
         }
     }
 
-    pub fn with_default_lower(baseline_mtime: i64, default_lower_mtime: i64) -> Self {
-        Self {
-            baseline_mtime: AtomicI64::new(baseline_mtime),
-            default_lower_mtime: AtomicI64::new(default_lower_mtime.min(baseline_mtime)),
-        }
-    }
-
     #[inline]
     pub fn baseline_mtime(&self) -> i64 {
         self.baseline_mtime.load(Ordering::Acquire)

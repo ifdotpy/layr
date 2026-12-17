@@ -52,6 +52,7 @@ pub enum SnapshotEntryKind {
         mtime: i64,
         mtime_nsec: u32,
         has_explicit_mtime: bool,
+        has_explicit_mode: bool,
     },
     Dir {
         mode: u32,
@@ -59,6 +60,7 @@ pub enum SnapshotEntryKind {
         mtime_nsec: u32,
         in_upper: bool,
         has_explicit_mtime: bool,
+        has_explicit_mode: bool,
         opaque: bool,
         whiteouts: HashSet<String>,
         lower_ref: Option<LowerRef>,

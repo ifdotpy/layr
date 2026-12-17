@@ -22,6 +22,7 @@
 | `testkit_contracts` | `clean_status_strict_json_contract::overlayfs` | clean status strict json contract overlayfs |
 | `testkit_contracts` | `clean_status_strict_json_contract::plain` | clean status strict json contract plain |
 | `unified_aliases` | `e2e_v23_unified_cli_surface_and_legacy_aliases` | e2e v23 unified cli surface and legacy aliases |
+| `unified_aliases` | `ls_lines_aliases_and_snap_prints_line_name` | ls lines aliases and snap prints line name |
 <!-- tests:end -->
 
 ## Code

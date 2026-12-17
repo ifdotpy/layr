@@ -572,6 +572,8 @@ fn chromium_x86_isa_signed_zeros_and_ext_tsp_flags_cache_and_distinguish_keys() 
         compute_direct_key("clang++\0stub", &p, &src, &ctx)
     };
     assert_ne!(key(&["-fno-signed-zeros"]), key(&["-fsigned-zeros"]));
+    assert_ne!(key(&["-funwind-tables"]), key(&["-fno-unwind-tables"]));
+    assert_ne!(key(&["-fasynchronous-unwind-tables"]), key(&["-fno-asynchronous-unwind-tables"]));
     assert_ne!(key(&["-msse2"]), key(&["-mavx2"]));
     assert_ne!(key(&["-mavx2"]), key(&["-mno-avx2"]));
     assert_ne!(

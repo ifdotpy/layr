@@ -174,8 +174,8 @@ pub struct ForkOptions {
     /// Write denylist globs
     #[arg(long = "deny-write", value_delimiter = ',')]
     pub deny_write: Vec<String>,
-    /// List workspaces
-    #[arg(long, alias = "ls")]
+    /// List workspaces (`layr ls` / `layr lines`)
+    #[arg(long, alias = "ls", conflicts_with = "name")]
     pub list: bool,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub remote: Option<String>,

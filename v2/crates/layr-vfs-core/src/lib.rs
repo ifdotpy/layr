@@ -2304,4 +2304,68 @@ mod tests {
         assert_eq!(vfs22.read(env22, 0, 32).unwrap(), b"SECRET=1\n", "uncommitted moved lower file inside renamed dir must survive snap");
         vfs22.unmount();
     }
+
+    #[test]
+    fn set_mtime_does_not_pollute_dirty_paths_or_overlap_registry() {
+        let dir = tmp_dir("mtime-overlap");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let main_root = build_sample_git_main(&pool);
+        let tc = Arc::new(TreeCache::new());
+        let reg = Arc::new(OverlapRegistry::new());
+        let layers = vec![LayerSpec::git("main", main_root, 1_700_000_000)];
+
+        let open = |name: &str, state: PathBuf| {
+            let mut cfg = LineConfig::new(name, state, pool.clone(), tc.clone(), layers.clone(), 1_700_000_000);
+            cfg.overlap_registry = Some(reg.clone());
+            LineVfs::open(cfg).unwrap()
+        };
+
+        let a = open("line-a", dir.join("state-a"));
+        let b = open("line-b", dir.join("state-b"));
+
+        // Cache RestoreBatch clamping/bumping mtimes on untouched lower files must notify
+        // fsmonitor without marking them dirty or triggering false overlap alerts.
+        let tok_before = b.fsmonitor_query_v2("0").0;
+        let b_readme = b.lookup(ROOT_INO, "README.md").unwrap();
+        let updated = b.setattr(b_readme.ino, SetAttr { mtime: Some(1_699_999_900), mtime_nsec: Some(0), ..Default::default() }).unwrap();
+        assert_eq!(updated.mtime, 1_699_999_900);
+        assert!(b.dirty_paths().is_empty(), "SetMtime must not mark lower file dirty");
+        assert!(reg.overlaps_for("line-a").is_empty());
+        assert_ne!(b.fsmonitor_query_v2(&tok_before).0, tok_before, "fsmonitor must still see stat update");
+
+        // Line A makes a real edit to README.md: line B must NOT appear in overlaps.
+        let a_readme = a.lookup(ROOT_INO, "README.md").unwrap();
+        a.write(a_readme.ino, 0, b"real edit\n").unwrap();
+        assert!(reg.overlaps_for("line-a").is_empty(), "clean sibling with SetMtime must not overlap: {:?}", reg.overlaps_for("line-a"));
+
+        // Replaying the journal on remount must keep line B clean while preserving explicit mtime.
+        b.unmount();
+        let b_reopened = open("line-b", dir.join("state-b"));
+        let b_readme2 = b_reopened.lookup(ROOT_INO, "README.md").unwrap();
+        assert_eq!(b_readme2.mtime, 1_699_999_900);
+        assert!(b_reopened.dirty_paths().is_empty(), "replayed SetMtime must not mark file dirty");
+        assert!(reg.overlaps_for("line-a").is_empty());
+
+        // Journal compaction via base switch + remount must NOT emit a spurious Chmod and
+        // resurrect false overlaps for mtime-only lower entries, while still preserving explicit
+        // special permission bits (e.g. setgid 0o2755) on lower directories.
+        let src_dir = b_reopened.lookup(ROOT_INO, "src").unwrap();
+        b_reopened.setattr(src_dir.ino, SetAttr { mode: Some(0o2755), ..Default::default() }).unwrap();
+        b_reopened.switch_base_clearing_paths(layers.clone(), Some(1_700_000_000), false, &[]).unwrap();
+        assert!(!b_reopened.dirty_paths().iter().any(|p| p == "README.md"), "base switch compaction must keep mtime-only file clean");
+        b_reopened.unmount();
+        let b_compacted = open("line-b", dir.join("state-b"));
+        let b_readme3 = b_compacted.lookup(ROOT_INO, "README.md").unwrap();
+        assert_eq!(b_readme3.mtime, 1_699_999_900);
+        assert!(!b_compacted.dirty_paths().iter().any(|p| p == "README.md"), "replayed compacted SetMtime must not mark file dirty");
+        assert!(reg.overlaps_for("line-a").is_empty());
+        let src_after = b_compacted.lookup(ROOT_INO, "src").unwrap();
+        assert_eq!(src_after.mode & 0o7777, 0o2755, "compaction must preserve special dir permission bits");
+
+        // Real edit on line B still registers overlap immediately.
+        b_compacted.write(b_readme3.ino, 0, b"other edit\n").unwrap();
+        assert_eq!(reg.overlaps_for("line-a"), vec![("line-b".to_string(), vec!["README.md".to_string()])]);
+        a.unmount();
+        b_compacted.unmount();
+    }
 }

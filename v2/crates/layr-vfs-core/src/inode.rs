@@ -290,18 +290,6 @@ impl InodeSlab {
         g.slots.get(idx).and_then(|s| s.node.clone())
     }
 
-    /// Look up an inode verifying exact `(ino, generation)` match.
-    pub fn get_checked(&self, ino: u64, generation: u64) -> Option<Arc<Inode>> {
-        let idx = usize::try_from(ino).ok()?;
-        let g = self.inner.read().unwrap();
-        let slot = g.slots.get(idx)?;
-        if slot.generation == generation {
-            slot.node.clone()
-        } else {
-            None
-        }
-    }
-
     pub fn root(&self) -> Arc<Inode> {
         self.get(ROOT_INO).expect("root inode always present")
     }

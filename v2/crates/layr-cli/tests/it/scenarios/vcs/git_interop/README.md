@@ -12,6 +12,7 @@
 | Module | Test | Description |
 |---|---|---|
 | `dot_git_index` | `e2e_git_index_sync_fails_closed_on_git_error` | e2e git index sync fails closed on git error |
+| `dot_git_index` | `e2e_native_git_head_drift_blocks_run_and_land_with_warning` | e2e native git head drift blocks run and land with warning |
 | `dot_git_index` | `e2e_native_line_and_run_expose_dot_git_and_index` | e2e native line and run expose dot git and index |
 | `push_and_config` | `e2e_commit_author_config_and_git_branch_push` | e2e commit author config and git branch push |
 | `push_and_config` | `e2e_line_git_config_shows_project_remotes_and_git_origin` | e2e line git config shows project remotes and git origin |
