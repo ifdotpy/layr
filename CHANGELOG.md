@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.14.4](https://github.com/ifdotpy/layr/compare/v2.14.3...v2.14.4) (2026-12-17)
+
+
+### Bug Fixes
+
+* **v2:** harden Git drift guard, subproject Node cache gate, O(1) close, and layr-cc unwind flags ([75fe8d4](https://github.com/ifdotpy/layr/commit/75fe8d456c3ca377ebbad7e789183d2a8128cedb))
+
 ## [2.14.3](https://github.com/ifdotpy/layr/compare/v2.14.2...v2.14.3) (2026-12-16)
 
 
