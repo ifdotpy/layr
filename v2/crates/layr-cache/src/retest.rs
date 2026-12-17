@@ -49,6 +49,7 @@ impl RetestLookup {
         matches!(self, Self::CachedPass(_))
     }
 
+    #[cfg(test)]
     pub fn is_hit(&self) -> bool {
         !matches!(self, Self::Miss { .. })
     }
@@ -269,6 +270,7 @@ impl TestCache {
     }
 
     /// Remove all `retest:*` entries from `action_cache`.
+    #[cfg(test)]
     pub fn clear_all(db: &ProjectDb) -> Result<usize> {
         db.write(|tx| {
             let n = tx.execute("DELETE FROM action_cache WHERE key LIKE 'retest:%'", [])?;

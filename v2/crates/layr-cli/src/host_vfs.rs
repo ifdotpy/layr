@@ -1081,11 +1081,11 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(fs::rename(&tmp, path)?)
 }
 
-fn edit_fskit_lines(
+fn edit_fskit_lines<T>(
     home: &Path, project: &str,
     edit: impl FnOnce(&mut Vec<serde_json::Value>) -> Result<bool>,
-    commit: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+    commit: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     let (path, _lock) = lock_fskit_manifest(home, project)?;
     let original = fs::read(&path)?;
     let mut manifest: serde_json::Value = serde_json::from_slice(&original)?;
@@ -1093,11 +1093,13 @@ fn edit_fskit_lines(
     if !edit(lines)? { return commit(); }
     write_file_atomic(&path, &serde_json::to_vec_pretty(&manifest)?)?;
     // Keep the manifest lock through the metadata change and its rollback.
-    if let Err(e) = commit() {
-        write_file_atomic(&path, &original).with_context(|| format!("failed to restore FSKit manifest after {e}"))?;
-        return Err(e);
+    match commit() {
+        Ok(val) => Ok(val),
+        Err(e) => {
+            write_file_atomic(&path, &original).with_context(|| format!("failed to restore FSKit manifest after {e}"))?;
+            Err(e)
+        }
     }
-    Ok(())
 }
 
 fn update_macos_fskit_manifest_heads(
@@ -1119,8 +1121,8 @@ fn update_macos_fskit_manifest_heads(
     }, || Ok(()))
 }
 
-pub fn delete_with_fskit_manifest(repo: &Repo, line_name: &str) -> Result<()> {
-    let delete = || repo.line_delete(line_name, true);
+pub fn delete_with_fskit_manifest(repo: &Repo, line_name: &str) -> Result<Option<(String, std::collections::HashSet<String>)>> {
+    let delete = || repo.line_delete_returning_ref(line_name, true);
     if !repo.project_dir.join("layrfs2-project.json").try_exists()? { return delete(); }
     edit_fskit_lines(&repo.home, &repo.project, |lines| {
         let before = lines.len();

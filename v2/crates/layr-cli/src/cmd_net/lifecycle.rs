@@ -182,6 +182,13 @@ pub(super) fn clear_owned_state(home: &Path) {
     }
 }
 
+pub(super) fn owner_alive(home: &Path, st: &HostStateFile) -> bool {
+    let lock = if st.predecessor.is_some() { NEXT } else { OWNER };
+    open_lock(home, lock).ok().is_some_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)))
+        && fs::read_to_string(home.join(lock)).ok().as_deref() == Some(st.pid.to_string().as_str())
+        && process_exists(st.pid)
+}
+
 pub(super) fn stop(home: &Path, st: &HostStateFile) -> Result<()> {
     let lock = if st.predecessor.is_some() { NEXT } else { OWNER };
     let owner = open_lock(home, lock)?;

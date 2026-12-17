@@ -42,7 +42,6 @@ fn changed_link_bumps_tracked_target_and_never_backdates_it() {
     let mut changed = HashSet::new();
     changed.insert("ports/etcher/port/ui/attar-host/native-sink.js".to_owned());
     let rep = apply_source_mtimes(&root, baseline, Some((vec![a.clone(), b.clone()], changed)), &[]).unwrap();
-    assert!(!rep.fail_closed);
     assert_eq!(rep.changed_bumped, 1);
     assert_eq!(rep.unchanged_clamped, 1);
     assert!(root.join(&a.0).metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
@@ -157,24 +156,12 @@ fn unix_literal_backslash_target_is_not_normalized_to_slash() {
     let _ = fs::remove_dir_all(&root);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn fallback_walk_bumps_non_utf8_filenames() {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-    let root = tmp_ws("non-utf8");
-    let name = OsStr::from_bytes(b"bad-\xff-name.rs");
-    let path = root.join(name);
-    fs::write(&path, b"fn x() {}\n").unwrap();
+fn missing_git_history_fails_closed() {
+    let root = tmp_ws("missing-history");
     let baseline = layr_core::now_unix() - 60;
-    let old = UNIX_EPOCH + Duration::from_secs((baseline - 10) as u64);
-    let rd = RootDir::open(&root).unwrap();
-    set_regular_file_mtime(&rd, Path::new(name), old, None).unwrap();
-
-    let rep = apply_source_mtimes(&root, baseline, None, &[]).unwrap();
-    assert!(rep.fail_closed);
-    assert_eq!(rep.changed_bumped, 1);
-    assert!(path.metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
+    let err = apply_source_mtimes(&root, baseline, None, &[]).unwrap_err();
+    assert!(err.is::<crate::adapters::MtimeUnavailable>(), "expected MtimeUnavailable when history is absent, got: {err:#}");
     let _ = fs::remove_dir_all(&root);
 }
 

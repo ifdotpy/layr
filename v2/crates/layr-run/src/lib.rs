@@ -66,6 +66,8 @@ pub struct RunResult {
     pub check_attachment_id: Option<String>,
     pub saved_caches: Vec<CacheEntryRecord>,
     #[serde(default)]
+    pub work_slots_saved: usize,
+    #[serde(default)]
     pub skipped_unchanged: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reused_from_commit: Option<String>,
@@ -250,7 +252,7 @@ pub fn try_reuse_unchanged_check(
                 return Ok(Some(RunResult {
                     run: None, commit_oid: commit_oid.to_string(), exit_code: 0, stdout: String::new(), stderr: String::new(),
                     duration_ms: 0, runner_peer: repo.global_cfg.peer.id.clone(), workspace_path: None,
-                    check_attachment_id: Some(new_att.id), saved_caches: Vec::new(), skipped_unchanged: true, reused_from_commit: Some(cand_oid),
+                    check_attachment_id: Some(new_att.id), saved_caches: Vec::new(), work_slots_saved: 0, skipped_unchanged: true, reused_from_commit: Some(cand_oid),
                 }));
             }
             break;
@@ -526,7 +528,7 @@ fn run_local(
             fs::create_dir(dir)?;
         }
         repo.sync_workspace_git(&git, &git, "main", Some(commit_oid))?;
-        let mut warm = layr_cache::prepare_fuse_warm_caches(repo, &run_id, &run_root, Some(commit_oid), now_unix())?;
+        let mut warm = layr_cache::prepare_fuse_caches(repo, &run_id, &run_root, Some(commit_oid), now_unix(), &[], None)?;
         warm.managed_links.insert(".git".into(), git.to_string_lossy().into_owned());
         effective_sandbox.extra_rw_paths.push(git);
         effective_sandbox.extra_ro_paths.extend([repo.pool.git_objects_dir(), repo.git_packs_dir()]);
@@ -681,6 +683,7 @@ fn run_local(
 
     let stage = spec.preview.is_some() && gate.is_some();
     let will_save_caches = exit_code == 0 && spec.save_caches && (publish || stage) && !materialized_caches.is_empty();
+    let mut work_slots_saved = 0usize;
     if let Some((ref src_name, ref src_sk)) = work_slot_src
         && !spec.keep_workspace
         && !materialized_caches.is_empty()
@@ -703,9 +706,11 @@ fn run_local(
         slot_dirty.extend(mutated);
         for (name, decl, dir) in &materialized_caches {
             let (pfx, key) = CacheManager::work_slot_key(commit_oid, spec.sandbox.no_private, name);
-            let _ = CacheManager::save_work_slot(
+            if CacheManager::save_work_slot(
                 repo, &pfx, &key, src_name, src_sk, commit_oid, decl, dir, &run_root, &slot_dirty, exit_code,
-            );
+            ).unwrap_or(false) {
+                work_slots_saved += 1;
+            }
         }
     }
 
@@ -767,7 +772,7 @@ fn run_local(
 
     let mut result = finish(RunResult {
         run: None, commit_oid: commit_oid.to_string(), exit_code, stdout, stderr, duration_ms,
-        runner_peer: repo.global_cfg.peer.id.clone(), workspace_path, check_attachment_id, saved_caches,
+        runner_peer: repo.global_cfg.peer.id.clone(), workspace_path, check_attachment_id, saved_caches, work_slots_saved,
         skipped_unchanged: false, reused_from_commit: None,
     }, fp)?;
     if cache_failed && let Some(info) = &mut result.run { info.cache_save_skipped = true; }
@@ -836,6 +841,7 @@ fn run_on_remote_peer(repo: &Repo, commit_oid: &str, remote_name: &str, spec: &R
         workspace_path: None,
         check_attachment_id,
         saved_caches,
+        work_slots_saved: 0,
         skipped_unchanged: false,
         reused_from_commit: None,
     })

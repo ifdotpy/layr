@@ -1,7 +1,7 @@
 id: v2-one-cache-relocate
 language: Rust
 severity: error
-message: Relocate warm caches via `layr_cache::relocate_warm_native_dir` or `layr_cache::prepare_fuse_warm_caches` instead of duplicating `RelocateContext` / `.relocate(...)` orchestration outside `layr-cache`.
+message: Relocate warm caches via `layr_cache::prepare_fuse_caches` or `layr_cache::install_git_cache` instead of duplicating `RelocateContext` / `.relocate(...)` orchestration outside `layr-cache`.
 files:
   - v2/crates/**/*.rs
 ignores:

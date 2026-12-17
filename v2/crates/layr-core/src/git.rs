@@ -200,7 +200,8 @@ pub(crate) fn write_alternates_atomic(alt_path: &Path, body: &str) -> Result<()>
 /// Ensure a line's native `.git/` control directory exists (either directly or linked via
 /// `.layr-git/`), pointing `objects/info/alternates` to `pool.git_objects_dir()` plus each
 /// existing directory in `extra_alternates`.
-pub fn sync_line_dot_git_with_alternates(
+#[cfg(test)]
+pub(crate) fn sync_line_dot_git_with_alternates(
     line_dir: &Path, dot_git_dir: &Path, pool: &ObjectPool, branch_name: &str,
     head_oid: Option<&GitOid>, all_main_refs: &BTreeMap<String, GitOid>, extra_alternates: &[PathBuf],
 ) -> Result<()> {
@@ -521,26 +522,9 @@ pub enum GitPushOutcome {
 }
 
 pub fn git_push_public_with_lease(
-    pool: &ObjectPool,
-    remote_url: &str,
-    local_oid: &GitOid,
-    remote_ref: &str,
-    expected_old_oid: Option<&GitOid>,
-) -> Result<()> {
-    git_push_public_with_lease_outcome(pool, remote_url, local_oid, remote_ref, expected_old_oid).map(drop)
-}
-
-pub fn git_push_public_with_lease_outcome(
-    pool: &ObjectPool, url: &str, oid: &GitOid, name: &str, expected: Option<&GitOid>,
-) -> Result<GitPushOutcome> {
-    push_ref(pool, url, oid, name, PushMode::FastForward(expected), None, None)
-}
-
-/// Replace only the observed remote tip (`None` requires an absent ref).
-pub fn git_push_public_replace(
     pool: &ObjectPool, url: &str, oid: &GitOid, name: &str, expected: Option<&GitOid>,
 ) -> Result<()> {
-    push_ref(pool, url, oid, name, PushMode::Replace(expected), None, None).map(drop)
+    push_ref(pool, url, oid, name, PushMode::FastForward(expected), None, None).map(drop)
 }
 
 pub enum PushMode<'a> {
@@ -1059,10 +1043,6 @@ pub(crate) fn update_mirrors<'a>(dg: &Path, edits: impl Iterator<Item = (&'a str
     let commands: Vec<_> = edits.filter_map(|(name, new, old)| command(dg, name, new, old)
         .inspect_err(|e| eprintln!("warning: cannot mirror {name} in {}: {e:#}", dg.display())).ok()).collect();
     if let Err(e) = apply(dg, &commands) { eprintln!("warning: cannot update refs in {}: {e:#}", dg.display()); }
-}
-
-pub fn prune_git_refs(dot_git_dir: &Path, refs: &[(String, String)]) {
-    update_mirrors(dot_git_dir, refs.iter().map(|(name, old)| (name.as_str(), None, old.as_str())));
 }
 
 struct TempDirGuard(PathBuf);

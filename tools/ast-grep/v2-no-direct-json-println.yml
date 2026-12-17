@@ -1,12 +1,21 @@
 id: v2-no-direct-json-println
 language: Rust
 severity: error
-message: Use `ctx.emit_json(&value)?` from `context.rs` instead of `println!("{}", serde_json::to_string(...))` in `layr-cli`.
+message: Route all stdout through `ctx.emit_json`/`ctx.emit_or` (or crate `println!`/`print!` guarded by `JSON_MODE`); never bypass `main.rs::output` with direct JSON `println!`, `std::println!`, `std::print!`, or `io::stdout()`.
 files:
   - v2/crates/layr-cli/src/**/*.rs
 ignores:
   - v2/crates/layr-cli/src/context.rs
+  - v2/crates/layr-cli/src/main.rs
+  - v2/crates/layr-cli/src/mcp.rs
 rule:
   any:
     - pattern: println!("{}", serde_json::to_string($$$))
     - pattern: println!("{}", serde_json::to_string_pretty($$$))
+    - pattern: std::println!($$$)
+    - pattern: ::std::println!($$$)
+    - pattern: std::print!($$$)
+    - pattern: ::std::print!($$$)
+    - pattern: std::io::stdout()
+    - pattern: io::stdout()
+    - pattern: stdout()

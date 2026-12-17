@@ -1400,8 +1400,9 @@ fn close_line_checked_at_tip(
     let native = lr.mount_kind != "fuse";
     if native && !has_legacy_view(repo, &lr)? {
         if !force { repo.check_line_clean_for_delete_unlocked(name)?; }
-        repo.line_delete(name, true)?;
+        let pruned = repo.line_delete_returning_ref(name, true)?;
         drop(ws_lock);
+        repo.prune_closed_line_ref(pruned);
         crate::host_vfs::trigger_trash_reap(&ctx.home);
         return Ok(CloseOutcome::Closed);
     }
@@ -1475,8 +1476,9 @@ fn close_line_checked_at_tip(
             format!("line '{name}' was detached and is now offline; restart `layr host` to remount it or pass --force")
         })?;
     }
-    crate::host_vfs::delete_with_fskit_manifest(repo, name)?;
+    let pruned = crate::host_vfs::delete_with_fskit_manifest(repo, name)?;
     drop(ws_lock);
+    repo.prune_closed_line_ref(pruned);
     crate::host_vfs::trigger_trash_reap(&ctx.home);
     Ok(CloseOutcome::Closed)
 }

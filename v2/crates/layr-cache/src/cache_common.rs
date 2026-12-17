@@ -476,6 +476,7 @@ fn lock_counters(db: &ProjectDb, file_name: &str) -> Result<fs::File> {
     Ok(file)
 }
 
+#[cfg(test)]
 pub(crate) fn write_json_counters<T: Serialize>(
     db: &ProjectDb,
     file_name: &str,

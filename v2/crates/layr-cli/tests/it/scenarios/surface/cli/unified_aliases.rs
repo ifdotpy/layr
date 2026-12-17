@@ -117,6 +117,9 @@ fn e2e_v23_unified_cli_surface_and_legacy_aliases() {
     layr_ok(&home, Some(&main_dir), &["trust", "gate", "main", "--require", "ok"]);
     let d_stat = layr_ok(&home, Some(&main_dir), &["daemon", "status"]);
     assert!(d_stat.contains("layr-host:"), "daemon status: {d_stat}");
+    let h_stat_json: serde_json::Value = serde_json::from_str(&layr_ok(&home, Some(&main_dir), &["host", "status", "--json"])).expect("stopped host status --json must be valid JSON");
+    assert_eq!(h_stat_json["running"], false);
+    assert!(h_stat_json["state"].is_null() && h_stat_json["live"].is_null());
     let ver = layr_ok(&home, Some(&main_dir), &["sys", "version"]);
     assert!(
         ver.contains(&format!("layr version {}", env!("CARGO_PKG_VERSION"))),
@@ -183,6 +186,146 @@ fn ls_lines_aliases_and_snap_prints_line_name() {
     let bad = run_layr(&home, Some(&main_dir), &["ls", "extra"]);
     assert!(!bad.status.success(), "layr ls extra should fail");
     assert!(!home.join("projects/app/lines/extra").exists());
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn json_flag_never_emits_non_json_across_cli_surface() {
+    let home = tmp_dir("json-contract");
+    layr_ok(&home, None, &["init", "app"]);
+    let main_dir = home.join("projects/app/lines/main");
+    fs::write(main_dir.join("a.txt"), "v1\n").unwrap();
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "base"]);
+
+    let assert_json = |args: &[&str], expect_ok: bool| {
+        let mut full = Vec::with_capacity(args.len() + 1);
+        full.push("--json");
+        full.extend_from_slice(args);
+        let out = run_layr(&home, Some(&main_dir), &full);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if expect_ok {
+            assert!(out.status.success(), "`layr --json {}` failed:\nstdout={stdout}\nstderr={stderr}", args.join(" "));
+            let _: serde_json::Value = serde_json::from_str(stdout.trim())
+                .unwrap_or_else(|e| panic!("`layr --json {}` emitted non-JSON stdout ({e}): {stdout:?}", args.join(" ")));
+        } else {
+            assert!(!out.status.success(), "`layr --json {}` unexpectedly succeeded: {stdout}", args.join(" "));
+            assert!(stdout.trim().is_empty(), "`layr --json {}` leaked non-empty stdout on error: {stdout:?}", args.join(" "));
+            let err: serde_json::Value = serde_json::from_str(stderr.trim())
+                .unwrap_or_else(|e| panic!("`layr --json {}` emitted non-JSON stderr ({e}): {stderr:?}", args.join(" ")));
+            assert_eq!(err["ok"], false, "`layr --json {}` error JSON missing ok=false: {err}", args.join(" "));
+            assert!(err["error"].is_string(), "`layr --json {}` error JSON missing error string: {err}", args.join(" "));
+        }
+    };
+
+    for ok_cmd in [
+        &["host", "status"][..],
+        &["host", "stop"],
+        &["daemon", "status"],
+        &["sys", "version"],
+        &["sys", "stats"],
+        &["sys", "gc", "--stats"],
+        &["sys", "config", "list"],
+        &["sys", "doctor"],
+        &["status"],
+        &["ls"],
+        &["log"],
+        &["diff"],
+        &["why", "a.txt"],
+        &["git", "rev-parse", "@"],
+        &["git", "show", "@"],
+        &["git", "ref", "list"],
+        &["git", "stash", "list"],
+        &["layer", "ls"],
+        &["layer", "pins"],
+        &["remote", "ls"],
+        &["peer", "id"],
+        &["peer", "list"],
+        &["cache", "stats"],
+        &["cache", "clean"],
+        &["cache", "gc"],
+        &["cache", "sweep", "--dry-run"],
+        &["queue", "list"],
+        &["review", "ls"],
+        &["checkpoint", "list"],
+        &["undo", "--log"],
+        &["trust", "revoke", "nonexistent-peer"],
+    ] {
+        assert_json(ok_cmd, true);
+    }
+
+    for err_cmd in [
+        &["undo", "--op", "op-nonexistent"][..],
+        &["close", "nonexistent-line"],
+        &["remote", "remove", "nonexistent-remote"],
+        // Protocol / raw-passthrough subcommands must never leak plain stdout under --json.
+        &["git", "fsmonitor", "2", ""],
+        &["cache", "cc", "--", "/bin/echo", "plain"],
+    ] {
+        assert_json(err_cmd, false);
+    }
+
+    // `cache save --sweep --json` with a declared workspace cache must emit one valid JSON doc.
+    fs::write(main_dir.join("layr.toml"), "version = 1\n[caches.out]\nadapter = \"exec\"\npath = \"out\"\n").unwrap();
+    fs::write(main_dir.join(".gitignore"), "out/\n").unwrap();
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "declare exec cache"]);
+    fs::create_dir_all(main_dir.join("out")).unwrap();
+    fs::write(main_dir.join("out/artifact.bin"), "ok\n").unwrap();
+    assert_json(&["cache", "save", "--sweep"], true);
+
+    // `run --memo <name> --freeze-on-fail --json` with non-zero exit + freeze must emit ONE valid JSON doc.
+    let memo_fail = run_layr(&home, Some(&main_dir), &[
+        "--json", "run", "--memo", "m-fail", "--freeze-on-fail",
+        "--workspace", main_dir.to_str().unwrap(),
+        "--", "sh", "-c", "echo fail-out; exit 7",
+    ]);
+    assert_eq!(memo_fail.status.code(), Some(7), "memo failure exit code: {}", String::from_utf8_lossy(&memo_fail.stderr));
+    let memo_json: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&memo_fail.stdout).trim())
+        .expect("run --memo --freeze-on-fail --json must emit ONE valid JSON doc");
+    assert_eq!(memo_json["exit_code"], 7);
+    assert!(memo_json["freeze"]["state_id"].is_string(), "freeze report should be embedded: {memo_json}");
+
+    // `land <rev> --queue --speculative --json` must emit ONE valid JSON doc with queued + outcomes.
+    layr_ok(&home, Some(&main_dir), &["fork", "qspec"]);
+    let qdir = home.join("projects/app/lines/qspec");
+    fs::write(qdir.join("q.txt"), "q\n").unwrap();
+    layr_ok(&home, Some(&qdir), &["snap", "-m", "qspec work"]);
+    let q_out = layr_ok(&home, Some(&main_dir), &["--json", "land", "qspec", "--queue", "--speculative"]);
+    let q_json: serde_json::Value = serde_json::from_str(q_out.trim())
+        .expect("land --queue --speculative --json must emit ONE valid JSON doc");
+    assert!(q_json["queued"]["id"].is_string() && q_json["outcomes"].is_array(), "unexpected queue json: {q_json}");
+
+    // `peer serve --json` must persist host.json BEFORE emitting startup JSON:
+    // 1) unwritable host.json fails with empty stdout and JSON error on stderr;
+    let bad_home = tmp_dir("peer-bad-host-json");
+    fs::create_dir_all(bad_home.join("host.json")).unwrap();
+    let bad_peer = run_layr(&bad_home, None, &["--json", "peer", "serve", "--listen", "127.0.0.1:0"]);
+    assert!(!bad_peer.status.success(), "peer serve with dir at host.json must fail");
+    assert!(String::from_utf8_lossy(&bad_peer.stdout).trim().is_empty(), "failed peer serve must not emit startup JSON: {}", String::from_utf8_lossy(&bad_peer.stdout));
+    let bad_peer_err: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&bad_peer.stderr).trim()).expect("peer serve error JSON");
+    assert_eq!(bad_peer_err["ok"], false);
+    let _ = fs::remove_dir_all(&bad_home);
+
+    // 2) healthy peer serve emits startup JSON only after host.json is persisted, so immediate `host status --json` sees running=true.
+    let peer_home = tmp_dir("peer-json-startup");
+    let mut peer_child = Command::new(layr_bin())
+        .env("LAYR_HOME", &peer_home)
+        .args(["--json", "peer", "serve", "--listen", "127.0.0.1:0"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(peer_child.stdout.take().unwrap()), &mut line).unwrap();
+    let started: serde_json::Value = serde_json::from_str(line.trim()).expect("peer serve startup JSON");
+    assert!(started["listen_addr"].is_string() && started["peer_id"].is_string(), "startup JSON: {started}");
+    let peer_st: serde_json::Value = serde_json::from_str(layr_ok(&peer_home, None, &["--json", "host", "status"]).trim()).unwrap();
+    assert_eq!(peer_st["running"], true, "immediate host status --json after peer startup must report running=true: {peer_st}");
+    let peer_stop: serde_json::Value = serde_json::from_str(layr_ok(&peer_home, None, &["--json", "host", "stop"]).trim()).unwrap();
+    assert_eq!(peer_stop["stopped"], true, "host stop --json: {peer_stop}");
+    assert!(peer_child.wait().unwrap().success(), "peer serve should exit cleanly on stop");
+    let _ = fs::remove_dir_all(&peer_home);
 
     let _ = fs::remove_dir_all(&home);
 }

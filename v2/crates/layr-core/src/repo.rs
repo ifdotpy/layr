@@ -1108,7 +1108,7 @@ impl Repo {
             Ok(prev)
         })?;
         if layer == crate::layer::MAIN_LAYER && let Some(oid) = old_oid {
-            self.mirror_refs_in_lines(&[name], &[(name.to_owned(), oid)]);
+            self.mirror_refs_in_lines(&[name], &[(name.to_owned(), HashSet::from([oid]))]);
         }
         Ok(())
     }
@@ -1943,7 +1943,7 @@ impl Repo {
 
     pub(crate) fn finish_line_creation(&self, line: &LineRecord) {
         let _ = fs::remove_file(self.line_workspace_lock_path(&line.name).with_extension("creating"));
-        self.sync_shared_refs(&self.line_git_dir(line));
+        self.sync_shared_refs(&self.line_git_dir(line), Some((&Self::line_attached_ref(line), true)));
     }
 
     // Git cannot represent main as both a branch and a directory. Reserve the
@@ -1952,15 +1952,27 @@ impl Repo {
         !name.starts_with("refs/stash/") && !name.starts_with("refs/heads/main/")
     }
 
-    /// Reconcile again under the creation lock *after* registration. A transport
-    /// that missed this line in list_lines() has already committed its refs.
-    fn sync_shared_refs(&self, dg: &Path) {
+    /// Reconcile shared refs on a mirror. `mode`: `None` = remotes+main only (fresh mirror in
+    /// `sync_workspace_git_cas`); `Some((own_ref, false))` = all non-own refs on an existing mirror;
+    /// `Some((own_ref, true))` = post-registration reconciliation in `finish_line_creation`.
+    fn sync_shared_refs(&self, dg: &Path, mode: Option<(&str, bool)>) {
         let prefix = "refs/remotes/";
-        if let Err(e) = self.list_refs(Some("main"), None).and_then(|mut refs| {
-            // At registration even an older host can have initialized HEAD on main.
+        if let Err(e) = self.list_refs(Some("main"), None).and_then(|all_refs| {
             let head = fs::read_to_string(dg.join("HEAD"))?;
-            refs.retain(|r| r.name.starts_with(prefix) || (r.name == MAIN_REF && head.trim() != "ref: refs/heads/main"));
-            self.mirror_git_refs(dg, &[prefix, MAIN_REF], &refs)
+            let head_ref = head.trim().strip_prefix("ref: ");
+            let wt_heads = Self::linked_worktree_heads(dg)?;
+            let live: HashSet<&str> = all_refs.iter().map(|r| r.name.as_str()).collect();
+            let (scopes, refs, absent): (&[&str], Vec<_>, Option<(&str, Option<&str>, &HashSet<&str>, &HashSet<String>)>) = match mode {
+                Some((own, false)) => (&[], all_refs.iter().filter(|r| Self::mirrorable_ref(&r.name) && r.name != own && head_ref != Some(r.name.as_str()) && !wt_heads.contains(&r.name)).cloned().collect(), None),
+                other => {
+                    let refs = all_refs.iter().filter(|r| (r.name.starts_with(prefix) || (r.name == MAIN_REF && head_ref != Some(MAIN_REF))) && !wt_heads.contains(&r.name)).cloned().collect();
+                    match other {
+                        Some((own, true)) => (&[prefix, MAIN_REF, "refs/heads/"], refs, Some((own, head_ref, &live, &wt_heads))),
+                        _ => (&[prefix, MAIN_REF], refs, None),
+                    }
+                }
+            };
+            self.mirror_git_refs(dg, scopes, &refs, &[], absent, None)
         }) {
             eprintln!("warning: cannot reconcile shared refs in {}: {e:#}", dg.display());
         }
@@ -1973,11 +1985,14 @@ impl Repo {
     }
 
     fn sync_workspace_git_cas(&self, worktree: &Path, git_dir: &Path, branch: &str, head_oid: Option<&str>, expected_old_head: Option<Option<&str>>) -> Result<()> {
+        let existing = git_dir.join("HEAD").exists();
         let mut map = BTreeMap::new();
-        for r in self.list_refs(Some("main"), None)? {
-            if r.name.starts_with("refs/remotes/") || r.name == MAIN_REF || !Self::mirrorable_ref(&r.name) { continue; }
-            let oid = GitOid::from_hex(&r.target_oid).with_context(|| format!("invalid main ref OID '{}' for '{}'", r.target_oid, r.name))?;
-            map.insert(r.name, oid);
+        if !existing {
+            for r in self.list_refs(Some("main"), None)? {
+                if r.name.starts_with("refs/remotes/") || r.name == MAIN_REF || !Self::mirrorable_ref(&r.name) { continue; }
+                let oid = GitOid::from_hex(&r.target_oid).with_context(|| format!("invalid main ref OID '{}' for '{}'", r.target_oid, r.name))?;
+                map.insert(r.name, oid);
+            }
         }
         let head = match head_oid {
             Some(s) => Some(GitOid::from_hex(s).with_context(|| format!("invalid main head OID '{s}' for '{branch}'"))?),
@@ -1986,7 +2001,8 @@ impl Repo {
         let packs_dir = self.git_packs_dir();
         let extra_alts = if packs_dir.is_dir() { vec![packs_dir] } else { Vec::new() };
         crate::git::sync_line_dot_git_cas(worktree, git_dir, &self.pool, branch, head.as_ref(), &map, &extra_alts, expected_old_head)?;
-        self.sync_shared_refs(git_dir);
+        let own_ref = format!("refs/heads/{branch}");
+        self.sync_shared_refs(git_dir, existing.then_some((own_ref.as_str(), false)));
         self.sync_git_dir_remotes(git_dir);
         Ok(())
     }
@@ -2601,6 +2617,9 @@ impl Repo {
         };
         if head_oid.is_some() && eff_head.is_none() {
             bail!("cannot verify staged .git/index while .git/HEAD and {} are missing; restore .git/HEAD or remove .git/index before snapping", crate::git::INDEX_SYNCED_MARKER);
+        }
+        if !dg.join("HEAD").is_file() {
+            bail!("missing .git/HEAD in {} while .git/index exists; restore .git/HEAD or inspect .git", dg.display());
         }
 
         let unmerged = crate::git::clean_git_cmd().arg("--git-dir").arg(&dg).args(["ls-files", "-u", "-z"]).output()?;
@@ -3219,7 +3238,7 @@ impl Repo {
         }
     }
 
-    fn line_attached_ref(line: &LineRecord) -> String {
+    pub(crate) fn line_attached_ref(line: &LineRecord) -> String {
         Self::line_layer_ref(&line.name, line.attached_ref.as_deref(), crate::layer::MAIN_LAYER)
     }
 
@@ -4137,7 +4156,7 @@ impl Repo {
             bail!("refused undo: the latest op is a peer sync ({pre_summary}); the next sync would write those refs again");
         }
         if let Some(exp) = expected_op_id && pre_op_id != exp {
-            bail!("refused undo: latest op_id is '{pre_op_id}' ({pre_summary}), expected '{exp}' (another workspace operated concurrently; check `layr undo --log`)");
+            bail!("refused undo: latest op_id is '{pre_op_id}' ({pre_summary}), expected '{exp}' (a newer operation occurred; run `layr undo --log` to inspect)");
         }
         let (refs, raw_lines) = self.parse_op_snapshot_for(&pre_before_json)?;
         // A closed live workspace comes back as a local directory. Its
@@ -4204,17 +4223,17 @@ impl Repo {
             }
         }
 
-        let (entry, lines, sync_from_by_line, main_refs_changed, removed_main_refs) = self.db.write(|tx| {
+        let (entry, lines, sync_from_by_line, main_refs_changed, removed_main_refs, undone_owned) = self.db.write(|tx| {
             let (seq, op_id, kind, summary, before_json, after_json, created_at) = Self::read_latest_op_row(tx)?.ok_or_else(|| anyhow!("nothing to undo (op_log is empty)"))?;
             let must_match = expected_op_id.unwrap_or(&pre_op_id);
-            if op_id != must_match { bail!("refused undo: latest op_id is '{op_id}' ({summary}), expected '{must_match}' (another workspace operated concurrently; check `layr undo --log`)"); }
+            if op_id != must_match { bail!("refused undo: latest op_id is '{op_id}' ({summary}), expected '{must_match}' (another operation ran concurrently; retry or check `layr undo --log`)"); }
             let (expected_refs, expected_lines) = Self::parse_op_snapshot(&after_json).with_context(|| format!("refused undo: corrupt op_log after_json for op '{op_id}'"))?;
             let expected_map: BTreeMap<(String, String), String> = expected_refs.into_iter().map(|r| ((r.layer, r.name), r.target_oid)).collect();
             let cur_map: BTreeMap<(String, String), String> = tx.prepare("SELECT layer, name, target_oid FROM refs")?.query_map([], |r| Ok(((r.get::<_, String>(0)?, r.get::<_, String>(1)?), r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<_>>()?;
             if cur_map != expected_map { bail!("refused undo: refs diverged since op '{op_id}' (another ref update occurred)"); }
-            let expected_line_heads: BTreeMap<String, BTreeMap<String, String>> = expected_lines.into_iter().map(|l| (l.name, l.layer_heads)).collect();
+            let expected_line_heads: BTreeMap<String, BTreeMap<String, String>> = expected_lines.iter().map(|l| (l.name.clone(), l.layer_heads.clone())).collect();
             let cur_line_heads: BTreeMap<String, BTreeMap<String, String>> = tx.prepare("SELECT name, layer_heads_json FROM lines")?.query_map([], |r| Ok((r.get::<_, String>(0)?, serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default())))?.collect::<rusqlite::Result<_>>()?;
-            if cur_line_heads != expected_line_heads { bail!("refused undo: lines diverged since op '{op_id}' (another line update occurred)"); }
+            if cur_line_heads != expected_line_heads || cur_line_heads != current_heads_by_line { bail!("refused undo: lines diverged since op '{op_id}' (another line update occurred)"); }
             let existing_pending: BTreeMap<String, String> = tx.prepare("SELECT name, pending_from_heads_json FROM lines WHERE pending_from_heads_json IS NOT NULL")?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<_>>()?;
             if before_json != pre_before_json { bail!("refused undo: snapshot changed during workspace checks"); }
             let lines = pre_lines;
@@ -4222,6 +4241,15 @@ impl Repo {
             let restored_main_refs: BTreeMap<&str, &str> = refs.iter().filter(|r| r.layer == crate::layer::MAIN_LAYER).map(|r| (r.name.as_str(), r.target_oid.as_str())).collect();
             let main_refs_changed = cur_main_refs != restored_main_refs;
             let removed_main_refs: Vec<(String, String)> = cur_main_refs.iter().filter(|(k, _)| !restored_main_refs.contains_key(*k)).map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+            let mut undone_owned = BTreeMap::new();
+            for l in &expected_lines {
+                let own = Self::line_attached_ref(l);
+                if let Some(&cur_oid) = cur_main_refs.get(own.as_str()) && restored_main_refs.get(own.as_str()) != Some(&cur_oid)
+                    && Self::line_written_ref_oids_tx(tx, l, &own)?.contains(cur_oid)
+                {
+                    undone_owned.insert(own, cur_oid.to_owned());
+                }
+            }
             tx.execute("DELETE FROM refs", [])?;
             for r in &refs { tx.execute("INSERT INTO refs(layer, name, target_oid, immutable, updated_at) VALUES(?1, ?2, ?3, ?4, ?5)", params![r.layer, r.name, r.target_oid, i32::from(r.immutable), r.updated_at])?; }
             tx.execute("DELETE FROM lines", [])?;
@@ -4235,9 +4263,10 @@ impl Repo {
                 self.insert_line_row(tx, l, pending.as_deref())?;
             }
             tx.execute("DELETE FROM op_log WHERE seq = ?1", params![seq])?;
-            Ok((OpLogEntry { seq, op_id, kind, summary, created_at }, lines, sync_from, main_refs_changed, removed_main_refs))
+            Ok((OpLogEntry { seq, op_id, kind, summary, created_at }, lines, sync_from, main_refs_changed, removed_main_refs, undone_owned))
         })?;
 
+        let removed_sets: Vec<(String, HashSet<String>)> = removed_main_refs.into_iter().map(|(n, o)| (n, HashSet::from([o]))).collect();
         let mut unchanged_refs = Vec::new();
         for l in &lines {
             if let Some(from_opt) = sync_from_by_line.get(&l.name) {
@@ -4247,14 +4276,20 @@ impl Repo {
                     None => self.materialize_line_layers(l)?,
                 }
                 self.refresh_line_git_unlocked(&l.name)?;
-                crate::git::prune_git_refs(&Path::new(&l.path).join(".git"), &removed_main_refs);
+                if let Err(e) = self.sync_line_refs_unlocked(l, &[], &removed_sets, l.layer_heads.get("main").is_none(), Some(&undone_owned)) {
+                    eprintln!("warning: refs not updated in line '{}': {e:#}", l.name);
+                }
                 self.clear_workspace_sync_pending(&l.name, &l.layer_heads)?;
             } else if main_refs_changed {
                 unchanged_refs.push(l.name.as_str());
             }
         }
         drop(ws_locks);
-        for name in unchanged_refs { let _ = self.sync_line_refs(name, &[], &removed_main_refs); }
+        for name in unchanged_refs {
+            if let Err(e) = self.sync_line_refs(name, &[], &removed_sets, Some(&undone_owned)) {
+                eprintln!("warning: refs not updated in line '{name}': {e:#}");
+            }
+        }
         Ok(entry)
     }
 
@@ -4264,14 +4299,22 @@ impl Repo {
         self.mirror_refs_in_lines(&[MAIN_REF], &[]);
     }
 
-    fn mirror_refs_in_lines(&self, names: &[&str], removed: &[(String, String)]) {
+    /// Prune a closed line's mirrored branch ref from surviving workspaces.
+    /// Call only after releasing the closing line's workspace and manifest locks.
+    pub fn prune_closed_line_ref(&self, deleted: Option<(String, HashSet<String>)>) {
+        if let Some((line_ref, oids)) = deleted {
+            self.mirror_refs_in_lines(&[line_ref.as_str()], &[(line_ref.clone(), oids)]);
+        }
+    }
+
+    fn mirror_refs_in_lines(&self, names: &[&str], removed: &[(String, HashSet<String>)]) {
         let lines = match self.list_lines() {
             Ok(lines) => lines,
             Err(e) => { eprintln!("warning: {names:?} saved but cannot list Git mirrors: {e:#}"); return; }
         };
         for l in lines {
             if names == [MAIN_REF] && l.name == "main" { continue; }
-            if let Err(e) = self.sync_line_refs(&l.name, names, removed) {
+            if let Err(e) = self.sync_line_refs(&l.name, names, removed, None) {
                 eprintln!("warning: {names:?} not updated in line '{}': {e:#}", l.name);
             }
         }
@@ -4279,11 +4322,105 @@ impl Repo {
 
     /// Update selected refs, or reconcile all public refs after undo. Neither
     /// operation may reset the index, run a sibling's Git hooks, or require a mount.
-    fn sync_line_refs(&self, line_name: &str, names: &[&str], removed: &[(String, String)]) -> Result<()> {
+    fn sync_line_refs(&self, line_name: &str, names: &[&str], removed: &[(String, HashSet<String>)], extra_old: Option<&BTreeMap<String, String>>) -> Result<()> {
         let _lock = self.lock_line_workspace(line_name)?;
         let Some(line) = self.get_line(line_name)? else { return Ok(()) };
+        self.sync_line_refs_unlocked(&line, names, removed, false, extra_old)
+    }
+
+    fn linked_worktree_heads(dg: &Path) -> Result<HashSet<String>> {
+        let wt_dir = dg.join("worktrees");
+        let rd = match fs::read_dir(&wt_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", wt_dir.display())),
+        };
+        let mut heads = HashSet::new();
+        for entry in rd {
+            let entry = entry.with_context(|| format!("cannot read {}", wt_dir.display()))?;
+            if !entry.file_type()?.is_dir() { continue; }
+            let hp = entry.path().join("HEAD");
+            let raw = fs::read_to_string(&hp).with_context(|| format!("cannot read {}", hp.display()))?;
+            if let Some(r) = raw.trim().strip_prefix("ref: ") { heads.insert(r.to_owned()); }
+        }
+        Ok(heads)
+    }
+
+    fn main_ref_oid<'a>(rs: &'a [RefRecord], name: &str) -> Option<&'a str> {
+        rs.iter().find(|r| r.layer == crate::layer::MAIN_LAYER && r.name == name).map(|r| r.target_oid.as_str())
+    }
+
+    pub(crate) fn line_written_ref_oids_tx(conn: &rusqlite::Connection, line: &LineRecord, line_ref: &str) -> Result<HashSet<String>> {
+        fn find_gen<'a>(ls: &'a [LineRecord], t: &LineRecord) -> Option<&'a LineRecord> {
+            ls.iter().find(|l| l.name == t.name && l.storage_id == t.storage_id && l.created_at == t.created_at)
+        }
+        let mut oids = HashSet::new();
+        let (sql, needle) = match &line.storage_id {
+            Some(sid) => ("SELECT before_json, after_json FROM op_log WHERE instr(after_json, ?1) > 0 ORDER BY seq DESC", Some(serde_json::to_string(sid)?)),
+            None => ("SELECT before_json, after_json FROM op_log ORDER BY seq DESC", None),
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let mut seen = false;
+        let mut rows = if let Some(ref n) = needle { stmt.query(params![n])? } else { stmt.query([])? };
+        while let Some(r) = rows.next()? {
+            let (before, after): (String, String) = (r.get(0)?, r.get(1)?);
+            let ok = if let (Ok((b_refs, b_lines)), Ok((a_refs, a_lines))) = (Self::parse_op_snapshot(&before), Self::parse_op_snapshot(&after))
+                && let Some(a_line) = find_gen(&a_lines, line)
+            {
+                let b_head = find_gen(&b_lines, line).and_then(|l| l.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str));
+                let b_oid = Self::main_ref_oid(&b_refs, line_ref);
+                if let Some(a_oid) = Self::main_ref_oid(&a_refs, line_ref)
+                    && a_line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str) == Some(a_oid)
+                    && b_head != Some(a_oid) && b_oid != Some(a_oid)
+                {
+                    oids.insert(a_oid.to_owned());
+                    if line.attached_ref.as_deref() == Some(line_ref) && let Some(prev) = b_head && b_oid == Some(prev) {
+                        oids.insert(prev.to_owned());
+                    }
+                }
+                true
+            } else { false };
+            if ok { seen = true; } else if needle.is_none() && seen { break; }
+        }
+        Ok(oids)
+    }
+
+    fn can_overwrite_mirror_ref(&self, name: &str, old: &str, extra_old: Option<&BTreeMap<String, String>>) -> Result<bool> {
+        if self.get_commit(old)?.is_none() { return Ok(false); }
+        if !name.starts_with("refs/heads/") || name == MAIN_REF || extra_old.and_then(|m| m.get(name)).map(String::as_str) == Some(old) {
+            return Ok(true);
+        }
+        let lines = self.list_lines()?;
+        let Some(owner) = lines.iter().find(|l| Self::line_attached_ref(l) == name) else { return Ok(true); };
+        self.db.read(|conn| Ok(Self::line_written_ref_oids_tx(conn, owner, name)?.contains(old)))
+    }
+
+    fn absent_head_prune_allowed(&self, name: &str, oid: &str) -> Result<bool> {
+        self.db.read(|conn| {
+            let mut stmt = conn.prepare("SELECT kind, before_json, after_json FROM op_log ORDER BY seq DESC")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let (kind, before, after): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                let (Ok((b_refs, b_lines)), Ok((a_refs, a_lines))) = (Self::parse_op_snapshot(&before), Self::parse_op_snapshot(&after)) else { continue };
+                let Some(b_oid) = Self::main_ref_oid(&b_refs, name) else { continue };
+                if Self::main_ref_oid(&a_refs, name).is_some() { continue; }
+                if oid == b_oid { return Ok(true); }
+                return match b_lines.iter().find(|l| kind == "line_delete" && !a_lines.iter().any(|a| a.name == l.name) && Self::line_attached_ref(l) == name) {
+                    Some(dl) => Ok(Self::line_written_ref_oids_tx(conn, dl, name)?.contains(oid)),
+                    None => Ok(false),
+                };
+            }
+            Ok(false)
+        })
+    }
+
+    fn sync_line_refs_unlocked(
+        &self, line: &LineRecord, names: &[&str], removed: &[(String, HashSet<String>)],
+        allow_unborn_head: bool, extra_old: Option<&BTreeMap<String, String>>,
+    ) -> Result<()> {
+        let line_name = line.name.as_str();
         Self::validate_line_name(line_name)?;
-        let dg = self.line_git_dir(&line);
+        let dg = self.line_git_dir(line);
         if line.mount_kind == "lazy" && !dg.exists() { return Ok(()); }
         if line.mount_kind == "fuse" {
             if dg.parent() != Some(self.project_dir.join("git").as_path()) || self.validated_project_subdir("git").is_none() {
@@ -4303,8 +4440,10 @@ impl Repo {
         let head = crate::git::clean_git_cmd().current_dir(&dg).args(["--git-dir", ".", "symbolic-ref", "-q", "HEAD"]).output()?;
         if !matches!(head.status.code(), Some(0 | 1)) { bail!("cannot read Git HEAD"); }
         let head = String::from_utf8_lossy(&head.stdout);
-        let owned = |name: &str| Self::mirrorable_ref(name) && line.attached_ref.as_deref() != Some(name)
-            && head.trim() != name && crate::git::validate_strict_git_ref_name(name).is_ok();
+        let own_ref = Self::line_attached_ref(line);
+        let wt_heads = Self::linked_worktree_heads(&dg)?;
+        let owned = |name: &str| Self::mirrorable_ref(name) && own_ref != name
+            && head.trim() != name && !wt_heads.contains(name) && crate::git::validate_strict_git_ref_name(name).is_ok();
         if let Some(h) = crate::git::resolve_git_ref_oid(&dg, "HEAD") && self.get_commit(&h)?.is_none() {
             bail!("native Git HEAD");
         }
@@ -4324,38 +4463,67 @@ impl Repo {
                 format!("'{}'", s.replace('\'', "'\\''"))
             };
             let qname = sq(line_name);
-            let hint = if self.vfs_offline(&line) {
+            let hint = if self.vfs_offline(line) {
                 format!("run `layr close {qname}` or remount and detach HEAD")
             } else {
                 format!("run `layr close {qname}` or `git -C {} checkout --detach`", sq(&line.path))
             };
             eprintln!("warning: main is checked out in live line '{line_name}' ({age} old), preserving HEAD — {hint}");
         }
+        for (name, _) in removed {
+            if refs.iter().any(|r| r.name == *name) || !Self::mirrorable_ref(name) { continue; }
+            if wt_heads.contains(name) && crate::git::resolve_git_ref_oid(&dg, name).is_some() {
+                eprintln!("warning: preserving Git ref {name} in {} (checked out in a linked worktree)", dg.display());
+            } else if head.trim() == name && name != &own_ref && crate::git::resolve_git_ref_oid(&dg, name).is_some() {
+                eprintln!("warning: preserving Git ref {name} in {} (checked out in HEAD)", dg.display());
+            }
+        }
+        let prune: Vec<_> = removed.iter().filter(|(name, _)| {
+            (owned(name) || (allow_unborn_head && name == &own_ref && !wt_heads.contains(name)))
+                && !refs.iter().any(|r| r.name == *name)
+        }).cloned().collect();
         refs.retain(|r| owned(&r.name));
-        let prune: Vec<_> = removed.iter().filter(|(name, _)| owned(name) && (names.is_empty() || refs.is_empty())).cloned().collect();
-        crate::git::prune_git_refs(&dg, &prune);
-        self.mirror_git_refs(&dg, names, &refs)
+        self.mirror_git_refs(&dg, names, &refs, &prune, None, extra_old)
     }
 
     /// One Git read per mirror, including packed refs. An old tip outside
     /// Layr's history belongs to native Git. CAS protects concurrent updates.
-    fn mirror_git_refs(&self, dg: &Path, scopes: &[&str], refs: &[RefRecord]) -> Result<()> {
-        if refs.is_empty() { return Ok(()); }
+    fn mirror_git_refs(
+        &self, dg: &Path, scopes: &[&str], refs: &[RefRecord], prune: &[(String, HashSet<String>)],
+        prune_absent_heads: Option<(&str, Option<&str>, &HashSet<&str>, &HashSet<String>)>,
+        extra_old: Option<&BTreeMap<String, String>>,
+    ) -> Result<()> {
+        if refs.is_empty() && prune.is_empty() && prune_absent_heads.is_none() { return Ok(()); }
         let mut args = vec!["for-each-ref", "--format=%(refname) %(objectname)"];
         args.extend_from_slice(scopes);
         let raw = Self::run_git_stdout("--git-dir", dg, &args)?;
         let current: BTreeMap<_, _> = raw.lines().filter_map(|s| s.split_once(' ')).collect();
         let mut edits = Vec::new();
+        if let Some((own_ref, head_ref, live, wt_heads)) = prune_absent_heads {
+            for (&name, &cur) in &current {
+                if name.starts_with("refs/heads/") && !live.contains(name) && name != own_ref
+                    && head_ref != Some(name) && !wt_heads.contains(name) && self.absent_head_prune_allowed(name, cur)?
+                {
+                    edits.push((name, None, cur));
+                }
+            }
+        }
+        for (name, allowed) in prune {
+            if let Some(&cur) = current.get(name.as_str()) {
+                if allowed.contains(cur) { edits.push((name.as_str(), None, cur)); }
+                else { eprintln!("warning: preserving independent Git ref {name} in {}", dg.display()); }
+            }
+        }
         for r in refs {
             let old = current.get(r.name.as_str()).copied().unwrap_or("");
             if old == r.target_oid || crate::git::validate_strict_git_ref_name(&r.name).is_err() { continue; }
-            if !old.is_empty() && self.get_commit(old)?.is_none() {
+            if !old.is_empty() && !self.can_overwrite_mirror_ref(&r.name, old, extra_old)? {
                 eprintln!("warning: preserving independent Git ref {} in {}", r.name, dg.display());
             } else {
                 edits.push((r.name.as_str(), Some(r.target_oid.as_str()), old));
             }
         }
-        crate::git::update_mirrors(dg, edits.into_iter());
+        if !edits.is_empty() { crate::git::update_mirrors(dg, edits.into_iter()); }
         Ok(())
     }
 
@@ -4374,7 +4542,9 @@ impl Repo {
     }
 
     fn run_git_stdout(flag: &str, dir: &Path, args: &[&str]) -> Result<String> {
-        let out = crate::git::clean_git_cmd().arg(flag).arg(dir).args(args).output()
+        let mut cmd = crate::git::clean_git_cmd();
+        if dir.is_dir() { cmd.current_dir(dir).arg(flag).arg("."); } else { cmd.arg(flag).arg(dir); }
+        let out = cmd.args(args).output()
             .with_context(|| format!("git {} in {}", args.join(" "), dir.display()))?;
         if !out.status.success() { bail!("git {} failed in {}: {}", args.join(" "), dir.display(), String::from_utf8_lossy(&out.stderr).trim()); }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())

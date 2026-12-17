@@ -57,33 +57,6 @@ fn delete_cache_key_tx(
     )
 }
 
-/// Relocate a warm native cache directory into `workspace_root`, optionally reading/writing
-/// `CacheOriginMeta` and cleaning `native_dir` to an empty directory on relocation error.
-pub fn relocate_warm_native_dir(
-    native_dir: &Path,
-    workspace_root: &Path,
-    cache_rel_path: &str,
-    adapter_name: &str,
-    entry_baseline_mtime: i64,
-    load_origin: bool,
-    save_origin: bool,
-) -> Result<(RelocateReport, i64)> {
-    let res = relocate_dir(
-        native_dir,
-        workspace_root,
-        cache_rel_path,
-        adapter_name,
-        entry_baseline_mtime,
-        load_origin,
-        save_origin,
-    );
-    if res.is_err() {
-        let _ = remove_path_any(native_dir);
-        let _ = fs::create_dir_all(native_dir);
-    }
-    res.map(|(rep, eff, _)| (rep, eff))
-}
-
 pub fn verify_unbumpable_dir(
     dir: &Path, workspace_root: &Path, cache_rel_path: &str, adapter_name: Option<&str>,
     baseline_mtime: i64, old_root: Option<&Path>, unbumpable: &[String], bumped_links: &[String],
@@ -116,49 +89,34 @@ pub fn verify_unbumpable_dir(
 }
 
 fn relocate_dir(
-    dir: &Path,
-    workspace_root: &Path,
-    cache_rel_path: &str,
-    adapter_name: &str,
-    entry_baseline_mtime: i64,
-    load_origin: bool,
-    save_origin: bool,
+    dir: &Path, workspace_root: &Path, cache_rel_path: &str, adapter_name: &str, entry_baseline_mtime: i64,
 ) -> Result<(RelocateReport, i64, Option<PathBuf>)> {
     let origin = CacheOriginMeta::load(dir)?;
     if let Some(meta) = &origin { meta.check_path(Path::new(cache_rel_path))?; }
-    let ctx_origin = origin.as_ref().filter(|_| load_origin);
-    let old_root = ctx_origin.and_then(|o| o.origin_root.as_deref()).map(PathBuf::from);
+    let old_root = origin.as_ref().and_then(|o| o.origin_root.as_deref()).map(PathBuf::from);
     let rctx = RelocateContext {
         old_root: old_root.clone(),
         new_root: workspace_root.to_path_buf(),
         cache_dir: dir.to_path_buf(),
         cache_rel_path: cache_rel_path.to_string(),
-        baseline_mtime: ctx_origin.map_or(entry_baseline_mtime, |o| o.baseline_mtime),
+        baseline_mtime: origin.as_ref().map_or(entry_baseline_mtime, |o| o.baseline_mtime),
     };
     crate::adapters::registry::check_runtime_gate(adapter_name, "relocate", workspace_root, Some(Path::new(cache_rel_path)))?;
     let rep = adapter_for_name(adapter_name).relocate(&rctx)?;
-    let eff_baseline = rep
-        .baseline_mtime
-        .unwrap_or_else(|| clamp_baseline_mtime(entry_baseline_mtime));
-    if save_origin {
-        let mut meta = origin.unwrap_or_default();
-        meta.origin_root = Some(workspace_root.to_string_lossy().to_string());
-        meta.adapter = adapter_name.to_string();
-        meta.baseline_mtime = eff_baseline;
-        meta.save(dir)?;
-    }
+    let eff_baseline = rep.baseline_mtime.unwrap_or_else(|| clamp_baseline_mtime(entry_baseline_mtime));
+    let mut meta = origin.unwrap_or_default();
+    meta.origin_root = Some(workspace_root.to_string_lossy().to_string());
+    meta.adapter = adapter_name.to_string();
+    meta.baseline_mtime = eff_baseline;
+    meta.save(dir)?;
     Ok((rep, eff_baseline, old_root))
 }
 
 fn relocate_and_verify(
-    dir: &Path,
-    workspace_root: &Path,
-    cache_rel_path: &str,
-    adapter_name: &str,
-    entry_baseline_mtime: i64,
+    dir: &Path, workspace_root: &Path, cache_rel_path: &str, adapter_name: &str, entry_baseline_mtime: i64,
     check_sources: impl FnOnce(i64) -> Result<(Vec<String>, Vec<String>)>,
 ) -> Result<(RelocateReport, i64)> {
-    let (mut rep, eff, old_root) = relocate_dir(dir, workspace_root, cache_rel_path, adapter_name, entry_baseline_mtime, true, true)?;
+    let (mut rep, eff, old_root) = relocate_dir(dir, workspace_root, cache_rel_path, adapter_name, entry_baseline_mtime)?;
     let (unbumpable, bumped_links) = check_sources(eff)?;
     if !unbumpable.is_empty() || !bumped_links.is_empty() {
         rep.warnings.extend(verify_unbumpable_dir(
@@ -235,7 +193,6 @@ fn summarize_warnings(warnings: &[String]) -> Option<String> {
 pub struct FuseWarmCaches {
     pub baseline_mtime: i64,
     pub bump_paths: Vec<String>,
-    pub fail_closed: bool,
     pub managed_links: BTreeMap<String, String>,
     pub cache_dirs: Vec<(String, CacheDecl, PathBuf)>,
     /// Per-cache restore outcomes (same engine as native lines).
@@ -260,16 +217,6 @@ pub fn restore_selected(names: &[String], name: &str, fork: bool) -> bool {
 }
 
 /// Prepare declared warm caches natively on host for a FUSE line or ephemeral FUSE run.
-pub fn prepare_fuse_warm_caches(
-    repo: &Repo,
-    owner_id: &str,
-    mount_root: &Path,
-    commit_oid: Option<&str>,
-    initial_baseline: i64,
-) -> Result<FuseWarmCaches> {
-    prepare_fuse_caches(repo, owner_id, mount_root, commit_oid, initial_baseline, &[], None)
-}
-
 pub fn prepare_fuse_caches(
     repo: &Repo, owner_id: &str, mount_root: &Path, commit_oid: Option<&str>,
     initial_baseline: i64, names: &[String], source: Option<&LineRecord>,
@@ -277,7 +224,6 @@ pub fn prepare_fuse_caches(
     let mut out = FuseWarmCaches {
         baseline_mtime: initial_baseline,
         bump_paths: Vec::new(),
-        fail_closed: false,
         managed_links: BTreeMap::new(),
         cache_dirs: Vec::new(),
         reports: Vec::new(),
@@ -403,7 +349,6 @@ impl FuseWarmCaches {
             self.batch.include(decl, &rep);
             self.reports.push(rep);
         }
-        self.fail_closed = self.batch.mtime_failed;
         self.batch.finish(root);
         Ok(())
     }
@@ -536,24 +481,11 @@ impl CacheManager {
     /// Ingest `src_dir` as a content-addressed cache tree in `repo.pool` and record
     /// the entry in `meta.sqlite` `cache_entries` inside a short WAL transaction.
     pub fn save_cache(
-        repo: &Repo,
-        commit_oid: &str,
-        cache_name: &str,
-        src_dir: &Path,
-        adapter: &str,
-        platform: &PlatformKey,
-    ) -> Result<CacheEntryRecord> {
-        Self::save_cache_with_origin(repo, commit_oid, cache_name, src_dir, adapter, platform, None)
-    }
-
-    /// Ingest `src_dir` with an optional explicit `origin_root` under the shared snapshot barrier.
-    pub fn save_cache_with_origin(
-        repo: &Repo, commit_oid: &str, cache_name: &str, src_dir: &Path,
-        adapter: &str, platform: &PlatformKey, explicit_origin_root: Option<&Path>,
+        repo: &Repo, commit_oid: &str, cache_name: &str, src_dir: &Path, adapter: &str, platform: &PlatformKey,
     ) -> Result<CacheEntryRecord> {
         let barrier = Repo::snapshot_barrier(&repo.home)?;
         barrier.lock_shared()?;
-        let rec = Self::stage_cache(repo, commit_oid, cache_name, src_dir, adapter, platform, explicit_origin_root, None)?;
+        let rec = Self::stage_cache(repo, commit_oid, cache_name, src_dir, adapter, platform, None, None)?;
         Self::record_entry(repo, &rec)?;
         Ok(rec)
     }
@@ -696,9 +628,8 @@ impl CacheManager {
         Ok(None)
     }
 
-    /// Materialize a declared cache directly in the line or via a managed link,
-    /// keeping any existing isolated cache on a miss or failed restore.
-    pub fn materialize_into_line(
+    #[cfg(test)]
+    pub(crate) fn materialize_into_line(
         repo: &Repo,
         line_name: &str,
         cache_decl: &CacheDecl,
@@ -710,8 +641,8 @@ impl CacheManager {
         Self::restore_line(repo, &line, &cache_name, cache_decl, commit_oid, &platform, direct_unpack_enabled())
     }
 
-    /// Explicit variant of `materialize_into_line` accepting a specific `cache_name` and `PlatformKey`.
-    pub fn materialize_into_line_with_platform(
+    #[cfg(test)]
+    pub(crate) fn materialize_into_line_with_platform(
         repo: &Repo,
         line_name: &str,
         cache_name: &str,
@@ -730,11 +661,8 @@ impl CacheManager {
         )
     }
 
-    /// Explicit variant of `materialize_into_line_with_platform` with direct-unpack control.
-    /// When `direct_unpack` is true and no `_unpacked/<tree_id>` copy already exists, unpacks
-    /// straight into the line's staging directory instead of creating an intermediate
-    /// `_unpacked/<tree_id>` copy and copying it again on filesystems without reflink support.
-    pub fn materialize_into_line_with_options(
+    #[cfg(test)]
+    pub(crate) fn materialize_into_line_with_options(
         repo: &Repo,
         line_name: &str,
         cache_name: &str,
@@ -975,6 +903,7 @@ impl CacheManager {
         Ok(rep)
     }
 
+    #[cfg(test)]
     fn restore_line(repo: &Repo, line: &LineRecord, cache_name: &str, cache_decl: &CacheDecl,
         commit_oid: &str, platform: &PlatformKey, direct_unpack: bool) -> Result<MaterializeReport> {
         let line_name = &line.name;
@@ -1079,7 +1008,6 @@ impl CacheManager {
                     return Ok(rep);
                 }
                 Err(err) if blocked || err.is::<crate::adapters::MtimeUnavailable>() => {
-                    batch.mtime_failed = true;
                     let reason = format!("mtime_unavailable: {err:#}. Rebuild required");
                     if batch.explicit { bail!("cache '{cache_name}': {reason}"); }
                     rep.cold_fallback = true;
@@ -1342,6 +1270,7 @@ impl CacheManager {
 // Internal helpers
 // =============================================================================
 
+#[cfg(test)]
 fn resolve_cache_name(repo: &Repo, line_name: &str, cache_decl: &CacheDecl) -> Result<String> {
     if let Some(line) = repo.get_line(line_name)? {
         let cfg = repo.load_effective_config(Some(Path::new(&line.path)))?;
@@ -1490,7 +1419,7 @@ pub fn install_git_cache(
 ) -> Result<()> {
     let dst = root.join(path);
     replace_dir(staged, &dst, || {
-        let (_, effective, old_root) = relocate_dir(&dst, root, path, adapter, baseline, true, true)?;
+        let (_, effective, old_root) = relocate_dir(&dst, root, path, adapter, baseline)?;
         if adapter_is_mtime_based(adapter) {
             sync_workspace_source_mtimes_from_git_checked(root, warm, head, effective, |unbumpable, bumped_links| {
                 verify_unbumpable_dir(&dst, root, path, Some(adapter), effective, old_root.as_deref(), unbumpable, bumped_links).map(|_| ())
@@ -1938,7 +1867,6 @@ fn unlink_managed_symlinks_in(
 pub struct SourceMtimeSyncReport {
     pub unchanged_clamped: usize,
     pub changed_bumped: usize,
-    pub fail_closed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unbumpable: Vec<String>,
 }
@@ -1952,7 +1880,6 @@ pub struct RestoreBatch {
     head: Option<String>,
     /// An explicit warm must report a failed restore to the caller.
     pub explicit: bool,
-    mtime_failed: bool,
     commits: HashSet<String>,
     changed: HashSet<String>,
     workspace: Option<LineRecord>,
@@ -2150,24 +2077,10 @@ impl RestoreBatch {
     }
 }
 
-/// Inspect a native Git checkout without importing its history into Layr.
-pub fn sync_workspace_source_mtimes_from_git(
-    root: &Path, warm: &str, head: &str, baseline: i64,
-) -> Result<SourceMtimeSyncReport> {
-    sync_git_mtimes_impl(root, warm, head, baseline, false, |_, _| Ok(()))
-}
-
-/// Like `sync_workspace_source_mtimes_from_git`, but runs `verify` on any unbumpable paths
-/// or bumped symlinks BEFORE backdating clean sources and rejects missing Git history.
+/// Inspect a native Git checkout without importing its history into Layr, running `verify` on
+/// any unbumpable paths or bumped symlinks BEFORE backdating clean sources and rejecting missing history.
 pub fn sync_workspace_source_mtimes_from_git_checked(
     root: &Path, warm: &str, head: &str, baseline: i64,
-    verify: impl FnOnce(&[String], &[String]) -> Result<()>,
-) -> Result<SourceMtimeSyncReport> {
-    sync_git_mtimes_impl(root, warm, head, baseline, true, verify)
-}
-
-fn sync_git_mtimes_impl(
-    root: &Path, warm: &str, head: &str, baseline: i64, reject_unknown: bool,
     verify: impl FnOnce(&[String], &[String]) -> Result<()>,
 ) -> Result<SourceMtimeSyncReport> {
     if baseline <= 0 || !root.is_dir() { return Ok(SourceMtimeSyncReport::default()); }
@@ -2214,26 +2127,21 @@ fn sync_git_mtimes_impl(
         Some((p, wl)) => (Some(p), wl),
         None => (None, HashSet::new()),
     };
-    apply_source_mtimes_checked(root, baseline, paths, &[], &warm_links, reject_unknown, verify)
+    apply_source_mtimes_checked(root, baseline, paths, &[], &warm_links, verify)
 }
 
-/// Only unchanged bytes may be older than the cached build. If history is unavailable,
-/// bump every source so an old output cannot mask a broken build.
 #[cfg(test)]
 fn apply_source_mtimes(root: &Path, baseline: i64, paths: Option<SourcePaths>, dirty: &[String]) -> Result<SourceMtimeSyncReport> {
-    apply_source_mtimes_checked(root, baseline, paths, dirty, &HashSet::new(), false, |_, _| Ok(()))
+    apply_source_mtimes_checked(root, baseline, paths, dirty, &HashSet::new(), |_, _| Ok(()))
 }
 
 fn apply_source_mtimes_checked(
     root: &Path, baseline: i64, paths: Option<SourcePaths>, dirty: &[String], warm_links: &HashSet<String>,
-    reject_unknown: bool, verify: impl FnOnce(&[String], &[String]) -> Result<()>,
+    verify: impl FnOnce(&[String], &[String]) -> Result<()>,
 ) -> Result<SourceMtimeSyncReport> {
     let new = changed_mtime(baseline);
     let Some((blobs, mut changed)) = paths else {
-        if reject_unknown {
-            bail!(crate::adapters::MtimeUnavailable("cannot verify changed inputs: git history unavailable".into()));
-        }
-        return Ok(SourceMtimeSyncReport { changed_bumped: bump_all_workspace_files(root, new), fail_closed: true, ..Default::default() });
+        bail!(crate::adapters::MtimeUnavailable("cannot verify changed inputs: git history unavailable".into()));
     };
     changed.extend(dirty.iter().cloned());
     let clean = classify_sources(root, &blobs, &mut changed);
@@ -2253,7 +2161,7 @@ fn apply_source_mtimes_checked(
     bumped_links.sort();
     if !unbumpable.is_empty() || !bumped_links.is_empty() { verify(&unbumpable, &bumped_links)?; }
     let unchanged_clamped = clamp_clean(root, &clean, &changed, baseline, None);
-    Ok(SourceMtimeSyncReport { unchanged_clamped, changed_bumped, fail_closed: false, unbumpable })
+    Ok(SourceMtimeSyncReport { unchanged_clamped, changed_bumped, unbumpable })
 }
 
 fn classify_sources(root: &Path, files: &[(String, GitOid)], changed: &mut HashSet<String>) -> Vec<(String, SystemTime)> {
@@ -2647,36 +2555,6 @@ fn set_regular_file_mtime(root: &RootDir, rel: &Path, target: SystemTime, expect
     }
     Ok(SetMtime::Updated)
 }
-
-fn bump_all_workspace_files(dir: &Path, target: SystemTime) -> usize {
-    let Ok(root_dir) = RootDir::open(dir) else { return 0 };
-    fn walk(root: &Path, sub: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = fs::read_dir(root.join(sub)) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name == ".git" {
-                continue;
-            }
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            let rel = if sub.as_os_str().is_empty() { PathBuf::from(&name) } else { sub.join(&name) };
-            if ft.is_symlink() {
-                continue;
-            } else if ft.is_dir() {
-                walk(root, &rel, out);
-            } else if ft.is_file() {
-                out.push(rel);
-            }
-        }
-    }
-    let mut files = Vec::new();
-    walk(dir, Path::new(""), &mut files);
-    files.par_iter().filter(|rel| matches!(set_regular_file_mtime(&root_dir, rel, target, None), Ok(SetMtime::Updated))).count()
-}
-
 
 #[cfg(test)]
 #[path = "store_tests.rs"]

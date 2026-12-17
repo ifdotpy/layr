@@ -23,7 +23,7 @@ use crate::cache_common::{
     action_cache_prefix_totals, command_version_output, find_makefile_rule_colon,
     is_native_executable_binary, lookup_action_oid, read_json_counters, resolve_under,
     run_passthrough, tokenize_makefile_prereqs, touch_action_keys, update_json_counters,
-    upsert_action_row, write_json_counters, ResponseFiles,
+    upsert_action_row, ResponseFiles,
 };
 use crate::digest_cache::{file_stat_key, hash_file_blake3, hash_file_blake3_cached, FileStatKey};
 use anyhow::{anyhow, bail, Context, Result};
@@ -238,7 +238,8 @@ pub struct ActionCache;
 impl ActionCache {
     /// Multicall entry point: execute a compiler command with transparent C/C++ `.o` caching.
     /// Returns the process exit code (0 on cache hit or successful compile).
-    pub fn exec_compiler(pool: &ObjectPool, db: &ProjectDb, args: &[String]) -> i32 {
+    #[cfg(test)]
+    pub(crate) fn exec_compiler(pool: &ObjectPool, db: &ProjectDb, args: &[String]) -> i32 {
         Self::exec_compiler_with_remote(pool, db, args, None)
     }
 
@@ -255,7 +256,8 @@ impl ActionCache {
     }
 
     /// Detailed variant returning whether the command was a `Hit`, `Miss`, or `Passthrough`.
-    pub fn exec_compiler_detailed(
+    #[cfg(test)]
+    pub(crate) fn exec_compiler_detailed(
         pool: &ObjectPool,
         db: &ProjectDb,
         args: &[String],
@@ -450,8 +452,9 @@ impl ActionCache {
     }
 
     /// Reset hit/miss/passthrough counters to zero.
+    #[cfg(test)]
     pub fn zero_stats(db: &ProjectDb) -> Result<()> {
-        write_json_counters(db, STATS_FILE_NAME, &PersistedCounters::default())
+        crate::cache_common::write_json_counters(db, STATS_FILE_NAME, &PersistedCounters::default())
     }
 }
 
@@ -560,6 +563,8 @@ fn object_only_flag(arg: &str) -> bool {
         | "-fstack-protector" | "-fstack-protector-strong" | "-fstack-protector-all"
         | "-fno-stack-protector" | "-fmerge-all-constants" | "-fno-lifetime-dse"
         | "-fcomplete-member-pointers" | "-fdiagnostics-show-inlining-chain" | "-mno-outline"
+        | "-fno-tree-vectorize" | "-ftree-vectorize" | "-fno-vectorize" | "-fvectorize"
+        | "-fno-slp-vectorize" | "-fslp-vectorize"
         // Opposite forms of the flags above. The last one wins in the compiler, so the key
         // keeps every flag in command order.
         | "-fexceptions" | "-frtti" | "-fstrict-aliasing" | "-fcommon" | "-fomit-frame-pointer"
@@ -593,6 +598,13 @@ fn x86_isa_flag(arg: &str) -> bool {
     arg.strip_prefix("-mno-")
         .or_else(|| arg.strip_prefix("-m"))
         .is_some_and(|feat| X86_ISA_FEATURES.contains(&feat))
+}
+
+// Deterministic integrated-assembler flags that only alter relocation encoding in the single `.o`.
+fn assembler_flag(arg: &str) -> bool {
+    arg.strip_prefix("-Wa,").is_some_and(|rest| {
+        !rest.is_empty() && rest.split(',').all(|o| matches!(o, "--crel" | "--no-crel" | "--allow-experimental-crel"))
+    })
 }
 
 // `-Wa,`, `-Wl,` and `-Wp,` pass options to other tools and always contain a
@@ -872,6 +884,10 @@ fn parse_cacheable_compile(
             if input_file.replace(PathBuf::from(a)).is_some() { return Err("more than one input file".into()); }
         } else if let Some(("-fdebug-compilation-dir" | "-ffile-compilation-dir", dir)) = a.split_once('=') {
             explicit_compilation_dir = !dir.is_empty();
+        } else if assembler_flag(a) {
+            canonical_args.push(a.clone());
+            i += 1;
+            continue;
         } else if !object_only_flag(a) {
             return Err(unsupported(a));
         }

@@ -376,6 +376,8 @@ pub struct RunDigest {
     pub skipped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reused_from_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub work_slots_saved: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -75,7 +75,7 @@ pub fn dispatch(ctx: &CliCtx, opts: UnifiedRunOptions) -> Result<Value> {
     }
     if ctl.bg && !opts.worker { return launch(ctx, &opts); }
     let repo = ctx.open_repo()?;
-    let mut job = Job::new(&repo, opts.worker.then_some(|v| println!("{v}")))?;
+    let mut job = Job::new(&repo, opts.worker.then_some(|v| crate::output_json(&v.to_string())))?;
     if !ctx.json {
         job.relay = Some(|stderr, bytes| {
             use std::io::Write;

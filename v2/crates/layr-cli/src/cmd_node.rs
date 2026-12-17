@@ -214,51 +214,27 @@ pub fn cmd_node_status(ctx: &CliCtx, socket: PathBuf) -> Result<()> {
 /// Compile `dir` into an EROFS v1 chunked CAS tree and register it in `cache_entries`
 /// under `cache_name` (e.g. `target-erofs`).
 pub fn save_erofs_cache_entry(
-    repo: &Repo,
-    commit_oid: &str,
-    cache_name: &str,
-    dir: &Path,
-    plat: PlatformKey,
-    origin_root: Option<String>,
-    chunk_size_kb: Option<usize>,
+    repo: &Repo, commit_oid: &str, cache_name: &str, dir: &Path, plat: PlatformKey,
+    origin_root: Option<String>, chunk_size_kb: Option<usize>, quiet: bool,
 ) -> Result<()> {
     let baseline = now_unix().saturating_sub(2).max(1);
-    let chunk_size = chunk_size_kb
-        .map(|k| k * 1024)
-        .unwrap_or(DEFAULT_CACHE_CHUNK_SIZE);
-    let rep = build_erofs_tree_to_pool(
-        dir,
-        baseline,
-        1001,
-        1001,
-        chunk_size,
-        origin_root,
-        &repo.pool,
-    )?;
+    let chunk_size = chunk_size_kb.map(|k| k * 1024).unwrap_or(DEFAULT_CACHE_CHUNK_SIZE);
+    let rep = build_erofs_tree_to_pool(dir, baseline, 1001, 1001, chunk_size, origin_root, &repo.pool)?;
     let now = now_unix();
     layr_cache::CacheManager::record_entry(
         repo,
         &layr_cache::CacheEntryRecord {
-            commit_oid: commit_oid.to_string(),
-            cache_name: cache_name.to_string(),
-            os: plat.os,
-            arch: plat.arch,
-            toolchain: plat.toolchain,
-            tree_id: rep.tree_id,
-            baseline_mtime: baseline,
-            bytes: rep.manifest.total_bytes,
-            created_at: now,
-            last_used_at: now,
+            commit_oid: commit_oid.to_string(), cache_name: cache_name.to_string(),
+            os: plat.os, arch: plat.arch, toolchain: plat.toolchain, tree_id: rep.tree_id,
+            baseline_mtime: baseline, bytes: rep.manifest.total_bytes, created_at: now, last_used_at: now,
         },
     )?;
-    println!(
-        "Saved EROFS cache '{cache_name}' for {} ({} bytes, {} chunks, {} meta_chunks, tree {})",
-        short_oid(commit_oid),
-        rep.manifest.total_bytes,
-        rep.chunk_count,
-        rep.manifest.metadata_chunks,
-        short_oid(&rep.tree_id.to_hex()),
-    );
+    if !quiet {
+        println!(
+            "Saved EROFS cache '{cache_name}' for {} ({} bytes, {} chunks, {} meta_chunks, tree {})",
+            short_oid(commit_oid), rep.manifest.total_bytes, rep.chunk_count, rep.manifest.metadata_chunks, short_oid(&rep.tree_id.to_hex()),
+        );
+    }
     Ok(())
 }
 
@@ -310,14 +286,9 @@ pub fn cmd_cache_save_ext4(
             last_used_at: now,
         },
     )?;
-    println!(
-        "Saved ext4 CoW image '{cache_name}' for {} ({} bytes, {} chunks, tree {})",
-        short_oid(&commit_oid),
-        rep.manifest.total_bytes,
-        rep.chunk_count,
-        short_oid(&rep.tree_id.to_hex()),
-    );
-    Ok(())
+    ctx.emit_or(&serde_json::json!({ "cache": cache_name, "commit": commit_oid, "bytes": rep.manifest.total_bytes, "chunks": rep.chunk_count, "tree": rep.tree_id.to_hex() }), || {
+        println!("Saved ext4 CoW image '{cache_name}' for {} ({} bytes, {} chunks, tree {})", short_oid(&commit_oid), rep.manifest.total_bytes, rep.chunk_count, short_oid(&rep.tree_id.to_hex()));
+    })
 }
 
 // =============================================================================
@@ -428,31 +399,33 @@ impl MemoOptions {
     }
 }
 
+pub(crate) fn exec_memo_report(
+    ctx: &CliCtx, name: String, options: MemoOptions, remote: Option<String>,
+    mode: layr_run::LeaseMode, command: Vec<String>,
+) -> Result<layr_node::MemoRunReport> {
+    let project = ctx.project.as_deref()
+        .or_else(|| options.workspace.file_name()?.to_str())
+        .unwrap_or("default").to_owned();
+    options.execute(ctx, project, name, command, remote, mode)
+}
+
 pub fn cmd_memo_run(
     ctx: &CliCtx, name: String, options: MemoOptions, remote: Option<String>,
     mode: layr_run::LeaseMode, command: Vec<String>,
 ) -> Result<i32> {
-    let project = ctx.project.as_deref()
-        .or_else(|| options.workspace.file_name()?.to_str())
-        .unwrap_or("default").to_owned();
-    let rep = options.execute(ctx, project, name, command, remote, mode)?;
-    if ctx.json {
-        ctx.emit_json(&rep)?;
-    } else {
+    let rep = exec_memo_report(ctx, name, options, remote, mode, command)?;
+    ctx.emit_or(&rep, || {
         if !rep.stdout.is_empty() { print!("{}", rep.stdout); }
         if !rep.stderr.is_empty() { eprint!("{}", rep.stderr); }
         let trace = format!("{} reads, {} ENOENT, {} dirs", rep.read_file_count, rep.negative_path_count, rep.dir_count);
-        let duration = rep.original_duration_ms;
-        let backend = rep.trace_backend;
+        let (duration, backend) = (rep.original_duration_ms, &rep.trace_backend);
         if rep.hit {
-            let peer = short_oid(&rep.signer_peer_id);
-            eprintln!("layr memo: HIT ({} ms vs {duration} ms original | verified {trace} | Ed25519 attestation: PASS by {peer} | backend={backend})", rep.elapsed_ms);
+            eprintln!("layr memo: HIT ({} ms vs {duration} ms original | verified {trace} | Ed25519 attestation: PASS by {} | backend={backend})", rep.elapsed_ms, short_oid(&rep.signer_peer_id));
         } else {
             let reason = rep.miss_reason.as_deref().unwrap_or("cold");
-            let id = short_oid(&rep.attestation_id);
-            eprintln!("layr memo: MISS ({reason} | ran in {duration} ms, exit={} | recorded {trace} | signed attestation {id} | backend={backend})", rep.exit_code);
+            eprintln!("layr memo: MISS ({reason} | ran in {duration} ms, exit={} | recorded {trace} | signed attestation {} | backend={backend})", rep.exit_code, short_oid(&rep.attestation_id));
         }
-    }
+    })?;
     Ok(rep.exit_code)
 }
 
@@ -476,26 +449,21 @@ pub struct DebugFreezeArgs {
     pub remote: Option<String>,
 }
 
-pub fn cmd_debug_freeze(ctx: &CliCtx, args: DebugFreezeArgs) -> Result<()> {
+pub(crate) fn exec_debug_freeze(ctx: &CliCtx, args: DebugFreezeArgs) -> Result<layr_node::DebugFreezeReport> {
     let project = ctx.project.clone().unwrap_or_else(|| "default".to_string());
     let pool = ObjectPool::open(ctx.home.join("objects"))?;
     let spec = DebugFreezeSpec {
-        project,
-        pod_id: args.pod_id,
-        node_socket: Some(args.socket),
-        capture_dir: args.dir,
-        workspace: args.workspace,
-        command: args.command,
-        exit_code: args.exit_code,
-        notes: args.notes,
-        remote_url: args.remote,
+        project, pod_id: args.pod_id, node_socket: Some(args.socket), capture_dir: args.dir,
+        workspace: args.workspace, command: args.command, exit_code: args.exit_code,
+        notes: args.notes, remote_url: args.remote,
     };
-    let rep = debug_freeze(&ctx.home, &pool, &spec)?;
+    debug_freeze(&ctx.home, &pool, &spec)
+}
+
+pub fn cmd_debug_freeze(ctx: &CliCtx, args: DebugFreezeArgs) -> Result<()> {
+    let rep = exec_debug_freeze(ctx, args)?;
     ctx.emit_or(&rep, || {
-        println!(
-            "Frozen crash snapshot state_id={} ({} files, {} bytes, {} ms)",
-            rep.state_id, rep.file_count, rep.total_bytes, rep.elapsed_ms,
-        );
+        println!("Frozen crash snapshot state_id={} ({} files, {} bytes, {} ms)", rep.state_id, rep.file_count, rep.total_bytes, rep.elapsed_ms);
     })
 }
 

@@ -72,6 +72,8 @@ fn cli_agentic_wave1_exact_reads_who_else_why_and_machine_lease() {
     )
     .expect("json error on stderr");
     assert_eq!(bad_undo_err["ok"], false);
+    let err_msg = bad_undo_err["error"].as_str().unwrap_or("");
+    assert!(err_msg.contains("a newer operation occurred") && !err_msg.contains("another workspace operated concurrently"), "stale undo --op msg: {err_msg}");
 
     // 4. `layr --json run --exclusive` returns RunDigest + `layr why` has check evidence & rejected note
     layr_ok(&home, Some(&main_dir), &["sys", "config", "set", "check.smoke", "true"]);

@@ -98,8 +98,9 @@ pub fn print_run(repo: &Repo, res: &layr_run::RunResult, state_id: Option<&str>)
         if !res.stdout.is_empty() { print!("{}", res.stdout); }
         if !res.stderr.is_empty() { eprint!("{}", res.stderr); }
         let backend = if run_host(repo).is_some() && res.runner_peer == repo.global_cfg.peer.id { "/fuse3" } else { "" };
+        let slots = if res.work_slots_saved > 0 { format!(" work_slots_saved={}", res.work_slots_saved) } else { String::new() };
         eprintln!(
-            "[layr run{backend}] commit={} peer={} exit={} duration={}ms caches_saved={}",
+            "[layr run{backend}] commit={} peer={} exit={} duration={}ms caches_saved={}{slots}",
             short_oid(&res.commit_oid), res.runner_peer, res.exit_code, res.duration_ms, res.saved_caches.len(),
         );
     }
@@ -203,13 +204,14 @@ pub fn cmd_queue_list(ctx: &CliCtx) -> Result<()> {
     cmd_change_list(ctx, Some("queued".into()))
 }
 
-pub fn cmd_queue_run(ctx: &CliCtx, speculative: bool, max_parallel: usize, peers: Vec<String>) -> Result<()> {
+pub(crate) fn run_queue_drain(ctx: &CliCtx, speculative: bool, max_parallel: usize, peers: Vec<String>) -> Result<Vec<layr_collab::QueueDrainOutcome>> {
     let repo = ctx.open_repo()?;
-    let outcomes = if speculative {
-        drain_merge_queue_speculative(&repo, SpeculativeQueueOptions { max_parallel, peers })?
-    } else {
-        drain_merge_queue(&repo)?
-    };
+    if speculative { drain_merge_queue_speculative(&repo, SpeculativeQueueOptions { max_parallel, peers }) }
+    else { drain_merge_queue(&repo) }
+}
+
+pub fn cmd_queue_run(ctx: &CliCtx, speculative: bool, max_parallel: usize, peers: Vec<String>) -> Result<()> {
+    let outcomes = run_queue_drain(ctx, speculative, max_parallel, peers)?;
     ctx.emit_or(&outcomes, || {
         if outcomes.is_empty() { println!("Merge queue empty."); return; }
         for o in &outcomes {
@@ -417,11 +419,9 @@ pub fn cmd_cache_save(
             if sweep {
                 layr_cache::adapters::registry::check_runtime_gate(&decl.adapter, "sweep", &root, Some(Path::new(&decl.path)))?;
                 let srep = layr_cache::adapter_for_name(&decl.adapter).sweep(&dir)?;
-                println!(
-                    "Swept '{cname}': removed {} files, freed {:.2} MiB",
-                    srep.removed_files,
-                    mib(srep.freed_bytes)
-                );
+                if !ctx.json {
+                    println!("Swept '{cname}': removed {} files, freed {:.2} MiB", srep.removed_files, mib(srep.freed_bytes));
+                }
             }
             let mut entry = None;
             if !erofs_only {
@@ -446,6 +446,7 @@ pub fn cmd_cache_save(
                     platform,
                     external.then(|| root.to_string_lossy().into_owned()),
                     None,
+                    ctx.json,
                 )?;
             }
             // Evict only after every part of this save succeeded.
@@ -748,8 +749,7 @@ pub fn cmd_cache_clean(ctx: &CliCtx) -> Result<()> {
     let repo = ctx.open_repo()?;
     let line_name = ctx.active_line();
     let rep = CacheManager::clean_line_caches(&repo, &line_name)?;
-    println!("Cleaned line '{line_name}' caches: removed {} dirs, freed {:.2} MiB", rep.removed_dirs, mib(rep.freed_bytes));
-    Ok(())
+    ctx.emit_or(&rep, || println!("Cleaned line '{line_name}' caches: removed {} dirs, freed {:.2} MiB", rep.removed_dirs, mib(rep.freed_bytes)))
 }
 
 pub fn cmd_cache_gc(ctx: &CliCtx, max_gb: u64) -> Result<()> {
@@ -763,6 +763,7 @@ pub fn cmd_cache_gc(ctx: &CliCtx, max_gb: u64) -> Result<()> {
 }
 
 pub fn cmd_cache_cc(ctx: &CliCtx, args: Vec<String>) -> Result<i32> {
+    if ctx.json { bail!("`layr cache cc` passes through raw compiler output and does not support --json"); }
     let project = ctx.require_project()?;
     if let Some(code) = crate::cc_daemon::try_exec_via_cc_daemon(&ctx.home, &project, &args) { return Ok(code); }
     let repo = ctx.open_repo()?;
@@ -776,7 +777,9 @@ pub fn cmd_cache_retest(ctx: &CliCtx, test_name: String, inputs: Vec<PathBuf>, c
     let input_paths = if inputs.is_empty() { vec![PathBuf::from(".")] } else { inputs };
     let hash = TestCache::hash_inputs(&root, &input_paths)?;
     if TestCache::check_by_hash(&repo.pool, &repo.db, &test_name, &hash)?.is_cached_pass() {
-        println!("[retest] CACHED_PASS {test_name} (hash {})", short_oid(&hash));
+        ctx.emit_or(&serde_json::json!({ "test_name": test_name, "hash": hash, "cached_pass": true, "exit_code": 0 }), || {
+            println!("[retest] CACHED_PASS {test_name} (hash {})", short_oid(&hash));
+        })?;
         return Ok(0);
     }
     if command.is_empty() { bail!("retest miss for '{test_name}' and no command provided after `--`"); }
@@ -784,9 +787,11 @@ pub fn cmd_cache_retest(ctx: &CliCtx, test_name: String, inputs: Vec<PathBuf>, c
     let out = Command::new(&command[0]).args(&command[1..]).current_dir(&root).output()?;
     let code = out.status.code().unwrap_or(1);
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
-    if !stdout.is_empty() { print!("{stdout}"); }
-    if !stderr.is_empty() { eprint!("{stderr}"); }
     let status = if code == 0 { layr_cache::TestStatus::Pass } else { layr_cache::TestStatus::Fail };
-    TestCache::record_with_hash(&repo.pool, &repo.db, &test_name, &hash, status, code, started.elapsed().as_millis() as u64, stdout, stderr)?;
+    TestCache::record_with_hash(&repo.pool, &repo.db, &test_name, &hash, status, code, started.elapsed().as_millis() as u64, stdout.clone(), stderr.clone())?;
+    ctx.emit_or(&serde_json::json!({ "test_name": test_name, "hash": hash, "cached_pass": false, "exit_code": code, "stdout": stdout, "stderr": stderr }), || {
+        if !stdout.is_empty() { print!("{stdout}"); }
+        if !stderr.is_empty() { eprint!("{stderr}"); }
+    })?;
     Ok(code)
 }

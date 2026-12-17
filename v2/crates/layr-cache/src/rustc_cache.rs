@@ -25,7 +25,7 @@ use crate::cache_common::{
     action_cache_prefix_totals, command_version_output, find_makefile_rule_colon,
     is_native_executable_binary, lookup_action_oid, read_json_counters, resolve_under,
     run_passthrough, tokenize_makefile_prereqs, touch_action_keys, update_json_counters,
-    upsert_action_row, write_json_counters, ResponseFiles,
+    upsert_action_row, ResponseFiles,
 };
 use crate::digest_cache::{
     dev_has_trusted_ctime, file_stat_key, hash_file_blake3, hash_file_blake3_cached,
@@ -212,6 +212,7 @@ pub struct RustcActionCache;
 
 impl RustcActionCache {
     /// Multicall entry point: execute a `rustc` command with transparent artifact caching.
+    #[cfg(test)]
     pub fn exec_rustc(pool: &ObjectPool, db: &ProjectDb, args: &[String]) -> i32 {
         Self::exec_rustc_with_remote(pool, db, args, None)
     }
@@ -229,6 +230,7 @@ impl RustcActionCache {
     }
 
     /// Detailed variant returning whether the command was a `Hit`, `Miss`, or `Passthrough`.
+    #[cfg(test)]
     pub fn exec_rustc_detailed(
         pool: &ObjectPool,
         db: &ProjectDb,
@@ -492,8 +494,9 @@ impl RustcActionCache {
     }
 
     /// Reset hit/miss/passthrough counters to zero.
+    #[cfg(test)]
     pub fn zero_stats(db: &ProjectDb) -> Result<()> {
-        write_json_counters(db, STATS_FILE_NAME, &PersistedRustcCounters::default())
+        crate::cache_common::write_json_counters(db, STATS_FILE_NAME, &PersistedRustcCounters::default())
     }
 }
 

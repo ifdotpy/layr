@@ -33,8 +33,8 @@ pub use rustc_cache::{
 };
 pub use store::{
     adapter_is_mtime_based, cache_native_dir, ensure_unpacked_tree,
-    prepare_fuse_warm_caches, relocate_warm_native_dir, restore_selected,
-    sync_workspace_source_mtimes_from_git, sync_workspace_source_mtimes_from_git_checked,
+    prepare_fuse_caches, restore_selected,
+    sync_workspace_source_mtimes_from_git_checked,
     verify_unbumpable_dir, CacheEntryRecord, CacheManager,
     CacheStats, CleanReport,
     EvictReport, EvictedEntry, FuseWarmCaches, MaterializeReport, PlatformKey, SaveEviction, SourceMtimeSyncReport,
@@ -2951,7 +2951,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         CacheManager::save_cache(&repo, &c1, "build", &out, "none", &PlatformKey::for_adapter("none")).unwrap();
 
         let mount = home.join("mnt");
-        let warm = prepare_fuse_warm_caches(&repo, "run-1", &mount, Some(&c1), 0).unwrap();
+        let warm = prepare_fuse_caches(&repo, "run-1", &mount, Some(&c1), 0, &[], None).unwrap();
         let rep = &warm.reports[0];
         assert!(rep.warm_hit && rep.exact_hit, "{:?}", rep.diagnostic);
         assert_eq!(warm.managed_links["out"], rep.native_dir.to_string_lossy());

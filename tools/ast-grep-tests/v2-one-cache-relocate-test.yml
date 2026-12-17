@@ -1,7 +1,7 @@
 id: v2-one-cache-relocate
 valid:
   - |
-    fn warm() { let _ = layr_cache::relocate_warm_native_dir(a, b, c, d, 0, true, true); }
+    fn warm() { let _ = layr_cache::prepare_fuse_caches(repo, "id", root, None, 0, &[], None); }
   - |
     fn sweep() { let _ = layr_cache::adapter_for_name("cargo").sweep(dir); }
 invalid:

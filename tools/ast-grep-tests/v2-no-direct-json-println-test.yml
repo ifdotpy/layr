@@ -5,3 +5,11 @@ valid:
 invalid:
   - |
     fn emit(rep: &Rep) -> Result<()> { println!("{}", serde_json::to_string(rep)?); Ok(()) }
+  - |
+    fn bypass() { std::println!("plain"); }
+  - |
+    fn bypass_print() { std::print!("plain"); }
+  - |
+    fn raw_stdout() { let _ = std::io::stdout(); }
+  - |
+    fn bare_stdout() { let _ = io::stdout(); }

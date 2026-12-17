@@ -284,7 +284,7 @@ pub async fn run_snapshotter_server(cfg: SnapshotterConfig) -> Result<()> {
     let state = Arc::new(SnapshotterState::load(cfg.clone())?);
     let listener = UnixListener::bind(&cfg.socket_path)
         .with_context(|| format!("bind snapshotter socket {}", cfg.socket_path.display()))?;
-    println!(
+    eprintln!(
         "Layr v2 containerd Snapshotter listening on unix://{} (root={})",
         cfg.socket_path.display(),
         cfg.root_dir.display(),

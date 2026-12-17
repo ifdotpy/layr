@@ -2,11 +2,24 @@
 // cleanup to do. Stop writing, finish the command, then report real I/O errors.
 // Protocol streams (MCP, host sockets) keep their own error handling.
 static OUTPUT_ERROR: std::sync::OnceLock<std::io::Error> = std::sync::OnceLock::new();
+static JSON_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn output(write: impl FnOnce(&mut std::io::StdoutLock<'_>) -> std::io::Result<()>) {
+fn output_raw(write: impl FnOnce(&mut std::io::StdoutLock<'_>) -> std::io::Result<()>) {
     if OUTPUT_ERROR.get().is_none() && let Err(err) = write(&mut std::io::stdout().lock()) {
         let _ = OUTPUT_ERROR.set(err);
     }
+}
+
+fn output(write: impl FnOnce(&mut std::io::StdoutLock<'_>) -> std::io::Result<()>) {
+    if JSON_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = OUTPUT_ERROR.set(std::io::Error::other("non-JSON output attempted with --json"));
+        return;
+    }
+    output_raw(write);
+}
+
+pub(crate) fn output_json(line: &str) {
+    output_raw(|out| { use std::io::Write as _; writeln!(out, "{line}") });
 }
 
 macro_rules! println {
@@ -1232,7 +1245,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
         Cmd::Status { all_overlaps, paths } => cmd_vcs::cmd_status(&ctx, paths, all_overlaps)?,
         Cmd::Diff(opts) => {
             let body = opts.render(&ctx, false)?;
-            print!("{body}");
+            if ctx.json { output_json(body.trim_end_matches('\n')); } else { print!("{body}"); }
         }
         Cmd::Log {
             revset,
@@ -1402,7 +1415,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 ConfigCmd::List => cmd_vcs::cmd_config_list(&ctx)?,
             },
             SysCmd::Update(args) => cmd_release::cmd_self_update(&ctx, args)?,
-            SysCmd::Version => cmd_surface::print_version(),
+            SysCmd::Version => cmd_surface::print_version(&ctx)?,
             SysCmd::Watch { once, interval_ms } => cmd_vcs::cmd_watch(&ctx, once, interval_ms)?,
         },
         Cmd::Git { sub } => match sub {
@@ -1580,6 +1593,7 @@ fn main() -> ExitCode {
     let matched_cmd = matches.subcommand_name().unwrap_or("").to_string();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let json_mode = cli.json;
+    JSON_MODE.store(json_mode, std::sync::atomic::Ordering::Relaxed);
     let cost_out = cli.cost_out.take();
     if cost_out.is_some() {
         layr_objects::cost::enable();

@@ -1115,7 +1115,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
 
     let metrics_task = if let Some(ref addr) = cfg.metrics_listen {
         let (bound, handle) = spawn_metrics_server(addr, state.clone()).await?;
-        println!("Layr v2 NodeDaemon metrics listening on http://{bound}/metrics");
+        eprintln!("Layr v2 NodeDaemon metrics listening on http://{bound}/metrics");
         Some(handle)
     } else {
         None
@@ -1142,7 +1142,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
         let _ = fs::set_permissions(&cfg.socket_path, fs::Permissions::from_mode(0o666));
     }
 
-    println!(
+    eprintln!(
         "Layr v2 NodeDaemon listening on unix://{} (nvme={}, mounts={})",
         cfg.socket_path.display(),
         cfg.data_root.display(),
@@ -1161,7 +1161,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
                 });
             }
             _ = shutdown_signal() => {
-                println!("Layr NodeDaemon shutting down cleanly...");
+                eprintln!("Layr NodeDaemon shutting down cleanly...");
                 if let Some(handle) = metrics_task {
                     handle.abort();
                 }

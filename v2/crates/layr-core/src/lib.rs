@@ -24,9 +24,8 @@ pub use conflict::{
 pub use db::ProjectDb;
 pub use git::{
     collect_commit_history, collect_snapshot_objects, git_fetch_public, git_ls_remote_oid,
-    git_push_public, git_push_public_replace, git_push_public_with_lease,
-    git_push_public_with_lease_outcome, import_git_dir_objects, import_git_objects_batch,
-    sync_line_dot_git_with_alternates, GitPushOutcome,
+    git_push_public, git_push_public_with_lease, import_git_dir_objects, import_git_objects_batch,
+    GitPushOutcome,
 };
 pub use history::{normalize_repo_path, RawFileAtRev};
 pub use layer::{unlock_peer_layers, LayerRouter, MAIN_LAYER};
@@ -852,7 +851,7 @@ mod tests {
         let _ = fs::remove_file(dot_git.join("layr-index-synced"));
         let missing_wt = home.join("does-not-exist-worktree");
         let refs_map = std::collections::BTreeMap::from([("refs/heads/main".to_string(), base_oid)]);
-        let ui_err = sync_line_dot_git_with_alternates(
+        let ui_err = crate::git::sync_line_dot_git_with_alternates(
             &missing_wt,
             &dot_git,
             &repo.pool,
@@ -875,7 +874,7 @@ mod tests {
             "layr-index-synced must NOT be written when update-index --refresh failed"
         );
         // Retrying on the SAME OID with the real `main_dir` MUST still run refresh & write marker!
-        sync_line_dot_git_with_alternates(
+        crate::git::sync_line_dot_git_with_alternates(
             &main_dir,
             &dot_git,
             &repo.pool,

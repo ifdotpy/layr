@@ -521,6 +521,10 @@ fn opposite_flags_are_accepted_and_keyed_in_command_order() {
         ("-fpie", "-fno-pie"),
         ("-fobjc-weak", "-fno-objc-weak"),
         ("-fblocks", "-fno-blocks"),
+        ("-fno-tree-vectorize", "-ftree-vectorize"),
+        ("-fno-vectorize", "-fvectorize"),
+        ("-fno-slp-vectorize", "-fslp-vectorize"),
+        ("-Wa,--crel,--allow-experimental-crel", "-Wa,--no-crel"),
     ] {
         let keys = [key(&[]), key(&[a]), key(&[b]), key(&[a, b]), key(&[b, a])];
         for (i, x) in keys.iter().enumerate() {
@@ -621,4 +625,65 @@ fn chromium_x86_isa_signed_zeros_and_ext_tsp_flags_cache_and_distinguish_keys() 
     assert_eq!(compile_and_read(&sse, "hit"), sse_obj);
     let avx_v2 = compile_and_read(&avx, "miss");
     assert_eq!(compile_and_read(&avx, "hit"), avx_v2);
+}
+
+#[test]
+fn chromium_linux_crel_and_vectorize_flags_cache_and_distinguish_keys() {
+    let checkout = Checkout::new("linux-crel-vec");
+    let compiler = stub_compiler(&checkout.root);
+    let a = checkout.out("A");
+    let linux_flags = [
+        "--target=x86_64-unknown-linux-gnu", "-m64", "-msse3", "-fPIC",
+        "-fno-delete-null-pointer-checks", "-fno-strict-overflow", "-fno-ident", "-fno-math-errno",
+        "-fno-strict-aliasing", "-fstack-protector", "-funwind-tables", "-fasynchronous-unwind-tables",
+        "-ffunction-sections", "-fdata-sections", "-fno-omit-frame-pointer",
+        "-Wa,--crel,--allow-experimental-crel",
+        "-fno-tree-vectorize", "-fno-slp-vectorize", "-fno-vectorize",
+        "-ffile-compilation-dir=.", "-no-canonical-prefixes", "-O2", "-g0", "-Werror", "-std=c++23",
+        "-fno-exceptions", "-fno-rtti",
+    ];
+    let args = command(&compiler, &linux_flags);
+    assert_eq!(checkout.build(&a, &args), Ok("miss"));
+    let obj = fs::read(a.join("obj/a.o")).unwrap();
+    fs::remove_file(a.join("obj/a.o")).unwrap();
+    assert_eq!(checkout.build(&a, &args), Ok("hit"));
+    assert_eq!(fs::read(a.join("obj/a.o")).unwrap(), obj);
+    let stats = ActionCache::stats(&checkout.repo.db).unwrap();
+    assert_eq!((stats.hits, stats.misses, stats.passthroughs), (1, 1, 0));
+
+    // `-Wa,...` must stay in canonical_args (key) while staying out of preprocess_args (`-E -Werror`).
+    let parsed = checkout.parse(&command("clang++", &["-Wa,--crel,--allow-experimental-crel", "-fno-tree-vectorize"])).unwrap();
+    assert!(parsed.canonical_args.iter().any(|x| x == "-Wa,--crel,--allow-experimental-crel"));
+    assert!(!parsed.preprocess_args.iter().any(|x| x.starts_with("-Wa,")));
+    assert!(parsed.preprocess_args.iter().any(|x| x == "-fno-tree-vectorize"));
+
+    // Unsafe or malformed `-Wa,...` assembler flags must still pass through fail-closed.
+    for bad in ["-Wa,", "-Wa,--crel,", "-Wa,--gdwarf-5", "-Wa,--crel,-al=out.lst", "-Wa,-adhln"] {
+        assert_eq!(checkout.parse(&command("clang++", &[bad])).err().as_deref(), Some(format!("unsupported flag {bad}").as_str()), "{bad}");
+    }
+
+    if !system_clang() || !cfg!(target_os = "linux") {
+        return;
+    }
+    fs::write(checkout.root.join("src/a.cc"), "extern int ext_fn(int);\nint crel_sum(int x) { return ext_fn(x) + 1; }\n").unwrap();
+    let plain = command("clang++", &["-O2", "-Werror", "-fno-tree-vectorize"]);
+    let crel = command("clang++", &["-O2", "-Werror", "-fno-tree-vectorize", "-Wa,--crel,--allow-experimental-crel"]);
+    let compile_read = |cmd: &[String], want: &'static str| {
+        assert_eq!(checkout.build(&a, cmd), Ok(want));
+        let bytes = fs::read(a.join("obj/a.o")).unwrap();
+        fs::remove_file(a.join("obj/a.o")).unwrap();
+        bytes
+    };
+    let plain_obj = compile_read(&plain, "miss");
+    assert_eq!(compile_read(&plain, "hit"), plain_obj);
+    // Supported older toolchains (e.g. Clang 18) predate LLVM CREL; probe exact flags before asserting CREL objects.
+    let crel_supported = Command::new(&crel[0]).current_dir(&a).args(&crel[1..]).output().is_ok_and(|o| o.status.success());
+    let _ = fs::remove_file(a.join("obj/a.o"));
+    let _ = fs::remove_file(a.join("obj/a.o.d"));
+    if !crel_supported {
+        return;
+    }
+    let crel_obj = compile_read(&crel, "miss");
+    assert_ne!(plain_obj, crel_obj, "CREL object must differ from plain ELF object");
+    assert_eq!(compile_read(&crel, "hit"), crel_obj);
 }

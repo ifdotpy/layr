@@ -9,7 +9,7 @@ use crate::repo::{
 };
 use anyhow::{anyhow, bail, Context, Result};
 use layr_objects::{GitObjKind, GitOid};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -431,6 +431,9 @@ impl Repo {
         if !synced { return Ok(None); }
         // Index entries are authoritative even without .gitmodules. A nested
         // repository can be staged directly with git add or git update-index.
+        if !dg.join("HEAD").is_file() {
+            bail!("missing .git/HEAD in {} while .git/index exists; restore .git/HEAD or inspect .git", dg.display());
+        }
         let out = crate::git::clean_git_cmd().arg("--git-dir").arg(&dg).args(["ls-files", "-s", "-z"]).output()?;
         if !out.status.success() { bail!("cannot read Git index: {}", String::from_utf8_lossy(&out.stderr).trim()); }
         let mut map = BTreeMap::new();
@@ -629,6 +632,12 @@ impl Repo {
     /// Delete line `name`, retiring owned directories via O(1) rename into `<project_dir>/.layr-trash/`
     /// (falling back to synchronous removal only if atomic trash move is unavailable).
     pub fn line_delete(&self, name: &str, force: bool) -> Result<()> {
+        let pruned = self.line_delete_returning_ref(name, force)?;
+        self.prune_closed_line_ref(pruned);
+        Ok(())
+    }
+
+    pub fn line_delete_returning_ref(&self, name: &str, force: bool) -> Result<Option<(String, HashSet<String>)>> {
         if name == crate::layer::MAIN_LAYER { bail!("cannot delete primary line 'main'"); }
         let line = self.get_line(name)?.ok_or_else(|| anyhow!("line '{name}' not found"))?;
         if !force && !Path::new(&line.path).is_absolute() { bail!("line '{name}' has an ambiguous relative path '{}'; pass --force to remove metadata", line.path); }
@@ -658,13 +667,28 @@ impl Repo {
             }
         }
         let line_ref = format!("refs/heads/{name}");
-        self.write_op("line_delete", &format!("delete line {name}"), |tx| {
+        let deleted_oids: Option<HashSet<String>> = self.write_op("line_delete", &format!("delete line {name}"), |tx| {
+            let explicit = line_ref != "refs/heads/main" && line.attached_ref.as_deref() == Some(line_ref.as_str());
+            let implicit_head = if line_ref != "refs/heads/main" && line.attached_ref.is_none() {
+                line.layer_heads.get(crate::layer::MAIN_LAYER).map(String::as_str)
+            } else { None };
+            let written = if explicit || implicit_head.is_some() {
+                Self::line_written_ref_oids_tx(tx, &line, &line_ref)?
+            } else { HashSet::new() };
             tx.execute("DELETE FROM lines WHERE name = ?1", params![name])?;
-            if line.attached_ref.as_deref() == Some(line_ref.as_str()) && line_ref != "refs/heads/main" {
-                tx.execute("DELETE FROM refs WHERE layer = 'main' AND name = ?1 AND immutable = 0 AND NOT EXISTS (SELECT 1 FROM lines WHERE attached_ref = ?1)", params![line_ref])?;
-            }
+            let oid: Option<String> = if explicit {
+                tx.query_row(
+                    "DELETE FROM refs WHERE layer = 'main' AND name = ?1 AND immutable = 0 AND NOT EXISTS (SELECT 1 FROM lines WHERE attached_ref = ?1) RETURNING target_oid",
+                    params![line_ref], |r| r.get(0),
+                ).optional()?
+            } else if let Some(head_oid) = implicit_head && written.contains(head_oid) {
+                tx.query_row(
+                    "DELETE FROM refs WHERE layer = 'main' AND name = ?1 AND target_oid = ?2 AND immutable = 0 AND NOT EXISTS (SELECT 1 FROM lines WHERE attached_ref = ?1) RETURNING target_oid",
+                    params![line_ref, head_oid], |r| r.get(0),
+                ).optional()?
+            } else { None };
             tx.execute("DELETE FROM refs WHERE layer != 'main' AND name = ('refs/layers/' || layer || '/heads/' || ?1) AND immutable = 0", params![name])?;
-            Ok(())
+            Ok(oid.map(|final_oid| { let mut all = written; all.insert(final_oid); all }))
         })?;
         let retire = |target: &Path, kind: &str| {
             let gone = crate::repo_gc::move_to_trash(&self.project_dir, target, kind)
@@ -730,7 +754,7 @@ impl Repo {
                 }
             }
         }
-        Ok(())
+        Ok(deleted_oids.map(|oids| (line_ref, oids)))
     }
 
     /// Exclusively stamp a freshly created `<project_dir>/caches/<line>/.layr-owner` with this

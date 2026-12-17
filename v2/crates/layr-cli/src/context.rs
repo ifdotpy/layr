@@ -138,7 +138,7 @@ impl CliCtx {
 
     /// Emit compact single-line JSON for `--json` output across all CLI commands.
     pub fn emit_json<T: serde::Serialize>(&self, value: &T) -> Result<()> {
-        println!("{}", serde_json::to_string(value)?);
+        crate::output_json(&serde_json::to_string(value)?);
         Ok(())
     }
 

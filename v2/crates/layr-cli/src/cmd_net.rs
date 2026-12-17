@@ -179,16 +179,9 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
         let owns_host_files = !flags.enable_pair;
         let cc_uds = owns_host_files.then(|| crate::cc_daemon::spawn_cc_uds_server(ctx.home.clone()).ok()).flatten();
         let addr = server.local_addr();
-        println!("Layr v2 PeerServer listening on http://{addr}\n  peer: {} ({})", cfg.peer.name, cfg.peer.id);
-        if let Some((ref sock, _)) = cc_uds { println!("  cc:   {}", sock.display()); }
-        if flags.gc_interval_secs > 0 { println!("  gc:   every {}s (keep_cache_entries={}, grace={}s)", flags.gc_interval_secs, flags.keep_cache_entries, flags.gc_grace_secs); }
-        if flags.prewarm_pool { println!("  pool: background OS page-cache prewarm enabled"); }
-        if let Some(ref ps) = pair_state {
-            println!("  pair code: {} (valid {}s)", ps.code(), flags.pair_ttl);
-            if let Some(ref caps) = opts.pair_caps { println!("  caps:      {caps:?}"); }
-            let layer_flags: String = flags.pair_layers.iter().map(|l| format!(" --layer {l}")).collect();
-            println!("  join cmd:  layr trust join http://{addr} {}{layer_flags}", ps.code());
-        }
+        let layer_flags: String = flags.pair_layers.iter().map(|l| format!(" --layer {l}")).collect();
+        let pair_code = pair_state.as_ref().map(|ps| ps.code().to_string());
+        let join_cmd = pair_code.as_deref().map(|c| format!("layr trust join http://{addr} {c}{layer_flags}"));
         if owns_host_files {
             save_host_state(&ctx.home, &HostStateFile {
                 predecessor: None, version: Some(env!("CARGO_PKG_VERSION").to_owned()), autoupdate_interval_secs: None,
@@ -197,6 +190,20 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
                 uring_available: layr_vfs_fuse::fuse_uring_available(), started_at: layr_core::now_unix(),
             })?;
         }
+        ctx.emit_or(&serde_json::json!({
+            "listen_addr": addr.to_string(), "peer_name": cfg.peer.name, "peer_id": cfg.peer.id,
+            "pair_code": pair_code, "join_cmd": join_cmd,
+        }), || {
+            println!("Layr v2 PeerServer listening on http://{addr}\n  peer: {} ({})", cfg.peer.name, cfg.peer.id);
+            if let Some((ref sock, _)) = cc_uds { println!("  cc:   {}", sock.display()); }
+            if flags.gc_interval_secs > 0 { println!("  gc:   every {}s (keep_cache_entries={}, grace={}s)", flags.gc_interval_secs, flags.keep_cache_entries, flags.gc_grace_secs); }
+            if flags.prewarm_pool { println!("  pool: background OS page-cache prewarm enabled"); }
+            if let (Some(c), Some(jc)) = (&pair_code, &join_cmd) {
+                println!("  pair code: {c} (valid {}s)", flags.pair_ttl);
+                if let Some(ref caps) = opts.pair_caps { println!("  caps:      {caps:?}"); }
+                println!("  join cmd:  {jc}");
+            }
+        })?;
 
         let (stop_flag, stop_notify) = (Arc::new(AtomicBool::new(false)), Arc::new(tokio::sync::Notify::new()));
         if flags.prewarm_pool {
@@ -214,7 +221,7 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
                     match tokio::task::spawn_blocking(move || -> Result<_> {
                         Ok((prune_home_cache_entries(&h, keep)?, Repo::gc_all_projects(&h, grace)?))
                     }).await {
-                        Ok(Ok((pruned, rep))) => println!("Background GC: pruned {pruned} cache entries, scanned {} objects, deleted {}, freed {:.2} MiB (kept {:.2} MiB)",
+                        Ok(Ok((pruned, rep))) => eprintln!("Background GC: pruned {pruned} cache entries, scanned {} objects, deleted {}, freed {:.2} MiB (kept {:.2} MiB)",
                             rep.scanned_objects, rep.deleted_objects, mib(rep.freed_bytes), mib(rep.kept_bytes)),
                         Ok(Err(e)) => eprintln!("Background GC error: {e:#}"),
                         Err(e) => eprintln!("Background GC task panicked: {e}"),
@@ -257,37 +264,24 @@ pub fn cmd_peer_list(ctx: &CliCtx) -> Result<()> {
 
 pub fn cmd_peer_grant(ctx: &CliCtx, peer_id: String, caps: Vec<String>) -> Result<()> {
     grant_caps(&open_home_peers_db(&ctx.home)?, &peer_id, &caps)?;
-    println!("Granted caps {caps:?} to peer '{peer_id}'");
-    Ok(())
+    ctx.emit_or(&serde_json::json!({ "peer_id": peer_id, "caps": caps }), || println!("Granted caps {caps:?} to peer '{peer_id}'"))
 }
 
 pub fn cmd_trust_invite(ctx: &CliCtx, role: String, listen: String, layers: Vec<String>, ttl: u64, pair_project: Option<String>) -> Result<()> {
     let caps = caps_for_role(&role)?;
-    println!("Creating one-time '{role}' invite (caps={caps:?}, layers={layers:?})");
+    if !ctx.json { println!("Creating one-time '{role}' invite (caps={caps:?}, layers={layers:?})"); }
     cmd_peer_serve(ctx, PeerServeOptions::for_pairing(listen, Some(caps), layers, ttl, pair_project))
 }
 
 pub fn cmd_trust_revoke(ctx: &CliCtx, peer_id: String, caps: Vec<String>, all: bool, rotate_layers: Vec<String>) -> Result<()> {
     let db = open_home_peers_db(&ctx.home)?;
-    if all || caps.is_empty() {
-        if revoke_peer(&db, &peer_id)? { println!("Revoked peer '{peer_id}' completely"); }
-        else { println!("Peer '{peer_id}' was not registered"); }
-    } else {
-        let remaining = revoke_caps(&db, &peer_id, &caps)?;
-        println!("Revoked caps {caps:?} from peer '{peer_id}' (remaining={remaining:?})");
-    }
-
-    let emit_rot = |rep: &layr_net::LayerKeyRotationReport, proj: Option<&str>| -> Result<()> {
-        if ctx.json { return ctx.emit_json(rep); }
-        let scope = proj.map(|p| format!(" in '{p}'")).unwrap_or_default();
-        println!("Rotated E2EE key for layer '{}'{scope}: {} -> {} (authorized_peers={}, revoked_peers={:?}, history={})",
-            rep.layer, rep.old_key_id, rep.new_key_id, rep.authorized_peers.len(), rep.revoked_peers, rep.history_path.display());
-        Ok(())
-    };
     let full_revoke = all || caps.is_empty();
+    let (revoked_peer, remaining_caps) = if full_revoke { (revoke_peer(&db, &peer_id)?, None) }
+    else { (false, Some(revoke_caps(&db, &peer_id, &caps)?)) };
     let revokes_all_layers = full_revoke || caps.iter().any(|c| matches!(c.trim(), "admin" | "layer:*"));
     let explicit_layer_caps: std::collections::BTreeSet<&str> = caps.iter().filter_map(|c| c.trim().strip_prefix("layer:")).filter(|l| !l.is_empty() && *l != "*").collect();
     let mut rotated: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    let mut rotations: Vec<(Option<String>, layr_net::LayerKeyRotationReport)> = Vec::new();
     for proj in Repo::list_projects(&ctx.home)? {
         let Ok(repo) = Repo::open(&ctx.home, &proj) else { continue; };
         let peer_after = find_peer_in_home(&ctx.home, Some(&proj), &peer_id)?;
@@ -299,9 +293,8 @@ pub fn cmd_trust_revoke(ctx: &CliCtx, peer_id: String, caps: Vec<String>, all: b
             if affected && l.wrapped_keys.iter().any(|w| w.peer_id == peer_id)
                 && peer_after.as_ref().is_none_or(|p| !has_layer_cap_for_project(p, &proj, &l.name))
             {
-                let rep = rotate_private_layer_key(&repo, &l.name)?;
                 rotated.insert((proj.clone(), l.name.clone()));
-                emit_rot(&rep, Some(&proj))?;
+                rotations.push((Some(proj.clone()), rotate_private_layer_key(&repo, &l.name)?));
             }
         }
     }
@@ -309,11 +302,23 @@ pub fn cmd_trust_revoke(ctx: &CliCtx, peer_id: String, caps: Vec<String>, all: b
         let repo = ctx.open_repo()?;
         for lname in rotate_layers.into_iter().collect::<std::collections::BTreeSet<_>>() {
             if !rotated.contains(&(repo.project.clone(), lname.clone())) {
-                emit_rot(&rotate_private_layer_key(&repo, &lname)?, None)?;
+                rotations.push((None, rotate_private_layer_key(&repo, &lname)?));
             }
         }
     }
-    Ok(())
+    let reports: Vec<_> = rotations.iter().map(|(_, r)| r).collect();
+    ctx.emit_or(&serde_json::json!({ "peer_id": peer_id, "revoked": revoked_peer, "remaining_caps": remaining_caps, "rotations": reports }), || {
+        if full_revoke {
+            if revoked_peer { println!("Revoked peer '{peer_id}' completely"); } else { println!("Peer '{peer_id}' was not registered"); }
+        } else if let Some(ref rem) = remaining_caps {
+            println!("Revoked caps {caps:?} from peer '{peer_id}' (remaining={rem:?})");
+        }
+        for (proj, rep) in &rotations {
+            let scope = proj.as_deref().map(|p| format!(" in '{p}'")).unwrap_or_default();
+            println!("Rotated E2EE key for layer '{}'{scope}: {} -> {} (authorized_peers={}, revoked_peers={:?}, history={})",
+                rep.layer, rep.old_key_id, rep.new_key_id, rep.authorized_peers.len(), rep.revoked_peers, rep.history_path.display());
+        }
+    })
 }
 
 pub fn cmd_layer_rotate(ctx: &CliCtx, layer: String) -> Result<()> {
@@ -787,6 +792,7 @@ pub fn cmd_host_start(
                                 check: false,
                                 force: false,
                                 target: None,
+                                quiet: true,
                             },
                         ) {
                             eprintln!("[layr host] autoupdate check skipped: {e}");
@@ -799,19 +805,16 @@ pub fn cmd_host_start(
             None
         };
 
-        println!("Layr v2 Host started (zero SQLite write locks)");
-        println!("  peer:    {} ({}) on http://{peer_addr}", cfg.peer.name, cfg.peer.id);
-        println!("  control: http://{control_addr}");
-        if let Some((ref sock, _)) = cc_uds {
-            println!("  cc:      {}", sock.display());
-        }
-        println!(
-            "  vfs:     {} (uring={})",
-            vfs_state.vfs_backend, state_file.uring_available
-        );
-        if enable_autoupdate {
-            println!("  update:  enabled (every {}s from https://cloud.layr.ws/p/layr)", autoupdate_interval_secs.max(60));
-        }
+        ctx.emit_or(&state_file, || {
+            println!("Layr v2 Host started (zero SQLite write locks)");
+            println!("  peer:    {} ({}) on http://{peer_addr}", cfg.peer.name, cfg.peer.id);
+            println!("  control: http://{control_addr}");
+            if let Some((ref sock, _)) = cc_uds { println!("  cc:      {}", sock.display()); }
+            println!("  vfs:     {} (uring={})", vfs_state.vfs_backend, state_file.uring_available);
+            if enable_autoupdate {
+                println!("  update:  enabled (every {}s from https://cloud.layr.ws/p/layr)", autoupdate_interval_secs.max(60));
+            }
+        })?;
 
         let retiring = tokio::select! {
             _ = &mut shutdown => None,
@@ -836,6 +839,9 @@ pub fn cmd_host_start(
 
 pub fn cmd_host_status(ctx: &CliCtx) -> Result<()> {
     let Some(st) = load_host_state(&ctx.home) else {
+        if ctx.json {
+            return ctx.emit_json(&serde_json::json!({ "running": false, "state": null, "live": null, "draining": null, "recovery": {} }));
+        }
         println!("layr-host: not running (CLI operates daemonless directly on SQLite WAL)");
         return Ok(());
     };
@@ -849,25 +855,19 @@ pub fn cmd_host_status(ctx: &CliCtx) -> Result<()> {
     let complete = live.is_some() && (st.predecessor.is_none() || draining.is_some());
     let mounted = live.as_ref().or(draining.as_ref()).map_or(&[][..], |h| &h.mounted_lines);
     let recovery = crate::host_vfs::recovery::status(&ctx.home, &st, mounted, complete);
+    let running = live.is_some() || (st.vfs_backend == "peer-only" && lifecycle::owner_alive(&ctx.home, &st));
     if ctx.json {
-        return ctx.emit_json(&serde_json::json!({ "state": st, "live": live, "draining": draining, "recovery": recovery }));
+        return ctx.emit_json(&serde_json::json!({ "running": running, "state": st, "live": live, "draining": draining, "recovery": recovery }));
     }
     if let Some(h) = live {
-        let sync_suffix = match h.sync.as_ref() {
-            Some(s) if s.enabled => {
-                let err_part = s
-                    .last_error
-                    .as_deref()
-                    .map(|e| format!(", err={e}"))
-                    .unwrap_or_default();
-                let c = &s.last_cycle;
-                format!(
-                    " sync={}(cycles={}, projects={:?}, dirty={}, last cycle: {} pairs, {} unchanged, {} pulled, {} pushed, {} failed{err_part})",
-                    s.mode, s.cycles, s.synced_projects, s.dirty_events_seen, c.pairs, c.unchanged, c.pulled, c.pushed, c.failed
-                )
-            }
-            _ => String::new(),
-        };
+        let sync_suffix = h.sync.as_ref().filter(|s| s.enabled).map(|s| {
+            let err_part = s.last_error.as_deref().map(|e| format!(", err={e}")).unwrap_or_default();
+            let c = &s.last_cycle;
+            format!(
+                " sync={}(cycles={}, projects={:?}, dirty={}, last cycle: {} pairs, {} unchanged, {} pulled, {} pushed, {} failed{err_part})",
+                s.mode, s.cycles, s.synced_projects, s.dirty_events_seen, c.pairs, c.unchanged, c.pulled, c.pushed, c.failed
+            )
+        }).unwrap_or_default();
         println!(
             "layr-host: RUNNING pid={} version={} peer=http://{} control=http://{} vfs={} uring={} mounted={:?}{sync_suffix}",
             h.pid, h.version.as_deref().unwrap_or("unknown"), st.listen_addr, st.control_addr, h.vfs_backend, h.uring_available, h.mounted_lines
@@ -897,12 +897,10 @@ pub fn cmd_host_status(ctx: &CliCtx) -> Result<()> {
 
 pub fn cmd_host_stop(ctx: &CliCtx) -> Result<()> {
     let Some(st) = load_host_state(&ctx.home) else {
-        println!("layr-host: not running");
-        return Ok(());
+        return ctx.emit_or(&serde_json::json!({ "stopped": false, "running": false }), || println!("layr-host: not running"));
     };
     lifecycle::stop(&ctx.home, &st)?;
-    println!("Stopped layr-host (pid {})", st.pid);
-    Ok(())
+    ctx.emit_or(&serde_json::json!({ "stopped": true, "pid": st.pid }), || println!("Stopped layr-host (pid {})", st.pid))
 }
 
 fn pool_object_stats(home: &Path) -> ((u64, u64), (u64, u64)) {
@@ -944,15 +942,20 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
 pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Option<u64>) -> Result<()> {
     if stats_only {
         let ((blob_count, blob_bytes), (git_count, git_bytes)) = pool_object_stats(&ctx.home);
-        println!("ObjectPool: {blob_count} blobs ({:.2} MiB) + {git_count} git objects ({:.2} MiB)",
-            mib(blob_bytes), mib(git_bytes));
-        if let Ok(project) = ctx.require_project()
-            && let Ok((proj_dir, conn)) = Repo::open_project_db_readonly(&ctx.home, &project)
-        {
-            let cst = CacheManager::stats_with_conn(&proj_dir, &conn)?;
-            println!("Project '{project}' caches: {} entries ({:.2} MiB)", cst.cache_entry_count, mib(cst.total_bytes));
-        }
-        return Ok(());
+        let proj = ctx.require_project().ok().and_then(|p| Repo::open_project_db_readonly(&ctx.home, &p).ok().map(|(d, c)| (p, d, c)))
+            .map(|(p, d, c)| Ok::<_, anyhow::Error>((p, CacheManager::stats_with_conn(&d, &c)?))).transpose()?;
+        let val = serde_json::json!({
+            "blob_count": blob_count, "blob_bytes": blob_bytes, "git_count": git_count, "git_bytes": git_bytes,
+            "project": proj.as_ref().map(|(p, _)| p),
+            "cache_entry_count": proj.as_ref().map(|(_, s)| s.cache_entry_count),
+            "cache_total_bytes": proj.as_ref().map(|(_, s)| s.total_bytes),
+        });
+        return ctx.emit_or(&val, || {
+            println!("ObjectPool: {blob_count} blobs ({:.2} MiB) + {git_count} git objects ({:.2} MiB)", mib(blob_bytes), mib(git_bytes));
+            if let Some((p, cst)) = &proj {
+                println!("Project '{p}' caches: {} entries ({:.2} MiB)", cst.cache_entry_count, mib(cst.total_bytes));
+            }
+        });
     }
     let grace = Duration::from_secs(grace_secs);
     for proj in Repo::list_projects(&ctx.home)? {

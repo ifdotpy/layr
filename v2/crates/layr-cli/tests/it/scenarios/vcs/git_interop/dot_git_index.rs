@@ -250,6 +250,12 @@ fn e2e_native_git_head_drift_blocks_run_and_land_with_warning() {
     let db = rusqlite::Connection::open(home.join("projects/app/meta.sqlite")).unwrap();
     let heads_before: String = db.query_row("SELECT layer_heads_json FROM lines WHERE name = 'main'", [], |r| r.get(0)).unwrap();
     fs::remove_file(main_dir.join(".git/HEAD")).unwrap();
+    let status_no_head = run_layr(&home, Some(&main_dir), &["status"]);
+    let status_no_head_err = String::from_utf8_lossy(&status_no_head.stderr);
+    assert!(
+        !status_no_head.status.success() && status_no_head_err.contains("missing .git/HEAD"),
+        "status with missing .git/HEAD must report missing .git/HEAD, got: {status_no_head_err}"
+    );
     let _ = fs::remove_file(main_dir.join(".git/layr-index-synced"));
     let undo_fail = run_layr(&home, Some(&main_dir), &["undo"]);
     assert!(!undo_fail.status.success(), "undo must fail closed when .git/HEAD is missing but .git/index exists");
@@ -302,6 +308,240 @@ fn e2e_native_git_head_drift_blocks_run_and_land_with_warning() {
     }
     layr_ok(&home, Some(&main_dir), &["snap", "-m", "ignores reference-transaction hook"]);
     assert!(!layr_ok(&home, Some(&main_dir), &["status"]).contains("Warning:"));
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn closed_line_prunes_mirrored_branch_refs_and_preserves_native_git() {
+    let home = tmp_dir("closed-line-ref-prune");
+    layr_ok(&home, None, &["init", "repo"]);
+    let main_dir = home.join("projects/repo/lines/main");
+    fs::write(main_dir.join("base.txt"), "base\n").unwrap();
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "base"]);
+
+    let has_ref = |dir: &std::path::Path, r: &str| {
+        Command::new("git").current_dir(dir).args(["show-ref", "--verify", "--quiet", r]).status().unwrap().success()
+    };
+
+    // 1. `land --close` prunes `refs/heads/<closed>` from both `main` and surviving sibling `.git`.
+    layr_ok(&home, Some(&main_dir), &["fork", "sib"]);
+    layr_ok(&home, Some(&main_dir), &["fork", "landed"]);
+    let sib_dir = home.join("projects/repo/lines/sib");
+    let landed_dir = home.join("projects/repo/lines/landed");
+    fs::write(landed_dir.join("feat.txt"), "v1\n").unwrap();
+    layr_ok(&home, Some(&landed_dir), &["snap", "-m", "feat"]);
+    // Refresh sibling so `sib/.git` also mirrors `refs/heads/landed`.
+    fs::write(sib_dir.join("sib.txt"), "s\n").unwrap();
+    layr_ok(&home, Some(&sib_dir), &["snap", "-m", "sib"]);
+    assert!(has_ref(&sib_dir, "refs/heads/landed"));
+
+    layr_ok(&home, Some(&landed_dir), &["land", "--close"]);
+    assert!(!has_ref(&main_dir, "refs/heads/landed"), "land --close must prune refs/heads/landed from main/.git");
+    assert!(!has_ref(&sib_dir, "refs/heads/landed"), "land --close must prune refs/heads/landed from sibling/.git");
+
+    // 2. `close --force` prunes a lagging mirror in `main/.git` (main saw base, closed line snapped newer commit).
+    layr_ok(&home, Some(&main_dir), &["fork", "lag"]);
+    let lag_dir = home.join("projects/repo/lines/lag");
+    fs::write(main_dir.join("m2.txt"), "m2\n").unwrap();
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "main mirrors lag at base"]);
+    assert!(has_ref(&main_dir, "refs/heads/lag"));
+    fs::write(lag_dir.join("lag.txt"), "ahead\n").unwrap();
+    layr_ok(&home, Some(&lag_dir), &["snap", "-m", "lag moves ahead"]);
+    layr_ok(&home, Some(&main_dir), &["close", "lag", "--force"]);
+    assert!(!has_ref(&main_dir, "refs/heads/lag"), "close must prune lagging Layr-mirrored refs/heads/lag");
+
+    // 3. `close --force` preserves an independent native Git commit on `refs/heads/<name>` in `main/.git`.
+    layr_ok(&home, Some(&main_dir), &["fork", "keep-native"]);
+    let native_commit = Command::new("git").current_dir(&main_dir)
+        .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@e").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@e")
+        .args(["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "independent native commit"])
+        .output().unwrap();
+    assert!(native_commit.status.success());
+    let native_oid = String::from_utf8_lossy(&native_commit.stdout).trim().to_string();
+    assert!(Command::new("git").current_dir(&main_dir).args(["update-ref", "refs/heads/keep-native", &native_oid]).status().unwrap().success());
+    let close_native = run_layr(&home, Some(&main_dir), &["close", "keep-native", "--force"]);
+    assert!(close_native.status.success(), "close keep-native failed: {}", String::from_utf8_lossy(&close_native.stderr));
+    let close_native_err = String::from_utf8_lossy(&close_native.stderr);
+    assert!(close_native_err.contains("preserving independent Git ref refs/heads/keep-native"), "close should warn when preserving native branch: {close_native_err}");
+    let kept = Command::new("git").current_dir(&main_dir).args(["rev-parse", "refs/heads/keep-native"]).output().unwrap();
+    assert!(kept.status.success() && String::from_utf8_lossy(&kept.stdout).trim() == native_oid, "independent native branch ref must survive close");
+
+    // 4. `close --force` preserves `refs/heads/<name>` repointed to an unrelated Layr commit.
+    layr_ok(&home, Some(&main_dir), &["fork", "unrelated-src"]);
+    let un_src = home.join("projects/repo/lines/unrelated-src");
+    fs::write(un_src.join("u.txt"), "u\n").unwrap();
+    layr_ok(&home, Some(&un_src), &["snap", "-m", "unrelated layr commit"]);
+    let unrelated_oid = String::from_utf8_lossy(
+        &Command::new("git").current_dir(&un_src).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+    ).trim().to_string();
+    layr_ok(&home, Some(&main_dir), &["fork", "keep-unrelated"]);
+    assert!(Command::new("git").current_dir(&main_dir).args(["update-ref", "refs/heads/keep-unrelated", &unrelated_oid]).status().unwrap().success());
+    layr_ok(&home, Some(&main_dir), &["close", "keep-unrelated", "--force"]);
+    let kept_un = Command::new("git").current_dir(&main_dir).args(["rev-parse", "refs/heads/keep-unrelated"]).output().unwrap();
+    assert!(kept_un.status.success() && String::from_utf8_lossy(&kept_un.stdout).trim() == unrelated_oid, "unrelated Layr commit on native branch must survive close");
+    // Same protection must hold across `land --close` (destination refresh must not overwrite unrelated Layr commit).
+    layr_ok(&home, Some(&main_dir), &["fork", "land-unrelated"]);
+    let lu_dir = home.join("projects/repo/lines/land-unrelated");
+    fs::write(lu_dir.join("lu.txt"), "lu\n").unwrap();
+    layr_ok(&home, Some(&lu_dir), &["snap", "-m", "land unrelated"]);
+    assert!(Command::new("git").current_dir(&main_dir).args(["update-ref", "refs/heads/land-unrelated", &unrelated_oid]).status().unwrap().success());
+    layr_ok(&home, Some(&lu_dir), &["land", "--close"]);
+    let kept_lu = Command::new("git").current_dir(&main_dir).args(["rev-parse", "refs/heads/land-unrelated"]).output().unwrap();
+    assert!(kept_lu.status.success() && String::from_utf8_lossy(&kept_lu.stdout).trim() == unrelated_oid, "unrelated Layr commit on native branch must survive land --close");
+
+    // 5. `close --force` preserves a branch checked out in a linked Git worktree.
+    layr_ok(&home, Some(&main_dir), &["fork", "keep-wt"]);
+    fs::write(main_dir.join("m3.txt"), "m3\n").unwrap();
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "mirror keep-wt"]);
+    let wt_dir = home.join("linked-wt");
+    assert!(Command::new("git").current_dir(&main_dir).args(["worktree", "add", wt_dir.to_str().unwrap(), "keep-wt"]).status().unwrap().success());
+    let close_wt = run_layr(&home, Some(&main_dir), &["close", "keep-wt", "--force"]);
+    assert!(close_wt.status.success(), "close keep-wt failed: {}", String::from_utf8_lossy(&close_wt.stderr));
+    let close_wt_err = String::from_utf8_lossy(&close_wt.stderr);
+    assert!(close_wt_err.contains("preserving Git ref refs/heads/keep-wt") && close_wt_err.contains("linked worktree"), "close should warn when preserving worktree branch: {close_wt_err}");
+    assert!(has_ref(&main_dir, "refs/heads/keep-wt"), "branch checked out in linked Git worktree must survive close");
+    let _ = Command::new("git").current_dir(&main_dir).args(["worktree", "remove", "--force", wt_dir.to_str().unwrap()]).status();
+
+    // 6. Implicit-ref line (`attached_ref: None`, as created for live FUSE lines) prunes both DB ref and mirror on close.
+    layr_ok(&home, Some(&main_dir), &["fork", "implicit-ref"]);
+    let imp_dir = home.join("projects/repo/lines/implicit-ref");
+    let repo = layr_core::Repo::open(&home, "repo").unwrap();
+    repo.db.write(|tx| { tx.execute("UPDATE lines SET attached_ref = NULL WHERE name = 'implicit-ref'", [])?; Ok(()) }).unwrap();
+    fs::write(imp_dir.join("imp.txt"), "imp\n").unwrap();
+    layr_ok(&home, Some(&imp_dir), &["snap", "-m", "snap implicit-ref line"]);
+    fs::write(main_dir.join("m4.txt"), "m4\n").unwrap();
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "mirror implicit-ref"]);
+    assert!(has_ref(&main_dir, "refs/heads/implicit-ref"));
+    layr_ok(&home, Some(&main_dir), &["close", "implicit-ref", "--force"]);
+    assert!(repo.get_ref("main", "refs/heads/implicit-ref").unwrap().is_none(), "implicit-ref DB ref must be removed on close");
+    assert!(!has_ref(&main_dir, "refs/heads/implicit-ref"), "implicit-ref mirror must be pruned on close");
+
+    // 7. Unsnapped implicit-ref line (`attached_ref: None`, like a freshly mounted FUSE line) preserves pre-existing DB ref.
+    let pre_oid = String::from_utf8_lossy(
+        &Command::new("git").current_dir(&main_dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+    ).trim().to_string();
+    repo.set_ref("main", "refs/heads/pre-existing", &pre_oid, false).unwrap();
+    let unsnapped_dir = home.join("projects/repo/lines/pre-existing");
+    fs::create_dir_all(&unsnapped_dir).unwrap();
+    let pre_line = layr_core::LineRecord {
+        name: "pre-existing".into(), path: unsnapped_dir.to_string_lossy().into_owned(), mount_kind: "native".into(),
+        layer_heads: std::collections::BTreeMap::from([("main".into(), pre_oid.clone())]), active_epoch: 0,
+        attached_ref: None, change_id: layr_core::new_change_id(), dirty_paths: Vec::new(), unlanded_paths: Vec::new(),
+        storage_id: Some(layr_core::Repo::new_line_storage_id()), is_attached: false, created_at: layr_core::now_unix(),
+    };
+    repo.register_fuse_line(&pre_line).unwrap();
+    layr_ok(&home, Some(&main_dir), &["close", "pre-existing", "--force"]);
+    assert_eq!(
+        repo.get_ref("main", "refs/heads/pre-existing").unwrap().map(|r| r.target_oid),
+        Some(pre_oid.clone()),
+        "closing an unsnapped implicit-ref line must not delete a pre-existing unrelated DB ref"
+    );
+    // Setting a same-name DB ref AFTER registering an unsnapped implicit-ref line must also not grant ownership.
+    let post_dir = home.join("projects/repo/lines/post-ref-set");
+    fs::create_dir_all(&post_dir).unwrap();
+    let post_line = layr_core::LineRecord {
+        name: "post-ref-set".into(), path: post_dir.to_string_lossy().into_owned(), mount_kind: "native".into(),
+        layer_heads: std::collections::BTreeMap::from([("main".into(), pre_oid.clone())]), active_epoch: 0,
+        attached_ref: None, change_id: layr_core::new_change_id(), dirty_paths: Vec::new(), unlanded_paths: Vec::new(),
+        storage_id: Some(layr_core::Repo::new_line_storage_id()), is_attached: false, created_at: layr_core::now_unix(),
+    };
+    repo.register_fuse_line(&post_line).unwrap();
+    repo.set_ref("main", "refs/heads/post-ref-set", &pre_oid, false).unwrap();
+    layr_ok(&home, Some(&main_dir), &["close", "post-ref-set", "--force"]);
+    assert_eq!(
+        repo.get_ref("main", "refs/heads/post-ref-set").unwrap().map(|r| r.target_oid),
+        Some(pre_oid),
+        "closing an unsnapped implicit-ref line must not delete a DB ref created via ref_set after registration"
+    );
+
+    // 8. Name reuse across generations: closing gen-2 must not prune a sibling ref repointed back to gen-1's OID.
+    layr_ok(&home, Some(&main_dir), &["fork", "reused"]);
+    let reused_dir = home.join("projects/repo/lines/reused");
+    fs::write(reused_dir.join("g1.txt"), "g1\n").unwrap();
+    layr_ok(&home, Some(&reused_dir), &["snap", "-m", "gen1"]);
+    let gen1_oid = String::from_utf8_lossy(
+        &Command::new("git").current_dir(&reused_dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+    ).trim().to_string();
+    layr_ok(&home, Some(&main_dir), &["close", "reused", "--force"]);
+    layr_ok(&home, Some(&main_dir), &["fork", "reused"]);
+    fs::write(reused_dir.join("g2.txt"), "g2\n").unwrap();
+    layr_ok(&home, Some(&reused_dir), &["snap", "-m", "gen2"]);
+    assert!(Command::new("git").current_dir(&main_dir).args(["update-ref", "refs/heads/reused", &gen1_oid]).status().unwrap().success());
+    layr_ok(&home, Some(&main_dir), &["close", "reused", "--force"]);
+    let kept_g1 = Command::new("git").current_dir(&main_dir).args(["rev-parse", "refs/heads/reused"]).output().unwrap();
+    assert!(kept_g1.status.success() && String::from_utf8_lossy(&kept_g1.stdout).trim() == gen1_oid, "gen-1 OID repointed in native Git must survive gen-2 close");
+
+    // 9. Quoted branch name (`a"b`) lagging mirror is still pruned on close despite JSON escaping.
+    layr_ok(&home, Some(&main_dir), &["fork", r#"a"b"#]);
+    let quoted_dir = home.join(r#"projects/repo/lines/a"b"#);
+    fs::write(main_dir.join("m5.txt"), "m5\n").unwrap();
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "mirror quoted"]);
+    assert!(has_ref(&main_dir, r#"refs/heads/a"b"#));
+    fs::write(quoted_dir.join("q.txt"), "q\n").unwrap();
+    layr_ok(&home, Some(&quoted_dir), &["snap", "-m", "quoted ahead"]);
+    layr_ok(&home, Some(&main_dir), &["close", r#"a"b"#, "--force"]);
+    assert!(!has_ref(&main_dir, r#"refs/heads/a"b"#), "quoted branch lagging mirror must be pruned on close");
+
+    // 10. `land --close` preserves both an independent native Git commit and a linked worktree branch in `main/.git`.
+    layr_ok(&home, Some(&main_dir), &["fork", "land-native"]);
+    let ln_dir = home.join("projects/repo/lines/land-native");
+    fs::write(ln_dir.join("ln.txt"), "ln\n").unwrap();
+    layr_ok(&home, Some(&ln_dir), &["snap", "-m", "land native"]);
+    assert!(Command::new("git").current_dir(&main_dir).args(["update-ref", "refs/heads/land-native", &native_oid]).status().unwrap().success());
+    layr_ok(&home, Some(&ln_dir), &["land", "--close"]);
+    let kept_ln = Command::new("git").current_dir(&main_dir).args(["rev-parse", "refs/heads/land-native"]).output().unwrap();
+    assert!(kept_ln.status.success() && String::from_utf8_lossy(&kept_ln.stdout).trim() == native_oid, "land --close must preserve independent native branch");
+
+    layr_ok(&home, Some(&main_dir), &["fork", "land-wt"]);
+    let lwt_dir = home.join("projects/repo/lines/land-wt");
+    fs::write(main_dir.join("m6.txt"), "m6\n").unwrap();
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "mirror land-wt"]);
+    let wt_land = home.join("linked-wt-land");
+    assert!(Command::new("git").current_dir(&main_dir).args(["worktree", "add", wt_land.to_str().unwrap(), "land-wt"]).status().unwrap().success());
+    fs::write(lwt_dir.join("lwt.txt"), "lwt\n").unwrap();
+    layr_ok(&home, Some(&lwt_dir), &["snap", "-m", "land wt"]);
+    layr_ok(&home, Some(&lwt_dir), &["land", "--close"]);
+    assert!(has_ref(&main_dir, "refs/heads/land-wt"), "land --close must preserve branch checked out in linked Git worktree");
+    let _ = Command::new("git").current_dir(&main_dir).args(["worktree", "remove", "--force", wt_land.to_str().unwrap()]).status();
+
+    // 11. Undo after a sibling mirrored the undone snap rewinds the sibling's ref so subsequent close prunes it cleanly.
+    layr_ok(&home, Some(&main_dir), &["fork", "undo-sib"]);
+    let us_dir = home.join("projects/repo/lines/undo-sib");
+    fs::write(us_dir.join("u1.txt"), "u1\n").unwrap();
+    layr_ok(&home, Some(&us_dir), &["snap", "-m", "u1"]);
+    let u1_oid = String::from_utf8_lossy(
+        &Command::new("git").current_dir(&us_dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+    ).trim().to_string();
+    fs::write(us_dir.join("u2.txt"), "u2\n").unwrap();
+    layr_ok(&home, Some(&us_dir), &["snap", "-m", "u2"]);
+    let u2_oid = String::from_utf8_lossy(
+        &Command::new("git").current_dir(&us_dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+    ).trim().to_string();
+    // Refresh `sib` mirror so `sib/.git/refs/heads/undo-sib` points at `u2` without adding an op_log entry.
+    repo.refresh_line_git("sib").unwrap();
+    let sib_before_undo = String::from_utf8_lossy(
+        &Command::new("git").current_dir(&sib_dir).args(["rev-parse", "refs/heads/undo-sib"]).output().unwrap().stdout,
+    ).trim().to_string();
+    assert_eq!(sib_before_undo, u2_oid, "sibling mirror should point at u2 before undo");
+    layr_ok(&home, Some(&us_dir), &["undo"]);
+    let sib_after_undo = String::from_utf8_lossy(
+        &Command::new("git").current_dir(&sib_dir).args(["rev-parse", "refs/heads/undo-sib"]).output().unwrap().stdout,
+    ).trim().to_string();
+    assert_eq!(sib_after_undo, u1_oid, "undo must rewind sibling mirror from undone snap back to u1");
+    layr_ok(&home, Some(&main_dir), &["close", "undo-sib", "--force"]);
+    assert!(!has_ref(&sib_dir, "refs/heads/undo-sib"), "close after undo must prune rewound sibling mirror");
+
+    // 12. Undoing the very first snap on `main` (transition to unborn HEAD) removes `.git/refs/heads/main`.
+    let unborn_home = tmp_dir("unborn-undo");
+    layr_ok(&unborn_home, None, &["init", "solo"]);
+    let solo_main = unborn_home.join("projects/solo/lines/main");
+    fs::write(solo_main.join("first.txt"), "first\n").unwrap();
+    layr_ok(&unborn_home, Some(&solo_main), &["snap", "-m", "first snap"]);
+    assert!(has_ref(&solo_main, "refs/heads/main"));
+    layr_ok(&unborn_home, Some(&solo_main), &["undo"]);
+    assert!(!has_ref(&solo_main, "refs/heads/main"), "undo to unborn HEAD must remove refs/heads/main");
+    let _ = fs::remove_dir_all(&unborn_home);
 
     let _ = fs::remove_dir_all(&home);
 }

@@ -617,6 +617,7 @@ pub(crate) fn build_run_digest(res: &layr_run::RunResult, job: &layr_run::Job) -
         run: res.run.clone(),
         exit_code: res.exit_code, duration_ms: res.duration_ms, commit_oid: Some(res.commit_oid.clone()),
         skipped: res.skipped_unchanged, reused_from_commit: res.reused_from_commit.clone(),
+        work_slots_saved: res.work_slots_saved,
         state_id: None, log_ref: None, total_lines, signal_lines, tail: tail.into(),
     }
 }
@@ -629,8 +630,8 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
         input.validate()?;
         input.worker = true;
         match crate::jobs::dispatch(ctx, input) {
-            Ok(v) if v.get("error").is_some() => println!("{v}"),
-            Err(e) => println!("{}", serde_json::json!({"error": format!("{e:#}")})),
+            Ok(v) if v.get("error").is_some() => ctx.emit_json(&v)?,
+            Err(e) => ctx.emit_json(&serde_json::json!({"error": format!("{e:#}")}))?,
             _ => {}
         }
         return Ok(0);
@@ -655,15 +656,22 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
     if let Some(memo_name) = opts.memo {
         let lease_mode = layr_run::resolve_lease_mode(opts.exclusive, opts.slots, opts.no_lease)?;
         let workspace = opts.memo_options.workspace.clone();
-        let code = cmd_node::cmd_memo_run(ctx, memo_name.clone(), opts.memo_options, opts.remote.clone(), lease_mode, opts.command.clone())?;
-        if code != 0 && opts.freeze_on_fail {
-            let cmd_str = opts.command.join(" ");
-            let _ = cmd_node::cmd_debug_freeze(ctx, cmd_node::DebugFreezeArgs {
-                socket: opts.socket, pod_id: None, dir: Some(workspace.clone()), workspace: Some(workspace),
-                command: Some(cmd_str), exit_code: Some(code),
-                notes: Some(format!("auto-frozen on memo '{memo_name}' failure")), remote: opts.remote,
-            });
+        let freeze_args = |code: i32| cmd_node::DebugFreezeArgs {
+            socket: opts.socket, pod_id: None, dir: Some(workspace.clone()), workspace: Some(workspace),
+            command: Some(opts.command.join(" ")), exit_code: Some(code),
+            notes: Some(format!("auto-frozen on memo '{memo_name}' failure")), remote: opts.remote.clone(),
+        };
+        if ctx.json {
+            let rep = cmd_node::exec_memo_report(ctx, memo_name.clone(), opts.memo_options, opts.remote.clone(), lease_mode, opts.command.clone())?;
+            let mut v = serde_json::to_value(&rep)?;
+            if rep.exit_code != 0 && opts.freeze_on_fail && let Ok(fr) = cmd_node::exec_debug_freeze(ctx, freeze_args(rep.exit_code)) {
+                v["freeze"] = serde_json::to_value(fr)?;
+            }
+            ctx.emit_json(&v)?;
+            return Ok(rep.exit_code);
         }
+        let code = cmd_node::cmd_memo_run(ctx, memo_name.clone(), opts.memo_options, opts.remote.clone(), lease_mode, opts.command.clone())?;
+        if code != 0 && opts.freeze_on_fail { let _ = cmd_node::cmd_debug_freeze(ctx, freeze_args(code)); }
         return Ok(code);
     }
 
@@ -725,6 +733,13 @@ impl LandOptions {
         }
         let message = (!message.is_empty()).then(|| message.join("\n\n"));
         let extra = cmd_vcs::LandExtra { message, rebase, close, preview, allow_conflicts: false };
+        if ctx.json && queue && dispatch {
+            let cmd_vcs::LandOutcome::Queued(ch) = cmd_vcs::execute_land(ctx, rev, true, target, title, expect, extra)?
+            else { anyhow::bail!("expected queued land outcome"); };
+            let outcomes = cmd_collab::run_queue_drain(ctx, speculative, max_parallel, peers)?;
+            ctx.emit_json(&serde_json::json!({ "queued": ch, "outcomes": outcomes }))?;
+            return Ok(0);
+        }
         let code = cmd_vcs::cmd_merge(ctx, rev, queue, target, title, expect, extra)?;
         if queue && dispatch { cmd_collab::cmd_queue_run(ctx, speculative, max_parallel, peers)?; }
         Ok(code)
@@ -862,7 +877,7 @@ pub fn cmd_daemon_status(ctx: &CliCtx, role: Option<String>, node_socket: PathBu
         Some(other) => bail!("unknown --role '{other}' (expected: local, peer, or node)"),
         None => {
             cmd_net::cmd_host_status(ctx)?;
-            if node_socket.exists() {
+            if !ctx.json && node_socket.exists() {
                 let _ = cmd_node::cmd_node_status(ctx, node_socket);
             }
             Ok(())
@@ -871,13 +886,10 @@ pub fn cmd_daemon_status(ctx: &CliCtx, role: Option<String>, node_socket: PathBu
 }
 
 /// `layr sys version` — print canonical version string.
-pub fn print_version() {
+pub fn print_version(ctx: &CliCtx) -> Result<()> {
     let build_id = option_env!("LAYR_BUILD_ID").unwrap_or("dev");
-    println!(
-        "layr version {} ({} {}-{})",
-        env!("CARGO_PKG_VERSION"),
-        build_id,
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    );
+    let (version, os, arch) = (env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
+    ctx.emit_or(&serde_json::json!({ "version": version, "build_id": build_id, "os": os, "arch": arch }), || {
+        println!("layr version {version} ({build_id} {os}-{arch})");
+    })
 }

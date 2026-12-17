@@ -19,7 +19,8 @@ pub struct NodeAdapter;
 
 impl NodeAdapter {
     /// Compute a deterministic BLAKE3 fingerprint of any recognized JS/TS lockfile in `repo_root`.
-    pub fn compute_lockfile_hash(repo_root: &Path) -> Result<Option<String>> {
+    #[cfg(test)]
+    pub(crate) fn compute_lockfile_hash(repo_root: &Path) -> Result<Option<String>> {
         compute_lockfile_hash_for(repo_root, None)
     }
 

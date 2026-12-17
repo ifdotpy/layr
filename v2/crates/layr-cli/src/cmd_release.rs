@@ -427,16 +427,12 @@ pub struct SelfUpdateArgs {
     pub force: bool,
     #[arg(long)]
     pub target: Option<PathBuf>,
+    #[arg(skip)]
+    pub quiet: bool,
 }
 
 pub fn cmd_self_update(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<()> {
-    let SelfUpdateArgs {
-        source,
-        version,
-        check: check_only,
-        force,
-        target,
-    } = args;
+    let SelfUpdateArgs { source, version, check: check_only, force, target, quiet } = args;
     let base = source.trim().trim_end_matches('/');
     let current = env!("CARGO_PKG_VERSION");
     let platform = host_platform_slug()?;
@@ -471,6 +467,7 @@ pub fn cmd_self_update(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<()> {
         };
 
     if !needs_update {
+        if quiet { return Ok(()); }
         return ctx.emit_or(
             &serde_json::json!({
                 "updated": false,
@@ -590,23 +587,16 @@ pub fn cmd_self_update(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<()> {
         }
     }
 
+    if quiet {
+        eprintln!("[layr host] updated layr {current} -> {} at {} (verified SHA-256 {})", list.version, exe_path.display(), &asset.sha256[..12]);
+        return Ok(());
+    }
     ctx.emit_or(
         &serde_json::json!({
-            "updated": true,
-            "previous": current,
-            "version": list.version,
-            "platform": platform,
-            "path": exe_path.display().to_string(),
-            "sha256": asset.sha256,
+            "updated": true, "previous": current, "version": list.version,
+            "platform": platform, "path": exe_path.display().to_string(), "sha256": asset.sha256,
         }),
-        || {
-            println!(
-                "Updated layr {current} -> {} at {} (verified SHA-256 {})",
-                list.version,
-                exe_path.display(),
-                &asset.sha256[..12]
-            );
-        },
+        || println!("Updated layr {current} -> {} at {} (verified SHA-256 {})", list.version, exe_path.display(), &asset.sha256[..12]),
     )
 }
 
