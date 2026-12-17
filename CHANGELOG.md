@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.14.5](https://github.com/ifdotpy/layr/compare/v2.14.4...v2.14.5) (2026-12-17)
+
+
+### Bug Fixes
+
+* **v2:** prune closed-line Git refs safely, enforce strict --json barrier, and whitelist Chromium layr-cc CREL/vectorize flags ([9fa4587](https://github.com/ifdotpy/layr/commit/9fa45874475d6eef01f798a9ae4a3692b9b71aca))
+
 ## [2.14.4](https://github.com/ifdotpy/layr/compare/v2.14.3...v2.14.4) (2026-12-17)
 
 
