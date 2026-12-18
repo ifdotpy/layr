@@ -815,10 +815,16 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
         }
         ("GET", "/_host/who-else") => {
             let rel_path = parse_query(&req.query).remove("path").unwrap_or_default();
-            let covered_lines = state.project.list_lines();
-            let lower_by_line: std::collections::BTreeMap<_, _> = covered_lines.iter()
-                .filter_map(|l| state.project.line(l).map(|v| (l.clone(), v.lower_heads()))).collect();
-            let dirty_lines = state.project.overlap_registry().lines_for_path(&rel_path, None);
+            let mut covered_lines = Vec::new();
+            let mut dirty_lines = Vec::new();
+            let mut lower_by_line = std::collections::BTreeMap::new();
+            for l in state.project.list_lines() {
+                if let Some(v) = state.project.line(&l) && let Some((lower, is_dirty)) = v.who_else_snapshot(&rel_path) {
+                    covered_lines.push(l.clone());
+                    if is_dirty { dirty_lines.push(l.clone()); }
+                    lower_by_line.insert(l, lower);
+                }
+            }
             HttpResponse::json(200, &serde_json::json!({
                 "covered_lines": covered_lines, "dirty_lines": dirty_lines, "lower_by_line": lower_by_line,
             }))

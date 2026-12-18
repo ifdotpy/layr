@@ -96,7 +96,7 @@ pub struct OverlaySnapshot {
     pub entries: Vec<SnapshotEntry>,
     pub dirty_paths: HashSet<String>,
     pub managed_links: BTreeMap<String, String>,
-    pub legacy_moved_links: BTreeMap<String, String>,
+    pub legacy_moved_links: BTreeMap<String, Vec<String>>,
 }
 
 /// Manages `<state_dir>/epochs/` directories, CoW upper files, and checkpoint snapshots.
@@ -326,17 +326,13 @@ impl EpochManager {
         self.snapshots.clear();
     }
 
-    /// Clear all epochs and restart cleanly at epoch 0 (used on `switch_base(..., reset_upper = true)`).
-    pub fn reset_all(&mut self) -> VfsResult<()> {
+    /// Stage a fresh epoch without deleting old epoch directories yet, returning old paths to
+    /// remove ONLY AFTER the compacted journal is durably published.
+    pub fn reset_all(&mut self) -> VfsResult<Vec<PathBuf>> {
+        let mut obsolete = Vec::new();
         if self.epochs_dir.is_dir() {
             for entry in fs::read_dir(&self.epochs_dir)? {
-                let entry = entry?;
-                let p = entry.path();
-                if p.is_dir() {
-                    let _ = fs::remove_dir_all(&p);
-                } else {
-                    let _ = fs::remove_file(&p);
-                }
+                obsolete.push(entry?.path());
             }
         }
         self.snapshots.clear();
@@ -347,7 +343,7 @@ impl EpochManager {
         self.next_epoch_id = fresh.saturating_add(1);
         self.active_epoch = fresh;
         self.ensure_epoch_dir(fresh)?;
-        Ok(())
+        Ok(obsolete)
     }
 
     pub fn ensure_epoch_dir(&self, epoch_id: u64) -> VfsResult<PathBuf> {

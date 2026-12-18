@@ -1054,6 +1054,9 @@ impl CacheManager {
             meta.origin_root = Some(from.to_string_lossy().into_owned());
             meta.baseline_mtime = comparison_floor(dir).unwrap_or_else(now_unix);
             let (commit, baseline) = (meta.source_commit.clone(), meta.baseline_mtime);
+            if handler.uses_mtime() {
+                verify_donor_copy_mtimes(dir, &from.join(&decl.path))?;
+            }
             let times = if handler.uses_mtime() { dir_times(dir)? } else { Vec::new() };
             let (reloc, eff) = relocate_and_verify(dir, Some(meta), to, &decl.path, &decl.adapter, baseline, |_, owed| {
                 if !handler.uses_mtime() { return Ok((Vec::new(), Vec::new())); }
@@ -1957,8 +1960,8 @@ fn settle_restored_outputs(
             } else { lmeta };
             let modified = meta.modified()?;
             if modified >= fresh { return Err(std::io::Error::other(format!("cached output {} is not older than this machine's clock", path.display()))); }
-            if let Some(ps) = by_exact.get(&modified) { ambiguous.extend(ps.iter().map(|&s| s.to_owned())); }
-            if !by_exact.is_empty() && path.file_name().is_some_and(|n| n == ".ninja_log")
+            if let Some(ps) = by_exact.remove(&modified) { ambiguous.extend(ps.iter().map(|&s| s.to_owned())); }
+            if (!by_exact.is_empty() || !by_sec.is_empty()) && path.file_name().is_some_and(|n| n == ".ninja_log")
                 && let Ok(text) = fs::read_to_string(&path)
             {
                 let v5 = text.lines().next() == Some("# ninja log v5");
@@ -1967,8 +1970,8 @@ fn settle_restored_outputs(
                         let secs_only = v5 && raw < 1_000_000_000_000;
                         let dur = if secs_only { Duration::from_secs(raw) } else { Duration::from_nanos(raw) };
                         if let Some(at) = UNIX_EPOCH.checked_add(dur) {
-                            if let Some(ps) = by_exact.get(&at) { ambiguous.extend(ps.iter().map(|&s| s.to_owned())); }
-                            if secs_only && let Some(ps) = by_sec.get(&raw) { ambiguous.extend(ps.iter().map(|&s| s.to_owned())); }
+                            if let Some(ps) = by_exact.remove(&at) { ambiguous.extend(ps.iter().map(|&s| s.to_owned())); }
+                            if secs_only && let Some(ps) = by_sec.remove(&raw) { ambiguous.extend(ps.iter().map(|&s| s.to_owned())); }
                         }
                     }
                 }
@@ -1980,6 +1983,30 @@ fn settle_restored_outputs(
         }
     }
     Ok((newest, ambiguous.into_iter().collect()))
+}
+
+/// Verify that every regular file in a forked live mtime cache copy kept its donor's exact mtime.
+/// Rejects copies where best-effort timestamp preservation failed or truncated timestamps.
+fn verify_donor_copy_mtimes(copy_dir: &Path, donor_dir: &Path) -> Result<()> {
+    let (Ok(cc), Ok(dc)) = (copy_dir.canonicalize(), donor_dir.canonicalize()) else { return Ok(()); };
+    if cc == dc || !dc.is_dir() { return Ok(()); }
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        for e in fs::read_dir(cc.join(&rel))? {
+            let e = e?;
+            let child_rel = if rel.as_os_str().is_empty() { PathBuf::from(e.file_name()) } else { rel.join(e.file_name()) };
+            if rel.as_os_str().is_empty() && e.file_name() == CACHE_META_FILE { continue; }
+            let cm = e.path().symlink_metadata()?;
+            if cm.is_dir() { stack.push(child_rel); continue; }
+            if !cm.is_file() { continue; }
+            let dm = dc.join(&child_rel).symlink_metadata()
+                .with_context(|| format!("donor missing copied file {}", child_rel.display()))?;
+            if !dm.is_file() || cm.modified()? != dm.modified()? {
+                bail!("mtime_unavailable: live copy timestamp of {} does not match donor", child_rel.display());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn git_out(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
@@ -2521,9 +2548,10 @@ fn plan_git_workspace_mtimes(
     let mut siblings: BTreeMap<String, Option<String>> = listed.iter().map(|p| (p.clone(), None)).collect();
     let cfg = layr_core::RepoConfig::load(root)?;
     for decl in cfg.caches.into_values() {
+        if decl.path.contains('\\') { bail!("invalid cache path '{}'", decl.path); }
+        Repo::validate_workspace_rel_path(root, &decl.path)?;
         let p = layr_core::normalize_repo_path(decl.path.trim_end_matches('/'))?;
         if p.is_empty() || p == "." { bail!("invalid cache path '{}'", decl.path); }
-        Repo::validate_workspace_rel_path(root, &p)?;
         siblings.insert(p, Some(decl.adapter));
     }
     siblings.remove(&cache_norm);

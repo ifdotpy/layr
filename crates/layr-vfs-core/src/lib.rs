@@ -3224,5 +3224,28 @@ mod tests {
         assert_eq!(reopened.managed_links().get("a").map(String::as_str), Some("/tmp/Y"));
         assert_eq!(reopened.managed_links().get("b").map(String::as_str), Some("/tmp/X"));
         reopened.unmount();
+
+        // 4. Replacing a lower regular file `d` with a directory + nested managed link `d/cache`,
+        //    then compacting via `switch_base`, must reopen cleanly without NotDir.
+        let src = dir.join("lower-src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("d"), "lower-file").unwrap();
+        let (tid, _) = ObjectPool::open(dir.join("objects")).unwrap().ingest_dir_as_cache_tree(&src).unwrap();
+        let layers = vec![LayerSpec::layr("main", tid)];
+        let st2 = dir.join("state-compact-managed");
+        let pool2 = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc2 = Arc::new(TreeCache::new());
+        let vfs2 = open_vfs("compact-ml", st2.clone(), pool2.clone(), tc2.clone(), layers.clone(), base);
+        vfs2.unlink(ROOT_INO, "d").unwrap();
+        vfs2.mkdir(ROOT_INO, "d", 0o755).unwrap();
+        vfs2.set_managed_link("d/cache", "/tmp/cache").unwrap();
+        vfs2.switch_base(layers.clone(), Some(base), false).unwrap();
+        vfs2.unmount();
+        drop(vfs2);
+        let reopened2 = open_vfs("compact-ml", st2, pool2, tc2, layers, base);
+        let d_attr = reopened2.lookup(ROOT_INO, "d").unwrap();
+        assert_eq!(d_attr.kind, FileType::Directory);
+        assert_eq!(reopened2.lookup(d_attr.ino, "cache").unwrap().kind, FileType::Symlink);
+        reopened2.unmount();
     }
 }

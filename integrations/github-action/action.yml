@@ -211,6 +211,8 @@ runs:
 
         PEER_URL=""
         S3_URL="${INPUT_S3}"
+        WANT_REMOTE_PUSH="false"
+        if [ -n "${INPUT_REMOTE}" ] || [ -n "${INPUT_S3}" ]; then WANT_REMOTE_PUSH="true"; fi
         if [[ "${INPUT_REMOTE}" == s3://* ]]; then
           S3_URL="${S3_URL:-${INPUT_REMOTE}}"
         elif [ -n "${INPUT_REMOTE}" ]; then
@@ -259,16 +261,21 @@ runs:
                     if printf '%s\n' "${OUT}" | grep -Fq "warm_hit=true"; then USE_LAYR="true"; BACKEND="s3"; continue; fi
                   fi
                 fi
-                # Cold start: resolve the declared path (defaulting to cache name) and seed if missing or empty.
+                # Cold start: resolve the declared path from layr.toml (defaulting to cache name) and seed if missing or empty.
                 CACHE_REL="${FALLBACK_CACHE}"
-                if [ -f "${INPUT_WORKSPACE}/layr.toml" ]; then
-                  DECL_PATH="$(awk -v sec="[caches.${FALLBACK_CACHE}]" '
-                    $0 == sec { in_sec=1; next }
-                    /^\[/ { in_sec=0 }
-                    in_sec && /^[[:space:]]*path[[:space:]]*=/ {
-                      sub(/^[^=]*=[[:space:]]*"/, ""); sub(/".*$/, ""); print; exit
-                    }' "${INPUT_WORKSPACE}/layr.toml")"
+                if [ -f "${INPUT_WORKSPACE}/layr.toml" ] && command -v python3 >/dev/null 2>&1; then
+                  DECL_PATH="$(python3 -c 'import sys, tomllib
+try:
+    c = tomllib.load(open(sys.argv[1], "rb")).get("caches", {}).get(sys.argv[2], {})
+    p = c.get("path")
+    if isinstance(p, str) and p: print(p)
+except Exception:
+    pass' "${INPUT_WORKSPACE}/layr.toml" "${FALLBACK_CACHE}" 2>/dev/null || true)"
                   if [ -n "${DECL_PATH}" ]; then CACHE_REL="${DECL_PATH}"; fi
+                fi
+                if [[ "${CACHE_REL}" == /* || "${CACHE_REL}" == *\\* || "${CACHE_REL}" == *..* ]]; then
+                  echo "::warning::Layr skipped cold seed for invalid cache path '${CACHE_REL}'." >&2
+                  continue
                 fi
                 CACHE_DIR="${INPUT_WORKSPACE}/${CACHE_REL}"
                 if [ ! -e "${CACHE_DIR}" ] || { [ -d "${CACHE_DIR}" ] && [ -z "$(ls -A "${CACHE_DIR}" 2>/dev/null)" ]; }; then
@@ -343,7 +350,7 @@ runs:
                   PUSH_OK="true"
                 fi
               fi
-              if [ -z "${PEER_URL}" ] && [ -z "${S3_URL}" ]; then PUSH_OK="true"; fi
+              if [ "${WANT_REMOTE_PUSH}" = "false" ]; then PUSH_OK="true"; fi
               if [ "${PUSH_OK}" = "true" ]; then
                 USE_LAYR="true"
                 BACKEND="save"

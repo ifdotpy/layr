@@ -504,7 +504,11 @@ pub fn cmd_cache_fetch_warm(ctx: &CliCtx, args: FetchWarmArgs) -> Result<()> {
     });
     let decl = rcfg.caches.get(&cname).cloned().unwrap_or_else(|| layr_cache::adapters::workspace_cache(None));
     let eff_path = match cache_path {
-        Some(p) => layr_core::normalize_repo_path(p.trim_end_matches('/'))?,
+        Some(p) => {
+            if p.contains('\\') { bail!("invalid cache path '{p}': backslashes are not allowed"); }
+            layr_core::Repo::validate_workspace_rel_path(&workspace, &p)?;
+            layr_core::normalize_repo_path(p.trim_end_matches('/'))?
+        }
         None => decl.path,
     };
     let eff_adapter = adapter.unwrap_or(decl.adapter);

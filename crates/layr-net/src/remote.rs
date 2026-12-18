@@ -2326,11 +2326,11 @@ pub fn stream_fetch_and_warm_cache(
     if cache_path.contains('\\') {
         bail!("invalid cache path '{cache_path}': backslashes are not allowed");
     }
+    Repo::validate_workspace_rel_path(&workspace, cache_path)?;
     let norm_path = layr_core::normalize_repo_path(cache_path.trim_end_matches('/'))?;
     if norm_path.is_empty() || norm_path == "." {
         bail!("invalid cache path '{cache_path}'");
     }
-    Repo::validate_workspace_rel_path(&workspace, &norm_path)?;
     let target_dir = workspace.join(&norm_path);
 
     // 1. Resolve Git HEAD + ordered ancestors directly from the existing checkout (~15ms).

@@ -66,16 +66,25 @@ runs:
         REMOTE_URL="${LAYR_CLOUD_URL%/}/v2/p/${LAYR_PROJECT}"
         layr remote add --local cloud "${REMOTE_URL}" --caches auto --layer main || true
         layr pull cloud --caches || true
+        # Requires an initialized Layr line; warm declared caches and cold-seed only those that missed.
         if [ -n "${LAYR_CACHE_NAME}" ]; then
-          WARM_JSON="$(layr --json cache warm "${LAYR_CACHE_NAME}" 2>/dev/null || true)"
-          if ! printf '%s\n' "${WARM_JSON}" | grep -Eq '"warm_hit"[[:space:]]*:[[:space:]]*true'; then
-            layr cache save "${LAYR_CACHE_NAME}" || true
-          fi
+          WARM_JSON="$(layr --json cache warm "${LAYR_CACHE_NAME}")"
         else
-          WARM_JSON="$(layr --json cache warm 2>/dev/null || true)"
-          if ! printf '%s\n' "${WARM_JSON}" | grep -Eq '"warm_hit"[[:space:]]*:[[:space:]]*true'; then
-            layr cache save || true
-          fi
+          WARM_JSON="$(layr --json cache warm)"
+        fi
+        echo "${WARM_JSON}"
+        if command -v python3 >/dev/null 2>&1; then
+          COLD_CACHES="$(python3 -c 'import json, sys
+d = json.loads(sys.argv[1])
+caches = d.get("caches", d) if isinstance(d, dict) else {}
+for k, v in caches.items():
+    if isinstance(v, str) and v.startswith("cold"):
+        print(k)' "${WARM_JSON}" 2>/dev/null || true)"
+          for C in ${COLD_CACHES}; do
+            layr cache save "${C}" || true
+          done
+        elif printf '%s\n' "${WARM_JSON}" | grep -Eq ':[[:space:]]*"cold'; then
+          if [ -n "${LAYR_CACHE_NAME}" ]; then layr cache save "${LAYR_CACHE_NAME}" || true; else layr cache save || true; fi
         fi
 
     - name: Save and push warm build caches to Layr Cloud

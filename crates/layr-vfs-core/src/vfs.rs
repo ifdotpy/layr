@@ -99,8 +99,8 @@ pub struct LineVfs {
     journal_torn: AtomicBool,
     dirty_paths: RwLock<HashSet<String>>,
     managed_links: RwLock<BTreeMap<String, String>>,
-    /// Exact provenance of managed links moved by legacy journal `Rename` records (`cur_path -> orig_path`).
-    legacy_moved_links: RwLock<BTreeMap<String, String>>,
+    /// Exact provenance of managed links moved by legacy journal `Rename` records (`cur_path -> prior_paths`).
+    legacy_moved_links: RwLock<BTreeMap<String, Vec<String>>>,
     overlap_registry: RwLock<Option<Arc<OverlapRegistry>>>,
     fsmonitor: FsMonitorLog,
     has_write_policy: AtomicBool,
@@ -209,8 +209,13 @@ impl LineVfs {
             None
         };
         if let Some(p) = upper {
-            let f = File::open(p)?;
-            if datasync { f.sync_data()?; } else { f.sync_all()?; }
+            let f = File::open(&p)?;
+            if datasync {
+                f.sync_data()?;
+            } else {
+                f.sync_all()?;
+                if let Some(parent) = p.parent() { File::open(parent)?.sync_all()?; }
+            }
         }
         self.journal.lock().unwrap().sync()
     }
@@ -994,13 +999,27 @@ impl LineVfs {
         self.managed_links.read().unwrap().clone()
     }
 
-    /// The root tree of each lower layer, by name, without cloning/sorting `dirty_paths`.
-    pub fn lower_heads(&self) -> BTreeMap<String, String> {
+    /// Atomically sample open state, lower root trees, and whether `rel_path` (or any ancestor
+    /// prefix) is dirty on this VFS under `epoch_lock`, returning `None` if closed/freezing.
+    pub fn who_else_snapshot(&self, rel_path: &str) -> Option<(BTreeMap<String, String>, bool)> {
         let _eg = self.epoch_lock.read().unwrap();
-        self.layers.read().unwrap().iter().map(|l| (l.name.clone(), match &l.source {
+        if self.lifecycle.load(Ordering::Acquire) != LIFECYCLE_OPEN { return None; }
+        let lower = self.layers.read().unwrap().iter().map(|l| (l.name.clone(), match &l.source {
             LayerSource::GitTree { root_tree, .. } => root_tree.to_hex(),
             LayerSource::LayrTree { root_tree } | LayerSource::EncryptedTree { root_tree, .. } => root_tree.to_hex(),
-        })).collect()
+        })).collect();
+        let dirty = {
+            let d = self.dirty_paths.read().unwrap();
+            let norm = rel_path.trim_matches('/');
+            let mut hit = d.contains(norm);
+            let mut cur = norm;
+            while !hit && let Some((parent, _)) = cur.rsplit_once('/') {
+                hit = d.contains(parent);
+                cur = parent;
+            }
+            hit
+        };
+        Some((lower, dirty))
     }
 
     /// The root tree of each lower layer, by name, and every path that differs from them, read
@@ -1052,7 +1071,6 @@ impl LineVfs {
         })?;
         let pushed = self.epochs.write().unwrap().push_checkpoint(snapshot)?;
         debug_assert_eq!(pushed, frozen_epoch);
-        self.legacy_moved_links.write().unwrap().clear();
         let _ = next_epoch;
         Ok(frozen_epoch)
     }
@@ -1196,12 +1214,15 @@ impl LineVfs {
                 rst.lower_ref = Some(LowerRef::Dirs(root_bindings));
                 rst.dir = Some(DirState::default());
             }
-            self.epochs.write().unwrap().reset_all()?;
+            let obsolete = self.epochs.write().unwrap().reset_all()?;
             self.dirty_paths.write().unwrap().clear();
             self.reapply_managed_links()?;
             self.sync_overlap_registry();
             self.fsmonitor.record_reset(old_dirty);
             self.compact_journal_locked()?;
+            for p in obsolete {
+                if p.is_dir() { let _ = fs::remove_dir_all(&p); } else { let _ = fs::remove_file(&p); }
+            }
             return Ok(targets);
         }
 
@@ -1461,24 +1482,29 @@ impl LineVfs {
         let mut frozen = self.epochs.read().unwrap().frozen_snapshots();
         let mut ops = Vec::new();
 
-        // Always emit all managed links first so `.git` and `target/` are preserved across restarts!
-        for (path, target) in self.managed_links.read().unwrap().iter() {
-            ops.push(JournalOp::ManagedLink { path: path.clone(), target: target.clone(), mtime_ns: 0 });
-        }
         // Preserve frozen checkpoints across compaction so `rollback_epoch` survives restarts,
-        // persisting any one-time relocation copy-up back into `EpochManager` so later snaps
-        // never re-copy the same frozen subtree.
+        // emitting each snapshot's overlay entries BEFORE its managed links so a directory
+        // replacing a lower regular file is created before any nested managed link.
         for (idx, (epoch_id, fsnap)) in frozen.iter_mut().enumerate() {
             self.materialize_relocated_snapshot(fsnap, *epoch_id, &cur_root)?;
             self.epochs.write().unwrap().replace_frozen_snapshot(*epoch_id, fsnap.clone());
             if idx > 0 { ops.push(JournalOp::Demote { path: String::new() }); }
             Self::append_snapshot_ops(fsnap, &mut ops);
+            for (path, target) in &fsnap.managed_links {
+                ops.push(JournalOp::ManagedLink { path: path.clone(), target: target.clone(), mtime_ns: 0 });
+            }
             ops.push(JournalOp::EpochPush { epoch_id: *epoch_id, label: fsnap.label.clone(), timestamp: fsnap.created_at });
+            for path in fsnap.managed_links.keys() {
+                ops.push(JournalOp::RemoveManagedLink { path: path.clone(), mtime_ns: 0, whiteout: false });
+            }
         }
         if !frozen.is_empty() {
             ops.push(JournalOp::Demote { path: String::new() });
         }
         Self::append_snapshot_ops(&snap, &mut ops);
+        for (path, target) in self.managed_links.read().unwrap().iter() {
+            ops.push(JournalOp::ManagedLink { path: path.clone(), target: target.clone(), mtime_ns: 0 });
+        }
         self.journal.lock().unwrap().compact(&ops)?;
         self.journal_torn.store(false, Ordering::Release);
         Ok(())
@@ -2884,7 +2910,6 @@ impl LineVfs {
                 JournalOp::EpochPush { epoch_id, label, timestamp } => {
                     let snap = self.capture_overlay_snapshot(label, *timestamp);
                     self.epochs.write().unwrap().replay_push_checkpoint(*epoch_id, snap)?;
-                    self.legacy_moved_links.write().unwrap().clear();
                 }
                 JournalOp::EpochRollback { target_epoch, new_active_epoch } => {
                     let snap = self.epochs.write().unwrap().replay_rollback(*target_epoch, *new_active_epoch)?;
@@ -3000,10 +3025,9 @@ impl LineVfs {
         let mut ordered: Vec<(String, String, bool)> = cur.iter().map(|(p, t)| {
             if snap.managed_links.get(p).is_some_and(|st| st == t) {
                 (p.clone(), t.clone(), true)
-            } else if let Some(orig) = moved.get(p)
-                && !cur.contains_key(orig)
-                && snap.managed_links.get(orig).is_some_and(|st| st == t)
-            {
+            } else if let Some(orig) = moved.get(p).and_then(|hist| {
+                hist.iter().rev().find(|orig| !cur.contains_key(*orig) && snap.managed_links.get(*orig).is_some_and(|st| st == t))
+            }) {
                 (orig.clone(), t.clone(), true)
             } else {
                 (p.clone(), t.clone(), snap.managed_links.contains_key(p))
@@ -3011,31 +3035,32 @@ impl LineVfs {
         }).collect();
         ordered.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         let mut next = BTreeMap::new();
-        let mut next_moved = BTreeMap::new();
         for (path, target, allow_leaf) in ordered {
             if !next.contains_key(&path) && self.can_place_managed_link(&path, allow_leaf) {
                 self.materialize_managed_link(&path, &target, None)?;
-                if let Some(orig) = moved.get(&path) && orig != &path { next_moved.insert(path.clone(), orig.clone()); }
                 next.insert(path, target);
             }
         }
         *self.managed_links.write().unwrap() = next;
         *self.legacy_moved_links.write().unwrap() = snap.legacy_moved_links.clone();
-        for (p, orig) in next_moved { self.legacy_moved_links.write().unwrap().entry(p).or_insert(orig); }
         Ok(())
     }
 
     fn replay_update_managed_links(&self, from: &str, to: &str, src_is_dir: bool, src_is_managed: bool, dst_is_managed: bool) {
         let mut ml = self.managed_links.write().unwrap();
         let mut moved = self.legacy_moved_links.write().unwrap();
+        let record_move = |moved: &mut BTreeMap<String, Vec<String>>, old: &str, dst: &str| {
+            let mut hist = moved.remove(old).unwrap_or_default();
+            if hist.last().map(String::as_str) != Some(old) { hist.push(old.to_string()); }
+            moved.insert(dst.to_string(), hist);
+        };
         if !src_is_dir {
             if !src_is_managed && !dst_is_managed { return; }
             ml.remove(to);
             moved.remove(to);
             if let Some(v) = ml.remove(from) {
-                let orig = moved.remove(from).unwrap_or_else(|| from.to_string());
                 ml.insert(to.to_string(), v);
-                if orig != to { moved.insert(to.to_string(), orig); }
+                record_move(&mut moved, from, to);
             }
             return;
         }
@@ -3046,11 +3071,10 @@ impl LineVfs {
             .collect();
         for (k, v) in entries {
             ml.remove(&k);
-            let orig = moved.remove(&k).unwrap_or_else(|| k.clone());
             if let Some(rest) = k.strip_prefix(&prefix) {
                 let dst = format!("{to}/{rest}");
                 ml.insert(dst.clone(), v);
-                if orig != dst { moved.insert(dst, orig); }
+                record_move(&mut moved, &k, &dst);
             }
         }
     }

@@ -468,21 +468,20 @@ async fn handle_control_req(
             let project = params.get("project").cloned().unwrap_or_default();
             let rel_path = params.get("path").cloned().unwrap_or_default();
             let prefix = format!("{project}/");
-            let strip = |it: Vec<String>| -> Vec<String> {
-                it.into_iter().filter_map(|k| k.strip_prefix(&prefix).map(ToOwned::to_owned)).collect()
-            };
-            let mounted = state.hub.list_mounted();
+            let mut covered_lines = Vec::new();
+            let mut dirty_lines = Vec::new();
             let mut lower_by_line = BTreeMap::new();
-            for key in &mounted {
-                if let Some(line) = key.strip_prefix(&prefix) && let Some(vfs) = state.hub.get_line(key) {
-                    lower_by_line.insert(line.to_owned(), vfs.lower_heads());
+            for key in state.hub.list_mounted() {
+                if let Some(line) = key.strip_prefix(&prefix)
+                    && let Some(vfs) = state.hub.get_line(&key)
+                    && let Some((lower, is_dirty)) = vfs.who_else_snapshot(&rel_path)
+                {
+                    covered_lines.push(line.to_owned());
+                    if is_dirty { dirty_lines.push(line.to_owned()); }
+                    lower_by_line.insert(line.to_owned(), lower);
                 }
             }
-            json_resp(StatusCode::OK, &WhoElseHostResponse {
-                covered_lines: strip(mounted),
-                dirty_lines: strip(state.hub.overlap_registry().lines_for_path(&rel_path, None)),
-                lower_by_line,
-            })
+            json_resp(StatusCode::OK, &WhoElseHostResponse { covered_lines, dirty_lines, lower_by_line })
         }
         (Method::GET, "/_host/fsmonitor") => {
             let params = parse_query(&query);

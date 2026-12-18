@@ -359,7 +359,7 @@ impl<'a> LineQuery<'a> {
         let current = head.map(|h| self.entry(h, path)).transpose()?.flatten();
         if let Some((source, probe)) = view {
             let mut tracked_dirs = HashSet::new();
-            if let Some(h) = line.layer_heads.get("main") {
+            for h in line.layer_heads.values() {
                 for p in Path::new(path).ancestors().skip(1).filter(|p| !p.as_os_str().is_empty()) {
                     let s = p.to_string_lossy();
                     if self.has_tracked_dir(h, &s) { tracked_dirs.insert(s.into_owned()); }
