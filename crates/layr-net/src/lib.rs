@@ -3,6 +3,7 @@
 //! `s3://`, `git://`), and priority-ordered `ReadThroughCascade` (ADR-0007, ADR-0008).
 
 pub mod cascade;
+pub mod gc_coord;
 pub mod pairing;
 pub mod peer;
 pub mod protocol;
@@ -10,6 +11,7 @@ pub mod remote;
 pub mod s3_sigv4;
 
 pub use cascade::{CascadeStats, PeerActionCache, ReadThroughCascade};
+pub use gc_coord::GcCoordinator;
 pub use pairing::{
     caps_for_role, generate_pair_code, handle_pair_request, pair_with_peer, pair_with_peer_async,
     ConsumedPairGrant, PairGrantedLayer, PairOutcome, PairRequest, PairResponse, PeerPairState,
@@ -2978,5 +2980,74 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[tokio::test]
+    async fn peer_gc_preserves_objects_pinned_by_has_batch_put_and_put_until_ttl_expires() {
+        let home_srv = init_named_home("gc-pin-srv", "srv");
+        let home_cli = init_named_home("gc-pin-cli", "cli");
+        let (server, _outcome) = bind_and_pair(&home_srv, &home_cli, None, None, vec!["*".into()]).await;
+        let cli_cfg = GlobalConfig::load_or_init(&home_cli).unwrap();
+        let client = PeerClient::new(server.http_url(), cli_cfg.peer).unwrap();
+
+        let srv_pool = ObjectPool::open(home_srv.join("objects")).unwrap();
+        let cli_pool = ObjectPool::open(home_cli.join("objects")).unwrap();
+
+        // Seed an old unreferenced blob + git object on the server (simulating reused chunks
+        // whose previous cache_entries row was just pruned before an in-flight push finishes)
+        // plus one unpinned orphan blob that GC must still sweep.
+        let reused_blob = srv_pool.put_blob(b"reused-erofs-chunk-payload").unwrap();
+        let reused_git = srv_pool.put_git_object(GitObjKind::Blob, b"reused-git-payload").unwrap();
+        let orphan_blob = srv_pool.put_blob(b"genuinely-unreferenced-orphan").unwrap();
+
+        // 1. Client probes server via POST /v2/objects/has -> server pins reported `have_*` IDs.
+        let has = client.has_objects(&[reused_blob], &[reused_git]).await.unwrap();
+        assert_eq!(has.have_blobs, vec![reused_blob.to_hex()]);
+        assert_eq!(has.have_git, vec![reused_git.to_hex()]);
+
+        // 2. Client uploads fresh blobs via batch-put and single PUT without committing project/push yet.
+        let fresh_blob = cli_pool.put_blob(b"fresh-batch-put-chunk").unwrap();
+        let fresh_frame = cli_pool.get_blob_raw_frame(&fresh_blob).unwrap();
+        assert!(
+            client
+                .batch_put(&[(protocol::BATCH_KIND_BLOB, fresh_blob.to_hex(), fresh_frame)])
+                .await
+                .unwrap()
+        );
+        let put_blob = cli_pool.put_blob(b"fresh-single-put-chunk").unwrap();
+        let put_frame = cli_pool.get_blob_raw_frame(&put_blob).unwrap();
+        client.put_blob(&put_blob, &put_frame, false).await.unwrap();
+
+        // 3. Concurrent background GC runs with grace=0 while push has not yet committed metadata:
+        //    all pinned objects survive; the unpinned orphan is deleted.
+        let h = home_srv.to_path_buf();
+        let rep = server
+            .gc_coordinator()
+            .run_exclusive(std::time::Duration::from_secs(1800), move |pb, pg| {
+                Repo::gc_all_projects_with_pins(&h, std::time::Duration::ZERO, pb, pg)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rep.deleted_objects, 1, "only the unpinned orphan must be swept: {rep:?}");
+        assert!(!srv_pool.has_blob(&orphan_blob));
+        assert!(srv_pool.has_blob(&reused_blob), "blob reported by /v2/objects/has must survive GC");
+        assert!(srv_pool.has_git(&reused_git), "git oid reported by /v2/objects/has must survive GC");
+        assert!(srv_pool.has_blob(&fresh_blob), "blob stored by batch-put must survive GC");
+        assert!(srv_pool.has_blob(&put_blob), "blob stored by PUT must survive GC");
+
+        // 4. Once pin TTL expires without metadata commit (aborted push), GC sweeps all four cleanly.
+        let h2 = home_srv.to_path_buf();
+        let rep2 = server
+            .gc_coordinator()
+            .run_exclusive(std::time::Duration::ZERO, move |pb, pg| {
+                Repo::gc_all_projects_with_pins(&h2, std::time::Duration::ZERO, pb, pg)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rep2.deleted_objects, 4, "expired uncommitted pins must be swept: {rep2:?}");
+        assert!(!srv_pool.has_blob(&reused_blob));
+        assert!(!srv_pool.has_git(&reused_git));
+        assert!(!srv_pool.has_blob(&fresh_blob));
+        assert!(!srv_pool.has_blob(&put_blob));
     }
 }

@@ -212,19 +212,22 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
         }
 
         let gc_task = (flags.gc_interval_secs > 0).then(|| {
-            let (home, keep, notify) = (ctx.home.clone(), flags.keep_cache_entries, stop_notify.clone());
+            let (home, keep, notify, gc_coord) = (ctx.home.clone(), flags.keep_cache_entries, stop_notify.clone(), server.gc_coordinator());
             let (interval, grace) = (Duration::from_secs(flags.gc_interval_secs), Duration::from_secs(flags.gc_grace_secs));
+            let pin_ttl = grace.max(Duration::from_secs(1800));
             tokio::spawn(async move {
                 loop {
                     tokio::select! { _ = tokio::time::sleep(interval) => {}, _ = notify.notified() => break }
                     let h = home.clone();
-                    match tokio::task::spawn_blocking(move || -> Result<_> {
-                        Ok((prune_home_cache_entries(&h, keep)?, Repo::gc_all_projects(&h, grace)?))
+                    match gc_coord.run_exclusive(pin_ttl, move |pinned_blobs, pinned_git| -> Result<_> {
+                        Ok((
+                            prune_home_cache_entries(&h, keep)?,
+                            Repo::gc_all_projects_with_pins(&h, grace, pinned_blobs, pinned_git)?,
+                        ))
                     }).await {
-                        Ok(Ok((pruned, rep))) => eprintln!("Background GC: pruned {pruned} cache entries, scanned {} objects, deleted {}, freed {:.2} MiB (kept {:.2} MiB)",
+                        Ok((pruned, rep)) => eprintln!("Background GC: pruned {pruned} cache entries, scanned {} objects, deleted {}, freed {:.2} MiB (kept {:.2} MiB)",
                             rep.scanned_objects, rep.deleted_objects, mib(rep.freed_bytes), mib(rep.kept_bytes)),
-                        Ok(Err(e)) => eprintln!("Background GC error: {e:#}"),
-                        Err(e) => eprintln!("Background GC task panicked: {e}"),
+                        Err(e) => eprintln!("Background GC error: {e:#}"),
                     }
                 }
             })
