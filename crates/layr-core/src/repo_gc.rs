@@ -31,12 +31,23 @@ impl Repo {
     /// Sweeps unreferenced BLAKE3 blobs or Git objects ONLY when every reachable root set
     /// for that store was enumerated completely without I/O, permission, or key errors.
     pub fn gc_all_projects(home: impl AsRef<Path>, grace: Duration) -> Result<GcReport> {
+        Self::gc_all_projects_with_pins(home, grace, &HashSet::new(), &HashSet::new())
+    }
+
+    /// Fail-closed cross-project garbage collection that additionally treats `pinned_blobs`
+    /// and `pinned_git` as live roots (e.g. objects verified or uploaded by in-flight peer pushes).
+    pub fn gc_all_projects_with_pins(
+        home: impl AsRef<Path>,
+        grace: Duration,
+        pinned_blobs: &HashSet<ObjectId>,
+        pinned_git: &HashSet<GitOid>,
+    ) -> Result<GcReport> {
         let home = home.as_ref();
         let pool = ObjectPool::open(home.join("objects"))?;
         let barrier = Self::snapshot_barrier(home)?;
         barrier.lock()?;
-        let mut live_blobs = HashSet::new();
-        let mut live_git = HashSet::new();
+        let mut live_blobs: HashSet<ObjectId> = pinned_blobs.clone();
+        let mut live_git: HashSet<GitOid> = pinned_git.clone();
 
         let (project_dirs, discovered_ok) = discover_project_dirs(&home.join("projects"));
         let (mut complete_blob_mark, mut complete_git_mark) = (discovered_ok, discovered_ok);
