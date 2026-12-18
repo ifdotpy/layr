@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.15.1](https://github.com/ifdotpy/layr/compare/v2.15.0...v2.15.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **net:** pin active push objects against concurrent peer GC ([#518](https://github.com/ifdotpy/layr/issues/518)) ([f7e836c](https://github.com/ifdotpy/layr/commit/f7e836cb5cb9821e4237ddd3e1320516bd967ba6))
+
 ## [2.15.0](https://github.com/ifdotpy/layr/compare/v2.14.5...v2.15.0) (2026-12-18)
 
 
