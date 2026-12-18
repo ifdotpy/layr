@@ -32,9 +32,68 @@ fn ninja_log_records_bound_the_baseline_or_fail_closed() {
     };
     let record = |secs: u64| format!("# ninja log v7\n0\t1\t{}\tresult\t8e34135c908fe275\n", secs * 1_000_000_000 + 5);
     assert_eq!(relocate(&record(t - 100)).unwrap().baseline_mtime, Some(t as i64 - 100));
+    // v6 and v7 always hold nanoseconds, also below 2^40: 1.5 s after 1970 is second 1 (`rev5af1/early.sh`).
+    assert_eq!(relocate("# ninja log v7\n1\t2\t1500000000\tresult\t8e34135c908fe275\n").unwrap().baseline_mtime, Some(1));
+    assert_eq!(relocate("# ninja log v6\n1\t2\t0\tresult\t8e34135c908fe275\n").unwrap().baseline_mtime, Some(t as i64));
+    assert_eq!(relocate(&format!("# ninja log v5\n1\t2\t{}\tresult\t8e34135c\n", t - 7)).unwrap().baseline_mtime, Some(t as i64 - 7));
     let tomorrow = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 86_400;
-    for log in [record(tomorrow), "# ninja log v4\n".into(), "# ninja log v7\n0\t1\tsoon\tresult\t0\n".into()] {
+    let rejected = [
+        record(tomorrow),
+        "# ninja log v4\n".into(),
+        "# ninja log v7\n0\t1\tsoon\tresult\t0\n".into(),
+        // A v5 log from Ninja 1.9 to 1.11 holds nanoseconds: as seconds, it is after the log's write.
+        format!("# ninja log v5\n1\t2\t{}\tresult\t8e34135c\n", t * 1_000_000_000),
+        // Records need exactly five fields with numeric times (`rev5af1/logcase.sh`).
+        "# ninja log v7\njunk\tjunk\t1500000000\n".into(),
+        "# ninja log v7\n1\t2\t1500000000\tresult\n".into(),
+        "# ninja log v7\n1\t2\t1500000000\tresult\t8e34135c908fe275\textra\n".into(),
+        "# ninja log v7\nx\t2\t1500000000\tresult\t8e34135c908fe275\n".into(),
+        "# ninja log v7\n1\t2\t1500000000\t\t8e34135c908fe275\n".into(),
+        "# ninja log v7\n\n".into(),
+    ];
+    for log in rejected {
         let err = relocate(&log).unwrap_err();
         assert!(err.is::<MtimeUnavailable>(), "{log}: {err:#}");
+    }
+}
+
+/// Real Ninja and Git, as `rev5af1/gitcase.sh`: a warm checkout installs a graph built at `warm`
+/// into a checkout of `head`, whose sources Git wrote with an old time. Every case must rebuild.
+/// - `zero`: an output at 1970 + 5 ns gives a baseline of 0. The changed input is still bumped.
+/// - `added`, `nested`, `deleted`: a directory input gains a file, a new subdirectory, or loses
+///   a file. Its time is old, so only the restore can mark it changed.
+#[test]
+fn git_install_marks_changed_inputs_and_their_directories_newer_than_outputs() {
+    use crate::{store::install_git_cache, CacheOriginMeta, PlatformKey};
+    use std::process::Command;
+    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) { return eprintln!("skipping: ninja unavailable"); }
+    let run = |dir: &Path, cmd: &str| {
+        let out = Command::new("sh").args(["-c", cmd]).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "{cmd}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let (platform, old) = (PlatformKey::current("ninja-1.13.2"), UNIX_EPOCH + Duration::from_secs(1_690_000_000));
+    for (case, edit, expected) in [
+        ("control", "echo B >input", "B\n"),
+        ("zero", "echo B >input && touch -d @0.000000005 saved/other", "B\n"),
+        ("added", "echo B >watched/B", "A\nB\n"),
+        ("nested", "mkdir watched/sub && echo C >watched/sub/C", "A\nsub\n"),
+        ("deleted", "rm watched/A", ""),
+    ] {
+        let root = Cleanup(std::env::temp_dir().join(format!("layr-ninja-git-{case}-{}", rand::random::<u64>())));
+        fs::create_dir_all(root.0.join("out")).unwrap();
+        let rule = if matches!(case, "control" | "zero") { "cp ../input result\nbuild result: gen ../input" } else { "ls ../watched >result\nbuild result: gen ../watched" };
+        fs::write(root.0.join("out/build.ninja"), format!("rule gen\n  command = {rule}\n")).unwrap();
+        let warm = run(&root.0, "git init -q && mkdir watched && echo A >input && echo A >watched/A && git add input watched && git write-tree && ninja -C out >&2 && mv out saved");
+        run(&root.0, edit);
+        for p in ["input", "watched"] { at(&root.0.join(p), old); }
+        let head = run(&root.0, "git add -A -- input watched && git write-tree");
+        let mut meta = CacheOriginMeta::verified(warm.trim(), "ninja", &platform, Path::new("out"));
+        meta.baseline_mtime = 1_700_000_000;
+        meta.save(&root.0.join("saved")).unwrap();
+        let decl = layr_core::CacheDecl { path: "out".into(), adapter: "ninja".into(), history: None, limit_gb: None };
+        install_git_cache(&root.0.join("saved"), &root.0, &decl, &platform, meta.baseline_mtime, warm.trim(), head.trim()).unwrap();
+        run(&root.0, "ninja -C out >&2");
+        assert_eq!(fs::read_to_string(root.0.join("out/result")).unwrap(), expected, "{case}");
     }
 }

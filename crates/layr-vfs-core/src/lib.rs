@@ -2403,6 +2403,112 @@ mod tests {
         vfs.unmount();
     }
 
+    /// Installing, retargeting and removing a managed link change its parent's entries, as do the
+    /// directories it creates, so the parent's `mtime` moves, and a reopen replays these exact
+    /// times (`rev5af1/managed.rs`). Installing the same link again, as each mount does, and replay
+    /// change nothing.
+    #[test]
+    fn managed_links_move_and_replay_their_parent_times() {
+        let dir = tmp_dir("managed-times");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let open = || open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), vec![], 1_700_000_000);
+        let mt = |vfs: &LineVfs, rel: &str| {
+            let a = if rel.is_empty() { vfs.getattr(ROOT_INO) } else { vfs.lookup(ROOT_INO, rel) }.unwrap();
+            (a.mtime, a.mtime_nsec)
+        };
+        let vfs = open();
+        let mut last = mt(&vfs, "");
+        let mut moves = |vfs: &LineVfs, what: &str, op: &dyn Fn(&LineVfs)| {
+            op(vfs);
+            let now = mt(vfs, "");
+            assert!(now > last, "{what} must move the root mtime");
+            last = now;
+        };
+        moves(&vfs, "install", &|v| { v.set_managed_link("out", "somewhere").unwrap(); });
+        moves(&vfs, "retarget", &|v| { v.set_managed_link("out", "somewhere-else").unwrap(); });
+        let same = mt(&vfs, "");
+        vfs.set_managed_link("out", "somewhere-else").unwrap();
+        assert_eq!(mt(&vfs, ""), same, "the same link again");
+        moves(&vfs, "remove", &|v| v.remove_managed_link("out").unwrap());
+        moves(&vfs, "install in a new directory", &|v| { v.set_managed_link("build/out", "somewhere").unwrap(); });
+        assert_eq!(mt(&vfs, "build"), mt(&vfs, ""), "the new directory and its parent share the change");
+        vfs.set_managed_link("test", "somewhere").unwrap();
+        moves(&vfs, "POSIX unlink", &|v| v.unlink(ROOT_INO, "test").unwrap());
+        let expected = (mt(&vfs, ""), mt(&vfs, "build"));
+        vfs.unmount();
+        drop(vfs);
+        let vfs = open();
+        assert_eq!((mt(&vfs, ""), mt(&vfs, "build")), expected, "reopen replays the exact times");
+        vfs.set_managed_link("build/out", "somewhere").unwrap();
+        assert_eq!((mt(&vfs, ""), mt(&vfs, "build")), expected, "a mount installs the same link again");
+        vfs.unmount();
+    }
+
+    /// A journal append that fails partway (`rev5af1/torn.rs`) must not leave a torn frame: replay
+    /// stops at one, and every later acknowledged operation would be lost on reopen. A write whose
+    /// record failed also gives back the bytes it added past the recorded size, so a later write
+    /// past them reads zeros there, before and after a reopen.
+    #[test]
+    fn failed_journal_appends_keep_later_operations_and_the_recorded_size() {
+        let dir = tmp_dir("torn");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let open = || open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), vec![], 1_700_000_000);
+        let journal = dir.join("state/journal.bin");
+        let len = || std::fs::metadata(&journal).unwrap().len();
+        let vfs = open();
+        let f = vfs.create(ROOT_INO, "f", 0o644).unwrap().ino;
+        vfs.write(f, 0, b"dddd").unwrap();
+        // The process file size limit lets the data in and stops the journal 3 bytes into a frame.
+        let limited = |op: &dyn Fn() -> VfsResult<usize>| unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut lim = std::mem::zeroed::<libc::rlimit>();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut lim), 0);
+            let (before, limit) = (len(), libc::rlimit { rlim_cur: len() + 3, ..lim });
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+            let res = op();
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &lim), 0);
+            assert!(res.is_err(), "{res:?}");
+            assert_eq!(len(), before, "the torn frame is cut off");
+        };
+        limited(&|| vfs.write(f, 0, b"FFFF"));
+        limited(&|| vfs.write(f, 4, b"XY"));
+        assert_eq!(vfs.getattr(f).unwrap().size, 4);
+        let later = vfs.create(ROOT_INO, "later", 0o644).unwrap().ino;
+        assert_eq!(vfs.write(later, 0, b"abc").unwrap(), 3);
+        vfs.unmount();
+        drop(vfs);
+        let vfs = open();
+        let later = vfs.lookup(ROOT_INO, "later").unwrap();
+        assert_eq!(vfs.read(later.ino, 0, 16).unwrap(), b"abc");
+        let f = vfs.lookup(ROOT_INO, "f").unwrap().ino;
+        assert_eq!(vfs.getattr(f).unwrap().size, 4);
+        vfs.write(f, 8, b"z").unwrap();
+        assert_eq!(&vfs.read(f, 4, 16).unwrap(), b"\0\0\0\0z");
+        vfs.unmount();
+    }
+
+    /// Only `(0, 0)` is a missing time: a lower file and directory at 1970 + 5 ns keep it, as pool
+    /// checkout does (`rev5af1/lower.rs`), instead of taking the layer default.
+    #[test]
+    fn lower_entries_at_epoch_plus_nanoseconds_keep_their_time() {
+        let dir = tmp_dir("epoch-ns");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let src = dir.join("src");
+        std::fs::create_dir_all(src.join("d")).unwrap();
+        std::fs::write(src.join("f"), b"aaaa").unwrap();
+        let epoch_ns = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(5);
+        for p in ["f", "d"] { std::fs::File::open(src.join(p)).unwrap().set_modified(epoch_ns).unwrap(); }
+        let (tree, _) = pool.ingest_dir_as_cache_tree(&src).unwrap();
+        let vfs = open_vfs("x", dir.join("state"), pool, Arc::new(TreeCache::new()), vec![LayerSpec::layr("main", tree)], 1_800_000_000);
+        for name in ["f", "d"] {
+            let a = vfs.lookup(ROOT_INO, name).unwrap();
+            assert_eq!((a.mtime, a.mtime_nsec), (0, 5), "{name}");
+        }
+        vfs.unmount();
+    }
+
     /// R5: every change advances a wall-clock `ctime` that a supplied `mtime` never sets, so an
     /// unchanged `(ino, size, mtime, ctime)` stands for unchanged bytes on LayrFS.
     #[test]

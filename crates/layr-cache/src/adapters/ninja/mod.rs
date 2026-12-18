@@ -17,8 +17,6 @@ pub struct NinjaAdapter;
 #[cfg(test)]
 mod ninja_tests;
 
-const NINJA_DEPS_MAGIC: &[u8; 12] = b"# ninjadeps\n";
-
 impl CacheAdapter for NinjaAdapter {
     fn uses_mtime(&self) -> bool { true }
     fn in_workspace(&self) -> bool { true }
@@ -114,7 +112,7 @@ fn verify_graph(
         let (path, kind, name) = (entry.path(), entry.file_type()?, entry.file_name().to_string_lossy().into_owned());
         // Sources go no later than every time Ninja compares: directories, followed links and log records.
         if unbumpable.is_empty() && path.exists() { report.baseline_mtime = report.baseline_mtime.min(Some(super::output_secs(&path)?)); }
-        if unbumpable.is_empty() && name == ".ninja_log" && let Some(secs) = ninja_log_oldest(&path)? { report.baseline_mtime = report.baseline_mtime.min(Some(secs)); }
+        if unbumpable.is_empty() && name == ".ninja_log" { bound_by_ninja_log(&path, &mut report.baseline_mtime)?; }
         if kind.is_dir() { verify_graph(&path, old, ctx, report, unbumpable, scan)?; continue; }
         if name == ".siso_deps" && !dir.join(".siso_fs_state").is_file() { bail!("unsupported_format: Siso dependencies without filesystem state"); }
         if name.ends_with(".ninja") || name.ends_with(".d") || matches!(&*name, "args.gn" | ".ninja_deps" | ".siso_fs_state") {
@@ -138,17 +136,19 @@ fn verify_graph(
     Ok(())
 }
 
-/// Ninja compares the restat time a `.ninja_log` record holds as its output's time. It can be newer
-/// than the output but not than the log's last write, an output time. Returns the oldest in seconds.
-fn ninja_log_oldest(path: &Path) -> Result<Option<i64>> {
+/// The oldest `.ninja_log` restat time (start ms, end ms, time: 0 if missing, ns in v6/v7, s in v5, output,
+/// hash) bounds `baseline`. One after the log's write (or a v5 log in ns, Ninja 1.9-1.11) is foreign.
+fn bound_by_ninja_log(path: &Path, baseline: &mut Option<i64>) -> Result<()> {
     let (text, written) = (fs::read_to_string(path)?, fs::metadata(path)?.modified()?);
     let bad = |what: &str| MtimeUnavailable(format!("{what} in {}", path.display()));
-    let Some(("# ninja log v5" | "# ninja log v6" | "# ninja log v7", records)) = text.split_once('\n') else { bail!(bad("unknown Ninja log format")) };
-    // Ninja before 1.9 wrote whole seconds; 0 is an output that was missing.
-    let times = records.lines().map(|l| l.split('\t').nth(2).and_then(|t| t.parse::<u64>().ok()).map(|t| if t < 1 << 40 { Duration::from_secs(t) } else { Duration::from_nanos(t) }));
-    let times = times.collect::<Option<Vec<_>>>().ok_or_else(|| bad("malformed record"))?;
-    if times.iter().any(|t| UNIX_EPOCH + *t > written) { bail!(bad("a record after the last write")); }
-    Ok(times.iter().filter(|t| !t.is_zero()).min().map(|t| t.as_secs() as i64))
+    let unit: fn(u64) -> Duration = match text.lines().next() { Some("# ninja log v5") => Duration::from_secs, Some("# ninja log v6" | "# ninja log v7") => Duration::from_nanos, _ => bail!(bad("unknown Ninja log format")) };
+    for line in text.lines().skip(1) {
+        let mut f = line.split('\t');
+        let (Some(Ok(_)), Some(Ok(_)), Some(Ok(at)), Some(out), Some(hash), None) = (f.next().map(str::parse::<u64>), f.next().map(str::parse::<u64>), f.next().map(|t| t.parse().map(unit)), f.next(), f.next(), f.next()) else { bail!(bad("malformed record")) };
+        if out.is_empty() || hash.is_empty() || UNIX_EPOCH.checked_add(at).is_none_or(|t| t > written) { bail!(bad("malformed record or one after the last write")); }
+        if !at.is_zero() { *baseline = (*baseline).min(Some(at.as_secs() as i64)); }
+    }
+    Ok(())
 }
 
 fn tokenize_ninja(rest: &str, split_words: bool) -> Result<Vec<String>> {
@@ -228,7 +228,7 @@ fn verify_ninja_file_recursive(path: &Path, ctx: &RelocateContext, old_prefix: O
 
 fn verify_ninja_deps(path: &Path, root: &Path, old_prefix: Option<&str>, new_prefix: &str, base_rel: Option<&str>, unbumpable: &[String]) -> Result<()> {
     let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    if raw.len() < 16 || &raw[..12] != NINJA_DEPS_MAGIC { bail!("unsupported_format: corrupted .ninja_deps header in {}", path.display()); }
+    if raw.len() < 16 || &raw[..12] != b"# ninjadeps\n" { bail!("unsupported_format: corrupted .ninja_deps header in {}", path.display()); }
     let version = u32::from_le_bytes(raw[12..16].try_into()?);
     if !super::registry::format_versions("ninja").contains(&version) { bail!("unsupported_format: unsupported .ninja_deps version {version} in {}", path.display()); }
     let mut pos = 16usize;

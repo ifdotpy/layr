@@ -44,7 +44,7 @@ impl MtimePolicy {
     #[inline]
     pub fn lower_mtime(&self, entry: (i64, u32)) -> (i64, u32) {
         let baseline = self.baseline_mtime.load(Ordering::Acquire);
-        let effective = if entry.0 > 0 { entry } else { (self.default_lower_mtime.load(Ordering::Acquire), 0) };
+        let effective = if entry > (0, 0) { entry } else { (self.default_lower_mtime.load(Ordering::Acquire), 0) };
         effective.min((baseline, 0))
     }
 
@@ -102,6 +102,8 @@ mod tests {
         assert_eq!(policy.lower_mtime((baseline, 5)), (baseline, 0));
         // Zero lower mtime uses default (<= baseline)
         assert!(policy.lower_mtime((0, 0)) <= (baseline, 0));
+        // 1970 + 5 ns is a time of its own, not a missing one.
+        assert_eq!(policy.lower_mtime((0, 5)), (0, 5));
 
         // Dirty upper file reports real wall-clock time > baseline
         assert!(policy.upper_mtime() > (baseline, 0));

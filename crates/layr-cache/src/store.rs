@@ -2331,7 +2331,7 @@ impl RestoreBatch {
                     upper = Some(upper.map_or(*baseline, |u| u.min(*baseline)));
                 }
             }
-            let Some(target) = upper.map(|u| u.saturating_sub(1).max(1)) else { return };
+            let Some(target) = upper.map(|u| u.saturating_sub(1)).filter(|&t| t >= 1) else { return };
             if lower.is_some_and(|l| l.saturating_add(2) > target) { return; }
             if self.live_floor.is_some_and(|ts| *time >= UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64)) { return; }
             if Repo::validate_workspace_rel_path(root, rel).is_err() { return; }
@@ -2347,7 +2347,7 @@ pub fn sync_workspace_source_mtimes_from_git_checked(
     root: &Path, warm: &str, head: &str, baseline: i64,
     verify: impl FnOnce(&[String], &[String]) -> Result<()>,
 ) -> Result<SourceMtimeSyncReport> {
-    if baseline <= 0 || !root.is_dir() { return Ok(SourceMtimeSyncReport::default()); }
+    if !root.is_dir() { return Ok(SourceMtimeSyncReport::default()); }
     let git = |args: &[&str]| git_out(root, args);
     let paths = || -> Option<(SourcePaths, HashSet<String>)> {
         let mut changed = HashSet::new();
@@ -2498,8 +2498,7 @@ fn bump_changed(
         }
         match set_regular_file_mtime(&root_dir, Path::new(rel), time, None) {
             Ok(SetMtime::Updated) => Ok(1),
-            Ok(SetMtime::Skipped) => bump_entry_dir(root, &root_dir, Path::new(rel), time).map(|()| 0)
-                .with_context(|| format!("cannot mark the directory of changed input '{rel}' newer than cached outputs")),
+            Ok(SetMtime::Skipped) => Ok(0),
             Ok(SetMtime::Symlink) => { links.lock().unwrap().push(rel.as_str()); Ok(0) }
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
                 unbumpable.lock().unwrap().insert(rel.clone());
@@ -2508,6 +2507,7 @@ fn bump_changed(
             Err(e) => Err(e).with_context(|| format!("cannot mark changed input '{rel}' newer than cached outputs")),
         }
     }).sum::<Result<usize>>()?;
+    bump_dirs(&root_dir, changed, time)?;
 
     let (mut targets, mut seen, mut bumped_links) = (Vec::new(), HashSet::new(), HashSet::new());
     let mut unbumpable = unbumpable.into_inner().unwrap();
@@ -2535,29 +2535,34 @@ fn bump_changed(
     Ok((bumped, targets, unbumpable, bumped_links))
 }
 
-/// A deleted or no longer regular input changes its nearest existing directory, which tools that
-/// watch a directory compare (Cargo `rerun-if-changed=<dir>`), so that directory gets the time too.
-fn bump_entry_dir(root: &Path, root_dir: &RootDir, rel: &Path, time: SystemTime) -> std::io::Result<()> {
-    for d in rel.ancestors().skip(1) {
-        let dir = if d.as_os_str().is_empty() { fs::File::open(root)? } else {
-            match open_regular_nofollow(root_dir, d)? {
-                OpenRegular::File(f) if f.metadata()?.is_dir() => f,
-                _ => continue,
+/// A changed path can add, remove or retype an entry of each directory above it, and tools that
+/// watch a directory compare its time (Ninja directory inputs, Cargo `rerun-if-changed=<dir>`).
+/// Without the old tree, every existing ancestor directory gets the time, each one once.
+fn bump_dirs(root_dir: &RootDir, changed: &HashSet<String>, time: SystemTime) -> Result<()> {
+    let mut dirs: Vec<&Path> = changed.iter().flat_map(|rel| Path::new(rel).ancestors().skip(1)).collect();
+    dirs.sort_unstable();
+    dirs.dedup();
+    dirs.into_par_iter().try_for_each(|d| {
+        let dir = if d.as_os_str().is_empty() { root_dir.file()? } else {
+            match open_regular_nofollow(root_dir, d) {
+                Ok(OpenRegular::File(f)) if f.metadata()?.is_dir() => f,
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return Ok(()),
+                Err(e) => return Err(e.into()),
             }
         };
         if dir.metadata()?.modified()? < time { dir.set_modified(time)?; }
-        if dir.metadata()?.modified()? < time {
-            return Err(std::io::Error::other("filesystem did not retain the required modification time"));
-        }
-        return Ok(());
-    }
-    Ok(())
+        if dir.metadata()?.modified()? < time { bail!("cannot mark directory '{}' newer than cached outputs", d.display()); }
+        Ok(())
+    })
 }
 
 fn clamp_clean(root: &Path, clean: &[(String, SystemTime)], changed: &HashSet<String>, baseline: i64, live_floor: Option<i64>) -> usize {
+    // A whole second before every output, and after 1970: `(0, 0)` reads as no time.
+    let target = live_floor.map_or(baseline, |ts| baseline.min(ts)).saturating_sub(1);
+    if target < 1 { return 0; }
     let Ok(root_dir) = RootDir::open(root) else { return 0 };
-    let oldest = live_floor.map_or(baseline, |ts| baseline.min(ts)).max(1);
-    let old = UNIX_EPOCH + Duration::from_secs((oldest - 1) as u64);
+    let old = UNIX_EPOCH + Duration::from_secs(target as u64);
     // Failing to lower a clean timestamp can only cause extra work. Never
     // lower inputs edited since verification or still needed by a live graph.
     clean.par_iter().filter(|(rel, time)| {
@@ -2603,6 +2608,8 @@ impl RootDir {
         }
         Ok(Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
     }
+
+    fn file(&self) -> std::io::Result<fs::File> { Ok(self.0.try_clone()?.into()) }
 }
 
 #[cfg(not(unix))]
@@ -2613,6 +2620,8 @@ impl RootDir {
     fn open(root: &Path) -> std::io::Result<Self> {
         Ok(Self(root.to_path_buf()))
     }
+
+    fn file(&self) -> std::io::Result<fs::File> { fs::File::open(&self.0) }
 }
 
 #[cfg(unix)]

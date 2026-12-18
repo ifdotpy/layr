@@ -59,8 +59,9 @@ pub enum JournalOp {
         opaque: bool,
         mtime_nsec: u32,
     },
-    /// `mtime_ns` (in this and the next two): when the parent's entries changed, in nanoseconds
-    /// since the epoch, or 0 when the parent keeps its time (older frames, compaction).
+    /// `mtime_ns` (in this, the next two and the managed link ops): when the parent's entries
+    /// changed, in nanoseconds since the epoch, or 0 when the parent keeps its time (older frames,
+    /// compaction, a removal that found no link).
     Unlink {
         path: String,
         mtime_ns: u64,
@@ -85,9 +86,11 @@ pub enum JournalOp {
     ManagedLink {
         path: String,
         target: String,
+        mtime_ns: u64,
     },
     RemoveManagedLink {
         path: String,
+        mtime_ns: u64,
     },
     Chmod {
         path: String,
@@ -129,6 +132,9 @@ pub struct MetadataJournal {
     /// Exact byte offset in memory — zero `fstat()` calls on append!
     offset: u64,
     record_count: u64,
+    /// An append failed and its torn frame could not be cut off. Replay stops at that frame and
+    /// would drop every frame after it, so appends fail until a compaction rewrites the file.
+    torn: bool,
 }
 
 impl std::fmt::Debug for MetadataJournal {
@@ -197,6 +203,7 @@ impl MetadataJournal {
                 file,
                 offset,
                 record_count,
+                torn: false,
             },
             ops,
         ))
@@ -243,9 +250,13 @@ impl MetadataJournal {
 
     /// Append one `JournalOp` in `O(1)` without calling `fstat`.
     pub fn append(&mut self, op: &JournalOp) -> VfsResult<u64> {
-        let payload = encode_op(op);
-        let frame = wrap_frame(&payload);
-        self.file.write_all(&frame)?;
+        if self.torn { return Err(VfsError::Io(format!("journal {} ends in a torn frame", self.path.display()))); }
+        let frame = wrap_frame(&encode_op(op));
+        if let Err(e) = self.file.write_all(&frame) {
+            // A frame can be written in part (`EFBIG`, `ENOSPC`): cut it off, so later frames replay.
+            self.torn = self.file.set_len(self.offset).and_then(|()| self.file.seek(SeekFrom::Start(self.offset))).is_err();
+            return Err(e.into());
+        }
         self.offset = self.offset.saturating_add(frame.len() as u64);
         self.record_count = self.record_count.saturating_add(1);
         Ok(self.offset)
@@ -303,6 +314,7 @@ impl MetadataJournal {
         self.file = new_file;
         self.offset = total_bytes;
         self.record_count = ops.len() as u64;
+        self.torn = false;
         Ok(())
     }
 }
@@ -440,8 +452,8 @@ journal_op_codec! {
     TAG_RMDIR => Rmdir { path; mtime_ns },
     TAG_RENAME => Rename { from, to; mtime_ns },
     TAG_SYMLINK => Symlink { path, target, mtime; mtime_nsec },
-    TAG_MANAGED_LINK => ManagedLink { path, target },
-    TAG_REMOVE_MANAGED_LINK => RemoveManagedLink { path },
+    TAG_MANAGED_LINK => ManagedLink { path, target; mtime_ns },
+    TAG_REMOVE_MANAGED_LINK => RemoveManagedLink { path; mtime_ns },
     TAG_CHMOD => Chmod { path, mode },
     TAG_TRUNCATE => Truncate { path, upper_file, epoch, size, mtime; mtime_nsec },
     TAG_SET_MTIME => SetMtime { path, mtime, mtime_nsec },
@@ -467,6 +479,7 @@ mod tests {
             JournalOp::ManagedLink {
                 path: ".git".into(),
                 target: "/tmp/native-git".into(),
+                mtime_ns: 1_700_000_000_000_000_005,
             },
             JournalOp::Create {
                 path: "a.txt".into(),

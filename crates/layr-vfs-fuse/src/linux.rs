@@ -310,8 +310,53 @@ pub struct LayrFuseFs {
     negotiated_no_opendir: AtomicBool,
     negotiated_uring: AtomicBool,
     dir_cursors: DirCursorCache,
+    stale: Arc<StalePages>,
+}
+
+impl Drop for LayrFuseFs {
+    fn drop(&mut self) {
+        *self.stale.inodes.lock().unwrap() = None;
+        self.stale.wake.notify_one();
+    }
+}
+
+/// Inodes whose kernel pages can hold bytes the server did not keep: a write that the server
+/// applied in part or that failed. One worker drops their pages once the request is done, as the
+/// kernel keeps them locked until then (with io_uring, until the handler has returned). A handler
+/// never blocks on it, and an inode waits at most once, so failures cannot queue without bound.
+struct StalePages {
     /// The session's notifier, set once the session exists.
     notifier: Arc<std::sync::OnceLock<Notifier>>,
+    /// `None` once the filesystem is gone, which ends the worker.
+    inodes: Mutex<Option<std::collections::BTreeSet<u64>>>,
+    wake: std::sync::Condvar,
+    worker: std::sync::OnceLock<()>,
+}
+
+impl StalePages {
+    fn add(self: &Arc<Self>, ino: u64) {
+        let Some(notifier) = self.notifier.get().cloned() else { return };
+        self.worker.get_or_init(|| {
+            let pages = self.clone();
+            let _ = std::thread::Builder::new().name("fuse-inval".into()).spawn(move || pages.drop_pages(&notifier));
+        });
+        if let Some(inodes) = self.inodes.lock().unwrap().as_mut() { inodes.insert(ino); }
+        self.wake.notify_one();
+    }
+
+    fn drop_pages(&self, notifier: &Notifier) {
+        let mut inodes = self.inodes.lock().unwrap();
+        while let Some(pending) = inodes.as_mut() {
+            if pending.is_empty() {
+                inodes = self.wake.wait(inodes).unwrap();
+                continue;
+            }
+            let batch = std::mem::take(pending);
+            drop(inodes);
+            for ino in batch { let _ = notifier.inval_inode(INodeNo(ino), 0, 0); }
+            inodes = self.inodes.lock().unwrap();
+        }
+    }
 }
 
 impl std::fmt::Debug for LayrFuseFs {
@@ -342,7 +387,9 @@ impl LayrFuseFs {
             negotiated_no_opendir: AtomicBool::new(false),
             negotiated_uring: AtomicBool::new(false),
             dir_cursors: DirCursorCache::new(DIR_CURSOR_CACHE_CAPACITY),
-            notifier,
+            stale: Arc::new(StalePages {
+                notifier, inodes: Mutex::new(Some(Default::default())), wake: Default::default(), worker: Default::default(),
+            }),
         }
     }
 
@@ -719,18 +766,12 @@ impl Filesystem for LayrFuseFs {
             }
         }
 
-        match self.vfs.write(ino.0, offset, data) {
-            Ok(written) => reply.written(u32::try_from(written).unwrap_or(u32::MAX)),
-            Err(e) => {
-                reply.error(vfs_err_to_errno(e));
-                // The upper file may hold part of the write while the kernel keeps all of it in
-                // its pages. Drop them once the request is done: the kernel holds their locks
-                // until then, so this cannot run inside the request.
-                if let Some(notifier) = self.notifier.get().cloned() {
-                    std::thread::spawn(move || notifier.inval_inode(ino, 0, 0));
-                }
-            }
-        }
+        // The kernel keeps all of a write in its pages, also when the upper file got only a part.
+        let partial = match self.vfs.write(ino.0, offset, data) {
+            Ok(written) => { reply.written(u32::try_from(written).unwrap_or(u32::MAX)); written < data.len() }
+            Err(e) => { reply.error(vfs_err_to_errno(e)); true }
+        };
+        if partial { self.stale.add(ino.0); }
     }
 
     fn flush(
@@ -2083,8 +2124,9 @@ mod tests {
 
     /// A write the server applies only in part (here under its `RLIMIT_FSIZE`) keeps the kernel's
     /// pages, the upper file and the inode in agreement, also after page eviction. A write that
-    /// stops at the limit reports the prefix it wrote. A write whose bytes land but whose journal
-    /// record fails returns an error, and the kernel drops the pages it kept.
+    /// stops at the limit reports the prefix it wrote over cached bytes that stay (`rev5af1/short.rs`).
+    /// A write whose bytes land but whose journal record fails returns an error. In both cases the
+    /// kernel drops the pages it kept, once the request is done.
     #[test]
     fn live_fuse_partial_write_keeps_kernel_pages_and_upper_file_coherent() {
         use std::os::fd::AsRawFd;
@@ -2100,12 +2142,11 @@ mod tests {
         let mnt = dir.join("mnt");
         hub.mount_line("x", vfs.clone(), FuseMountConfig::new(&mnt)).unwrap();
         let f = mnt.join("f");
-        fs::write(&f, b"dddd").unwrap();
+        fs::write(&f, [b'd'; 4096]).unwrap();
         let writer = OpenOptions::new().write(true).open(&f).unwrap();
         let ino = fs::metadata(&f).unwrap().ino();
-        let mib = 1u64 << 20;
-        // (server file size limit, write offset within one page, what the writer sees)
-        for (limit, at, seen) in [(mib - 2, mib - 4, 2), (2, 0, 100 + libc::EIO)] {
+        // (server file size limit, write offset, what the writer sees)
+        for (limit, at, seen) in [(3002, 3000, 2), (2, 0, 100 + libc::EIO)] {
             fs::read(&f).unwrap(); // the kernel caches the pages
             // SAFETY: the child only sleeps, writes and exits; the limit is restored right after.
             let status = unsafe {
@@ -2124,17 +2165,21 @@ mod tests {
                 libc::WEXITSTATUS(status)
             };
             assert_eq!(status, seen);
-            let served = vfs.read(ino, at, 4).unwrap();
-            assert_eq!(served, &b"FFdd"[..served.len()], "the prefix up to the limit landed");
-            let posix = || { let mut b = [0u8; 4]; let n = fs::File::open(&f).unwrap().read_at(&mut b, at).unwrap(); b[..n].to_vec() };
-            // The kernel drops pages after a failed request on its own thread.
+            assert_eq!(vfs.read(ino, at, 4).unwrap(), b"FFdd", "the prefix up to the limit landed");
+            let served = vfs.read(ino, 0, 8192).unwrap();
+            assert_eq!(served.len(), 4096);
+            let posix = || fs::read(&f).unwrap();
+            // The worker drops the pages just after the reply, so a read can still race it.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while posix() != served && std::time::Instant::now() < deadline { std::thread::sleep(std::time::Duration::from_millis(10)); }
+            while posix() != served && std::time::Instant::now() < deadline { std::thread::sleep(std::time::Duration::from_millis(1)); }
             assert_eq!(posix(), served, "cached pages match the upper file");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(posix(), served, "and keep matching it");
             assert_eq!(fs::metadata(&f).unwrap().len(), vfs.getattr(ino).unwrap().size);
             // SAFETY: the descriptor is open.
             assert_eq!(unsafe { libc::posix_fadvise(writer.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) }, 0);
             assert_eq!(posix(), served, "evicted pages read back the same bytes");
+            assert_eq!(vfs.read(ino, 0, 8192).unwrap(), served, "the served bytes stay");
         }
         drop(writer);
         hub.unmount_line("x").unwrap();
