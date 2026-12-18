@@ -143,22 +143,21 @@ impl Repo {
             storage_keys.insert(line.storage_key().to_owned());
             storage_keys.insert(line.name);
         }
-        // Prune legacy `.work-slots` unconditionally and current slots of deleted lines. A store
-        // goes only while GC holds every slot lock in a complete listing of it, taken without
-        // waiting, the listing is unchanged after that, and (for current slots) no line owns it.
+        // Prune work-slot stores (both current and legacy) belonging to closed/deleted lines.
+        // Live lines' legacy `.work-slots` are preserved for older-client coexistence.
         if let Some(caches) = self.validated_project_subdir("caches") && !dry_run {
             let locks = |dir: &Path| fs::read_dir(dir).and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect::<std::io::Result<BTreeSet<_>>>())
                 .ok().map(|paths| paths.into_iter().filter(|p| p.extension().is_some_and(|x| x == "lock")).collect::<BTreeSet<_>>());
             let mut current_lines: Option<HashSet<String>> = None;
-            for (dir_name, legacy) in [(".work-slots", true), (crate::WORK_SLOTS_DIR, false)] {
+            for dir_name in [".work-slots", crate::WORK_SLOTS_DIR] {
                 for store in fs::read_dir(caches.join(dir_name)).into_iter().flatten().flatten() {
                     let key = store.file_name().to_string_lossy().into_owned();
-                    if (!legacy && storage_keys.contains(&key)) || !store.file_type().is_ok_and(|ft| ft.is_dir()) { continue; }
+                    if storage_keys.contains(&key) || !store.file_type().is_ok_and(|ft| ft.is_dir()) { continue; }
                     let Some(listed) = locks(&store.path()) else { continue };
                     let held: Option<Vec<_>> = listed.iter()
                         .map(|p| fs::OpenOptions::new().read(true).write(true).open(p).ok().filter(|f| f.try_lock().is_ok())).collect();
                     if held.is_some() && locks(&store.path()).as_ref() == Some(&listed) {
-                        let live = !legacy && current_lines.get_or_insert_with(|| {
+                        let live = current_lines.get_or_insert_with(|| {
                             self.list_lines().unwrap_or_default().into_iter().flat_map(|l| [l.storage_key().to_owned(), l.name]).collect()
                         }).contains(&key);
                         if !live { let _ = fs::remove_dir_all(store.path()); }

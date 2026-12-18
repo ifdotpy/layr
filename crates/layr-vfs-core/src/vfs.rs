@@ -360,7 +360,7 @@ impl LineVfs {
         // Size change / truncate
         if let Some(new_size) = attr.size {
             require_regular(&node, "truncate")?;
-            if let Some(ref p) = path_opt { self.mark_dirty_path(p); }
+            if let Some(ref p) = path_opt { self.record_dirty_local(p); }
             let (mtime_s, mtime_ns) = self.mtime_policy.upper_mtime();
             self.truncate_file(&node, new_size, |upper_file, epoch| {
                 if let Some(ref p) = path_opt {
@@ -504,9 +504,10 @@ impl LineVfs {
         let file = self.fd_cache.get_or_open_write(ino, &upper_abs)?;
         let old_size = node.size.load(Ordering::Acquire);
         if offset > old_size { trim_unrecorded(&file, old_size)?; }
-        // Mark dirty before writing so a partial/failed write is still tracked.
+        // Record locally in `dirty_paths` before writing so a partial/failed write is tracked
+        // without firing fsmonitor or OverlapRegistry before bytes are visible.
         let rel_path = self.slab.path_of(ino);
-        if let Some(rel) = &rel_path { self.mark_dirty_path(rel); }
+        if let Some(rel) = &rel_path { self.record_dirty_local(rel); }
         node.touch();
         let written = pwrite(&file, offset, data)?;
 
@@ -1462,16 +1463,15 @@ impl LineVfs {
         journal.append(op).map(drop).inspect_err(|_| self.journal_torn.store(journal.is_torn(), Ordering::Release))
     }
 
+    fn record_dirty_local(&self, rel_path: &str) {
+        if rel_path.is_empty() { return; }
+        let mut g = self.dirty_paths.write().unwrap();
+        if !g.contains(rel_path) { g.insert(rel_path.to_string()); }
+    }
+
     fn mark_dirty_path(&self, rel_path: &str) {
-        if rel_path.is_empty() {
-            return;
-        }
-        {
-            let mut g = self.dirty_paths.write().unwrap();
-            if !g.contains(rel_path) {
-                g.insert(rel_path.to_string());
-            }
-        }
+        if rel_path.is_empty() { return; }
+        self.record_dirty_local(rel_path);
         let reg = self.overlap_registry.read().unwrap().clone();
         if let Some(reg) = reg {
             let line_name = self.line_name();

@@ -467,6 +467,6 @@ mod tests {
         assert_eq!(events[2].1, "src/lib.rs");
         assert_eq!(events[2].2, 3);
         assert!(events[2].3.is_empty());
-        assert!(events[2].4.is_empty());
+        assert_eq!(events[2].4, vec!["line-b".to_string()]);
     }
 }
