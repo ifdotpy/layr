@@ -227,6 +227,47 @@ fn real_build_script_dtrace_file_restores_warm() {
     assert!(warm < cold, "warm {warm}, cold {cold}");
 }
 
+// Real Cargo: a restore keeps every target time, so Cargo compares as it did at the build, and
+// a source changed since then is newer than every output, so the binary is rebuilt.
+#[test]
+fn real_restore_keeps_target_times_and_rebuilds_a_changed_source() {
+    let project = Project::new("times");
+    project.write("Cargo.toml", b"[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    project.write("src/main.rs", br#"fn main() { print!("A"); }"#);
+    let cargo = |dir: &Path, cmd: &str| {
+        let out = Command::new("cargo").args([cmd, "--offline", "-q"])
+            .env("CARGO_TARGET_DIR", dir.join("target")).env("RUSTC_WRAPPER", "").env("CARGO_BUILD_RUSTC_WRAPPER", "")
+            .current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let commit = project.commit("A");
+    assert_eq!(cargo(&project.main, "run"), "A");
+    cargo(&project.main, "check");
+    let times = |target: &Path| -> Vec<(PathBuf, std::time::SystemTime)> {
+        let mut found = Vec::new();
+        let mut stack = vec![target.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let (path, meta) = { let e = entry.unwrap(); (e.path(), e.metadata().unwrap()) };
+                if meta.is_dir() { stack.push(path); } else if !path.ends_with(crate::CACHE_META_FILE) {
+                    found.push((path.strip_prefix(target).unwrap().to_path_buf(), meta.modified().unwrap()));
+                }
+            }
+        }
+        found.sort();
+        found
+    };
+    let saved = times(&project.main.join("target"));
+    project.save(&commit);
+
+    project.write("src/main.rs", br#"fn main() { print!("B"); }"#);
+    let (rep, target) = project.fork("agent");
+    assert!(rep.warm_hit && !rep.cold_fallback, "{:?}", rep.diagnostic);
+    assert_eq!(times(&target), saved, "every target file keeps its time");
+    assert_eq!(cargo(target.parent().unwrap(), "run"), "B");
+}
+
 #[cfg(unix)]
 #[test]
 fn verify_unbumpable_cargo_binary_dep_rerun_manifest_and_ninja_edges() {
