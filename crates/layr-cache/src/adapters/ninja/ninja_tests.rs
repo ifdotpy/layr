@@ -161,14 +161,14 @@ fn git_install_protects_sibling_caches_from_lowering() {
     // caches remain protected; unreadable or unwritable sibling lists fail without lowering sources.
     for case in [
         "ancestor-first", "exact-first", "unknown-adapter", "conflicting-adapter",
-        "unreadable-parent", "trailing-space", "legacy-brackets", "legacy-bracket-dir",
-        "unreadable-list", "unwritable-list",
+        "unreadable-parent", "trailing-space", "brackets", "embedded-newline",
+        "unmarked-registry", "unreadable-list", "unwritable-list",
     ] {
         let one_rel = match case {
             "unreadable-parent" => "obj/one",
             "trailing-space" => "out/one ",
-            "legacy-brackets" => "[]",
-            "legacy-bracket-dir" => "[build]/one",
+            "brackets" => "[]",
+            "embedded-newline" => "out/on\ne",
             _ => "out/one",
         };
         let depth = if one_rel.contains('/') { "../../input" } else { "../input" };
@@ -210,12 +210,18 @@ fn git_install_protects_sibling_caches_from_lowering() {
         let one = || install_git_cache(&root.0.join("saved_one"), &root.0, &d1, &platform, t_one, warm_a.trim(), head_b.trim());
         let two = || install_git_cache(&root.0.join("saved_two"), &root.0, &d2, &platform, t_two, head_b.trim(), head_b.trim());
         match case {
-            "ancestor-first" | "trailing-space" => { one().unwrap(); two().unwrap(); }
-            "legacy-brackets" | "legacy-bracket-dir" => {
-                // Simulate an unmarked legacy LF-delimited registry file (`[]\n` or `[build]/one\n`).
+            "ancestor-first" | "trailing-space" | "brackets" | "embedded-newline" => { one().unwrap(); two().unwrap(); }
+            "unmarked-registry" => {
+                // Any unmarked non-empty registry (including ambiguous `[]\n`, `["out/one"]\n`, or
+                // multi-line LF lists) must fail closed before replacement or lowering.
                 one().unwrap();
-                fs::write(root.0.join(".git/layr-git-caches"), format!("{one_rel}\n")).unwrap();
-                two().unwrap();
+                for raw in ["[]\n", "[\"out/one\"]\n", "out/on\ne\n", "out/one\n"] {
+                    fs::write(root.0.join(".git/layr-git-caches"), raw).unwrap();
+                    assert!(two().is_err(), "unmarked registry {raw:?} must fail closed");
+                }
+                run(&root.0, "ninja -C out/one >&2");
+                assert_eq!(fs::read_to_string(root.0.join("out/one/result")).unwrap(), "B\n");
+                continue;
             }
             "exact-first" => { two().unwrap(); one().unwrap(); }
             "unknown-adapter" => {

@@ -2511,15 +2511,10 @@ fn read_git_cache_registry(reg: &Path) -> Result<BTreeSet<String>> {
         Err(e) => return Err(e).with_context(|| format!("read {}", reg.display())),
     };
     if raw.is_empty() { return Ok(BTreeSet::new()); }
-    if let Some(body) = raw.strip_prefix(GIT_REGISTRY_MAGIC) {
-        let items: Vec<String> = serde_json::from_slice(body).with_context(|| format!("parse {}", reg.display()))?;
-        return Ok(items.into_iter().filter(|s| !s.is_empty()).collect());
-    }
-    if raw.contains(&0) {
-        bail!("unsupported git cache registry format: {}", reg.display());
-    }
-    let text = String::from_utf8(raw).with_context(|| format!("decode {}", reg.display()))?;
-    Ok(text.split('\n').filter(|s| !s.is_empty()).map(str::to_owned).collect())
+    let body = raw.strip_prefix(GIT_REGISTRY_MAGIC)
+        .ok_or_else(|| anyhow!("unsupported git cache registry format: {}", reg.display()))?;
+    let items: Vec<String> = serde_json::from_slice(body).with_context(|| format!("parse {}", reg.display()))?;
+    Ok(items.into_iter().filter(|s| !s.is_empty()).collect())
 }
 
 #[allow(clippy::too_many_arguments)]
