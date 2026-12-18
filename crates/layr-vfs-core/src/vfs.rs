@@ -202,7 +202,7 @@ impl LineVfs {
     #[inline]
     fn ensure_writable(&self) -> VfsResult<()> {
         match self.lifecycle.load(Ordering::Acquire) {
-            LIFECYCLE_OPEN => Ok(()),
+            LIFECYCLE_OPEN => self.journal.lock().unwrap().check_healthy(),
             LIFECYCLE_FREEZING => Err(VfsError::ReadOnly),
             _ => Err(VfsError::Stale),
         }
@@ -337,6 +337,7 @@ impl LineVfs {
         // Size change / truncate
         if let Some(new_size) = attr.size {
             require_regular(&node, "truncate")?;
+            let _wg = node.write_lock.lock().unwrap();
             let (upper_rel, upper_epoch) = self.truncate_file(&node, new_size)?;
             let (mtime_s, mtime_ns) = self.mtime_policy.upper_mtime();
             node.size.store(new_size, Ordering::Release);
@@ -443,13 +444,16 @@ impl LineVfs {
 
         // Fast path: upper file served via bounded LRU FdCache (pread outside locks).
         if node.in_upper.load(Ordering::Acquire) {
+            let file_size = node.size.load(Ordering::Acquire);
+            let want = (size as u64).min(file_size.saturating_sub(offset)) as usize;
+            if want == 0 { return Ok(Vec::new()); }
             let upper_abs = {
                 let st = node.state.lock().unwrap();
                 let rel = st.upper_rel_path.as_deref().ok_or_else(|| VfsError::Io("upper inode missing backing path".into()))?;
                 self.epochs.read().unwrap().resolve_upper_path(rel)
             };
             let file = self.fd_cache.get_or_open_read(ino, &upper_abs)?;
-            return pread_exact_or_eof(&file, offset, size as usize);
+            return pread_exact_or_eof(&file, offset, want);
         }
 
         // Lower read-only blob path (hits process-wide LRU ChunkCache on repeated reads).
@@ -469,8 +473,13 @@ impl LineVfs {
         require_regular(&node, "write to")?;
         self.check_inode_write_allowed(self.slab.path_of(ino).as_deref())?;
 
+        let _wg = node.write_lock.lock().unwrap();
         let (upper_rel, upper_epoch, upper_abs) = self.ensure_writable_upper(&node)?;
         let file = self.fd_cache.get_or_open_write(ino, &upper_abs)?;
+        let old_size = node.size.load(Ordering::Acquire);
+        if offset > old_size && file.metadata().is_ok_and(|m| m.len() > old_size) {
+            file.set_len(old_size)?;
+        }
         // Record the write before it starts. A write that fails partway reports the prefix it
         // wrote, so size, times and journal below always match the upper file.
         let rel_path = self.slab.path_of(ino);
@@ -479,8 +488,8 @@ impl LineVfs {
         let written = pwrite(&file, offset, data)?;
 
         let end_pos = offset.saturating_add(written as u64);
-        let old_size = node.size.fetch_max(end_pos, Ordering::AcqRel);
         let new_size = old_size.max(end_pos);
+        node.size.store(new_size, Ordering::Release);
         let (mtime_s, mtime_ns) = self.mtime_policy.upper_mtime();
         node.mtime.store(mtime_s, Ordering::Release);
         node.mtime_nsec.store(mtime_ns, Ordering::Release);
@@ -498,10 +507,10 @@ impl LineVfs {
                 mtime_nsec: mtime_ns,
             })
         {
-            // The journal keeps the old size: cut off what this write added, unless a later write
-            // grew the file again (the kernel serializes writes to one file). Bytes it overwrote
-            // stay, with the new time until a reopen; the next record of this file keeps both.
-            if new_size > old_size && node.size.compare_exchange(new_size, old_size, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            // Serialized by `write_lock`: restore the committed size and trim added bytes so
+            // no concurrent writer can lose data and reads stay clamped to the journaled size.
+            if new_size > old_size {
+                node.size.store(old_size, Ordering::Release);
                 file.set_len(old_size)?;
             }
             return Err(e);
@@ -581,7 +590,7 @@ impl LineVfs {
         parent: u64,
         name: &str,
         expect_dir: bool,
-        on_detached: impl FnOnce(String, bool, u64) -> VfsResult<()>,
+        on_detached: impl FnOnce(String, bool, bool, u64) -> VfsResult<()>,
     ) -> VfsResult<()> {
         validate_name(name)?;
         let _eg = self.epoch_lock.read().unwrap();
@@ -617,17 +626,23 @@ impl LineVfs {
         let changed = self.mtime_policy.upper_mtime();
         parent_node.entries_changed(changed);
         if child.lookup_count() == 0 { self.reclaim_inode(&child); }
-        if let Some(p) = rel_path { on_detached(p, is_managed, time_ns(changed))?; }
+        if let Some(p) = rel_path { on_detached(p, is_managed, shadows_lower, time_ns(changed))?; }
         Ok(())
     }
 
     /// 9. `unlink`: detach a non-directory entry from `parent`.
     pub fn unlink(&self, parent: u64, name: &str) -> VfsResult<()> {
-        self.detach_child(parent, name, false, |p, is_managed, mtime_ns| {
+        self.detach_child(parent, name, false, |p, is_managed, shadows_lower, mtime_ns| {
             if is_managed {
+                self.append_journal(&JournalOp::RemoveManagedLink { path: p.clone(), mtime_ns })?;
                 self.managed_links.write().unwrap().remove(&p);
-                self.fsmonitor.bump_clock();
-                self.append_journal(&JournalOp::RemoveManagedLink { path: p, mtime_ns })
+                if shadows_lower {
+                    self.mark_dirty_path(&p);
+                    self.append_journal(&JournalOp::Unlink { path: p, mtime_ns })?;
+                } else {
+                    self.fsmonitor.bump_clock();
+                }
+                Ok(())
             } else {
                 self.mark_dirty_path(&p);
                 self.append_journal(&JournalOp::Unlink { path: p, mtime_ns })
@@ -637,7 +652,7 @@ impl LineVfs {
 
     /// 10. `rmdir`: remove an empty directory (checking BOTH upper children and unmasked lower entries).
     pub fn rmdir(&self, parent: u64, name: &str) -> VfsResult<()> {
-        self.detach_child(parent, name, true, |p, _, mtime_ns| {
+        self.detach_child(parent, name, true, |p, _, _, mtime_ns| {
             self.mark_dirty_path(&p);
             self.append_journal(&JournalOp::Rmdir { path: p, mtime_ns })
         })
@@ -879,16 +894,16 @@ impl LineVfs {
         }
         let changed = self.mtime_policy.upper_mtime();
         let attr = self.materialize_managed_link(&rel_path, target, Some(changed))?;
-        self.managed_links
-            .write()
-            .unwrap()
-            .insert(rel_path.clone(), target.to_string());
-        self.fsmonitor.bump_clock();
         self.append_journal(&JournalOp::ManagedLink {
-            path: rel_path,
+            path: rel_path.clone(),
             target: target.to_string(),
             mtime_ns: time_ns(changed),
         })?;
+        self.managed_links
+            .write()
+            .unwrap()
+            .insert(rel_path, target.to_string());
+        self.fsmonitor.bump_clock();
         Ok(attr)
     }
 
@@ -896,7 +911,6 @@ impl LineVfs {
         let rel_path = normalize_rel_path(rel_path)?;
         let _eg = self.epoch_lock.read().unwrap();
         self.ensure_writable()?;
-        self.managed_links.write().unwrap().remove(&rel_path);
         let mut changed = (0, 0);
         if let Ok((parent_ino, base)) = self.resolve_parent_dir(&rel_path, None)
             && let Ok(true) = self.detach_child_by_name(parent_ino, &base)
@@ -905,8 +919,9 @@ impl LineVfs {
             changed = self.mtime_policy.upper_mtime();
             parent.entries_changed(changed);
         }
+        self.append_journal(&JournalOp::RemoveManagedLink { path: rel_path.clone(), mtime_ns: time_ns(changed) })?;
+        self.managed_links.write().unwrap().remove(&rel_path);
         self.fsmonitor.bump_clock();
-        self.append_journal(&JournalOp::RemoveManagedLink { path: rel_path, mtime_ns: time_ns(changed) })?;
         Ok(())
     }
 

@@ -111,6 +111,8 @@ pub struct Inode {
     pub nlink: AtomicU32,
     /// Parent inode number (`ROOT_INO` for root, `0` when detached).
     pub parent_ino: AtomicU64,
+    /// Serializes per-inode upper-file writes/truncates with journal persistence and rollback.
+    pub write_lock: Mutex<()>,
     pub state: Mutex<InodeState>,
 }
 
@@ -270,6 +272,7 @@ impl InodeSlab {
             in_upper: AtomicBool::new(false),
             nlink: AtomicU32::new(1),
             parent_ino: AtomicU64::new(ROOT_INO),
+            write_lock: Mutex::new(()),
             state: Mutex::new(InodeState {
                 name: String::new(),
                 attached: true,
@@ -362,6 +365,7 @@ impl InodeSlab {
             in_upper: AtomicBool::new(init.in_upper),
             nlink: AtomicU32::new(1),
             parent_ino: AtomicU64::new(init.parent_ino),
+            write_lock: Mutex::new(()),
             state: Mutex::new(InodeState {
                 name: init.name,
                 attached: true,

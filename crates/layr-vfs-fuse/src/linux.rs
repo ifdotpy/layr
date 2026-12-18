@@ -325,21 +325,23 @@ impl Drop for LayrFuseFs {
 /// kernel keeps them locked until then (with io_uring, until the handler has returned). A handler
 /// never blocks on it, and an inode waits at most once, so failures cannot queue without bound.
 struct StalePages {
-    /// The session's notifier, set once the session exists.
-    notifier: Arc<std::sync::OnceLock<Notifier>>,
     /// `None` once the filesystem is gone, which ends the worker.
     inodes: Mutex<Option<std::collections::BTreeSet<u64>>>,
     wake: std::sync::Condvar,
-    worker: std::sync::OnceLock<()>,
 }
 
 impl StalePages {
-    fn add(self: &Arc<Self>, ino: u64) {
-        let Some(notifier) = self.notifier.get().cloned() else { return };
-        self.worker.get_or_init(|| {
-            let pages = self.clone();
-            let _ = std::thread::Builder::new().name("fuse-inval".into()).spawn(move || pages.drop_pages(&notifier));
-        });
+    fn new() -> Arc<Self> {
+        Arc::new(Self { inodes: Mutex::new(Some(Default::default())), wake: Default::default() })
+    }
+
+    fn start(self: &Arc<Self>, notifier: Notifier) -> std::io::Result<()> {
+        let pages = self.clone();
+        std::thread::Builder::new().name("fuse-inval".into()).spawn(move || pages.drop_pages(&notifier))?;
+        Ok(())
+    }
+
+    fn add(&self, ino: u64) {
         if let Some(inodes) = self.inodes.lock().unwrap().as_mut() { inodes.insert(ino); }
         self.wake.notify_one();
     }
@@ -376,7 +378,7 @@ impl std::fmt::Debug for LayrFuseFs {
 
 impl LayrFuseFs {
     /// Construct a new [`LayrFuseFs`] adapter over `vfs`.
-    pub fn new(vfs: Arc<LineVfs>, cfg: FuseMountConfig, use_uring_requested: bool, notifier: Arc<std::sync::OnceLock<Notifier>>) -> Self {
+    fn new(vfs: Arc<LineVfs>, cfg: FuseMountConfig, use_uring_requested: bool, stale: Arc<StalePages>) -> Self {
         let attr_ttl = Duration::from_secs(cfg.attr_ttl_secs);
         Self {
             vfs,
@@ -387,9 +389,7 @@ impl LayrFuseFs {
             negotiated_no_opendir: AtomicBool::new(false),
             negotiated_uring: AtomicBool::new(false),
             dir_cursors: DirCursorCache::new(DIR_CURSOR_CACHE_CAPACITY),
-            stale: Arc::new(StalePages {
-                notifier, inodes: Mutex::new(Some(Default::default())), wake: Default::default(), worker: Default::default(),
-            }),
+            stale,
         }
     }
 
@@ -1146,8 +1146,8 @@ impl FuseHub {
         let mut mount_cfg = cfg.clone();
         mount_cfg.allow_other = try_allow_other;
         let fuser_cfg = build_fuser_config(&name, try_allow_other);
-        let late_notifier = Arc::new(std::sync::OnceLock::new());
-        let fs_adapter = LayrFuseFs::new(vfs.clone(), mount_cfg, want_uring, late_notifier.clone());
+        let mut stale = StalePages::new();
+        let fs_adapter = LayrFuseFs::new(vfs.clone(), mount_cfg, want_uring, stale.clone());
         let session = match Session::new(fs_adapter, &cfg.mount_point, &fuser_cfg) {
             Ok(session) => session,
             Err(err) if try_allow_other && is_permission_denied(&err) => {
@@ -1157,7 +1157,8 @@ impl FuseHub {
                 let mut fallback_cfg = cfg.clone();
                 fallback_cfg.allow_other = false;
                 let fallback_fuser_cfg = build_fuser_config(&name, false);
-                let fallback_adapter = LayrFuseFs::new(vfs.clone(), fallback_cfg, want_uring, late_notifier.clone());
+                stale = StalePages::new();
+                let fallback_adapter = LayrFuseFs::new(vfs.clone(), fallback_cfg, want_uring, stale.clone());
                 Session::new(fallback_adapter, &cfg.mount_point, &fallback_fuser_cfg)
                     .with_context(|| {
                         format!(
@@ -1174,7 +1175,9 @@ impl FuseHub {
             }
         };
         let notifier = session.notifier();
-        let _ = late_notifier.set(notifier.clone());
+        stale.start(notifier.clone()).with_context(|| {
+            format!("failed to spawn FUSE invalidation worker for line '{name}' at {}", cfg.mount_point.display())
+        })?;
         let mut bg = session.spawn().with_context(|| {
             format!(
                 "failed to spawn FUSE session thread for line '{name}' at {}",

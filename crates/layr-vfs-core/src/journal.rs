@@ -248,9 +248,17 @@ impl MetadataJournal {
         Ok(ops)
     }
 
+    /// Fail closed if an earlier append left an unrepaired torn frame at the end of the journal.
+    pub fn check_healthy(&self) -> VfsResult<()> {
+        if self.torn {
+            return Err(VfsError::Io(format!("journal {} ends in a torn frame", self.path.display())));
+        }
+        Ok(())
+    }
+
     /// Append one `JournalOp` in `O(1)` without calling `fstat`.
     pub fn append(&mut self, op: &JournalOp) -> VfsResult<u64> {
-        if self.torn { return Err(VfsError::Io(format!("journal {} ends in a torn frame", self.path.display()))); }
+        self.check_healthy()?;
         let frame = wrap_frame(&encode_op(op));
         if let Err(e) = self.file.write_all(&frame) {
             // A frame can be written in part (`EFBIG`, `ENOSPC`): cut it off, so later frames replay.

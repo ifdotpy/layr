@@ -2615,4 +2615,56 @@ mod tests {
         assert!(ct(&vfs, ROOT_INO) > marker, "the root's bindings changed");
         vfs.unmount();
     }
+
+    #[test]
+    fn managed_link_retry_after_journal_error_and_shadowed_unlink_survive_reopen() {
+        let dir = tmp_dir("managed-retry-shadow");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let base = 1_700_000_000i64;
+        let src = dir.join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("out"), "lower").unwrap();
+        let (tree_id, _) = pool.ingest_dir_as_cache_tree(&src).unwrap();
+        let layers = vec![LayerSpec::layr("main", tree_id)];
+
+        // 1. Unlinking a managed link that shadowed a lower entry must persist the whiteout across reopen.
+        let vfs = open_vfs("shadow", dir.join("state-shadow"), pool.clone(), tc.clone(), layers.clone(), base);
+        assert_eq!(vfs.lookup(ROOT_INO, "out").unwrap().kind, FileType::Regular);
+        vfs.set_managed_link("out", "cache").unwrap();
+        assert_eq!(vfs.lookup(ROOT_INO, "out").unwrap().kind, FileType::Symlink);
+        vfs.unlink(ROOT_INO, "out").unwrap();
+        assert!(matches!(vfs.lookup(ROOT_INO, "out"), Err(VfsError::NotFound)));
+        vfs.unmount();
+        drop(vfs);
+        let vfs = open_vfs("shadow", dir.join("state-shadow"), pool.clone(), tc.clone(), layers, base);
+        assert!(matches!(vfs.lookup(ROOT_INO, "out"), Err(VfsError::NotFound)),
+            "whiteout after unlinking a managed link shadowing lower must survive reopen");
+        vfs.unmount();
+
+        // 2. Retrying set_managed_link after a transient journal EFBIG must persist across reopen.
+        #[cfg(unix)]
+        {
+            let vfs = open_vfs("retry", dir.join("state-retry"), pool.clone(), tc.clone(), vec![], base);
+            let jpath = dir.join("state-retry/journal.bin");
+            let jlen = jpath.metadata().unwrap().len();
+            unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN); }
+            let mut old_lim: libc::rlimit = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut old_lim) }, 0);
+            let tight = libc::rlimit { rlim_cur: jlen + 3, ..old_lim };
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &tight) }, 0);
+            let first = vfs.set_managed_link("build/out", "link");
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &old_lim) }, 0);
+            assert!(first.is_err(), "expected journal EFBIG on first attempt");
+            vfs.set_managed_link("build/out", "link").unwrap();
+            vfs.unmount();
+            drop(vfs);
+            let vfs = open_vfs("retry", dir.join("state-retry"), pool, tc, vec![], base);
+            assert_eq!(vfs.managed_links().get("build/out").map(String::as_str), Some("link"),
+                "retried set_managed_link must be journaled and survive reopen");
+            let b = vfs.lookup(ROOT_INO, "build").unwrap();
+            assert_eq!(vfs.lookup(b.ino, "out").unwrap().kind, FileType::Symlink);
+            vfs.unmount();
+        }
+    }
 }
