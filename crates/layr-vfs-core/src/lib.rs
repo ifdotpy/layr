@@ -2675,13 +2675,11 @@ mod tests {
         let h = parent.create(ROOT_INO, "h", 0o644).unwrap().ino;
         parent.write(h, 0, b"app").unwrap();
         parent.rename(ROOT_INO, "h", ROOT_INO, "out").unwrap();
-        parent.rename(ROOT_INO, "moved", ROOT_INO, "saved").unwrap();
-        parent.rename(ROOT_INO, "pkg", ROOT_INO, "other").unwrap();
-        assert_eq!(parent.managed_links().get("saved").map(String::as_str), Some("cache5"));
-        assert_eq!(parent.managed_links().get("other/out").map(String::as_str), Some("cache6"));
+        assert_eq!(parent.rename(ROOT_INO, "moved", ROOT_INO, "saved"), Err(VfsError::Busy));
+        assert_eq!(parent.rename(ROOT_INO, "pkg", ROOT_INO, "other"), Err(VfsError::Busy));
+        assert_eq!(parent.managed_links().get("moved").map(String::as_str), Some("cache5"));
+        assert_eq!(parent.managed_links().get("pkg/out").map(String::as_str), Some("cache6"));
         assert!(!parent.managed_links().contains_key("out"));
-        assert!(!parent.managed_links().contains_key("moved"));
-        assert!(!parent.managed_links().contains_key("pkg/out"));
 
         let child = parent.fork_state(child_state.clone(), "child").unwrap();
         let root_t = time(&child, ROOT_INO);
@@ -2690,9 +2688,9 @@ mod tests {
             let out = vfs.lookup(ROOT_INO, "out").unwrap();
             assert_eq!((out.kind, vfs.read(out.ino, 0, 8).unwrap()), (FileType::Regular, b"app".to_vec()));
             assert!(matches!(vfs.lookup(ROOT_INO, "keep"), Err(VfsError::NotFound)));
-            assert!(matches!(vfs.lookup(ROOT_INO, "saved"), Err(VfsError::NotFound)));
-            let other = vfs.lookup(ROOT_INO, "other").unwrap();
-            assert!(matches!(vfs.lookup(other.ino, "out"), Err(VfsError::NotFound)));
+            assert!(matches!(vfs.lookup(ROOT_INO, "moved"), Err(VfsError::NotFound)));
+            let pkg = vfs.lookup(ROOT_INO, "pkg").unwrap();
+            assert!(matches!(vfs.lookup(pkg.ino, "out"), Err(VfsError::NotFound)));
             let shadow = vfs.lookup(ROOT_INO, "shadow").unwrap();
             assert_eq!((shadow.kind, vfs.read(shadow.ino, 0, 8).unwrap()), (FileType::Regular, b"lower".to_vec()));
             let a = vfs.lookup(ROOT_INO, "a").unwrap();
@@ -2720,79 +2718,70 @@ mod tests {
     }
 
     #[test]
-    fn rollback_after_moved_managed_links_preserves_checkpoint_files_live_and_reopened() {
-        let dir = tmp_dir("rollback-moved-managed");
+    fn rollback_with_post_checkpoint_managed_links_preserves_checkpoint_files_live_and_reopened() {
+        let dir = tmp_dir("rollback-post-managed");
         let pool = ObjectPool::open(dir.join("objects")).unwrap();
         let tc = Arc::new(TreeCache::new());
         let open = |name: &str, state: PathBuf| {
             open_vfs(name, state, pool.clone(), tc.clone(), vec![], 1_700_000_000)
         };
 
-        // 1. Ancestor collision: nested managed link dir renamed onto vacated regular file name.
-        let s1 = dir.join("ancestor");
-        let v1 = open("anc", s1.clone());
-        v1.set_managed_link("pkg/out", "cache-anc").unwrap();
+        // 1. Ancestor and leaf collisions: checkpointed regular files must not be displaced or cause NotDir.
+        let s1 = dir.join("collide");
+        let v1 = open("col", s1.clone());
         let src = v1.create(ROOT_INO, "source", 0o644).unwrap().ino;
         v1.write(src, 0, b"app").unwrap();
+        let leaf = v1.create(ROOT_INO, "leaf", 0o644).unwrap().ino;
+        v1.write(leaf, 0, b"keep").unwrap();
+        v1.set_managed_link("out", "cache-orig").unwrap();
         let ep1 = v1.checkpoint("cp").unwrap();
-        v1.rename(ROOT_INO, "source", ROOT_INO, "backup").unwrap();
-        v1.rename(ROOT_INO, "pkg", ROOT_INO, "source").unwrap();
+        v1.unlink(ROOT_INO, "source").unwrap();
+        v1.unlink(ROOT_INO, "leaf").unwrap();
+        v1.unlink(ROOT_INO, "out").unwrap();
+        v1.set_managed_link("source/sub", "cache-anc").unwrap();
+        v1.set_managed_link("leaf", "cache-leaf").unwrap();
+        v1.set_managed_link("out/new", "cache-nested").unwrap();
         let rec = v1.create(ROOT_INO, "recent", 0o644).unwrap().ino;
         v1.write(rec, 0, b"later").unwrap();
         v1.rollback(ep1).unwrap();
-        let check_anc = |v: &LineVfs| {
+        let check1 = |v: &LineVfs| {
             let s = v.lookup(ROOT_INO, "source").unwrap();
             assert_eq!((s.kind, v.read(s.ino, 0, 8).unwrap()), (FileType::Regular, b"app".to_vec()));
-            assert!(matches!(v.lookup(ROOT_INO, "backup"), Err(VfsError::NotFound)));
+            let l = v.lookup(ROOT_INO, "leaf").unwrap();
+            assert_eq!((l.kind, v.read(l.ino, 0, 8).unwrap()), (FileType::Regular, b"keep".to_vec()));
             assert!(matches!(v.lookup(ROOT_INO, "recent"), Err(VfsError::NotFound)));
-            let pkg = v.lookup(ROOT_INO, "pkg").unwrap();
-            let out = v.lookup(pkg.ino, "out").unwrap();
-            assert_eq!(out.kind, FileType::Symlink);
-            assert_eq!(v.managed_links().get("pkg/out").map(String::as_str), Some("cache-anc"));
+            let out = v.lookup(ROOT_INO, "out").unwrap();
+            assert_eq!(out.kind, FileType::Directory);
+            assert_eq!(v.lookup(out.ino, "new").unwrap().kind, FileType::Symlink);
+            assert_eq!(v.managed_links().get("out/new").map(String::as_str), Some("cache-nested"));
+            assert!(!v.managed_links().contains_key("source/sub"));
+            assert!(!v.managed_links().contains_key("leaf"));
         };
-        check_anc(&v1);
+        check1(&v1);
         v1.unmount();
         drop(v1);
-        let v1r = open("anc", s1);
-        check_anc(&v1r);
+        let v1r = open("col", s1);
+        check1(&v1r);
         v1r.unmount();
 
-        // 2. Direct leaf collision: direct managed link moved onto vacated regular file name, plus fork.
-        let s2 = dir.join("direct");
-        let v2 = open("dir", s2.clone());
-        v2.set_managed_link("out", "cache-dir").unwrap();
-        let src = v2.create(ROOT_INO, "source", 0o644).unwrap().ino;
-        v2.write(src, 0, b"app").unwrap();
+        // 2. Nested conflict when checkpointed `out` is still registered alongside post-checkpoint `out/new`.
+        let s2 = dir.join("nested");
+        let v2 = open("nes", s2.clone());
+        v2.set_managed_link("out", "cache-orig").unwrap();
         let ep2 = v2.checkpoint("cp").unwrap();
-        v2.rename(ROOT_INO, "source", ROOT_INO, "backup").unwrap();
-        v2.rename(ROOT_INO, "out", ROOT_INO, "source").unwrap();
+        v2.unlink(ROOT_INO, "out").unwrap();
+        v2.set_managed_link("out/new", "cache-nested").unwrap();
         v2.rollback(ep2).unwrap();
-        let check_dir = |v: &LineVfs| {
-            let s = v.lookup(ROOT_INO, "source").unwrap();
-            assert_eq!((s.kind, v.read(s.ino, 0, 8).unwrap()), (FileType::Regular, b"app".to_vec()));
-            assert!(matches!(v.lookup(ROOT_INO, "backup"), Err(VfsError::NotFound)));
-            assert_eq!(v.lookup(ROOT_INO, "out").unwrap().kind, FileType::Symlink);
-            assert_eq!(v.managed_links().get("out").map(String::as_str), Some("cache-dir"));
+        let check2 = |v: &LineVfs| {
+            let out = v.lookup(ROOT_INO, "out").unwrap();
+            assert_eq!(out.kind, FileType::Directory);
+            assert_eq!(v.lookup(out.ino, "new").unwrap().kind, FileType::Symlink);
         };
-        check_dir(&v2);
-        let c2_state = dir.join("direct-child");
-        let c2 = v2.fork_state(c2_state.clone(), "child").unwrap();
-        let check_c2 = |v: &LineVfs| {
-            let s = v.lookup(ROOT_INO, "source").unwrap();
-            assert_eq!((s.kind, v.read(s.ino, 0, 8).unwrap()), (FileType::Regular, b"app".to_vec()));
-            assert!(matches!(v.lookup(ROOT_INO, "out"), Err(VfsError::NotFound)));
-            assert!(v.managed_links().is_empty());
-        };
-        check_c2(&c2);
-        c2.unmount();
-        drop(c2);
-        let c2r = open("child", c2_state);
-        check_c2(&c2r);
-        c2r.unmount();
+        check2(&v2);
         v2.unmount();
         drop(v2);
-        let v2r = open("dir", s2);
-        check_dir(&v2r);
+        let v2r = open("nes", s2);
+        check2(&v2r);
         v2r.unmount();
     }
 
@@ -2813,9 +2802,9 @@ mod tests {
         let h = p.create(ROOT_INO, "h", 0o644).unwrap().ino;
         p.write(h, 0, b"app").unwrap();
 
-        // Fail direct link move, directory-containing-link move, and rename-over link.
-        assert!(journal_limited(&journal, 3, || p.rename(ROOT_INO, "out", ROOT_INO, "source")).is_err());
-        assert!(journal_limited(&journal, 3, || p.rename(ROOT_INO, "pkg", ROOT_INO, "other")).is_err());
+        // Moving a managed link or its ancestor dir fails with Busy; rename-over failing journal append rolls back cleanly.
+        assert_eq!(p.rename(ROOT_INO, "out", ROOT_INO, "source"), Err(VfsError::Busy));
+        assert_eq!(p.rename(ROOT_INO, "pkg", ROOT_INO, "other"), Err(VfsError::Busy));
         assert!(journal_limited(&journal, 3, || p.rename(ROOT_INO, "h", ROOT_INO, "out")).is_err());
 
         assert_eq!(p.managed_links().get("out").map(String::as_str), Some("parent-cache"));
