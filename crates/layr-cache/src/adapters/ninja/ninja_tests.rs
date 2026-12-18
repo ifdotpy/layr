@@ -161,19 +161,22 @@ fn git_install_protects_sibling_caches_from_lowering() {
     // caches remain protected; unreadable or unwritable sibling lists fail without lowering sources.
     for case in [
         "ancestor-first", "exact-first", "unknown-adapter", "conflicting-adapter",
-        "unreadable-parent", "trailing-space", "unreadable-list", "unwritable-list",
+        "unreadable-parent", "trailing-space", "legacy-brackets", "legacy-bracket-dir",
+        "unreadable-list", "unwritable-list",
     ] {
         let one_rel = match case {
             "unreadable-parent" => "obj/one",
             "trailing-space" => "out/one ",
+            "legacy-brackets" => "[]",
+            "legacy-bracket-dir" => "[build]/one",
             _ => "out/one",
         };
+        let depth = if one_rel.contains('/') { "../../input" } else { "../input" };
         let root = Cleanup(std::env::temp_dir().join(format!("layr-ninja-git-sib-{}", rand::random::<u64>())));
         fs::create_dir_all(root.0.join(one_rel)).unwrap();
         fs::create_dir_all(root.0.join("out/two")).unwrap();
-        let build = "rule cp\n  command = cp $in $out\nbuild result: cp ../../input\n";
-        fs::write(root.0.join(one_rel).join("build.ninja"), build).unwrap();
-        fs::write(root.0.join("out/two/build.ninja"), build).unwrap();
+        fs::write(root.0.join(one_rel).join("build.ninja"), format!("rule cp\n  command = cp $in $out\nbuild result: cp {depth}\n")).unwrap();
+        fs::write(root.0.join("out/two/build.ninja"), "rule cp\n  command = cp $in $out\nbuild result: cp ../../input\n").unwrap();
         // Commit A: build sibling `one` (older outputs) and save it aside.
         let warm_a = run(&root.0, &format!("git init -q && echo A >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm A --no-verify && git write-tree && ninja -C '{one_rel}' >&2 && mv '{one_rel}' saved_one"));
         // Commit B: edit `input` to B, build `two`, age `two` older than `one` so lowering `two` would break `one`.
@@ -208,6 +211,12 @@ fn git_install_protects_sibling_caches_from_lowering() {
         let two = || install_git_cache(&root.0.join("saved_two"), &root.0, &d2, &platform, t_two, head_b.trim(), head_b.trim());
         match case {
             "ancestor-first" | "trailing-space" => { one().unwrap(); two().unwrap(); }
+            "legacy-brackets" | "legacy-bracket-dir" => {
+                // Simulate an unmarked legacy LF-delimited registry file (`[]\n` or `[build]/one\n`).
+                one().unwrap();
+                fs::write(root.0.join(".git/layr-git-caches"), format!("{one_rel}\n")).unwrap();
+                two().unwrap();
+            }
             "exact-first" => { two().unwrap(); one().unwrap(); }
             "unknown-adapter" => {
                 one().unwrap();

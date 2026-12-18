@@ -2371,19 +2371,26 @@ impl RestoreBatch {
         let lowered = self.lower(root)?;
         self.bumped.extend(lowered.into_iter().map(|(p, t)| (p, Some(t))));
         let root_dir = RootDir::open(root).ok();
+        let verified = |p: &str, min_req: SystemTime| -> Stamp {
+            root_dir.as_ref()
+                .and_then(|rd| {
+                    let OpenRegular::File(f) = open_regular_nofollow(rd, Path::new(p)).ok()? else { return None };
+                    let m = f.metadata().ok()?;
+                    m.is_file().then(|| m.modified().ok()).flatten()
+                })
+                .filter(|&t| t >= min_req)
+                .map_or((0, 0), stamp_of)
+        };
         let mut replayed = BTreeMap::new();
         for (p, &req) in &self.replay {
-            if self.bumped.contains_key(p) { continue; }
-            let stamp = root_dir.as_ref()
-                .and_then(|rd| match open_regular_nofollow(rd, Path::new(p)) {
-                    Ok(OpenRegular::File(f)) => f.metadata().ok()?.modified().ok(),
-                    _ => None,
-                })
-                .filter(|&t| t >= req)
-                .map_or((0, 0), stamp_of);
-            replayed.insert(p.clone(), stamp);
+            if !self.bumped.contains_key(p) {
+                replayed.insert(p.clone(), verified(p, req));
+            }
         }
-        let pending = self.pending().collect();
+        let pending = self.bumped.iter().map(|(p, req)| {
+            let stamp = req.map_or((0, 0), |t| verified(p, self.replay.get(p).copied().map_or(t, |r| t.max(r))));
+            (p.clone(), stamp)
+        }).collect();
         Ok((replayed, pending))
     }
 
@@ -2495,6 +2502,8 @@ fn lock_git_cache_registry(root: &Path) -> Result<(PathBuf, fs::File)> {
     Ok((reg, lock))
 }
 
+const GIT_REGISTRY_MAGIC: &[u8] = b"\0layr-git-caches-v2\n";
+
 fn read_git_cache_registry(reg: &Path) -> Result<BTreeSet<String>> {
     let raw = match fs::read(reg) {
         Ok(bytes) => bytes,
@@ -2502,9 +2511,12 @@ fn read_git_cache_registry(reg: &Path) -> Result<BTreeSet<String>> {
         Err(e) => return Err(e).with_context(|| format!("read {}", reg.display())),
     };
     if raw.is_empty() { return Ok(BTreeSet::new()); }
-    if raw[0] == b'[' {
-        let items: Vec<String> = serde_json::from_slice(&raw).with_context(|| format!("parse {}", reg.display()))?;
+    if let Some(body) = raw.strip_prefix(GIT_REGISTRY_MAGIC) {
+        let items: Vec<String> = serde_json::from_slice(body).with_context(|| format!("parse {}", reg.display()))?;
         return Ok(items.into_iter().filter(|s| !s.is_empty()).collect());
+    }
+    if raw.contains(&0) {
+        bail!("unsupported git cache registry format: {}", reg.display());
     }
     let text = String::from_utf8(raw).with_context(|| format!("decode {}", reg.display()))?;
     Ok(text.split('\n').filter(|s| !s.is_empty()).map(str::to_owned).collect())
@@ -2543,7 +2555,8 @@ fn plan_git_workspace_mtimes(
     batch.restored_graph(warm, baseline, None);
     let reg_bytes = (!listed.contains(cache_norm)).then(|| -> Result<Vec<u8>> {
         let names: Vec<&str> = listed.iter().map(String::as_str).chain([cache_norm]).collect::<BTreeSet<_>>().into_iter().collect();
-        let mut bytes = serde_json::to_vec(&names)?;
+        let mut bytes = GIT_REGISTRY_MAGIC.to_vec();
+        serde_json::to_writer(&mut bytes, &names)?;
         bytes.push(b'\n');
         Ok(bytes)
     }).transpose()?;
