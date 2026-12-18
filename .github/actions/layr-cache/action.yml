@@ -76,7 +76,7 @@ runs:
         if command -v python3 >/dev/null 2>&1; then
           while IFS= read -r C; do
             [ -n "${C}" ] && layr cache save "${C}" || true
-          done < <(python3 -c 'import json, sys; d = json.loads(sys.argv[1]); cs = d.get("caches", d) if isinstance(d, dict) else {}; [print(k) for k, v in cs.items() if isinstance(v, str) and v.startswith("cold")]' "${WARM_JSON}" 2>/dev/null)
+          done < <(python3 -c 'import json, sys; d = json.loads(sys.argv[1]); cs = d["caches"] if isinstance(d, dict) and isinstance(d.get("caches"), dict) else (d if isinstance(d, dict) else {}); [print(k) for k, v in cs.items() if isinstance(v, str) and v.startswith("cold")]' "${WARM_JSON}" 2>/dev/null)
         else
           echo "::warning::python3 unavailable; skipping automatic cold-cache seeding after warm." >&2
         fi

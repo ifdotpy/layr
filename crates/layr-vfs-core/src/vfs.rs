@@ -1157,6 +1157,7 @@ impl LineVfs {
             None, self.has_write_policy.load(Ordering::Acquire), self.write_policy.read().unwrap().clone(),
         );
 
+        forked.next_link_id.store(self.next_link_id.load(Ordering::Acquire), Ordering::Release);
         forked.restore_overlay_snapshot(&snap, false)?;
         // Managed targets belong to the parent. Durably clear inherited keys in the
         // copied journal without reinstalling them over the restored snapshot.
@@ -3023,20 +3024,22 @@ impl LineVfs {
         let cur = self.managed_links.read().unwrap().clone();
         if cur.is_empty() { return Ok(()); }
         let ids = self.managed_link_ids.read().unwrap().clone();
-        // Place checkpoint-present paths first so post-checkpoint nested paths cannot block them.
-        // Only relocate a link whose persistent `link_id` matches a different path in `snap`.
-        let mut ordered: Vec<(String, String, u64, bool)> = cur.iter().map(|(p, t)| {
+        // Links that do not relocate reserve their current paths so a relocated legacy link never
+        // overwrites a reused path, while genuine swaps (where both endpoints relocate) still succeed.
+        let mut staying: HashSet<&str> = HashSet::new();
+        let mut plan: Vec<(&str, &str, u64, Option<&str>)> = Vec::with_capacity(cur.len());
+        for (p, t) in &cur {
             let id = ids.get(p).copied().unwrap_or_else(|| self.next_link_id.fetch_add(1, Ordering::Relaxed));
-            if snap.managed_links.get(p).is_some_and(|st| st == t)
-                && snap.managed_link_ids.get(&id).is_none_or(|orig| orig == p)
-            {
-                (p.clone(), t.clone(), id, true)
-            } else if let Some(orig) = snap.managed_link_ids.get(&id)
-                && snap.managed_links.get(orig).is_some_and(|st| st == t)
-            {
-                (orig.clone(), t.clone(), id, true)
+            let reloc = snap.managed_link_ids.get(&id).map(String::as_str)
+                .filter(|&orig| orig != p.as_str() && snap.managed_links.get(orig).is_some_and(|st| st == t));
+            if reloc.is_none() { staying.insert(p.as_str()); }
+            plan.push((p.as_str(), t.as_str(), id, reloc));
+        }
+        let mut ordered: Vec<(String, String, u64, bool)> = plan.into_iter().map(|(p, t, id, reloc)| {
+            if let Some(orig) = reloc && !staying.contains(orig) {
+                (orig.to_string(), t.to_string(), id, true)
             } else {
-                (p.clone(), t.clone(), id, snap.managed_links.contains_key(p))
+                (p.to_string(), t.to_string(), id, snap.managed_links.contains_key(p))
             }
         }).collect();
         ordered.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));

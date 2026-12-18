@@ -268,15 +268,9 @@ runs:
                     echo "::warning::python3 unavailable; skipping cold seed for '${FALLBACK_CACHE}'." >&2
                     continue
                   fi
-                  if ! DECL_OUT="$(python3 -c 'import sys, tomllib; c = tomllib.load(open(sys.argv[1], "rb")).get("caches", {}); e = c.get(sys.argv[2]); print(e["path"] if isinstance(e, dict) and isinstance(e.get("path"), str) else ("__UNDECLARED__" if e is None else "__INVALID__"))' "${INPUT_WORKSPACE}/layr.toml" "${FALLBACK_CACHE}" 2>/dev/null)"; then
-                    echo "::warning::Layr skipped cold seed for '${FALLBACK_CACHE}': failed to parse layr.toml." >&2
+                  if ! CACHE_REL="$(python3 -c 'import sys, tomllib; c = tomllib.load(open(sys.argv[1], "rb")).get("caches", {}); e = c.get(sys.argv[2]); p = sys.argv[2] if e is None else (e.get("path") if isinstance(e, dict) else None); sys.exit(1) if not isinstance(p, str) or not p else print(p)' "${INPUT_WORKSPACE}/layr.toml" "${FALLBACK_CACHE}" 2>/dev/null)"; then
+                    echo "::warning::Layr skipped cold seed for '${FALLBACK_CACHE}': invalid or unreadable declaration in layr.toml." >&2
                     continue
-                  fi
-                  if [ "${DECL_OUT}" = "__INVALID__" ]; then
-                    echo "::warning::Layr skipped cold seed for '${FALLBACK_CACHE}': invalid declaration in layr.toml." >&2
-                    continue
-                  elif [ "${DECL_OUT}" != "__UNDECLARED__" ] && [ -n "${DECL_OUT}" ]; then
-                    CACHE_REL="${DECL_OUT}"
                   fi
                 fi
                 if [[ -z "${CACHE_REL}" || "${CACHE_REL}" == /* || "${CACHE_REL}" == *\\* || "/${CACHE_REL}/" == */../* || "${CACHE_REL}" == "." ]]; then
