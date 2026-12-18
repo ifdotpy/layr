@@ -1599,7 +1599,7 @@ pub fn install_git_cache(
     replace_dir(staged, &dst, || {
         let (_, effective, old_root, mut meta) = relocate_dir(&dst, origin, root, path, adapter, baseline)?;
         if adapter_is_mtime_based(adapter) {
-            let sync = sync_workspace_source_mtimes_from_git_checked(root, warm, head, effective, |unbumpable, bumped_links| {
+            let sync = sync_workspace_source_mtimes_from_git_checked(root, path, warm, head, effective, |unbumpable, bumped_links| {
                 verify_unbumpable_dir(&dst, root, path, Some(adapter), effective, old_root.as_deref(), unbumpable, bumped_links).map(|_| ())
             })?;
             // Keep the fetched origin and add what this checkout changed; a later save compares against it.
@@ -2168,7 +2168,7 @@ impl RestoreBatch {
     ) -> Result<(Vec<String>, Vec<String>)> {
         let fresh: HashSet<String> = relevant.iter().filter(|p| !self.changed.contains(*p)).cloned().collect();
         let tracked = &mut self.tracked_sources;
-        let (_, targets, new_unbumpable, new_bumped_links) = bump_changed(root, &fresh, time, |rel| {
+        let (_, targets, new_unbumpable, new_bumped_links) = bump_changed(root, &fresh, &[], time, |rel| {
             let Some(h) = head else { return Ok(false); };
             if tracked.as_ref().is_none_or(|(cached_head, _)| cached_head != h) {
                 let set = repo.committed_source_blobs(h)?.into_iter().map(|(p, _)| p).collect();
@@ -2343,23 +2343,32 @@ impl RestoreBatch {
 
 /// Inspect a native Git checkout without importing its history into Layr, running `verify` on
 /// any unbumpable paths or bumped symlinks BEFORE backdating clean sources and rejecting missing history.
+/// `cache` is the restored cache's path in `root`.
 pub fn sync_workspace_source_mtimes_from_git_checked(
-    root: &Path, warm: &str, head: &str, baseline: i64,
+    root: &Path, cache: &str, warm: &str, head: &str, baseline: i64,
     verify: impl FnOnce(&[String], &[String]) -> Result<()>,
 ) -> Result<SourceMtimeSyncReport> {
     if !root.is_dir() { return Ok(SourceMtimeSyncReport::default()); }
     let git = |args: &[&str]| git_out(root, args);
-    let paths = || -> Option<(SourcePaths, HashSet<String>)> {
+    let cache = Path::new(cache);
+    let paths = || -> Option<(SourcePaths, HashSet<String>, Vec<String>)> {
         let mut changed = HashSet::new();
         if warm != head {
             let diff = git(&["diff", "--name-only", "--no-renames", "-z", warm, head])?;
             changed.extend(std::str::from_utf8(&diff).ok()?.split_terminator('\0').map(str::to_owned));
         }
-        // Untracked files are never backdated. In particular, the newly installed
-        // cache itself can be an untracked directory or a managed symlink.
-        let status = git(&["status", "--porcelain", "--no-renames", "--untracked-files=no", "-z"])?;
+        // Untracked names are never given a time, yet each is new to the directories above it,
+        // which do get one. The cache and its staging siblings (`.tmp-*`) are no source.
+        let (status, mut untracked) = (git(&["status", "--porcelain", "--no-renames", "--untracked-files=normal", "-z"])?, Vec::new());
         for entry in std::str::from_utf8(&status).ok()?.split_terminator('\0') {
-            changed.insert(entry.get(3..)?.to_owned());
+            match entry.split_at_checked(3)? {
+                ("?? ", name) => {
+                    let p = Path::new(name);
+                    let staging = p.parent() == cache.parent() && p.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b".tmp-"));
+                    if !p.starts_with(cache) && !staging { untracked.push(name.to_owned()); }
+                }
+                (_, name) => { changed.insert(name.to_owned()); }
+            }
         }
         let (mut blobs, mut warm_links) = (Vec::new(), HashSet::new());
         for (path, oid) in git_tree(root, head)? {
@@ -2372,22 +2381,23 @@ pub fn sync_workspace_source_mtimes_from_git_checked(
         if warm != head {
             warm_links.extend(git_tree(root, warm)?.into_iter().filter(|(_, oid)| oid.is_none()).map(|(path, _)| path));
         }
-        Some(((blobs, changed), warm_links))
+        Some(((blobs, changed), warm_links, untracked))
     };
-    let (paths, warm_links) = match paths() {
-        Some((p, wl)) => (Some(p), wl),
-        None => (None, HashSet::new()),
+    let (paths, warm_links, untracked) = match paths() {
+        Some((p, wl, u)) => (Some(p), wl, u),
+        None => (None, HashSet::new(), Vec::new()),
     };
-    apply_source_mtimes_checked(root, baseline, paths, &[], &warm_links, verify)
+    apply_source_mtimes_checked(root, baseline, paths, &[], &untracked, &warm_links, verify)
 }
 
 #[cfg(test)]
 fn apply_source_mtimes(root: &Path, baseline: i64, paths: Option<SourcePaths>, dirty: &[String]) -> Result<SourceMtimeSyncReport> {
-    apply_source_mtimes_checked(root, baseline, paths, dirty, &HashSet::new(), |_, _| Ok(()))
+    apply_source_mtimes_checked(root, baseline, paths, dirty, &[], &HashSet::new(), |_, _| Ok(()))
 }
 
+/// `untracked`: names whose directories get the time, while they keep their own.
 fn apply_source_mtimes_checked(
-    root: &Path, baseline: i64, paths: Option<SourcePaths>, dirty: &[String], warm_links: &HashSet<String>,
+    root: &Path, baseline: i64, paths: Option<SourcePaths>, dirty: &[String], untracked: &[String], warm_links: &HashSet<String>,
     verify: impl FnOnce(&[String], &[String]) -> Result<()>,
 ) -> Result<SourceMtimeSyncReport> {
     let new = changed_mtime(baseline);
@@ -2397,7 +2407,7 @@ fn apply_source_mtimes_checked(
     changed.extend(dirty.iter().cloned());
     let clean = classify_sources(root, &blobs, &mut changed);
     let mut tracked: Option<HashSet<&str>> = None;
-    let (changed_bumped, targets, unbumpable_set, mut bumped_links_set) = bump_changed(root, &changed, new, |rel| {
+    let (changed_bumped, targets, unbumpable_set, mut bumped_links_set) = bump_changed(root, &changed, untracked, new, |rel| {
         Ok(tracked
             .get_or_insert_with(|| blobs.iter().map(|(p, _)| p.as_str()).collect())
             .contains(rel))
@@ -2477,12 +2487,14 @@ fn resolve_in_workspace_target(root: &RootDir, rel: &str) -> Result<Option<Strin
     }
 }
 
-/// Bump mtime on every changed regular input and every tracked in-workspace symlink target.
+/// Bump mtime on every changed regular input and every tracked in-workspace symlink target, and on
+/// the directories above them and above each `untracked` name.
 /// Symlinks that cannot be safely bumped (external, dangling, directory, cyclic, untracked,
 /// or behind a symlinked parent) are returned in `unbumpable` for adapter dep-graph checks.
 fn bump_changed(
     root: &Path,
     changed: &HashSet<String>,
+    untracked: &[String],
     time: SystemTime,
     mut is_source: impl FnMut(&str) -> Result<bool>,
 ) -> Result<(usize, Vec<String>, HashSet<String>, HashSet<String>)> {
@@ -2507,7 +2519,7 @@ fn bump_changed(
             Err(e) => Err(e).with_context(|| format!("cannot mark changed input '{rel}' newer than cached outputs")),
         }
     }).sum::<Result<usize>>()?;
-    bump_dirs(&root_dir, changed, time)?;
+    bump_dirs(&root_dir, changed.iter().chain(untracked), time)?;
 
     let (mut targets, mut seen, mut bumped_links) = (Vec::new(), HashSet::new(), HashSet::new());
     let mut unbumpable = unbumpable.into_inner().unwrap();
@@ -2538,8 +2550,8 @@ fn bump_changed(
 /// A changed path can add, remove or retype an entry of each directory above it, and tools that
 /// watch a directory compare its time (Ninja directory inputs, Cargo `rerun-if-changed=<dir>`).
 /// Without the old tree, every existing ancestor directory gets the time, each one once.
-fn bump_dirs(root_dir: &RootDir, changed: &HashSet<String>, time: SystemTime) -> Result<()> {
-    let mut dirs: Vec<&Path> = changed.iter().flat_map(|rel| Path::new(rel).ancestors().skip(1)).collect();
+fn bump_dirs<'a>(root_dir: &RootDir, paths: impl Iterator<Item = &'a String>, time: SystemTime) -> Result<()> {
+    let mut dirs: Vec<&Path> = paths.flat_map(|rel| Path::new(rel).ancestors().skip(1)).collect();
     dirs.sort_unstable();
     dirs.dedup();
     dirs.into_par_iter().try_for_each(|d| {

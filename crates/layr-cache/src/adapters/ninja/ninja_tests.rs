@@ -62,6 +62,8 @@ fn ninja_log_records_bound_the_baseline_or_fail_closed() {
 /// - `zero`: an output at 1970 + 5 ns gives a baseline of 0. The changed input is still bumped.
 /// - `added`, `nested`, `deleted`: a directory input gains a file, a new subdirectory, or loses
 ///   a file. Its time is old, so only the restore can mark it changed.
+/// - `untracked`: the file it gains is one Git does not track (`rev5af3/untracked.sh`). The
+///   directory gets a new time, and the file keeps its own.
 #[test]
 fn git_install_marks_changed_inputs_and_their_directories_newer_than_outputs() {
     use crate::{store::install_git_cache, CacheOriginMeta, PlatformKey};
@@ -75,19 +77,24 @@ fn git_install_marks_changed_inputs_and_their_directories_newer_than_outputs() {
     let (platform, old) = (PlatformKey::current("ninja-1.13.2"), UNIX_EPOCH + Duration::from_secs(1_690_000_000));
     for (case, edit, expected) in [
         ("control", "echo B >input", "B\n"),
-        ("zero", "echo B >input && touch -d @0.000000005 saved/other", "B\n"),
+        ("zero", "echo B >input", "B\n"),
         ("added", "echo B >watched/B", "A\nB\n"),
         ("nested", "mkdir watched/sub && echo C >watched/sub/C", "A\nsub\n"),
         ("deleted", "rm watched/A", ""),
+        ("untracked", "echo B >watched/B", "A\nB\n"),
     ] {
         let root = Cleanup(std::env::temp_dir().join(format!("layr-ninja-git-{case}-{}", rand::random::<u64>())));
         fs::create_dir_all(root.0.join("out")).unwrap();
         let rule = if matches!(case, "control" | "zero") { "cp ../input result\nbuild result: gen ../input" } else { "ls ../watched >result\nbuild result: gen ../watched" };
         fs::write(root.0.join("out/build.ninja"), format!("rule gen\n  command = {rule}\n")).unwrap();
-        let warm = run(&root.0, "git init -q && mkdir watched && echo A >input && echo A >watched/A && git add input watched && git write-tree && ninja -C out >&2 && mv out saved");
+        let warm = run(&root.0, "git init -q && mkdir watched && echo A >input && echo A >watched/A && git add input watched && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm warm --no-verify && git write-tree && ninja -C out >&2 && mv out saved");
         run(&root.0, edit);
-        for p in ["input", "watched"] { at(&root.0.join(p), old); }
-        let head = run(&root.0, "git add -A -- input watched && git write-tree");
+        if case == "zero" {
+            fs::write(root.0.join("saved/other"), "").unwrap();
+            at(&root.0.join("saved/other"), UNIX_EPOCH + Duration::from_nanos(5));
+        }
+        for p in ["input", "watched", "watched/B"].iter().filter(|p| root.0.join(p).exists()) { at(&root.0.join(p), old); }
+        let head = run(&root.0, if case == "untracked" { "git write-tree" } else { "git add -A -- input watched && git write-tree" });
         let mut meta = CacheOriginMeta::verified(warm.trim(), "ninja", &platform, Path::new("out"));
         meta.baseline_mtime = 1_700_000_000;
         meta.save(&root.0.join("saved")).unwrap();
@@ -95,5 +102,6 @@ fn git_install_marks_changed_inputs_and_their_directories_newer_than_outputs() {
         install_git_cache(&root.0.join("saved"), &root.0, &decl, &platform, meta.baseline_mtime, warm.trim(), head.trim()).unwrap();
         run(&root.0, "ninja -C out >&2");
         assert_eq!(fs::read_to_string(root.0.join("out/result")).unwrap(), expected, "{case}");
+        if case == "untracked" { assert_eq!(fs::metadata(root.0.join("watched/B")).unwrap().modified().unwrap(), old); }
     }
 }

@@ -88,9 +88,11 @@ pub enum JournalOp {
         target: String,
         mtime_ns: u64,
     },
+    /// `whiteout`: the removal also hides the lower entry the link shadowed (a POSIX unlink).
     RemoveManagedLink {
         path: String,
         mtime_ns: u64,
+        whiteout: bool,
     },
     Chmod {
         path: String,
@@ -248,17 +250,16 @@ impl MetadataJournal {
         Ok(ops)
     }
 
-    /// Fail closed if an earlier append left an unrepaired torn frame at the end of the journal.
-    pub fn check_healthy(&self) -> VfsResult<()> {
+    /// Whether an earlier append left an unrepaired torn frame at the end of the journal.
+    pub fn is_torn(&self) -> bool {
+        self.torn
+    }
+
+    /// Append one `JournalOp` in `O(1)` without calling `fstat`. Fails closed while torn.
+    pub fn append(&mut self, op: &JournalOp) -> VfsResult<u64> {
         if self.torn {
             return Err(VfsError::Io(format!("journal {} ends in a torn frame", self.path.display())));
         }
-        Ok(())
-    }
-
-    /// Append one `JournalOp` in `O(1)` without calling `fstat`.
-    pub fn append(&mut self, op: &JournalOp) -> VfsResult<u64> {
-        self.check_healthy()?;
         let frame = wrap_frame(&encode_op(op));
         if let Err(e) = self.file.write_all(&frame) {
             // A frame can be written in part (`EFBIG`, `ENOSPC`): cut it off, so later frames replay.
@@ -422,17 +423,17 @@ impl JournalField for String {
     }
 }
 
-/// `; field` names a trailing field added after the format shipped: a frame written before it
-/// ends early and decodes the field as zero, and older readers ignore the extra bytes.
+/// `; fields` names trailing fields added after the format shipped: a frame written before them
+/// ends early and decodes them as zero or `false`, and older readers ignore the extra bytes.
 macro_rules! journal_op_codec {
-    ($( $tag:ident => $variant:ident { $( $field:ident ),* $(; $late:ident)? } ),* $(,)?) => {
+    ($( $tag:ident => $variant:ident { $( $field:ident ),* $(; $( $late:ident ),+ )? } ),* $(,)?) => {
         fn encode_op(op: &JournalOp) -> Vec<u8> {
             let mut out = Vec::with_capacity(64);
             match op {
-                $( JournalOp::$variant { $( $field, )* $( $late )? } => {
+                $( JournalOp::$variant { $( $field, )* $( $( $late, )+ )? } => {
                     out.push($tag);
                     $( $field.encode_to(&mut out); )*
-                    $( $late.encode_to(&mut out); )?
+                    $( $( $late.encode_to(&mut out); )+ )?
                 } )*
             }
             out
@@ -444,7 +445,7 @@ macro_rules! journal_op_codec {
             match tag {
                 $( $tag => Some(JournalOp::$variant {
                     $( $field: JournalField::decode_from(&mut c)?, )*
-                    $( $late: if c.is_empty() { 0 } else { JournalField::decode_from(&mut c)? }, )?
+                    $( $( $late: if c.is_empty() { Default::default() } else { JournalField::decode_from(&mut c)? }, )+ )?
                 }), )*
                 _ => None,
             }
@@ -461,7 +462,7 @@ journal_op_codec! {
     TAG_RENAME => Rename { from, to; mtime_ns },
     TAG_SYMLINK => Symlink { path, target, mtime; mtime_nsec },
     TAG_MANAGED_LINK => ManagedLink { path, target; mtime_ns },
-    TAG_REMOVE_MANAGED_LINK => RemoveManagedLink { path; mtime_ns },
+    TAG_REMOVE_MANAGED_LINK => RemoveManagedLink { path; mtime_ns, whiteout },
     TAG_CHMOD => Chmod { path, mode },
     TAG_TRUNCATE => Truncate { path, upper_file, epoch, size, mtime; mtime_nsec },
     TAG_SET_MTIME => SetMtime { path, mtime, mtime_nsec },
@@ -559,13 +560,20 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A frame written before `mtime_nsec` existed replays with zero nanoseconds.
+    /// A frame written before a trailing field existed (`mtime_nsec`, `whiteout`) still decodes.
     #[test]
-    fn a_frame_without_nanoseconds_still_decodes() {
+    fn a_frame_without_its_trailing_fields_still_decodes() {
         let op = JournalOp::Symlink { path: "l".into(), target: "t".into(), mtime: 5, mtime_nsec: 7 };
         let full = encode_op(&op);
         assert_eq!(decode_op(&full), Some(op));
         let legacy = &full[..full.len() - 4];
         assert_eq!(decode_op(legacy), Some(JournalOp::Symlink { path: "l".into(), target: "t".into(), mtime: 5, mtime_nsec: 0 }));
+        // Each trailing field that is missing decodes as zero or `false`.
+        let op = JournalOp::RemoveManagedLink { path: "l".into(), mtime_ns: 9, whiteout: true };
+        let full = encode_op(&op);
+        assert_eq!(decode_op(&full), Some(op));
+        let removed = |mtime_ns| Some(JournalOp::RemoveManagedLink { path: "l".into(), mtime_ns, whiteout: false });
+        assert_eq!(decode_op(&full[..full.len() - 1]), removed(9));
+        assert_eq!(decode_op(&full[..full.len() - 9]), removed(0));
     }
 }

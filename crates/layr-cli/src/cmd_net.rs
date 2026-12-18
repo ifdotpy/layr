@@ -921,8 +921,8 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
         "macOS FSKit (single-volume ProjectVfs via liblayr_vfs_fskit.a + native host caches)"
     } else if cfg!(target_os = "linux") {
         match (PathBuf::from("/dev/fuse").exists(), layr_vfs_fuse::fuse_uring_available()) {
-            (true, true) => "Linux FUSE3 (/dev/fuse present, io_uring=enabled, --no-open)",
-            (true, false) => "Linux FUSE3 (/dev/fuse present, /dev/fuse fallback, --no-open)",
+            (true, true) => "Linux FUSE3 (/dev/fuse present, io_uring=enabled)",
+            (true, false) => "Linux FUSE3 (/dev/fuse present, /dev/fuse fallback)",
             (false, _) => "Linux FUSE3 (/dev/fuse missing -> native materialized workspace fallback)",
         }
     } else {

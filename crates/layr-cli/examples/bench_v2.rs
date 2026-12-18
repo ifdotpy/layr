@@ -312,7 +312,6 @@ fn main() {
             let vfs = Arc::new(LineVfs::open(cfg).unwrap());
             let mut mcfg = FuseMountConfig::new(&mnt);
             mcfg.use_uring = uring_avail;
-            mcfg.no_open = true;
             hub.mount_line("bench-fuse", vfs.clone(), mcfg).unwrap();
             let mnt_ms = t_mnt.elapsed().as_secs_f64() * 1000.0;
 

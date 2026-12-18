@@ -61,6 +61,24 @@ mod tests {
         LineVfs::open(LineConfig::new(name, state.into(), pool, tc, layers, base)).unwrap()
     }
 
+    /// Run `op` with the process file size limit `extra` bytes past the journal's length: data
+    /// writes fit, and the next journal frame fails partway (`EFBIG`) and is cut off again.
+    fn journal_limited<R>(journal: &std::path::Path, extra: u64, op: impl FnOnce() -> R) -> R {
+        let len = std::fs::metadata(journal).unwrap().len();
+        // SAFETY: plain libc calls; the limit is restored before the checks.
+        let res = unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut lim = std::mem::zeroed::<libc::rlimit>();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut lim), 0);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &libc::rlimit { rlim_cur: len + extra, ..lim }), 0);
+            let res = op();
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &lim), 0);
+            res
+        };
+        assert_eq!(std::fs::metadata(journal).unwrap().len(), len, "the torn frame is cut off");
+        res
+    }
+
     fn tmp_dir(tag: &str) -> TempDir {
         let p = std::env::temp_dir().join(format!(
             "layr-vfs-core-{}-{}-{}",
@@ -312,7 +330,7 @@ mod tests {
         let f2 = vfs.lookup(ROOT_INO, "open_unlinked.bin").unwrap();
         assert_eq!(f.ino, f2.ino);
 
-        let backing_path = vfs.upper_file_path_for_ino(f.ino).unwrap();
+        let backing_path = vfs.upper_file_for_ino(f.ino).unwrap().0;
         assert!(backing_path.is_file());
 
         // Unlink while open (nlookup == 2): name vanishes, inode & backing upper file SURVIVE!
@@ -2456,22 +2474,10 @@ mod tests {
         let tc = Arc::new(TreeCache::new());
         let open = || open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), vec![], 1_700_000_000);
         let journal = dir.join("state/journal.bin");
-        let len = || std::fs::metadata(&journal).unwrap().len();
         let vfs = open();
         let f = vfs.create(ROOT_INO, "f", 0o644).unwrap().ino;
         vfs.write(f, 0, b"dddd").unwrap();
-        // The process file size limit lets the data in and stops the journal 3 bytes into a frame.
-        let limited = |op: &dyn Fn() -> VfsResult<usize>| unsafe {
-            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-            let mut lim = std::mem::zeroed::<libc::rlimit>();
-            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut lim), 0);
-            let (before, limit) = (len(), libc::rlimit { rlim_cur: len() + 3, ..lim });
-            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
-            let res = op();
-            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &lim), 0);
-            assert!(res.is_err(), "{res:?}");
-            assert_eq!(len(), before, "the torn frame is cut off");
-        };
+        let limited = |op: &dyn Fn() -> VfsResult<usize>| assert!(journal_limited(&journal, 3, op).is_err());
         limited(&|| vfs.write(f, 0, b"FFFF"));
         limited(&|| vfs.write(f, 4, b"XY"));
         assert_eq!(vfs.getattr(f).unwrap().size, 4);
@@ -2486,6 +2492,96 @@ mod tests {
         assert_eq!(vfs.getattr(f).unwrap().size, 4);
         vfs.write(f, 8, b"z").unwrap();
         assert_eq!(&vfs.read(f, 4, 16).unwrap(), b"\0\0\0\0z");
+        vfs.unmount();
+    }
+
+    /// A truncate whose record fails changes nothing (`rev5af3/retry.rs`): a shrink records before
+    /// it cuts, so every byte stays, also after a reopen, and a growth gives back what it added.
+    /// Bytes past the recorded size that no record covers (left when a failed write's rollback
+    /// fails too, `rev5af3/repair.rs`) never show: a growing truncate and a write past them read
+    /// zeros there.
+    #[test]
+    fn failed_truncates_keep_their_bytes_and_growth_never_shows_unrecorded_bytes() {
+        use std::io::Write;
+        let dir = tmp_dir("truncate-fail");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let open = || open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), vec![], 1_700_000_000);
+        let journal = dir.join("state/journal.bin");
+        let size = |size| SetAttr { size: Some(size), ..Default::default() };
+        let vfs = open();
+        let f = vfs.create(ROOT_INO, "f", 0o644).unwrap().ino;
+        vfs.write(f, 0, b"dddd").unwrap();
+        let (backing, _) = vfs.upper_file_for_ino(f).unwrap();
+        for failed in [1, 6] { assert!(journal_limited(&journal, 3, || vfs.setattr(f, size(failed))).is_err()); }
+        assert_eq!((vfs.getattr(f).unwrap().size, vfs.read(f, 0, 16).unwrap()), (4, b"dddd".to_vec()));
+        assert_eq!(std::fs::read(&backing).unwrap(), b"dddd");
+        vfs.unmount();
+        drop(vfs);
+        let vfs = open();
+        let f = vfs.lookup(ROOT_INO, "f").unwrap().ino;
+        assert_eq!((vfs.getattr(f).unwrap().size, vfs.read(f, 0, 16).unwrap()), (4, b"dddd".to_vec()));
+        vfs.write(f, 1, b"x").unwrap();
+        assert_eq!(vfs.read(f, 0, 16).unwrap(), b"dxdd");
+        let (backing, _) = vfs.upper_file_for_ino(f).unwrap();
+        let unrecorded = || std::fs::OpenOptions::new().append(true).open(&backing).unwrap().write_all(b"XY").unwrap();
+        unrecorded();
+        vfs.write(f, 0, b"A").unwrap();
+        assert_eq!(vfs.read(f, 0, 16).unwrap(), b"Axdd");
+        vfs.setattr(f, size(6)).unwrap();
+        assert_eq!(vfs.read(f, 0, 16).unwrap(), b"Axdd\0\0");
+        unrecorded();
+        vfs.write(f, 8, b"z").unwrap();
+        assert_eq!(vfs.read(f, 0, 16).unwrap(), b"Axdd\0\0\0\0z");
+        vfs.unmount();
+        drop(vfs);
+        let vfs = open();
+        let f = vfs.lookup(ROOT_INO, "f").unwrap().ino;
+        assert_eq!(vfs.read(f, 0, 16).unwrap(), b"Axdd\0\0\0\0z");
+        vfs.unmount();
+    }
+
+    /// A managed link change whose record fails leaves the namespace, the registry and the parent's
+    /// time as they were, so a retry makes the same change and a reopen replays it exactly
+    /// (`rev5af3/whiteout.rs`, `rev5af3/retry.rs`). A POSIX unlink of a link that shadows a lower
+    /// file records its whiteout in the same frame.
+    #[test]
+    fn failed_managed_link_records_change_nothing_and_retries_replay_exactly() {
+        let dir = tmp_dir("managed-fail");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let src = dir.join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("out"), "lower").unwrap();
+        let layers = vec![LayerSpec::layr("main", pool.ingest_dir_as_cache_tree(&src).unwrap().0)];
+        let open = || open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), layers.clone(), 1_700_000_000);
+        let journal = dir.join("state/journal.bin");
+        let root_time = |vfs: &LineVfs| { let a = vfs.getattr(ROOT_INO).unwrap(); (a.mtime, a.mtime_nsec) };
+        let kind = |vfs: &LineVfs, name: &str| vfs.lookup(ROOT_INO, name).map(|a| a.kind);
+        let vfs = open();
+        assert!(journal_limited(&journal, 3, || vfs.set_managed_link("build/out", "cache")).is_err());
+        assert!(matches!(kind(&vfs, "build"), Err(VfsError::NotFound)), "a failed install creates nothing");
+        vfs.set_managed_link("out", "cache").unwrap();
+        vfs.set_managed_link("gone", "cache").unwrap();
+        // Each limit stops inside the one frame of each removal.
+        for extra in [0, 3, 20] {
+            let before = root_time(&vfs);
+            assert!(journal_limited(&journal, extra, || vfs.unlink(ROOT_INO, "out")).is_err());
+            assert!(journal_limited(&journal, extra, || vfs.remove_managed_link("gone")).is_err());
+            assert_eq!((kind(&vfs, "out").unwrap(), kind(&vfs, "gone").unwrap()), (FileType::Symlink, FileType::Symlink));
+            assert_eq!((root_time(&vfs), vfs.managed_links().len()), (before, 2));
+        }
+        vfs.unlink(ROOT_INO, "out").unwrap();
+        vfs.remove_managed_link("gone").unwrap();
+        let removed = root_time(&vfs);
+        assert!(vfs.managed_links().is_empty());
+        vfs.unmount();
+        drop(vfs);
+        let vfs = open();
+        assert!(matches!(kind(&vfs, "out"), Err(VfsError::NotFound)), "the whiteout replays");
+        assert!(matches!(kind(&vfs, "gone"), Err(VfsError::NotFound)));
+        assert_eq!(root_time(&vfs), removed, "the parent's time replays exactly");
+        assert!(vfs.managed_links().is_empty());
         vfs.unmount();
     }
 

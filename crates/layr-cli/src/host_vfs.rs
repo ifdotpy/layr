@@ -1,5 +1,5 @@
 //! Thin OS VFS Host Controller (`layr2 host`) bridging CLI commands to live LayrFS mounts
-//! (`FuseHub` on Linux FUSE3 with `--no-open` + `io_uring`, and `ProjectVfs` / `layrfs2` FSKit
+//! (`FuseHub` on Linux FUSE3 with `io_uring`, and `ProjectVfs` / `layrfs2` FSKit
 //! on macOS) — holding ZERO SQLite write locks (ADR-0002, ADR-0005).
 
 pub mod recovery;
@@ -574,7 +574,6 @@ fn mount_line_blocking(state: &VfsHostState, req: MountLineRequest, recovery_ino
 
     let mut mcfg = FuseMountConfig::new(&mount_point);
     mcfg.use_uring = req.use_uring;
-    mcfg.no_open = true;
     recovery::mount(state, key, vfs, mcfg, recovery_inode)
 }
 
@@ -613,7 +612,6 @@ fn fork_line_blocking(state: &VfsHostState, req: ForkLineRequest) -> Result<()> 
     }
     let mut mcfg = FuseMountConfig::new(&dst_mount);
     mcfg.use_uring = true;
-    mcfg.no_open = true;
     recovery::mount(state, dst_key, forked, mcfg, None)
 }
 

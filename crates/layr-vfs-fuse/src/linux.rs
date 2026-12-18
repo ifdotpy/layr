@@ -3,7 +3,7 @@
 //! Architecture & invariants:
 //! - Thin `fuser::Filesystem` shim (`LayrFuseFs`) directly over `Arc<LineVfs>` with
 //!   ZERO duplicate inode/tree/overlay state.
-//! - Negotiates `FUSE_NO_OPEN_SUPPORT` (when `cfg.no_open`), `FUSE_NO_OPENDIR_SUPPORT`,
+//! - Negotiates `FUSE_DIRECT_IO_ALLOW_MMAP`, `FUSE_NO_OPENDIR_SUPPORT`,
 //!   `FUSE_DO_READDIRPLUS`, `FUSE_READDIRPLUS_AUTO`, `FUSE_PARALLEL_DIROPS`,
 //!   `FUSE_HANDLE_KILLPRIV_V2`, `FUSE_CACHE_SYMLINKS`, and `FUSE_OVER_IO_URING` (only
 //!   when `/sys/module/fuse/parameters/enable_uring == "Y"`, `io_uring_setup` is allowed,
@@ -11,6 +11,10 @@
 //!   `/dev/fuse`).
 //! - `opendir` returns `ENOSYS` (when `FUSE_NO_OPENDIR_SUPPORT` is negotiated) so the
 //!   kernel caches directories with zero `opendir`/`releasedir` RPCs.
+//! - Read-only file handles keep the page cache. Writable handles use `FOPEN_DIRECT_IO` when the
+//!   kernel can still map them (`FUSE_DIRECT_IO_ALLOW_MMAP`): a short or failed write then never
+//!   leaves bytes in kernel pages that the upper file does not hold, and the kernel drops cached
+//!   pages of the range before it sends the write.
 //! - Stable immutable directory cursors in `readdir` and `readdirplus` (backed by
 //!   `LineVfs::readdir` snapshots): never skip entries on concurrent `rm -rf`, report
 //!   `d_ino == st_ino`, and roll back unused `nlookup` increments on buffer-full in
@@ -306,59 +310,11 @@ pub struct LayrFuseFs {
     cfg: FuseMountConfig,
     attr_ttl: Duration,
     use_uring_requested: bool,
-    negotiated_no_open: AtomicBool,
+    /// Writable handles bypass the page cache (`FUSE_DIRECT_IO_ALLOW_MMAP` was negotiated).
+    direct_writes: bool,
     negotiated_no_opendir: AtomicBool,
     negotiated_uring: AtomicBool,
     dir_cursors: DirCursorCache,
-    stale: Arc<StalePages>,
-}
-
-impl Drop for LayrFuseFs {
-    fn drop(&mut self) {
-        *self.stale.inodes.lock().unwrap() = None;
-        self.stale.wake.notify_one();
-    }
-}
-
-/// Inodes whose kernel pages can hold bytes the server did not keep: a write that the server
-/// applied in part or that failed. One worker drops their pages once the request is done, as the
-/// kernel keeps them locked until then (with io_uring, until the handler has returned). A handler
-/// never blocks on it, and an inode waits at most once, so failures cannot queue without bound.
-struct StalePages {
-    /// `None` once the filesystem is gone, which ends the worker.
-    inodes: Mutex<Option<std::collections::BTreeSet<u64>>>,
-    wake: std::sync::Condvar,
-}
-
-impl StalePages {
-    fn new() -> Arc<Self> {
-        Arc::new(Self { inodes: Mutex::new(Some(Default::default())), wake: Default::default() })
-    }
-
-    fn start(self: &Arc<Self>, notifier: Notifier) -> std::io::Result<()> {
-        let pages = self.clone();
-        std::thread::Builder::new().name("fuse-inval".into()).spawn(move || pages.drop_pages(&notifier))?;
-        Ok(())
-    }
-
-    fn add(&self, ino: u64) {
-        if let Some(inodes) = self.inodes.lock().unwrap().as_mut() { inodes.insert(ino); }
-        self.wake.notify_one();
-    }
-
-    fn drop_pages(&self, notifier: &Notifier) {
-        let mut inodes = self.inodes.lock().unwrap();
-        while let Some(pending) = inodes.as_mut() {
-            if pending.is_empty() {
-                inodes = self.wake.wait(inodes).unwrap();
-                continue;
-            }
-            let batch = std::mem::take(pending);
-            drop(inodes);
-            for ino in batch { let _ = notifier.inval_inode(INodeNo(ino), 0, 0); }
-            inodes = self.inodes.lock().unwrap();
-        }
-    }
 }
 
 impl std::fmt::Debug for LayrFuseFs {
@@ -366,7 +322,7 @@ impl std::fmt::Debug for LayrFuseFs {
         f.debug_struct("LayrFuseFs")
             .field("line_name", &self.vfs.line_name())
             .field("mount_point", &self.cfg.mount_point)
-            .field("no_open", &self.negotiated_no_open.load(Ordering::Relaxed))
+            .field("direct_writes", &self.direct_writes)
             .field(
                 "no_opendir",
                 &self.negotiated_no_opendir.load(Ordering::Relaxed),
@@ -378,24 +334,31 @@ impl std::fmt::Debug for LayrFuseFs {
 
 impl LayrFuseFs {
     /// Construct a new [`LayrFuseFs`] adapter over `vfs`.
-    fn new(vfs: Arc<LineVfs>, cfg: FuseMountConfig, use_uring_requested: bool, stale: Arc<StalePages>) -> Self {
+    fn new(vfs: Arc<LineVfs>, cfg: FuseMountConfig, use_uring_requested: bool) -> Self {
         let attr_ttl = Duration::from_secs(cfg.attr_ttl_secs);
         Self {
             vfs,
             cfg,
             attr_ttl,
             use_uring_requested,
-            negotiated_no_open: AtomicBool::new(false),
+            direct_writes: false,
             negotiated_no_opendir: AtomicBool::new(false),
             negotiated_uring: AtomicBool::new(false),
             dir_cursors: DirCursorCache::new(DIR_CURSOR_CACHE_CAPACITY),
-            stale,
         }
     }
 
     /// Return the underlying [`LineVfs`].
     pub fn vfs(&self) -> &Arc<LineVfs> {
         &self.vfs
+    }
+
+    fn file_open_flags(&self, open_flags: i32) -> FopenFlags {
+        if self.direct_writes && open_flags & libc::O_ACCMODE != libc::O_RDONLY {
+            FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_DIRECT_IO
+        } else {
+            FopenFlags::FOPEN_KEEP_CACHE
+        }
     }
 
     /// Convert a `layr-vfs-core` [`FileAttr`] into a `fuser::FileAttr` guaranteeing
@@ -510,10 +473,8 @@ impl Filesystem for LayrFuseFs {
         let _ = config.set_max_write(MAX_IO_SIZE);
         let _ = config.set_max_readahead(MAX_IO_SIZE);
 
-        if self.cfg.no_open && caps.contains(InitFlags::FUSE_NO_OPEN_SUPPORT) {
-            let _ = config.add_capabilities(InitFlags::FUSE_NO_OPEN_SUPPORT);
-            self.negotiated_no_open.store(true, Ordering::Release);
-        }
+        // Every open reaches `open`, which picks the handle's cache mode (no `FUSE_NO_OPEN_SUPPORT`).
+        self.direct_writes = config.add_capabilities(InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP).is_ok();
 
         if caps.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT) {
             let _ = config.add_capabilities(InitFlags::FUSE_NO_OPENDIR_SUPPORT);
@@ -669,13 +630,8 @@ impl Filesystem for LayrFuseFs {
         Self::send_empty(self.vfs.rename(parent.0, old_name, newparent.0, new_name), reply);
     }
 
-    fn open(&self, _req: &Request, _ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        if self.negotiated_no_open.load(Ordering::Acquire) {
-            // Zero-message open: kernel sets `fc->no_open = 1` and skips future OPEN/RELEASE RPCs.
-            reply.error(Errno::ENOSYS);
-        } else {
-            reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE);
-        }
+    fn open(&self, _req: &Request, _ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        reply.opened(FileHandle(0), self.file_open_flags(flags.0));
     }
 
     fn read(
@@ -696,11 +652,12 @@ impl Filesystem for LayrFuseFs {
 
         // Fast path for upper files: positional read into reusable thread-local buffer
         // (zero `vec![0u8; 1MiB]` per call!).
-        if let Some(upper_abs) = self.vfs.upper_file_path_for_ino(ino.0) {
+        if let Some((upper_abs, file_size)) = self.vfs.upper_file_for_ino(ino.0) {
             if let Ok(file) = self.vfs.fd_cache().get_or_open_read(ino.0, &upper_abs) {
                 // Confirm no concurrent CoW epoch transition swapped `upper_abs` while opening.
-                if self.vfs.upper_file_path_for_ino(ino.0).as_deref() == Some(upper_abs.as_path()) {
-                    let want = size as usize;
+                if self.vfs.upper_file_for_ino(ino.0).is_some_and(|(p, _)| p == upper_abs) {
+                    // Bytes past the recorded size belong to no write (`LineVfs::read` clamps too).
+                    let want = (size as u64).min(file_size.saturating_sub(offset)) as usize;
                     READ_BUF.with(|cell| {
                         let mut buf = cell.borrow_mut();
                         if buf.len() < want {
@@ -766,12 +723,10 @@ impl Filesystem for LayrFuseFs {
             }
         }
 
-        // The kernel keeps all of a write in its pages, also when the upper file got only a part.
-        let partial = match self.vfs.write(ino.0, offset, data) {
-            Ok(written) => { reply.written(u32::try_from(written).unwrap_or(u32::MAX)); written < data.len() }
-            Err(e) => { reply.error(vfs_err_to_errno(e)); true }
-        };
-        if partial { self.stale.add(ino.0); }
+        match self.vfs.write(ino.0, offset, data) {
+            Ok(written) => reply.written(u32::try_from(written).unwrap_or(u32::MAX)),
+            Err(e) => reply.error(vfs_err_to_errno(e)),
+        }
     }
 
     fn flush(
@@ -1011,7 +966,7 @@ impl Filesystem for LayrFuseFs {
         name: &OsStr,
         mode: u32,
         _umask: u32,
-        _flags: i32,
+        flags: i32,
         reply: ReplyCreate,
     ) {
         let name = match os_str_to_str(name) {
@@ -1029,7 +984,7 @@ impl Filesystem for LayrFuseFs {
                     &fuse_attr,
                     Generation(attr.generation),
                     FileHandle(0),
-                    FopenFlags::FOPEN_KEEP_CACHE,
+                    self.file_open_flags(flags),
                 );
             }
             Err(e) => reply.error(vfs_err_to_errno(e)),
@@ -1146,8 +1101,7 @@ impl FuseHub {
         let mut mount_cfg = cfg.clone();
         mount_cfg.allow_other = try_allow_other;
         let fuser_cfg = build_fuser_config(&name, try_allow_other);
-        let mut stale = StalePages::new();
-        let fs_adapter = LayrFuseFs::new(vfs.clone(), mount_cfg, want_uring, stale.clone());
+        let fs_adapter = LayrFuseFs::new(vfs.clone(), mount_cfg, want_uring);
         let session = match Session::new(fs_adapter, &cfg.mount_point, &fuser_cfg) {
             Ok(session) => session,
             Err(err) if try_allow_other && is_permission_denied(&err) => {
@@ -1157,8 +1111,7 @@ impl FuseHub {
                 let mut fallback_cfg = cfg.clone();
                 fallback_cfg.allow_other = false;
                 let fallback_fuser_cfg = build_fuser_config(&name, false);
-                stale = StalePages::new();
-                let fallback_adapter = LayrFuseFs::new(vfs.clone(), fallback_cfg, want_uring, stale.clone());
+                let fallback_adapter = LayrFuseFs::new(vfs.clone(), fallback_cfg, want_uring);
                 Session::new(fallback_adapter, &cfg.mount_point, &fallback_fuser_cfg)
                     .with_context(|| {
                         format!(
@@ -1175,9 +1128,6 @@ impl FuseHub {
             }
         };
         let notifier = session.notifier();
-        stale.start(notifier.clone()).with_context(|| {
-            format!("failed to spawn FUSE invalidation worker for line '{name}' at {}", cfg.mount_point.display())
-        })?;
         let mut bg = session.spawn().with_context(|| {
             format!(
                 "failed to spawn FUSE session thread for line '{name}' at {}",
@@ -2125,11 +2075,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A write the server applies only in part (here under its `RLIMIT_FSIZE`) keeps the kernel's
-    /// pages, the upper file and the inode in agreement, also after page eviction. A write that
-    /// stops at the limit reports the prefix it wrote over cached bytes that stay (`rev5af1/short.rs`).
-    /// A write whose bytes land but whose journal record fails returns an error. In both cases the
-    /// kernel drops the pages it kept, once the request is done.
+    /// A write the server applies only in part (here under its `RLIMIT_FSIZE`) or not at all must
+    /// not leave its bytes in kernel pages (`rev5af3/instant4k.rs`, `instant_error.rs`). The writer
+    /// reads right after its `pwrite` returns, on the same descriptor and on a read-only one whose
+    /// pages were cached, with no delay. Both handle kinds still map shared and private.
     #[test]
     fn live_fuse_partial_write_keeps_kernel_pages_and_upper_file_coherent() {
         use std::os::fd::AsRawFd;
@@ -2146,17 +2095,22 @@ mod tests {
         hub.mount_line("x", vfs.clone(), FuseMountConfig::new(&mnt)).unwrap();
         let f = mnt.join("f");
         fs::write(&f, [b'd'; 4096]).unwrap();
-        let writer = OpenOptions::new().write(true).open(&f).unwrap();
+        let (rw, ro) = (OpenOptions::new().read(true).write(true).open(&f).unwrap(), fs::File::open(&f).unwrap());
         let ino = fs::metadata(&f).unwrap().ino();
         // (server file size limit, write offset, what the writer sees)
         for (limit, at, seen) in [(3002, 3000, 2), (2, 0, 100 + libc::EIO)] {
-            fs::read(&f).unwrap(); // the kernel caches the pages
-            // SAFETY: the child only sleeps, writes and exits; the limit is restored right after.
+            ro.read_exact_at(&mut [0; 4096], 0).unwrap(); // the kernel caches the pages
+            // SAFETY: the child only sleeps, writes, reads into the stack and exits; the limit is
+            // restored right after.
             let status = unsafe {
                 let pid = libc::fork();
                 if pid == 0 {
                     std::thread::sleep(std::time::Duration::from_millis(100));
-                    libc::_exit(writer.write_at(b"FFFF", at).map_or_else(|e| 100 + e.raw_os_error().unwrap_or(0), |n| n as i32));
+                    let wrote = rw.write_at(b"FFFF", at).map_or_else(|e| 100 + e.raw_os_error().unwrap_or(0), |n| n as i32);
+                    let (mut same, mut other) = ([0; 4], [0; 4]);
+                    let same_ok = rw.read_exact_at(&mut same, at).is_ok() && same == *b"FFdd";
+                    let other_ok = ro.read_exact_at(&mut other, at).is_ok() && other == *b"FFdd";
+                    libc::_exit(if !same_ok { 201 } else if !other_ok { 202 } else { wrote });
                 }
                 libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
                 let mut old: libc::rlimit = std::mem::zeroed();
@@ -2167,24 +2121,50 @@ mod tests {
                 libc::setrlimit(libc::RLIMIT_FSIZE, &old);
                 libc::WEXITSTATUS(status)
             };
-            assert_eq!(status, seen);
+            assert_eq!(status, seen, "201: the writer read unwritten bytes, 202: a cached reader did");
             assert_eq!(vfs.read(ino, at, 4).unwrap(), b"FFdd", "the prefix up to the limit landed");
             let served = vfs.read(ino, 0, 8192).unwrap();
             assert_eq!(served.len(), 4096);
-            let posix = || fs::read(&f).unwrap();
-            // The worker drops the pages just after the reply, so a read can still race it.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while posix() != served && std::time::Instant::now() < deadline { std::thread::sleep(std::time::Duration::from_millis(1)); }
-            assert_eq!(posix(), served, "cached pages match the upper file");
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            assert_eq!(posix(), served, "and keep matching it");
+            assert_eq!(fs::read(&f).unwrap(), served, "kernel pages match the upper file");
             assert_eq!(fs::metadata(&f).unwrap().len(), vfs.getattr(ino).unwrap().size);
             // SAFETY: the descriptor is open.
-            assert_eq!(unsafe { libc::posix_fadvise(writer.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) }, 0);
-            assert_eq!(posix(), served, "evicted pages read back the same bytes");
-            assert_eq!(vfs.read(ino, 0, 8192).unwrap(), served, "the served bytes stay");
+            assert_eq!(unsafe { libc::posix_fadvise(ro.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) }, 0);
+            assert_eq!(fs::read(&f).unwrap(), served, "evicted pages read back the same bytes");
         }
-        drop(writer);
+        // SAFETY: each mapping covers the open file's 4096 bytes and is unmapped before it closes.
+        let map = |file: &fs::File, prot, flags| unsafe {
+            let p = libc::mmap(std::ptr::null_mut(), 4096, prot, flags, file.as_raw_fd(), 0);
+            assert_ne!(p, libc::MAP_FAILED, "{}", io::Error::last_os_error());
+            std::slice::from_raw_parts_mut(p.cast::<u8>(), 4096)
+        };
+        let unmap = |m: &mut [u8]| unsafe { assert_eq!(libc::munmap(m.as_mut_ptr().cast(), m.len()), 0) };
+        let served = vfs.read(ino, 0, 4096).unwrap();
+        for (file, flags) in [(&ro, libc::MAP_SHARED), (&ro, libc::MAP_PRIVATE), (&rw, libc::MAP_SHARED), (&rw, libc::MAP_PRIVATE)] {
+            let m = map(file, libc::PROT_READ, flags);
+            assert_eq!(&m[..], &served[..]);
+            unmap(m);
+        }
+        let private = map(&rw, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE);
+        private[1] = b'P';
+        unmap(private);
+        let shared = map(&rw, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED);
+        shared[0] = b'M';
+        // SAFETY: `shared` is a live mapping of 4096 bytes.
+        assert_eq!(unsafe { libc::msync(shared.as_mut_ptr().cast(), 4096, libc::MS_SYNC) }, 0);
+        unmap(shared);
+        assert_eq!(vfs.read(ino, 0, 2).unwrap(), [b'M', served[1]], "a shared map writes back, a private one does not");
+        assert_eq!(fs::read(&f).unwrap()[..2], [b'M', served[1]]);
+        // Bytes past the recorded size that no record covers never reach the kernel, not even the
+        // tail of a mapping's last page.
+        rw.set_len(4094).unwrap();
+        let (backing, _) = vfs.upper_file_for_ino(ino).unwrap();
+        OpenOptions::new().append(true).open(&backing).unwrap().write_all(b"ZZ").unwrap();
+        // SAFETY: the descriptor is open.
+        assert_eq!(unsafe { libc::posix_fadvise(ro.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) }, 0);
+        let m = map(&ro, libc::PROT_READ, libc::MAP_SHARED);
+        assert_eq!(m[4094..], [0, 0]);
+        unmap(m);
+        drop((rw, ro));
         hub.unmount_line("x").unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
