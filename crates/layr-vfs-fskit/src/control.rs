@@ -813,18 +813,6 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
                 Err(e) => HttpResponse::from_vfs_error(e),
             }
         }
-        ("GET", "/_host/overlaps") => {
-            let line = parse_query(&req.query).remove("line").unwrap_or_default();
-            if line.is_empty() {
-                return HttpResponse::error(400, "missing 'line' query parameter");
-            }
-            let mut overlaps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for (sibling, paths) in state.project.overlaps_for(&line) {
-                for p in paths { overlaps.entry(p).or_default().push(sibling.clone()); }
-            }
-            for siblings in overlaps.values_mut() { siblings.sort(); siblings.dedup(); }
-            HttpResponse::json(200, &serde_json::json!({ "overlaps": overlaps }))
-        }
         ("GET", "/_host/who-else") => {
             let rel_path = parse_query(&req.query).remove("path").unwrap_or_default();
             let covered_lines = state.project.list_lines();

@@ -325,21 +325,38 @@ impl<'a> LineQuery<'a> {
 
     fn source(&mut self, line: &LineRecord, layer: &str, path: &str, live: Option<bool>,
               probe: &mut WorkspaceProbe, uncovered: &mut Vec<String>) -> Option<WhoElseSource> {
-        if live == Some(true) { return Some(WhoElseSource::Live); }
-        let native = live.is_none() && line.mount_kind == "native" && Path::new(&line.path).is_dir();
-        let result = self.probe(line, layer, path, native.then_some(probe));
-        if (result.is_err() || !native && live.is_none()) && uncovered.last() != Some(&line.name) {
+        // The live set holds touched paths, including same-byte writes and same-mode chmods, so a
+        // live hit is only a candidate: compare the mounted view with the line's head. A legacy
+        // FSKit volume next to a native checkout is a view this cannot read.
+        // Touch the sibling's directory only when its view will be read: a stuck mount must not
+        // hang a query that does not need it.
+        let root = || Path::new(&line.path).is_dir();
+        let (view, covered) = match (line.mount_kind.as_str(), live) {
+            ("native", _) if root() => (Some(WhoElseSource::WorkingTree), live != Some(true)),
+            ("fuse", Some(true)) if root() && !self.repo.vfs_offline(line) => (Some(WhoElseSource::Live), true),
+            ("fuse", Some(false)) => (None, true),
+            _ => (None, false),
+        };
+        let mut incomplete = !covered;
+        let result = self.probe(line, layer, path, view.map(|source| (source, probe)), &mut incomplete);
+        if (result.is_err() || incomplete) && uncovered.last() != Some(&line.name) {
             uncovered.push(line.name.clone());
         }
         result.unwrap_or_default()
     }
 
-    fn probe(&mut self, line: &LineRecord, layer: &str, path: &str, probe: Option<&mut WorkspaceProbe>) -> Result<Option<WhoElseSource>> {
+    fn probe(&mut self, line: &LineRecord, layer: &str, path: &str, view: Option<(WhoElseSource, &mut WorkspaceProbe)>,
+             incomplete: &mut bool) -> Result<Option<WhoElseSource>> {
         if line.mount_kind == "lazy" { return Ok(None); }
         let head = line.layer_heads.get(layer);
         let current = head.map(|h| self.entry(h, path)).transpose()?.flatten();
-        if let Some(probe) = probe && probe.dirty(self.repo, &self.conn, line, layer, path, current.as_ref())? {
-            return Ok(Some(WhoElseSource::WorkingTree));
+        if let Some((source, probe)) = view {
+            match probe.dirty(self.repo, &self.conn, line, layer, path, current.as_ref()) {
+                Ok(true) => return Ok(Some(source)),
+                Ok(false) => {}
+                // An unreadable working file leaves coverage incomplete; saved work still counts.
+                Err(_) => *incomplete = true,
+            }
         }
         if layer == "main" && let Some(head) = head {
             let base = self.base(head)?;
@@ -1039,9 +1056,6 @@ impl Repo {
                     let path = file.path.as_str();
                     let live_hit = dirty.as_ref().map(|paths| paths.contains(path));
                     if let Some(source) = query.source(line, layer, path, live_hit, &mut probe, &mut st.uncovered_lines) {
-                        // Live FUSE lines have in-memory dirty upper-layer edits (whose chmod/whiteout
-                        // activity cannot be bounded by mtime alone); keep active live dirty hits visible.
-                        if source == WhoElseSource::Live { probe.uncertain_dirty = true; }
                         hits.push((path, source));
                     }
                 }

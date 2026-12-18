@@ -160,10 +160,7 @@ mod tests {
 
         reg.mark_dirty("alpha", "src/lib.rs");
         reg.mark_dirty("beta", "src/lib.rs");
-        assert_eq!(
-            hub.overlaps_for("alpha"),
-            vec![("beta".to_string(), vec!["src/lib.rs".to_string()])]
-        );
+        assert_eq!(hub.overlap_registry().lines_for_path("src/lib.rs", Some("alpha")), vec!["beta"]);
     }
 
     #[cfg(not(target_os = "linux"))]

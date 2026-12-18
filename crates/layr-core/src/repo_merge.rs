@@ -328,7 +328,7 @@ impl WorkspaceProbe {
                 return Ok(dirty);
             }
         }
-        let dirty = !Repo::disk_matches_tree_leaf(&path, leaf);
+        let dirty = !Repo::entry_matches_leaf(&path, &meta, leaf)?;
         if dirty { self.note_meta(root, &meta); }
         Ok(dirty)
     }
@@ -613,15 +613,20 @@ impl Repo {
                 _ => false,
             };
         }
-        let Ok(meta) = fs::symlink_metadata(dst) else { return false };
+        fs::symlink_metadata(dst).map_err(anyhow::Error::from)
+            .and_then(|meta| Self::entry_matches_leaf(dst, &meta, expected)).unwrap_or(false)
+    }
+
+    /// Compare the entry `meta` describes with `expected`. A read error is an error, not a change.
+    fn entry_matches_leaf(dst: &Path, meta: &fs::Metadata, expected: &GitTreeLeaf) -> Result<bool> {
         if expected.is_symlink() {
-            return meta.file_type().is_symlink()
-                && fs::read_link(dst).ok().is_some_and(|t| git_hash(GitObjKind::Blob, t.as_os_str().as_encoded_bytes()) == expected.oid);
+            return Ok(meta.file_type().is_symlink()
+                && git_hash(GitObjKind::Blob, fs::read_link(dst)?.as_os_str().as_encoded_bytes()) == expected.oid);
         }
-        if !meta.is_file() || meta.file_type().is_symlink() { return false; }
+        if expected.is_gitlink() || !meta.is_file() { return Ok(false); }
         #[cfg(unix)]
-        if ((meta.permissions().mode() & 0o111) != 0) != ((expected.mode & 0o111) != 0) { return false; }
-        fs::read(dst).is_ok_and(|bytes| git_hash(GitObjKind::Blob, &bytes) == expected.oid)
+        if ((meta.permissions().mode() & 0o111) != 0) != ((expected.mode & 0o111) != 0) { return Ok(false); }
+        Ok(layr_objects::hash_git_blob_file(dst, meta.len())?.0 == expected.oid)
     }
 
     /// True if `dst` on a case-insensitive filesystem aliases a path scheduled for deletion

@@ -152,15 +152,10 @@ pub struct FsMonitorResponse {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct OverlapsResponse {
-    pub overlaps: BTreeMap<String, Vec<String>>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WhoElseHostResponse {
     /// Mounted lines of this project covered by the live VFS host.
     pub covered_lines: Vec<String>,
-    /// Subset of `covered_lines` currently holding dirty edits on the queried path.
+    /// Subset of `covered_lines` that touched the queried path: candidates, not confirmed changes.
     pub dirty_lines: Vec<String>,
 }
 
@@ -461,17 +456,6 @@ async fn handle_control_req(
                 Ok(_) => ok_json(),
                 Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
             }
-        }
-        (Method::GET, "/_host/overlaps") => {
-            let params = parse_query(&query);
-            let (project, line) = (params.get("project").cloned().unwrap_or_default(), params.get("line").cloned().unwrap_or_default());
-            let mut overlaps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            let prefix = format!("{project}/");
-            for (sibling, paths) in state.hub.overlaps_for(&hub_key(&project, &line)) {
-                let short_sib = sibling.strip_prefix(&prefix).unwrap_or(&sibling).to_string();
-                for p in paths { overlaps.entry(p).or_default().push(short_sib.clone()); }
-            }
-            json_resp(StatusCode::OK, &OverlapsResponse { overlaps })
         }
         (Method::GET, "/_host/who-else") => {
             let params = parse_query(&query);

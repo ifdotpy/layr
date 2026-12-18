@@ -5,7 +5,7 @@
 //! Git fsmonitor queries in `O(dirty)` without scanning 400k-file trees or running OS
 //! directory watchers.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -178,7 +178,8 @@ impl OverlapRegistry {
         out
     }
 
-    /// Return sorted line names currently holding dirty edits on `rel_path` (excluding `exclude_line`).
+    /// Return sorted line names that touched `rel_path` (excluding `exclude_line`): candidates, not
+    /// confirmed changes.
     pub fn lines_for_path(&self, rel_path: &str, exclude_line: Option<&str>) -> Vec<String> {
         let g = self.inner.read().unwrap();
         let mut out: Vec<String> = g
@@ -200,6 +201,7 @@ impl OverlapRegistry {
     /// strictly in `O(dirty_files_in_this_line)`.
     ///
     /// Returns deterministically sorted `Vec<(other_line_name, sorted_overlapping_paths)>`.
+    #[cfg(test)]
     pub fn overlaps_for(&self, line_name: &str) -> Vec<(String, Vec<String>)> {
         let g = self.inner.read().unwrap();
         let my_paths = match g.line_to_paths.get(line_name) {
@@ -207,7 +209,7 @@ impl OverlapRegistry {
             _ => return Vec::new(),
         };
 
-        let mut by_other: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut by_other = std::collections::BTreeMap::<String, Vec<String>>::new();
         for path in my_paths {
             if let Some(lines) = g.path_to_lines.get(path) {
                 for other in lines {
@@ -228,20 +230,6 @@ impl OverlapRegistry {
                 (other, paths)
             })
             .collect()
-    }
-
-    /// Return all paths currently touched by 2 or more lines (`path -> sorted line names`).
-    pub fn all_overlaps(&self) -> BTreeMap<String, Vec<String>> {
-        let g = self.inner.read().unwrap();
-        let mut out = BTreeMap::new();
-        for (path, lines) in &g.path_to_lines {
-            if lines.len() >= 2 {
-                let mut sorted: Vec<String> = lines.iter().cloned().collect();
-                sorted.sort();
-                out.insert(path.clone(), sorted);
-            }
-        }
-        out
     }
 }
 

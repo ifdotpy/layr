@@ -109,6 +109,11 @@ fn legacy_native_line_cannot_drop_volume_edits_live_or_offline() -> Result<()> {
     write_macos_fskit_manifest(&repo.home, &req, || Ok(()))?;
     let clean = fskit_monitor(&repo, "old")?.unwrap();
     assert_eq!(volume.create("old", "unsaved"), 0);
+    // The native checkout cannot show the volume's edit, so the radar reports the line uncovered.
+    let live = host_try_who_else(&repo.home, "p", "unsaved");
+    assert_eq!(live.as_ref().and_then(|m| m.get("old")), Some(&true));
+    let who = repo.who_else("main", "unsaved", live.as_ref())?;
+    assert_eq!((who.matches.len(), who.uncovered_lines), (0, vec!["old".to_owned()]));
     assert_eq!(host_unmount_checked(&repo.home, "p", "old", Some(&clean.token))?, Detach::Stale);
     assert!(cmd_vcs::close_line_checked(&ctx, &repo, "old", false).is_err());
     assert!(cmd_vcs::fork_line(&repo, "copy".into(), "old".into(), &[]).is_err());

@@ -1281,11 +1281,6 @@ impl FuseHub {
             .map(|m| m.vfs.clone())
     }
 
-    /// Query `O(dirty)` overlapping modified files between `name` and all other active lines.
-    pub fn overlaps_for(&self, name: &str) -> Vec<(String, Vec<String>)> {
-        self.overlap_registry.overlaps_for(name)
-    }
-
     fn require_line(&self, name: &str) -> Result<Arc<LineVfs>> {
         self.get_line(name).ok_or_else(|| anyhow!("line '{name}' is not mounted"))
     }
@@ -2042,10 +2037,7 @@ mod tests {
 
         // Editing README.md in line-b triggers shared O(dirty) OverlapRegistry radar!
         fs::write(mnt_b.join("README.md"), b"modified in line-b\n").unwrap();
-        assert_eq!(
-            hub.overlaps_for("line-a"),
-            vec![("line-b".to_string(), vec!["README.md".to_string()])]
-        );
+        assert_eq!(hub.overlap_registry().lines_for_path("README.md", None), vec!["line-a", "line-b"]);
 
         // fsmonitor_since tracks dirty changes in O(dirty).
         let (_tok1, changed) = hub.fsmonitor_since("line-a", tok0).unwrap();

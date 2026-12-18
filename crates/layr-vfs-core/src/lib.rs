@@ -697,8 +697,8 @@ mod tests {
         );
 
         // O(dirty) Overlap Radar detects exact overlap on `src/lib.rs`!
-        assert_eq!(proj.overlaps_for("a"), vec![("b".to_string(), vec!["src/lib.rs".to_string()])]);
-        assert_eq!(proj.overlaps_for("b"), vec![("a".to_string(), vec!["src/lib.rs".to_string()])]);
+        assert_eq!(proj.overlap_registry().overlaps_for("a"), vec![("b".to_string(), vec!["src/lib.rs".to_string()])]);
+        assert_eq!(proj.overlap_registry().overlaps_for("b"), vec![("a".to_string(), vec!["src/lib.rs".to_string()])]);
 
         // Built-in `git fsmonitor` v2 query returns exact dirty file since `tok0` in O(dirty)!
         let (tok1, changed) = proj.fsmonitor_since("a", tok0).unwrap();

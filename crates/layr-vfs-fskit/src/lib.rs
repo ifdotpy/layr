@@ -1916,7 +1916,7 @@ mod tests {
             );
             assert_eq!(&buf[..nread], b"saved-v1\n");
 
-            // 3. POST /_host/fork-line -> edit app.txt in fork -> verify GET /_host/overlaps!
+            // 3. POST /_host/fork-line -> edit app.txt in fork -> verify GET /_host/who-else.
             let (st, forked) = unix_http_request(
                 &sock_path,
                 "POST",
@@ -1956,10 +1956,10 @@ mod tests {
                 0
             );
 
-            let (st, overlaps) =
-                unix_http_request(&sock_path, "GET", "/_host/overlaps?line=main", None);
-            assert_eq!(st, 200, "overlaps failed: {overlaps}");
-            assert_eq!(overlaps["overlaps"]["app.txt"], serde_json::json!(["feat"]));
+            let (st, who) =
+                unix_http_request(&sock_path, "GET", "/_host/who-else?path=app.txt", None);
+            assert_eq!(st, 200, "who-else failed: {who}");
+            assert_eq!(who["dirty_lines"], serde_json::json!(["feat", "main"]));
 
             // 4. GET /_host/fsmonitor (initial + incremental after creating a new file).
             let (st, fsm1) = unix_http_request(

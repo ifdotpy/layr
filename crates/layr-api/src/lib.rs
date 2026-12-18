@@ -168,7 +168,7 @@ pub struct BlameAtRev {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WhoElseSource {
-    /// Confirmed via live LayrFS `OverlapRegistry`.
+    /// Unsaved in a live LayrFS line: touched in its live set and different from its head.
     Live,
     /// Confirmed by inspecting the single target path in the sibling line's working directory.
     WorkingTree,

@@ -266,7 +266,7 @@ pub fn cmd_status(ctx: &CliCtx, paths: Vec<String>, all_overlaps: bool) -> Resul
             println!("  ({} inactive >7d: {}{suffix} — pass --all-overlaps)", st.stale_overlap_lines.len(), preview.join(", "));
         }
     }
-    if !st.uncovered_lines.is_empty() { println!("No live coverage: {}", st.uncovered_lines.join(", ")); }
+    if !st.uncovered_lines.is_empty() { println!("Incomplete working-file coverage: {}", st.uncovered_lines.join(", ")); }
     if !st.next.is_empty() { println!("Next:    {}", st.next.join("  |  ")); }
     Ok(())
 }
@@ -667,7 +667,7 @@ fn print_who_else_human(rep: &layr_api::WhoElseReport) {
             println!("  ~ {}  [{src}]", m.line);
         }
     }
-    if !rep.uncovered_lines.is_empty() { println!("  (unmounted/offline siblings without live coverage: {})", rep.uncovered_lines.join(", ")); }
+    if !rep.uncovered_lines.is_empty() { println!("  (incomplete working-file coverage: {})", rep.uncovered_lines.join(", ")); }
     for n in &rep.notes {
         let excerpt: String = n.body.lines().next().unwrap_or("").chars().take(240).collect();
         println!("  [{}] {}", n.tag, excerpt);

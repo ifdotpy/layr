@@ -228,11 +228,6 @@ impl ProjectVfs {
         self.mounts.read().unwrap().runs.keys().cloned().collect()
     }
 
-    /// `O(dirty)` overlap radar across all active lines in this project!
-    pub fn overlaps_for(&self, line_name: &str) -> Vec<(String, Vec<String>)> {
-        self.overlap_registry.overlaps_for(line_name)
-    }
-
     /// `O(dirty)` native `git fsmonitor` query for a specific line.
     pub fn fsmonitor_since(&self, line_name: &str, token: u64) -> VfsResult<(u64, Vec<String>)> {
         let vfs = self.line(line_name).ok_or(VfsError::NotFound)?;

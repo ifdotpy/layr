@@ -4,57 +4,7 @@ use anyhow::Result;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
-
-struct Host(Option<Child>);
-
-impl Host {
-    fn start(mut cmd: Command, home: &Path) -> Result<Self> {
-        let mut child = cmd
-            .args(["host", "start", "--listen", "127.0.0.1:0"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let state = home.join("host.json");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !state.is_file() {
-            if let Some(status) = child.try_wait()? {
-                anyhow::bail!("layr host exited early: {status}");
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                anyhow::bail!("timed out waiting for host.json");
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        Ok(Self(Some(child)))
-    }
-
-    fn kill_hard(&mut self) {
-        if let Some(mut c) = self.0.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-}
-
-impl Drop for Host {
-    fn drop(&mut self) {
-        if let Some(mut c) = self.0.take() {
-            #[cfg(unix)]
-            unsafe { libc::kill(c.id() as libc::pid_t, libc::SIGTERM); }
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                if c.try_wait().ok().flatten().is_some() { return; }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-}
+use std::process::Command;
 
 fn layr_cmd(home: &Path, cwd: &Path) -> Command {
     let mut cmd = Command::new(crate::support::layr_bin());
@@ -141,7 +91,7 @@ fn dead_host_force_close_detaches_enotconn_mount_and_core_guard_blocks_raw_delet
     fs::write(main.join("a.txt"), "base\n")?;
     run_ok(&home, &main, &["snap", "-m", "base"]);
 
-    let mut host = Host::start(layr_cmd(&home, &main), &home)?;
+    let mut host = crate::support::Host::start(layr_cmd(&home, &main), &home)?;
     run_ok(&home, &main, &["fork", "dead-line"]);
     let dead_dir = repo.project_dir.join("lines/dead-line");
     if repo.get_line("dead-line")?.unwrap().mount_kind != "fuse" {
@@ -149,7 +99,7 @@ fn dead_host_force_close_detaches_enotconn_mount_and_core_guard_blocks_raw_delet
     }
 
     // Hard-kill host so the kernel FUSE mount stays behind returning ENOTCONN.
-    host.kill_hard();
+    host.kill_and_disarm();
 
     // 1. Raw core `line_delete(force=true)` must refuse to delete DB row while ENOTCONN mount exists.
     assert!(repo.line_delete("dead-line", true).is_err());

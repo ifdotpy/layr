@@ -84,10 +84,6 @@ impl FuseHub {
         None
     }
 
-    pub fn overlaps_for(&self, name: &str) -> Vec<(String, Vec<String>)> {
-        self.overlap_registry.overlaps_for(name)
-    }
-
     pub fn fsmonitor_since(&self, _name: &str, _token: u64) -> Result<(u64, Vec<String>)> {
         Err(anyhow!(UNSUPPORTED_MSG))
     }

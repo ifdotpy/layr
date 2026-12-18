@@ -87,7 +87,7 @@ fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
     let status = || layr_ok(&home, Some(&main_dir), &["status"]);
     fs::write(main_dir.join("src.txt"), "native edit").unwrap();
     let clean = status();
-    assert!(!clean.contains("No live coverage") && !clean.contains("also dirty in"), "{clean}");
+    assert!(!clean.contains("Incomplete working-file coverage") && !clean.contains("also dirty in"), "{clean}");
 
     // 4. Live 1-ms VFS checkpoint save -> unlink -> rollback!
     fs::write(dir_a.join("src.txt"), "edited-in-live-fuse3\n").unwrap();

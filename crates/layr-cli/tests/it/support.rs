@@ -138,12 +138,24 @@ pub struct Host(Option<std::process::Child>);
 
 impl Host {
     pub fn start(mut cmd: Command, home: &Path) -> anyhow::Result<Self> {
-        let host = Host(Some(cmd.args(["host", "start", "--listen", "127.0.0.1:0"]).spawn()?));
-        for _ in 0..100 {
-            if home.join("host.json").exists() { return Ok(host); }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut child = cmd
+            .args(["host", "start", "--listen", "127.0.0.1:0"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !home.join("host.json").is_file() {
+            if let Some(status) = child.try_wait()? {
+                anyhow::bail!("layr host exited early: {status}");
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("timed out waiting for host.json");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        anyhow::bail!("test host did not start")
+        Ok(Self(Some(child)))
     }
 
     /// A host for `sb` when `backend` needs one.
@@ -168,6 +180,12 @@ impl Drop for Host {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
             let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if child.try_wait().ok().flatten().is_some() { return; }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let _ = child.kill();
             let _ = child.wait();
         }
     }
