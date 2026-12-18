@@ -842,3 +842,43 @@ done"#, base = base.display());
         .map(|e| fs::read_to_string(e.path()).unwrap()).collect();
     assert!(!rows.contains("\tfile\n"), "{rows}");
 }
+
+/// Every top-level output time under `dir`, with nanoseconds, by name.
+fn output_times(dir: &Path) -> std::collections::BTreeMap<String, std::time::SystemTime> {
+    fs::read_dir(dir).unwrap().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.metadata().unwrap().modified().unwrap()))
+        .filter(|(name, _)| name != layr_cache::CACHE_META_FILE).collect()
+}
+
+/// A restore keeps every output time to the nanosecond: from the store, and in a live copy where
+/// a restat edge rewrote `gen` within the second `result` was built in, so Ninja still sees
+/// `result` older than `gen` and rebuilds it.
+fn a_sub_second_restat_order_survives_a_restore(backend: Backend) {
+    let Some(p) = Project::ninja("restat", backend) else { return };
+    let graph = r"rule gen\n  command = cmp -s $in $out || cp $in $out\n  restat = 1\nrule consume\n  command = cp $in $out\nbuild gen: gen ../input\nbuild result: consume gen\n";
+    fs::write(p.main.join("layr.toml"), format!("[caches.graph]\npath = \"out\"\nadapter = \"gn\"\n[checks.all]\ncommand = '''mkdir -p out && printf '{graph}' >out/build.ninja && ninja -C out'''\n")).unwrap();
+    p.ok(&["snap", "-m", "A"]);
+    p.ok(&["run", "--check", "all", "--save-caches"]);
+    let tree: String = p.repo.db.read(|c| Ok(c.query_row(
+        "SELECT tree_id FROM cache_entries WHERE cache_name = 'graph' AND commit_oid = ?1", [p.head()], |r| r.get(0))?)).unwrap();
+    let tree = layr_objects::Tree::decode(&p.repo.pool.get_blob(&layr_objects::ObjectId::from_hex(&tree).unwrap()).unwrap()).unwrap();
+    let saved: std::collections::BTreeMap<_, _> = tree.entries.values().filter(|e| e.name != layr_cache::CACHE_META_FILE)
+        .map(|e| (e.name.clone(), e.modified().unwrap())).collect();
+    assert!(tree.entries.values().any(|e| e.mtime_nsec != 0), "{saved:?}");
+    let (outcome, _) = p.fork("stored", &[]);
+    assert!(outcome == "exact" || outcome.starts_with("warm"), "{outcome}");
+    assert_eq!(output_times(&p.line("stored").join("out")), saved, "a restore keeps every output time");
+
+    p.ok(&["cache", "warm", "graph"]);
+    fs::write(p.main.join("input"), "B").unwrap();
+    p.ok(&["snap", "-m", "B"]);
+    let ninja = |dir: &Path, args: &[&str]| assert!(Command::new("ninja").arg("-C").arg(dir.join("out")).args(args).status().unwrap().success());
+    ninja(&p.main, &["gen"]);
+    let live = output_times(&p.main.join("out"));
+    assert!(live["result"] < live["gen"], "{live:?}");
+    let (outcome, result) = p.fork("next", &["--from-line", "main"]);
+    assert_eq!(result.as_deref(), Some("A"), "{outcome}");
+    assert_eq!(output_times(&p.line("next").join("out")), live, "a live copy keeps every output time");
+    ninja(&p.line("next"), &[]);
+    assert_eq!(fs::read_to_string(p.line("next").join("out/result")).unwrap(), "B");
+}
+layr_testkit::backends!(restat_order, [plain, btrfs, fuse], a_sub_second_restat_order_survives_a_restore);

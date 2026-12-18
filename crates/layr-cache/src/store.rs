@@ -897,12 +897,13 @@ impl CacheManager {
         let tmp = tmp_sibling(&backing, "wslot")?;
         let res = (|| -> Result<MaterializeReport> {
             copy_slot_dir_contained(&slot_dir, &tmp, &[])?;
+            let times = dir_times(&tmp)?;
             // The caller absorbs the batch's changed paths, the dirt included, into `slots`.
             let (reloc, eff) = relocate_and_verify(&tmp, Some(meta.clone()), run_root, &decl.path, &decl.adapter, meta.baseline_mtime, |eff| {
                 batch.dirty.extend(dirty);
                 batch.prepare(repo, run_root, commit_oid, commit_oid, eff)
             })?;
-            batch.restored_graph(commit_oid, eff, settle_restored_outputs(&tmp)?);
+            batch.restored_graph(commit_oid, eff, settle_restored_outputs(&tmp, times)?);
             if backing.exists() { remove_path_any(&backing)?; }
             fs::rename(&tmp, &backing)?;
             let link = run_root.join(&decl.path);
@@ -1457,7 +1458,8 @@ impl WorkSlots {
 /// leaving out the root files named in `skip`. Returns the oldest copied time in seconds.
 fn copy_slot_dir_contained(src: &Path, dst: &Path, skip: &[&str]) -> Result<Option<i64>> {
     use rayon::prelude::*;
-    fn walk(cur: &Path, dst: &Path, skip: &[&str], files: &mut Vec<(PathBuf, PathBuf)>, oldest: &mut Option<i64>) -> Result<()> {
+    type Copies = (Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, SystemTime)>);
+    fn walk(cur: &Path, dst: &Path, skip: &[&str], copies: &mut Copies, oldest: &mut Option<i64>) -> Result<()> {
         fs::create_dir_all(dst)?;
         for entry in fs::read_dir(cur)? {
             let entry = entry?;
@@ -1469,9 +1471,10 @@ fn copy_slot_dir_contained(src: &Path, dst: &Path, skip: &[&str]) -> Result<Opti
                 *oldest = Some(oldest.map_or(secs, |cur| cur.min(secs)));
             }
             if meta.is_dir() {
-                walk(&sp, &dp, &[], files, oldest)?;
+                walk(&sp, &dp, &[], copies, oldest)?;
+                copies.1.push((dp, meta.modified()?));
             } else if meta.is_file() {
-                files.push((sp, dp));
+                copies.0.push((sp, dp));
             } else if meta.is_symlink() {
                 let target = fs::read_link(&sp)?;
                 if target.is_absolute() || target.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
@@ -1484,9 +1487,11 @@ fn copy_slot_dir_contained(src: &Path, dst: &Path, skip: &[&str]) -> Result<Opti
         Ok(())
     }
     if dst.symlink_metadata().is_ok() { bail!("destination already exists: {}", dst.display()); }
-    let (mut files, mut oldest) = (Vec::new(), None);
-    walk(src, dst, skip, &mut files, &mut oldest)?;
-    files.par_iter().try_for_each(|(sp, dp)| layr_objects::reflink_file(sp, dp))?;
+    let (mut copies, mut oldest) = (Copies::default(), None);
+    walk(src, dst, skip, &mut copies, &mut oldest)?;
+    copies.0.par_iter().try_for_each(|(sp, dp)| layr_objects::reflink_file(sp, dp))?;
+    // Children first, after their contents exist.
+    for (dir, time) in copies.1 { layr_objects::fsutil::set_mtime(&fs::File::open(&dir)?, time)?; }
     Ok(oldest)
 }
 
@@ -1545,8 +1550,9 @@ fn stage_warm_entry(
         let origin = check_row(&staging, &entry.commit_oid, &PlatformKey::exact(&entry.os, &entry.arch, &entry.toolchain), decl)?;
         // Settle before the graph replaces the old one: an unreadable output fails the restore.
         let relocate = |dir: &Path| {
+            let times = dir_times(dir)?;
             let (rep, eff) = relocate_and_verify(dir, origin, workspace_root, &decl.path, &decl.adapter, entry.baseline_mtime, check_sources)?;
-            let newest = if adapter_is_mtime_based(&decl.adapter) { settle_restored_outputs(dir)? } else { None };
+            let newest = if adapter_is_mtime_based(&decl.adapter) { settle_restored_outputs(dir, times)? } else { None };
             Ok((rep, eff, newest))
         };
         if adapter_for_name(&decl.adapter).in_workspace() {
@@ -1890,15 +1896,27 @@ fn infer_origin_root(repo: &Repo, src_dir: &Path, real_src: &Path) -> Result<Opt
     Ok(abs_src.parent().map(|p| p.to_string_lossy().to_string()))
 }
 
+/// Directory times under `dir`, children first, as the restore copied them from the tree.
+fn dir_times(dir: &Path) -> std::io::Result<Vec<(PathBuf, SystemTime)>> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            out.extend(dir_times(&e.path())?);
+            out.push((e.path(), e.metadata()?.modified()?));
+        }
+    }
+    Ok(out)
+}
+
 /// Newest output time under `dir`, rounded up to whole seconds. `None` means no outputs.
-/// A restore creates directories, so their times say nothing about the build. Each one gets
-/// the time of the newest output: a directory can itself be a Ninja output. A link counts
-/// with the time of its target, as build tools read it. An unreadable entry is an error:
-/// its age is unknown, so the restore fails before it installs the graph.
-fn settle_restored_outputs(dir: &Path) -> std::io::Result<Option<i64>> {
+/// Relocation writes into directories, so each one gets back the time `times` read after the
+/// copy, which a directory output (Ninja) relies on, but never a time after the newest output.
+/// A link counts with the time of its target, as build tools read it. An unreadable entry is
+/// an error: its age is unknown, so the restore fails before it installs the graph.
+fn settle_restored_outputs(dir: &Path, times: Vec<(PathBuf, SystemTime)>) -> std::io::Result<Option<i64>> {
     let root = dir.canonicalize()?;
     let mut newest: Option<i64> = None;
-    let mut dirs = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for e in fs::read_dir(&d)? {
@@ -1907,7 +1925,6 @@ fn settle_restored_outputs(dir: &Path) -> std::io::Result<Option<i64>> {
             if d == dir && path.file_name().is_some_and(|n| n == CACHE_META_FILE) { continue; }
             let lmeta = path.symlink_metadata()?;
             if lmeta.is_dir() {
-                dirs.push(path.clone());
                 stack.push(path);
                 continue;
             }
@@ -1927,9 +1944,14 @@ fn settle_restored_outputs(dir: &Path) -> std::io::Result<Option<i64>> {
         }
     }
     if let Some(secs) = newest {
-        let time = UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64);
-        for d in dirs {
-            fs::File::open(&d)?.set_modified(time)?;
+        let cap = UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64);
+        for (d, time) in times {
+            // Relocation removes the directories of units it invalidates.
+            match fs::File::open(&d) {
+                Ok(dir) => layr_objects::fsutil::set_mtime(&dir, time.min(cap))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(newest)

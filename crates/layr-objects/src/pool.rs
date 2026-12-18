@@ -73,6 +73,13 @@ pub struct TreeEntry {
 
 fn is_zero(n: &u32) -> bool { *n == 0 }
 
+impl TreeEntry {
+    /// The recorded `mtime`, or `None` when none was recorded.
+    pub fn modified(&self) -> Option<SystemTime> {
+        (self.mtime > 0).then(|| UNIX_EPOCH + Duration::new(self.mtime as u64, self.mtime_nsec))
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Tree {
     pub entries: BTreeMap<String, TreeEntry>,
@@ -497,7 +504,7 @@ impl ObjectPool {
         struct PendingDir {
             name: String,
             mode: u32,
-            mtime: i64,
+            mtime: (i64, u32),
             newest: Option<i64>,
             symlinks: Vec<TreeEntry>,
             files: Vec<usize>, // indices into flat `all_files`
@@ -562,7 +569,7 @@ impl ObjectPool {
             rel_prefix: &str,
             name: String,
             mode: u32,
-            mtime: i64,
+            mtime: (i64, u32),
             all_files: &mut Vec<PendingFile>,
             metadata_name: &str,
             trust: &dyn Fn(&FileStatKey) -> bool,
@@ -585,7 +592,7 @@ impl ObjectPool {
                 // Only the root sidecar is metadata. A nested file of that name is an output.
                 if rel_prefix.is_empty() && ename == metadata_name { continue; }
                 node.newest = node.newest.max(modified.map(|d| d.as_secs() as i64));
-                let emtime = modified.unwrap_or_default().as_secs() as i64;
+                let emtime = modified.map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos()));
                 #[cfg(unix)]
                 let emode = meta.permissions().mode() & 0o7777;
                 #[cfg(not(unix))]
@@ -604,7 +611,7 @@ impl ObjectPool {
                         kind: EntryKind::Symlink,
                         mode: 0o120000,
                         size: target.len() as u64,
-                        mtime: emtime, mtime_nsec: 0,
+                        mtime: emtime.0, mtime_nsec: emtime.1,
                         git_oid: None,
                         object_id: None,
                         symlink_target: Some(target),
@@ -642,7 +649,7 @@ impl ObjectPool {
         };
 
         let mut all_files = Vec::new();
-        let root_node = scan_dir(dir, "", String::new(), 0o040755, 0, &mut all_files, metadata_name, &trust)?;
+        let root_node = scan_dir(dir, "", String::new(), 0o040755, (0, 0), &mut all_files, metadata_name, &trust)?;
 
         // Hard links of one inode share one read in a quiescent ingest: each file names the file it
         // reuses. A link whose stat changed during the scan is read on its own.
@@ -706,17 +713,17 @@ impl ObjectPool {
                         kind,
                         mode: pf.mode,
                         size: len,
-                        mtime: pf.stat.mtime_secs, mtime_nsec: 0,
+                        mtime: pf.stat.mtime_secs, mtime_nsec: pf.stat.mtime_nanos,
                         git_oid: None,
                         object_id: Some(oid),
                         symlink_target: None,
                     },
                 );
             }
-            let sub_results: Vec<(String, u32, i64, ObjectId, u64)> = node
+            let sub_results: Vec<(String, u32, (i64, u32), ObjectId, u64)> = node
                 .subdirs
                 .par_iter()
-                .map(|sub| -> Result<(String, u32, i64, ObjectId, u64)> {
+                .map(|sub| -> Result<(String, u32, (i64, u32), ObjectId, u64)> {
                     let (sub_id, sub_bytes) = build_tree(pool, sub, all_files, file_results)?;
                     Ok((sub.name.clone(), sub.mode, sub.mtime, sub_id, sub_bytes))
                 })
@@ -731,7 +738,7 @@ impl ObjectPool {
                         kind: EntryKind::Dir,
                         mode: smode,
                         size: 0,
-                        mtime: smtime, mtime_nsec: 0,
+                        mtime: smtime.0, mtime_nsec: smtime.1,
                         git_oid: None,
                         object_id: Some(sub_id),
                         symlink_target: None,
@@ -752,30 +759,26 @@ impl ObjectPool {
     }
 
     /// Materialize a stored cache tree onto a native host directory in parallel (`rayon`),
-    /// restoring permissions AND recorded `mtime` on every file (required for Cargo/Ninja
-    /// incremental build soundness).
+    /// restoring permissions and the recorded nanosecond `mtime` of every file, then of every
+    /// directory, deepest first, so writing a child never moves its parent's time again
+    /// (required for Cargo/Ninja incremental build soundness).
     pub fn checkout_cache_tree(&self, tree_id: &ObjectId, dst: &Path) -> Result<()> {
-        struct CheckoutFile {
-            path: PathBuf,
-            oid: ObjectId,
-            mode: u32,
-            mtime: i64,
-        }
-
         fn collect_checkout_plan(
             pool: &ObjectPool,
             tree_id: &ObjectId,
             dst: &Path,
-            files: &mut Vec<CheckoutFile>,
+            files: &mut Vec<(PathBuf, TreeEntry)>,
+            dirs: &mut Vec<(PathBuf, SystemTime)>,
         ) -> Result<()> {
             fs::create_dir_all(dst)?;
             let tree = Tree::decode(&pool.get_blob(tree_id)?)?;
-            for entry in tree.entries.values() {
+            for entry in tree.entries.into_values() {
                 let p = dst.join(&entry.name);
                 match entry.kind {
                     EntryKind::Dir => {
                         if let Some(sub) = entry.object_id {
-                            collect_checkout_plan(pool, &sub, &p, files)?;
+                            collect_checkout_plan(pool, &sub, &p, files, dirs)?;
+                            if let Some(time) = entry.modified() { dirs.push((p, time)); }
                         }
                     }
                     EntryKind::Symlink => {
@@ -788,40 +791,36 @@ impl ObjectPool {
                         }
                     }
                     EntryKind::File | EntryKind::Executable | EntryKind::Conflict => {
-                        if let Some(oid) = entry.object_id {
-                            files.push(CheckoutFile {
-                                path: p,
-                                oid,
-                                mode: entry.mode,
-                                mtime: entry.mtime,
-                            });
-                        }
+                        if entry.object_id.is_some() { files.push((p, entry)); }
                     }
                 }
             }
             Ok(())
         }
 
-        let mut files = Vec::new();
-        collect_checkout_plan(self, tree_id, dst, &mut files)?;
+        let (mut files, mut dirs) = (Vec::new(), Vec::new());
+        collect_checkout_plan(self, tree_id, dst, &mut files, &mut dirs)?;
 
-        files.par_iter().try_for_each(|cf| -> Result<()> {
-            let bytes = self.get_blob(&cf.oid)?;
-            let mut f = fs::File::create(&cf.path)
-                .with_context(|| format!("create {}", cf.path.display()))?;
+        files.par_iter().try_for_each(|(path, entry)| -> Result<()> {
+            let bytes = self.get_blob(&entry.object_id.context("file without object")?)?;
+            let mut f = fs::File::create(path)
+                .with_context(|| format!("create {}", path.display()))?;
             f.write_all(&bytes)
-                .with_context(|| format!("write {}", cf.path.display()))?;
+                .with_context(|| format!("write {}", path.display()))?;
             #[cfg(unix)]
             {
-                let perm = if cf.mode != 0 { cf.mode & 0o777 } else { 0o644 };
+                let perm = if entry.mode != 0 { entry.mode & 0o777 } else { 0o644 };
                 let _ = f.set_permissions(fs::Permissions::from_mode(perm));
             }
-            if cf.mtime > 0 {
-                let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(cf.mtime as u64));
+            if let Some(time) = entry.modified() {
+                crate::fsutil::set_mtime(&f, time).with_context(|| format!("set mtime of {}", path.display()))?;
             }
             Ok(())
         })?;
-
+        // Children were pushed before their parent.
+        for (path, time) in dirs {
+            crate::fsutil::set_mtime(&fs::File::open(&path)?, time).with_context(|| format!("set mtime of {}", path.display()))?;
+        }
         Ok(())
     }
 

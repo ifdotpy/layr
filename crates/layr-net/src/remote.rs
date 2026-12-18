@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -2152,25 +2152,25 @@ impl StreamWarmReport {
 struct StreamFileDest {
     path: PathBuf,
     mode: u32,
-    mtime: i64,
+    mtime: Option<SystemTime>,
 }
 
-fn apply_stream_file_meta(f: &fs::File, dest: &StreamFileDest) {
+fn apply_stream_file_meta(f: &fs::File, dest: &StreamFileDest) -> Result<()> {
     #[cfg(unix)]
     {
         let perm = if dest.mode != 0 { dest.mode & 0o777 } else { 0o644 };
         let _ = f.set_permissions(fs::Permissions::from_mode(perm));
     }
-    if dest.mtime > 0 {
-        let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(dest.mtime as u64));
+    if let Some(time) = dest.mtime {
+        layr_objects::fsutil::set_mtime(f, time).with_context(|| format!("set mtime of {}", dest.path.display()))?;
     }
+    Ok(())
 }
 
 fn write_streamed_file(dest: &StreamFileDest, bytes: &[u8]) -> Result<()> {
     let mut f = fs::File::create(&dest.path).with_context(|| format!("create {}", dest.path.display()))?;
     f.write_all(bytes).with_context(|| format!("write {}", dest.path.display()))?;
-    apply_stream_file_meta(&f, dest);
-    Ok(())
+    apply_stream_file_meta(&f, dest)
 }
 
 fn decode_and_write_streamed_blob(
@@ -2447,7 +2447,7 @@ pub fn stream_fetch_and_warm_cache(
         async move {
             // 4a. BFS walk cache directory Tree blobs in parallel waves.
             let mut pending_dirs: Vec<(ObjectId, PathBuf)> = vec![(root_tree_id, tmp_dir.clone())];
-            let mut dirs_to_create: Vec<PathBuf> = Vec::new();
+            let mut dirs_to_create: Vec<(PathBuf, Option<SystemTime>)> = Vec::new();
             let mut symlinks: Vec<(PathBuf, String)> = Vec::new();
             let mut file_dests: HashMap<ObjectId, Vec<StreamFileDest>> = HashMap::new();
 
@@ -2486,7 +2486,7 @@ pub fn stream_fetch_and_warm_cache(
                         match te.kind {
                             EntryKind::Dir => {
                                 if let Some(sub) = te.object_id {
-                                    dirs_to_create.push(p.clone());
+                                    dirs_to_create.push((p.clone(), te.modified()));
                                     pending_dirs.push((sub, p));
                                 }
                             }
@@ -2500,7 +2500,7 @@ pub fn stream_fetch_and_warm_cache(
                                     file_dests.entry(oid).or_default().push(StreamFileDest {
                                         path: p,
                                         mode: te.mode,
-                                        mtime: te.mtime,
+                                        mtime: te.modified(),
                                     });
                                 }
                             }
@@ -2510,7 +2510,7 @@ pub fn stream_fetch_and_warm_cache(
             }
 
             // 4b. Create all directories and symlinks inside staging dir.
-            for d in &dirs_to_create {
+            for (d, _) in &dirs_to_create {
                 fs::create_dir_all(d)?;
             }
             for (link_path, link_target) in &symlinks {
@@ -2598,13 +2598,19 @@ pub fn stream_fetch_and_warm_cache(
                                 f.write_all(part)?;
                                 bw.fetch_add(part.len() as u64, Ordering::Relaxed);
                             }
-                            apply_stream_file_meta(&f, dest);
+                            apply_stream_file_meta(&f, dest)?;
                         }
                     }
                     Ok(())
                 })
                 .await
                 .map_err(|e| anyhow!("assemble chunked file panicked: {e}"))??;
+            }
+            // 4e. Directory times, deepest first, once nothing is written into them any more.
+            for (d, time) in dirs_to_create.iter().rev() {
+                if let Some(time) = time {
+                    layr_objects::fsutil::set_mtime(&fs::File::open(d)?, *time).with_context(|| format!("set mtime of {}", d.display()))?;
+                }
             }
             Ok(())
         }

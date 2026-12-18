@@ -18,8 +18,8 @@ use std::time::SystemTime;
 pub use super::clamp_baseline_mtime;
 
 use super::{
-    clamp_file_mtime_to_baseline, normalize_prefix,
-    set_clean_mtime, unknown_toolchain, workspace_version, CacheAdapter,
+    normalize_prefix,
+    unknown_toolchain, workspace_version, CacheAdapter,
     MtimeUnavailable, RelocateContext, RelocateReport, CACHE_META_FILE,
 };
 use crate::cache_common::{dep_matches_unbumpable, find_makefile_rule_colon, symlink_chain_hits, tokenize_makefile_prereqs};
@@ -115,52 +115,48 @@ impl CacheAdapter for CargoAdapter {
         collect_cargo_metadata_files(&ctx.cache_dir, CargoWalk::default(), &mut work)?;
 
         let (rewritten, checked) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let baseline = clamp_baseline_mtime(ctx.baseline_mtime);
+        // Sources go no later than the oldest output second, so every output keeps its time and
+        // the order Cargo compared at build time.
+        let oldest = std::sync::atomic::AtomicI64::new(clamp_baseline_mtime(ctx.baseline_mtime));
         let broken = std::sync::Mutex::new(Vec::new());
 
         work.par_iter().try_for_each(|(path, kind)| -> Result<()> {
             checked.fetch_add(1, Ordering::Relaxed);
+            oldest.fetch_min(super::output_secs(path)?, Ordering::Relaxed);
             match kind {
                 CargoFileKind::DepInfo => {
-                    match relocate_dep_info_file(path, old_rewrite, &new_prefix, baseline)? {
+                    match relocate_dep_info_file(path, old_rewrite, &new_prefix)? {
                         Ok(true) => { rewritten.fetch_add(1, Ordering::Relaxed); }
                         Ok(false) => {}
                         Err(problem) => broken.lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), *kind, problem)),
                     }
-                    clamp_file_mtime_to_baseline(path, baseline, true)?;
                 }
                 CargoFileKind::FingerprintJson => {
-                    if relocate_fingerprint_json(path, old_rewrite, &new_prefix, baseline)? {
+                    if relocate_fingerprint_json(path, old_rewrite, &new_prefix)? {
                         rewritten.fetch_add(1, Ordering::Relaxed);
                     }
-                    clamp_file_mtime_to_baseline(path, baseline, true)?;
                 }
                 CargoFileKind::RootOutput => {
-                    if relocate_plain_path_file(path, old_rewrite, &new_prefix, baseline)? {
+                    if relocate_plain_path_file(path, old_rewrite, &new_prefix)? {
                         rewritten.fetch_add(1, Ordering::Relaxed);
                     }
-                    clamp_file_mtime_to_baseline(path, baseline, true)?;
                 }
                 CargoFileKind::StaleBuildCache => {
                     let removed = old_rewrite.is_some_and(|old| {
                         fs::read_to_string(path).ok().is_some_and(|t| t.contains(old) && fs::remove_file(path).is_ok())
                     });
                     if removed { rewritten.fetch_add(1, Ordering::Relaxed); }
-                    else { clamp_file_mtime_to_baseline(path, baseline, true)?; }
                 }
                 CargoFileKind::Timestamp => {
                     if let Some(old) = old_rewrite && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("dep-")) {
-                        match relocate_cargo_binary_dep(path, old, &new_prefix, baseline)? {
+                        match relocate_cargo_binary_dep(path, old, &new_prefix)? {
                             Ok(true) => { rewritten.fetch_add(1, Ordering::Relaxed); }
                             Ok(false) => {}
                             Err(problem) => broken.lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), *kind, problem)),
                         }
                     }
-                    clamp_file_mtime_to_baseline(path, baseline, true)?;
                 }
-                CargoFileKind::Artifact => {
-                    clamp_file_mtime_to_baseline(path, baseline, true)?;
-                }
+                CargoFileKind::Artifact => {}
             }
             Ok(())
         })?;
@@ -195,7 +191,8 @@ impl CacheAdapter for CargoAdapter {
 
         let mut notes = Vec::new();
         if let Some(old) = old_rewrite { notes.push(format!("relocated cargo metadata {old} -> {new_prefix}")); }
-        notes.push(format!("clamped cargo cache timestamps to <= {baseline}"));
+        let baseline = oldest.into_inner();
+        notes.push(format!("sources at or before {baseline}"));
         Ok(RelocateReport {
             rewritten_files: rewritten.load(Ordering::Relaxed),
             checked_files: checked.load(Ordering::Relaxed),
@@ -422,26 +419,27 @@ fn cargo_unit_fingerprints(cache_dir: &Path, path: &Path) -> Vec<PathBuf> {
     Vec::new()
 }
 
-fn read_with_mtime(path: &Path) -> Result<(Vec<u8>, Option<SystemTime>)> {
-    let orig_mtime = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?.modified().ok();
+fn read_with_mtime(path: &Path) -> Result<(Vec<u8>, SystemTime)> {
+    let orig_mtime = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?.modified()?;
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     Ok((bytes, orig_mtime))
 }
 
-fn write_relocated(path: &Path, bytes: &[u8], orig_mtime: Option<SystemTime>, baseline: i64) -> Result<bool> {
+/// Rewrite `path` in place and give it back its time, so Cargo compares it as before.
+fn write_relocated(path: &Path, bytes: &[u8], orig_mtime: SystemTime) -> Result<bool> {
     fs::write(path, bytes).with_context(|| format!("write {}", path.display()))?;
-    set_clean_mtime(path, orig_mtime, baseline)?;
+    layr_objects::fsutil::set_mtime(&fs::File::open(path)?, orig_mtime).with_context(|| format!("set mtime of {}", path.display()))?;
     Ok(true)
 }
 
-fn relocate_plain_path_file(path: &Path, old_prefix: Option<&str>, new_prefix: &str, baseline_mtime: i64) -> Result<bool> {
+fn relocate_plain_path_file(path: &Path, old_prefix: Option<&str>, new_prefix: &str) -> Result<bool> {
     let (bytes, orig_mtime) = read_with_mtime(path)?;
     let (Ok(text), Some(old)) = (std::str::from_utf8(&bytes), old_prefix) else { return Ok(false) };
     if !text.contains(old) { return Ok(false); }
-    write_relocated(path, text.replace(old, new_prefix).as_bytes(), orig_mtime, baseline_mtime)
+    write_relocated(path, text.replace(old, new_prefix).as_bytes(), orig_mtime)
 }
 
-fn relocate_dep_info_file(path: &Path, old_prefix: Option<&str>, new_prefix: &str, baseline_mtime: i64) -> Result<Result<bool, String>> {
+fn relocate_dep_info_file(path: &Path, old_prefix: Option<&str>, new_prefix: &str) -> Result<Result<bool, String>> {
     let (bytes, orig_mtime) = read_with_mtime(path)?;
     if bytes.contains(&0) { return Ok(Err("corrupted Cargo dep-info (NUL byte)".into())); }
     let Ok(text) = std::str::from_utf8(&bytes) else { return Ok(Err("corrupted Cargo dep-info (invalid UTF-8)".into())); };
@@ -452,15 +450,15 @@ fn relocate_dep_info_file(path: &Path, old_prefix: Option<&str>, new_prefix: &st
     let (old_esc, new_esc) = (old.replace(' ', "\\ "), new_prefix.replace(' ', "\\ "));
     let updated = if old_esc != old { text.replace(&old_esc, &new_esc) } else { text.to_owned() }.replace(old, new_prefix);
     if updated == text { return Ok(Ok(false)); }
-    Ok(Ok(write_relocated(path, updated.as_bytes(), orig_mtime, baseline_mtime)?))
+    Ok(Ok(write_relocated(path, updated.as_bytes(), orig_mtime)?))
 }
 
-fn relocate_fingerprint_json(path: &Path, old_prefix: Option<&str>, new_prefix: &str, baseline_mtime: i64) -> Result<bool> {
+fn relocate_fingerprint_json(path: &Path, old_prefix: Option<&str>, new_prefix: &str) -> Result<bool> {
     let (bytes, orig_mtime) = read_with_mtime(path)?;
     let mut val: Value = serde_json::from_slice(&bytes).with_context(|| format!("corrupted Cargo fingerprint JSON in {}", path.display()))?;
     let Some(old) = old_prefix else { return Ok(false); };
     if !rewrite_json_strings(&mut val, old, new_prefix) { return Ok(false); }
-    write_relocated(path, &serde_json::to_vec(&val)?, orig_mtime, baseline_mtime)
+    write_relocated(path, &serde_json::to_vec(&val)?, orig_mtime)
 }
 
 fn rewrite_json_strings(val: &mut Value, old: &str, new: &str) -> bool {

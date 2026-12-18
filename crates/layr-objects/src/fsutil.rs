@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, Metadata};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const EXT_SUPER_MAGIC: i64 = 0xEF53;
 pub const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
@@ -143,6 +143,16 @@ pub fn ctime_marker(file: &File, scope: CtimeScope) -> Option<FileStatKey> {
     }
     let marker = FileStatKey::of(&file.metadata().ok()?);
     (marker.ctime_secs > 0).then_some(marker)
+}
+
+/// Set the `mtime` of `file` and check the filesystem kept no later time: a later output time
+/// can hide an input edit from a build tool. A coarser filesystem rounds down, which is safe.
+pub fn set_mtime(file: &File, time: SystemTime) -> std::io::Result<()> {
+    file.set_modified(time)?;
+    if file.metadata()?.modified()? > time {
+        return Err(std::io::Error::other("the filesystem did not keep the modification time"));
+    }
+    Ok(())
 }
 
 /// The stat fields that change on every write to a file, including an in-place rewrite that

@@ -2,10 +2,10 @@
 
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
-use std::{fs, path::Path, process::Command, time::SystemTime};
+use std::{fs, path::Path, process::Command};
 
 use super::{
-    checkout_revisions, clamp_baseline_mtime, clamp_file_mtime_to_baseline, executable_path,
+    checkout_revisions, clamp_baseline_mtime, executable_path,
     normalize_prefix, workspace_binary_at, workspace_version, CacheAdapter,
     MtimeUnavailable, RelocateContext, RelocateReport, CACHE_META_FILE, CLANG_REVISION, C_DRIVERS,
     RUST_REVISION,
@@ -45,9 +45,9 @@ impl CacheAdapter for NinjaAdapter {
     fn name(&self) -> &'static str { "ninja" }
 
     fn relocate(&self, ctx: &RelocateContext) -> Result<RelocateReport> {
-        let baseline = clamp_baseline_mtime(ctx.baseline_mtime);
-        let mut rep = RelocateReport { baseline_mtime: Some(baseline), ..Default::default() };
-        run_verify(ctx, baseline, &mut rep, &[])?;
+        // Sources go no later than the oldest output second, so no output, log or manifest moves.
+        let mut rep = RelocateReport { baseline_mtime: Some(clamp_baseline_mtime(ctx.baseline_mtime)), ..Default::default() };
+        run_verify(ctx, &mut rep, &[])?;
         if rep.checked_files == 0 && fs::read_dir(&ctx.cache_dir)?.any(|e| e.is_ok_and(|e| e.file_name() != CACHE_META_FILE)) { bail!("unsupported_format: no build graph in {}", ctx.cache_rel_path); }
         Ok(rep)
     }
@@ -55,7 +55,7 @@ impl CacheAdapter for NinjaAdapter {
     fn verify_unbumpable(&self, ctx: &RelocateContext, unbumpable: &[String], _bumped_links: &[String]) -> Result<Vec<String>> {
         if unbumpable.is_empty() { return Ok(Vec::new()); }
         let mut rep = RelocateReport::default();
-        run_verify(ctx, 0, &mut rep, unbumpable)?;
+        run_verify(ctx, &mut rep, unbumpable)?;
         if rep.checked_files == 0 { bail!(MtimeUnavailable(format!("cannot verify unbumpable input '{}' without ninja graph", unbumpable[0]))); }
         Ok(Vec::new())
     }
@@ -79,10 +79,10 @@ fn has_non_out_var(s: &str) -> bool {
     false
 }
 
-fn run_verify(ctx: &RelocateContext, baseline: i64, rep: &mut RelocateReport, unbumpable: &[String]) -> Result<()> {
+fn run_verify(ctx: &RelocateContext, rep: &mut RelocateReport, unbumpable: &[String]) -> Result<()> {
     let old = ctx.old_root.as_deref();
     let mut scan = NinjaScan::default();
-    verify_graph(&ctx.cache_dir, old, ctx, baseline, rep, unbumpable, &mut scan)?;
+    verify_graph(&ctx.cache_dir, old, ctx, rep, unbumpable, &mut scan)?;
     let (old_prefix, new_prefix, base) = (old.map(normalize_prefix), normalize_prefix(&ctx.new_root), Some(ctx.cache_rel_path.trim_matches('/')));
     for df in std::mem::take(&mut scan.extra_deps) {
         if !df.contains('$') {
@@ -105,7 +105,7 @@ fn run_verify(ctx: &RelocateContext, baseline: i64, rep: &mut RelocateReport, un
 }
 
 fn verify_graph(
-    dir: &Path, old: Option<&Path>, ctx: &RelocateContext, baseline: i64,
+    dir: &Path, old: Option<&Path>, ctx: &RelocateContext,
     report: &mut RelocateReport, unbumpable: &[String], scan: &mut NinjaScan,
 ) -> Result<()> {
     let (root, old_prefix, new_prefix) = (&ctx.new_root, old.map(normalize_prefix), normalize_prefix(&ctx.new_root));
@@ -117,8 +117,8 @@ fn verify_graph(
         if dir == ctx.cache_dir && entry.file_name() == CACHE_META_FILE { continue; }
         let (path, meta) = (entry.path(), entry.metadata()?);
         let kind = meta.file_type();
-        if unbumpable.is_empty() && kind.is_file() && meta.modified()? > SystemTime::now() { bail!(MtimeUnavailable(format!("cached output {} is ahead of the local clock", path.display()))); }
-        if kind.is_dir() { verify_graph(&path, old, ctx, baseline, report, unbumpable, scan)?; continue; }
+        if kind.is_dir() { verify_graph(&path, old, ctx, report, unbumpable, scan)?; continue; }
+        if unbumpable.is_empty() && kind.is_file() { report.baseline_mtime = Some(super::output_secs(&path)?.min(report.baseline_mtime.unwrap_or(i64::MAX))); }
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == ".siso_deps" && !dir.join(".siso_fs_state").is_file() { bail!("unsupported_format: Siso dependencies without filesystem state"); }
         if name.ends_with(".ninja") || name.ends_with(".d") || matches!(&*name, "args.gn" | ".ninja_deps" | ".siso_fs_state") {
@@ -130,7 +130,6 @@ fn verify_graph(
             }
             if name != "args.gn" { report.checked_files += 1; }
         }
-        if unbumpable.is_empty() && kind.is_file() && matches!(&*name, ".ninja_log" | ".ninja_deps" | "build.ninja") { clamp_file_mtime_to_baseline(&path, baseline, false)?; }
     }
     if siso {
         let from = old.context("missing original Siso workspace")?;

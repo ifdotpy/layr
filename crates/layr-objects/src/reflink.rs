@@ -48,12 +48,9 @@ pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {
             // SAFETY: FICLONE ioctl takes source fd by value.
             let rc = unsafe { libc::ioctl(d.as_raw_fd(), FICLONE as _, s.as_raw_fd()) };
             if rc == 0 {
-                if let Ok(meta) = s.metadata() {
-                    let _ = fs::set_permissions(dst, meta.permissions());
-                    if let Ok(mtime) = meta.modified() {
-                        let _ = d.set_modified(mtime);
-                    }
-                }
+                let meta = s.metadata()?;
+                let _ = fs::set_permissions(dst, meta.permissions());
+                crate::fsutil::set_mtime(&d, meta.modified()?).with_context(|| format!("set mtime of {}", dst.display()))?;
                 crate::cost::inc(crate::cost::Cost::ReflinkFiles);
                 return Ok(());
             }
@@ -62,19 +59,12 @@ pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {
         }
     }
 
-    let src_meta = fs::metadata(src).ok();
+    let src_meta = fs::metadata(src)?;
     let copied = fs::copy(src, dst)
         .with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
     crate::cost::inc(crate::cost::Cost::CopyFallbackFiles);
     crate::cost::add(crate::cost::Cost::CopyFallbackBytes, copied);
-    if let Some(meta) = src_meta {
-        if let Ok(mtime) = meta.modified() {
-            if let Ok(f) = fs::File::open(dst).or_else(|_| fs::OpenOptions::new().write(true).open(dst)) {
-                let _ = f.set_modified(mtime);
-            }
-        }
-    }
-    Ok(())
+    crate::fsutil::set_mtime(&fs::File::open(dst)?, src_meta.modified()?).with_context(|| format!("set mtime of {}", dst.display()))
 }
 
 /// Clone a whole directory tree using OS reflink when possible (macOS `clonefile` supports
@@ -157,7 +147,8 @@ pub fn populate_workspace(src: &Path, dst: &Path, caches: &Path, workspace: Opti
 #[derive(Default)]
 struct CopyPlan {
     files: Vec<(PathBuf, PathBuf)>,
-    dirs: Vec<(PathBuf, fs::Permissions)>,
+    /// Destination directories, children first, with their source metadata.
+    dirs: Vec<(PathBuf, fs::Metadata)>,
     caches: Option<(PathBuf, PathBuf)>,
     // Source and destination of the workspace, then each enclosing cache.
     roots: Vec<CopyRoot>,
@@ -182,7 +173,10 @@ impl CopyPlan {
     fn copy(&mut self, src: &Path, dst: &Path) -> Result<()> {
         self.collect(src, dst)?;
         self.files.par_iter().try_for_each(|(sp, dp)| reflink_file(sp, dp))?;
-        for (dir, mode) in &self.dirs { let _ = fs::set_permissions(dir, mode.clone()); }
+        for (dir, meta) in &self.dirs {
+            let _ = fs::set_permissions(dir, meta.permissions());
+            crate::fsutil::set_mtime(&fs::File::open(dir)?, meta.modified()?).with_context(|| format!("set mtime of {}", dir.display()))?;
+        }
         Ok(())
     }
 
@@ -204,7 +198,7 @@ impl CopyPlan {
                 self.files.push((sp, dp));
             }
         }
-        self.dirs.push((dst.into(), src.symlink_metadata()?.permissions()));
+        self.dirs.push((dst.into(), src.symlink_metadata()?));
         Ok(())
     }
 

@@ -72,6 +72,9 @@
 | `evidence` | `put_back::btrfs` | put back btrfs |
 | `evidence` | `put_back::overlayfs` | put back overlayfs |
 | `evidence` | `put_back::plain` | put back plain |
+| `evidence` | `restat_order::btrfs` | restat order btrfs |
+| `evidence` | `restat_order::fuse` | restat order fuse |
+| `evidence` | `restat_order::plain` | restat order plain |
 | `evidence` | `row_mismatch::btrfs` | row mismatch btrfs |
 | `evidence` | `row_mismatch::fuse` | row mismatch fuse |
 | `evidence` | `row_mismatch::plain` | row mismatch plain |

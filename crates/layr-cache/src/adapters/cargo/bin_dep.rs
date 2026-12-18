@@ -68,7 +68,7 @@ fn parse_cargo_binary_dep(data: &[u8]) -> Option<Vec<(BinDepKind, std::ops::Rang
     (at == data.len()).then_some(out)
 }
 
-pub(super) fn relocate_cargo_binary_dep(path: &Path, old: &str, new: &str, baseline: i64) -> Result<Result<bool, String>> {
+pub(super) fn relocate_cargo_binary_dep(path: &Path, old: &str, new: &str) -> Result<Result<bool, String>> {
     let (data, orig_mtime) = read_with_mtime(path)?;
     if !data.windows(old.len()).any(|w| w == old.as_bytes()) {
         return Ok(Ok(false));
@@ -96,7 +96,7 @@ pub(super) fn relocate_cargo_binary_dep(path: &Path, old: &str, new: &str, basel
         return Ok(Ok(false));
     }
     out.extend_from_slice(&data[cursor..]);
-    Ok(Ok(write_relocated(path, &out, orig_mtime, baseline)?))
+    Ok(Ok(write_relocated(path, &out, orig_mtime)?))
 }
 
 pub(super) fn cargo_binary_dep_hits<'a>(

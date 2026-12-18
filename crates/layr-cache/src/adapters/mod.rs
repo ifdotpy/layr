@@ -34,16 +34,12 @@ pub fn clamp_baseline_mtime(recorded_baseline: i64) -> i64 {
     if recorded_baseline > 0 { recorded_baseline.min(safe_cap) } else { safe_cap }
 }
 
-pub(crate) fn clamp_file_mtime_to_baseline(path: &Path, baseline_mtime: i64, force: bool) -> Result<()> {
-    if baseline_mtime <= 0 { return Ok(()); }
-    let target = UNIX_EPOCH + Duration::from_secs(baseline_mtime as u64);
-    if !force && fs::metadata(path).ok().and_then(|m| m.modified().ok()).is_some_and(|cur| cur <= target) {
-        return Ok(());
-    }
-    if let Ok(f) = fs::OpenOptions::new().write(true).open(path).or_else(|_| fs::File::open(path)) {
-        let _ = f.set_modified(target);
-    }
-    Ok(())
+/// Whole seconds of the output time of `path`. An output ahead of the local clock or before
+/// 1970 cannot be ordered against sources, so the graph is not restored.
+pub(crate) fn output_secs(path: &Path) -> Result<i64> {
+    let time = fs::metadata(path)?.modified()?;
+    if time > SystemTime::now() { bail!(MtimeUnavailable(format!("cached output {} is ahead of the local clock", path.display()))); }
+    Ok(time.duration_since(UNIX_EPOCH).map_err(|_| MtimeUnavailable(format!("cached output {} predates 1970", path.display())))?.as_secs() as i64)
 }
 
 /// Cached output ahead of the clock or changed input whose mtime cannot be verified.
@@ -78,7 +74,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Platform + toolchain index key for cache entries (ADR-0006).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -290,13 +286,6 @@ pub fn adapter_for_name(name: &str) -> Box<dyn CacheAdapter> {
 
 pub(crate) fn normalize_prefix(path: &Path) -> String {
     path.to_string_lossy().trim_end_matches('/').to_string()
-}
-
-pub(crate) fn set_clean_mtime(path: &Path, orig_mtime: Option<SystemTime>, baseline_mtime: i64) -> Result<()> {
-    let target = if baseline_mtime > 0 { UNIX_EPOCH + Duration::from_secs(baseline_mtime as u64) }
-        else if let Some(t) = orig_mtime { t } else { return Ok(()); };
-    let _ = fs::OpenOptions::new().write(true).open(path)?.set_modified(target);
-    Ok(())
 }
 
 pub(crate) fn dir_disk_usage(path: &Path) -> u64 {

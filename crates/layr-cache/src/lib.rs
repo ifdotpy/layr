@@ -1154,9 +1154,8 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             format!("CMAKE_CACHEFILE_DIR:INTERNAL={old_root}/target/debug/build/highs-sys-2222222222222222/out/build\n").as_bytes(),
         );
 
-        // Add a realistic earlier-built `deps/*.rmeta` artifact + `build/*/invoked.timestamp`
-        // (from 5 minutes before `baseline`) so we verify `relocate` aligns ALL target files
-        // uniformly to `baseline` and never leaves `build_script_build` newer than `deps/*.rmeta`.
+        // An earlier-built `deps/*.rmeta` artifact + `build/*/invoked.timestamp` (5 minutes before
+        // `baseline`): relocation keeps every time and puts sources at or before the oldest one.
         let rmeta_file = target.join("debug/deps/libhighs_sys-2222222222222222.rmeta");
         let build_invoked = build_live_b.join("invoked.timestamp");
         write_file_all(&rmeta_file, b"rmeta-bytes");
@@ -1166,7 +1165,8 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         fs::OpenOptions::new().write(true).open(&build_invoked).unwrap().set_modified(earlier).unwrap();
 
         // Now verify CargoAdapter::relocate rewrites classic build/*/output & root-output,
-        // drops stale CMakeCache.txt, and pins deps/*.rmeta uniformly to `baseline`.
+        // drops stale CMakeCache.txt, and moves no time.
+        let out_before = fs::metadata(build_live_b.join("output")).unwrap().modified().unwrap();
         let baseline_secs = layr_core::now_unix() - 60;
         let rrep = CargoAdapter
             .relocate(&RelocateContext {
@@ -1188,17 +1188,12 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             !build_live_b.join("out/build/CMakeCache.txt").exists(),
             "stale CMakeCache.txt pointing at old_root must be removed on relocation"
         );
-        let expected_ts = std::time::UNIX_EPOCH + Duration::from_secs(rrep.baseline_mtime.unwrap() as u64);
-        let rmeta_ts = fs::metadata(&rmeta_file).unwrap().modified().unwrap();
-        let out_ts = fs::metadata(build_live_b.join("output")).unwrap().modified().unwrap();
-        let inv_ts = fs::metadata(&build_invoked).unwrap().modified().unwrap();
-        assert_eq!(rmeta_ts, expected_ts, "deps/*.rmeta must be pinned to baseline");
-        assert_eq!(out_ts, expected_ts, "build/*/output must be pinned to baseline");
-        assert_eq!(inv_ts, expected_ts, "build/*/invoked.timestamp must be pinned to baseline");
-        assert!(
-            out_ts <= rmeta_ts && inv_ts <= rmeta_ts,
-            "build_script_build output/timestamp must never be newer than deps/*.rmeta"
-        );
+        let baseline = std::time::UNIX_EPOCH + Duration::from_secs(rrep.baseline_mtime.unwrap() as u64);
+        let time = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+        assert_eq!(time(&rmeta_file), earlier, "deps/*.rmeta keeps its time");
+        assert_eq!(time(&build_invoked), earlier, "build/*/invoked.timestamp keeps its time");
+        assert_eq!(time(&build_live_b.join("output")), out_before, "a rewritten build/*/output keeps its time");
+        assert!(baseline <= earlier, "sources go at or before the oldest output");
 
     }
 
