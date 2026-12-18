@@ -814,22 +814,10 @@ impl Repo {
         Ok(files.into_iter().collect())
     }
 
-    /// Regular files only. Build-cache timestamp updates must not follow symlinks or gitlinks.
-    pub fn committed_source_blobs(&self, commit: &str) -> Result<Vec<(String, GitOid)>> {
-        Ok(self.read_commit_git_entries(commit)?.into_iter()
-            .filter(|(_, leaf)| !leaf.is_symlink() && !leaf.is_gitlink())
-            .map(|(path, leaf)| (path, leaf.oid)).collect())
-    }
-
-    /// Every committed file and link of `commit`, from one walk.
-    pub fn committed_inputs(&self, commit: &str) -> Result<Vec<String>> {
-        Ok(self.read_commit_git_entries(commit)?.into_iter()
-            .filter(|(_, leaf)| !leaf.is_gitlink()).map(|(path, _)| path).collect())
-    }
-
-    pub fn committed_symlinks(&self, commit: &str) -> Result<HashSet<String>> {
-        Ok(self.read_commit_git_entries(commit)?.into_iter()
-            .filter(|(_, leaf)| leaf.is_symlink()).map(|(path, _)| path).collect())
+    /// Every committed file and link of `commit`, from one walk: path → (blob, whether it is a link).
+    pub fn committed_tree(&self, commit: &str) -> Result<BTreeMap<String, (GitOid, bool)>> {
+        Ok(self.read_commit_git_entries(commit)?.into_iter().filter(|(_, leaf)| !leaf.is_gitlink())
+            .map(|(path, leaf)| (path, (leaf.oid, leaf.is_symlink()))).collect())
     }
 
     /// Encrypt and write a flat map of private layer files into `~/.layr/objects/blobs/`.
@@ -2101,17 +2089,22 @@ impl Repo {
     }
 
     pub fn status(&self, line_name: &str) -> Result<StatusReport> {
-        self.status_with_live(line_name, |_| None)
+        self.status_with_options(line_name, true, |_| None, None)
     }
 
-    pub fn status_with_live(&self, line_name: &str, live: impl Fn(&str) -> Option<HashSet<String>>) -> Result<StatusReport> {
-        self.status_with_options(line_name, true, live)
-    }
-
-    pub fn status_with_options(&self, line_name: &str, all_overlaps: bool, live: impl Fn(&str) -> Option<HashSet<String>>) -> Result<StatusReport> {
+    /// `live` lists another LayrFS line's dirty paths. `own` is what a live LayrFS host reports for
+    /// this line: when its lower trees are the line's heads, only the paths it lists are read.
+    pub fn status_with_options(
+        &self, line_name: &str, all_overlaps: bool, live: impl Fn(&str) -> Option<HashSet<String>>, own: Option<LiveLower>,
+    ) -> Result<StatusReport> {
         self.repair_pending_workspace(line_name)?;
         let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
-        let (changes_by_layer, all_dirty) = self.status_fast_native(&line)?;
+        let heads = || line.layer_heads.iter()
+            .map(|(layer, oid)| Ok((layer.clone(), self.get_commit(oid)?.context("missing head commit")?.tree_id)))
+            .collect::<Result<BTreeMap<_, _>>>();
+        let own = own.filter(|o| line.mount_kind == "fuse" && heads().is_ok_and(|h| h == o.trees)).map(|o| o.dirty);
+        let scan = self.scan_layers_against(&line, &self.effective_layers_for_line(Path::new(&line.path))?, None, own.as_ref())?;
+        let (changes_by_layer, all_dirty) = (scan.changes, scan.dirty);
 
         // This is a last-observed hint for listing and offline lines only.
         if line.dirty_paths != all_dirty {
@@ -2185,7 +2178,7 @@ impl Repo {
         let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
         let root = Path::new(&line.path);
         if base.is_some() && line.mount_kind == "lazy" { bail!("cannot diff against an unavailable workspace"); }
-        let scan = self.scan_layers_against(&line, &self.effective_layers_for_line(root)?, base.as_ref())?;
+        let scan = self.scan_layers_against(&line, &self.effective_layers_for_line(root)?, base.as_ref(), None)?;
         for (name, items) in scan.changes {
             if layer.is_some_and(|l| l != name) || items.is_empty() { continue; }
             let head = base.as_ref().map(|c| &c.oid).or_else(|| line.layer_heads.get(&name));

@@ -26,6 +26,9 @@ pub use layr_api::{SkipReason, SkippedSave};
 
 const UNVERIFIED_TOOLCHAIN: &str = "unverified_toolchain: build system must validate live outputs";
 
+/// The columns `cache_entry_from_row` reads, in order.
+const ENTRY_COLUMNS: &str = "commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at";
+
 fn cache_entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CacheEntryRecord> {
     let tid_s: String = r.get(5)?;
     let tree_id = ObjectId::from_hex(&tid_s).map_err(|e| {
@@ -93,8 +96,10 @@ pub fn verify_unbumpable_dir(
     adapter_for_name(name).verify_unbumpable(&rctx, unbumpable, bumped_links)
 }
 
-/// Relocate `dir`, whose record the caller read as `origin`, and record the new root. Returns the
-/// report, the effective baseline, the old root and the record now saved.
+/// Relocate `dir`, whose record the caller read as `origin`, and record the new root. An input
+/// older than the graph's oldest comparison point binds none of its outputs, so its obligation is
+/// dropped; one of unknown time stays. Returns the report, the effective baseline, the old root and
+/// the record now saved.
 fn relocate_dir(
     dir: &Path, origin: Option<CacheOriginMeta>, workspace_root: &Path, cache_rel_path: &str, adapter_name: &str, entry_baseline_mtime: i64,
 ) -> Result<(RelocateReport, i64, Option<PathBuf>, CacheOriginMeta)> {
@@ -115,17 +120,19 @@ fn relocate_dir(
     meta.origin_root = Some(workspace_root.to_string_lossy().to_string());
     meta.adapter = adapter_name.to_string();
     meta.baseline_mtime = eff_baseline;
+    if let Some(owed) = &mut meta.obligations { owed.retain(|_, s| *s == (0, 0) || s.0 >= eff_baseline); }
     meta.save(dir)?;
     Ok((rep, eff_baseline, old_root, meta))
 }
 
+/// `check_sources` writes the graph's mandatory source times from its effective baseline and obligations.
 #[allow(clippy::too_many_arguments)]
 fn relocate_and_verify(
     dir: &Path, origin: Option<CacheOriginMeta>, workspace_root: &Path, cache_rel_path: &str, adapter_name: &str, entry_baseline_mtime: i64,
-    check_sources: impl FnOnce(i64) -> Result<(Vec<String>, Vec<String>)>,
+    check_sources: impl FnOnce(i64, Option<&BTreeMap<String, Stamp>>) -> Result<(Vec<String>, Vec<String>)>,
 ) -> Result<(RelocateReport, i64)> {
-    let (mut rep, eff, old_root, _) = relocate_dir(dir, origin, workspace_root, cache_rel_path, adapter_name, entry_baseline_mtime)?;
-    let (unbumpable, bumped_links) = check_sources(eff)?;
+    let (mut rep, eff, old_root, meta) = relocate_dir(dir, origin, workspace_root, cache_rel_path, adapter_name, entry_baseline_mtime)?;
+    let (unbumpable, bumped_links) = check_sources(eff, meta.obligations.as_ref())?;
     if !unbumpable.is_empty() || !bumped_links.is_empty() {
         rep.warnings.extend(verify_unbumpable_dir(
             dir, workspace_root, cache_rel_path, Some(adapter_name), eff, old_root.as_deref(), &unbumpable, &bumped_links,
@@ -466,11 +473,15 @@ pub struct CacheStats {
     pub entries: Vec<CacheEntryRecord>,
 }
 
-/// What the save gate decided: publish, with the install identity it checked, or skip.
+/// What the save gate decided: publish, with the install identity it checked and the pending
+/// inputs the outputs carry, or skip.
 enum Admission {
-    Publish(Option<String>),
+    Publish(Option<String>, BTreeMap<String, Stamp>),
     Skip(SkippedSave),
 }
+
+/// The most pending inputs a published graph carries. A longer history skips the save; it is never cut.
+const MAX_OBLIGATIONS: usize = 20_000;
 
 /// What a save did. A skip publishes nothing; a row the revision already has stays.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -480,11 +491,12 @@ pub enum SaveOutcome {
 }
 
 /// The one save gate. `origin` is the directory's evidence from before the command, captured when
-/// its outputs were selected, with every input change since they were built among its obligations.
-/// Until obligations are replayed on restore, only outputs verified at `head` with no pending input,
-/// for the same toolchain, adapter and path (`rel`), are published. An empty timestamp graph needs no
-/// history. An install publishes when its manager's record says it was made from the current
-/// lockfile of the workspace at `root`; `origin` then only names its revision in a skip.
+/// its outputs were selected, with every input change since they were built among its obligations,
+/// settled against `head`. Outputs with known history for the same toolchain, adapter and path
+/// (`rel`) publish at `head` with those obligations, which every restore replays. An empty
+/// timestamp graph needs no history. An install publishes when its manager's record says it was
+/// made from the current lockfile of the workspace at `root`; `origin` then only names its
+/// revision in a skip.
 impl CacheManager {
     #[allow(clippy::too_many_arguments)]
     fn admit(
@@ -497,21 +509,20 @@ impl CacheManager {
         // replaced would publish as missing. Only a manual save of a directory without any record
         // (`origin` absent) seeds an empty graph without known history.
         if evidence == Evidence::None || (evidence == Evidence::History && origin.is_none_or(|_| known.is_some()) && graph_is_empty(dir)?) {
-            return Ok(Admission::Publish(None));
+            return Ok(Admission::Publish(None, BTreeMap::new()));
         }
         let reason = match known {
             // An install is read from the workspace, at its path there, which must lead to `dir`.
             _ if evidence == Evidence::Install => match root.filter(|root| !rel.as_os_str().is_empty()
                 && fs::canonicalize(root.join(rel)).is_ok_and(|at| fs::canonicalize(dir).is_ok_and(|dir| dir == at)))
                 .and_then(|root| installed(&adapter.to_ascii_lowercase(), root, rel, checks)) {
-                Some(identity) => return Ok(Admission::Publish(Some(identity))),
+                Some(identity) => return Ok(Admission::Publish(Some(identity), BTreeMap::new())),
                 None => SkipReason::Unverified,
             },
             None => SkipReason::Unknown,
             Some(_) if !origin.is_some_and(|o| platform.known() && o.selected_for(adapter, platform, rel)) => SkipReason::Changed,
-            Some((commit, _)) if commit != head => SkipReason::Inherited,
-            Some((_, pending)) if !pending.is_empty() => SkipReason::PendingInputs,
-            Some(_) => return Ok(Admission::Publish(None)),
+            Some((_, pending)) if pending.len() > MAX_OBLIGATIONS => SkipReason::PendingInputs,
+            Some((_, pending)) => return Ok(Admission::Publish(None, pending.clone())),
         };
         Ok(Admission::Skip(SkippedSave {
             cache_name: name.to_owned(), requested_commit: head.to_owned(), reason,
@@ -613,17 +624,16 @@ impl CacheManager {
     }
 
     /// A live declared timestamp graph and its evidence: what the last restore recorded, plus every
-    /// tracked input of `head` written since then. Without a trusted file clock on the root's
-    /// filesystem for every input, or a record, the evidence is unknown. Other caches have none.
-    /// `dir` is the cache's directory from `declared_dir`; `in_line` says `root` is a Layr line.
+    /// tracked input of `head` written since then, settled against `head`. Without a trusted file
+    /// clock on the root's filesystem for every input, or a record, the evidence is unknown. Other
+    /// caches have none. `dir` is the cache's directory from `declared_dir`; `in_line` says `root`
+    /// is a Layr line.
     fn declared_origin(repo: &Repo, root: &Path, dir: &Path, in_line: bool, head: &str) -> Result<Option<CacheOriginMeta>> {
         let mut live = CacheOriginMeta::load(dir)?;
-        if let Some(meta) = &mut live && meta.origin().is_some_and(|(commit, pending)| commit == head && pending.is_empty()) {
-            let tracked = match in_line {
-                true => Some(repo.committed_inputs(head)?),
-                false => git_tree(root, head).map(|t| t.into_iter().map(|(p, _)| p).collect()),
-            };
-            meta.add_unrecorded(root, tracked);
+        if let Some(meta) = &mut live && meta.origin().is_some() {
+            let listing = if in_line { Some(repo.committed_tree(head)?) } else { git_tree(root, head) };
+            meta.add_unrecorded(root, listing.as_ref().map(|l| l.keys().cloned().collect()));
+            settle_owed(meta, listing.as_ref().map(|l| (root, l)));
         }
         Ok(live)
     }
@@ -645,13 +655,13 @@ impl CacheManager {
             Evidence::None => None,
         };
         let rel = Path::new(&decl.path);
-        let lockfile_hash = match Self::admit(&decl.adapter, name, dir, Some(root), rel, platform, origin.as_ref(), head, checks)? {
-            Admission::Publish(identity) => identity,
+        let (lockfile_hash, owed) = match Self::admit(&decl.adapter, name, dir, Some(root), rel, platform, origin.as_ref(), head, checks)? {
+            Admission::Publish(identity, owed) => (identity, owed),
             Admission::Skip(skip) => return Ok(SaveOutcome::Skipped(skip)),
         };
         let barrier = Repo::snapshot_barrier(&repo.home)?;
         barrier.lock_shared()?;
-        let (entry, meta) = Self::ingest(repo, head, name, dir, &decl.adapter, platform, Some(root), Some(rel), lockfile_hash)?;
+        let (entry, meta) = Self::ingest(repo, head, name, dir, &decl.adapter, platform, Some(root), Some(rel), lockfile_hash, owed)?;
         if adapter_for_name(&decl.adapter).executable(&decl.adapter).is_some() {
             // The saved tree's evidence holds for the live directory until a tracked input is
             // written. Only an empty graph passes the gate without a recorded time.
@@ -671,9 +681,14 @@ impl CacheManager {
         origin: Option<&CacheOriginMeta>, checks: &mut InstallChecks,
     ) -> Result<SaveOutcome> {
         let rel = cache_rel_path.or_else(|| explicit_origin_root.and_then(|root| src_dir.strip_prefix(root).ok()));
-        match Self::admit(adapter, cache_name, src_dir, explicit_origin_root, rel.unwrap_or(Path::new("")), platform, origin, commit_oid, checks)? {
-            Admission::Publish(identity) => Ok(SaveOutcome::Published(
-                Self::ingest(repo, commit_oid, cache_name, src_dir, adapter, platform, explicit_origin_root, rel, identity)?.0,
+        let mut origin = origin.cloned();
+        if let Some(meta) = &mut origin && meta.obligations.as_ref().is_some_and(|o| !o.is_empty()) {
+            let listing = explicit_origin_root.map(|_| repo.committed_tree(commit_oid)).transpose()?;
+            settle_owed(meta, explicit_origin_root.zip(listing.as_ref()));
+        }
+        match Self::admit(adapter, cache_name, src_dir, explicit_origin_root, rel.unwrap_or(Path::new("")), platform, origin.as_ref(), commit_oid, checks)? {
+            Admission::Publish(identity, owed) => Ok(SaveOutcome::Published(
+                Self::ingest(repo, commit_oid, cache_name, src_dir, adapter, platform, explicit_origin_root, rel, identity, owed)?.0,
             )),
             Admission::Skip(skip) => Ok(SaveOutcome::Skipped(skip)),
         }
@@ -684,7 +699,7 @@ impl CacheManager {
     #[allow(clippy::too_many_arguments)]
     fn ingest(
         repo: &Repo, commit_oid: &str, cache_name: &str, src_dir: &Path, adapter: &str, platform: &PlatformKey,
-        explicit_origin_root: Option<&Path>, rel: Option<&Path>, lockfile_hash: Option<String>,
+        explicit_origin_root: Option<&Path>, rel: Option<&Path>, lockfile_hash: Option<String>, owed: BTreeMap<String, Stamp>,
     ) -> Result<(CacheEntryRecord, CacheOriginMeta)> {
         let handler = adapter_for_name(adapter);
         if src_dir.is_symlink() { bail!("unsafe cache dir {}", src_dir.display()); }
@@ -706,7 +721,7 @@ impl CacheManager {
         let mut meta = CacheOriginMeta {
             source_commit: evidence.then(|| commit_oid.to_owned()),
             version: if evidence { ORIGIN_VERSION } else { 0 },
-            obligations: evidence.then(BTreeMap::new),
+            obligations: evidence.then_some(owed),
             lockfile_hash,
             origin_root,
             ..CacheOriginMeta::selected(adapter, Some(platform), effective_rel.as_deref().unwrap_or(Path::new("")))
@@ -757,10 +772,9 @@ impl CacheManager {
                 params![cache_name, platform.os, platform.arch, platform.toolchain], |r| r.get(0),
             )?;
             if !any { return Ok(None); }
-            let mut stmt = conn.prepare(
-                "SELECT commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at
-                 FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5",
-            )?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {ENTRY_COLUMNS} FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5",
+            ))?;
             Repo::find_ancestor(conn, commit_oid, 8192, |oid| {
                 Ok(stmt.query_row(params![oid, cache_name, platform.os, platform.arch, platform.toolchain],
                     cache_entry_from_row).optional()?)
@@ -889,21 +903,22 @@ impl CacheManager {
         // The slot's record names the commit and identity its outputs were selected for, and its dirt.
         let platform = PlatformKey::for_workspace(&decl.adapter, run_root);
         let Some(meta) = CacheOriginMeta::load(&slot_dir).ok().flatten() else { return Ok(None) };
-        let Some(dirty) = meta.origin()
-            .filter(|(commit, _)| *commit == commit_oid && platform.known() && meta.selected_for(&decl.adapter, &platform, Path::new(&decl.path)))
-            .map(|(_, dirt)| dirt.keys().cloned().collect::<Vec<_>>()) else { return Ok(None) };
+        if !meta.origin().is_some_and(|(commit, _)| commit == commit_oid && platform.known() && meta.selected_for(&decl.adapter, &platform, Path::new(&decl.path))) {
+            return Ok(None);
+        }
         let backing = cache_native_dir(&repo.project_dir, owner, name, &decl.path);
         validate_cache_dir(repo, &backing)?;
         let tmp = tmp_sibling(&backing, "wslot")?;
         let res = (|| -> Result<MaterializeReport> {
             copy_slot_dir_contained(&slot_dir, &tmp, &[])?;
             let times = dir_times(&tmp)?;
-            // The caller absorbs the batch's changed paths, the dirt included, into `slots`.
-            let (reloc, eff) = relocate_and_verify(&tmp, Some(meta.clone()), run_root, &decl.path, &decl.adapter, meta.baseline_mtime, |eff| {
-                batch.dirty.extend(dirty);
-                batch.prepare(repo, run_root, commit_oid, commit_oid, eff)
+            let fresh = batch.fresh();
+            // The slot's dirt is among its obligations, of unknown time; the caller absorbs the batch's
+            // fresh inputs into `slots`.
+            let (reloc, eff) = relocate_and_verify(&tmp, Some(meta.clone()), run_root, &decl.path, &decl.adapter, meta.baseline_mtime, |eff, owed| {
+                batch.prepare(History::Layr(repo), run_root, Some(commit_oid), Some(eff), owed)
             })?;
-            batch.restored_graph(commit_oid, eff, settle_restored_outputs(&tmp, times)?);
+            batch.restored_graph(commit_oid, eff, settle_restored_outputs(&tmp, times, fresh)?);
             if backing.exists() { remove_path_any(&backing)?; }
             fs::rename(&tmp, &backing)?;
             let link = run_root.join(&decl.path);
@@ -950,7 +965,8 @@ impl CacheManager {
             let baseline_mtime = copy_slot_dir_contained(run_cache, &tmp, &[CACHE_META_FILE])?.unwrap_or_else(now_unix);
             CacheOriginMeta {
                 origin_root: Some(run_root.to_string_lossy().into_owned()), baseline_mtime,
-                obligations: Some(slots.dirty.iter().map(|p| (p.clone(), (0, 0))).collect()),
+                obligations: Some(origin.and_then(|o| o.obligations.clone()).unwrap_or_default().into_iter()
+                    .chain(slots.dirty.iter().map(|p| (p.clone(), (0, 0)))).collect()),
                 ..CacheOriginMeta::verified(commit_oid, &decl.adapter, &platform, rel)
             }.save(&tmp)?;
             // Only the line instance the input came from, still at the input's commit, owns the slot.
@@ -959,14 +975,7 @@ impl CacheManager {
                 remove_path_any(&tmp)?;
                 return Ok(false);
             }
-            let old = slot_dir.exists().then(|| tmp_sibling(&slot_dir, "old")).transpose()?;
-            if let Some(ref old_dir) = old { fs::rename(&slot_dir, old_dir)?; }
-            if let Err(e) = fs::rename(&tmp, &slot_dir) {
-                if let Some(ref old_dir) = old { fs::rename(old_dir, &slot_dir)?; }
-                return Err(e.into());
-            }
-            if let Some(old_dir) = old { let _ = remove_path_any(&old_dir); }
-            Ok(true)
+            replace_dir(&tmp, &slot_dir, |_| Ok(true))
         })();
         if res.is_err() { let _ = remove_path_any(&tmp); }
         res
@@ -1004,21 +1013,21 @@ impl CacheManager {
                 rep.diagnostic = Some(UNVERIFIED_TOOLCHAIN.into());
             }
             let (unbumpable, bumped_links) = if handler.uses_mtime() {
-                batch.prepare_live(repo, to, meta.source_commit.as_deref())
+                batch.prepare(History::Layr(repo), to, meta.source_commit.as_deref(), None, None)
                     .context("mtime_unavailable: cannot verify changed inputs. Rebuild required")?
             } else { (Vec::new(), Vec::new()) };
             // Relocation builds nothing: the donor's origin, its pending inputs and its writes since
             // its restore carry over.
             if let Some(commit) = meta.origin().map(|(c, _)| c.to_owned()) {
-                meta.add_unrecorded(from, repo.committed_inputs(&commit).ok());
-                if let Some(pending) = &mut meta.obligations { pending.extend(batch.pending(&commit)); }
+                meta.add_unrecorded(from, repo.committed_tree(&commit).ok().map(|l| l.into_keys().collect()));
+                if let Some(pending) = &mut meta.obligations { pending.extend(batch.pending()); }
             }
             meta.recorded_at = file_clock(to, CtimeScope::Durable);
             meta.origin_root = Some(from.to_string_lossy().into_owned());
             meta.baseline_mtime = oldest_mtime(dir).unwrap_or_else(now_unix);
             meta.save(dir)?;
             let baseline = meta.baseline_mtime;
-            relocate_and_verify(dir, Some(meta), to, &decl.path, &decl.adapter, baseline, |_| Ok((unbumpable, bumped_links)))
+            relocate_and_verify(dir, Some(meta), to, &decl.path, &decl.adapter, baseline, |_, _| Ok((unbumpable, bumped_links)))
                 .map_err(|err| if err.is::<crate::adapters::MtimeUnavailable>() {
                     err.context("mtime_unavailable: rebuild required")
                 } else { err })
@@ -1124,14 +1133,12 @@ impl CacheManager {
             let uses_mtime = adapter_is_mtime_based(&decl.adapter);
             if uses_mtime { batch.read_workspace(repo)?; }
             let mut blocked = false;
-            let check_sources = |baseline| -> Result<(Vec<String>, Vec<String>)> {
+            let fresh = batch.fresh();
+            let check_sources = |eff, owed: Option<&_>| -> Result<(Vec<String>, Vec<String>)> {
                 if !uses_mtime { return Ok((Vec::new(), Vec::new())); }
-                batch.prepare(repo, workspace_root, &entry.commit_oid, commit_oid, baseline).map_err(|err| {
-                    blocked = true;
-                    err
-                })
+                batch.prepare(History::Layr(repo), workspace_root, Some(&entry.commit_oid), Some(eff), owed).inspect_err(|_| blocked = true)
             };
-            match stage_warm_entry(repo, &entry, &rep.native_dir, workspace_root, decl, direct_unpack, check_sources) {
+            match stage_warm_entry(repo, &entry, &rep.native_dir, workspace_root, decl, direct_unpack, fresh, check_sources) {
                 Ok((reloc, eff_baseline, newest)) => {
                     if uses_mtime { batch.restored_graph(&entry.commit_oid, eff_baseline, newest); }
                     rep.warm_hit = true;
@@ -1217,85 +1224,47 @@ impl CacheManager {
 
     /// Enforce both `max_history_per_cache` (per `(cache_name, os, arch, toolchain)` group)
     /// and global `max_total_bytes` LRU budget across `cache_entries` and `action_cache`.
-    /// Also removes orphaned `_unpacked/<tree_id>` directories.
+    /// Also removes orphaned `_unpacked/<tree_id>` directories. Victims are chosen and deleted in
+    /// one write transaction, so a row a save or restore touched meanwhile is never deleted.
     pub fn evict_lru(
         repo: &Repo,
         max_history_per_cache: usize,
         max_total_bytes: u64,
     ) -> Result<EvictReport> {
-        struct RawCacheRow {
-            commit_oid: String, cache_name: String, os: String, arch: String, toolchain: String,
-            tree_id: String, bytes: u64, created_at: i64, last_used_at: i64,
-        }
-        struct ActionRow { key: String, bytes: u64, created_at: i64, last_used_at: i64 }
-        enum EvictItem { Cache(RawCacheRow), Action(ActionRow) }
-        impl EvictItem {
-            fn meta(&self) -> (i64, i64, u64) {
-                match self {
-                    Self::Cache(r) => (r.last_used_at, r.created_at, r.bytes),
-                    Self::Action(r) => (r.last_used_at, r.created_at, r.bytes),
+        let (evicted_cache_entries, evicted_action_entries, freed_bytes, total_bytes, remaining_tree_ids) = repo.db.write(|tx| {
+            let rows = tx.prepare(&format!("SELECT {ENTRY_COLUMNS} FROM cache_entries"))?
+                .query_map([], cache_entry_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            // ((last used, created, bytes), cache row or action key), the pool of the byte budget.
+            let mut pool: Vec<((i64, i64, u64), Result<CacheEntryRecord, String>)> = tx.prepare("SELECT key, bytes, created_at, last_used_at FROM action_cache")?
+                .query_map([], |r| Ok(((r.get(3)?, r.get(2)?, r.get::<_, i64>(1)?.max(0) as u64), Err(r.get(0)?))))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut groups: BTreeMap<(String, String, String, String), Vec<CacheEntryRecord>> = BTreeMap::new();
+            for r in rows {
+                groups.entry((r.cache_name.clone(), r.os.clone(), r.arch.clone(), r.toolchain.clone())).or_default().push(r);
+            }
+            let mut evict = Vec::new();
+            for mut list in groups.into_values() {
+                list.sort_by(newest_first);
+                evict.extend(list.split_off(max_history_per_cache.min(list.len())));
+                pool.extend(list.into_iter().map(|c| ((c.last_used_at, c.created_at, c.bytes), Ok(c))));
+            }
+            let mut total: u64 = pool.iter().map(|(m, _)| m.2).sum();
+            let mut freed: u64 = evict.iter().map(|c| c.bytes).sum();
+            pool.sort_by(|(a, _), (b, _)| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| b.2.cmp(&a.2)));
+            let (mut remaining, mut actions) = (HashSet::new(), 0);
+            for ((_, _, bytes), item) in pool {
+                let over = total > max_total_bytes;
+                if over { total -= bytes; freed += bytes; }
+                match (over, item) {
+                    (false, Ok(c)) => { remaining.insert(c.tree_id.to_hex()); }
+                    (false, Err(_)) => {}
+                    (true, Ok(c)) => evict.push(c),
+                    (true, Err(key)) => { tx.execute("DELETE FROM action_cache WHERE key = ?1", params![key])?; actions += 1; }
                 }
             }
-        }
-
-        let (cache_rows, action_rows): (Vec<RawCacheRow>, Vec<ActionRow>) = repo.db.read(|conn| {
-            let c_out = conn.prepare("SELECT commit_oid, cache_name, os, arch, toolchain, tree_id, bytes, created_at, last_used_at FROM cache_entries")?
-                .query_map([], |r| Ok(RawCacheRow {
-                    commit_oid: r.get(0)?, cache_name: r.get(1)?, os: r.get(2)?, arch: r.get(3)?,
-                    toolchain: r.get(4)?, tree_id: r.get(5)?, bytes: r.get::<_, i64>(6)?.max(0) as u64,
-                    created_at: r.get(7)?, last_used_at: r.get(8)?,
-                }))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            let a_out = conn.prepare("SELECT key, bytes, created_at, last_used_at FROM action_cache")?
-                .query_map([], |r| Ok(ActionRow {
-                    key: r.get(0)?, bytes: r.get::<_, i64>(1)?.max(0) as u64,
-                    created_at: r.get(2)?, last_used_at: r.get(3)?,
-                }))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok((c_out, a_out))
+            for c in &evict { delete_cache_key_tx(tx, &c.commit_oid, &c.cache_name, &c.os, &c.arch, &c.toolchain)?; }
+            Ok((evict.len(), actions, freed, total, remaining))
         })?;
-
-        let (mut evict_caches, mut evict_actions, mut surviving_caches) = (Vec::new(), Vec::new(), Vec::new());
-        let mut groups: BTreeMap<(String, String, String, String), Vec<RawCacheRow>> = BTreeMap::new();
-        for row in cache_rows {
-            groups.entry((row.cache_name.clone(), row.os.clone(), row.arch.clone(), row.toolchain.clone())).or_default().push(row);
-        }
-        for mut list in groups.into_values() {
-            list.sort_by(|a, b| b.last_used_at.cmp(&a.last_used_at).then_with(|| b.created_at.cmp(&a.created_at)).then_with(|| b.commit_oid.cmp(&a.commit_oid)));
-            for (idx, row) in list.into_iter().enumerate() {
-                if idx < max_history_per_cache { surviving_caches.push(row); } else { evict_caches.push(row); }
-            }
-        }
-
-        let mut total_bytes: u64 = surviving_caches.iter().map(|r| r.bytes).sum::<u64>() + action_rows.iter().map(|r| r.bytes).sum::<u64>();
-        let mut remaining_tree_ids: HashSet<String> = HashSet::new();
-        if total_bytes > max_total_bytes {
-            let mut pool_items: Vec<EvictItem> = surviving_caches.into_iter().map(EvictItem::Cache)
-                .chain(action_rows.into_iter().map(EvictItem::Action)).collect();
-            pool_items.sort_by(|a, b| {
-                let ((au, ac, ab), (bu, bc, bb)) = (a.meta(), b.meta());
-                au.cmp(&bu).then_with(|| ac.cmp(&bc)).then_with(|| bb.cmp(&ab))
-            });
-            for item in pool_items {
-                let (_, _, bytes) = item.meta();
-                if total_bytes > max_total_bytes {
-                    total_bytes = total_bytes.saturating_sub(bytes);
-                    match item { EvictItem::Cache(c) => evict_caches.push(c), EvictItem::Action(a) => evict_actions.push(a) }
-                } else if let EvictItem::Cache(c) = item {
-                    remaining_tree_ids.insert(c.tree_id);
-                }
-            }
-        } else {
-            remaining_tree_ids.extend(surviving_caches.into_iter().map(|c| c.tree_id));
-        }
-
-        let freed_bytes: u64 = evict_caches.iter().map(|r| r.bytes).sum::<u64>() + evict_actions.iter().map(|r| r.bytes).sum::<u64>();
-        let (evicted_cache_entries, evicted_action_entries) = (evict_caches.len(), evict_actions.len());
-        if evicted_cache_entries > 0 || evicted_action_entries > 0 {
-            repo.db.write(|tx| {
-                for c in &evict_caches { delete_cache_key_tx(tx, &c.commit_oid, &c.cache_name, &c.os, &c.arch, &c.toolchain)?; }
-                for a in &evict_actions { tx.execute("DELETE FROM action_cache WHERE key = ?1", params![a.key])?; }
-                Ok(())
-            })?;
-        }
 
         let (mut cleaned_unpacked_dirs, mut in_use_skipped) = (0usize, Vec::new());
         let unpacked_root = repo.project_dir.join("caches/_unpacked");
@@ -1373,7 +1342,7 @@ impl CacheManager {
 
     pub fn stats_with_conn(project_dir: &Path, conn: &rusqlite::Connection) -> Result<CacheStats> {
         let mut st = CacheStats::default();
-        for r in conn.prepare("SELECT commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at FROM cache_entries ORDER BY last_used_at DESC, created_at DESC")?.query_map([], cache_entry_from_row)? {
+        for r in conn.prepare(&format!("SELECT {ENTRY_COLUMNS} FROM cache_entries ORDER BY last_used_at DESC, created_at DESC"))?.query_map([], cache_entry_from_row)? {
             let rec = r?;
             st.cache_entry_count += 1;
             st.cache_entry_bytes += rec.bytes;
@@ -1451,7 +1420,7 @@ impl WorkSlots {
 
     /// A command need not rebuild what a restore marked changed, e.g. the paths changed since an
     /// inherited graph's commit. Keep them fresh whenever this slot is restored.
-    pub fn absorb(&mut self, batch: &RestoreBatch) { self.dirty.extend(batch.changed.iter().cloned()); }
+    pub fn absorb(&mut self, batch: &RestoreBatch) { self.dirty.extend(batch.bumped.keys().cloned()); }
 }
 
 /// Clone `src` into fresh `dst` via parallel reflinks while refusing any symlink escaping `src`,
@@ -1530,7 +1499,8 @@ fn stage_warm_entry(
     workspace_root: &Path,
     decl: &CacheDecl,
     direct_unpack: bool,
-    check_sources: impl FnOnce(i64) -> Result<(Vec<String>, Vec<String>)>,
+    fresh: SystemTime,
+    check_sources: impl FnOnce(i64, Option<&BTreeMap<String, Stamp>>) -> Result<(Vec<String>, Vec<String>)>,
 ) -> Result<(RelocateReport, i64, Option<i64>)> {
     touch_entry(repo, entry)?;
     // Hold the tree for the whole copy so an eviction cannot remove it under us.
@@ -1555,7 +1525,7 @@ fn stage_warm_entry(
             let mtime = adapter_is_mtime_based(&decl.adapter);
             let times = if mtime { dir_times(dir)? } else { Vec::new() };
             let (rep, eff) = relocate_and_verify(dir, origin, workspace_root, &decl.path, &decl.adapter, entry.baseline_mtime, check_sources)?;
-            let newest = if mtime { settle_restored_outputs(dir, times)? } else { None };
+            let newest = if mtime { settle_restored_outputs(dir, times, fresh)? } else { None };
             Ok((rep, eff, newest))
         };
         if adapter_for_name(&decl.adapter).in_workspace() {
@@ -1572,15 +1542,15 @@ fn stage_warm_entry(
     res
 }
 
-/// A staged tree must carry the evidence its row claims: the row's revision verified with no
-/// pending input, for the declared adapter, the row's platform and the declared path. Anything else
-/// is an inconsistent store; nothing is normalized to the row and the old directory stays.
+/// A staged tree must carry the evidence its row claims: the row's revision with known history,
+/// for the declared adapter, the row's platform and the declared path. Anything else is an
+/// inconsistent store; nothing is normalized to the row and the old directory stays.
 /// Returns the tree's record.
 fn check_row(dir: &Path, commit: &str, platform: &PlatformKey, decl: &CacheDecl) -> Result<Option<CacheOriginMeta>> {
     let meta = CacheOriginMeta::load(dir)?;
     if adapter_evidence(&decl.adapter) == Evidence::None { return Ok(meta); }
     if let Some(meta) = &meta { meta.check_path(Path::new(&decl.path))?; }
-    if !meta.as_ref().is_some_and(|m| m.origin().is_some_and(|(c, pending)| c == commit && pending.is_empty())
+    if !meta.as_ref().is_some_and(|m| m.origin().is_some_and(|(c, _)| c == commit)
         && platform.known() && m.selected_for(&decl.adapter, platform, Path::new(&decl.path)))
     {
         bail!("row_mismatch: the saved tree is not the build its row names");
@@ -1600,11 +1570,12 @@ pub fn install_git_cache(
         let (_, effective, old_root, mut meta) = relocate_dir(&dst, origin, root, path, adapter, baseline)?;
         if adapter_is_mtime_based(adapter) {
             let displaced = displaced.and_then(|p| p.strip_prefix(root).ok()).and_then(Path::to_str);
-            let sync = sync_workspace_source_mtimes_from_git(root, path, displaced, warm, head, effective, |unbumpable, bumped_links| {
+            let owed = meta.obligations.clone();
+            let changed = sync_workspace_source_mtimes_from_git(root, path, displaced, warm, head, effective, owed.as_ref(), |unbumpable, bumped_links| {
                 verify_unbumpable_dir(&dst, root, path, Some(adapter), effective, old_root.as_deref(), unbumpable, bumped_links).map(|_| ())
             })?;
             // Keep the fetched origin and add what this checkout changed; a later save compares against it.
-            if let Some(pending) = &mut meta.obligations { pending.extend(sync.changed); }
+            if let Some(pending) = &mut meta.obligations { pending.extend(changed); }
             meta.recorded_at = file_clock(root, CtimeScope::Durable);
             meta.save(&dst)?;
         }
@@ -1738,66 +1709,55 @@ impl CacheManager {
         if history.is_none() && limit_gb.is_none() {
             return Ok(out);
         }
-        let rows: Vec<CacheEntryRecord> = repo.db.query_vec(
-            "SELECT commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at
-             FROM cache_entries WHERE cache_name = ?1",
-            params![saved.cache_name],
-            cache_entry_from_row,
-        )?;
-        let now = now_unix();
-        let key = |r: &CacheEntryRecord| (r.commit_oid.clone(), r.os.clone(), r.arch.clone(), r.toolchain.clone());
-        let protected = |r: &CacheEntryRecord| key(r) == key(saved) || r.last_used_at >= now - EVICT_PROTECT_RECENT_SECS;
-        let mut evict: BTreeMap<(String, String, String, String), (&CacheEntryRecord, &'static str)> = BTreeMap::new();
-        if let Some(keep) = history {
-            let mut groups: BTreeMap<(String, String, String), Vec<&CacheEntryRecord>> = BTreeMap::new();
-            for r in &rows {
-                groups.entry((r.os.clone(), r.arch.clone(), r.toolchain.clone())).or_default().push(r);
-            }
-            for list in groups.values_mut() {
-                list.sort_by(|a, b| b.last_used_at.cmp(&a.last_used_at)
-                    .then_with(|| b.created_at.cmp(&a.created_at))
-                    .then_with(|| b.commit_oid.cmp(&a.commit_oid)));
-                for r in list.iter().skip(keep).filter(|r| !protected(r)) {
-                    evict.insert(key(r), (r, "history"));
+        // Choose and delete in one write transaction: a touch or save in between cannot be lost.
+        let trees = repo.db.write(|tx| {
+            let rows = tx.prepare(&format!("SELECT {ENTRY_COLUMNS} FROM cache_entries WHERE cache_name = ?1"))?
+                .query_map(params![saved.cache_name], cache_entry_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let now = now_unix();
+            let key = |r: &CacheEntryRecord| (r.commit_oid.clone(), r.os.clone(), r.arch.clone(), r.toolchain.clone());
+            let protected = |r: &CacheEntryRecord| key(r) == key(saved) || r.last_used_at >= now - EVICT_PROTECT_RECENT_SECS;
+            let mut evict: BTreeMap<(String, String, String, String), (&CacheEntryRecord, &'static str)> = BTreeMap::new();
+            if let Some(keep) = history {
+                let mut groups: BTreeMap<(String, String, String), Vec<&CacheEntryRecord>> = BTreeMap::new();
+                for r in &rows {
+                    groups.entry((r.os.clone(), r.arch.clone(), r.toolchain.clone())).or_default().push(r);
+                }
+                for list in groups.values_mut() {
+                    list.sort_by(|a, b| newest_first(a, b));
+                    for r in list.iter().skip(keep).filter(|r| !protected(r)) {
+                        evict.insert(key(r), (r, "history"));
+                    }
                 }
             }
-        }
-        if let Some(gb) = limit_gb {
-            let limit = gb.saturating_mul(1024 * 1024 * 1024);
-            let mut left: Vec<&CacheEntryRecord> = rows.iter().filter(|r| !evict.contains_key(&key(r))).collect();
-            let mut total: u64 = left.iter().map(|r| r.bytes).sum();
-            left.sort_by(|a, b| a.last_used_at.cmp(&b.last_used_at).then_with(|| a.created_at.cmp(&b.created_at)));
-            for r in left {
-                if total <= limit { break; }
-                if protected(r) { continue; }
-                total -= r.bytes;
-                evict.insert(key(r), (r, "limit_gb"));
+            if let Some(gb) = limit_gb {
+                let limit = gb.saturating_mul(1024 * 1024 * 1024);
+                let mut left: Vec<&CacheEntryRecord> = rows.iter().filter(|r| !evict.contains_key(&key(r))).collect();
+                let mut total: u64 = left.iter().map(|r| r.bytes).sum();
+                left.sort_by(|a, b| newest_first(b, a));
+                for r in left {
+                    if total <= limit { break; }
+                    if protected(r) { continue; }
+                    total -= r.bytes;
+                    evict.insert(key(r), (r, "limit_gb"));
+                }
             }
-        }
-        if evict.is_empty() {
-            return Ok(out);
-        }
-        let trees: HashSet<String> = evict.values().map(|(r, _)| r.tree_id.to_hex()).collect();
-        let still_used: HashSet<String> = repo.db.write(|tx| {
-            for (r, _) in evict.values() {
+            let mut trees = BTreeSet::new();
+            for (r, reason) in evict.into_values() {
                 delete_cache_key_tx(tx, &r.commit_oid, &r.cache_name, &r.os, &r.arch, &r.toolchain)?;
+                trees.insert(r.tree_id.to_hex());
+                out.freed_bytes += r.bytes;
+                out.evicted.push(EvictedEntry {
+                    cache_name: r.cache_name.clone(), commit_oid: r.commit_oid.clone(), os: r.os.clone(),
+                    arch: r.arch.clone(), toolchain: r.toolchain.clone(), bytes: r.bytes, reason,
+                });
             }
-            let mut used = HashSet::new();
-            for t in &trees {
+            let mut unused = Vec::new();
+            for t in trees {
                 let any: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM cache_entries WHERE tree_id = ?1)", params![t], |r| r.get(0))?;
-                if any { used.insert(t.clone()); }
+                if !any { unused.push(t); }
             }
-            Ok(used)
+            Ok(unused)
         })?;
-        for (r, reason) in evict.into_values() {
-            out.freed_bytes += r.bytes;
-            out.evicted.push(EvictedEntry {
-                cache_name: r.cache_name.clone(), commit_oid: r.commit_oid.clone(), os: r.os.clone(),
-                arch: r.arch.clone(), toolchain: r.toolchain.clone(), bytes: r.bytes, reason,
-            });
-        }
-        let mut trees: Vec<_> = trees.difference(&still_used).cloned().collect();
-        trees.sort();
         for t in trees {
             if !remove_unpacked_if_unused(repo, &t)? {
                 out.in_use_skipped.push(format!("_unpacked/{t}"));
@@ -1805,6 +1765,11 @@ impl CacheManager {
         }
         Ok(out)
     }
+}
+
+/// Most recently used first; ties by creation, then commit.
+fn newest_first(a: &CacheEntryRecord, b: &CacheEntryRecord) -> std::cmp::Ordering {
+    b.last_used_at.cmp(&a.last_used_at).then_with(|| b.created_at.cmp(&a.created_at)).then_with(|| b.commit_oid.cmp(&a.commit_oid))
 }
 
 pub fn ensure_unpacked_tree(repo: &Repo, tree_id: &ObjectId) -> Result<PathBuf> {
@@ -1917,9 +1882,10 @@ fn dir_times(dir: &Path) -> std::io::Result<Vec<(PathBuf, SystemTime)>> {
 /// Newest output time under `dir`, directories included, rounded up to whole seconds. `None`
 /// means no outputs. Relocation writes into directories, so each one first gets back the exact
 /// time `times` read after the copy, which a directory output (Ninja) relies on. A link counts
-/// with the time of its target, as build tools read it. An unreadable entry or a time the
-/// filesystem does not keep is an error: the restore fails before it installs the graph.
-fn settle_restored_outputs(dir: &Path, times: Vec<(PathBuf, SystemTime)>) -> std::io::Result<Option<i64>> {
+/// with the time of its target, as build tools read it. An unreadable entry, a time the
+/// filesystem does not keep, or an output not older than the batch's `fresh` source time is an
+/// error: the restore fails before it installs the graph.
+fn settle_restored_outputs(dir: &Path, times: Vec<(PathBuf, SystemTime)>, fresh: SystemTime) -> std::io::Result<Option<i64>> {
     for (d, time) in times {
         // Relocation removes the directories of units it invalidates.
         match fs::File::open(&d) {
@@ -1947,7 +1913,9 @@ fn settle_restored_outputs(dir: &Path, times: Vec<(PathBuf, SystemTime)>) -> std
                     Err(e) => return Err(e),
                 }
             } else { lmeta };
-            if let Ok(t) = meta.modified()?.duration_since(UNIX_EPOCH) {
+            let modified = meta.modified()?;
+            if modified >= fresh { return Err(std::io::Error::other(format!("cached output {} is not older than this machine's clock", path.display()))); }
+            if let Ok(t) = modified.duration_since(UNIX_EPOCH) {
                 let secs = t.as_secs() as i64 + i64::from(t.subsec_nanos() > 0);
                 newest = Some(newest.map_or(secs, |cur| cur.max(secs)));
             }
@@ -1962,14 +1930,12 @@ fn git_out(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
 }
 
 /// Files and links of `rev` in the native Git checkout at `root`.
-fn git_tree(root: &Path, rev: &str) -> Option<Vec<(String, Option<GitOid>)>> {
+fn git_tree(root: &Path, rev: &str) -> Option<Listing> {
     let tree = git_out(root, &["ls-tree", "-r", "-z", rev])?;
     std::str::from_utf8(&tree).ok()?.split_terminator('\0').filter_map(|row| {
         let (header, path) = row.split_once('\t')?;
-        let mut fields = header.split_whitespace();
-        match (fields.next()?, fields.next()?, fields.next()?) {
-            ("120000", ..) => Some(Some((path.to_owned(), None))),
-            (_, "blob", oid) => Some(GitOid::from_hex(oid).ok().map(|oid| (path.to_owned(), Some(oid)))),
+        match header.split_whitespace().collect::<Vec<_>>()[..] {
+            [mode, "blob", oid] => Some(GitOid::from_hex(oid).ok().map(|oid| (path.to_owned(), (oid, mode == "120000")))),
             _ => None,
         }
     }).collect()
@@ -2075,52 +2041,76 @@ fn unlink_managed_symlinks_in(
     Ok(())
 }
 
-/// Result of synchronizing workspace source `mtime`s against a warm cache's baseline.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SourceMtimeSyncReport {
-    pub unchanged_clamped: usize,
-    pub changed_bumped: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unbumpable: Vec<String>,
-    /// Changed inputs and the time they were given.
-    #[serde(skip)]
-    pub changed: BTreeMap<String, Stamp>,
+/// The files and links of a revision: path → (blob, whether it is a link).
+pub type Listing = BTreeMap<String, (GitOid, bool)>;
+
+/// Where a batch reads revisions: Layr history, or the native Git checkout it restores into.
+#[derive(Clone, Copy)]
+enum History<'a> { Layr(&'a Repo), Git(&'a Path) }
+
+impl History<'_> {
+    fn listing(self, commit: &str) -> Result<Listing> {
+        match self {
+            Self::Layr(repo) => repo.committed_tree(commit),
+            Self::Git(root) => git_tree(root, commit).ok_or_else(|| anyhow!(no_history())),
+        }
+    }
+
+    fn diff(self, from: &str, to: &str) -> Result<HashSet<String>> {
+        if from == to { return Ok(HashSet::new()); }
+        let paths = match self {
+            Self::Layr(repo) => repo.changed_paths_between(from, to)?,
+            Self::Git(root) => git_out(root, &["diff", "--name-only", "--no-renames", "-z", from, to])
+                .and_then(|d| String::from_utf8(d).ok()).map(|d| d.split_terminator('\0').map(str::to_owned).collect()),
+        };
+        Ok(paths.ok_or_else(|| anyhow!(no_history()))?.into_iter().collect())
+    }
 }
 
-type SourcePaths = (Vec<(String, GitOid)>, HashSet<String>);
+fn no_history() -> crate::adapters::MtimeUnavailable {
+    crate::adapters::MtimeUnavailable("cannot verify changed inputs: source history unavailable".into())
+}
 
-/// All restored graphs share one source tree. An exact hit must never
-/// backdate inputs that changed since another graph's ancestor.
+/// The one clock plan of a restore. All restored graphs share one source tree, so each input gets
+/// one time that is right for every graph:
+/// * L: an input that differs from a graph's commit, is dirty, or carries an obligation of unknown
+///   time gets the batch's fresh time: after every restored output, never in the future;
+/// * P: an input a graph carries an obligation for gets at least that time, which is already a
+///   source time, and goes back to exactly it when nothing needs it newer;
+/// * U: any other clean input goes just below the outputs of every graph with the same file.
+///
+/// Mandatory times (L, P) are written and read back while the graph can still roll back; optional
+/// lowering (P, U) runs in `finish`, which then records each graph's evidence once.
 #[derive(Default)]
 pub struct RestoreBatch {
     head: Option<String>,
     /// An explicit warm must report a failed restore to the caller.
     pub explicit: bool,
-    commits: HashSet<String>,
-    changed: HashSet<String>,
     workspace: Option<LineRecord>,
+    fresh: Option<SystemTime>,
+    /// Inputs whose entries may differ from HEAD: fresh, with every directory above them.
     dirty: Vec<String>,
-    clean: Option<Vec<(String, SystemTime)>>,
-    baseline: Option<i64>,
-    live_floor: Option<i64>,
-    lower: Option<i64>,
-    /// Paths that must stay newer than every output: dirty, edited, or changed for a live graph.
-    fixed: HashSet<String>,
-    /// Paths changed between each restored entry's commit and HEAD.
+    /// Untracked names: the directories above them get the fresh time; they keep their own.
+    untracked: Vec<String>,
+    listings: BTreeMap<String, Listing>,
+    /// Paths changed between each restored graph's commit and HEAD.
     diffs: BTreeMap<String, HashSet<String>>,
-    /// `(entry commit, baseline, newest output second)` of each restored mtime-based cache.
-    /// `None` when the cache has no outputs.
+    /// Clean committed files and their time, from the one scan of the checkout.
+    clean: Option<Vec<(String, SystemTime)>>,
+    /// The time of every file of a freshly mounted lower layer.
+    lower: Option<i64>,
+    live_floor: Option<i64>,
+    /// L inputs and the time each was given (`None`: none could be).
+    bumped: BTreeMap<String, Option<SystemTime>>,
+    /// L inputs that are never lowered: dirty, edited, link targets, and changed for a live graph.
+    fixed: HashSet<String>,
+    /// P of each input.
+    replay: BTreeMap<String, SystemTime>,
+    /// `(commit, baseline, newest output second)` of each restored graph. `None`: no outputs.
     restored: Vec<(String, i64, Option<i64>)>,
-    /// Timestamps this batch gave to changed paths.
-    bumped: BTreeMap<String, SystemTime>,
-    /// Changed paths in this batch whose mtime could not be bumped (e.g. external/dir/dangling symlinks).
     unbumpable: HashSet<String>,
-    /// Changed direct symlinks whose in-workspace target was bumped (Cargo still checks dep-info).
+    /// Changed links whose in-workspace target got the fresh time (Cargo still checks dep-info).
     bumped_links: HashSet<String>,
-    /// Authoritative committed regular source paths keyed by `head`, populated lazily on symlink hits.
-    tracked_sources: Option<(String, HashSet<String>)>,
-    /// Committed symlinks per cached commit OID, so symlink->file or symlink->deleted transitions are caught.
-    warm_symlinks: BTreeMap<String, HashSet<String>>,
     /// Evidence `finish` installs in each restored or cold graph.
     stamps: Vec<(PathBuf, CacheOriginMeta)>,
 }
@@ -2145,106 +2135,86 @@ impl RestoreBatch {
         Self { head: line.layer_heads.get("main").cloned(), dirty: line.dirty_paths.clone(), ..Default::default() }
     }
 
-    /// A rename can replace a source with an older file. Use the same
-    /// freshness rule for a copied build and a restored snapshot.
-    fn changed_inputs(&self, repo: &Repo, from: Option<&str>, to: Option<&str>) -> Result<HashSet<String>> {
-        let mut paths: HashSet<_> = self.dirty.iter().cloned().collect();
-        if let (Some(from), Some(to)) = (from, to) && from != to {
-            if let Some(d) = self.diffs.get(from) {
-                paths.extend(d.iter().cloned());
-            } else {
-                paths.extend(repo.changed_paths_between(from, to)?.context("missing source history")?);
-            }
-        }
-        Ok(paths)
+    /// The L time of this batch, read once from the clock.
+    fn fresh(&mut self) -> SystemTime { *self.fresh.get_or_insert_with(SystemTime::now) }
+
+    fn load(&mut self, history: History, commit: &str) -> Result<()> {
+        if !self.listings.contains_key(commit) { self.listings.insert(commit.to_owned(), history.listing(commit)?); }
+        Ok(())
     }
 
-    fn mark_changed(
-        &mut self,
-        repo: &Repo,
-        root: &Path,
-        head: Option<&str>,
-        warm: Option<&str>,
-        relevant: &HashSet<String>,
-        time: SystemTime,
+    /// Write the mandatory times for one graph of `warm` (`None`: a live copy of unknown origin)
+    /// in the checkout at `root`. `eff` is the graph's oldest comparison point (`None`: a live copy,
+    /// whose checkout is not scanned); `owed` its obligations. Returns the links its adapter must
+    /// check: those that could not be given a time, and those that changed or whose target did.
+    fn prepare(
+        &mut self, history: History, root: &Path, warm: Option<&str>, eff: Option<i64>, owed: Option<&BTreeMap<String, Stamp>>,
     ) -> Result<(Vec<String>, Vec<String>)> {
-        let fresh: HashSet<String> = relevant.iter().filter(|p| !self.changed.contains(*p)).cloned().collect();
-        let tracked = &mut self.tracked_sources;
-        let (_, targets, new_unbumpable, new_bumped_links) = bump_changed(root, &fresh, &[], time, |rel| {
-            let Some(h) = head else { return Ok(false); };
-            if tracked.as_ref().is_none_or(|(cached_head, _)| cached_head != h) {
-                let set = repo.committed_source_blobs(h)?.into_iter().map(|(p, _)| p).collect();
-                *tracked = Some((h.to_owned(), set));
-            }
-            Ok(tracked.as_ref().is_some_and(|(_, set)| set.contains(rel)))
-        })?;
-        for p in fresh.iter().chain(&targets) {
-            if !new_unbumpable.contains(p) { self.bumped.insert(p.clone(), time); }
+        let fresh = self.fresh();
+        let head = self.head.clone();
+        let (warm, head) = (warm.or(head.as_deref()), head.as_deref());
+        let diff = match (warm, head) {
+            (Some(w), _) if self.diffs.contains_key(w) => self.diffs[w].clone(),
+            (Some(w), Some(h)) => history.diff(w, h)?,
+            _ => HashSet::new(),
+        };
+        if let Some(w) = warm { self.diffs.insert(w.to_owned(), diff.clone()); }
+        let mut uncertain: HashSet<String> = self.dirty.iter().cloned().collect();
+        let mut owed_times = Vec::new();
+        for (p, &(secs, nanos)) in owed.into_iter().flatten() {
+            let time = UNIX_EPOCH + Duration::new(secs.max(0) as u64, nanos);
+            if (secs, nanos) == (0, 0) || time > fresh { uncertain.insert(p.clone()); } else if !diff.contains(p) { owed_times.push((p, time)); }
         }
-        self.fixed.extend(targets.iter().cloned());
-        self.unbumpable.extend(new_unbumpable);
-        self.bumped_links.extend(new_bumped_links);
-        self.changed.extend(fresh.into_iter().chain(targets));
-        let mut unbump: Vec<String> = relevant.iter().filter(|p| self.unbumpable.contains(*p)).cloned().collect();
-        let mut links: HashSet<String> = relevant.iter().filter(|p| self.bumped_links.contains(*p)).cloned().collect();
-        if let Some(w) = warm && !relevant.is_empty() {
-            if !self.warm_symlinks.contains_key(w) {
-                self.warm_symlinks.insert(w.to_owned(), repo.committed_symlinks(w)?);
+        if let Some(head) = head && self.clean.is_none() && eff.is_some_and(|eff| self.lower.is_none_or(|ts| ts >= eff)) {
+            self.load(history, head)?;
+            let files: Vec<_> = self.listings[head].iter().filter(|(_, e)| !e.1).map(|(p, e)| (p.clone(), e.0)).collect();
+            self.clean = Some(classify_sources(root, &files, &mut uncertain));
+        }
+        let root_dir = RootDir::open(root)?;
+        // P: raise to the obligation time now; `finish` may lower to it. A link or a missing input
+        // has no time of its own to replay.
+        let mut replayed = Vec::new();
+        for (p, time) in owed_times {
+            if uncertain.contains(p) || self.bumped.contains_key(p) { continue; }
+            match set_regular_file_mtime(&root_dir, Path::new(p), time, None) {
+                Ok(SetMtime::Updated) => {
+                    let at = self.replay.entry(p.clone()).or_insert(time);
+                    *at = (*at).max(time);
+                    replayed.push(p.as_str());
+                }
+                Ok(_) => { uncertain.insert(p.clone()); }
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => { uncertain.insert(p.clone()); }
+                Err(e) => return Err(e).with_context(|| format!("cannot replay the time of '{p}'")),
             }
-            if let Some(ws) = self.warm_symlinks.get(w) {
-                for p in relevant { if ws.contains(p) && !self.unbumpable.contains(p) { links.insert(p.clone()); } }
-            }
+        }
+        let latest = replayed.iter().filter_map(|p| self.replay.get(*p)).max().copied();
+        if let Some(latest) = latest { bump_dirs(&root_dir, replayed.iter().flat_map(|p| ancestors(p)), latest)?; }
+        // L, with every input fixed so far: each graph's adapter checks the links among them.
+        let mut relevant: HashSet<String> = uncertain.iter().chain(&diff).chain(self.bumped.keys()).cloned().collect();
+        let (warm, head) = (warm.filter(|_| !relevant.is_empty()), head.filter(|_| !relevant.is_empty()));
+        for commit in warm.iter().chain(&head) { self.load(history, commit)?; }
+        let (old, new) = (warm.map(|w| &self.listings[w]), head.map(|h| &self.listings[h]));
+        let dirs = old.zip(new).map(|(old, new)| membership_dirs(old, new, &diff)).unwrap_or_default();
+        let is_source = |rel: &str| new.and_then(|l| l.get(rel)).is_some_and(|e| !e.1);
+        let dirs = dirs.into_iter().chain(uncertain.iter().chain(&self.untracked).flat_map(|p| ancestors(p)).map(str::to_owned));
+        let (targets, unbumpable, links) = bump_changed(&root_dir, root, &relevant, dirs, fresh, is_source)?;
+        for p in relevant.iter().chain(&targets) {
+            self.bumped.insert(p.clone(), (!unbumpable.contains(p)).then_some(fresh));
+        }
+        self.fixed.extend(uncertain.into_iter().chain(targets));
+        self.unbumpable.extend(unbumpable);
+        self.bumped_links.extend(links);
+        let (mut unbump, mut links): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+        for p in relevant.drain() {
+            if self.unbumpable.contains(&p) { unbump.push(p); } else if self.bumped_links.contains(&p) || old.and_then(|l| l.get(&p)).is_some_and(|e| e.1) { links.push(p); }
         }
         unbump.sort();
-        let mut links: Vec<String> = links.into_iter().collect();
         links.sort();
         Ok((unbump, links))
     }
 
-    fn prepare_live(&mut self, repo: &Repo, root: &Path, origin: Option<&str>) -> Result<(Vec<String>, Vec<String>)> {
-        let head = self.head.clone();
-        let mut paths = self.changed_inputs(repo, origin, head.as_deref())?;
-        if let Some(origin) = origin { self.diffs.entry(origin.to_owned()).or_insert_with(|| paths.clone()); }
-        paths.extend(self.dirty.iter().cloned());
-        paths.extend(self.fixed.iter().cloned());
-        self.fixed.extend(paths.iter().cloned());
-        self.mark_changed(repo, root, head.as_deref(), origin.or(head.as_deref()), &paths, SystemTime::now())
-    }
-
-    /// Keep the previous directory available for rollback until all mandatory
-    /// timestamps for this graph have been applied. Never backdate a source here.
-    fn prepare(&mut self, repo: &Repo, root: &Path, warm: &str, head: &str, baseline: i64) -> Result<(Vec<String>, Vec<String>)> {
-        // Fresh FUSE lower files already predate the outputs. No source tree
-        // walk, hashing, or copy-up is needed for unchanged paths.
-        let scan = self.clean.is_none() && self.lower.is_none_or(|ts| ts >= baseline);
-        if !scan && self.commits.contains(warm) {
-            let mut relevant: HashSet<String> = self.dirty.iter().cloned().collect();
-            self.fixed.extend(relevant.iter().cloned());
-            if let Some(d) = self.diffs.get(warm) { relevant.extend(d.iter().cloned()); }
-            relevant.extend(self.fixed.iter().cloned());
-            return self.mark_changed(repo, root, Some(head), Some(warm), &relevant, changed_mtime(baseline));
-        }
-        let mut fixed: HashSet<String> = self.dirty.iter().cloned().collect();
-        let diff = match self.diffs.get(warm) {
-            Some(d) => d.clone(),
-            None if warm == head => HashSet::new(),
-            None => repo.changed_paths_between(warm, head)?.context("missing source history")?.into_iter().collect(),
-        };
-        self.diffs.insert(warm.to_owned(), diff.clone());
-        // Classify every tracked file. A file changed for one cache can be unchanged for another.
-        let clean = if scan { Some(classify_sources(root, &repo.committed_source_blobs(head)?, &mut fixed)) } else { None };
-        self.fixed.extend(fixed.iter().cloned());
-        let mut relevant: HashSet<String> = self.fixed.iter().cloned().collect();
-        relevant.extend(diff);
-        let res = self.mark_changed(repo, root, Some(head), Some(warm), &relevant, changed_mtime(baseline))?;
-        if scan { self.clean = clean; }
-        Ok(res)
-    }
-
     /// A restored mtime graph: its commit, baseline and newest output second (`None`: no outputs).
     fn restored_graph(&mut self, from: &str, baseline: i64, newest: Option<i64>) {
-        self.commits.insert(from.to_owned());
-        self.baseline = Some(self.baseline.map_or(baseline, |old| old.min(baseline)));
         self.restored.push((from.to_owned(), baseline, newest));
     }
 
@@ -2268,25 +2238,21 @@ impl RestoreBatch {
         let selected = || CacheOriginMeta::selected(&decl.adapter, report.platform.as_ref(), Path::new(&decl.path));
         let meta = if report.warm_hit {
             let mut meta = CacheOriginMeta::load(&report.native_dir)?.unwrap_or_default();
-            if let Some(commit) = meta.origin().map(|(c, _)| c.to_owned()) && let Some(pending) = &mut meta.obligations {
-                pending.extend(self.pending(&commit));
-            }
+            if meta.origin().is_some() && let Some(owed) = &mut meta.obligations { owed.extend(self.pending()); }
             meta
         } else if report.cold_fallback {
             selected()
         } else {
-            CacheOriginMeta { version: ORIGIN_VERSION, obligations: Some(self.pending(&head)), source_commit: Some(head), ..selected() }
+            CacheOriginMeta { version: ORIGIN_VERSION, obligations: Some(self.pending().collect()), source_commit: Some(head), ..selected() }
         };
         report.origin = Some(meta.clone());
         self.stamps.push((report.native_dir.clone(), meta));
         Ok(())
     }
 
-    /// Paths a graph of `commit` must treat as changed (dirt, edits and the restored difference),
-    /// with the time this batch gave them.
-    fn pending(&self, commit: &str) -> BTreeMap<String, Stamp> {
-        self.dirty.iter().chain(&self.fixed).chain(self.diffs.get(commit).into_iter().flatten())
-            .map(|rel| (rel.clone(), self.bumped.get(rel).map_or((0, 0), |t| stamp_of(*t)))).collect()
+    /// Every input this batch gave the fresh time, with the time it has.
+    fn pending(&self) -> impl Iterator<Item = (String, Stamp)> + '_ {
+        self.bumped.iter().map(|(p, t)| (p.clone(), t.map_or((0, 0), stamp_of)))
     }
 
     /// A live graph can be older than HEAD even when its sources are clean.
@@ -2299,139 +2265,99 @@ impl RestoreBatch {
         }
     }
 
-    /// Give each clean source the oldest time that is correct for every restored cache:
-    /// older than the outputs of each cache whose commit has the same file, and newer
-    /// than the outputs of each cache whose commit has a different file. When no time
-    /// meets both, the file keeps its newer time and the affected caches rebuild.
-    ///
-    /// Then install each graph's evidence, stamped after the last source time this batch sets.
-    /// The restore fails when a write fails. The graph then keeps the record saved with its tree,
-    /// which has no `recorded_at`, so a later save reads its history as unknown.
+    /// Lower what may be lowered, then install each graph's evidence once, stamped after the last
+    /// source time this batch sets, with the time each of its pending inputs has then. The restore
+    /// fails when a write fails. The graph then keeps the record saved with its tree, which has no
+    /// `recorded_at`, so a later save reads its history as unknown.
     pub fn finish(&mut self, root: &Path) -> Result<()> {
-        self.lower_clean(root);
-        if self.stamps.is_empty() { return Ok(()); }
+        let lowered = self.lower(root);
+        self.bumped.extend(lowered.into_iter().map(|(p, t)| (p, Some(t))));
         let recorded_at = file_clock(root, CtimeScope::Durable);
-        for (dir, meta) in self.stamps.drain(..) {
+        let pending: Vec<_> = self.pending().collect();
+        for (dir, mut meta) in std::mem::take(&mut self.stamps) {
+            if meta.origin().is_some() && let Some(owed) = &mut meta.obligations { owed.extend(pending.iter().cloned()); }
             CacheOriginMeta { recorded_at, ..meta }.save(&dir)?;
         }
         Ok(())
     }
 
-    fn lower_clean(&self, root: &Path) {
-        let Some(clean) = &self.clean else { return };
-        if self.restored.is_empty() { return; }
-        let Ok(root_dir) = RootDir::open(root) else { return };
-        clean.par_iter().for_each(|(rel, time)| {
-            if self.fixed.contains(rel) { return; }
-            let (mut lower, mut upper) = (None::<i64>, self.live_floor);
+    /// Optional lowering. An input with an obligation goes back to exactly its latest one; any other
+    /// clean input to the oldest time that is correct for every restored graph: older than the
+    /// outputs of each graph whose commit has the same file, and newer than the outputs of each
+    /// graph whose commit has another. When no time meets both, or a live graph may need the input
+    /// newer, it keeps its time. Returns the L inputs it lowered and their time.
+    fn lower(&self, root: &Path) -> Vec<(String, SystemTime)> {
+        let Ok(root_dir) = RootDir::open(root) else { return Vec::new() };
+        let live = |time: SystemTime| self.live_floor.is_some_and(|ts| time >= UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64));
+        let lower = |rel: &str, target: SystemTime, time: SystemTime| !live(time) && Repo::validate_workspace_rel_path(root, rel).is_ok()
+            && matches!(set_regular_file_mtime(&root_dir, Path::new(rel), target, Some(time)), Ok(SetMtime::Updated));
+        self.replay.par_iter().filter(|(p, _)| !self.bumped.contains_key(*p)).for_each(|(rel, &target)| {
+            if let Ok(time) = root.join(rel).symlink_metadata().and_then(|m| m.modified()) { lower(rel, target, time); }
+        });
+        let Some(clean) = self.clean.as_ref().filter(|_| !self.restored.is_empty()) else { return Vec::new() };
+        clean.par_iter().filter(|(rel, _)| !self.fixed.contains(rel) && !self.replay.contains_key(rel)).filter_map(|(rel, time)| {
+            let (mut floor, mut upper) = (None::<i64>, self.live_floor);
             for (commit, baseline, newest) in &self.restored {
                 if self.diffs.get(commit).is_none_or(|d| d.contains(rel)) {
                     let Some(newest) = newest else { continue };
-                    let newest = (*newest).max(*baseline);
-                    lower = Some(lower.map_or(newest, |l| l.max(newest)));
+                    floor = floor.max(Some((*newest).max(*baseline)));
                 } else {
                     upper = Some(upper.map_or(*baseline, |u| u.min(*baseline)));
                 }
             }
-            let Some(target) = upper.map(|u| u.saturating_sub(1)).filter(|&t| t >= 1) else { return };
-            if lower.is_some_and(|l| l.saturating_add(2) > target) { return; }
-            if self.live_floor.is_some_and(|ts| *time >= UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64)) { return; }
-            if Repo::validate_workspace_rel_path(root, rel).is_err() { return; }
-            let expected = self.bumped.get(rel).copied().unwrap_or(*time);
-            let _ = set_regular_file_mtime(&root_dir, Path::new(rel), UNIX_EPOCH + Duration::from_secs(target as u64), Some(expected));
-        });
+            let target = upper.map(|u| u.saturating_sub(1)).filter(|&t| t >= 1 && floor.is_none_or(|l| l.saturating_add(2) <= t))?;
+            let target = UNIX_EPOCH + Duration::from_secs(target as u64);
+            let time = self.bumped.get(rel).copied().flatten().unwrap_or(*time);
+            (lower(rel, target, time) && self.bumped.contains_key(rel)).then(|| (rel.clone(), target))
+        }).collect()
     }
 }
 
-/// Inspect a native Git checkout without importing its history into Layr, running `verify` on
-/// any unbumpable paths or bumped symlinks BEFORE backdating clean sources and rejecting missing history.
-/// `cache` is the restored cache's path in `root`.
-pub fn sync_workspace_source_mtimes_from_git_checked(
-    root: &Path, cache: &str, warm: &str, head: &str, baseline: i64,
+/// Plan the native Git checkout at `root` for one graph of `warm`, without importing its history
+/// into Layr: its status is dirt, and untracked files are new to the directories above them.
+/// `verify` checks unbumpable paths and bumped links before any clean source is lowered; missing
+/// history fails. `cache` (and a `displaced` old copy) is the graph's path in `root`. Returns the
+/// graph's new pending inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_workspace_source_mtimes_from_git(
+    root: &Path, cache: &str, displaced: Option<&str>, warm: &str, head: &str, baseline: i64, owed: Option<&BTreeMap<String, Stamp>>,
     verify: impl FnOnce(&[String], &[String]) -> Result<()>,
-) -> Result<SourceMtimeSyncReport> {
-    sync_workspace_source_mtimes_from_git(root, cache, None, warm, head, baseline, verify)
+) -> Result<BTreeMap<String, Stamp>> {
+    if !root.is_dir() { return Ok(BTreeMap::new()); }
+    let git = |args: &[&str]| git_out(root, args).and_then(|o| String::from_utf8(o).ok()).ok_or_else(|| anyhow!(no_history()));
+    let status = git(&["status", "--porcelain", "--no-renames", "--untracked-files=no", "-z"])?;
+    let dirty = status.split_terminator('\0').map(|e| e.get(3..).map(str::to_owned)).collect::<Option<_>>().ok_or_else(|| anyhow!(no_history()))?;
+    // List every untracked file, since Git folds a directory without tracked files into one name.
+    // Exclude only the cache and any exact displaced old cache, literally.
+    let excludes: Vec<String> = [Some(cache), displaced].into_iter().flatten().map(|p| format!(":(exclude,literal){}", p.trim_end_matches('/'))).collect();
+    let args: Vec<&str> = ["ls-files", "--others", "--exclude-standard", "-z", "--"].into_iter().chain(excludes.iter().map(String::as_str)).collect();
+    let untracked = git(&args)?.split_terminator('\0').map(str::to_owned).collect();
+    let mut batch = RestoreBatch { head: Some(head.to_owned()), dirty, untracked, ..Default::default() };
+    let (unbumpable, links) = batch.prepare(History::Git(root), root, Some(warm), Some(baseline), owed)?;
+    if !unbumpable.is_empty() || !links.is_empty() { verify(&unbumpable, &links)?; }
+    batch.restored_graph(warm, baseline, None);
+    let lowered = batch.lower(root);
+    batch.bumped.extend(lowered.into_iter().map(|(p, t)| (p, Some(t))));
+    Ok(batch.pending().collect())
 }
 
-fn sync_workspace_source_mtimes_from_git(
-    root: &Path, cache: &str, displaced: Option<&str>, warm: &str, head: &str, baseline: i64,
-    verify: impl FnOnce(&[String], &[String]) -> Result<()>,
-) -> Result<SourceMtimeSyncReport> {
-    if !root.is_dir() { return Ok(SourceMtimeSyncReport::default()); }
-    let git = |args: &[&str]| git_out(root, args);
-    let paths = || -> Option<(SourcePaths, HashSet<String>, Vec<String>)> {
-        let mut changed = HashSet::new();
-        if warm != head {
-            let diff = git(&["diff", "--name-only", "--no-renames", "-z", warm, head])?;
-            changed.extend(std::str::from_utf8(&diff).ok()?.split_terminator('\0').map(str::to_owned));
-        }
-        let status = git(&["status", "--porcelain", "--no-renames", "--untracked-files=no", "-z"])?;
-        for entry in std::str::from_utf8(&status).ok()?.split_terminator('\0') {
-            changed.insert(entry.split_at_checked(3)?.1.to_owned());
-        }
-        // Untracked files are never given a time, yet each is new to the directories above it,
-        // which do get one. List every file, since Git folds a directory without tracked files
-        // into one name. Exclude only the cache and any exact displaced old cache literally.
-        let cache_excl = format!(":(exclude,literal){}", cache.trim_end_matches('/'));
-        let displaced_excl = displaced.map(|d| format!(":(exclude,literal){}", d.trim_end_matches('/')));
-        let mut ls_args = vec!["ls-files", "--others", "--exclude-standard", "-z", "--", &cache_excl];
-        if let Some(d) = &displaced_excl { ls_args.push(d); }
-        let others = git(&ls_args)?;
-        let untracked = std::str::from_utf8(&others).ok()?.split_terminator('\0').map(str::to_owned).collect();
-        let (mut blobs, mut warm_links) = (Vec::new(), HashSet::new());
-        for (path, oid) in git_tree(root, head)? {
-            match oid {
-                Some(oid) => blobs.push((path, oid)),
-                None if warm == head => { warm_links.insert(path); }
-                None => {}
-            }
-        }
-        if warm != head {
-            warm_links.extend(git_tree(root, warm)?.into_iter().filter(|(_, oid)| oid.is_none()).map(|(path, _)| path));
-        }
-        Some(((blobs, changed), warm_links, untracked))
-    };
-    let (paths, warm_links, untracked) = match paths() {
-        Some((p, wl, u)) => (Some(p), wl, u),
-        None => (None, HashSet::new(), Vec::new()),
-    };
-    apply_source_mtimes_checked(root, baseline, paths, &[], &untracked, &warm_links, verify)
+fn ancestors(rel: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(rel), |p| (!p.is_empty()).then(|| p.rfind('/').map_or("", |i| &p[..i]))).skip(1)
 }
 
-#[cfg(test)]
-fn apply_source_mtimes(root: &Path, baseline: i64, paths: Option<SourcePaths>, dirty: &[String]) -> Result<SourceMtimeSyncReport> {
-    apply_source_mtimes_checked(root, baseline, paths, dirty, &[], &HashSet::new(), |_, _| Ok(()))
-}
-
-/// `untracked`: names whose directories get the time, while they keep their own.
-fn apply_source_mtimes_checked(
-    root: &Path, baseline: i64, paths: Option<SourcePaths>, dirty: &[String], untracked: &[String], warm_links: &HashSet<String>,
-    verify: impl FnOnce(&[String], &[String]) -> Result<()>,
-) -> Result<SourceMtimeSyncReport> {
-    let new = changed_mtime(baseline);
-    let Some((blobs, mut changed)) = paths else {
-        bail!(crate::adapters::MtimeUnavailable("cannot verify changed inputs: git history unavailable".into()));
-    };
-    changed.extend(dirty.iter().cloned());
-    let clean = classify_sources(root, &blobs, &mut changed);
-    let mut tracked: Option<HashSet<&str>> = None;
-    let (changed_bumped, targets, unbumpable_set, mut bumped_links_set) = bump_changed(root, &changed, untracked, new, |rel| {
-        Ok(tracked
-            .get_or_insert_with(|| blobs.iter().map(|(p, _)| p.as_str()).collect())
-            .contains(rel))
-    })?;
-    for p in &changed {
-        if warm_links.contains(p) && !unbumpable_set.contains(p) { bumped_links_set.insert(p.clone()); }
+/// The directories whose entries changed between `old` and `new` for the changed `paths`: the
+/// parent of each path added, removed or retyped, and above it each directory added or removed.
+/// A path whose content alone changed leaves its directory as it was.
+fn membership_dirs(old: &Listing, new: &Listing, paths: &HashSet<String>) -> BTreeSet<String> {
+    let has_dir = |l: &Listing, d: &str| l.range(format!("{d}/")..).next().is_some_and(|(k, _)| k.strip_prefix(d).is_some_and(|r| r.starts_with('/')));
+    let mut dirs = BTreeSet::new();
+    for p in paths {
+        if old.get(p).zip(new.get(p)).is_some_and(|(a, b)| a.1 == b.1) { continue; }
+        for d in ancestors(p) {
+            if !dirs.insert(d.to_owned()) || d.is_empty() || (has_dir(old, d) && has_dir(new, d)) { break; }
+        }
     }
-    changed.extend(targets);
-    let mut unbumpable: Vec<String> = unbumpable_set.into_iter().collect();
-    let mut bumped_links: Vec<String> = bumped_links_set.into_iter().collect();
-    unbumpable.sort();
-    bumped_links.sort();
-    if !unbumpable.is_empty() || !bumped_links.is_empty() { verify(&unbumpable, &bumped_links)?; }
-    let unchanged_clamped = clamp_clean(root, &clean, &changed, baseline, None);
-    let changed = changed.into_iter().map(|p| (p, stamp_of(new))).collect();
-    Ok(SourceMtimeSyncReport { unchanged_clamped, changed_bumped, unbumpable, changed })
+    dirs
 }
 
 fn classify_sources(root: &Path, files: &[(String, GitOid)], changed: &mut HashSet<String>) -> Vec<(String, SystemTime)> {
@@ -2452,6 +2378,17 @@ fn classify_sources(root: &Path, files: &[(String, GitOid)], changed: &mut HashS
         });
     changed.extend(modified);
     clean
+}
+
+/// Publishing a graph at `head` keeps an obligation's time only while the input in the checkout is
+/// `head`'s file (`at`): outputs built from another content need a fresh time. Without the checkout
+/// and its revision, the history of pending inputs is unknown.
+pub(crate) fn settle_owed(meta: &mut CacheOriginMeta, at: Option<(&Path, &Listing)>) {
+    let Some(owed) = meta.obligations.as_mut().filter(|o| !o.is_empty()) else { return };
+    let Some((root, listing)) = at else { meta.obligations = None; return };
+    let files: Vec<_> = owed.keys().filter_map(|p| listing.get(p).filter(|e| !e.1).map(|e| (p.clone(), e.0))).collect();
+    let clean: HashSet<String> = classify_sources(root, &files, &mut HashSet::new()).into_iter().map(|(p, _)| p).collect();
+    owed.iter_mut().filter(|(p, _)| !clean.contains(*p)).for_each(|(_, s)| *s = (0, 0));
 }
 
 /// Resolve a direct relative symlink `rel` strictly inside `root` without following chained
@@ -2495,76 +2432,55 @@ fn resolve_in_workspace_target(root: &RootDir, rel: &str) -> Result<Option<Strin
     }
 }
 
-/// Bump mtime on every changed regular input and every tracked in-workspace symlink target, and on
-/// the directories above them and above each `untracked` name.
-/// Symlinks that cannot be safely bumped (external, dangling, directory, cyclic, untracked,
-/// or behind a symlinked parent) are returned in `unbumpable` for adapter dep-graph checks.
+/// Give `time` to every changed regular input older than it, to every tracked in-workspace target
+/// of a changed link, and to every existing directory of `dirs`, reading each write back.
+/// Returns the targets, the links that could not be given a time (external, dangling, directory,
+/// cyclic, untracked, or behind a linked parent), and the links whose target got it.
 fn bump_changed(
-    root: &Path,
-    changed: &HashSet<String>,
-    untracked: &[String],
-    time: SystemTime,
-    mut is_source: impl FnMut(&str) -> Result<bool>,
-) -> Result<(usize, Vec<String>, HashSet<String>, HashSet<String>)> {
-    let root_dir = RootDir::open(root)?;
+    root_dir: &RootDir, root: &Path, changed: &HashSet<String>, dirs: impl Iterator<Item = String>, time: SystemTime,
+    is_source: impl Fn(&str) -> bool,
+) -> Result<(Vec<String>, HashSet<String>, HashSet<String>)> {
     let links = std::sync::Mutex::new(Vec::new());
     let unbumpable = std::sync::Mutex::new(HashSet::new());
-    let mut bumped: usize = changed.par_iter().map(|rel| -> Result<usize> {
-        let norm = layr_core::normalize_repo_path(rel)?;
-        if norm != *rel { bail!("non-canonical workspace path '{rel}'"); }
+    changed.par_iter().try_for_each(|rel| -> Result<()> {
+        if layr_core::normalize_repo_path(rel)? != *rel { bail!("non-canonical workspace path '{rel}'"); }
         if Repo::ensure_no_symlink_ancestors(root, rel).is_err() {
             unbumpable.lock().unwrap().insert(rel.clone());
-            return Ok(0);
+            return Ok(());
         }
-        match set_regular_file_mtime(&root_dir, Path::new(rel), time, None) {
-            Ok(SetMtime::Updated) => Ok(1),
-            Ok(SetMtime::Skipped) => Ok(0),
-            Ok(SetMtime::Symlink) => { links.lock().unwrap().push(rel.as_str()); Ok(0) }
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-                unbumpable.lock().unwrap().insert(rel.clone());
-                Ok(0)
-            }
+        match set_regular_file_mtime(root_dir, Path::new(rel), time, None) {
+            Ok(SetMtime::Updated | SetMtime::Skipped) => Ok(()),
+            Ok(SetMtime::Symlink) => { links.lock().unwrap().push(rel.as_str()); Ok(()) }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => { unbumpable.lock().unwrap().insert(rel.clone()); Ok(()) }
             Err(e) => Err(e).with_context(|| format!("cannot mark changed input '{rel}' newer than cached outputs")),
         }
-    }).sum::<Result<usize>>()?;
-    bump_dirs(&root_dir, changed.iter().chain(untracked), time)?;
-
-    let (mut targets, mut seen, mut bumped_links) = (Vec::new(), HashSet::new(), HashSet::new());
+    })?;
+    bump_dirs(root_dir, dirs, time)?;
+    let (mut targets, mut bumped_links) = (Vec::new(), HashSet::new());
     let mut unbumpable = unbumpable.into_inner().unwrap();
     for rel in links.into_inner().unwrap() {
-        let Some(target) = resolve_in_workspace_target(&root_dir, rel)? else {
-            unbumpable.insert(rel.to_owned());
-            continue;
-        };
-        if !is_source(&target)? || Repo::validate_workspace_rel_path(root, &target).is_err() {
-            unbumpable.insert(rel.to_owned());
-            continue;
-        }
-        bumped_links.insert(rel.to_owned());
-        if !seen.insert(target.clone()) { continue; }
-        match set_regular_file_mtime(&root_dir, Path::new(&target), time, None) {
-            Ok(SetMtime::Updated) => {
-                if !changed.contains(&target) { bumped += 1; }
-                targets.push(target);
+        let target = resolve_in_workspace_target(root_dir, rel)?
+            .filter(|t| is_source(t) && Repo::validate_workspace_rel_path(root, t).is_ok());
+        let res = target.as_ref().map(|t| set_regular_file_mtime(root_dir, Path::new(t), time, None));
+        match (target, res) {
+            (Some(t), Some(Ok(SetMtime::Updated))) => { bumped_links.insert(rel.to_owned()); targets.push(t); }
+            (Some(t), Some(Err(e))) if e.kind() != std::io::ErrorKind::InvalidInput => {
+                return Err(e).with_context(|| format!("cannot mark '{t}' newer than cached outputs"));
             }
-            Ok(SetMtime::Skipped | SetMtime::Symlink) => { unbumpable.insert(rel.to_owned()); }
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => { unbumpable.insert(rel.to_owned()); }
-            Err(e) => return Err(e).with_context(|| format!("cannot mark '{target}' newer than cached outputs")),
+            _ => { unbumpable.insert(rel.to_owned()); }
         }
     }
-    Ok((bumped, targets, unbumpable, bumped_links))
+    Ok((targets, unbumpable, bumped_links))
 }
 
-/// A changed path can add, remove or retype an entry of each directory above it, and tools that
-/// watch a directory compare its time (Ninja directory inputs, Cargo `rerun-if-changed=<dir>`).
-/// Without the old tree, every existing ancestor directory gets the time, each one once.
-fn bump_dirs<'a>(root_dir: &RootDir, paths: impl Iterator<Item = &'a String>, time: SystemTime) -> Result<()> {
-    let mut dirs: Vec<&Path> = paths.flat_map(|rel| Path::new(rel).ancestors().skip(1)).collect();
-    dirs.sort_unstable();
-    dirs.dedup();
+/// A changed entry changes the directory that lists it, and tools that watch a directory compare
+/// its time (Ninja directory inputs, Cargo `rerun-if-changed=<dir>`). Each existing directory of
+/// `dirs` gets the time once, never an older one.
+fn bump_dirs<D: AsRef<str>>(root_dir: &RootDir, dirs: impl Iterator<Item = D>, time: SystemTime) -> Result<()> {
+    let dirs: BTreeSet<String> = dirs.map(|d| d.as_ref().to_owned()).collect();
     dirs.into_par_iter().try_for_each(|d| {
-        let dir = if d.as_os_str().is_empty() { root_dir.file()? } else {
-            match open_regular_nofollow(root_dir, d) {
+        let dir = if d.is_empty() { root_dir.file()? } else {
+            match open_regular_nofollow(root_dir, Path::new(&d)) {
                 Ok(OpenRegular::File(f)) if f.metadata()?.is_dir() => f,
                 Ok(_) => return Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return Ok(()),
@@ -2572,31 +2488,9 @@ fn bump_dirs<'a>(root_dir: &RootDir, paths: impl Iterator<Item = &'a String>, ti
             }
         };
         if dir.metadata()?.modified()? < time { dir.set_modified(time)?; }
-        if dir.metadata()?.modified()? < time { bail!("cannot mark directory '{}' newer than cached outputs", d.display()); }
+        if dir.metadata()?.modified()? < time { bail!("cannot mark directory '{d}' newer than cached outputs"); }
         Ok(())
     })
-}
-
-fn clamp_clean(root: &Path, clean: &[(String, SystemTime)], changed: &HashSet<String>, baseline: i64, live_floor: Option<i64>) -> usize {
-    // A whole second before every output, and after 1970: `(0, 0)` reads as no time.
-    let target = live_floor.map_or(baseline, |ts| baseline.min(ts)).saturating_sub(1);
-    if target < 1 { return 0; }
-    let Ok(root_dir) = RootDir::open(root) else { return 0 };
-    let old = UNIX_EPOCH + Duration::from_secs(target as u64);
-    // Failing to lower a clean timestamp can only cause extra work. Never
-    // lower inputs edited since verification or still needed by a live graph.
-    clean.par_iter().filter(|(rel, time)| {
-        !changed.contains(rel)
-            && live_floor.is_none_or(|ts| *time < UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64))
-            && Repo::validate_workspace_rel_path(root, rel).is_ok()
-            && matches!(set_regular_file_mtime(&root_dir, Path::new(rel), old, Some(*time)), Ok(SetMtime::Updated))
-    }).count()
-}
-
-// Saved outputs have second resolution. A source edited during the same
-// second must still compare strictly newer than the restored output.
-fn changed_mtime(baseline: i64) -> SystemTime {
-    SystemTime::now().max(UNIX_EPOCH + Duration::from_secs(baseline.saturating_add(2).max(0) as u64))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2814,7 +2708,8 @@ fn set_fd_mtime(file: &fs::File, target: SystemTime) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Update a regular file's mtime without following symlinks.
+/// Update a regular file's mtime without following symlinks. With `expected`, set it only from that
+/// time (optional lowering); without, raise it to at least `target` and read it back (mandatory).
 /// On Unix, descriptor-relative traversal (`openat(..., O_NOFOLLOW)` + `fstat` + `futimens`)
 /// pins the target inode so ancestor/leaf symlink swaps cannot escape the workspace and
 /// read-only (`0444`) files work. Callers (`bump_changed`) resolve symlinks explicitly.
@@ -2829,7 +2724,7 @@ fn set_regular_file_mtime(root: &RootDir, rel: &Path, target: SystemTime, expect
     if !meta.is_file() { return Ok(SetMtime::Skipped); }
     let current = meta.modified()?;
     if expected.is_some_and(|time| current != time) { return Ok(SetMtime::Skipped); }
-    if current == target { return Ok(SetMtime::Updated); }
+    if current == target || (expected.is_none() && current > target) { return Ok(SetMtime::Updated); }
     set_fd_mtime(&file, target)?;
     if expected.is_none() && file.metadata()?.modified()? < target {
         return Err(std::io::Error::other("filesystem did not retain the required modification time"));
@@ -2849,7 +2744,7 @@ fn set_regular_file_mtime(root: &RootDir, rel: &Path, target: SystemTime, expect
     };
     let current = meta.modified()?;
     if expected.is_some_and(|time| current != time) { return Ok(SetMtime::Skipped); }
-    if current == target { return Ok(SetMtime::Updated); }
+    if current == target || (expected.is_none() && current > target) { return Ok(SetMtime::Updated); }
     fs::OpenOptions::new().write(true).open(&path)?.set_modified(target)?;
     if expected.is_none() && path.symlink_metadata()?.modified()? < target {
         return Err(std::io::Error::other("filesystem did not retain the required modification time"));
@@ -2874,7 +2769,7 @@ impl CacheManager {
         } else { None };
         let barrier = Repo::snapshot_barrier(&repo.home)?;
         barrier.lock_shared()?;
-        let (rec, _) = Self::ingest(repo, commit_oid, cache_name, src_dir, adapter, platform, None, None, lockfile_hash)?;
+        let (rec, _) = Self::ingest(repo, commit_oid, cache_name, src_dir, adapter, platform, None, None, lockfile_hash, BTreeMap::new())?;
         Self::record_entry(repo, &rec)?;
         Ok(rec)
     }

@@ -27,11 +27,11 @@ pub use adapters::node::InstallChecks;
 pub use store::{
     adapter_is_mtime_based, adapter_evidence, cache_native_dir, Evidence, work_slot_eligible, ensure_unpacked_tree,
     prepare_fuse_caches, restore_order, restore_selected,
-    sync_workspace_source_mtimes_from_git_checked,
+    sync_workspace_source_mtimes_from_git,
     verify_unbumpable_dir, CacheEntryRecord, CacheManager,
     CacheStats, CleanReport,
     EvictReport, EvictedEntry, FuseWarmCaches, MaterializeReport, PlatformKey, SaveEviction, SaveOutcome, SkipReason,
-    SkippedSave, SourceMtimeSyncReport,
+    SkippedSave,
     WorkSlots,
     lock_unpacked_shared, UnpackedLock, EVICT_PROTECT_RECENT_SECS,
 };
@@ -1782,11 +1782,10 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         assert!(matches!(stage(Some(&built)), SaveOutcome::Published(_)));
     }
 
-    /// Eviction picks its victims in one transaction and deletes them in another. A save
-    /// that replaces a victim in between must survive.
+    /// Eviction chooses and deletes its victims in one write transaction. A save that replaces a
+    /// victim, or a restore that touches one, while the eviction waits for the writer lock is seen.
     #[test]
-    #[ignore = "repro: fixed by slice 4"]
-    fn eviction_keeps_a_row_replaced_after_it_was_chosen() {
+    fn eviction_keeps_a_row_replaced_or_touched_while_it_waits() {
         let home = tmp_dir("evict-race");
         let repo = Repo::init(&home, "evict").unwrap();
         let src = home.join("build_out");
@@ -1815,9 +1814,27 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             tx.commit().unwrap();
             eviction.join().unwrap().unwrap()
         });
-        let tree: Option<String> = repo.db.read(|c| Ok(c.query_row(
-            "SELECT tree_id FROM cache_entries WHERE commit_oid = ?1", params![old], |r| r.get(0)).ok())).unwrap();
-        assert_eq!(tree, Some(replacement.tree_id.to_hex()), "evicted: {:?}", evicted.evicted);
+        let tree = |commit: &str| repo.db.read(|c| Ok(c.query_row(
+            "SELECT tree_id FROM cache_entries WHERE commit_oid = ?1", params![commit], |r| r.get::<_, String>(0)).ok())).unwrap();
+        assert_eq!(tree(&old), Some(replacement.tree_id.to_hex()), "evicted: {:?}", evicted.evicted);
+
+        // `cache gc` keeps one entry: the one a restore touched while it waited, not the newer save.
+        repo.db.write(|tx| {
+            tx.execute("UPDATE cache_entries SET last_used_at = ?1", params![unused])?;
+            tx.execute("UPDATE cache_entries SET last_used_at = ?1 WHERE commit_oid = ?2", params![unused + 10, new])?;
+            Ok(())
+        }).unwrap();
+        let mut conn = repo.db.connect().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let gc = std::thread::scope(|s| {
+            let eviction = s.spawn(|| CacheManager::evict_lru(&repo, 1, u64::MAX));
+            std::thread::sleep(Duration::from_millis(500));
+            tx.execute("UPDATE cache_entries SET last_used_at = ?1 WHERE commit_oid = ?2", params![layr_core::now_unix(), old]).unwrap();
+            tx.commit().unwrap();
+            eviction.join().unwrap().unwrap()
+        });
+        assert_eq!(gc.evicted_cache_entries, 1);
+        assert_eq!((tree(&old), tree(&new)), (Some(replacement.tree_id.to_hex()), None));
     }
 
     #[test]

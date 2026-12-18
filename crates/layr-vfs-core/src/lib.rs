@@ -2647,6 +2647,63 @@ mod tests {
         vfs.unmount();
     }
 
+    /// A create of each kind and an unlink of a sibling, started together in each of many
+    /// directories (`review-s3-r5-fix5-astra.md`: 916/3,000 parents differed): the parent keeps
+    /// the time that a reopen replays. A create whose record fails adds nothing.
+    #[test]
+    fn create_races_unlink_and_a_failed_create_changes_nothing() {
+        let dir = tmp_dir("create-race");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let open = || open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), vec![], 1_700_000_000);
+        let time = |vfs: &LineVfs, ino| { let a = vfs.getattr(ino).unwrap(); (a.mtime, a.mtime_nsec) };
+        let vfs = open();
+        let dirs: Vec<u64> = (0..1000).map(|i| {
+            let d = vfs.mkdir(ROOT_INO, &format!("d{i}"), 0o755).unwrap().ino;
+            vfs.create(d, "old", 0o644).unwrap();
+            d
+        }).collect();
+        for (i, &d) in dirs.iter().enumerate() {
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    match i % 3 {
+                        0 => vfs.create(d, "new", 0o644).map(drop),
+                        1 => vfs.mkdir(d, "new", 0o755).map(drop),
+                        _ => vfs.symlink(d, "new", "old").map(drop),
+                    }.unwrap();
+                });
+                s.spawn(|| { start.wait(); vfs.unlink(d, "old").unwrap(); });
+            });
+        }
+        let live: Vec<_> = dirs.iter().map(|&d| time(&vfs, d)).collect();
+
+        let journal = dir.join("state/journal.bin");
+        for extra in [0, 3, 20] {
+            let before = time(&vfs, ROOT_INO);
+            assert!(journal_limited(&journal, extra, || vfs.create(ROOT_INO, "f", 0o644)).is_err());
+            assert!(journal_limited(&journal, extra, || vfs.mkdir(ROOT_INO, "g", 0o755)).is_err());
+            assert!(journal_limited(&journal, extra, || vfs.symlink(ROOT_INO, "h", "f")).is_err());
+            for name in ["f", "g", "h"] { assert!(matches!(vfs.lookup(ROOT_INO, name), Err(VfsError::NotFound)), "{name}"); }
+            assert_eq!(time(&vfs, ROOT_INO), before);
+        }
+        vfs.create(ROOT_INO, "f", 0o644).unwrap();
+        let root = time(&vfs, ROOT_INO);
+        vfs.unmount();
+        drop(vfs);
+        let vfs = open();
+        assert_eq!(time(&vfs, ROOT_INO), root);
+        for name in ["g", "h"] { assert!(matches!(vfs.lookup(ROOT_INO, name), Err(VfsError::NotFound)), "{name}"); }
+        let mismatched: Vec<_> = live.iter().enumerate().filter(|&(i, before)| {
+            let d = vfs.lookup(ROOT_INO, &format!("d{i}")).unwrap().ino;
+            assert!(vfs.lookup(d, "new").is_ok() && matches!(vfs.lookup(d, "old"), Err(VfsError::NotFound)), "d{i}");
+            time(&vfs, d) != *before
+        }).map(|(i, _)| i).collect();
+        assert!(mismatched.is_empty(), "reopen replays the live parent time: {} of 1000 differ", mismatched.len());
+        vfs.unmount();
+    }
+
     #[test]
     fn fork_after_rename_over_managed_link_keeps_replacement_and_clears_inherited_links() {
         let dir = tmp_dir("fork-rename-managed");

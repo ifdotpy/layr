@@ -522,12 +522,14 @@ impl LineVfs {
         Ok(written)
     }
 
+    /// Create `name` in `parent`. As in `detach_child`, the parent lock orders the record of each
+    /// entry with the time it gives the parent, and a failed record changes nothing.
     fn create_child_entry(
         &self,
         parent: u64,
         name: &str,
         is_dir: bool,
-        init: impl FnOnce(i64, u32) -> VfsResult<(InodeInit, Option<PathBuf>, Box<dyn FnOnce(String) -> JournalOp>)>,
+        init: impl FnOnce() -> VfsResult<(InodeInit, Option<PathBuf>, Box<dyn FnOnce(String, (i64, u32)) -> JournalOp>)>,
     ) -> VfsResult<FileAttr> {
         validate_name(name)?;
         let _eg = self.epoch_lock.read().unwrap();
@@ -535,44 +537,46 @@ impl LineVfs {
         if parent_node.kind != FileType::Directory { return Err(VfsError::NotDir); }
         self.check_child_write_allowed(parent, name, is_dir)?;
         if self.entry_exists_in_dir(parent, name)? { return Err(VfsError::AlreadyExists); }
-        let (mtime_s, mtime_ns) = self.mtime_policy.upper_mtime();
-        let (inode_init, cleanup_file, make_op) = init(mtime_s, mtime_ns)?;
+        let rel_path = self.slab.path_of(parent).map(|p| if p.is_empty() { name.to_owned() } else { format!("{p}/{name}") });
+        let (inode_init, cleanup_file, make_op) = init()?;
         let child = self.slab.alloc(inode_init);
-        {
+        if let Some(p) = &rel_path { self.mark_dirty_path(p); }
+        let added = (|| {
             let mut pst = parent_node.state.lock().unwrap();
             let dir = pst.dir.as_mut().ok_or(VfsError::NotDir)?;
-            if dir.children.contains_key(name) {
-                drop(pst);
-                if let Some(p) = cleanup_file { let _ = fs::remove_file(p); }
-                self.slab.free(child.ino);
-                return Err(VfsError::AlreadyExists);
-            }
+            if dir.children.contains_key(name) { return Err(VfsError::AlreadyExists); }
+            let changed = self.mtime_policy.upper_mtime();
+            if let Some(path) = rel_path { self.append_journal(&make_op(path, changed))?; }
+            child.mtime.store(changed.0, Ordering::Release);
+            child.mtime_nsec.store(changed.1, Ordering::Release);
             dir.whiteouts.remove(name);
             dir.children.insert(name.to_string(), child.ino);
             dir.version = dir.version.saturating_add(1);
+            parent_node.entries_changed(changed);
+            Ok(())
+        })();
+        if let Err(e) = added {
+            if let Some(p) = cleanup_file { let _ = fs::remove_file(p); }
+            self.slab.free(child.ino);
+            return Err(e);
         }
         child.touch();
-        parent_node.entries_changed((mtime_s, mtime_ns));
-        if let Some(rel_path) = self.slab.path_of(child.ino) {
-            self.mark_dirty_path(&rel_path);
-            self.append_journal(&make_op(rel_path))?;
-        }
         Ok(child.attr(self.uid, self.gid, &self.mtime_policy))
     }
 
     /// 7. `create`: create a new regular file in `parent` (`nlookup = 1`).
     pub fn create(&self, parent: u64, name: &str, mode: u32) -> VfsResult<FileAttr> {
         let perm = if mode & 0o7777 != 0 { mode & 0o7777 } else { 0o644 };
-        self.create_child_entry(parent, name, false, |mtime_s, mtime_ns| {
+        self.create_child_entry(parent, name, false, || {
             let (epoch, upper_rel, upper_abs) = self.epochs.read().unwrap().alloc_upper_rel_path()?;
             File::create(&upper_abs)?;
             ensure_owner_rw_file(&upper_abs)?;
             let init = InodeInit {
-                mtime_nsec: mtime_ns, in_upper: true, initial_nlookup: 1,
+                in_upper: true, initial_nlookup: 1,
                 upper_rel_path: Some(upper_rel.clone()), upper_epoch: Some(epoch),
-                ..InodeInit::new(FileType::Regular, parent, name.to_string(), perm, mtime_s)
+                ..InodeInit::new(FileType::Regular, parent, name.to_string(), perm, 0)
             };
-            Ok((init, Some(upper_abs), Box::new(move |path| JournalOp::Create { path, upper_file: upper_rel, epoch, mode: perm, mtime: mtime_s, mtime_nsec: mtime_ns })))
+            Ok((init, Some(upper_abs), Box::new(move |path, (mtime, mtime_nsec)| JournalOp::Create { path, upper_file: upper_rel, epoch, mode: perm, mtime, mtime_nsec })))
         })
     }
 
@@ -580,12 +584,12 @@ impl LineVfs {
     /// Invariant A: `mkdir` always creates an empty, opaque upper directory.
     pub fn mkdir(&self, parent: u64, name: &str, mode: u32) -> VfsResult<FileAttr> {
         let perm = if mode & 0o7777 != 0 { mode & 0o7777 } else { 0o755 };
-        self.create_child_entry(parent, name, true, |mtime_s, mtime_ns| {
+        self.create_child_entry(parent, name, true, || {
             let init = InodeInit {
-                mtime_nsec: mtime_ns, in_upper: true, initial_nlookup: 1, opaque: true,
-                ..InodeInit::new(FileType::Directory, parent, name.to_string(), perm, mtime_s)
+                in_upper: true, initial_nlookup: 1, opaque: true,
+                ..InodeInit::new(FileType::Directory, parent, name.to_string(), perm, 0)
             };
-            Ok((init, None, Box::new(move |path| JournalOp::Mkdir { path, mode: perm, mtime: mtime_s, opaque: true, mtime_nsec: mtime_ns })))
+            Ok((init, None, Box::new(move |path, (mtime, mtime_nsec)| JournalOp::Mkdir { path, mode: perm, mtime, opaque: true, mtime_nsec })))
         })
     }
 
@@ -806,13 +810,13 @@ impl LineVfs {
     /// 12. `symlink`: create a user symlink in `parent` (`nlookup = 1`).
     pub fn symlink(&self, parent: u64, name: &str, target: &str) -> VfsResult<FileAttr> {
         let target = target.to_string();
-        self.create_child_entry(parent, name, false, |mtime_s, mtime_ns| {
+        self.create_child_entry(parent, name, false, || {
             let init = InodeInit {
-                size: target.len() as u64, mtime_nsec: mtime_ns, in_upper: true,
+                size: target.len() as u64, in_upper: true,
                 initial_nlookup: 1, symlink_target: Some(target.clone()),
-                ..InodeInit::new(FileType::Symlink, parent, name.to_string(), 0o777, mtime_s)
+                ..InodeInit::new(FileType::Symlink, parent, name.to_string(), 0o777, 0)
             };
-            Ok((init, None, Box::new(move |path| JournalOp::Symlink { path, target, mtime: mtime_s, mtime_nsec: mtime_ns })))
+            Ok((init, None, Box::new(move |path, (mtime, mtime_nsec)| JournalOp::Symlink { path, target, mtime, mtime_nsec })))
         })
     }
 
@@ -952,6 +956,17 @@ impl LineVfs {
 
     pub fn managed_links(&self) -> BTreeMap<String, String> {
         self.managed_links.read().unwrap().clone()
+    }
+
+    /// The root tree of each lower layer, by name, and every path that differs from them, read
+    /// together: a base switch replaces both at once.
+    pub fn dirty_against_lower(&self) -> (BTreeMap<String, String>, Vec<String>) {
+        let _eg = self.epoch_lock.read().unwrap();
+        let lower = self.layers.read().unwrap().iter().map(|l| (l.name.clone(), match &l.source {
+            LayerSource::GitTree { root_tree, .. } => root_tree.to_hex(),
+            LayerSource::LayrTree { root_tree } | LayerSource::EncryptedTree { root_tree, .. } => root_tree.to_hex(),
+        })).collect();
+        (lower, self.dirty_paths())
     }
 
     /// Return the exact sorted list of dirty relative paths in `O(dirty)`.

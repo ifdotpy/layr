@@ -102,7 +102,7 @@ use layr_vfs_core::overlap::fsmonitor_position as position;
 impl Watch {
     fn start(repo: &Repo, commit: &str, root: &std::path::Path, host: Option<&dyn RunHost>, id: &str, skip: &BTreeSet<String>) -> Option<Self> {
         if let Some(host) = host { return host.changes(repo, id, "0").map(|(token, _)| token).filter(|t| position(t).is_some()).map(Self::Log); }
-        let tracked = repo.committed_inputs(commit).ok()?.into_iter().filter(|p| !skip.contains(p));
+        let tracked = repo.committed_tree(commit).ok()?.into_keys().filter(|p| !skip.contains(p));
         let mount = fs::File::open(root).ok()?;
         let scan = layr_cache::inputs::InputScan::new(root, tracked)?;
         Some(Self::Scan(scan, layr_cache::inputs::file_clock(root, CtimeScope::Mount)?, mount))
@@ -119,15 +119,17 @@ impl Watch {
         let ((generation, clock), next) = (position(&token)?, position(&next)?);
         if next.0 != generation || next.1 < clock || changed.iter().any(|p| p == "/") { return None; }
         if changed.is_empty() { return Some(Vec::new()); }
-        let tracked: BTreeSet<String> = repo.committed_inputs(commit).ok()?.into_iter().collect();
-        // A moved or removed directory changes every tracked input below it.
-        let written: BTreeSet<&String> = changed.iter().flat_map(|p| {
+        let tracked: BTreeSet<String> = repo.committed_tree(commit).ok()?.into_keys().collect();
+        // A moved or removed directory changes every tracked input below it, at no time of its own.
+        // A write is no older than its `ctime`, even when the old `mtime` was put back.
+        let below: BTreeSet<&String> = changed.iter().flat_map(|p| {
             let dir = format!("{p}/");
-            tracked.get(p).into_iter().chain(tracked.range(dir.clone()..).take_while(move |t| t.starts_with(&dir)))
+            tracked.range(dir.clone()..).take_while(move |t| t.starts_with(&dir))
         }).collect();
+        let written: BTreeSet<&String> = changed.iter().filter_map(|p| tracked.get(p)).chain(below.iter().copied()).collect();
         Some(written.into_iter().map(|rel| {
-            let key = fs::symlink_metadata(root.join(rel)).ok().map(|m| FileStatKey::of(&m));
-            (rel.clone(), key.map_or((0, 0), |k| (k.mtime_secs, k.mtime_nanos)))
+            let key = fs::symlink_metadata(root.join(rel)).ok().map(|m| FileStatKey::of(&m)).filter(|_| !below.contains(rel));
+            (rel.clone(), key.map_or((0, 0), |k| (k.mtime_secs, k.mtime_nanos).max((k.ctime_secs, k.ctime_nanos as u32))))
         }).collect())
     }
 }

@@ -80,6 +80,13 @@ impl Project {
         (json["caches"]["graph"].as_str().unwrap().to_owned(), fs::read_to_string(self.line(name).join("out/result")).ok())
     }
 
+    /// `result` after Ninja brought the graph of `name` up to date.
+    fn rebuilt(&self, name: &str) -> String {
+        let ninja = Command::new("ninja").arg("-C").arg(self.line(name).join("out")).output().unwrap();
+        assert!(ninja.status.success(), "{ninja:?}");
+        fs::read_to_string(self.line(name).join("out/result")).unwrap()
+    }
+
     fn rows(&self) -> i64 {
         self.repo.db.read(|c| Ok(c.query_row("SELECT count(*) FROM cache_entries", [], |r| r.get(0))?)).unwrap()
     }
@@ -128,7 +135,8 @@ fn rows_and_records_from_before_evidence_are_unknown(backend: Backend) {
 layr_testkit::backends!(legacy_evidence, [plain, btrfs, fuse], rows_and_records_from_before_evidence_are_unknown);
 
 /// A live copy relocated into another line was not rebuilt there. It keeps the revision it was
-/// built for, so the recipient cannot publish it for its own HEAD.
+/// built for and carries the inputs changed since, so the recipient publishes it for its own HEAD
+/// only with them, and a fork of that HEAD rebuilds what they changed.
 fn a_live_copy_keeps_its_donor_revision(backend: Backend) {
     let Some(p) = Project::checked("live-donor", backend, "input") else { return };
     p.ok(&["snap", "-m", "A"]);
@@ -147,23 +155,30 @@ fn a_live_copy_keeps_its_donor_revision(backend: Backend) {
     let save: serde_json::Value = serde_json::from_str(&p.layr(&p.line("old"), &["--json", "cache", "save", "graph"])).unwrap();
     // Without a filesystem that keeps `ctime` across commands, the donor's writes since its
     // restore are unknown, and so is the history.
-    let reason = if durable_ctime(&p.main) { "inherited" } else { "unknown" };
-    let skip = serde_json::json!({ "cache_name": "graph", "requested_commit": b, "origin_commit": a, "reason": reason });
-    assert_eq!(save["saved"][0]["skipped"], skip, "{save}");
-    // MCP reports the same skip.
-    let req = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"layr_snap","arguments":{"artifact":"graph"}}});
-    let mcp = p.sb.layr(layr_bin(), Some(&p.line("old")), ["mcp", "serve"]).stdin(format!("{req}\n")).run().unwrap();
-    let reply: serde_json::Value = serde_json::from_str(&mcp.stdout).unwrap();
-    let text = reply["result"]["content"][0]["text"].as_str().unwrap_or_default();
-    assert_eq!(serde_json::from_str::<serde_json::Value>(text).ok(), Some(serde_json::json!({ "skipped": skip })), "{reply}");
-    assert_eq!(p.rows(), 1);
-    let (outcome, _) = p.fork("next", &[]);
-    assert!(outcome.starts_with("ancestor"), "{outcome}");
+    let durable = durable_ctime(&p.main);
+    if durable {
+        assert_eq!(save["saved"][0]["skipped"], serde_json::Value::Null, "{save}");
+    } else {
+        let skip = serde_json::json!({ "cache_name": "graph", "requested_commit": b, "origin_commit": a, "reason": "unknown" });
+        assert_eq!(save["saved"][0]["skipped"], skip, "{save}");
+        // MCP reports the same skip.
+        let req = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"layr_snap","arguments":{"artifact":"graph"}}});
+        let mcp = p.sb.layr(layr_bin(), Some(&p.line("old")), ["mcp", "serve"]).stdin(format!("{req}\n")).run().unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&mcp.stdout).unwrap();
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or_default();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(text).ok(), Some(serde_json::json!({ "skipped": skip })), "{reply}");
+    }
+    assert_eq!(p.rows(), if durable { 2 } else { 1 });
+    let (outcome, result) = p.fork("next", &[]);
+    assert!(outcome.starts_with(if durable { "exact" } else { "ancestor" }), "{outcome}");
+    assert_eq!(result.as_deref(), Some("A"));
+    assert_eq!(p.rebuilt("next"), "B");
 }
 layr_testkit::backends!(live_donor, [plain, btrfs, overlayfs, fuse, apfs], a_live_copy_keeps_its_donor_revision);
 
 /// A live copy carries what its donor wrote after its restore. A graph rebuilt from an edit that
-/// was put back, then relocated into a line at the same revision, is not published for it.
+/// was put back, then relocated into a line at the same revision, is published for it only with
+/// that input, which a fork rebuilds.
 fn a_live_copy_carries_its_donors_edits(backend: Backend) {
     let Some(p) = Project::checked("dirty-donor", backend, "input") else { return };
     p.ok(&["snap", "-m", "A"]);
@@ -184,8 +199,12 @@ fn a_live_copy_carries_its_donors_edits(backend: Backend) {
     let durable = durable_ctime(&p.main);
     assert_eq!(obligations.map(|o| o.contains_key("input")), durable.then_some(true));
     let save: serde_json::Value = serde_json::from_str(&p.layr(&copy, &["--json", "cache", "save", "graph"])).unwrap();
-    assert_eq!(save["saved"][0]["skipped"]["reason"], if durable { "pending_inputs" } else { "unknown" }, "{save}");
+    assert_eq!(save["saved"][0]["skipped"]["reason"].as_str(), (!durable).then_some("unknown"), "{save}");
+    // A save for the same revision replaces its row.
     assert_eq!(p.rows(), 1);
+    let (_, result) = p.fork("next", &[]);
+    assert_eq!(result.as_deref(), Some(if durable { "Z" } else { "A" }));
+    assert_eq!(p.rebuilt("next"), "A");
 }
 layr_testkit::backends!(dirty_donor, [plain, btrfs, overlayfs, fuse, apfs], a_live_copy_carries_its_donors_edits);
 
@@ -250,8 +269,9 @@ fn an_empty_save_seeds_a_manual_build(backend: Backend) {
 layr_testkit::backends!(empty_seed, [plain, btrfs, overlayfs], an_empty_save_seeds_a_manual_build);
 
 /// A source rewritten for a build and put back with its old bytes and time is still an input
-/// the graph was built from. A manual save does not publish that graph for HEAD; without a
-/// filesystem that keeps `ctime` across commands, its history is unknown.
+/// the graph was built from. A manual save publishes that graph for HEAD only with the time the
+/// input was put back, so a fork rebuilds from it; without a filesystem that keeps `ctime` across
+/// commands, its history is unknown.
 fn a_put_back_input_is_written(backend: Backend) {
     let Some(p) = Project::ninja("put-back", backend) else { return };
     p.ok(&["snap", "-m", "A"]);
@@ -262,8 +282,14 @@ fn a_put_back_input_is_written(backend: Backend) {
     assert!(put_back.status.success(), "{put_back:?}");
     assert_eq!(fs::read_to_string(p.main.join("out/result")).unwrap(), "Z\n");
     let save: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "save", "graph"])).unwrap();
-    assert_eq!(save["saved"][0]["skipped"]["reason"], if durable_ctime(&p.main) { "pending_inputs" } else { "unknown" }, "{save}");
-    assert_eq!(p.rows(), 0);
+    let durable = durable_ctime(&p.main);
+    assert_eq!(save["saved"][0]["skipped"]["reason"].as_str(), (!durable).then_some("unknown"), "{save}");
+    assert_eq!(p.rows(), i64::from(durable));
+    if durable {
+        let (outcome, result) = p.fork("next", &[]);
+        assert!(outcome.starts_with("exact") && result.as_deref() == Some("Z\n"), "{outcome}");
+        assert_eq!(p.rebuilt("next"), "A");
+    }
 }
 layr_testkit::backends!(put_back, [plain, btrfs, overlayfs], a_put_back_input_is_written);
 
@@ -280,10 +306,12 @@ fn a_directory_moved_and_put_back_is_written(backend: Backend) {
     assert!(skipped.is_empty() && p.rows() == 1, "{run}");
     let dance = "mv src ref && mkdir src && echo Z >src/input && ninja -C out && rm -r src && mv ref src";
     let (run, skipped) = p.run(&["--save-caches", "--", "sh", "-c", dance]);
-    assert_eq!(skipped, ["pending_inputs"], "{run}");
-    assert_eq!(p.rows(), 1);
+    assert!(skipped.is_empty(), "{run}");
+    // The replacement's output is published with every input below the moved directory, of
+    // unknown time: a fork rebuilds it.
     let (outcome, result) = p.fork("next", &[]);
-    assert_eq!(result.as_deref(), Some("A"), "{outcome}");
+    assert_eq!(result.as_deref(), Some("Z\n"), "{outcome}");
+    assert_eq!(p.rebuilt("next"), "A");
 }
 layr_testkit::backends!(moved_dir, [plain, btrfs, fuse], a_directory_moved_and_put_back_is_written);
 

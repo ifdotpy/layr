@@ -119,8 +119,8 @@ pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
         if !skip_git_mtime_sync && rep.baseline_mtime > 0
             && let (Some(head), Some(warm)) = (&head_oid, &rep.commit_oid)
         {
-            let check = layr_cache::sync_workspace_source_mtimes_from_git_checked(
-                ws, &target_path, warm, head, rep.baseline_mtime, |unbumpable, bumped_links| {
+            let check = layr_cache::sync_workspace_source_mtimes_from_git(
+                ws, &target_path, None, warm, head, rep.baseline_mtime, None, |unbumpable, bumped_links| {
                     layr_cache::verify_unbumpable_dir(
                         Path::new(&rep.merged_path), ws, &target_path, None, rep.baseline_mtime, None, unbumpable, bumped_links,
                     ).map(|_| ())

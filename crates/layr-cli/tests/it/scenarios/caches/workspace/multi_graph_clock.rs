@@ -472,8 +472,9 @@ build test.o: cxx ../../b.cc
         assert!(fs::write(line("inspect/b.cc"), edit).is_err());
     }
 
-    // A gate that restores an ancestor graph publishes nothing, failed or passed: its build
-    // cannot show that it consumed every input changed since that graph's commit.
+    // A failed gate publishes nothing. A passed gate that restored an ancestor graph publishes it
+    // for the landed commit with the inputs changed since, which the next restore replays: the
+    // graph its check built is warm there.
     repo.protect_ref("refs/heads/main", vec!["compile".into(), "verify".into()], false)?;
     let inherited = run("main", &["fork", "inherited", "--from", "native", "--mount", "objects"], true);
     assert!(inherited.contains("ancestor"), "{inherited}");
@@ -484,7 +485,10 @@ build test.o: cxx ../../b.cc
     fs::write(line("native/ready"), "ok")?;
     run("native", &["snap", "-m", "ready"], true);
     run("native", &["land"], true);
-    assert_eq!(layr_cache::CacheManager::stats(&repo)?.cache_entry_count, 1);
+    assert_eq!(layr_cache::CacheManager::stats(&repo)?.cache_entry_count, 2);
+    let landed = run("main", &["fork", "landed", "--mount", "objects", "--json"], true);
+    assert!(landed.contains("exact"), "{landed}");
+    build("landed", true);
     for subdir in ["runs", "caches", "vfs-state", "git"] {
         if let Ok(mut dirs) = fs::read_dir(repo.project_dir.join(subdir)) {
             assert!(!dirs.any(|e| e.unwrap().file_name().to_string_lossy().starts_with("run-")));

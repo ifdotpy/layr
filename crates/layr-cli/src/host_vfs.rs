@@ -149,6 +149,9 @@ pub struct FsMonitorResponse {
     pub paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dirty_paths: Option<Vec<String>>,
+    /// The root tree of each lower layer that `dirty_paths` differ from. Older hosts omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -479,8 +482,8 @@ async fn handle_control_req(
             let token = params.get("token").map(String::as_str).unwrap_or("0");
             match state.hub.fsmonitor_query_v2(&key, token) {
                 Ok((new_tok, paths)) => {
-                    let dirty_paths = state.hub.get_line(&key).map(|v| v.dirty_paths().into_iter().collect());
-                    json_resp(StatusCode::OK, &FsMonitorResponse { token: new_tok, paths, dirty_paths })
+                    let (lower, dirty_paths) = state.hub.get_line(&key).map(|v| v.dirty_against_lower()).unzip();
+                    json_resp(StatusCode::OK, &FsMonitorResponse { token: new_tok, paths, dirty_paths, lower })
                 }
                 Err(e) => err_resp(StatusCode::NOT_FOUND, e),
             }

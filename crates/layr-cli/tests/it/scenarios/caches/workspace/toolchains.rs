@@ -245,8 +245,11 @@ fn external_build_belongs_to_the_clean_git_root() -> Result<()> {
     git(&["add", "input"]);
     assert!(save(false).contains("uncommitted"));
     git(&["commit", "-qm", "edit"]);
-    // The graph was built before the edit, so it is not published for the new commit.
-    assert!(save(true).contains("Skipped cache 'graph'"));
+    // The graph was built before the edit, so it is published for the new commit only with the
+    // edited input, at the time it was written.
+    assert!(save(true).contains("Saved"));
+    let owed = layr_cache::CacheOriginMeta::load(&sub.join("out"))?.and_then(|m| m.obligations).unwrap_or_default();
+    assert!(owed.get("input").is_some_and(|s| *s != (0, 0)), "{owed:?}");
     fs::remove_dir_all(home)?;
     Ok(())
 }

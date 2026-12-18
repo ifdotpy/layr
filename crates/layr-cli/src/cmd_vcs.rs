@@ -74,10 +74,12 @@ pub fn query_status(ctx: &CliCtx) -> Result<(String, layr_api::StatusReport)> {
 pub fn query_status_opts(ctx: &CliCtx, all_overlaps: bool) -> Result<(String, layr_api::StatusReport)> {
     let repo = ctx.open_repo()?;
     let line = ctx.active_line();
+    let own = repo.get_line(&line)?.filter(|l| l.mount_kind == "fuse").and_then(|_| host_try_fsmonitor(&ctx.home, &repo.project, &line, "0"))
+        .and_then(|fm| Some(layr_core::LiveLower { trees: fm.lower?, dirty: fm.dirty_paths?.into_iter().collect() }));
     let mut st = repo.status_with_options(&line, all_overlaps, |name| {
         let fm = host_try_fsmonitor(&ctx.home, &repo.project, name, "0")?;
         Some(fm.dirty_paths.unwrap_or(fm.paths).into_iter().collect())
-    })?;
+    }, own)?;
 
     if let Some(lr) = repo.get_line(&line)? {
         if lr.mount_kind == "native" { check_native_view(&repo, &lr)?; }

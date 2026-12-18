@@ -891,21 +891,18 @@ impl Repo {
     }
 
     pub(crate) fn scan_layers(&self, line: &LineRecord, layers: &[LayerRecord]) -> Result<WorkspaceScan> {
-        self.scan_layers_against(line, layers, None)
+        self.scan_layers_against(line, layers, None, None)
     }
 
-    pub(crate) fn scan_layers_against(&self, line: &LineRecord, layers: &[LayerRecord], base: Option<&CommitRecord>) -> Result<WorkspaceScan> {
+    /// `live_dirty`: every path a live LayrFS host has written. A file not on or below one is its head entry, unread.
+    pub(crate) fn scan_layers_against(
+        &self, line: &LineRecord, layers: &[LayerRecord], base: Option<&CommitRecord>, live_dirty: Option<&HashSet<String>>,
+    ) -> Result<WorkspaceScan> {
         if line.mount_kind == "lazy" { return Ok(WorkspaceScan::default()); }
         let root = Path::new(&line.path);
-        if !root.is_absolute() {
-            bail!("line '{}' has an ambiguous relative workspace path '{}'; recreate or re-attach with an absolute path", line.name, line.path);
-        }
-        if !root.is_dir() {
-            bail!("workspace directory '{}' for line '{}' does not exist", root.display(), line.name);
-        }
-        if self.vfs_offline(line) {
-            bail!("line '{}' is an offline LayrFS line; start `layr host` first", line.name);
-        }
+        if !root.is_absolute() { bail!("line '{}' has an ambiguous relative workspace path '{}'; recreate or re-attach with an absolute path", line.name, line.path); }
+        if !root.is_dir() { bail!("workspace directory '{}' for line '{}' does not exist", root.display(), line.name); }
+        if self.vfs_offline(line) { bail!("line '{}' is an offline LayrFS line; start `layr host` first", line.name); }
         self.sync_git_alternates_if_stale(&root.join(".git"));
 
         let root_dev = trusted_device(root);
@@ -915,13 +912,12 @@ impl Repo {
         let now_sec = now_unix();
         let mut scan = WorkspaceScan::default();
         for l in layers {
-            if l.name == "main" || l.visibility.is_git_backed() {
-                scan.git.insert(l.name.clone(), BTreeMap::new());
-            } else {
-                scan.private.insert(l.name.clone(), BTreeMap::new());
-            }
+            if l.name == "main" || l.visibility.is_git_backed() { scan.git.insert(l.name.clone(), BTreeMap::new()); } else { scan.private.insert(l.name.clone(), BTreeMap::new()); }
         }
-
+        let mut heads: BTreeMap<String, _> = scan.git.keys().map(|l| Ok((l.clone(), match line.layer_heads.get(l).map(|o| self.get_commit(o)).transpose()?.flatten() {
+            Some(c) => (self.read_git_tree_entries(&GitOid::from_hex(&c.tree_id)?)?, c.has_conflicts),
+            None => Default::default(),
+        }))).collect::<Result<_>>()?;
         let mut stat_updates = Vec::new();
         let mut seen_git_paths = HashSet::new();
         let links = self.walk_workspace(line, layers, &[], |rel, owner, path, meta| {
@@ -931,6 +927,13 @@ impl Repo {
                 return Ok(());
             };
             seen_git_paths.insert(rel.clone());
+            if let Some(dirty) = live_dirty
+                && !std::iter::successors(Some(rel.as_str()), |p| p.rsplit_once('/').map(|(d, _)| d)).any(|p| dirty.contains(p))
+                && let Some(leaf) = heads.get(&owner).and_then(|(entries, _)| entries.get(&rel))
+            {
+                files.insert(rel, (leaf.clone(), None));
+                return Ok(());
+            }
             let (mode, oid, bytes, update) = Self::stat_hash_file(path, meta, &rel, &stat_map, root_dev, now_sec, true)?;
             if let Some(u) = update { stat_updates.push((rel.clone(), u)); }
             files.insert(rel, (GitTreeLeaf::from_git_mode(mode, oid), bytes));
@@ -955,16 +958,9 @@ impl Repo {
         }
         for (layer_name, cur_with_gl) in &mut scan.git {
             let head = line.layer_heads.get(layer_name);
-            let (base_entries, head_has_conflicts) = match head.map(|o| self.get_commit(o)).transpose()?.flatten() {
-                Some(c) => (self.read_git_tree_entries(&GitOid::from_hex(&c.tree_id)?)?, c.has_conflicts),
-                None => (BTreeMap::new(), false),
-            };
-            if base_entries.values().any(GitTreeLeaf::is_gitlink) {
-                for (p, leaf) in &base_entries {
-                    if leaf.is_gitlink() && root.join(p).is_dir() {
-                        cur_with_gl.entry(p.clone()).or_insert_with(|| (leaf.clone(), None));
-                    }
-                }
+            let (base_entries, head_has_conflicts) = heads.remove(layer_name).unwrap_or_default();
+            for (p, leaf) in base_entries.iter().filter(|(p, leaf)| leaf.is_gitlink() && root.join(p).is_dir()) {
+                cur_with_gl.entry(p.clone()).or_insert_with(|| (leaf.clone(), None));
             }
             let (base_entries, head_has_conflicts) = match base.filter(|c| &c.layer == layer_name && head != Some(&c.oid)) {
                 Some(c) => (self.read_git_tree_entries(&GitOid::from_hex(&c.tree_id)?)?, c.has_conflicts),

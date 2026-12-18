@@ -13,8 +13,8 @@
 <!-- tests:begin -->
 | Module | Test | Description |
 |---|---|---|
-| `cache_publication` | `a_check_that_skips_a_restored_graph_does_not_publish_it_for_head` | A graph restored from an older commit is not published for HEAD, by a check or a manual save, |
-| `cache_publication` | `a_later_check_keeps_the_roots_it_does_not_replace` | A later check that cannot publish one graph keeps the root an earlier check staged for it. |
+| `cache_publication` | `a_later_check_replaces_the_roots_it_saves` | A later check replaces the roots it saves and carries the inputs it wrote. |
+| `cache_publication` | `a_restored_graph_publishes_for_head_with_its_changed_inputs` | A graph restored from an older commit is published for HEAD, by a check or a manual save, |
 | `cache_publication` | `cache_roots_publish_as_one_after_the_last_check` | cache roots publish as one after the last check |
 | `canary_tools` | `real_cargo_and_ninja_warm_cache_relocates_across_lines` | Real `cargo`, `ninja`, and `clang` builds save warm caches and relocate cleanly to forked lines. |
 | `canary_tools` | `real_pnpm_and_npm_lockfile_warm_cache_relocates_across_lines` | Real `pnpm` and `npm` offline installs produce lockfiles + `node_modules` that save, |
@@ -115,6 +115,8 @@
 | `multi_graph_clock` | `run_work_slot_keeps_inherited_changes::plain` | run work slot keeps inherited changes plain |
 | `multi_graph_clock` | `run_work_slot_warms_repeats_without_touching_source_cache` | Repeated `layr run --work` reuses its isolated per-line `run-work` cache slot (even across |
 | `multi_graph_clock` | `siso_relocates_its_own_state_in_the_final_directory` | siso relocates its own state in the final directory |
+| `replay` | `a_check_after_an_edit_stays_warm_and_a_build_takes_the_edit` | Cargo checks a program edited to print B after a build of A. The graph is published for B with |
+| `replay` | `a_partial_ninja_build_keeps_its_order_and_a_reverted_input_rebuilds` | Ninja regenerates only `gen` after `input` changed to B, then the graph is saved. A fork at B |
 | `toolchains` | `a_build_from_a_clock_ahead_cannot_hide_source_edits` | a build from a clock ahead cannot hide source edits |
 | `toolchains` | `cache_stats_count_parallel_compiler_processes` | cache stats count parallel compiler processes |
 | `toolchains` | `compiler_roll_is_cold_until_the_matching_version_returns` | compiler roll is cold until the matching version returns |

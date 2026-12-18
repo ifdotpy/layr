@@ -19,8 +19,18 @@ fn tracked(root: &Path, rel: &str, bytes: &[u8]) -> (String, GitOid) {
 }
 
 fn set_mtime(root: &Path, rel: &str, t: SystemTime) {
-    let rd = RootDir::open(root).unwrap();
-    set_regular_file_mtime(&rd, Path::new(rel), t, None).unwrap();
+    fs::File::options().write(true).open(root.join(rel)).unwrap().set_modified(t).unwrap();
+}
+
+/// Plan one graph of revision `w`, whose files are `blobs`, with `changed` dirty, as the Git provider
+/// does. Returns the links the adapter must check because they could not be given a time.
+fn plan(root: &Path, baseline: i64, blobs: Vec<(String, GitOid)>, changed: HashSet<String>) -> Vec<String> {
+    let mut batch = RestoreBatch { head: Some("w".into()), dirty: changed.into_iter().collect(), ..Default::default() };
+    batch.listings.insert("w".into(), blobs.into_iter().map(|(p, oid)| (p, (oid, false))).collect());
+    let (unbumpable, _) = batch.prepare(History::Git(root), root, Some("w"), Some(baseline), None).unwrap();
+    batch.restored_graph("w", baseline, None);
+    batch.lower(root);
+    unbumpable
 }
 
 #[cfg(unix)]
@@ -41,9 +51,7 @@ fn changed_link_bumps_tracked_target_and_never_backdates_it() {
 
     let mut changed = HashSet::new();
     changed.insert("ports/etcher/port/ui/attar-host/native-sink.js".to_owned());
-    let rep = apply_source_mtimes(&root, baseline, Some((vec![a.clone(), b.clone()], changed)), &[]).unwrap();
-    assert_eq!(rep.changed_bumped, 1);
-    assert_eq!(rep.unchanged_clamped, 1);
+    assert!(plan(&root, baseline, vec![a.clone(), b.clone()], changed).is_empty());
     assert!(root.join(&a.0).metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
     assert_eq!(root.join(&b.0).metadata().unwrap().modified().unwrap(), UNIX_EPOCH + Duration::from_secs((baseline - 1) as u64));
     assert_eq!(link.symlink_metadata().unwrap().modified().unwrap(), link_lstat_before);
@@ -58,8 +66,7 @@ fn dangling_changed_link_fails_closed() {
     std::os::unix::fs::symlink("missing/target.js", &link).unwrap();
     let baseline = layr_core::now_unix() - 60;
     let changed = HashSet::from(["dangling.js".to_owned()]);
-    let rep = apply_source_mtimes(&root, baseline, Some((Vec::new(), changed)), &[]).unwrap();
-    assert_eq!(rep.unbumpable, vec!["dangling.js"]);
+    assert_eq!(plan(&root, baseline, Vec::new(), changed), vec!["dangling.js"]);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -76,8 +83,8 @@ fn external_directory_output_and_loop_links_fail_closed() {
 
     let check_unbumpable = |blobs: Vec<(String, GitOid)>, paths: &[&str], expect: &str| {
         let changed: HashSet<String> = paths.iter().map(|s| (*s).to_owned()).collect();
-        let rep = apply_source_mtimes(&root, baseline, Some((blobs, changed)), &[]).unwrap();
-        assert!(rep.unbumpable.iter().any(|u| u == expect), "expected {expect} in {:?}", rep.unbumpable);
+        let unbumpable = plan(&root, baseline, blobs, changed);
+        assert!(unbumpable.iter().any(|u| u == expect), "expected {expect} in {unbumpable:?}");
     };
 
     // 1. External target
@@ -147,9 +154,7 @@ fn unix_literal_backslash_target_is_not_normalized_to_slash() {
 
     let mut changed = HashSet::new();
     changed.insert("link".to_owned());
-    let rep = apply_source_mtimes(&root, baseline, Some((vec![literal.clone(), nested.clone()], changed)), &[]).unwrap();
-    assert_eq!(rep.changed_bumped, 1);
-    assert_eq!(rep.unchanged_clamped, 1);
+    assert!(plan(&root, baseline, vec![literal.clone(), nested.clone()], changed).is_empty());
     // `a\b` must be bumped, while `a/b` stays clamped old.
     assert!(root.join(&literal.0).metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
     assert_eq!(root.join(&nested.0).metadata().unwrap().modified().unwrap(), UNIX_EPOCH + Duration::from_secs((baseline - 1) as u64));
@@ -160,7 +165,7 @@ fn unix_literal_backslash_target_is_not_normalized_to_slash() {
 fn missing_git_history_fails_closed() {
     let root = tmp_ws("missing-history");
     let baseline = layr_core::now_unix() - 60;
-    let err = apply_source_mtimes(&root, baseline, None, &[]).unwrap_err();
+    let err = sync_workspace_source_mtimes_from_git(&root, "out", None, "w", "w", baseline, None, |_, _| Ok(())).unwrap_err();
     assert!(err.is::<crate::adapters::MtimeUnavailable>(), "expected MtimeUnavailable when history is absent, got: {err:#}");
     let _ = fs::remove_dir_all(&root);
 }
@@ -183,9 +188,7 @@ fn read_only_inputs_take_timestamps() {
 
     let mut changed = HashSet::new();
     changed.insert(dirty.0.clone());
-    let rep = apply_source_mtimes(&root, baseline, Some((vec![clean.clone(), dirty.clone()], changed)), &[]).unwrap();
-    assert_eq!(rep.changed_bumped, 1);
-    assert_eq!(rep.unchanged_clamped, 1);
+    assert!(plan(&root, baseline, vec![clean.clone(), dirty.clone()], changed).is_empty());
     assert!(dirty_path.metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
     assert_eq!(clean_path.metadata().unwrap().modified().unwrap(), UNIX_EPOCH + Duration::from_secs((baseline - 1) as u64));
 
@@ -229,4 +232,30 @@ fn summarize_warnings_enforces_byte_cap_and_exact_omitted_count() {
     assert!(shown > 0, "{s3}");
     let expected_suffix = format!(" (+{} more)", many.len() - shown);
     assert!(s3.ends_with(&expected_suffix), "got '{s3}', expected suffix '{expected_suffix}'");
+}
+
+/// A restore gives a directory the fresh time only when its entries changed between the graph's
+/// commit and HEAD: both parents of a move, each new or removed level, never a content edit.
+#[test]
+fn only_changed_directory_entries_bump_their_directory() {
+    let root = tmp_ws("membership");
+    let baseline = layr_core::now_unix() - 60;
+    let old = UNIX_EPOCH + Duration::from_secs((baseline - 10) as u64);
+    let head: Vec<_> = ["src/a", "src/b", "keep/k", "new/sub/x", "moved/r"].iter().map(|p| tracked(&root, p, p.as_bytes())).collect();
+    let listing = |files: &[(String, GitOid)]| files.iter().map(|(p, oid)| (p.clone(), (*oid, false))).collect::<Listing>();
+    let mut warm = listing(&head);
+    warm.insert("src/a".into(), (git_hash(GitObjKind::Blob, b"before"), false));
+    for p in ["new/sub/x", "moved/r"] { warm.remove(p); }
+    for p in ["gone/g", "old/r"] { warm.insert(p.into(), (git_hash(GitObjKind::Blob, p.as_bytes()), false)); }
+    let dirs = ["", "src", "keep", "new", "new/sub", "moved"];
+    for d in dirs { fs::File::open(root.join(d)).unwrap().set_modified(old).unwrap(); }
+    let mut batch = RestoreBatch { head: Some("h".into()), ..Default::default() };
+    batch.listings.insert("h".into(), listing(&head));
+    batch.listings.insert("w".into(), warm);
+    batch.diffs.insert("w".into(), ["src/a", "gone/g", "new/sub/x", "old/r", "moved/r"].map(String::from).into());
+    batch.prepare(History::Git(&root), &root, Some("w"), Some(baseline), None).unwrap();
+    let bumped: Vec<&str> = dirs.into_iter().filter(|d| fs::metadata(root.join(d)).unwrap().modified().unwrap() > old).collect();
+    assert_eq!(bumped, ["", "new", "new/sub", "moved"]);
+    assert!(fs::metadata(root.join("src/a")).unwrap().modified().unwrap() > old);
+    let _ = fs::remove_dir_all(&root);
 }

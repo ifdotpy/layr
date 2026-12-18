@@ -76,9 +76,11 @@ impl InputScan {
             }
             false
         };
+        // A write is no older than its `ctime`, even when the old `mtime` was put back. A file below
+        // a moved directory changed at no time of its own.
         self.paths.iter().enumerate()
             .filter(|(i, (p, dir))| !**dir && (changed(*i) || under_moved(p)))
-            .map(|(i, (p, _))| (p.clone(), now.stats[i].as_ref().map_or((0, 0), mtime))).collect()
+            .map(|(i, (p, _))| (p.clone(), now.stats[i].as_ref().filter(|_| !under_moved(p)).map_or((0, 0), |k| mtime(k).max(ctime(k))))).collect()
     }
 }
 

@@ -828,8 +828,8 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             let token = params.get("token").map(String::as_str).unwrap_or("0");
             let vfs = mounted_line!(&line);
             let (new_tok, paths) = vfs.fsmonitor_query_v2(token);
-            let dirty_paths: Vec<String> = vfs.dirty_paths().into_iter().collect();
-            HttpResponse::json(200, &serde_json::json!({ "token": new_tok, "paths": paths, "dirty_paths": dirty_paths }))
+            let (lower, dirty_paths) = vfs.dirty_against_lower();
+            HttpResponse::json(200, &serde_json::json!({ "token": new_tok, "paths": paths, "dirty_paths": dirty_paths, "lower": lower }))
         }
         _ => HttpResponse::error(404, format!("unknown control route {} {}", req.method, req.path)),
     }
