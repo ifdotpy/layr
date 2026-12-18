@@ -14,6 +14,7 @@
 
 use rusqlite::OptionalExtension;
 use std::collections::HashSet;
+use crate::gc_coord::GcCoordinator;
 use crate::pairing::{handle_pair_request, PairRequest, PairResponse, PeerPairState};
 use crate::peer::{
     find_peer_in_home, has_cap, has_layer_cap_for_project, register_peer, sign_request,
@@ -1138,6 +1139,7 @@ async fn render_prometheus_metrics(state: &ServerState) -> String {
 struct ServerState {
     home: PathBuf,
     pool: ObjectPool,
+    gc: Arc<GcCoordinator>,
     pair_state: Option<Arc<PeerPairState>>,
     remote_run_handler: Option<RemoteRunHandler>,
     metrics: ServerMetrics,
@@ -1146,6 +1148,7 @@ struct ServerState {
 /// Live HTTP/1.1 + HTTP/2 Peer Server serving objects, metadata, pairing, and remote runs.
 pub struct PeerServer {
     local_addr: SocketAddr,
+    gc: Arc<GcCoordinator>,
     pair_state: Option<Arc<PeerPairState>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -1159,9 +1162,10 @@ impl PeerServer {
         let home = home.as_ref().to_path_buf();
         let _ = GlobalConfig::load_or_init(&home)?;
         let pool = ObjectPool::open(home.join("objects"))?;
+        let gc = Arc::new(GcCoordinator::new());
         let listener = TcpListener::bind(listen_addr).await.with_context(|| format!("bind PeerServer on {listen_addr}"))?;
         let local_addr = listener.local_addr()?;
-        let state = Arc::new(ServerState { home, pool, pair_state: pair_state.clone(), remote_run_handler, metrics: ServerMetrics::new() });
+        let state = Arc::new(ServerState { home, pool, gc: gc.clone(), pair_state: pair_state.clone(), remote_run_handler, metrics: ServerMetrics::new() });
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             loop {
@@ -1182,12 +1186,13 @@ impl PeerServer {
                 }
             }
         });
-        Ok(Self { local_addr, pair_state, shutdown_tx: Some(shutdown_tx), task: Some(task) })
+        Ok(Self { local_addr, gc, pair_state, shutdown_tx: Some(shutdown_tx), task: Some(task) })
     }
     pub fn local_addr(&self) -> SocketAddr { self.local_addr }
     pub fn http_url(&self) -> String { format!("http://{}", self.local_addr) }
     pub fn peer_url(&self) -> String { format!("peer://{}", self.local_addr) }
     pub fn pair_state(&self) -> Option<Arc<PeerPairState>> { self.pair_state.clone() }
+    pub fn gc_coordinator(&self) -> Arc<GcCoordinator> { self.gc.clone() }
     /// Gracefully stop accepting new connections.
     pub fn shutdown(mut self) { self.stop_inner(); }
     fn stop_inner(&mut self) {
@@ -1358,15 +1363,17 @@ async fn dispatch_request(
     if method == Method::POST && path == "/v2/objects/has" {
         let _peer = auth(None, "read")?;
         let req_obj: ObjectsHasRequest = parse_body_json(&body_bytes, "ObjectsHasRequest")?;
-        let pool = state.pool.clone();
+        let (pool, gc, _gc_guard) = (state.pool.clone(), state.gc.clone(), state.gc.read_owned().await);
         let resp = tokio::task::spawn_blocking(move || {
-            let blob_res: Vec<(bool, String)> = req_obj.blobs.into_par_iter()
-                .filter_map(|s| ObjectId::from_hex(&s).ok().map(|id| (pool.has_blob(&id), s))).collect();
-            let git_res: Vec<(bool, String)> = req_obj.git.into_par_iter()
-                .filter_map(|s| GitOid::from_hex(&s).ok().map(|oid| (pool.has_git(&oid), s))).collect();
-            let mut resp = ObjectsHasResponse::default();
-            for (have, s) in blob_res { if have { resp.have_blobs.push(s); } else { resp.missing_blobs.push(s); } }
-            for (have, s) in git_res { if have { resp.have_git.push(s); } else { resp.missing_git.push(s); } }
+            let _g = _gc_guard;
+            let blob_res: Vec<_> = req_obj.blobs.into_par_iter()
+                .filter_map(|s| ObjectId::from_hex(&s).ok().map(|id| (pool.has_blob(&id), id, s))).collect();
+            let git_res: Vec<_> = req_obj.git.into_par_iter()
+                .filter_map(|s| GitOid::from_hex(&s).ok().map(|oid| (pool.has_git(&oid), oid, s))).collect();
+            let (mut resp, mut pin_b, mut pin_g) = (ObjectsHasResponse::default(), Vec::new(), Vec::new());
+            for (have, id, s) in blob_res { if have { pin_b.push(id); resp.have_blobs.push(s); } else { resp.missing_blobs.push(s); } }
+            for (have, oid, s) in git_res { if have { pin_g.push(oid); resp.have_git.push(s); } else { resp.missing_git.push(s); } }
+            gc.pin_objects(&pin_b, &pin_g);
             resp
         }).await.map_err(|e| HttpError::internal(anyhow!("objects/has task panicked: {e}")))?;
         return Ok(json_response(StatusCode::OK, &resp));
@@ -1375,8 +1382,9 @@ async fn dispatch_request(
     // 3b. POST /v2/objects/batch-put (LBP1 binary batch upload)
     if method == Method::POST && path == "/v2/objects/batch-put" {
         let _peer = auth(None, "write")?;
-        let (pool, body_for_put) = (state.pool.clone(), body_bytes.clone());
+        let (pool, gc, gc_guard, body_for_put) = (state.pool.clone(), state.gc.clone(), state.gc.read_owned().await, body_bytes.clone());
         let (stored_blobs, stored_git) = tokio::task::spawn_blocking(move || {
+            let _gc_guard = gc_guard;
             let frames = decode_batch_frames(&body_for_put).map_err(|e| HttpError::bad_request(e.to_string()))?;
             let (mut parsed_blobs, mut parsed_git) = (Vec::new(), Vec::new());
             for (kind, id, data) in frames {
@@ -1389,6 +1397,7 @@ async fn dispatch_request(
             let (nb, ng) = (parsed_blobs.len(), parsed_git.len());
             parsed_blobs.par_iter().try_for_each(|(oid, data)| pool.put_blob_raw_frame(oid, data, false)).map_err(HttpError::internal)?;
             parsed_git.par_iter().try_for_each(|(oid, data)| pool.put_git_raw(oid, data)).map_err(HttpError::internal)?;
+            gc.pin_objects(&parsed_blobs.iter().map(|(id, _)| *id).collect::<Vec<_>>(), &parsed_git.iter().map(|(id, _)| *id).collect::<Vec<_>>());
             Ok::<_, HttpError>((nb, ng))
         }).await.map_err(|e| HttpError::internal(anyhow!("objects/batch-put task panicked: {e}")))??;
         state.metrics.invalidate_pool_stats();
@@ -1437,16 +1446,18 @@ async fn dispatch_request(
                 return Ok(binary_response(StatusCode::OK, bytes));
             }
             Method::PUT => {
-                let _peer = auth(None, "write")?;
+                let (_peer, _gc_guard) = (auth(None, "write")?, state.gc.read_owned().await);
                 let (key, val) = if is_blob {
                     let oid = ObjectId::from_hex(id_hex).map_err(|e| HttpError::bad_request(format!("invalid blob ObjectId: {e}")))?;
                     let is_private = query.get("private").is_some_and(|v| v == "1" || v == "true");
                     validate_raw_blob_frame(&body_bytes).map_err(|e| HttpError::bad_request(e.to_string()))?;
                     pool.put_blob_raw_frame(&oid, &body_bytes, is_private).map_err(|e| HttpError::bad_request(e.to_string()))?;
+                    state.gc.pin_objects(&[oid], &[]);
                     ("id", oid.to_hex())
                 } else {
                     let git_oid = GitOid::from_hex(id_hex).map_err(|e| HttpError::bad_request(format!("invalid GitOid: {e}")))?;
                     pool.put_git_raw(&git_oid, &body_bytes).map_err(|e| HttpError::bad_request(e.to_string()))?;
+                    state.gc.pin_objects(&[], &[git_oid]);
                     ("oid", git_oid.to_hex())
                 };
                 state.metrics.invalidate_pool_stats();
@@ -1492,10 +1503,12 @@ async fn dispatch_request(
                     let expected_oid_hex = headers.get(HEADER_OBJECT_ID).and_then(|v| v.to_str().ok())
                         .ok_or_else(|| HttpError::bad_request(format!("missing {HEADER_OBJECT_ID} header")))?;
                     let expected_oid = ObjectId::from_hex(expected_oid_hex).map_err(|e| HttpError::bad_request(format!("invalid object id: {e}")))?;
+                    let _gc_guard = state.gc.read_owned().await;
                     let stored_oid = state.pool.put_blob(&body_bytes).map_err(HttpError::internal)?;
                     if stored_oid != expected_oid {
                         return Err(HttpError::bad_request(format!("action payload digest mismatch: header={expected_oid} computed={stored_oid}")));
                     }
+                    state.gc.pin_objects(&[stored_oid], &[]);
                     state.metrics.invalidate_pool_stats();
                     let repo = open_or_init_repo(project, &peer)?;
                     let (now, stored_len) = (layr_core::now_unix(), body_bytes.len() as i64);
@@ -1542,8 +1555,7 @@ async fn dispatch_request(
                         .body(Full::new(Bytes::from(body))).expect("build meta response"));
                 }
                 (Method::POST, "push") => {
-                    let peer = auth(Some(project), "write")?;
-                    let push_req: ProjectPushRequest = parse_body_json(&body_bytes, "ProjectPushRequest")?;
+                    let (peer, push_req, _gc_guard) = (auth(Some(project), "write")?, parse_body_json::<ProjectPushRequest>(&body_bytes, "ProjectPushRequest")?, state.gc.read_owned().await);
                     let repo = open_or_init_repo(project, &peer)?;
                     let source = format!("peer {} ({})", peer.name, layr_core::short_oid(&peer.peer_id));
                     let resp = apply_project_meta_checked(&repo, &push_req, Some(&peer), &source)?;
