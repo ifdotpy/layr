@@ -91,3 +91,81 @@ fn a_partial_ninja_build_keeps_its_order_and_a_reverted_input_rebuilds() -> Resu
     assert_eq!(fs::read_to_string(fx.line("back").join("out/result"))?, "A", "{log}");
     Ok(())
 }
+
+/// Restoring an ancestor graph alongside a partial exact graph must produce the same result
+/// regardless of restore order: the partial graph's carried obligation is never lowered below its
+/// recorded source time by the ancestor coming first or second.
+#[test]
+fn two_graphs_keep_partial_obligations_in_either_restore_order() -> Result<()> {
+    if !available("ninja") { return Ok(()); }
+    let fx = RepoFixture::init("replay-order", "replay");
+    if !durable(&fx) { return Ok(()); }
+    fs::write(
+        fx.main.join("layr.toml"),
+        "[caches.a_anc]\npath = \"out/anc\"\nadapter = \"gn\"\n[caches.b_part]\npath = \"out/part\"\nadapter = \"gn\"\n",
+    )?;
+    let ninja = |line: &std::path::Path, sub: &str, targets: &[&str]| {
+        let out = Command::new("ninja").arg("-C").arg(line.join("out").join(sub)).args(targets).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let write_ninja = |dir: &std::path::Path| -> Result<()> {
+        fs::create_dir_all(dir)?;
+        fs::write(
+            dir.join("build.ninja"),
+            "rule copy\n  command = cp $in $out\nbuild result: copy ../../input\nbuild extra: copy ../../extra\n",
+        )?;
+        Ok(())
+    };
+    fs::write(fx.main.join("input"), "A")?;
+    fs::write(fx.main.join("extra"), "E1")?;
+    fx.layr(&fx.main, ["snap", "-m", "A"]).ok()?;
+    fx.layr(&fx.main, ["cache", "warm", "a_anc"]).ok()?;
+    fx.layr(&fx.main, ["cache", "warm", "b_part"]).ok()?;
+    write_ninja(&fx.main.join("out/anc"))?;
+    write_ninja(&fx.main.join("out/part"))?;
+    ninja(&fx.main, "anc", &[]);
+    ninja(&fx.main, "part", &[]);
+    // Make `anc` outputs (and `.ninja_log` records) older than `part` so `a_anc`'s floor < `b_part`'s baseline.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(200);
+    let old_ns = old.duration_since(std::time::UNIX_EPOCH)?.as_nanos().to_string();
+    for e in fs::read_dir(fx.main.join("out/anc"))? {
+        let p = e?.path();
+        if !p.is_file() || p.file_name().is_some_and(|n| n == ".layr-cache-meta.json") { continue; }
+        if p.ends_with(".ninja_log") {
+            let log: String = fs::read_to_string(&p)?.lines().enumerate().map(|(i, line)| {
+                let mut f: Vec<&str> = line.split('\t').collect();
+                if i > 0 && f.len() > 2 { f[2] = &old_ns; }
+                f.join("\t") + "\n"
+            }).collect();
+            fs::write(&p, log)?;
+        }
+        fs::OpenOptions::new().write(true).open(&p)?.set_modified(old)?;
+    }
+    fx.layr(&fx.main, ["cache", "save", "a_anc"]).ok()?;
+    fx.layr(&fx.main, ["cache", "save", "b_part"]).ok()?;
+
+    // Commit B edits `input` to B, then builds ONLY `extra` in `b_part` (leaving `result` stale A!)
+    // and does NOT touch `a_anc` (so `a_anc` stays an ancestor at A).
+    fs::write(fx.main.join("input"), "B")?;
+    fs::write(fx.main.join("extra"), "E2")?;
+    fx.layr(&fx.main, ["snap", "-m", "B"]).ok()?;
+    ninja(&fx.main, "part", &["extra"]);
+    let save = fx.layr(&fx.main, ["cache", "save", "b_part"]).ok()?;
+    assert!(save.stdout.contains("Saved"), "{}", save.stdout);
+    fs::remove_dir_all(fx.main.join("out"))?;
+
+    // Test both restore orders: ancestor first (`a_anc`, `b_part`) and partial exact first (`b_part`, `a_anc`).
+    for (name, first, second) in [("anc-first", "a_anc", "b_part"), ("part-first", "b_part", "a_anc")] {
+        let fork = fx.layr(&fx.main, ["fork", name, "--mount", first, "--mount", second]).ok()?;
+        assert!(fork.stdout.contains("Cache 'a_anc': ancestor"), "{name}: {}", fork.stdout);
+        assert!(fork.stdout.contains("Cache 'b_part': exact"), "{name}: {}", fork.stdout);
+        let line = fx.line(name);
+        let log_part = ninja(&line, "part", &[]);
+        let log_anc = ninja(&line, "anc", &[]);
+        assert_eq!(fs::read_to_string(line.join("out/part/result"))?, "B", "{name}: part result stale: {log_part}");
+        assert_eq!(fs::read_to_string(line.join("out/part/extra"))?, "E2", "{name}: part extra stale: {log_part}");
+        assert_eq!(fs::read_to_string(line.join("out/anc/result"))?, "B", "{name}: anc result stale: {log_anc}");
+    }
+    Ok(())
+}

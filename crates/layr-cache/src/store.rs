@@ -2106,8 +2106,10 @@ pub struct RestoreBatch {
     fixed: HashSet<String>,
     /// P of each input.
     replay: BTreeMap<String, SystemTime>,
-    /// `(commit, baseline, newest output second)` of each restored graph. `None`: no outputs.
-    restored: Vec<(String, i64, Option<i64>)>,
+    /// `(commit, baseline, newest output second, owed paths)` of each restored graph. `None`: no outputs.
+    restored: Vec<(String, i64, Option<i64>, HashSet<String>)>,
+    /// Obligation paths of the graph most recently prepared, attached in `restored_graph`.
+    last_owed: HashSet<String>,
     unbumpable: HashSet<String>,
     /// Changed links whose in-workspace target got the fresh time (Cargo still checks dep-info).
     bumped_links: HashSet<String>,
@@ -2159,6 +2161,7 @@ impl RestoreBatch {
             _ => HashSet::new(),
         };
         if let Some(w) = warm { self.diffs.insert(w.to_owned(), diff.clone()); }
+        self.last_owed = owed.into_iter().flatten().map(|(p, _)| p.clone()).collect();
         let mut uncertain: HashSet<String> = self.dirty.iter().cloned().collect();
         let mut owed_times = Vec::new();
         for (p, &(secs, nanos)) in owed.into_iter().flatten() {
@@ -2171,11 +2174,21 @@ impl RestoreBatch {
             self.clean = Some(classify_sources(root, &files, &mut uncertain));
         }
         let root_dir = RootDir::open(root)?;
-        // P: raise to the obligation time now; `finish` may lower to it. A link or a missing input
-        // has no time of its own to replay.
+        // P: record every obligation regardless of restore order, and raise to it when not already
+        // at `fresh`; `finish` lowers back to `max(P, L_bound)`. A link or missing input becomes uncertain.
         let mut replayed = Vec::new();
         for (p, time) in owed_times {
-            if uncertain.contains(p) || self.bumped.contains_key(p) { continue; }
+            if uncertain.contains(p) { continue; }
+            if let Some(prev) = self.bumped.get(p) {
+                if prev.is_none() {
+                    uncertain.insert(p.clone());
+                } else {
+                    let at = self.replay.entry(p.clone()).or_insert(time);
+                    *at = (*at).max(time);
+                    replayed.push(p.as_str());
+                }
+                continue;
+            }
             match set_regular_file_mtime(&root_dir, Path::new(p), time, None) {
                 Ok(SetMtime::Updated) => {
                     let at = self.replay.entry(p.clone()).or_insert(time);
@@ -2215,7 +2228,8 @@ impl RestoreBatch {
 
     /// A restored mtime graph: its commit, baseline and newest output second (`None`: no outputs).
     fn restored_graph(&mut self, from: &str, baseline: i64, newest: Option<i64>) {
-        self.restored.push((from.to_owned(), baseline, newest));
+        let owed = std::mem::take(&mut self.last_owed);
+        self.restored.push((from.to_owned(), baseline, newest, owed));
     }
 
     /// Record the evidence for a restored, cold or kept cache in `report.origin`: the restored
@@ -2287,28 +2301,58 @@ impl RestoreBatch {
     /// graph whose commit has another. When no time meets both, or a live graph may need the input
     /// newer, it keeps its time. Returns the L inputs it lowered and their time.
     fn lower(&self, root: &Path) -> Vec<(String, SystemTime)> {
+        if self.restored.is_empty() { return Vec::new(); }
         let Ok(root_dir) = RootDir::open(root) else { return Vec::new() };
         let live = |time: SystemTime| self.live_floor.is_some_and(|ts| time >= UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64));
-        let lower = |rel: &str, target: SystemTime, time: SystemTime| !live(time) && Repo::validate_workspace_rel_path(root, rel).is_ok()
-            && matches!(set_regular_file_mtime(&root_dir, Path::new(rel), target, Some(time)), Ok(SetMtime::Updated));
-        self.replay.par_iter().filter(|(p, _)| !self.bumped.contains_key(*p)).for_each(|(rel, &target)| {
-            if let Ok(time) = root.join(rel).symlink_metadata().and_then(|m| m.modified()) { lower(rel, target, time); }
-        });
-        let Some(clean) = self.clean.as_ref().filter(|_| !self.restored.is_empty()) else { return Vec::new() };
-        clean.par_iter().filter(|(rel, _)| !self.fixed.contains(rel) && !self.replay.contains_key(rel)).filter_map(|(rel, time)| {
+        let lower_file = |rel: &str, target: SystemTime, expected: SystemTime, orig: SystemTime| !live(orig)
+            && target != expected
+            && Repo::validate_workspace_rel_path(root, rel).is_ok()
+            && matches!(set_regular_file_mtime(&root_dir, Path::new(rel), target, Some(expected)), Ok(SetMtime::Updated));
+        // On a fresh FUSE lower (`self.clean` is `None`), unbumped files already sit at `self.lower`;
+        // still reduce and lower the sparse `bumped` and `replay` paths so exact graphs stay warm.
+        let sparse: Vec<(String, SystemTime)>;
+        let candidates: &[(String, SystemTime)] = match &self.clean {
+            Some(clean) => clean,
+            None => {
+                let mut seen: BTreeMap<&str, SystemTime> = BTreeMap::new();
+                for (rel, t) in &self.bumped {
+                    if let Some(t) = t { seen.insert(rel.as_str(), *t); }
+                }
+                for (rel, &t) in &self.replay {
+                    seen.entry(rel.as_str()).or_insert_with(|| {
+                        root.join(rel).symlink_metadata().and_then(|m| m.modified()).unwrap_or(t)
+                    });
+                }
+                sparse = seen.into_iter().map(|(r, t)| (r.to_owned(), t)).collect();
+                &sparse
+            }
+        };
+        candidates.par_iter().filter(|(rel, _)| !self.fixed.contains(rel)).filter_map(|(rel, orig_time)| {
             let (mut floor, mut upper) = (None::<i64>, self.live_floor);
-            for (commit, baseline, newest) in &self.restored {
+            for (commit, baseline, newest, owed) in &self.restored {
                 if self.diffs.get(commit).is_none_or(|d| d.contains(rel)) {
                     let Some(newest) = newest else { continue };
                     floor = floor.max(Some((*newest).max(*baseline)));
-                } else {
+                } else if !owed.contains(rel) {
                     upper = Some(upper.map_or(*baseline, |u| u.min(*baseline)));
                 }
             }
-            let target = upper.map(|u| u.saturating_sub(1)).filter(|&t| t >= 1 && floor.is_none_or(|l| l.saturating_add(2) <= t))?;
-            let target = UNIX_EPOCH + Duration::from_secs(target as u64);
-            let time = self.bumped.get(rel).copied().flatten().unwrap_or(*time);
-            (lower(rel, target, time) && self.bumped.contains_key(rel)).then(|| (rel.clone(), target))
+            let p_time = self.replay.get(rel).copied();
+            let expected = self.bumped.get(rel).copied().flatten()
+                .unwrap_or_else(|| p_time.map_or(*orig_time, |p| (*orig_time).max(p)));
+            let target = if let Some(p_time) = p_time {
+                let min_l = floor.map(|l| UNIX_EPOCH + Duration::from_secs(l.saturating_add(2).max(0) as u64));
+                min_l.map_or(p_time, |l| p_time.max(l))
+            } else {
+                let secs = upper.map(|u| u.saturating_sub(1)).filter(|&t| t >= 1 && floor.is_none_or(|l| l.saturating_add(2) <= t))?;
+                UNIX_EPOCH + Duration::from_secs(secs as u64)
+            };
+            let pre_time = if self.clean.is_none() && self.bumped.contains_key(rel) {
+                self.lower.map_or(*orig_time, |ts| UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64))
+            } else {
+                *orig_time
+            };
+            (lower_file(rel, target, expected, pre_time) && self.bumped.contains_key(rel)).then(|| (rel.clone(), target))
         }).collect()
     }
 }

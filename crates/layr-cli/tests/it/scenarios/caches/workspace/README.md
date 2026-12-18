@@ -117,6 +117,7 @@
 | `multi_graph_clock` | `siso_relocates_its_own_state_in_the_final_directory` | siso relocates its own state in the final directory |
 | `replay` | `a_check_after_an_edit_stays_warm_and_a_build_takes_the_edit` | Cargo checks a program edited to print B after a build of A. The graph is published for B with |
 | `replay` | `a_partial_ninja_build_keeps_its_order_and_a_reverted_input_rebuilds` | Ninja regenerates only `gen` after `input` changed to B, then the graph is saved. A fork at B |
+| `replay` | `two_graphs_keep_partial_obligations_in_either_restore_order` | Restoring an ancestor graph alongside a partial exact graph must produce the same result |
 | `toolchains` | `a_build_from_a_clock_ahead_cannot_hide_source_edits` | a build from a clock ahead cannot hide source edits |
 | `toolchains` | `cache_stats_count_parallel_compiler_processes` | cache stats count parallel compiler processes |
 | `toolchains` | `compiler_roll_is_cold_until_the_matching_version_returns` | compiler roll is cold until the matching version returns |

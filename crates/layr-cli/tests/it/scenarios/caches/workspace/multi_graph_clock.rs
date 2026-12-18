@@ -825,7 +825,6 @@ fn each_restored_graph_sees_its_own_unchanged_sources() -> anyhow::Result<()> {
 /// A source bumped for an ancestor graph must still be lowered for an exact graph whose commit
 /// has the same file, as on a native line.
 #[test]
-#[ignore = "repro: fixed by slice 4"]
 fn a_fresh_fuse_lower_keeps_an_exact_graph_warm_next_to_an_ancestor() -> anyhow::Result<()> {
     if !(cfg!(target_os = "linux") && Path::new("/dev/fuse").exists())
         || !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success())
