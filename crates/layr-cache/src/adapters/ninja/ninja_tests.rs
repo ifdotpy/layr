@@ -213,11 +213,14 @@ fn git_install_protects_sibling_caches_from_lowering() {
             "ancestor-first" | "trailing-space" | "brackets" | "embedded-newline" => { one().unwrap(); two().unwrap(); }
             "unmarked-registry" => {
                 // Any unmarked non-empty registry (including ambiguous `[]\n`, `["out/one"]\n`, or
-                // multi-line LF lists) must fail closed before replacement or lowering.
+                // multi-line LF lists) must fail closed before replacement, relocation, or lowering.
                 one().unwrap();
+                let meta_before = fs::read(root.0.join("saved_two/.layr-cache-meta.json")).unwrap();
                 for raw in ["[]\n", "[\"out/one\"]\n", "out/on\ne\n", "out/one\n"] {
                     fs::write(root.0.join(".git/layr-git-caches"), raw).unwrap();
-                    assert!(two().is_err(), "unmarked registry {raw:?} must fail closed");
+                    let err = two().unwrap_err();
+                    assert!(err.to_string().contains("unsupported git cache registry format"), "{raw:?}: {err:#}");
+                    assert_eq!(fs::read(root.0.join("saved_two/.layr-cache-meta.json")).unwrap(), meta_before, "relocation must not run on invalid registry");
                 }
                 run(&root.0, "ninja -C out/one >&2");
                 assert_eq!(fs::read_to_string(root.0.join("out/one/result")).unwrap(), "B\n");

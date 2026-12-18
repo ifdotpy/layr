@@ -1598,13 +1598,19 @@ pub fn install_git_cache(
     let (path, adapter) = (decl.path.as_str(), decl.adapter.as_str());
     let origin = check_row(staged, warm, platform, decl)?;
     let dst = root.join(path);
-    let mtime_lock = (adapter_is_mtime_based(adapter) && root.is_dir()).then(|| lock_git_cache_registry(root)).transpose()?;
+    let mtime_lock = (adapter_is_mtime_based(adapter) && root.is_dir())
+        .then(|| -> Result<_> {
+            let (reg, lock) = lock_git_cache_registry(root)?;
+            let listed = read_git_cache_registry(&reg)?;
+            Ok((reg, listed, lock))
+        })
+        .transpose()?;
     let committed = replace_dir(staged, &dst, |displaced| {
         let (_, effective, old_root, mut meta) = relocate_dir(&dst, origin, root, path, adapter, baseline)?;
-        let Some((reg, _)) = &mtime_lock else { return Ok(None) };
+        let Some((reg, listed, _)) = &mtime_lock else { return Ok(None) };
         let displaced = displaced.and_then(|p| p.strip_prefix(root).ok()).and_then(Path::to_str);
         let owed = meta.obligations.clone();
-        let (batch, reg_bytes) = plan_git_workspace_mtimes(root, reg, path, displaced, warm, head, effective, owed.as_ref(), |unbumpable, bumped_links| {
+        let (batch, reg_bytes) = plan_git_workspace_mtimes(root, listed, path, displaced, warm, head, effective, owed.as_ref(), |unbumpable, bumped_links| {
             verify_unbumpable_dir(&dst, root, path, Some(adapter), effective, old_root.as_deref(), unbumpable, bumped_links).map(|_| ())
         })?;
         // Persist mandatory obligations (without `recorded_at`) and update the sibling registry
@@ -2519,12 +2525,11 @@ fn read_git_cache_registry(reg: &Path) -> Result<BTreeSet<String>> {
 
 #[allow(clippy::too_many_arguments)]
 fn plan_git_workspace_mtimes(
-    root: &Path, reg: &Path, cache: &str, displaced: Option<&str>, warm: &str, head: &str, baseline: i64,
+    root: &Path, listed: &BTreeSet<String>, cache: &str, displaced: Option<&str>, warm: &str, head: &str, baseline: i64,
     owed: Option<&BTreeMap<String, Stamp>>, verify: impl FnOnce(&[String], &[String]) -> Result<()>,
 ) -> Result<(RestoreBatch, Option<Vec<u8>>)> {
     let git = |args: &[&str]| git_out(root, args).and_then(|o| String::from_utf8(o).ok()).ok_or_else(|| anyhow!(no_history()));
     let cache_norm = cache.trim_end_matches('/');
-    let listed = read_git_cache_registry(reg)?;
     let mut siblings: BTreeMap<String, Option<String>> = listed.iter().map(|p| (p.clone(), None)).collect();
     if let Ok(cfg) = layr_core::RepoConfig::load(root) {
         siblings.extend(cfg.caches.into_values().map(|decl| (decl.path.trim_end_matches('/').to_owned(), Some(decl.adapter))));
@@ -2573,7 +2578,8 @@ pub fn sync_workspace_source_mtimes_from_git(
 ) -> Result<BTreeMap<String, Stamp>> {
     if !root.is_dir() { return Ok(BTreeMap::new()); }
     let (reg, _lock) = lock_git_cache_registry(root)?;
-    let (mut batch, reg_bytes) = plan_git_workspace_mtimes(root, &reg, cache, displaced, warm, head, baseline, owed, verify)?;
+    let listed = read_git_cache_registry(&reg)?;
+    let (mut batch, reg_bytes) = plan_git_workspace_mtimes(root, &listed, cache, displaced, warm, head, baseline, owed, verify)?;
     if let Some(bytes) = reg_bytes {
         crate::cache_common::write_output_file_atomic(&reg, &bytes, "list")?;
     }
