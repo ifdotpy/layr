@@ -74,9 +74,13 @@ pub struct TreeEntry {
 fn is_zero(n: &u32) -> bool { *n == 0 }
 
 impl TreeEntry {
-    /// The recorded `mtime`, or `None` when none was recorded.
-    pub fn modified(&self) -> Option<SystemTime> {
-        (self.mtime > 0).then(|| UNIX_EPOCH + Duration::new(self.mtime as u64, self.mtime_nsec))
+    /// The recorded `mtime`, or `None` when none was recorded (both parts zero). A time before
+    /// 1970 or with invalid nanoseconds is an error: a restore cannot order it, so it fails
+    /// rather than give the entry the time of the restore.
+    pub fn modified(&self) -> Result<Option<SystemTime>> {
+        if (self.mtime, self.mtime_nsec) == (0, 0) { return Ok(None); }
+        if self.mtime < 0 || self.mtime_nsec >= 1_000_000_000 { bail!("{} has a time before 1970 or an invalid one", self.name); }
+        UNIX_EPOCH.checked_add(Duration::new(self.mtime as u64, self.mtime_nsec)).map(Some).with_context(|| format!("{} has a time out of range", self.name))
     }
 }
 
@@ -588,11 +592,12 @@ impl ObjectPool {
                 let ename = entry.file_name().to_string_lossy().to_string();
                 let path = entry.path();
                 let meta = fs::symlink_metadata(&path)?;
-                let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
                 // Only the root sidecar is metadata. A nested file of that name is an output.
                 if rel_prefix.is_empty() && ename == metadata_name { continue; }
-                node.newest = node.newest.max(modified.map(|d| d.as_secs() as i64));
-                let emtime = modified.map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos()));
+                // Exact and signed: a time before 1970 is kept, and fails a restore that needs it.
+                let emtime = meta.modified().ok().map(crate::fsutil::time_parts);
+                node.newest = node.newest.max(emtime.map(|t| t.0));
+                let emtime = emtime.unwrap_or_default();
                 #[cfg(unix)]
                 let emode = meta.permissions().mode() & 0o7777;
                 #[cfg(not(unix))]
@@ -778,7 +783,7 @@ impl ObjectPool {
                     EntryKind::Dir => {
                         if let Some(sub) = entry.object_id {
                             collect_checkout_plan(pool, &sub, &p, files, dirs)?;
-                            if let Some(time) = entry.modified() { dirs.push((p, time)); }
+                            if let Some(time) = entry.modified()? { dirs.push((p, time)); }
                         }
                     }
                     EntryKind::Symlink => {
@@ -788,6 +793,9 @@ impl ObjectPool {
                             }
                             #[cfg(unix)]
                             std::os::unix::fs::symlink(target, &p)?;
+                            if let Some(time) = entry.modified()? {
+                                crate::fsutil::set_link_mtime(&p, time).with_context(|| format!("set mtime of {}", p.display()))?;
+                            }
                         }
                     }
                     EntryKind::File | EntryKind::Executable | EntryKind::Conflict => {
@@ -812,7 +820,7 @@ impl ObjectPool {
                 let perm = if entry.mode != 0 { entry.mode & 0o777 } else { 0o644 };
                 let _ = f.set_permissions(fs::Permissions::from_mode(perm));
             }
-            if let Some(time) = entry.modified() {
+            if let Some(time) = entry.modified()? {
                 crate::fsutil::set_mtime(&f, time).with_context(|| format!("set mtime of {}", path.display()))?;
             }
             Ok(())

@@ -310,6 +310,8 @@ pub struct LayrFuseFs {
     negotiated_no_opendir: AtomicBool,
     negotiated_uring: AtomicBool,
     dir_cursors: DirCursorCache,
+    /// The session's notifier, set once the session exists.
+    notifier: Arc<std::sync::OnceLock<Notifier>>,
 }
 
 impl std::fmt::Debug for LayrFuseFs {
@@ -329,7 +331,7 @@ impl std::fmt::Debug for LayrFuseFs {
 
 impl LayrFuseFs {
     /// Construct a new [`LayrFuseFs`] adapter over `vfs`.
-    pub fn new(vfs: Arc<LineVfs>, cfg: FuseMountConfig, use_uring_requested: bool) -> Self {
+    pub fn new(vfs: Arc<LineVfs>, cfg: FuseMountConfig, use_uring_requested: bool, notifier: Arc<std::sync::OnceLock<Notifier>>) -> Self {
         let attr_ttl = Duration::from_secs(cfg.attr_ttl_secs);
         Self {
             vfs,
@@ -340,6 +342,7 @@ impl LayrFuseFs {
             negotiated_no_opendir: AtomicBool::new(false),
             negotiated_uring: AtomicBool::new(false),
             dir_cursors: DirCursorCache::new(DIR_CURSOR_CACHE_CAPACITY),
+            notifier,
         }
     }
 
@@ -718,7 +721,15 @@ impl Filesystem for LayrFuseFs {
 
         match self.vfs.write(ino.0, offset, data) {
             Ok(written) => reply.written(u32::try_from(written).unwrap_or(u32::MAX)),
-            Err(e) => reply.error(vfs_err_to_errno(e)),
+            Err(e) => {
+                reply.error(vfs_err_to_errno(e));
+                // The upper file may hold part of the write while the kernel keeps all of it in
+                // its pages. Drop them once the request is done: the kernel holds their locks
+                // until then, so this cannot run inside the request.
+                if let Some(notifier) = self.notifier.get().cloned() {
+                    std::thread::spawn(move || notifier.inval_inode(ino, 0, 0));
+                }
+            }
         }
     }
 
@@ -1094,7 +1105,8 @@ impl FuseHub {
         let mut mount_cfg = cfg.clone();
         mount_cfg.allow_other = try_allow_other;
         let fuser_cfg = build_fuser_config(&name, try_allow_other);
-        let fs_adapter = LayrFuseFs::new(vfs.clone(), mount_cfg, want_uring);
+        let late_notifier = Arc::new(std::sync::OnceLock::new());
+        let fs_adapter = LayrFuseFs::new(vfs.clone(), mount_cfg, want_uring, late_notifier.clone());
         let session = match Session::new(fs_adapter, &cfg.mount_point, &fuser_cfg) {
             Ok(session) => session,
             Err(err) if try_allow_other && is_permission_denied(&err) => {
@@ -1104,7 +1116,7 @@ impl FuseHub {
                 let mut fallback_cfg = cfg.clone();
                 fallback_cfg.allow_other = false;
                 let fallback_fuser_cfg = build_fuser_config(&name, false);
-                let fallback_adapter = LayrFuseFs::new(vfs.clone(), fallback_cfg, want_uring);
+                let fallback_adapter = LayrFuseFs::new(vfs.clone(), fallback_cfg, want_uring, late_notifier.clone());
                 Session::new(fallback_adapter, &cfg.mount_point, &fallback_fuser_cfg)
                     .with_context(|| {
                         format!(
@@ -1121,6 +1133,7 @@ impl FuseHub {
             }
         };
         let notifier = session.notifier();
+        let _ = late_notifier.set(notifier.clone());
         let mut bg = session.spawn().with_context(|| {
             format!(
                 "failed to spawn FUSE session thread for line '{name}' at {}",
@@ -1170,7 +1183,6 @@ impl FuseHub {
         // Attach the hub's shared OverlapRegistry only after verification succeeds (under `mount_lock`)
         // so a failed or losing concurrent mount can never overwrite or unregister a live line.
         vfs.attach_overlap_registry(self.overlap_registry.clone());
-        layr_objects::fsutil::forget_layrfs_trust();
         self.mounted.write().unwrap().insert(
             name,
             MountedLine {
@@ -1239,7 +1251,6 @@ impl FuseHub {
         // of the same name can never open `journal.bin` while the old VFS is still syncing.
         vfs.mark_closed_and_unmount();
         let mounted = self.mounted.write().unwrap().remove(name);
-        layr_objects::fsutil::forget_layrfs_trust();
         let reap = mounted.and_then(|mut m| {
             let mut session = m.session.take()?;
             let abort_fd = m.abort_fd.take();
@@ -1265,11 +1276,6 @@ impl FuseHub {
         let deadline = std::time::Instant::now() + Duration::from_millis(500);
         for h in reaps { wait_reap(h, deadline); }
         first_err.map_or(Ok(()), Err)
-    }
-
-    /// `(line, mount point, device)` of every mounted line, each verified in mountinfo when mounted.
-    pub fn mounts(&self) -> Vec<(String, PathBuf, u64)> {
-        self.mounted.read().unwrap().iter().map(|(name, m)| (name.clone(), m.mount_point.clone(), m.mount_dev)).collect()
     }
 
     /// Return deterministically sorted names of all currently mounted lines.
@@ -2072,6 +2078,66 @@ mod tests {
         hub.unmount_line("line-a").unwrap();
         hub.unmount_line("line-b").unwrap();
         assert!(hub.list_mounted().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A write the server applies only in part (here under its `RLIMIT_FSIZE`) keeps the kernel's
+    /// pages, the upper file and the inode in agreement, also after page eviction. A write that
+    /// stops at the limit reports the prefix it wrote. A write whose bytes land but whose journal
+    /// record fails returns an error, and the kernel drops the pages it kept.
+    #[test]
+    fn live_fuse_partial_write_keeps_kernel_pages_and_upper_file_coherent() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileExt;
+        if !fuse_mount_available() {
+            eprintln!("skipping live FUSE test: /dev/fuse or fusermount3 unavailable");
+            return;
+        }
+        let dir = tmp_dir("partial");
+        let hub = FuseHub::with_defaults();
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let vfs = Arc::new(LineVfs::open(LineConfig::new("x", dir.join("state"), pool, hub.tree_cache().clone(), vec![], 1_700_000_000)).unwrap());
+        let mnt = dir.join("mnt");
+        hub.mount_line("x", vfs.clone(), FuseMountConfig::new(&mnt)).unwrap();
+        let f = mnt.join("f");
+        fs::write(&f, b"dddd").unwrap();
+        let writer = OpenOptions::new().write(true).open(&f).unwrap();
+        let ino = fs::metadata(&f).unwrap().ino();
+        let mib = 1u64 << 20;
+        // (server file size limit, write offset within one page, what the writer sees)
+        for (limit, at, seen) in [(mib - 2, mib - 4, 2), (2, 0, 100 + libc::EIO)] {
+            fs::read(&f).unwrap(); // the kernel caches the pages
+            // SAFETY: the child only sleeps, writes and exits; the limit is restored right after.
+            let status = unsafe {
+                let pid = libc::fork();
+                if pid == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    libc::_exit(writer.write_at(b"FFFF", at).map_or_else(|e| 100 + e.raw_os_error().unwrap_or(0), |n| n as i32));
+                }
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                let mut old: libc::rlimit = std::mem::zeroed();
+                libc::getrlimit(libc::RLIMIT_FSIZE, &mut old);
+                libc::setrlimit(libc::RLIMIT_FSIZE, &libc::rlimit { rlim_cur: limit, ..old });
+                let mut status = 0;
+                libc::waitpid(pid, &mut status, 0);
+                libc::setrlimit(libc::RLIMIT_FSIZE, &old);
+                libc::WEXITSTATUS(status)
+            };
+            assert_eq!(status, seen);
+            let served = vfs.read(ino, at, 4).unwrap();
+            assert_eq!(served, &b"FFdd"[..served.len()], "the prefix up to the limit landed");
+            let posix = || { let mut b = [0u8; 4]; let n = fs::File::open(&f).unwrap().read_at(&mut b, at).unwrap(); b[..n].to_vec() };
+            // The kernel drops pages after a failed request on its own thread.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while posix() != served && std::time::Instant::now() < deadline { std::thread::sleep(std::time::Duration::from_millis(10)); }
+            assert_eq!(posix(), served, "cached pages match the upper file");
+            assert_eq!(fs::metadata(&f).unwrap().len(), vfs.getattr(ino).unwrap().size);
+            // SAFETY: the descriptor is open.
+            assert_eq!(unsafe { libc::posix_fadvise(writer.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) }, 0);
+            assert_eq!(posix(), served, "evicted pages read back the same bytes");
+        }
+        drop(writer);
+        hub.unmount_line("x").unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

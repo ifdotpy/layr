@@ -150,7 +150,7 @@ fn summarize_warnings(warnings: &[String]) -> Option<String> {
     let joined = warnings.join("; ");
     if joined.len() <= MAX_WARNING_SUMMARY_BYTES { return Some(joined); }
     fn category(w: &str) -> &str {
-        if w.contains("unbumpable input") { "unbumpable" }
+        if w.contains("unbumpable input") || w.contains("retargeted link") { "unbumpable" }
         else if w.contains("corrupted") { "corrupted" }
         else { w.split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or("") }
     }
@@ -1482,6 +1482,7 @@ fn copy_slot_dir_contained(src: &Path, dst: &Path, skip: &[&str]) -> Result<Opti
                 }
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(&target, &dp)?;
+                layr_objects::fsutil::set_link_mtime(&dp, meta.modified()?)?;
             }
         }
         Ok(())
@@ -1544,15 +1545,17 @@ fn stage_warm_entry(
                 .with_context(|| format!("direct checkout cache tree {}", entry.tree_id))?;
         } else {
             let unpacked = ensure_unpacked_tree(repo, &entry.tree_id)?;
-            reflink_dir(&unpacked, &staging)
+            reflink_dir(&unpacked, &staging, adapter_is_mtime_based(&decl.adapter))
                 .with_context(|| format!("reflink_dir {} -> {}", unpacked.display(), staging.display()))?;
         }
         let origin = check_row(&staging, &entry.commit_oid, &PlatformKey::exact(&entry.os, &entry.arch, &entry.toolchain), decl)?;
         // Settle before the graph replaces the old one: an unreadable output fails the restore.
         let relocate = |dir: &Path| {
-            let times = dir_times(dir)?;
+            // Only an mtime graph reads directory times; a 5,000-directory `node_modules` skips the walk.
+            let mtime = adapter_is_mtime_based(&decl.adapter);
+            let times = if mtime { dir_times(dir)? } else { Vec::new() };
             let (rep, eff) = relocate_and_verify(dir, origin, workspace_root, &decl.path, &decl.adapter, entry.baseline_mtime, check_sources)?;
-            let newest = if adapter_is_mtime_based(&decl.adapter) { settle_restored_outputs(dir, times)? } else { None };
+            let newest = if mtime { settle_restored_outputs(dir, times)? } else { None };
             Ok((rep, eff, newest))
         };
         if adapter_for_name(&decl.adapter).in_workspace() {
@@ -1909,12 +1912,20 @@ fn dir_times(dir: &Path) -> std::io::Result<Vec<(PathBuf, SystemTime)>> {
     Ok(out)
 }
 
-/// Newest output time under `dir`, rounded up to whole seconds. `None` means no outputs.
-/// Relocation writes into directories, so each one gets back the time `times` read after the
-/// copy, which a directory output (Ninja) relies on, but never a time after the newest output.
-/// A link counts with the time of its target, as build tools read it. An unreadable entry is
-/// an error: its age is unknown, so the restore fails before it installs the graph.
+/// Newest output time under `dir`, directories included, rounded up to whole seconds. `None`
+/// means no outputs. Relocation writes into directories, so each one first gets back the exact
+/// time `times` read after the copy, which a directory output (Ninja) relies on. A link counts
+/// with the time of its target, as build tools read it. An unreadable entry or a time the
+/// filesystem does not keep is an error: the restore fails before it installs the graph.
 fn settle_restored_outputs(dir: &Path, times: Vec<(PathBuf, SystemTime)>) -> std::io::Result<Option<i64>> {
+    for (d, time) in times {
+        // Relocation removes the directories of units it invalidates.
+        match fs::File::open(&d) {
+            Ok(dir) => layr_objects::fsutil::set_mtime(&dir, time)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
     let root = dir.canonicalize()?;
     let mut newest: Option<i64> = None;
     let mut stack = vec![dir.to_path_buf()];
@@ -1924,10 +1935,7 @@ fn settle_restored_outputs(dir: &Path, times: Vec<(PathBuf, SystemTime)>) -> std
             // Only the root's sidecar is metadata; a nested file of that name is an output.
             if d == dir && path.file_name().is_some_and(|n| n == CACHE_META_FILE) { continue; }
             let lmeta = path.symlink_metadata()?;
-            if lmeta.is_dir() {
-                stack.push(path);
-                continue;
-            }
+            if lmeta.is_dir() { stack.push(path.clone()); }
             let meta = if lmeta.is_symlink() {
                 match path.metadata() {
                     // The walk reaches a directory inside the cache on its own.
@@ -1940,17 +1948,6 @@ fn settle_restored_outputs(dir: &Path, times: Vec<(PathBuf, SystemTime)>) -> std
             if let Ok(t) = meta.modified()?.duration_since(UNIX_EPOCH) {
                 let secs = t.as_secs() as i64 + i64::from(t.subsec_nanos() > 0);
                 newest = Some(newest.map_or(secs, |cur| cur.max(secs)));
-            }
-        }
-    }
-    if let Some(secs) = newest {
-        let cap = UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64);
-        for (d, time) in times {
-            // Relocation removes the directories of units it invalidates.
-            match fs::File::open(&d) {
-                Ok(dir) => layr_objects::fsutil::set_mtime(&dir, time.min(cap))?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
             }
         }
     }
@@ -2501,7 +2498,8 @@ fn bump_changed(
         }
         match set_regular_file_mtime(&root_dir, Path::new(rel), time, None) {
             Ok(SetMtime::Updated) => Ok(1),
-            Ok(SetMtime::Skipped) => Ok(0),
+            Ok(SetMtime::Skipped) => bump_entry_dir(root, &root_dir, Path::new(rel), time).map(|()| 0)
+                .with_context(|| format!("cannot mark the directory of changed input '{rel}' newer than cached outputs")),
             Ok(SetMtime::Symlink) => { links.lock().unwrap().push(rel.as_str()); Ok(0) }
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
                 unbumpable.lock().unwrap().insert(rel.clone());
@@ -2535,6 +2533,25 @@ fn bump_changed(
         }
     }
     Ok((bumped, targets, unbumpable, bumped_links))
+}
+
+/// A deleted or no longer regular input changes its nearest existing directory, which tools that
+/// watch a directory compare (Cargo `rerun-if-changed=<dir>`), so that directory gets the time too.
+fn bump_entry_dir(root: &Path, root_dir: &RootDir, rel: &Path, time: SystemTime) -> std::io::Result<()> {
+    for d in rel.ancestors().skip(1) {
+        let dir = if d.as_os_str().is_empty() { fs::File::open(root)? } else {
+            match open_regular_nofollow(root_dir, d)? {
+                OpenRegular::File(f) if f.metadata()?.is_dir() => f,
+                _ => continue,
+            }
+        };
+        if dir.metadata()?.modified()? < time { dir.set_modified(time)?; }
+        if dir.metadata()?.modified()? < time {
+            return Err(std::io::Error::other("filesystem did not retain the required modification time"));
+        }
+        return Ok(());
+    }
+    Ok(())
 }
 
 fn clamp_clean(root: &Path, clean: &[(String, SystemTime)], changed: &HashSet<String>, baseline: i64, live_floor: Option<i64>) -> usize {

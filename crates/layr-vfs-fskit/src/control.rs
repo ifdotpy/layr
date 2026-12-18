@@ -733,7 +733,6 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
                 "mounted_runs": state.project.list_runs(),
                 "partial_switch_base": true,
                 "persistent_line_policy": true,
-                "real_ctime": true,
             }),
         ),
         ("POST", "/_host/add-line") => {

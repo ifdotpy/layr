@@ -24,7 +24,7 @@
 | `fuse_close` | `land_close_preserves_merge_success_on_close_failure_and_close_expect_tip_guards` | land close preserves merge success on close failure and close expect tip guards |
 | `fuse_close` | `legacy_null_storage_id_fuse_line_reports_clear_error_and_retires_dirs_on_force` | legacy null storage id fuse line reports clear error and retires dirs on force |
 | `live_fuse3` | `cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run` | cli live host fuse3 mount checkpoint fork overlap fsmonitor and run |
-| `real_ctime` | `backdated_header_on_layrfs::fuse` | backdated header on layrfs fuse |
+| `real_ctime` | `backdated_header_on_fuse::fuse` | backdated header on fuse fuse |
 | `real_ctime` | `backdated_rewrite_on_layrfs::fuse` | backdated rewrite on layrfs fuse |
 | `real_ctime` | `foreign_fuse_is_untrusted::fuse` | foreign fuse is untrusted fuse |
 <!-- tests:end -->

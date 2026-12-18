@@ -2448,7 +2448,7 @@ pub fn stream_fetch_and_warm_cache(
             // 4a. BFS walk cache directory Tree blobs in parallel waves.
             let mut pending_dirs: Vec<(ObjectId, PathBuf)> = vec![(root_tree_id, tmp_dir.clone())];
             let mut dirs_to_create: Vec<(PathBuf, Option<SystemTime>)> = Vec::new();
-            let mut symlinks: Vec<(PathBuf, String)> = Vec::new();
+            let mut symlinks: Vec<(PathBuf, String, Option<SystemTime>)> = Vec::new();
             let mut file_dests: HashMap<ObjectId, Vec<StreamFileDest>> = HashMap::new();
 
             while !pending_dirs.is_empty() {
@@ -2486,13 +2486,13 @@ pub fn stream_fetch_and_warm_cache(
                         match te.kind {
                             EntryKind::Dir => {
                                 if let Some(sub) = te.object_id {
-                                    dirs_to_create.push((p.clone(), te.modified()));
+                                    dirs_to_create.push((p.clone(), te.modified()?));
                                     pending_dirs.push((sub, p));
                                 }
                             }
                             EntryKind::Symlink => {
                                 if let Some(target) = &te.symlink_target {
-                                    symlinks.push((p, target.clone()));
+                                    symlinks.push((p, target.clone(), te.modified()?));
                                 }
                             }
                             EntryKind::File | EntryKind::Executable | EntryKind::Conflict => {
@@ -2500,7 +2500,7 @@ pub fn stream_fetch_and_warm_cache(
                                     file_dests.entry(oid).or_default().push(StreamFileDest {
                                         path: p,
                                         mode: te.mode,
-                                        mtime: te.modified(),
+                                        mtime: te.modified()?,
                                     });
                                 }
                             }
@@ -2513,12 +2513,15 @@ pub fn stream_fetch_and_warm_cache(
             for (d, _) in &dirs_to_create {
                 fs::create_dir_all(d)?;
             }
-            for (link_path, link_target) in &symlinks {
+            for (link_path, link_target, time) in &symlinks {
                 if link_path.symlink_metadata().is_ok() {
                     let _ = fs::remove_file(link_path);
                 }
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(link_target, link_path)?;
+                if let Some(time) = time {
+                    layr_objects::fsutil::set_link_mtime(link_path, *time).with_context(|| format!("set mtime of {}", link_path.display()))?;
+                }
             }
 
             // 4c. Stream all unique file blobs in parallel waves directly to disk (ZERO pool write!).

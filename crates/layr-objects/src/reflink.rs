@@ -68,17 +68,19 @@ pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {
 }
 
 /// Clone a whole directory tree using OS reflink when possible (macOS `clonefile` supports
-/// whole directories atomically; Linux clones files with `FICLONE`).
-pub fn reflink_dir(src: &Path, dst: &Path) -> Result<()> {
-    reflink_dir_inner(src, dst, true)
+/// whole directories atomically; Linux clones files with `FICLONE`). Files keep their times;
+/// directories and links keep theirs when `keep_times`, which a build tool comparing them needs.
+pub fn reflink_dir(src: &Path, dst: &Path, keep_times: bool) -> Result<()> {
+    reflink_dir_inner(src, dst, true, keep_times)
 }
 
-/// Clone a whole directory tree into a fresh destination, refusing to overwrite if `dst` exists.
+/// Clone a whole directory tree into a fresh destination with all its times, refusing to
+/// overwrite if `dst` exists.
 pub fn reflink_dir_no_replace(src: &Path, dst: &Path) -> Result<()> {
-    reflink_dir_inner(src, dst, false)
+    reflink_dir_inner(src, dst, false, true)
 }
 
-fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool) -> Result<()> {
+fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool, keep_times: bool) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -105,7 +107,7 @@ fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool) -> Result<(
         _ => {}
     }
 
-    create_tree(dst, || CopyPlan::default().copy(src, dst))
+    create_tree(dst, || CopyPlan { keep_times, ..Default::default() }.copy(src, dst))
 }
 
 fn create_tree<T>(dst: &Path, fill: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -135,7 +137,7 @@ pub fn populate_workspace(src: &Path, dst: &Path, caches: &Path, workspace: Opti
     if caches.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
         bail!("unsafe project cache root {}", caches.display());
     }
-    let mut plan = CopyPlan { caches: Some((caches, canonical)), ..Default::default() };
+    let mut plan = CopyPlan { caches: Some((caches, canonical)), keep_times: true, ..Default::default() };
     if let Some((from, to)) = workspace {
         plan.roots.push(CopyRoot::new(from, to)?);
     }
@@ -153,6 +155,8 @@ struct CopyPlan {
     // Source and destination of the workspace, then each enclosing cache.
     roots: Vec<CopyRoot>,
     links: Vec<(PathBuf, PathBuf)>,
+    /// Give directories and plain links their source times.
+    keep_times: bool,
 }
 
 /// Resolve trusted roots once. Link targets may use either spelling, but
@@ -175,7 +179,9 @@ impl CopyPlan {
         self.files.par_iter().try_for_each(|(sp, dp)| reflink_file(sp, dp))?;
         for (dir, meta) in &self.dirs {
             let _ = fs::set_permissions(dir, meta.permissions());
-            crate::fsutil::set_mtime(&fs::File::open(dir)?, meta.modified()?).with_context(|| format!("set mtime of {}", dir.display()))?;
+            if self.keep_times {
+                crate::fsutil::set_mtime(&fs::File::open(dir)?, meta.modified()?).with_context(|| format!("set mtime of {}", dir.display()))?;
+            }
         }
         Ok(())
     }
@@ -190,7 +196,8 @@ impl CopyPlan {
                 let target = fs::read_link(&sp)?;
                 if self.caches.is_some() && self.copy_link(src, &dp, &target)? { continue; }
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(target, dp)?;
+                std::os::unix::fs::symlink(target, &dp)?;
+                if self.keep_times { crate::fsutil::set_link_mtime(&dp, entry.metadata()?.modified()?)?; }
             } else if kind.is_dir() {
                 fs::create_dir(&dp)?;
                 self.collect(&sp, &dp)?;

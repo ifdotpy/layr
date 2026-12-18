@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, UNIX_EPOCH};
 
 use crate::support::{layr_bin, sandbox_for, Host};
 use layr_testkit::{Backend, Sandbox};
@@ -862,7 +863,7 @@ fn a_sub_second_restat_order_survives_a_restore(backend: Backend) {
         "SELECT tree_id FROM cache_entries WHERE cache_name = 'graph' AND commit_oid = ?1", [p.head()], |r| r.get(0))?)).unwrap();
     let tree = layr_objects::Tree::decode(&p.repo.pool.get_blob(&layr_objects::ObjectId::from_hex(&tree).unwrap()).unwrap()).unwrap();
     let saved: std::collections::BTreeMap<_, _> = tree.entries.values().filter(|e| e.name != layr_cache::CACHE_META_FILE)
-        .map(|e| (e.name.clone(), e.modified().unwrap())).collect();
+        .map(|e| (e.name.clone(), e.modified().unwrap().unwrap())).collect();
     assert!(tree.entries.values().any(|e| e.mtime_nsec != 0), "{saved:?}");
     let (outcome, _) = p.fork("stored", &[]);
     assert!(outcome == "exact" || outcome.starts_with("warm"), "{outcome}");
@@ -873,8 +874,15 @@ fn a_sub_second_restat_order_survives_a_restore(backend: Backend) {
     p.ok(&["snap", "-m", "B"]);
     let ninja = |dir: &Path, args: &[&str]| assert!(Command::new("ninja").arg("-C").arg(dir.join("out")).args(args).status().unwrap().success());
     ninja(&p.main, &["gen"]);
+    // `result` predates `gen` within one second, which a whole-second time would lose. The second
+    // before `gen` was written is past, so neither time is ahead of the clock.
+    let secs = fs::metadata(p.main.join("out/gen")).unwrap().modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_secs() - 1;
+    for (name, nsec) in [("result", 100_000_000), ("gen", 200_000_000)] {
+        fs::File::options().write(true).open(p.main.join("out").join(name)).unwrap().set_modified(UNIX_EPOCH + Duration::new(secs, nsec)).unwrap();
+    }
     let live = output_times(&p.main.join("out"));
-    assert!(live["result"] < live["gen"], "{live:?}");
+    let (result, generated) = (live["result"].duration_since(UNIX_EPOCH).unwrap(), live["gen"].duration_since(UNIX_EPOCH).unwrap());
+    assert!(result.as_secs() == generated.as_secs() && result.subsec_nanos() < generated.subsec_nanos(), "{live:?}");
     let (outcome, result) = p.fork("next", &["--from-line", "main"]);
     assert_eq!(result.as_deref(), Some("A"), "{outcome}");
     assert_eq!(output_times(&p.line("next").join("out")), live, "a live copy keeps every output time");
@@ -882,3 +890,27 @@ fn a_sub_second_restat_order_survives_a_restore(backend: Backend) {
     assert_eq!(fs::read_to_string(p.line("next").join("out/result")).unwrap(), "B");
 }
 layr_testkit::backends!(restat_order, [plain, btrfs, fuse], a_sub_second_restat_order_survives_a_restore);
+
+/// Ninja compares a directory input by its own time. A restore keeps that time exactly, also when
+/// it is newer than every file output and log record, so `result`, listed before `stamp` changed,
+/// still rebuilds.
+fn a_directory_input_keeps_its_exact_time(backend: Backend) {
+    let Some(p) = Project::ninja("dir-input", backend) else { return };
+    p.ok(&["snap", "-m", "A"]);
+    // Files and log records at one whole second, the directory half a second later.
+    let (at, ns) = ("2024-01-01T00:00:00", "1704067200000000000");
+    let build = format!("mkdir -p out/stamp/A && printf 'rule list\\n  command = ls stamp >$out\\nbuild result: list stamp\\n' >out/build.ninja \
+        && ninja -C out && mv out/stamp/A out/stamp/B && awk 'BEGIN {{ FS = OFS = \"\\t\" }} NR > 1 {{ $3 = \"{ns}\" }} 1' out/.ninja_log >out/log \
+        && mv out/log out/.ninja_log && touch -d {at}Z out/result out/build.ninja out/.ninja_log out/stamp/B && touch -d {at}.5Z out/stamp");
+    let (run, skipped) = p.run(&["--save-caches", "--", "sh", "-c", &build]);
+    assert!(skipped.is_empty() && p.rows() == 1, "{run}");
+    let (outcome, result) = p.fork("stored", &[]);
+    assert!(outcome == "exact" || outcome.starts_with("warm"), "{outcome}");
+    assert_eq!(result.as_deref(), Some("A\n"), "{outcome}");
+    let stored = p.line("stored").join("out");
+    let stamp = fs::metadata(stored.join("stamp")).unwrap().modified().unwrap();
+    assert_eq!(stamp, UNIX_EPOCH + Duration::new(1_704_067_200, 500_000_000), "a restore keeps a directory's time");
+    assert!(Command::new("ninja").arg("-C").arg(&stored).status().unwrap().success());
+    assert_eq!(fs::read_to_string(stored.join("result")).unwrap(), "B\n");
+}
+layr_testkit::backends!(dir_input, [plain, btrfs, fuse], a_directory_input_keeps_its_exact_time);

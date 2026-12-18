@@ -64,8 +64,17 @@ impl MtimePolicy {
 /// Current wall-clock time in nanoseconds since the Unix epoch.
 #[inline]
 pub fn wall_clock_ns() -> u64 {
-    let (secs, nsec) = wall_clock_now();
-    (secs as u64).saturating_mul(1_000_000_000).saturating_add(u64::from(nsec))
+    time_ns(wall_clock_now())
+}
+
+/// `(secs, nsec)` as nanoseconds since the Unix epoch (0 before it).
+pub fn time_ns((secs, nsec): (i64, u32)) -> u64 {
+    u64::try_from(secs).map_or(0, |s| s.saturating_mul(1_000_000_000).saturating_add(u64::from(nsec)))
+}
+
+/// Nanoseconds since the Unix epoch as `(secs, nsec)`.
+pub fn ns_time(ns: u64) -> (i64, u32) {
+    ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32)
 }
 
 /// Current wall-clock time as `(unix_secs, subsec_nanos)`.

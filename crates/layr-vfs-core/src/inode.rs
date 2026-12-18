@@ -16,7 +16,7 @@
 //!   uses owner-writable `0o700`/`0o600`), eliminating the `0555` parent chmod trap
 //!   and `0444` git-pack `EACCES`.
 
-use crate::mtime::{wall_clock_ns, MtimePolicy};
+use crate::mtime::{ns_time, wall_clock_ns, MtimePolicy};
 use crate::tree_cache::LowerTreeRef;
 use crate::types::{FileAttr, FileType, ROOT_INO};
 use layr_objects::{GitOid, LayerKey, ObjectId};
@@ -122,7 +122,7 @@ impl Inode {
         let explicit = self.has_explicit_mtime.load(Ordering::Acquire);
         let raw = (self.mtime.load(Ordering::Acquire), self.mtime_nsec.load(Ordering::Acquire));
         let (mtime, mtime_nsec) = if in_upper || explicit { raw } else { mtime_policy.lower_mtime(raw) };
-        let ctime_ns = self.ctime_ns.load(Ordering::Acquire);
+        let (ctime, ctime_nsec) = ns_time(self.ctime_ns.load(Ordering::Acquire));
         let nlink = match self.kind {
             // Merged directories MUST report st_nlink = 1 so GNU/BSD `find` & `fts`
             // disable subdirectory-count leaf optimization and descend into lower trees.
@@ -141,8 +141,8 @@ impl Inode {
             gid,
             mtime,
             mtime_nsec,
-            ctime: (ctime_ns / 1_000_000_000) as i64,
-            ctime_nsec: (ctime_ns % 1_000_000_000) as u32,
+            ctime,
+            ctime_nsec,
             atime: mtime,
         }
     }
@@ -151,6 +151,15 @@ impl Inode {
     #[inline]
     pub fn touch(&self) {
         self.ctime_ns.store(wall_clock_ns(), Ordering::Release);
+    }
+
+    /// This directory's entries changed at `(secs, nsec)`. Like a kernel filesystem, its `mtime`
+    /// moves with its `ctime`, so a build tool that watches the directory sees the change.
+    pub fn entries_changed(&self, (secs, nsec): (i64, u32)) {
+        self.mtime.store(secs, Ordering::Release);
+        self.mtime_nsec.store(nsec, Ordering::Release);
+        self.has_explicit_mtime.store(true, Ordering::Release);
+        self.touch();
     }
 
     #[inline]
@@ -227,8 +236,8 @@ struct SlabInner {
     live_count: usize,
     /// Minimum generation assigned to newly allocated slots (bumped on rollback / switch_base).
     min_generation: u64,
-    /// `ctime` of inodes in never-used slots: the slab's creation or last generation bump. A
-    /// reused slot gets the current time instead, so its number never repeats an older `ctime`.
+    /// `ctime` of inodes in never-used slots: the slab's creation or last base change. A reused
+    /// slot gets the current time instead, so its number never repeats an older `ctime`.
     base_ctime_ns: u64,
 }
 
@@ -387,12 +396,18 @@ impl InodeSlab {
         Some(removed)
     }
 
+    /// The lower base changed: every inode allocated from a never-used slot from now on gets a
+    /// `ctime` after this call, so a path first looked up after the change never shows an older one.
+    pub fn restart_ctime(&self) {
+        self.inner.write().unwrap().base_ctime_ns = wall_clock_ns();
+    }
+
     /// Bump the generation epoch across all slots and live inodes (including `ROOT_INO`),
     /// guaranteeing that every inode allocated or queried after `rollback` or `switch_base`
     /// carries a strictly greater `generation` and a newer `ctime` than before.
     pub fn bump_all_generations(&self) {
+        self.restart_ctime();
         let mut g = self.inner.write().unwrap();
-        g.base_ctime_ns = wall_clock_ns();
         g.min_generation = g.min_generation.saturating_add(1).max(1);
         let floor = g.min_generation;
         for slot in g.slots.iter_mut().skip(1) {

@@ -2369,6 +2369,40 @@ mod tests {
         b_compacted.unmount();
     }
 
+    /// A rollback and a compaction keep the exact time of the root and of a lower symlink.
+    #[test]
+    fn rollback_and_compaction_keep_exact_root_and_lower_symlink_times() {
+        let dir = tmp_dir("exact-times");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let link = GitTreeEntry { mode: 0o120000, name: "l".into(), oid: gblob(&pool, b"target") };
+        let tree = pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[link])).unwrap();
+        let layers = vec![LayerSpec::git("main", tree, 1_700_000_000)];
+        let vfs = open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), layers.clone(), 1_700_000_000);
+        let l = vfs.lookup(ROOT_INO, "l").unwrap().ino;
+        let set = |vfs: &LineVfs, ino, (mtime, nsec)| { vfs.setattr(ino, SetAttr { mtime: Some(mtime), mtime_nsec: Some(nsec), ..Default::default() }).unwrap(); };
+        let times = |vfs: &LineVfs| {
+            let (root, l) = (vfs.getattr(ROOT_INO).unwrap(), vfs.lookup(ROOT_INO, "l").unwrap());
+            ((root.mtime, root.mtime_nsec), (l.kind, l.mtime, l.mtime_nsec, vfs.readlink(l.ino).unwrap()))
+        };
+        set(&vfs, ROOT_INO, (1_600_000_000, 123));
+        set(&vfs, l, (1_500_000_000, 7));
+        let expected = times(&vfs);
+        assert_eq!(expected, ((1_600_000_000, 123), (FileType::Symlink, 1_500_000_000, 7, "target".into())));
+        let cp = vfs.checkpoint("a").unwrap();
+        set(&vfs, ROOT_INO, (1_600_000_001, 456));
+        set(&vfs, vfs.lookup(ROOT_INO, "l").unwrap().ino, (1_500_000_001, 8));
+        vfs.rollback(cp).unwrap();
+        assert_eq!(times(&vfs), expected, "rollback");
+        // An in-place base switch compacts the journal; replay then reads only the compacted ops.
+        vfs.switch_base(layers.clone(), None, false).unwrap();
+        vfs.unmount();
+        drop(vfs);
+        let vfs = open_vfs("x", dir.join("state"), pool, tc, layers, 1_700_000_000);
+        assert_eq!(times(&vfs), expected, "compaction and replay");
+        vfs.unmount();
+    }
+
     /// R5: every change advances a wall-clock `ctime` that a supplied `mtime` never sets, so an
     /// unchanged `(ino, size, mtime, ctime)` stands for unchanged bytes on LayrFS.
     #[test]
@@ -2389,36 +2423,40 @@ mod tests {
         let vfs = open_vfs("line", dir.join("state"), pool.clone(), tc.clone(), layers_a.clone(), base);
         let key = |a: &FileAttr| (a.ino, a.size, a.mtime, a.mtime_nsec, a.ctime, a.ctime_nsec);
         let ct = |vfs: &LineVfs, ino: u64| { let a = vfs.getattr(ino).unwrap(); (a.ctime, a.ctime_nsec) };
-        // Runs `op` and checks that it moved the `ctime` of every inode in `inos` forward.
-        let advances = |vfs: &LineVfs, inos: &[u64], what: &str, op: &dyn Fn()| {
+        let mt = |vfs: &LineVfs, ino: u64| { let a = vfs.getattr(ino).unwrap(); (a.mtime, a.mtime_nsec) };
+        // Runs `op` and checks that it moved the `ctime` of every inode in `inos` forward, and the
+        // `mtime` of every directory in `dirs`, whose entries it changed.
+        let advances = |vfs: &LineVfs, inos: &[u64], dirs: &[u64], what: &str, op: &dyn Fn()| {
             let before: Vec<_> = inos.iter().map(|&i| ct(vfs, i)).collect();
+            let dirs_before: Vec<_> = dirs.iter().map(|&i| mt(vfs, i)).collect();
             std::thread::sleep(std::time::Duration::from_millis(2));
             op();
             for (&i, b) in inos.iter().zip(before) { assert!(ct(vfs, i) > b, "{what} must advance ctime of inode {i}"); }
+            for (&i, b) in dirs.iter().zip(dirs_before) { assert!(mt(vfs, i) > b, "{what} must advance mtime of directory {i}"); }
         };
 
         let readme = vfs.lookup(ROOT_INO, "README.md").unwrap().ino;
         let src = vfs.lookup(ROOT_INO, "src").unwrap().ino;
-        advances(&vfs, &[readme], "write", &|| { vfs.write(readme, 0, b"CCCCCC").unwrap(); });
-        advances(&vfs, &[readme], "truncate", &|| { vfs.setattr(readme, SetAttr { size: Some(3), ..Default::default() }).unwrap(); });
-        advances(&vfs, &[readme], "chmod", &|| { vfs.setattr(readme, SetAttr { mode: Some(0o600), ..Default::default() }).unwrap(); });
+        advances(&vfs, &[readme], &[], "write", &|| { vfs.write(readme, 0, b"CCCCCC").unwrap(); });
+        advances(&vfs, &[readme], &[], "truncate", &|| { vfs.setattr(readme, SetAttr { size: Some(3), ..Default::default() }).unwrap(); });
+        advances(&vfs, &[readme], &[], "chmod", &|| { vfs.setattr(readme, SetAttr { mode: Some(0o600), ..Default::default() }).unwrap(); });
         let old = vfs.getattr(readme).unwrap();
-        advances(&vfs, &[readme], "a backdated mtime", &|| { vfs.setattr(readme, SetAttr { mtime: Some(base - 50), mtime_nsec: Some(7), ..Default::default() }).unwrap(); });
+        advances(&vfs, &[readme], &[], "a backdated mtime", &|| { vfs.setattr(readme, SetAttr { mtime: Some(base - 50), mtime_nsec: Some(7), ..Default::default() }).unwrap(); });
         let set = vfs.getattr(readme).unwrap();
         assert_eq!((set.mtime, set.mtime_nsec), (base - 50, 7));
         assert!((set.ctime, set.ctime_nsec) > (old.ctime, old.ctime_nsec) && set.ctime > base, "ctime follows the clock, not the mtime");
 
         let made = std::cell::Cell::new(0);
-        advances(&vfs, &[src], "create", &|| made.set(vfs.create(src, "f", 0o644).unwrap().ino));
+        advances(&vfs, &[src], &[src], "create", &|| made.set(vfs.create(src, "f", 0o644).unwrap().ino));
         let f = made.get();
-        advances(&vfs, &[src], "mkdir", &|| made.set(vfs.mkdir(src, "d", 0o755).unwrap().ino));
+        advances(&vfs, &[src], &[src], "mkdir", &|| made.set(vfs.mkdir(src, "d", 0o755).unwrap().ino));
         let d = made.get();
-        advances(&vfs, &[src], "symlink", &|| { vfs.symlink(src, "l", "f").unwrap(); });
-        advances(&vfs, &[f, src, ROOT_INO], "rename", &|| vfs.rename(src, "f", ROOT_INO, "g").unwrap());
+        advances(&vfs, &[src], &[src], "symlink", &|| { vfs.symlink(src, "l", "f").unwrap(); });
+        advances(&vfs, &[f, src, ROOT_INO], &[src, ROOT_INO], "rename", &|| vfs.rename(src, "f", ROOT_INO, "g").unwrap());
         let (victim, mover) = (vfs.create(src, "victim", 0o644).unwrap().ino, vfs.create(src, "mover", 0o644).unwrap().ino);
-        advances(&vfs, &[victim, mover, src], "rename over a victim", &|| vfs.rename(src, "mover", src, "victim").unwrap());
-        advances(&vfs, &[d, src], "rmdir", &|| vfs.rmdir(src, "d").unwrap());
-        advances(&vfs, &[f, ROOT_INO], "unlink of an open file", &|| vfs.unlink(ROOT_INO, "g").unwrap());
+        advances(&vfs, &[victim, mover, src], &[src], "rename over a victim", &|| vfs.rename(src, "mover", src, "victim").unwrap());
+        advances(&vfs, &[d, src], &[src], "rmdir", &|| vfs.rmdir(src, "d").unwrap());
+        advances(&vfs, &[f, ROOT_INO], &[ROOT_INO], "unlink of an open file", &|| vfs.unlink(ROOT_INO, "g").unwrap());
 
         // A rollback and a base switch to same-size bytes under the same mtime change the key.
         let readme_key = key(&vfs.getattr(readme).unwrap());
@@ -2439,17 +2477,36 @@ mod tests {
             assert!((after.4, after.5) > (at_a.4, at_a.5), "switch_base (reset_upper={reset_upper}) must give a newer ctime");
         }
 
-        // Replay keeps exact mtime nanoseconds and stamps ctime at replay time.
+        // Replay keeps exact mtime nanoseconds, of files and of directories whose entries changed,
+        // and stamps ctime at replay time.
         let readme = vfs.lookup(ROOT_INO, "README.md").unwrap().ino;
         vfs.write(readme, 0, b"EE").unwrap();
         let written = vfs.getattr(readme).unwrap();
+        let src = vfs.lookup(ROOT_INO, "src").unwrap().ino;
+        vfs.create(src, "late", 0o644).unwrap();
+        vfs.unlink(src, "late").unwrap();
+        vfs.create(ROOT_INO, "top", 0o644).unwrap();
+        let dir_times = (mt(&vfs, src), mt(&vfs, ROOT_INO));
         vfs.unmount();
         drop(vfs);
         let reopened_at = wall_clock_now();
-        let vfs = open_vfs("line", dir.join("state"), pool.clone(), tc.clone(), layers_a, base);
+        let vfs = open_vfs("line", dir.join("state"), pool.clone(), tc.clone(), layers_a.clone(), base);
         let replayed = vfs.lookup(ROOT_INO, "README.md").unwrap();
         assert_eq!((replayed.mtime, replayed.mtime_nsec, replayed.size), (written.mtime, written.mtime_nsec, written.size));
         assert!((replayed.ctime, replayed.ctime_nsec) >= reopened_at, "replay stamps ctime at replay time");
+        let src = vfs.lookup(ROOT_INO, "src").unwrap().ino;
+        assert_eq!((mt(&vfs, src), mt(&vfs, ROOT_INO)), dir_times, "replay keeps directory times");
+        vfs.unmount();
+
+        // A path first looked up after an in-place base switch never shows a ctime from before it.
+        let vfs = open_vfs("fresh", dir.join("state-fresh"), pool.clone(), tc.clone(), layers_a, base);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let marker = wall_clock_now();
+        vfs.switch_base(layers_b, Some(base), false).unwrap();
+        let switched = vfs.lookup(ROOT_INO, "README.md").unwrap();
+        assert_eq!(vfs.read(switched.ino, 0, 16).unwrap(), b"BBBBBB");
+        assert!((switched.ctime, switched.ctime_nsec) > marker, "an unlooked-up path gets a ctime after the switch");
+        assert!(ct(&vfs, ROOT_INO) > marker, "the root's bindings changed");
         vfs.unmount();
     }
 }

@@ -18,6 +18,30 @@ fn run_layr(home: &Path, cwd: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+/// Give every file and directory under `dir` the time `when`, as if Ninja had built it then.
+/// `.ninja_log` records that time too: a restore refuses a record after the log's last write.
+fn age_outputs(dir: &Path, when: std::time::SystemTime) -> anyhow::Result<()> {
+    for e in fs::read_dir(dir)? {
+        let (e, path) = { let e = e?; (e.file_type()?, e.path()) };
+        if e.is_dir() {
+            age_outputs(&path, when)?;
+            fs::File::open(&path)?.set_modified(when)?;
+        }
+        if !e.is_file() { continue; }
+        if path.ends_with(".ninja_log") {
+            let ns = when.duration_since(std::time::UNIX_EPOCH)?.as_nanos().to_string();
+            let log: String = fs::read_to_string(&path)?.lines().enumerate().map(|(i, line)| {
+                let mut fields: Vec<&str> = line.split('\t').collect();
+                if i > 0 && fields.len() > 2 { fields[2] = &ns; }
+                fields.join("\t") + "\n"
+            }).collect();
+            fs::write(&path, log)?;
+        }
+        fs::File::options().write(true).open(&path)?.set_modified(when)?;
+    }
+    Ok(())
+}
+
 fn run_ninja(dir: &Path) -> String {
     let out = Command::new("ninja").arg("-C").arg(dir).output().unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -750,11 +774,7 @@ fn save_two_graphs(home: &Path, main: &Path, older_age: u64, newer_age: u64) -> 
         fs::write(cache.join("build.ninja"), "rule copy\n  command = cp $in $out\nbuild result: copy ../../input\nbuild extra: copy ../../extra\n")?;
         run_ninja(&cache);
         // Give the saved outputs a known baseline (the oldest output time).
-        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
-        for e in fs::read_dir(&cache)? {
-            let e = e?;
-            if e.file_type()?.is_file() { fs::File::options().write(true).open(e.path())?.set_modified(when)?; }
-        }
+        age_outputs(&cache, std::time::SystemTime::now() - std::time::Duration::from_secs(age))?;
         run_layr(home, main, &["cache", "save", name]);
     }
     Ok(())
@@ -860,10 +880,7 @@ fn empty_ancestor_cache_does_not_dirty_an_exact_graph() -> anyhow::Result<()> {
     fs::write(two.join("build.ninja"), "rule copy\n  command = cp $in $out\nbuild result: copy ../../input\nbuild extra: copy ../../extra\n")?;
     build(&main);
     let baseline = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
-    for e in fs::read_dir(&two)? {
-        let e = e?;
-        if e.file_type()?.is_file() { fs::File::options().write(true).open(e.path())?.set_modified(baseline)?; }
-    }
+    age_outputs(&two, baseline)?;
     run(&main, &["cache", "save", "b"]);
 
     let report = run(&main, &["fork", "f", "--mount", "all"]);
@@ -894,14 +911,10 @@ fn folders_of_an_ancestor_cache_do_not_dirty_an_exact_graph() -> anyhow::Result<
     let main = repo.project_dir.join("lines/main");
     let run = |cwd: &Path, args: &[&str]| run_layr(&home, cwd, args);
     let build = |line: &Path, out_dir: &str| run_ninja(&line.join(out_dir));
-    // Every file under `dir` gets one age, as if the build ran `secs` ago.
+    // Everything under `dir` gets one age, as if the build ran `secs` ago.
     fn age(dir: &Path, secs: u64) -> anyhow::Result<std::time::SystemTime> {
         let time = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
-        for e in fs::read_dir(dir)? {
-            let e = e?;
-            if e.file_type()?.is_dir() { age(&e.path(), secs)?; }
-            if e.file_type()?.is_file() { fs::File::options().write(true).open(e.path())?.set_modified(time)?; }
-        }
+        age_outputs(dir, time)?;
         Ok(time)
     }
     let rules = |input: &str| format!("rule copy\n  command = cp $in $out\nbuild sub/deep/result: copy ../../{input}\n");

@@ -2,19 +2,20 @@
 
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path, process::Command, time::{Duration, UNIX_EPOCH}};
 
 use super::{
-    checkout_revisions, clamp_baseline_mtime, executable_path,
-    normalize_prefix, workspace_binary_at, workspace_version, CacheAdapter,
-    MtimeUnavailable, RelocateContext, RelocateReport, CACHE_META_FILE, CLANG_REVISION, C_DRIVERS,
-    RUST_REVISION,
+    checkout_revisions, clamp_baseline_mtime, executable_path, normalize_prefix, workspace_binary_at, workspace_version, CacheAdapter,
+    MtimeUnavailable, RelocateContext, RelocateReport, CACHE_META_FILE, CLANG_REVISION, C_DRIVERS, RUST_REVISION,
 };
 use crate::cache_common::dep_matches_unbumpable;
 
 /// reports `baseline_mtime` for `LayrFS` deterministic `mtime` (ADR-0005, ADR-0006).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NinjaAdapter;
+
+#[cfg(test)]
+mod ninja_tests;
 
 const NINJA_DEPS_MAGIC: &[u8; 12] = b"# ninjadeps\n";
 
@@ -65,16 +66,11 @@ impl CacheAdapter for NinjaAdapter {
 struct NinjaScan { visited: std::collections::HashSet<(std::path::PathBuf, bool)>, extra_deps: Vec<String>, outside_out: bool }
 
 fn has_non_out_var(s: &str) -> bool {
-    let (b, mut i) = (s.as_bytes(), 0);
-    while i < b.len() {
-        if b[i] == b'$' {
-            let r = &s[i + 1..];
-            if r.starts_with("{out}") { i += 6; continue; }
-            if r.strip_prefix("out").is_some_and(|a| !a.bytes().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')) { i += 4; continue; }
-            if r.starts_with(['$', ' ', ':']) { i += 2; continue; }
-            return true;
-        }
-        i += 1;
+    let mut rest = s;
+    while let Some(i) = rest.find('$') {
+        let r = &rest[i + 1..];
+        let skip = if r.starts_with("{out}") { 5 } else if r.strip_prefix("out").is_some_and(|a| !a.bytes().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')) { 3 } else if r.starts_with(['$', ' ', ':']) { 1 } else { return true };
+        rest = &r[skip..];
     }
     false
 }
@@ -115,11 +111,11 @@ fn verify_graph(
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if dir == ctx.cache_dir && entry.file_name() == CACHE_META_FILE { continue; }
-        let (path, meta) = (entry.path(), entry.metadata()?);
-        let kind = meta.file_type();
+        let (path, kind, name) = (entry.path(), entry.file_type()?, entry.file_name().to_string_lossy().into_owned());
+        // Sources go no later than every time Ninja compares: directories, followed links and log records.
+        if unbumpable.is_empty() && path.exists() { report.baseline_mtime = report.baseline_mtime.min(Some(super::output_secs(&path)?)); }
+        if unbumpable.is_empty() && name == ".ninja_log" && let Some(secs) = ninja_log_oldest(&path)? { report.baseline_mtime = report.baseline_mtime.min(Some(secs)); }
         if kind.is_dir() { verify_graph(&path, old, ctx, report, unbumpable, scan)?; continue; }
-        if unbumpable.is_empty() && kind.is_file() { report.baseline_mtime = Some(super::output_secs(&path)?.min(report.baseline_mtime.unwrap_or(i64::MAX))); }
-        let name = entry.file_name().to_string_lossy().into_owned();
         if name == ".siso_deps" && !dir.join(".siso_fs_state").is_file() { bail!("unsupported_format: Siso dependencies without filesystem state"); }
         if name.ends_with(".ninja") || name.ends_with(".d") || matches!(&*name, "args.gn" | ".ninja_deps" | ".siso_fs_state") {
             if !kind.is_file() { bail!("unsafe build metadata {}", path.display()); }
@@ -142,6 +138,19 @@ fn verify_graph(
     Ok(())
 }
 
+/// Ninja compares the restat time a `.ninja_log` record holds as its output's time. It can be newer
+/// than the output but not than the log's last write, an output time. Returns the oldest in seconds.
+fn ninja_log_oldest(path: &Path) -> Result<Option<i64>> {
+    let (text, written) = (fs::read_to_string(path)?, fs::metadata(path)?.modified()?);
+    let bad = |what: &str| MtimeUnavailable(format!("{what} in {}", path.display()));
+    let Some(("# ninja log v5" | "# ninja log v6" | "# ninja log v7", records)) = text.split_once('\n') else { bail!(bad("unknown Ninja log format")) };
+    // Ninja before 1.9 wrote whole seconds; 0 is an output that was missing.
+    let times = records.lines().map(|l| l.split('\t').nth(2).and_then(|t| t.parse::<u64>().ok()).map(|t| if t < 1 << 40 { Duration::from_secs(t) } else { Duration::from_nanos(t) }));
+    let times = times.collect::<Option<Vec<_>>>().ok_or_else(|| bad("malformed record"))?;
+    if times.iter().any(|t| UNIX_EPOCH + *t > written) { bail!(bad("a record after the last write")); }
+    Ok(times.iter().filter(|t| !t.is_zero()).min().map(|t| t.as_secs() as i64))
+}
+
 fn tokenize_ninja(rest: &str, split_words: bool) -> Result<Vec<String>> {
     let (mut out, mut cur, mut chars) = (Vec::new(), String::new(), rest.chars());
     while let Some(ch) = chars.next() {
@@ -155,10 +164,7 @@ fn tokenize_ninja(rest: &str, split_words: bool) -> Result<Vec<String>> {
 }
 
 fn check_ninja_dep(clean: &str, path: &Path, loc: Option<usize>, root: &Path, old_prefix: Option<&str>, new_prefix: &str, base_rel: Option<&str>, unbumpable: &[String]) -> Result<()> {
-    if is_foreign_abs_path(clean, old_prefix, new_prefix) {
-        if let Some(l) = loc { bail!("foreign absolute path '{clean}' in {}:{l}", path.display()); }
-        bail!("foreign absolute path '{clean}' in {}", path.display());
-    }
+    if is_foreign_abs_path(clean, old_prefix, new_prefix) { bail!("foreign absolute path '{clean}' in {}{}", path.display(), loc.map_or(String::new(), |l| format!(":{l}"))); }
     if !unbumpable.is_empty() && let Some(u) = dep_matches_unbumpable(clean, root, new_prefix, old_prefix, base_rel, unbumpable, false) { bail!(MtimeUnavailable(format!("cannot mark changed input '{u}' newer than cached outputs"))); }
     Ok(())
 }
@@ -234,10 +240,8 @@ fn verify_ninja_deps(path: &Path, root: &Path, old_prefix: Option<&str>, new_pre
         let payload = &raw[pos..pos + size];
         pos += size;
         if !is_deps {
-            if payload.len() < 4 { bail!("malformed .ninja_deps path record in {}", path.display()); }
-            let mut str_end = payload.len() - 4;
-            while str_end > 0 && payload[str_end - 1] == 0 { str_end -= 1; }
-            let dep_path = std::str::from_utf8(&payload[..str_end]).with_context(|| format!("invalid UTF-8 path in {}", path.display()))?;
+            let name = payload.len().checked_sub(4).map(|end| &payload[..end]).with_context(|| format!("malformed .ninja_deps path record in {}", path.display()))?;
+            let dep_path = std::str::from_utf8(name).with_context(|| format!("invalid UTF-8 path in {}", path.display()))?.trim_end_matches('\0');
             check_ninja_dep(dep_path, path, None, root, old_prefix, new_prefix, base_rel, unbumpable)?;
         }
     }

@@ -187,17 +187,20 @@ pub fn pread_exact_or_eof(file: &File, offset: u64, size: usize) -> VfsResult<Ve
     Ok(buf)
 }
 
-/// Positional write (`pwrite`) on a cached `File` without mutating file cursor.
+/// Positional write (`pwrite`) on a cached `File` without mutating file cursor. Like `pwrite(2)`,
+/// a write that fails after a prefix landed returns that prefix's length, so the caller can account
+/// for the bytes that really changed. It fails only when nothing was written.
 #[cfg(unix)]
-pub fn pwrite_all(file: &File, offset: u64, data: &[u8]) -> VfsResult<usize> {
+pub fn pwrite(file: &File, offset: u64, data: &[u8]) -> VfsResult<usize> {
     use std::os::unix::fs::FileExt;
     let mut written = 0usize;
     while written < data.len() {
-        let n = file.write_at(&data[written..], offset.saturating_add(written as u64))?;
-        if n == 0 {
-            return Err(VfsError::Io("short write".into()));
+        match file.write_at(&data[written..], offset.saturating_add(written as u64)) {
+            Ok(0) if written == 0 => return Err(VfsError::Io("short write".into())),
+            Err(e) if written == 0 => return Err(e.into()),
+            Ok(0) | Err(_) => break,
+            Ok(n) => written += n,
         }
-        written += n;
     }
     Ok(written)
 }

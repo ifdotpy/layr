@@ -153,6 +153,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out_dir);
     }
 
+    /// A cache tree keeps every time exactly, directory and link times included, through a checkout
+    /// and a copy that keeps times. A time before 1970 fails the checkout instead of taking the
+    /// unpack clock.
+    #[cfg(unix)]
+    #[test]
+    fn cache_trees_keep_exact_times_and_reject_ones_before_1970() {
+        use std::time::UNIX_EPOCH;
+        let (pool_dir, src, out, bad) = (tmp_dir("times-pool"), tmp_dir("times-src"), tmp_dir("times-out"), tmp_dir("times-bad"));
+        let pool = ObjectPool::open(&pool_dir).unwrap();
+        std::fs::create_dir_all(src.join("dd")).unwrap();
+        let at = |p: &str, t| std::fs::File::options().write(true).open(src.join(p)).unwrap().set_modified(t).unwrap();
+        for p in ["zero", "dd/file", "before"] { std::fs::write(src.join(p), "aaaa").unwrap(); }
+        at("zero", UNIX_EPOCH + Duration::from_nanos(5));
+        at("dd/file", UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789));
+        at("before", UNIX_EPOCH - Duration::from_secs(10));
+        std::os::unix::fs::symlink("file", src.join("dd/link")).unwrap();
+        fsutil::set_link_mtime(&src.join("dd/link"), UNIX_EPOCH + Duration::new(1_600_000_000, 7)).unwrap();
+        std::fs::File::open(src.join("dd")).unwrap().set_modified(UNIX_EPOCH + Duration::new(1_650_000_000, 9)).unwrap();
+        let time = |p: &std::path::Path| p.symlink_metadata().unwrap().modified().unwrap();
+
+        let (tree, _) = pool.ingest_dir_as_cache_tree(&src).unwrap();
+        let err = pool.checkout_cache_tree(&tree, &bad).unwrap_err();
+        assert!(format!("{err:#}").contains("before 1970"), "{err:#}");
+        std::fs::remove_file(src.join("before")).unwrap();
+        let (tree, _) = pool.ingest_dir_as_cache_tree(&src).unwrap();
+        pool.checkout_cache_tree(&tree, &out).unwrap();
+        let copy = out.with_extension("copy");
+        reflink::reflink_dir(&out, &copy, true).unwrap();
+        for p in ["zero", "dd/file", "dd/link", "dd"] {
+            assert_eq!(time(&out.join(p)), time(&src.join(p)), "checkout {p}");
+            assert_eq!(time(&copy.join(p)), time(&src.join(p)), "copy {p}");
+        }
+        for d in [pool_dir, src, out, bad, copy] { let _ = std::fs::remove_dir_all(d); }
+    }
+
     /// A tool can rewrite a file in place and put its old time back (`touch -r`, archive
     /// extractors, `rsync -t`). Only the inode change time shows the new content.
     #[cfg(unix)]

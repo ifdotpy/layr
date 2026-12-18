@@ -191,10 +191,11 @@ impl Drop for Host {
             let _ = child.wait();
         }
         let home = std::fs::canonicalize(&self.1).unwrap_or_else(|_| self.1.clone());
-        for row in layr_objects::mountinfo::read().unwrap_or_default() {
-            if row.source.starts_with("layr:") && row.mount_point.starts_with(&home) {
-                let _ = Command::new("fusermount3").arg("-uz").arg(&row.mount_point).status();
-            }
+        let rows = layr_objects::mountinfo::read().unwrap_or_default();
+        // `fusermount3 -u` takes the topmost mount at a path, which can be a test's own over a line.
+        let top: std::collections::BTreeMap<_, _> = rows.iter().filter(|r| r.mount_point.starts_with(&home)).map(|r| (&r.mount_point, r)).collect();
+        for row in top.values().filter(|r| r.source.starts_with("layr:")) {
+            let _ = Command::new("fusermount3").arg("-uz").arg(&row.mount_point).status();
         }
     }
 }

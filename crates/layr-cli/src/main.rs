@@ -1030,7 +1030,6 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
         }
     };
 
-    host_vfs::trust_layrfs_hosts(&home);
     if let Some(project) = &project_opt
         && let Some(code) = cc_daemon::try_exec_via_cc_daemon(&home, project, &compiler_args)
     {

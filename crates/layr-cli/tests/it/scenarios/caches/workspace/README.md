@@ -24,6 +24,9 @@
 | `evidence` | `a_remounted_overlay_saves_what_it_shows` | overlayfs stat keys outlive a mount: another mount at the same path can show other lower files |
 | `evidence` | `a_restore_keeps_an_output_named_like_its_probe` | A restore probes whether a graph directory takes files without touching an output that |
 | `evidence` | `an_existing_empty_graph_on_a_read_only_mount_is_read_only` | A restore treats an existing empty graph directory on a read-only mount like a missing one. |
+| `evidence` | `dir_input::btrfs` | dir input btrfs |
+| `evidence` | `dir_input::fuse` | dir input fuse |
+| `evidence` | `dir_input::plain` | dir input plain |
 | `evidence` | `dirty_donor::apfs` | dirty donor apfs |
 | `evidence` | `dirty_donor::btrfs` | dirty donor btrfs |
 | `evidence` | `dirty_donor::fuse` | dirty donor fuse |

@@ -80,10 +80,6 @@ impl FuseHub {
         Vec::new()
     }
 
-    pub fn mounts(&self) -> Vec<(String, std::path::PathBuf, u64)> {
-        Vec::new()
-    }
-
     pub fn get_line(&self, _name: &str) -> Option<Arc<LineVfs>> {
         None
     }

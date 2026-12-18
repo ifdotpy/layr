@@ -59,7 +59,6 @@ impl CliCtx {
     /// Home-wide diagnostics must not discover or open workspaces.
     pub fn explicit(home: Option<PathBuf>, project: Option<String>, line: Option<String>, json: bool, cwd: PathBuf) -> Result<Self> {
         let home = Repo::abs_path_at(&cwd, &home.unwrap_or_else(layr_home))?;
-        crate::host_vfs::trust_layrfs_hosts(&home);
         let project = project.or_else(|| env::var("LAYR_PROJECT").ok());
         let line = line.or_else(|| env::var("LAYR_LINE").ok());
         Ok(Self { home, explicit_project: project.clone(), explicit_line: line.clone(), project, line, json, cwd })

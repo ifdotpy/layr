@@ -1,9 +1,7 @@
 //! Single source of truth for local filesystem magic constants and `ctime` trust probes.
 
-use std::collections::BTreeMap;
 use std::fs::{File, Metadata};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const EXT_SUPER_MAGIC: i64 = 0xEF53;
@@ -11,7 +9,6 @@ pub const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
 pub const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
 pub const ZFS_SUPER_MAGIC: i64 = 0x2FC1_2FC1;
 pub const OVERLAYFS_SUPER_MAGIC: i64 = 0x794C_7630;
-pub const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
 
 /// How long the `ctime` of a filesystem's files can stand for their content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -25,57 +22,21 @@ pub enum CtimeScope {
     Durable,
 }
 
-/// Who keeps `ctime` on a filesystem: its kernel driver, or a LayrFS server (FUSE3 on Linux,
-/// FSKit `layrfs2` on macOS) that only its host can vouch for.
-enum Clock {
-    Kernel(CtimeScope),
-    Layrfs,
-}
-
 #[cfg(target_os = "linux")]
-fn statfs_clock(st: &libc::statfs) -> Option<Clock> {
+fn statfs_scope(st: &libc::statfs) -> Option<CtimeScope> {
     match st.f_type as i64 {
-        EXT_SUPER_MAGIC | BTRFS_SUPER_MAGIC | XFS_SUPER_MAGIC | ZFS_SUPER_MAGIC => Some(Clock::Kernel(CtimeScope::Durable)),
-        OVERLAYFS_SUPER_MAGIC => Some(Clock::Kernel(CtimeScope::Mount)),
-        FUSE_SUPER_MAGIC => Some(Clock::Layrfs),
+        EXT_SUPER_MAGIC | BTRFS_SUPER_MAGIC | XFS_SUPER_MAGIC | ZFS_SUPER_MAGIC => Some(CtimeScope::Durable),
+        OVERLAYFS_SUPER_MAGIC => Some(CtimeScope::Mount),
         _ => None,
     }
 }
 
 #[cfg(target_os = "macos")]
-fn statfs_clock(st: &libc::statfs) -> Option<Clock> {
+fn statfs_scope(st: &libc::statfs) -> Option<CtimeScope> {
     let name = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) }
         .to_string_lossy()
         .to_ascii_lowercase();
-    match name.as_str() {
-        "apfs" | "hfs" => Some(Clock::Kernel(CtimeScope::Durable)),
-        "layrfs2" => Some(Clock::Layrfs),
-        _ => None,
-    }
-}
-
-type LayrfsResolver = Box<dyn Fn(u64) -> bool + Send + Sync>;
-static LAYRFS_RESOLVER: OnceLock<LayrfsResolver> = OnceLock::new();
-static LAYRFS_TRUST: Mutex<BTreeMap<u64, bool>> = Mutex::new(BTreeMap::new());
-
-/// Install, once per process, the check whether the LayrFS mount with a device keeps a real
-/// per-inode `ctime`: its live host must report it for the line it serves at that device. Without
-/// it, or when it says no (an older host, a foreign FUSE mount), such files are always hashed.
-pub fn set_layrfs_resolver(resolver: impl Fn(u64) -> bool + Send + Sync + 'static) {
-    let _ = LAYRFS_RESOLVER.set(Box::new(resolver));
-}
-
-/// Drop every remembered answer, so the next file on a LayrFS device asks its host again. Call
-/// it when a mount comes or goes, and per request in a long-lived process that serves others.
-pub fn forget_layrfs_trust() {
-    LAYRFS_TRUST.lock().unwrap().clear();
-}
-
-fn layrfs_trusted(dev: u64) -> bool {
-    if let Some(&known) = LAYRFS_TRUST.lock().unwrap().get(&dev) { return known; }
-    let trusted = LAYRFS_RESOLVER.get().is_some_and(|resolve| resolve(dev));
-    LAYRFS_TRUST.lock().unwrap().insert(dev, trusted);
-    trusted
+    matches!(name.as_str(), "apfs" | "hfs").then_some(CtimeScope::Durable)
 }
 
 /// Where a stat was read: an open descriptor, or a path.
@@ -85,15 +46,12 @@ pub enum StatAt<'a> {
     Path(&'a Path),
 }
 
-/// How long `ctime` on the filesystem of `at` stands for content. `None`: nothing keeps it for
-/// every content write (network filesystems, foreign or older FUSE servers, and tmpfs, whose
-/// mapped writes keep both times). A LayrFS mount counts only as its host reports it (see
-/// [`set_layrfs_resolver`]). A descriptor is asked directly, so the answer is about the opened
-/// object.
+/// How long `ctime` on the filesystem of `at` stands for content. `None`: the kernel does not
+/// keep it for every content write (FUSE, network filesystems, and tmpfs, whose mapped writes
+/// keep both times). A descriptor is asked directly, so the answer is about the opened object.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn ctime_scope(at: StatAt<'_>) -> Option<CtimeScope> {
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::AsRawFd;
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: the descriptor is open, the path is NUL-terminated and `st` is writable POD memory.
@@ -104,13 +62,7 @@ pub fn ctime_scope(at: StatAt<'_>) -> Option<CtimeScope> {
             unsafe { libc::statfs(cpath.as_ptr(), &mut st) }
         }
     };
-    match (rc == 0).then(|| statfs_clock(&st)).flatten()? {
-        Clock::Kernel(scope) => Some(scope),
-        Clock::Layrfs => {
-            let meta = match at { StatAt::File(file) => file.metadata(), StatAt::Path(path) => std::fs::metadata(path) };
-            layrfs_trusted(meta.ok()?.dev()).then_some(CtimeScope::Durable)
-        }
-    }
+    if rc == 0 { statfs_scope(&st) } else { None }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -145,14 +97,48 @@ pub fn ctime_marker(file: &File, scope: CtimeScope) -> Option<FileStatKey> {
     (marker.ctime_secs > 0).then_some(marker)
 }
 
-/// Set the `mtime` of `file` and check the filesystem kept no later time: a later output time
-/// can hide an input edit from a build tool. A coarser filesystem rounds down, which is safe.
+/// Set the `mtime` of `file` and check the filesystem kept exactly that time. A later output time
+/// can hide an input edit from a build tool, and an earlier one can reorder outputs built within
+/// one second (Ninja `restat`), so a filesystem with coarser times fails the restore.
 pub fn set_mtime(file: &File, time: SystemTime) -> std::io::Result<()> {
     file.set_modified(time)?;
-    if file.metadata()?.modified()? > time {
-        return Err(std::io::Error::other("the filesystem did not keep the modification time"));
+    if file.metadata()?.modified()? != time {
+        return Err(std::io::Error::other("the filesystem did not keep the exact modification time"));
     }
     Ok(())
+}
+
+/// Set the `mtime` of the symlink `path` itself, never of its target, and check the filesystem
+/// kept exactly that time.
+pub fn set_link_mtime(path: &Path, time: SystemTime) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let (secs, nsec) = time_parts(time);
+    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let times = [
+        libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
+        libc::timespec { tv_sec: secs as libc::time_t, tv_nsec: nsec as libc::c_long },
+    ];
+    // SAFETY: the path is NUL-terminated and `times` holds two initialized values.
+    if unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if path.symlink_metadata()?.modified()? != time {
+        return Err(std::io::Error::other("the filesystem did not keep the exact link time"));
+    }
+    Ok(())
+}
+
+/// `(secs, nsec)` of `time` since the Unix epoch, signed like `timespec`: before 1970 the seconds
+/// are negative and the nanoseconds still count forward.
+pub fn time_parts(time: SystemTime) -> (i64, u32) {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            let secs = -(d.as_secs() as i64);
+            if d.subsec_nanos() == 0 { (secs, 0) } else { (secs - 1, 1_000_000_000 - d.subsec_nanos()) }
+        }
+    }
 }
 
 /// The stat fields that change on every write to a file, including an in-place rewrite that
@@ -170,11 +156,7 @@ pub struct FileStatKey {
 
 impl FileStatKey {
     pub fn of(meta: &Metadata) -> Self {
-        let (mtime_secs, mtime_nanos) = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos()));
+        let (mtime_secs, mtime_nanos) = meta.modified().map_or((0, 0), time_parts);
         // Without `ctime` the key is never trusted.
         #[cfg(unix)]
         let (dev, ino, ctime_secs, ctime_nanos) = {

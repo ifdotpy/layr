@@ -90,7 +90,9 @@ pub struct OverlaySnapshot {
     pub root_opaque: bool,
     pub root_whiteouts: HashSet<String>,
     pub root_mode: u32,
-    pub root_mtime: i64,
+    /// `(secs, nsec)`, and whether it was set rather than taken from the lower layers.
+    pub root_mtime: (i64, u32),
+    pub root_explicit_mtime: bool,
     pub entries: Vec<SnapshotEntry>,
     pub dirty_paths: HashSet<String>,
 }
@@ -301,7 +303,7 @@ impl EpochManager {
     /// Clone all epochs CoW to `dst_state_dir/epochs` (`< 1 ms` via APFS `clonefile` / Linux `FICLONE`).
     pub fn fork_epochs_to(&self, dst_state_dir: &Path) -> VfsResult<()> {
         let dst_epochs = dst_state_dir.join("epochs");
-        reflink_dir(&self.epochs_dir, &dst_epochs)?;
+        reflink_dir(&self.epochs_dir, &dst_epochs, false)?;
         Ok(())
     }
 

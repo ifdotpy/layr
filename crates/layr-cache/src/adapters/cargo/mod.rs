@@ -37,21 +37,18 @@ fn remove_cargo_unit(cache_dir: &Path, unit: &Path, invalidated: &mut HashSet<Pa
     Ok(name)
 }
 
+/// `counts` maps each named input (`unbumpable input '…'` or `retargeted link '…'`) to its units.
 fn summarize_unbumpable_warnings(counts: &BTreeMap<String, usize>) -> Vec<String> {
     if counts.is_empty() { return Vec::new(); }
     if counts.len() <= 3 {
         return counts.iter().map(|(input, &n)| {
             let noun = if n == 1 { "unit" } else { "units" };
-            format!("invalidated {n} {noun} (unbumpable input '{input}')")
+            format!("invalidated {n} {noun} ({input})")
         }).collect();
     }
     let total: usize = counts.values().sum();
-    let sample: Vec<String> = counts.keys().take(3).map(|k| format!("'{k}'")).collect();
-    vec![format!(
-        "invalidated {total} units (unbumpable inputs: {}, +{} more)",
-        sample.join(", "),
-        counts.len() - 3
-    )]
+    let sample: Vec<&str> = counts.keys().take(3).map(String::as_str).collect();
+    vec![format!("invalidated {total} units ({}, +{} more)", sample.join(", "), counts.len() - 3)]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +59,8 @@ enum CargoFileKind {
     StaleBuildCache,
     Timestamp,
     Artifact,
+    /// A directory or a link: only its time counts, the target's for a link.
+    Entry,
 }
 
 impl CacheAdapter for CargoAdapter {
@@ -121,7 +120,7 @@ impl CacheAdapter for CargoAdapter {
         let broken = std::sync::Mutex::new(Vec::new());
 
         work.par_iter().try_for_each(|(path, kind)| -> Result<()> {
-            checked.fetch_add(1, Ordering::Relaxed);
+            if *kind != CargoFileKind::Entry { checked.fetch_add(1, Ordering::Relaxed); }
             oldest.fetch_min(super::output_secs(path)?, Ordering::Relaxed);
             match kind {
                 CargoFileKind::DepInfo => {
@@ -156,7 +155,7 @@ impl CacheAdapter for CargoAdapter {
                         }
                     }
                 }
-                CargoFileKind::Artifact => {}
+                CargoFileKind::Artifact | CargoFileKind::Entry => {}
             }
             Ok(())
         })?;
@@ -285,7 +284,9 @@ impl CacheAdapter for CargoAdapter {
                     bail!(MtimeUnavailable(format!("cannot mark changed input '{input}' newer than cached outputs (referenced in {file})")));
                 }
                 let _ = remove_cargo_unit(&ctx.cache_dir, &unit, &mut invalidated)?;
-                *counts_by_input.entry(input.clone()).or_default() += 1;
+                // A link whose target was bumped invalidates only because Cargo tracks the link itself.
+                let named = if unbumpable.contains(&input) { format!("unbumpable input '{input}'") } else { format!("retargeted link '{input}'") };
+                *counts_by_input.entry(named).or_default() += 1;
             }
         }
         Ok(summarize_unbumpable_warnings(&counts_by_input))
@@ -303,11 +304,13 @@ struct CargoWalk {
     /// Inside a build script's `OUT_DIR`, or below a unit's `out/`. Cargo writes
     /// no metadata there: the files can be anything, including other `.d` formats.
     foreign: bool,
+    /// Below the cache root.
+    nested: bool,
 }
 
 impl CargoWalk {
     fn enter(self, parent: &Path, name: &str) -> Self {
-        let mut next = self;
+        let mut next = Self { nested: true, ..self };
         next.in_fingerprint |= name == ".fingerprint" || name == "fingerprint";
         next.in_run |= name == "run";
         next.in_build |= name == "build";
@@ -351,16 +354,20 @@ fn collect_cargo_metadata_files(
         let path = entry.path();
         let ft = entry.file_type()?;
         if ft.is_symlink() {
+            // A dangling link has no time a build tool reads.
+            if path.exists() { out.push((path, CargoFileKind::Entry)); }
             continue;
         }
         let fname = entry.file_name().to_string_lossy().to_string();
-        if fname == CACHE_META_FILE {
+        // Only the root's sidecar is metadata; a nested file of that name is an output.
+        if fname == CACHE_META_FILE && !walk.nested {
             continue;
         }
         if ft.is_dir() {
             // Support both classic Cargo `.fingerprint/` / `build/<crate>-<hash>/`
             // and Cargo 1.100 `build/<crate>/<hash>/fingerprint/` / `run/`.
             collect_cargo_metadata_files(&path, walk.enter(dir, &fname), out)?;
+            out.push((path, CargoFileKind::Entry));
         } else if ft.is_file() {
             let kind = if walk.in_build && fname == "CMakeCache.txt" {
                 CargoFileKind::StaleBuildCache
