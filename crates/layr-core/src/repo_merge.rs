@@ -268,7 +268,8 @@ impl WorkspaceProbe {
     }
 
     pub fn dirty(&mut self, repo: &Repo, conn: &rusqlite::Connection, line: &LineRecord,
-                 layer: &str, rel: &str, leaf: Option<&GitTreeLeaf>) -> Result<bool> {
+                 layer: &str, rel: &str, leaf: Option<&GitTreeLeaf>,
+                 tracked_dir: &mut dyn FnMut(&str) -> bool) -> Result<bool> {
         let root = Path::new(&line.path);
         let path = root.join(rel);
         if Repo::ensure_no_symlink_ancestors(root, rel).is_err() {
@@ -301,9 +302,10 @@ impl WorkspaceProbe {
         let Some(leaf) = leaf else {
             let filter = self.filter.get_or_init(|| WorkspaceFilter::load(repo, root, HashSet::new(), HashSet::new()));
             let excluded = Path::new(rel).ancestors().skip(1).filter(|p| !p.as_os_str().is_empty()).any(|p| {
-                filter.cache_paths.contains(p.to_string_lossy().as_ref())
+                let s = p.to_string_lossy();
+                filter.cache_paths.contains(s.as_ref())
                     || p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(".git") || n == ".layr-cache")
-                    || root.join(p).join(".git").symlink_metadata().is_ok()
+                    || (root.join(p).join(".git").symlink_metadata().is_ok() && !tracked_dir(s.as_ref()))
             });
             let dirty = (meta.is_file() || meta.is_symlink()) && !excluded && !filter.cache_paths.contains(rel)
                 && (layer != "main" || !filter.ignored(&path, false));

@@ -281,11 +281,11 @@ impl<'a> LineQuery<'a> {
         Ok(self.bases[head].clone())
     }
 
-    fn entry(&mut self, oid: &str, path: &str) -> Result<Option<GitTreeLeaf>> {
+    fn walk_entry(&mut self, oid: &str, path: &str) -> Result<Option<(GitOid, u32)>> {
         if oid.len() != 40 {
             let commit = self.repo.get_commit(oid)?.ok_or_else(|| anyhow!("missing commit {oid}"))?;
             return Ok(self.repo.read_file_in_commit(&commit, path)?.map(|(bytes, mode)| {
-                GitTreeLeaf::from_git_mode(mode, layr_objects::git_hash(GitObjKind::Blob, &bytes))
+                (layr_objects::git_hash(GitObjKind::Blob, &bytes), mode)
             }));
         }
         if !self.trees.contains_key(oid) {
@@ -293,7 +293,7 @@ impl<'a> LineQuery<'a> {
                 .query_row([oid], |r| r.get(0))?;
             self.trees.insert(oid.to_owned(), GitOid::from_hex(&tree)?);
         }
-        let found = walk_git_path(self.trees[oid], path, |dir, part| {
+        walk_git_path(self.trees[oid], path, |dir, part| {
             if let std::collections::hash_map::Entry::Vacant(slot) = self.dirs.entry(dir) {
                 let (kind, raw) = self.repo.pool.get_git_object(&dir)?;
                 if kind != GitObjKind::Tree { bail!("expected Git tree {dir}"); }
@@ -305,8 +305,15 @@ impl<'a> LineQuery<'a> {
                 slot.insert(entries);
             }
             Ok(self.dirs[&dir].get(part.as_bytes()).copied())
-        })?;
-        Ok(found.filter(|&(_, mode)| mode != 0o040000).map(|(oid, mode)| GitTreeLeaf { oid, mode }))
+        })
+    }
+
+    fn entry(&mut self, oid: &str, path: &str) -> Result<Option<GitTreeLeaf>> {
+        Ok(self.walk_entry(oid, path)?.filter(|&(_, mode)| mode != 0o040000).map(|(oid, mode)| GitTreeLeaf { oid, mode }))
+    }
+
+    fn has_tracked_dir(&mut self, oid: &str, dir: &str) -> bool {
+        self.walk_entry(oid, dir).ok().flatten().is_some_and(|(_, mode)| mode == 0o040000)
     }
 
     fn unlanded(&mut self, head: &str) -> Result<Vec<String>> {
@@ -351,7 +358,14 @@ impl<'a> LineQuery<'a> {
         let head = line.layer_heads.get(layer);
         let current = head.map(|h| self.entry(h, path)).transpose()?.flatten();
         if let Some((source, probe)) = view {
-            match probe.dirty(self.repo, &self.conn, line, layer, path, current.as_ref()) {
+            let mut tracked_dirs = HashSet::new();
+            if let Some(h) = line.layer_heads.get("main") {
+                for p in Path::new(path).ancestors().skip(1).filter(|p| !p.as_os_str().is_empty()) {
+                    let s = p.to_string_lossy();
+                    if self.has_tracked_dir(h, &s) { tracked_dirs.insert(s.into_owned()); }
+                }
+            }
+            match probe.dirty(self.repo, &self.conn, line, layer, path, current.as_ref(), &mut |d| tracked_dirs.contains(d)) {
                 Ok(true) => return Ok(Some(source)),
                 Ok(false) => {}
                 // An unreadable working file leaves coverage incomplete; saved work still counts.

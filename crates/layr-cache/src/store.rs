@@ -1054,13 +1054,16 @@ impl CacheManager {
             meta.origin_root = Some(from.to_string_lossy().into_owned());
             meta.baseline_mtime = comparison_floor(dir).unwrap_or_else(now_unix);
             let (commit, baseline) = (meta.source_commit.clone(), meta.baseline_mtime);
-            relocate_and_verify(dir, Some(meta), to, &decl.path, &decl.adapter, baseline, |_, owed| {
+            let times = if handler.uses_mtime() { dir_times(dir)? } else { Vec::new() };
+            let (reloc, eff) = relocate_and_verify(dir, Some(meta), to, &decl.path, &decl.adapter, baseline, |_, owed| {
                 if !handler.uses_mtime() { return Ok((Vec::new(), Vec::new())); }
                 batch.prepare(History::Layr(repo), to, commit.as_deref(), None, owed)
                     .context("mtime_unavailable: cannot verify changed inputs. Rebuild required")
             }).map_err(|err| if err.is::<crate::adapters::MtimeUnavailable>() {
                 err.context("mtime_unavailable: rebuild required")
-            } else { err })
+            } else { err })?;
+            if handler.uses_mtime() { batch.settle_outputs(dir, times, to)?; }
+            Ok((reloc, eff))
         })();
         match res {
             Ok((reloc, eff)) => {
@@ -1593,12 +1596,12 @@ pub fn install_git_cache(
         let (mut batch, reg_bytes) = plan_git_workspace_mtimes(root, listed, &path_norm, displaced, warm, head, effective, owed.as_ref(), |unbumpable, bumped_links| {
             verify_unbumpable_dir(&dst, root, &path_norm, Some(adapter), effective, old_root.as_deref(), unbumpable, bumped_links).map(|_| ())
         })?;
-        // Persist mandatory obligations (without `recorded_at`), settle outputs + directory times,
-        // and update the sibling registry before committing the swap.
+        // Settle outputs and upgrade equal-tick obligations BEFORE saving pre-commit obligations
+        // (`meta.save` preserves `&dst`'s directory mtime), then update the sibling registry.
+        batch.settle_outputs(&dst, times, root)?;
         if let Some(pending) = &mut meta.obligations { pending.extend(batch.pending()); }
         meta.recorded_at = None;
         meta.save(&dst)?;
-        batch.settle_outputs(&dst, times, root)?;
         if let Some(bytes) = reg_bytes {
             crate::cache_common::write_output_file_atomic(reg, &bytes, "list")?;
         }
@@ -1927,6 +1930,12 @@ fn settle_restored_outputs(
         }
     }
     let root = dir.canonicalize()?;
+    let mut by_exact: std::collections::HashMap<SystemTime, Vec<&str>> = std::collections::HashMap::new();
+    let mut by_sec: std::collections::HashMap<u64, Vec<&str>> = std::collections::HashMap::new();
+    for (p, &req) in replayed {
+        by_exact.entry(req).or_default().push(p.as_str());
+        if let Ok(d) = req.duration_since(UNIX_EPOCH) { by_sec.entry(d.as_secs()).or_default().push(p.as_str()); }
+    }
     let mut newest: Option<i64> = None;
     let mut ambiguous: BTreeSet<String> = BTreeSet::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -1948,8 +1957,8 @@ fn settle_restored_outputs(
             } else { lmeta };
             let modified = meta.modified()?;
             if modified >= fresh { return Err(std::io::Error::other(format!("cached output {} is not older than this machine's clock", path.display()))); }
-            for (p, &req) in replayed { if req == modified { ambiguous.insert(p.clone()); } }
-            if !replayed.is_empty() && path.file_name().is_some_and(|n| n == ".ninja_log")
+            if let Some(ps) = by_exact.get(&modified) { ambiguous.extend(ps.iter().map(|&s| s.to_owned())); }
+            if !by_exact.is_empty() && path.file_name().is_some_and(|n| n == ".ninja_log")
                 && let Ok(text) = fs::read_to_string(&path)
             {
                 let v5 = text.lines().next() == Some("# ninja log v5");
@@ -1958,11 +1967,8 @@ fn settle_restored_outputs(
                         let secs_only = v5 && raw < 1_000_000_000_000;
                         let dur = if secs_only { Duration::from_secs(raw) } else { Duration::from_nanos(raw) };
                         if let Some(at) = UNIX_EPOCH.checked_add(dur) {
-                            for (p, &req) in replayed {
-                                if req == at || (secs_only && req.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()) == Some(raw)) {
-                                    ambiguous.insert(p.clone());
-                                }
-                            }
+                            if let Some(ps) = by_exact.get(&at) { ambiguous.extend(ps.iter().map(|&s| s.to_owned())); }
+                            if secs_only && let Some(ps) = by_sec.get(&raw) { ambiguous.extend(ps.iter().map(|&s| s.to_owned())); }
                         }
                     }
                 }
@@ -2484,11 +2490,13 @@ fn lock_git_cache_registry(root: &Path) -> Result<(PathBuf, fs::File)> {
 const GIT_REGISTRY_MAGIC: &[u8] = b"\0layr-git-caches-v2\n";
 
 fn read_git_cache_registry(root: &Path, reg: &Path) -> Result<BTreeSet<String>> {
-    let raw = match fs::read(reg) {
-        Ok(bytes) => bytes,
+    match fs::symlink_metadata(reg) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => bail!("unsafe git cache registry {}", reg.display()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", reg.display())),
-    };
+        Err(e) => return Err(e).with_context(|| format!("stat {}", reg.display())),
+    }
+    let raw = fs::read(reg).with_context(|| format!("read {}", reg.display()))?;
     let body = raw.strip_prefix(GIT_REGISTRY_MAGIC)
         .ok_or_else(|| anyhow!("unsupported git cache registry format: {}", reg.display()))?;
     let items: Vec<String> = serde_json::from_slice(body).with_context(|| format!("parse {}", reg.display()))?;
@@ -2512,7 +2520,12 @@ fn plan_git_workspace_mtimes(
     let cache_norm = layr_core::normalize_repo_path(cache.trim_end_matches('/'))?;
     let mut siblings: BTreeMap<String, Option<String>> = listed.iter().map(|p| (p.clone(), None)).collect();
     let cfg = layr_core::RepoConfig::load(root)?;
-    siblings.extend(cfg.caches.into_values().map(|decl| (decl.path.trim_end_matches('/').to_owned(), Some(decl.adapter))));
+    for decl in cfg.caches.into_values() {
+        let p = layr_core::normalize_repo_path(decl.path.trim_end_matches('/'))?;
+        if p.is_empty() || p == "." { bail!("invalid cache path '{}'", decl.path); }
+        Repo::validate_workspace_rel_path(root, &p)?;
+        siblings.insert(p, Some(decl.adapter));
+    }
     siblings.remove(&cache_norm);
     let status = git(&["status", "--porcelain", "--no-renames", "--untracked-files=no", "-z"])?;
     let dirty = status.split_terminator('\0').map(|e| e.get(3..).map(str::to_owned)).collect::<Option<_>>().ok_or_else(|| anyhow!(no_history()))?;

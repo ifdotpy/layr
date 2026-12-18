@@ -817,7 +817,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
             let rel_path = parse_query(&req.query).remove("path").unwrap_or_default();
             let covered_lines = state.project.list_lines();
             let lower_by_line: std::collections::BTreeMap<_, _> = covered_lines.iter()
-                .filter_map(|l| state.project.line(l).map(|v| (l.clone(), v.dirty_against_lower().0))).collect();
+                .filter_map(|l| state.project.line(l).map(|v| (l.clone(), v.lower_heads()))).collect();
             let dirty_lines = state.project.overlap_registry().lines_for_path(&rel_path, None);
             HttpResponse::json(200, &serde_json::json!({
                 "covered_lines": covered_lines, "dirty_lines": dirty_lines, "lower_by_line": lower_by_line,

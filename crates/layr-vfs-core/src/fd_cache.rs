@@ -74,9 +74,14 @@ impl FdCache {
         }
     }
 
-    /// Obtain a cached read-only FD (or open `path` with `O_RDONLY` on miss).
-    /// Also accepts a cached `ReadWrite` FD if present so reads after writes don't need a second FD.
-    pub fn get_or_open_read(&self, ino: u64, path: &Path) -> VfsResult<Arc<File>> {
+    /// Snapshot the invalidation generation before reading an inode's backing path.
+    pub fn inval_gen(&self) -> u64 {
+        self.inval_gen.load(Ordering::Acquire)
+    }
+
+    /// Obtain a cached read-only FD (or open `path` with `O_RDONLY` on miss), inserting into the
+    /// cache only if no invalidation raced since `expected_gen` was captured.
+    pub fn get_or_open_read_checked(&self, ino: u64, path: &Path, expected_gen: u64) -> VfsResult<Arc<File>> {
         {
             let mut g = self.inner.lock().unwrap();
             if let Some(f) = g
@@ -89,14 +94,16 @@ impl FdCache {
             }
         }
 
-        let gen_before = self.inval_gen.load(Ordering::Acquire);
         self.misses.fetch_add(1, Ordering::Relaxed);
         let arc = Arc::new(OpenOptions::new().read(true).open(path)?);
-        // Only cache if no copy-up / invalidation raced while opening `path`.
-        if self.inval_gen.load(Ordering::Acquire) == gen_before {
-            self.insert(FdKey { ino, mode: FdMode::Read }, arc.clone());
-        }
+        self.insert_checked(FdKey { ino, mode: FdMode::Read }, arc.clone(), Some(expected_gen));
         Ok(arc)
+    }
+
+    /// Obtain a cached read-only FD (or open `path` with `O_RDONLY` on miss).
+    /// Also accepts a cached `ReadWrite` FD if present so reads after writes don't need a second FD.
+    pub fn get_or_open_read(&self, ino: u64, path: &Path) -> VfsResult<Arc<File>> {
+        self.get_or_open_read_checked(ino, path, self.inval_gen())
     }
 
     /// Obtain a cached read-write FD (`O_RDWR`, never `O_WRONLY`), opening `path` on miss.
@@ -115,14 +122,18 @@ impl FdCache {
             }
         })?;
         let arc = Arc::new(file);
-        self.insert(FdKey { ino, mode: FdMode::ReadWrite }, arc.clone());
+        self.insert_checked(FdKey { ino, mode: FdMode::ReadWrite }, arc.clone(), None);
         Ok(arc)
     }
 
-    fn insert(&self, key: FdKey, file: Arc<File>) {
+    fn insert_checked(&self, key: FdKey, file: Arc<File>, expected_gen: Option<u64>) {
+        // Check `inval_gen` under `self.inner` so invalidation and insertion are strictly linearizable.
         // Evicted files are collected and dropped OUTSIDE the mutex so `close(2)` never holds the lock.
         let (replaced, evicted) = {
             let mut g = self.inner.lock().unwrap();
+            if expected_gen.is_some_and(|want| self.inval_gen.load(Ordering::Acquire) != want) {
+                return;
+            }
             let replaced = g.insert(key, file);
             let evicted = g.evict_to_len(self.capacity);
             if !evicted.is_empty() {
@@ -136,16 +147,19 @@ impl FdCache {
 
     /// Drop any cached read-only FD for `ino` (mandatory on copy-up / hardlink mutation).
     pub fn drop_read_fd(&self, ino: u64) {
-        self.inval_gen.fetch_add(1, Ordering::AcqRel);
-        let removed = self.inner.lock().unwrap().remove(&FdKey { ino, mode: FdMode::Read });
+        let removed = {
+            let mut g = self.inner.lock().unwrap();
+            self.inval_gen.fetch_add(1, Ordering::AcqRel);
+            g.remove(&FdKey { ino, mode: FdMode::Read })
+        };
         drop(removed);
     }
 
     /// Drop BOTH read and write cached FDs for `ino` (on copy-up, unlink/reclaim, epoch CoW, truncate).
     pub fn drop_all_for_ino(&self, ino: u64) {
-        self.inval_gen.fetch_add(1, Ordering::AcqRel);
         let (r, w) = {
             let mut g = self.inner.lock().unwrap();
+            self.inval_gen.fetch_add(1, Ordering::AcqRel);
             (
                 g.remove(&FdKey { ino, mode: FdMode::Read }),
                 g.remove(&FdKey { ino, mode: FdMode::ReadWrite }),
@@ -157,7 +171,11 @@ impl FdCache {
 
     /// Close and release ALL cached FDs (called on unmount, rollback, or `switch_base`).
     pub fn clear(&self) {
-        let drained = self.inner.lock().unwrap().drain_values();
+        let drained = {
+            let mut g = self.inner.lock().unwrap();
+            self.inval_gen.fetch_add(1, Ordering::AcqRel);
+            g.drain_values()
+        };
         drop(drained);
     }
 

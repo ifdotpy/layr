@@ -67,11 +67,15 @@ runs:
         layr remote add --local cloud "${REMOTE_URL}" --caches auto --layer main || true
         layr pull cloud --caches || true
         if [ -n "${LAYR_CACHE_NAME}" ]; then
-          layr cache warm "${LAYR_CACHE_NAME}" || true
-          layr cache save "${LAYR_CACHE_NAME}" || true
+          WARM_JSON="$(layr --json cache warm "${LAYR_CACHE_NAME}" 2>/dev/null || true)"
+          if ! printf '%s\n' "${WARM_JSON}" | grep -Eq '"warm_hit"[[:space:]]*:[[:space:]]*true'; then
+            layr cache save "${LAYR_CACHE_NAME}" || true
+          fi
         else
-          layr cache warm || true
-          layr cache save || true
+          WARM_JSON="$(layr --json cache warm 2>/dev/null || true)"
+          if ! printf '%s\n' "${WARM_JSON}" | grep -Eq '"warm_hit"[[:space:]]*:[[:space:]]*true'; then
+            layr cache save || true
+          fi
         fi
 
     - name: Save and push warm build caches to Layr Cloud

@@ -259,13 +259,27 @@ runs:
                     if printf '%s\n' "${OUT}" | grep -Fq "warm_hit=true"; then USE_LAYR="true"; BACKEND="s3"; continue; fi
                   fi
                 fi
-                # Cold start: seed an empty verified cache directory so a later 'save' mode publishes.
-                if [ ! -e "${INPUT_WORKSPACE}/${FALLBACK_CACHE}" ]; then
-                  mkdir -p "${INPUT_WORKSPACE}/${FALLBACK_CACHE}"
+                # Cold start: resolve the declared path (defaulting to cache name) and seed if missing or empty.
+                CACHE_REL="${FALLBACK_CACHE}"
+                if [ -f "${INPUT_WORKSPACE}/layr.toml" ]; then
+                  DECL_PATH="$(awk -v sec="[caches.${FALLBACK_CACHE}]" '
+                    $0 == sec { in_sec=1; next }
+                    /^\[/ { in_sec=0 }
+                    in_sec && /^[[:space:]]*path[[:space:]]*=/ {
+                      sub(/^[^=]*=[[:space:]]*"/, ""); sub(/".*$/, ""); print; exit
+                    }' "${INPUT_WORKSPACE}/layr.toml")"
+                  if [ -n "${DECL_PATH}" ]; then CACHE_REL="${DECL_PATH}"; fi
+                fi
+                CACHE_DIR="${INPUT_WORKSPACE}/${CACHE_REL}"
+                if [ ! -e "${CACHE_DIR}" ] || { [ -d "${CACHE_DIR}" ] && [ -z "$(ls -A "${CACHE_DIR}" 2>/dev/null)" ]; }; then
+                  mkdir -p "${CACHE_DIR}"
                   if [ ! -d "${LAYR_HOME}/projects/${INPUT_PROJECT}" ]; then
                     "${LAYR_BIN}" new "${INPUT_PROJECT}" --from-git "${INPUT_WORKSPACE}" >/dev/null 2>&1 || true
                   fi
-                  "${LAYR_BIN}" -p "${INPUT_PROJECT}" snap --artifact "${FALLBACK_CACHE}" --format tree --workspace "${INPUT_WORKSPACE}" >/dev/null 2>&1 || true
+                  SEED_JSON="$("${LAYR_BIN}" -p "${INPUT_PROJECT}" --json snap --artifact "${FALLBACK_CACHE}" --format tree --workspace "${INPUT_WORKSPACE}" 2>&1 || true)"
+                  if ! printf '%s\n' "${SEED_JSON}" | grep -Eq '"tree"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"'; then
+                    echo "::warning::Layr cold seed for '${FALLBACK_CACHE}' (${CACHE_REL}) did not produce a receipt: ${SEED_JSON}" >&2
+                  fi
                 fi
               done
             fi
@@ -311,12 +325,13 @@ runs:
             SAVE_JSON="$("${LAYR_BIN}" "${SNAP_ARGS[@]}")"
             echo "${SAVE_JSON}"
             if printf '%s\n' "${SAVE_JSON}" | grep -Eq '"tree"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"'; then
+              PUSH_OK="false"
               if [ -n "${PEER_URL}" ]; then
                 "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote list 2>/dev/null | grep -Eq '^peer[[:space:]]' || \
                   "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote add peer "${PEER_URL}" --caches auto
                 attempt=1
                 while [ "${attempt}" -le "${INPUT_PEER_PUSH_RETRIES}" ]; do
-                  if "${LAYR_BIN}" -p "${INPUT_PROJECT}" push peer --caches; then break; fi
+                  if "${LAYR_BIN}" -p "${INPUT_PROJECT}" push peer --caches; then PUSH_OK="true"; break; fi
                   if [ "${attempt}" -lt "${INPUT_PEER_PUSH_RETRIES}" ]; then sleep $((attempt * 2)); fi
                   attempt=$((attempt + 1))
                 done
@@ -324,10 +339,17 @@ runs:
               if [ -n "${S3_URL}" ]; then
                 "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote list 2>/dev/null | grep -Eq '^s3[[:space:]]' || \
                   "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote add s3 "${S3_URL}" --caches auto
-                "${LAYR_BIN}" -p "${INPUT_PROJECT}" push s3 --caches --keep-cache-entries "${INPUT_KEEP_CACHE_ENTRIES}"
+                if "${LAYR_BIN}" -p "${INPUT_PROJECT}" push s3 --caches --keep-cache-entries "${INPUT_KEEP_CACHE_ENTRIES}"; then
+                  PUSH_OK="true"
+                fi
               fi
-              USE_LAYR="true"
-              BACKEND="save"
+              if [ -z "${PEER_URL}" ] && [ -z "${S3_URL}" ]; then PUSH_OK="true"; fi
+              if [ "${PUSH_OK}" = "true" ]; then
+                USE_LAYR="true"
+                BACKEND="save"
+              else
+                echo "::warning::Layr saved '${ARTIFACT}' locally, but remote push failed." >&2
+              fi
             else
               echo "::warning::Layr did not publish cache '${ARTIFACT}' (no verified cache entry saved); see JSON output above. Seed with 'layr run --save-caches' or warm/save an empty directory before building."
             fi

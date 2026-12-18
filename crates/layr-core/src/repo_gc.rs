@@ -148,7 +148,6 @@ impl Repo {
         if let Some(caches) = self.validated_project_subdir("caches") && !dry_run {
             let locks = |dir: &Path| fs::read_dir(dir).and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect::<std::io::Result<BTreeSet<_>>>())
                 .ok().map(|paths| paths.into_iter().filter(|p| p.extension().is_some_and(|x| x == "lock")).collect::<BTreeSet<_>>());
-            let mut current_lines: Option<HashSet<String>> = None;
             for dir_name in [".work-slots", crate::WORK_SLOTS_DIR] {
                 for store in fs::read_dir(caches.join(dir_name)).into_iter().flatten().flatten() {
                     let key = store.file_name().to_string_lossy().into_owned();
@@ -156,11 +155,10 @@ impl Repo {
                     let Some(listed) = locks(&store.path()) else { continue };
                     let held: Option<Vec<_>> = listed.iter()
                         .map(|p| fs::OpenOptions::new().read(true).write(true).open(p).ok().filter(|f| f.try_lock().is_ok())).collect();
-                    if held.is_some() && locks(&store.path()).as_ref() == Some(&listed) {
-                        let live = current_lines.get_or_insert_with(|| {
-                            self.list_lines().unwrap_or_default().into_iter().flat_map(|l| [l.storage_key().to_owned(), l.name]).collect()
-                        }).contains(&key);
-                        if !live { let _ = fs::remove_dir_all(store.path()); }
+                    if held.is_some() && locks(&store.path()).as_ref() == Some(&listed)
+                        && !self.list_lines()?.iter().any(|l| l.storage_key() == key || l.name == key)
+                    {
+                        let _ = fs::remove_dir_all(store.path());
                     }
                 }
             }

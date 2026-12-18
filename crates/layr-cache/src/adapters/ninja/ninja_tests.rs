@@ -353,7 +353,19 @@ fn an_adopted_live_copy_carries_the_donors_writes() {
     let saved = CacheManager::save_declared(&repo, &from, &out, true, &a, "graph", &decl, &p, &mut InstallChecks::default()).unwrap();
     assert!(matches!(saved, SaveOutcome::Published(_)));
     fs::write(out.join("build.ninja"), "rule cp\n  command = cp $in $out\nbuild result: cp ../input\n").unwrap();
-    run(&from, "echo B > input; ninja -C out; echo A > input; touch -d @1700000000 input");
+    // Pin donor output, log and reverted input to the exact same tick T so adopt_live's
+    // settle_outputs must upgrade the equal-tick obligation to fresh for Ninja to rebuild A.
+    let eq_t = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    run(&from, "echo B > input; ninja -C out; echo A > input");
+    let ns = eq_t.duration_since(UNIX_EPOCH).unwrap().as_nanos().to_string();
+    let log_path = out.join(".ninja_log");
+    let log: String = fs::read_to_string(&log_path).unwrap().lines().enumerate().map(|(i, l)| {
+        let mut f: Vec<&str> = l.split('\t').collect();
+        if i > 0 && f.len() > 2 { f[2] = &ns; }
+        f.join("\t") + "\n"
+    }).collect();
+    fs::write(&log_path, log).unwrap();
+    for p in [from.join("input"), out.join("result"), out.join("build.ninja"), log_path] { at(&p, eq_t); }
     assert!(repo.workspace_changes_unlocked(&line).unwrap().values().all(|v| v.is_empty()));
     run(&from, &format!("cp -a . {}", to.display()));
     let mut batch = RestoreBatch::for_workspace(&line);
@@ -429,12 +441,18 @@ fn git_install_rejects_empty_registry_bad_toml_and_preserves_dir_mtime() {
     m.save(&root.0.join("saved")).unwrap();
     let decl = layr_core::CacheDecl { path: "out".into(), adapter: "ninja".into(), history: None, limit_gb: None };
 
-    // 1. Existing 0-byte registry and invalid entries fail closed.
-    for raw in ["", "layr-git-caches-v1\n[\".\"]\n", "layr-git-caches-v1\n[\"../escape\"]\n"] {
+    // 1. Existing 0-byte registry, dangling symlink, and invalid v2 entries fail closed.
+    for raw in [b"".as_slice(), b"\0layr-git-caches-v2\n[\".\"]\n", b"\0layr-git-caches-v2\n[\"../escape\"]\n"] {
         fs::write(root.0.join(".git/layr-git-caches"), raw).unwrap();
         assert!(install_git_cache(&root.0.join("saved"), &root.0, &decl, &platform, 1_700_000_100, &head, &head).is_err(), "{raw:?}");
     }
     fs::remove_file(root.0.join(".git/layr-git-caches")).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.0.join("missing-target"), root.0.join(".git/layr-git-caches")).unwrap();
+        assert!(install_git_cache(&root.0.join("saved"), &root.0, &decl, &platform, 1_700_000_100, &head, &head).is_err());
+        fs::remove_file(root.0.join(".git/layr-git-caches")).unwrap();
+    }
 
     // 2. Malformed layr.toml fails closed rather than dropping sibling protection.
     fs::write(root.0.join("layr.toml"), "[caches.bad\nnot valid toml").unwrap();

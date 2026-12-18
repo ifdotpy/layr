@@ -315,18 +315,19 @@ impl MetadataJournal {
             tmp.flush()?;
             tmp.sync_data()?;
             fs::rename(&tmp_path, &self.path)?;
-            if let Ok(dir) = File::open(parent) { let _ = dir.sync_all(); }
             Ok(())
         })();
         if let Err(e) = res {
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
         }
-        // Keep the already-open replacement descriptor so later appends never target an unlinked fd.
+        // Keep the already-open replacement descriptor even if syncing the parent dir fails,
+        // so later appends never target the unlinked old fd.
         self.file = tmp;
         self.offset = total_bytes;
         self.record_count = ops.len() as u64;
         self.torn = false;
+        File::open(parent)?.sync_all()?;
         Ok(())
     }
 }

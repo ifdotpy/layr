@@ -643,10 +643,9 @@ impl Filesystem for LayrFuseFs {
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        if (flags.0 & libc::O_ACCMODE) != libc::O_RDONLY {
-            self.vfs.mark_ino_dirty_for_open(ino.0);
-        }
-        reply.opened(FileHandle(0), Self::file_open_flags(flags.0));
+        let writable = (flags.0 & libc::O_ACCMODE) != libc::O_RDONLY;
+        if writable { self.vfs.mark_ino_dirty_for_open(ino.0); }
+        reply.opened(FileHandle(u64::from(writable)), Self::file_open_flags(flags.0));
     }
 
     fn read(
@@ -760,13 +759,14 @@ impl Filesystem for LayrFuseFs {
     fn release(
         &self,
         _req: &Request,
-        _ino: INodeNo,
-        _fh: FileHandle,
+        ino: INodeNo,
+        fh: FileHandle,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        if fh.0 == 1 { self.vfs.release_writable_open(ino.0); }
         reply.ok();
     }
 
@@ -1000,12 +1000,14 @@ impl Filesystem for LayrFuseFs {
         };
         match self.vfs.create(parent.0, name, mode & 0o7777) {
             Ok(attr) => {
+                let writable = (flags & libc::O_ACCMODE) != libc::O_RDONLY;
+                if writable { self.vfs.mark_ino_dirty_for_open(attr.ino); }
                 let fuse_attr = self.to_fuse_attr(&attr);
                 reply.created(
                     &self.attr_ttl,
                     &fuse_attr,
                     Generation(attr.generation),
-                    FileHandle(0),
+                    FileHandle(u64::from(writable)),
                     Self::file_open_flags(flags),
                 );
             }
@@ -1703,6 +1705,7 @@ mod tests {
     /// Check whether `/dev/fuse` is accessible and `fusermount3`/`fusermount` (or root mount)
     /// is available in this test environment.
     fn fuse_mount_available() -> bool {
+        if !crate::fuse_direct_io_mmap_available() { return false; }
         if OpenOptions::new()
             .read(true)
             .write(true)
@@ -2202,6 +2205,7 @@ mod tests {
     }
 
     /// The upper file whose next `ftruncate` fails with `EIO`, as a host that cannot cut it would.
+    #[cfg(target_env = "gnu")]
     static FAIL_TRUNCATE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
     /// Every `File::set_len` of this test binary comes here (`rev5af4/shrink.rs`).
@@ -2223,6 +2227,7 @@ mod tests {
     /// A shrink whose upper file cannot be cut after its record has still happened: the kernel
     /// learns the new size at once, so a reader with cached pages and a direct reader agree before
     /// any `stat`, and so do a reopen and a later growth, which reads zeros (`rev5af4/shrink.rs`).
+    #[cfg(target_env = "gnu")]
     #[test]
     fn live_fuse_committed_shrink_holds_when_the_host_cannot_cut() {
         use std::os::unix::fs::FileExt;

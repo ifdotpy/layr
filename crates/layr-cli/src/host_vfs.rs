@@ -475,7 +475,7 @@ async fn handle_control_req(
             let mut lower_by_line = BTreeMap::new();
             for key in &mounted {
                 if let Some(line) = key.strip_prefix(&prefix) && let Some(vfs) = state.hub.get_line(key) {
-                    lower_by_line.insert(line.to_owned(), vfs.dirty_against_lower().0);
+                    lower_by_line.insert(line.to_owned(), vfs.lower_heads());
                 }
             }
             json_resp(StatusCode::OK, &WhoElseHostResponse {
@@ -1047,7 +1047,10 @@ pub fn host_try_fork(home: &Path, req: &ForkLineRequest) -> Result<bool> {
     let Some(st) = line_owner(home, &req.project, &req.src_line) else { return Ok(false); };
     if !st.vfs_backend.starts_with("linux-fuse3") { return Ok(false); }
     let resp = blocking_client()?.post(format!("http://{}/_host/fork", st.control_addr)).json(req).send()?;
-    Ok(resp.status().is_success())
+    if !resp.status().is_success() {
+        bail!("host fork failed ({}): {}", resp.status(), resp.text().unwrap_or_default());
+    }
+    Ok(true)
 }
 
 fn lock_fskit_manifest(home: &Path, project: &str) -> Result<(PathBuf, fs::File)> {
@@ -1197,12 +1200,9 @@ pub fn host_try_who_else_verified(repo: &layr_core::Repo, rel_path: &str) -> Opt
     let dirty_set: std::collections::HashSet<String> = out.dirty_lines.into_iter().collect();
     let mut map = std::collections::HashMap::new();
     for line in out.covered_lines {
-        if let Some(lower) = out.lower_by_line.get(&line)
-            && let Ok(Some(lr)) = repo.get_line(&line)
-            && repo.line_head_trees(&lr).ok().as_ref() != Some(lower)
-        {
-            continue;
-        }
+        let Some(lower) = out.lower_by_line.get(&line) else { continue; };
+        let Ok(Some(lr)) = repo.get_line(&line) else { continue; };
+        if repo.line_head_trees(&lr).ok().as_ref() != Some(lower) { continue; }
         map.insert(line.clone(), dirty_set.contains(&line));
     }
     Some(map)

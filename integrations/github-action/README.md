@@ -49,7 +49,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: ifdotpy/layr/integrations/github-action@v3
+      - uses: ifdotpy/layr/integrations/github-action@v2.15.1
         with:
           remote: ${{ vars.LAYR_REMOTE_URL }}
           mount: target
@@ -72,7 +72,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - id: layr
-        uses: ifdotpy/layr/integrations/github-action@v3
+        uses: ifdotpy/layr/integrations/github-action@v2.15.1
         with:
           remote: http://layr-node-peer.layr-system.svc:7420
           mount: target
@@ -80,7 +80,7 @@ jobs:
       - run: cargo test --no-run --workspace
 
       - id: freeze
-        uses: ifdotpy/layr/integrations/github-action@v3
+        uses: ifdotpy/layr/integrations/github-action@v2.15.1
         with:
           mode: save
           remote: http://layr-node-peer.layr-system.svc:7420
@@ -95,7 +95,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: ifdotpy/layr/integrations/github-action@v3
+      - uses: ifdotpy/layr/integrations/github-action@v2.15.1
         with:
           remote: http://layr-node-peer.layr-system.svc:7420
           mount: target

@@ -302,12 +302,11 @@ layr daemon start \
 - **Cross-pod `build-once` (`--from-state`):** Compile or prepare state once, freeze it into a `state_id`, and stack it as the top read-only lowerdir across parallel test pods in milliseconds instead of repeating work in every pod:
 
 ```sh
-# Builder pod: freeze build output into an immutable state_id
-layr snap --artifact target --format erofs --workspace "$GITHUB_WORKSPACE"
+# Builder pod: publish verified build cache tree for fan-out runners
+layr snap --artifact target --format tree --workspace "$GITHUB_WORKSPACE"
 
-# Fan-out test pods: mount base shared-RO EROFS + PR state_id as top lowerdir
-layr fork --pod-id "$POD_ID" --cache-name target-erofs \
-  --from-state "$PR_STATE_ID" --workspace "$GITHUB_WORKSPACE"
+# Fan-out test pods: stream warm build cache tree directly into the checkout
+layr cache fetch-warm target --remote "$LAYR_REMOTE_URL" --workspace "$GITHUB_WORKSPACE"
 ```
 
 - **Instant `crash:<id>` teleport:** Freeze any failing CI run (code + dirty files + build state — e.g. ~11 GiB / 8,000 files in ~23 s) into a signed snapshot and fork the exact failing filesystem onto your laptop:
@@ -353,14 +352,13 @@ Stop maintaining hundreds of lines of ad-hoc cache shell scripts. Use the offici
 **GitHub Actions** ([`integrations/github-action/`](integrations/github-action/README.md)):
 
 ```yaml
-- uses: ifdotpy/layr/integrations/github-action@v2.6.2
+- uses: ifdotpy/layr/integrations/github-action@v2.15.1
   with:
     project: my-app
     # Prefer in-cluster same-AZ peer:// to avoid per-request object-store PUT/GET fees.
     # Add `s3: s3://...` only if you want an optional cold-tier backup.
     remote: peer://layr-cache.layr-system.svc.cluster.local:7420
-    mount: target-erofs
-    from-state: ${{ needs.build.outputs.state-id }}
+    mount: target
     enable-cc: "true"
 ```
 

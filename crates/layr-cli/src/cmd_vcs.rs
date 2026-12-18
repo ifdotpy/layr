@@ -79,8 +79,9 @@ pub fn query_status_opts(ctx: &CliCtx, all_overlaps: bool) -> Result<(String, la
     let mut st = repo.status_with_options(&line, all_overlaps, |name| {
         let lr = repo.get_line(name).ok().flatten()?;
         let fm = host_try_fsmonitor(&ctx.home, &repo.project, name, "0")?;
-        if let Some(lower) = &fm.lower && repo.line_head_trees(&lr).ok().as_ref() != Some(lower) { return None; }
-        Some(fm.dirty_paths.unwrap_or(fm.paths).into_iter().collect())
+        let lower = fm.lower.as_ref()?;
+        if repo.line_head_trees(&lr).ok().as_ref() != Some(lower) { return None; }
+        Some(fm.dirty_paths?.into_iter().collect())
     }, own)?;
 
     if let Some(lr) = repo.get_line(&line)? {

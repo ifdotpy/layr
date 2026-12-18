@@ -461,24 +461,28 @@ impl RepoConfig {
         Ok(cfg)
     }
 
-    /// Declared read-only Clang plugins from `<project_dir>/layr.toml` and the workspace root's
-    /// `layr.toml`, cached in-process by file stat key. Ignores symlinks and nested fixture files.
+    /// Declared read-only Clang plugins from `<project_dir>/layr.toml` and the Git workspace
+    /// root's `layr.toml`, cached in-process only when the file's stat key is settled and trusted.
     pub fn load_action_cache_plugins(project_dir: &Path, cwd: &Path) -> Vec<String> {
         use std::sync::{Mutex, OnceLock};
-        type CacheKey = (PathBuf, Option<layr_objects::fsutil::FileStatKey>);
-        static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, (CacheKey, Vec<String>)>>> = OnceLock::new();
+        static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, (layr_objects::fsutil::FileStatKey, Vec<String>)>>> = OnceLock::new();
         #[derive(Deserialize, Default)]
         struct ActionCacheOnly { #[serde(default)] action_cache: ActionCacheDecl }
         let read_plugins = |path: &Path| -> Vec<String> {
-            let stat = fs::symlink_metadata(path).ok().filter(|m| m.is_file()).map(|m| layr_objects::fsutil::FileStatKey::of(&m));
-            let key = (path.to_path_buf(), stat.clone());
+            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) { return Vec::new(); }
+            let Ok(file) = fs::File::open(path) else { return Vec::new(); };
+            let now = crate::now_unix();
+            let stat = file.metadata().ok().map(|m| layr_objects::fsutil::FileStatKey::of(&m));
+            let trusted = stat.as_ref().is_some_and(|s| s.trusted(&file, now));
             let map = CACHE.get_or_init(Default::default);
-            if let Some((k, v)) = map.lock().unwrap().get(path) && *k == key { return v.clone(); }
-            let val = stat.and_then(|_| fs::read_to_string(path).ok())
+            if trusted && let Some(s) = &stat && let Some((k, v)) = map.lock().unwrap().get(path) && k == s {
+                return v.clone();
+            }
+            let val = fs::read_to_string(path).ok()
                 .and_then(|s| toml::from_str::<ActionCacheOnly>(&s).ok())
                 .map(|c| c.action_cache.clang_plugins)
                 .unwrap_or_default();
-            map.lock().unwrap().insert(path.to_path_buf(), (key, val.clone()));
+            if trusted && let Some(s) = stat { map.lock().unwrap().insert(path.to_path_buf(), (s, val.clone())); }
             val
         };
         let mut out = Vec::new();
@@ -486,8 +490,9 @@ impl RepoConfig {
             for p in items { if !p.is_empty() && !out.contains(&p) { out.push(p); } }
         };
         push(read_plugins(&project_dir.join("layr.toml")));
-        let line_root = cwd.ancestors().find(|d| d.join(".git").exists()).unwrap_or(cwd);
-        push(read_plugins(&line_root.join("layr.toml")));
+        if let Some(line_root) = cwd.ancestors().find(|d| d.join(".git").exists()) {
+            push(read_plugins(&line_root.join("layr.toml")));
+        }
         out
     }
 
