@@ -1,12 +1,12 @@
 id: v2-no-tool-strings-node
 language: Rust
 severity: error
-message: Node/pnpm/npm lockfile & internal cache metadata strings belong exclusively in `v2/crates/layr-cache/src/adapters/node/` (and `node/adapter.toml`).
+message: Node/pnpm/npm lockfile & internal cache metadata strings belong exclusively in `crates/layr-cache/src/adapters/node/` (and `node/adapter.toml`).
 files:
-  - v2/crates/**/*.rs
+  - crates/**/*.rs
 ignores:
-  - v2/crates/layr-cache/src/adapters/node/**
-  - v2/crates/layr-testkit/**
+  - crates/layr-cache/src/adapters/node/**
+  - crates/layr-testkit/**
   - '**/tests/**'
   - '**/*_tests.rs'
 rule:

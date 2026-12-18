@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Anti-bloat and architectural regression guards for Layr v2.
+# Anti-bloat and architectural regression guards for Layr.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
 echo "==> 1. ast-grep rules & rule unit tests"
-ast-grep scan v2/
+ast-grep scan crates/
 ast-grep test --skip-snapshot-tests
 
-echo "==> 2. cargo-deny dependency policy (v2/deny.toml: advisories, bans, licenses, sources)"
-(cd v2 && cargo deny --locked check advisories bans licenses sources)
+echo "==> 2. cargo-deny dependency policy (deny.toml: advisories, bans, licenses, sources)"
+cargo deny --locked check advisories bans licenses sources
 # cargo-deny restricts incoming edges to adapters. Check all outgoing core
 # dependencies too, including renames and inactive platform dependencies.
 python3 - <<'PYTHON'
 import json, subprocess, sys
 metadata = json.loads(subprocess.check_output([
-    "cargo", "metadata", "--locked", "--no-deps", "--format-version=1", "--manifest-path", "v2/Cargo.toml",
+    "cargo", "metadata", "--locked", "--no-deps", "--format-version=1",
 ]))
 core = next(p for p in metadata["packages"] if p["name"] == "layr-core")
 layer_meta = metadata["metadata"]["layers"]["layr-core"]
@@ -30,8 +30,8 @@ if unexpected_dev:
 PYTHON
 
 echo "==> 3. CLI help (-h and --help) compactness budget"
-EXPECTED_VER="$(python3 -c 'import json, subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--locked","--no-deps","--format-version=1","--manifest-path","v2/Cargo.toml"])); print(next(p["version"] for p in m["packages"] if p["name"]=="layr-cli"))')"
-LAYR_BIN="$(cargo build --manifest-path v2/Cargo.toml --locked --bin layr --message-format=json \
+EXPECTED_VER="$(python3 -c 'import json, subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--locked","--no-deps","--format-version=1"])); print(next(p["version"] for p in m["packages"] if p["name"]=="layr-cli"))')"
+LAYR_BIN="$(cargo build --locked --bin layr --message-format=json \
   | python3 -c 'import json, sys
 exe = ""
 for line in sys.stdin:
@@ -63,6 +63,6 @@ for pair in ":2250:2300" "status:520:560" "why:580:630" "land:980:1220" "snap:11
 done
 
 echo "==> 4. Anti-duplication & prod LOC regression budgets (syn AST)"
-cargo test --manifest-path v2/Cargo.toml --locked -p layr-run-adapters --test v2_loc_guard -- --nocapture
+cargo test --locked -p layr-run-adapters --test v2_loc_guard -- --nocapture
 
 echo "==> v2-guards passed."

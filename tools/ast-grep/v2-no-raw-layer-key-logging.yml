@@ -3,9 +3,9 @@ language: Rust
 severity: error
 message: Never log or print raw key material (`layer_key`, `master_key`, `raw_key`, `secret_key`) in production code.
 files:
-  - v2/crates/*/src/**/*.rs
+  - crates/*/src/**/*.rs
 ignores:
-  - v2/crates/layr-testkit/**
+  - crates/layr-testkit/**
 rule:
   kind: macro_invocation
   all:

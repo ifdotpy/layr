@@ -3,6 +3,6 @@ language: Rust
 severity: error
 message: "Use Rust std `File::lock_exclusive` / `File::lock_shared` (or `fs2`) instead of raw `unsafe { libc::flock(...) }` in Layr v2."
 files:
-  - v2/crates/**/*.rs
+  - crates/**/*.rs
 rule:
   pattern: libc::flock($$$)

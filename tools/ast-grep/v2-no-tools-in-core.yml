@@ -3,9 +3,9 @@ language: Rust
 severity: error
 message: Keep tool commands, environment variables, manifests and parsers in adapters.
 files:
-  - v2/crates/layr-core/**/*.rs
+  - crates/layr-core/**/*.rs
 ignores:
-  - v2/crates/layr-core/tests/**/*.rs
+  - crates/layr-core/tests/**/*.rs
 rule:
   any:
     - any:

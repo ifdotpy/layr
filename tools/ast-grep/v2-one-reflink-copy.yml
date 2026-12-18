@@ -3,12 +3,12 @@ language: rust
 severity: error
 message: >-
   OS reflink primitives (`clonefile`, `FICLONE`, `copy_file_range`, `ioctl_ficlone`)
-  belong exclusively in `v2/crates/layr-objects/src/reflink.rs` so `Cost::Reflink*`
+  belong exclusively in `crates/layr-objects/src/reflink.rs` so `Cost::Reflink*`
   and `Cost::CopyFallback*` counters cannot be bypassed.
 files:
-  - v2/crates/**/*.rs
+  - crates/**/*.rs
 ignores:
-  - v2/crates/layr-objects/src/reflink.rs
+  - crates/layr-objects/src/reflink.rs
 rule:
   any:
     - kind: identifier

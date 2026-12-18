@@ -3,10 +3,10 @@ language: Rust
 severity: error
 message: Do not suppress mutation testing with `#[mutants::skip]` inside security-critical core modules (`crypto.rs`, `layer.rs`, `peer.rs`, `repo_gc.rs`).
 files:
-  - v2/crates/layr-objects/src/crypto.rs
-  - v2/crates/layr-core/src/layer.rs
-  - v2/crates/layr-net/src/peer.rs
-  - v2/crates/layr-core/src/repo_gc.rs
+  - crates/layr-objects/src/crypto.rs
+  - crates/layr-core/src/layer.rs
+  - crates/layr-net/src/peer.rs
+  - crates/layr-core/src/repo_gc.rs
 rule:
   any:
     - kind: attribute_item

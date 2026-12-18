@@ -3,7 +3,7 @@ language: Rust
 severity: error
 message: Do not branch on concrete `Backend::*` variants inside `scenarios/`. Gate behavior on `Caps` capabilities instead.
 files:
-  - v2/crates/layr-cli/tests/it/scenarios/**/*.rs
+  - crates/layr-cli/tests/it/scenarios/**/*.rs
 rule:
   any:
     - kind: match_arm

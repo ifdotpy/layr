@@ -1,0 +1,26 @@
+# Mutation-testing policy for Layr (`cargo-mutants`).
+#
+# Run from the repository root:
+#
+# Tier 1 (PR diff gate):
+#   git diff --no-ext-diff main > /tmp/layr.patch
+#   cargo mutants --in-diff /tmp/layr.patch --test-tool=nextest
+#
+# Tier 2 (nightly algorithmic & security kernel):
+#   cargo mutants --test-tool=nextest \
+#     -f crates/layr-core/src/conflict.rs \
+#     -f crates/layr-objects/src/crypto.rs \
+#     -f crates/layr-core/src/layer.rs \
+#     -f crates/layr-core/src/repo_gc.rs \
+#     -f crates/layr-net/src/peer.rs \
+#     -f crates/layr-vfs-core/src/journal.rs \
+#     -f crates/layr-cache/src/adapters/registry.rs
+
+test_tool = "nextest"
+exclude_globs = [
+  "crates/layr-testkit/**",
+  "crates/*/tests/**",
+  "crates/**/src/**/*_tests.rs",
+]
+timeout_multiplier = 3.0
+minimum_test_timeout = 30

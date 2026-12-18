@@ -152,6 +152,13 @@ impl Mount {
             None => Ok(()),
         }
     }
+
+    /// Drop the underlying mount handle without invoking `umount_impl` (layr patch:
+    /// used after an explicit verified detach so `Drop` never unmounts a later mount at the same path).
+    /// Precondition: pure-Rust Linux mount without `MountOption::AutoUnmount`.
+    pub(crate) fn disarm(&mut self) {
+        self.mount_impl.take();
+    }
 }
 
 impl Drop for Mount {

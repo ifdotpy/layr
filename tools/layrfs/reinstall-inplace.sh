@@ -7,20 +7,20 @@ TEAM_ID=${TEAM_ID:-5Q4QCM2MA2}
 if [ -z "${DEVELOPER_DIR:-}" ] && [ -d /Applications/Xcode.app/Contents/Developer ]; then
     export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
-V2_DIR="$PWD/../../v2"
-V2_TARGET_DIR="${CARGO_TARGET_DIR:-$V2_DIR/target}"
+REPO_DIR="$PWD/../.."
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_DIR/target}"
 DERIVED_DIR="${DERIVED_DIR:-$PWD/build-signed}"
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
 echo "building liblayr_vfs_fskit.a (release)..."
-(cd "$V2_DIR" && CARGO_TARGET_DIR="$V2_TARGET_DIR" cargo build --release -p layr-vfs-fskit)
+(cd "$REPO_DIR" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release -p layr-vfs-fskit)
 command -v xcodegen >/dev/null && xcodegen generate >/dev/null
 
 echo "building signed Layr.app (team $TEAM_ID)..."
 xcodebuild -project LayrFSHost.xcodeproj -scheme LayrFSHost -configuration Release \
     -derivedDataPath "$DERIVED_DIR" \
     DEVELOPMENT_TEAM="$TEAM_ID" \
-    LAYR_VFS2_LIB_DIR="$V2_TARGET_DIR/release" \
+    LAYR_VFS2_LIB_DIR="$TARGET_DIR/release" \
     -allowProvisioningUpdates -allowProvisioningDeviceRegistration build > "$DERIVED_DIR.log" 2>&1 ||
     { grep -E "error:" "$DERIVED_DIR.log" | sort -u >&2; exit 1; }
 

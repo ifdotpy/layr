@@ -333,15 +333,29 @@ fn queue_loop<FS: Filesystem>(
                 None => {}
             }
             let out = std::mem::take(&mut *captured.lock().unwrap());
-            let h = e.header();
+            let payload_len = e.payload.len();
             if out.len() >= OUT_HEADER {
-                h[..OUT_HEADER].copy_from_slice(&out[..OUT_HEADER]);
                 let data = &out[OUT_HEADER..];
-                e.payload[..data.len()].copy_from_slice(data);
-                let h = e.header();
-                h[ENT_IN_OUT + 16..ENT_IN_OUT + 20].copy_from_slice(&(data.len() as u32).to_ne_bytes());
+                if data.len() <= payload_len {
+                    e.header()[..OUT_HEADER].copy_from_slice(&out[..OUT_HEADER]);
+                    e.payload[..data.len()].copy_from_slice(data);
+                    let h = e.header();
+                    h[ENT_IN_OUT + 16..ENT_IN_OUT + 20].copy_from_slice(&(data.len() as u32).to_ne_bytes());
+                } else {
+                    log::error!(
+                        "fuse io_uring reply payload ({} bytes) exceeds ring buffer ({} bytes); returning EMSGSIZE",
+                        data.len(),
+                        payload_len
+                    );
+                    let h = e.header();
+                    h[..4].copy_from_slice(&(OUT_HEADER as u32).to_ne_bytes());
+                    h[4..8].copy_from_slice(&(-libc::EMSGSIZE).to_ne_bytes());
+                    h[8..16].copy_from_slice(&unique.to_ne_bytes());
+                    h[ENT_IN_OUT + 16..ENT_IN_OUT + 20].copy_from_slice(&0u32.to_ne_bytes());
+                }
             } else {
                 // No reply: an I/O error.
+                let h = e.header();
                 h[..4].copy_from_slice(&(OUT_HEADER as u32).to_ne_bytes());
                 h[4..8].copy_from_slice(&(-libc::EIO).to_ne_bytes());
                 h[8..16].copy_from_slice(&unique.to_ne_bytes());

@@ -3,7 +3,7 @@ language: Rust
 severity: error
 message: "Do not mutate process-global environment variables (`std::env::set_var` / `remove_var`) in Layr v2; pass explicit config/paths or Command::env instead."
 files:
-  - v2/crates/**/*.rs
+  - crates/**/*.rs
 rule:
   any:
     - pattern: std::env::set_var($$$)

@@ -5,12 +5,9 @@
   Review and queue changes in Layr Cloud. GitHub is a mirror, not the merge target.
   Do not publish unrelated records from shared sessions. In Studio, use the Layr workspace mode.
 - Never run layr tests as root, and never in OrbStack or another VM that shares the host home
-  folder. Integration test stores live under `$TMPDIR` with their own `LAYR_ROOT`.
-- A new integration test picks its CI jobs on line 2 of its file: `# ci: macos overlayfs` (tags:
-  `macos`, `macos-plain` (without LAYR_TEST_DIRECT_MAIN), `apfs-case`, `overlayfs`). The btrfs job runs every test. Do not add test names to the
-  workflow files.
-- For Layr v2 tests and build-cache adapters, follow the directory-hierarchy SSOT documented in
-  `v2/crates/layr-cli/tests/it/README.md` and `v2/SUPPORTED_ADAPTERS.md` (run with `cargo nextest`
+  folder. Integration test stores live under `$TMPDIR` with their own `LAYR_HOME`.
+- For tests and build-cache adapters, follow the directory-hierarchy SSOT documented in
+  `crates/layr-cli/tests/it/README.md` and `SUPPORTED_ADAPTERS.md` (run with `cargo nextest`
   and verify `bash tools/checks/v2-guards.sh`).
 - Write everything in this repository in English.
 - Changes merge by squash. Give each change a Conventional Commit title:

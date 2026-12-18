@@ -1,13 +1,12 @@
 /target
 *.img
-/.layr-retest
+*.orig
+*.rej
+.DS_Store
 /packaging/macos/build/
 
 # lychee's local link-check cache
 .lycheecache
-
-# Layr v2 workspace build artifacts
-/v2/target
 
 tools/layrfs/build-release/
 tools/layrfs/LayrFSHost.xcodeproj/

@@ -3,9 +3,9 @@ language: Rust
 severity: error
 message: Relocate warm caches via `layr_cache::prepare_fuse_caches` or `layr_cache::install_git_cache` instead of duplicating `RelocateContext` / `.relocate(...)` orchestration outside `layr-cache`.
 files:
-  - v2/crates/**/*.rs
+  - crates/**/*.rs
 ignores:
-  - v2/crates/layr-cache/src/**/*.rs
+  - crates/layr-cache/src/**/*.rs
 rule:
   any:
     - pattern: RelocateContext { $$$ }

@@ -661,6 +661,14 @@ impl BackgroundSession {
         Ok(())
     }
 
+    /// Release the mount handle without invoking `umount` (layr patch: call only after
+    /// verifying the mount point was already detached, so `Drop` never touches a new mount).
+    pub fn disarm_mount(&mut self) {
+        if let Some(mut mount) = self.mount.take() {
+            mount.disarm();
+        }
+    }
+
     /// Unmount the filesystem and join the background thread.
     pub fn umount_and_join(mut self) -> io::Result<()> {
         if let Some(mount) = self.mount.take() {

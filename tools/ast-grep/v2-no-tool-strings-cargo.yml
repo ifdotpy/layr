@@ -1,14 +1,14 @@
 id: v2-no-tool-strings-cargo
 language: Rust
 severity: error
-message: Cargo internal cache metadata paths belong exclusively in `v2/crates/layr-cache/src/adapters/cargo/` (or `layr-run-adapters/`).
+message: Cargo internal cache metadata paths belong exclusively in `crates/layr-cache/src/adapters/cargo/` (or `layr-run-adapters/`).
 files:
-  - v2/crates/**/*.rs
+  - crates/**/*.rs
 ignores:
-  - v2/crates/layr-cache/src/adapters/cargo/**
-  - v2/crates/layr-cache/src/rustc_cache.rs
-  - v2/crates/layr-run-adapters/**
-  - v2/crates/layr-testkit/**
+  - crates/layr-cache/src/adapters/cargo/**
+  - crates/layr-cache/src/rustc_cache.rs
+  - crates/layr-run-adapters/**
+  - crates/layr-testkit/**
   - '**/tests/**'
   - '**/*_tests.rs'
 rule:

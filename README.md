@@ -186,7 +186,7 @@ Expose Layr directly to Claude Code, Cursor, Windsurf, or custom orchestrators o
 }
 ```
 
-Discover the available tools with `tools/list`. Start with `layr_status` and follow `next`. Use `layr_why` for the history and reviews behind a change. See [local checks and experiments](v2/README.md#local-run-inputs).
+Discover the available tools with `tools/list`. Start with `layr_status` and follow `next`. Use `layr_why` for the history and reviews behind a change. See [local checks and experiments](docs/workspace.md#local-run-inputs).
 
 ---
 
@@ -244,7 +244,7 @@ layr sys config set git.origin ""   # remove the setting
 
 Both wrappers use the local daemon only when its Layr version matches theirs.
 Otherwise they access the cache directly. The daemon keeps connections to paired
-peers open across compiler invocations. See [updating the daemon](v2/README.md#updating-the-local-daemon).
+peers open across compiler invocations. See [updating the daemon](docs/workspace.md#updating-the-local-daemon).
 
 ```sh
 # 1. Start the local daemon (serves LayrFS + PeerServer :7420 + compiler cache)
@@ -416,7 +416,7 @@ Scrape ready-to-use Prometheus metrics from `PeerServer` (`:7420/metrics`) and `
 
 ## Architecture, Crates & ADRs
 
-Layr v2 lives in [`v2/crates/`](v2/crates) as a modular Rust workspace (`layr-objects`, `layr-core`, `layr-vfs-core`, `layr-vfs-fuse`, `layr-vfs-fskit`, `layr-cache`, `layr-run`, `layr-collab`, `layr-net`, `layr-node`, `layr-cli`). Every canonical public commit preserves exact Git SHA-1 identity while sharing one lock-free `ObjectPool` (`~/.layr/objects`) and per-project SQLite WAL metadata.
+Layr lives in [`crates/`](crates) as a modular Rust workspace (`layr-objects`, `layr-core`, `layr-vfs-core`, `layr-vfs-fuse`, `layr-vfs-fskit`, `layr-cache`, `layr-run`, `layr-collab`, `layr-net`, `layr-node`, `layr-cli`). Every canonical public commit preserves exact Git SHA-1 identity while sharing one lock-free `ObjectPool` (`~/.layr/objects`) and per-project SQLite WAL metadata.
 
 | ADR | Topic |
 |---|---|

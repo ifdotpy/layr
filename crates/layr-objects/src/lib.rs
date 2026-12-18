@@ -1,762 +1,305 @@
-//! The content-addressed object store of layr (experimental, docs/objects.md): Merkle trees with
-//! POSIX metadata, blobs kept whole for clones or compressed as zstd frames, deltas and
-//! content-defined chunks.
-#![forbid(unsafe_code)]
-
-pub mod checkout;
-pub mod cloud_times;
-pub mod compare;
-pub mod fsx;
+pub mod cost;
+pub mod crypto;
+pub mod fsutil;
+pub mod git_codec;
 pub mod id;
-pub mod pack;
-pub mod store;
-pub mod times;
-pub mod transfer;
-pub mod tree;
-pub mod write;
-pub mod zstdx;
+pub mod mountinfo;
+pub mod pool;
+pub mod reflink;
 
-pub use checkout::{checkout, checkout_as, checkout_with, CheckoutReport, Writer};
-pub use compare::{compare, compare_with, Comparison};
-pub use id::{Id, Keying, Kind};
-pub use store::{Form, Ingest, Stat, StateRef, Store, Temperature};
-pub use tree::{Entry, Node, Tree};
-pub use write::{write_tree, WriteOptions, WriteReport};
-
-#[cfg(test)]
-pub(crate) mod testutil {
-    use std::path::PathBuf;
-
-    pub fn noise(len: usize, seed: u64) -> Vec<u8> {
-        let mut state = seed;
-        (0..len)
-            .map(|_| {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                (state >> 56) as u8
-            })
-            .collect()
-    }
-
-    /// A new empty folder under the temporary folder, removed when the test ends.
-    pub struct Scratch(PathBuf);
-
-    impl std::ops::Deref for Scratch {
-        type Target = std::path::Path;
-        fn deref(&self) -> &std::path::Path {
-            &self.0
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            make_writable(&self.0);
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    pub fn scratch(name: &str) -> Scratch {
-        let dir = std::env::temp_dir().join(format!("layr-objects-test-{}-{name}", std::process::id()));
-        if dir.exists() {
-            make_writable(&dir);
-            std::fs::remove_dir_all(&dir).unwrap();
-        }
-        std::fs::create_dir_all(&dir).unwrap();
-        Scratch(dir)
-    }
-
-    pub fn make_writable(dir: &std::path::Path) {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for e in entries.flatten() {
-                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    make_writable(&e.path());
-                }
-            }
-        }
-    }
-}
+pub use crypto::{unwrap_layer_key, wrap_layer_key, LayerKey, WrappedLayerKey};
+pub use git_codec::{
+    decode_git_commit, decode_git_tree, decode_loose_git, encode_git_commit, encode_git_tree,
+    encode_loose_git, find_git_tree_entry, git_hash, git_tree_entries, hash_git_blob_file,
+    GitCommitData, GitObjKind, GitTreeEntry,
+};
+pub use id::{GitOid, ObjectId};
+pub use pool::{
+    decode_and_verify_blob_frame, ChunkManifest, DecodedBlobFrame, EntryKind, GcReport, ObjectPool,
+    ReadThroughFetcher, Tree, TreeEntry,
+};
+pub use reflink::{reflink_dir, reflink_dir_no_replace, reflink_file};
 
 #[cfg(test)]
 mod tests {
-    use super::testutil::{make_writable, noise, scratch};
     use super::*;
-    use std::fs;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::path::Path;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 
-    fn chmod(p: &Path, mode: u32) {
-        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
-    }
-
-    /// A folder with every kind of entry a tree keeps.
-    fn sample(root: &Path) -> bool {
-        fs::create_dir_all(root.join("src/deep/er")).unwrap();
-        fs::create_dir_all(root.join("empty")).unwrap();
-        fs::create_dir_all(root.join("locked")).unwrap();
-        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
-        fs::write(root.join("src/deep/er/same.txt"), "same\n").unwrap();
-        fs::write(root.join("same-too.txt"), "same\n").unwrap();
-        fs::write(root.join("empty-file"), "").unwrap();
-        fs::write(root.join("run.sh"), "#!/bin/sh\necho hi\n").unwrap();
-        // Same bytes as run.sh without its attribute: one blob, two attribute sets.
-        fs::write(root.join("run-copy.sh"), "#!/bin/sh\necho hi\n").unwrap();
-        chmod(&root.join("run.sh"), 0o755);
-        fs::write(root.join("locked/readonly"), "r\n").unwrap();
-        chmod(&root.join("locked/readonly"), 0o444);
-        fs::write(root.join("big.bin"), noise(3 << 20, 5)).unwrap();
-        std::os::unix::fs::symlink("src/main.rs", root.join("link")).unwrap();
-        std::os::unix::fs::symlink("missing/target", root.join("dangling")).unwrap();
-        fs::hard_link(root.join("src/main.rs"), root.join("hard")).unwrap();
-        fs::hard_link(root.join("src/main.rs"), root.join("src/deep/hard2")).unwrap();
-        times::set(&root.join("notes-old"), 0).ok();
-        chmod(&root.join("locked"), 0o555);
-        // A user attribute: on a file system without them the test still checks the rest.
-        let xattr = fsx::set_xattrs(&root.join("run.sh"), &[(b"user.layr-test".to_vec(), b"v\0\xff".to_vec())]).is_ok();
-        #[cfg(target_os = "linux")]
-        fs::write(root.join(fsx::os(b"latin1-caf\xe9")), "not UTF-8\n").unwrap();
-        xattr
-    }
-
-    fn round_trip(temperature: Temperature) {
-        let dir = scratch(&format!("round-trip-{temperature:?}"));
-        let src = dir.join("src");
-        let xattr = sample(&src);
-        let store = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        let opts = WriteOptions { temperature, previous: None, exclude: vec![], similar: false };
-        let report = write_tree(&store, &src, &opts).unwrap();
-        let tree = report.tree.unwrap();
-        assert_eq!(report.hard_link_groups, 1);
-        // The same folder gives the same tree and adds nothing.
-        let added = store.added.objects.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(write_tree(&store, &src, &opts).unwrap().tree.unwrap(), tree);
-        assert_eq!(store.added.objects.load(std::sync::atomic::Ordering::Relaxed), added);
-
-        let out = dir.join("out");
-        let co = checkout(&store, &tree, &out).unwrap();
-        let cmp = compare(&src, &out).unwrap();
-        assert!(cmp.differences.is_empty(), "{:#?}", cmp.differences);
-        assert!(cmp.entries > 10);
-        if temperature == Temperature::Hot {
-            assert_eq!(co.decoded, 0);
-        } else {
-            assert_eq!(co.clones + co.copies, 0);
-        }
-        assert_eq!(co.hard_links, 2);
-        let m = fs::symlink_metadata(out.join("hard")).unwrap();
-        assert_eq!(m.nlink(), 3);
-        assert_eq!(m.ino(), fs::symlink_metadata(out.join("src/main.rs")).unwrap().ino());
-        assert!(out.join("empty").is_dir());
-        assert_eq!(fs::read_link(out.join("dangling")).unwrap(), Path::new("missing/target"));
-        if xattr {
-            assert_eq!(fsx::xattrs(&out.join("run.sh")).unwrap(), vec![(b"user.layr-test".to_vec(), b"v\0\xff".to_vec())]);
-        }
-        // The tree from the copy is the tree of the original.
-        assert_eq!(write_tree(&store, &out, &opts).unwrap().tree.unwrap(), tree);
-        // A checkout into a folder with files is refused.
-        assert!(checkout(&store, &tree, &src).is_err());
-
-        // Times: a checkout with the times table restores every modification time (folders and
-        // links included); one without it does not. The times are not part of the tree id.
-        let report_times = report.times.unwrap();
-        let timed = dir.join("timed");
-        let co = checkout_with(&store, &tree, Some(&report_times), &timed).unwrap();
-        assert!(co.times > 10);
-        let cmp = compare_with(&src, &timed, true).unwrap();
-        assert!(cmp.differences.is_empty(), "{:#?}", cmp.differences);
-        assert!(!compare_with(&src, &out, true).unwrap().differences.is_empty(), "the plain checkout has new times");
-        times::set(&src.join("src/main.rs"), 1_000_000_000_123_456_789).unwrap();
-        let moved = write_tree(&store, &src, &opts).unwrap();
-        assert_eq!(moved.tree.unwrap(), tree, "a new time keeps the tree id");
-        assert_ne!(moved.times.unwrap(), report_times, "and changes the times table");
-        make_writable(&dir);
+    fn tmp_dir(name: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("layr2-obj-{}-{}-{}", name, std::process::id(), rand::random::<u32>()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
     }
 
     #[test]
-    fn a_folder_round_trips_hot() {
-        round_trip(Temperature::Hot);
+    fn canonical_git_sha_matches_git_spec() {
+        // Known canonical Git SHA-1 of "hello world\n"
+        let oid = git_hash(GitObjKind::Blob, b"hello world\n");
+        assert_eq!(oid.to_hex(), "3b18e512dba79e4c8300dd08aeb37f8e728b8dad");
+        let dir = tmp_dir("git");
+        let pool = ObjectPool::open(&dir).unwrap();
+        let stored = pool.put_git_object(GitObjKind::Blob, b"hello world\n").unwrap();
+        assert_eq!(stored, oid);
+        let (kind, body) = pool.get_git_object(&oid).unwrap();
+        assert_eq!(kind, GitObjKind::Blob);
+        assert_eq!(body, b"hello world\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_folder_round_trips_cold() {
-        round_trip(Temperature::Cold);
+    fn private_layer_aead_and_key_wrap_zero_leak() {
+        let key = LayerKey::generate();
+        let mut peer_sec = [0u8; 32];
+        peer_sec[0] = 42;
+        let peer_pub = *X25519Public::from(&X25519Secret::from(peer_sec)).as_bytes();
+        let wrapped = wrap_layer_key(&key, "private", "peer-studio-2", &peer_pub).unwrap();
+        let unwrapped = unwrap_layer_key(&wrapped, "private", &peer_sec).unwrap();
+        assert_eq!(key, unwrapped);
+
+        // Wrong layer AAD must fail decryption
+        let dir = tmp_dir("crypto");
+        let pool = ObjectPool::open(&dir).unwrap();
+        let id = pool.put_private_object(&key, "private", "blob", b"TOP_SECRET_API_KEY=123").unwrap();
+        let raw_disk = std::fs::read(pool.blob_path(&id)).unwrap();
+        assert!(!raw_disk.windows(10).any(|w| w == b"TOP_SECRET"));
+        assert!(pool.get_private_object(&key, "other", "blob", &id).is_err());
+        let plain = pool.get_private_object(&unwrapped, "private", "blob", &id).unwrap();
+        assert_eq!(plain, b"TOP_SECRET_API_KEY=123");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn verify_finds_each_kind_of_difference() {
-        let dir = scratch("differences");
-        let a = dir.join("a");
-        sample(&a);
-        let store = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        let tree = write_tree(
-            &store,
-            &a,
-            &WriteOptions { temperature: Temperature::Hot, previous: None, exclude: vec![], similar: false },
-        )
-        .unwrap()
-        .tree
-        .unwrap();
-        type Change = (&'static str, Box<dyn Fn(&Path)>);
-        let change: Vec<Change> = vec![
-            (
-                "content differs: src/main.rs",
-                Box::new(|b: &Path| {
-                    fs::remove_file(b.join("src/main.rs")).unwrap();
-                    fs::write(b.join("src/main.rs"), "fn main() { }\n").unwrap();
-                }),
-            ),
-            ("mode differs: run.sh", Box::new(|b: &Path| chmod(&b.join("run.sh"), 0o644))),
-            ("only in the copy: extra", Box::new(|b: &Path| fs::write(b.join("extra"), "").unwrap())),
-            ("only in the original: empty", Box::new(|b: &Path| fs::remove_dir(b.join("empty")).unwrap())),
-            (
-                "link target differs: link",
-                Box::new(|b: &Path| {
-                    fs::remove_file(b.join("link")).unwrap();
-                    std::os::unix::fs::symlink("elsewhere", b.join("link")).unwrap();
-                }),
-            ),
-            (
-                "hard link group differs",
-                Box::new(|b: &Path| {
-                    fs::remove_file(b.join("hard")).unwrap();
-                    fs::write(b.join("hard"), "fn main() {}\n").unwrap();
-                }),
-            ),
-        ];
-        for (n, (expected, f)) in change.iter().enumerate() {
-            let b = dir.join(format!("b{n}"));
-            checkout(&store, &tree, &b).unwrap();
-            make_writable(&b);
-            f(&b);
-            let diffs = compare(&a, &b).unwrap().differences;
-            assert!(diffs.iter().any(|d| d.starts_with(expected)), "{expected}: {diffs:#?}");
-        }
-        make_writable(&dir);
-    }
+    fn chunked_large_blob_and_read_through_and_gc() {
+        let dir_a = tmp_dir("pool-a");
+        let dir_b = tmp_dir("pool-b");
+        let pool_a = ObjectPool::open(&dir_a).unwrap();
+        let big: Vec<u8> = (0..(2 * 1024 * 1024 + 777)).map(|i| (i % 251) as u8).collect();
+        let id = pool_a.put_blob(&big).unwrap();
+        assert_eq!(pool_a.get_blob(&id).unwrap(), big);
 
-    #[test]
-    fn a_cold_history_stores_changes_as_deltas() {
-        let dir = scratch("history");
-        let src = dir.join("src");
-        fs::create_dir_all(&src).unwrap();
-        let store = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        let mut text = String::new();
-        for i in 0..3000 {
-            text.push_str(&format!("line {i} of a source file that changes a little in each version\n"));
+        struct MockRemote {
+            src: ObjectPool,
+            hits: Mutex<usize>,
         }
-        let mut previous = None;
-        let mut trees = Vec::new();
-        for version in 0..5 {
-            text.push_str(&format!("version {version}\n"));
-            fs::write(src.join("file.txt"), &text).unwrap();
-            let opts = WriteOptions { temperature: Temperature::Cold, previous, exclude: vec![], similar: false };
-            let tree = write_tree(&store, &src, &opts).unwrap().tree.unwrap();
-            trees.push((tree, text.clone()));
-            previous = Some(tree);
-        }
-        let s = store.stat().unwrap();
-        assert_eq!(s.delta_blobs, 4);
-        assert!(s.delta_bytes < 4 * 200, "{s:?}");
-        for (n, (tree, text)) in trees.iter().enumerate() {
-            let out = dir.join(format!("out{n}"));
-            checkout(&store, tree, &out).unwrap();
-            assert_eq!(fs::read_to_string(out.join("file.txt")).unwrap(), *text);
-        }
-    }
-
-    #[test]
-    fn incremental_write_does_not_resolve_unchanged_siblings() {
-        use std::os::unix::ffi::OsStrExt;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        struct CountedSource<'a> {
-            root: &'a Path,
-            unchanged: AtomicUsize,
-            reject_edit: bool,
-        }
-        impl write::Source for CountedSource<'_> {
-            fn path(&self, relative: &[u8]) -> anyhow::Result<std::path::PathBuf> {
-                if self.reject_edit && relative == b"edit" {
-                    anyhow::bail!("changed entry is unavailable");
-                }
-                if relative.starts_with(b"keep") {
-                    self.unchanged.fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(self.root.join(std::ffi::OsStr::from_bytes(relative)))
+        impl ReadThroughFetcher for MockRemote {
+            fn fetch_blob(&self, id: &ObjectId) -> anyhow::Result<Option<Vec<u8>>> {
+                *self.hits.lock().unwrap() += 1;
+                Ok(Some(self.src.get_blob_raw_frame(id)?))
             }
-            fn names(&self, relative: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
-                fs::read_dir(self.root.join(std::ffi::OsStr::from_bytes(relative)))?
-                    .map(|e| Ok(e?.file_name().as_bytes().to_vec())).collect()
+            fn fetch_git(&self, oid: &GitOid) -> anyhow::Result<Option<Vec<u8>>> {
+                Ok(Some(self.src.get_git_raw(oid)?))
             }
         }
-        let dir = scratch("incremental-lazy-metadata");
-        let src = dir.join("src");
-        fs::create_dir_all(&src).unwrap();
-        for n in 0..100 {
-            fs::write(src.join(format!("keep-{n:03}")), "unchanged").unwrap();
-        }
-        fs::create_dir(src.join("keep-dir")).unwrap();
-        fs::write(src.join("keep-dir/file"), "unchanged child").unwrap();
-        fs::write(src.join("edit"), "before").unwrap();
-        let store = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        let options = WriteOptions { temperature: Temperature::Hot, previous: None, exclude: vec![], similar: false };
-        let first = write_tree(&store, &src, &options).unwrap();
-        let base = write::Base { tree: first.tree.unwrap(), times: first.times.unwrap() };
-        fs::write(src.join("edit"), "after").unwrap();
-        let source = CountedSource { root: &src, unchanged: AtomicUsize::new(0), reject_edit: false };
-        let incremental = write::write_changed_from(&store, &source, &base, &[b"edit".to_vec()], &options).unwrap();
-        let full = write_tree(&store, &src, &options).unwrap();
-        assert_eq!(incremental.tree, full.tree);
-        assert_eq!(incremental.times, full.times);
-        assert_eq!(source.unchanged.load(Ordering::Relaxed), 0, "unchanged metadata comes from the base tree");
-        // Errors for changed entries must remain visible.
-        let unavailable = CountedSource { root: &src, unchanged: AtomicUsize::new(0), reject_edit: true };
-        assert!(write::write_changed_from(&store, &unavailable, &base, &[b"edit".to_vec()], &options).is_err());
+        let remote = Arc::new(MockRemote { src: pool_a.clone(), hits: Mutex::new(0) });
+        let pool_b = ObjectPool::open(&dir_b).unwrap().with_fetcher(remote.clone());
+        assert_eq!(pool_b.get_blob(&id).unwrap(), big);
+        assert!(*remote.hits.lock().unwrap() >= 3); // manifest + chunks
+
+        // GC keeps live chunk closure and sweeps dead blob
+        let dead = pool_b.put_blob(b"dead-data").unwrap();
+        let mut live = HashSet::new();
+        live.insert(id);
+        let report = pool_b.sweep_unreferenced(&live, &HashSet::new(), Duration::ZERO).unwrap();
+        assert_eq!(report.deleted_objects, 1);
+        assert!(!pool_b.has_blob(&dead));
+        assert!(pool_b.has_blob(&id));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     #[test]
-    fn an_incremental_write_equals_a_full_write() {
-        let dir = scratch("incremental");
-        let src = dir.join("src");
-        sample(&src);
-        let store = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        let opts = WriteOptions { temperature: Temperature::Cold, previous: None, exclude: vec![], similar: false };
-        let first = write_tree(&store, &src, &opts).unwrap();
-        let base = write::Base { tree: first.tree.unwrap(), times: first.times.unwrap() };
-        // Changes: new content, a new folder with a file, a removed file, a mode, a new time.
-        fs::write(src.join("src/deep/er/same.txt"), "changed\n").unwrap();
-        fs::create_dir_all(src.join("new/inner")).unwrap();
-        fs::write(src.join("new/inner/file"), "new\n").unwrap();
-        fs::remove_file(src.join("empty-file")).unwrap();
-        chmod(&src.join("run-copy.sh"), 0o700);
-        times::set(&src.join("same-too.txt"), 5_000_000_000).unwrap();
-        let changed: Vec<Vec<u8>> = ["src/deep/er/same.txt", "new", "empty-file", "run-copy.sh", "same-too.txt"]
-            .iter()
-            .map(|p| p.as_bytes().to_vec())
-            .collect();
-        let full = write_tree(&store, &src, &opts).unwrap();
-        let inc = write::write_changed(&store, &src, &base, &changed, &opts).unwrap();
-        assert_eq!(inc.tree, full.tree, "the incremental tree equals the full tree");
-        assert_eq!(inc.times, full.times, "and so do the times");
-        assert!(inc.files < full.files, "it read only the changed files ({} of {})", inc.files, full.files);
+    fn ingest_dir_as_cache_tree_stat_index_reuses_blobs_and_detects_edits() {
+        let pool_dir = tmp_dir("stat-idx-pool");
+        let src_dir = tmp_dir("stat-idx-src");
+        let out_dir = tmp_dir("stat-idx-out");
+        let pool = ObjectPool::open(&pool_dir).unwrap();
+
+        let f1 = src_dir.join("a.bin");
+        let f2 = src_dir.join("sub/b.bin");
+        std::fs::create_dir_all(f2.parent().unwrap()).unwrap();
+        std::fs::write(&f1, b"alpha-0001").unwrap();
+        std::fs::write(&f2, b"bravo-0002").unwrap();
+
+        // Age mtimes well outside the 1-second racy window so the stat-index fast path engages.
+        let past = std::time::SystemTime::now() - Duration::from_secs(10);
+        std::fs::OpenOptions::new().write(true).open(&f1).unwrap().set_modified(past).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&f2).unwrap().set_modified(past).unwrap();
+
+        let (t1, b1) = pool.ingest_dir_as_cache_tree(&src_dir).unwrap();
+        assert_eq!(b1, 20);
+        assert!(pool_dir.join("stat_index").is_dir());
+
+        // Repeat ingest with unchanged files -> identical tree_id via stat-index reuse.
+        let (t2, b2) = pool.ingest_dir_as_cache_tree(&src_dir).unwrap();
+        assert_eq!(t1, t2);
+        assert_eq!(b1, b2);
+
+        // Same-size edit inside the racy window (current mtime) -> racy guard MUST re-hash!
+        std::fs::write(&f1, b"alpha-9999").unwrap();
+        let (t3, b3) = pool.ingest_dir_as_cache_tree(&src_dir).unwrap();
+        assert_ne!(t1, t3, "racy edit with identical file size must still invalidate stat-index");
+        assert_eq!(b3, 20);
+
+        pool.checkout_cache_tree(&t3, &out_dir).unwrap();
+        assert_eq!(std::fs::read(out_dir.join("a.bin")).unwrap(), b"alpha-9999");
+        assert_eq!(std::fs::read(out_dir.join("sub/b.bin")).unwrap(), b"bravo-0002");
+
+        let _ = std::fs::remove_dir_all(&pool_dir);
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&out_dir);
     }
 
     #[test]
-    fn a_complete_changed_hard_link_group_does_not_reread_other_files() {
-        let dir = scratch("incremental-complete-link");
-        let src = dir.join("src");
-        fs::create_dir_all(src.join("nested")).unwrap();
-        fs::write(src.join("file"), "before").unwrap();
-        fs::hard_link(src.join("file"), src.join("nested/link")).unwrap();
-        fs::write(src.join("unrelated"), vec![b'x'; 1 << 20]).unwrap();
-        let store = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        let opts = WriteOptions { temperature: Temperature::Cold, previous: None, exclude: vec![], similar: false };
-        let first = write_tree(&store, &src, &opts).unwrap();
-        let base = write::Base { tree: first.tree.unwrap(), times: first.times.unwrap() };
-        fs::write(src.join("file"), "after").unwrap();
-        let changed = [b"file".to_vec(), b"nested/link".to_vec()];
-        let inc = write::write_changed(&store, &src, &base, &changed, &opts).unwrap();
-        let full = write_tree(&store, &src, &opts).unwrap();
-        assert_eq!(inc.tree, full.tree);
-        assert_eq!(inc.times, full.times);
-        assert_eq!(inc.hard_link_groups, 1);
-        assert!(inc.files < full.files, "read {} of {} files", inc.files, full.files);
-        assert!(inc.bytes < full.bytes);
+    fn zero_byte_corrupt_loose_objects_are_not_deduplicated_and_recover_cleanly() {
+        let dir = tmp_dir("zero-byte-guard");
+        let pool = ObjectPool::open(&dir).unwrap();
+
+        // Valid empty payload still has a >12-byte RAW1+zstd frame
+        let empty_id = pool.put_blob(b"").unwrap();
+        assert_eq!(pool.get_blob(&empty_id).unwrap(), b"");
+
+        // Pre-plant a 0-byte blob file (simulating crash / RO-fs leftover, #452)
+        let payload = b"important source bytes";
+        let expected_id = ObjectId::hash_tagged(b"RAW1", payload);
+        let blob_path = pool.blob_path(&expected_id);
+        std::fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+        std::fs::write(&blob_path, b"").unwrap();
+
+        assert!(!pool.has_blob(&expected_id), "0-byte loose blob must not report present");
+        assert!(pool.get_blob(&expected_id).is_err(), "reading 0-byte loose blob must error");
+
+        // Re-putting identical content must overwrite the 0-byte file instead of deduping against it
+        let stored_id = pool.put_blob(payload).unwrap();
+        assert_eq!(stored_id, expected_id);
+        assert!(pool.has_blob(&expected_id));
+        assert_eq!(pool.get_blob(&expected_id).unwrap(), payload);
+
+        // Same for a 0-byte loose Git object
+        let git_body = b"hello git\n";
+        let git_oid = git_hash(GitObjKind::Blob, git_body);
+        let git_path = pool.git_path(&git_oid);
+        std::fs::create_dir_all(git_path.parent().unwrap()).unwrap();
+        std::fs::write(&git_path, b"").unwrap();
+
+        assert!(!pool.has_git(&git_oid));
+        let stored_git = pool.put_git_object(GitObjKind::Blob, git_body).unwrap();
+        assert_eq!(stored_git, git_oid);
+        assert!(pool.has_git(&git_oid));
+        assert_eq!(pool.get_git_object(&git_oid).unwrap().1, git_body);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_new_link_to_an_unchanged_file_keeps_both_names() {
-        let dir = scratch("incremental-new-link");
-        let src = dir.join("src");
-        fs::create_dir_all(src.join("nested")).unwrap();
-        fs::write(src.join("file"), "unchanged").unwrap();
-        let store = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        let opts = WriteOptions { temperature: Temperature::Cold, previous: None, exclude: vec![], similar: false };
-        let first = write_tree(&store, &src, &opts).unwrap();
-        let base = write::Base { tree: first.tree.unwrap(), times: first.times.unwrap() };
-        fs::hard_link(src.join("file"), src.join("nested/link")).unwrap();
-        let inc = write::write_changed(&store, &src, &base, &[b"nested/link".to_vec()], &opts).unwrap();
-        let full = write_tree(&store, &src, &opts).unwrap();
-        assert_eq!(inc.tree, full.tree);
-        assert_eq!(inc.times, full.times);
-        assert_eq!(inc.hard_link_groups, 1);
+    fn gc_blob_sweep_fails_closed_on_corrupt_chunk_manifest() {
+        let dir = std::env::temp_dir().join(format!("layr-obj-gc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pool = ObjectPool::open(&dir).unwrap();
+        // Write a >2 MiB payload so `put_chunked_blob` stores a chunk manifest + chunks.
+        let big = vec![0x5au8; 3 * 1024 * 1024];
+        let manifest_id = pool.put_blob(&big).unwrap();
+        let mut closure = std::collections::HashSet::new();
+        pool.collect_blob_closure(&manifest_id, &mut closure).unwrap();
+        assert!(closure.len() > 1, "expected chunked blob with chunks");
+        let chunk_id = *closure.iter().find(|id| **id != manifest_id).unwrap();
+
+        // Corrupt the manifest file so collect_blob_closure fails; GC MUST skip blob sweep!
+        let mhex = manifest_id.to_hex();
+        let mpath = dir.join("blobs").join(&mhex[..2]).join(&mhex);
+        let orig = std::fs::read(&mpath).unwrap();
+        std::fs::write(&mpath, b"truncated").unwrap();
+
+        let live: std::collections::HashSet<ObjectId> = [manifest_id].into_iter().collect();
+        let rep = pool.sweep_unreferenced(&live, &std::collections::HashSet::new(), std::time::Duration::ZERO).unwrap();
+        assert_eq!(rep.deleted_objects, 0, "corrupt manifest must disable blob sweep");
+
+        // Restore manifest, then delete manifest completely (`NotFound`): GC MUST ALSO skip blob sweep!
+        std::fs::write(&mpath, &orig).unwrap();
+        assert!(pool.has_blob(&chunk_id));
+        std::fs::remove_file(&mpath).unwrap();
+        let rep_missing = pool.sweep_unreferenced(&live, &std::collections::HashSet::new(), std::time::Duration::ZERO).unwrap();
+        assert_eq!(rep_missing.deleted_objects, 0, "missing live manifest must disable blob sweep");
+        // Mismatched hash: valid CHK1 manifest stored under another ObjectId MUST fail verification!
+        let other = vec![0x7bu8; 3 * 1024 * 1024];
+        let other_id = pool.put_blob(&other).unwrap();
+        let ohex = other_id.to_hex();
+        let opath = dir.join("blobs").join(&ohex[..2]).join(&ohex);
+        let other_raw = std::fs::read(&opath).unwrap();
+        std::fs::write(&mpath, &other_raw).unwrap();
+        let mut bad_closure = std::collections::HashSet::new();
+        assert!(pool.collect_blob_closure(&manifest_id, &mut bad_closure).is_err(), "mismatched manifest hash must fail closure");
+        let rep_bad = pool.sweep_unreferenced(&live, &std::collections::HashSet::new(), std::time::Duration::ZERO).unwrap();
+        assert_eq!(rep_bad.deleted_objects, 0, "mismatched manifest hash must disable blob sweep");
+        std::fs::write(&mpath, orig).unwrap();
+        // Missing chunk referenced by intact CHK1 manifest MUST fail collect_blob_closure & disable sweep!
+        let chex = chunk_id.to_hex();
+        let cpath = dir.join("blobs").join(&chex[..2]).join(&chex);
+        let chunk_orig = std::fs::read(&cpath).unwrap();
+        std::fs::remove_file(&cpath).unwrap();
+        let mut miss_closure = std::collections::HashSet::new();
+        assert!(pool.collect_blob_closure(&manifest_id, &mut miss_closure).is_err(), "missing chunk must fail closure");
+        let rep_miss_chunk = pool.sweep_unreferenced(&live, &std::collections::HashSet::new(), std::time::Duration::ZERO).unwrap();
+        assert_eq!(rep_miss_chunk.deleted_objects, 0, "missing chunk must disable blob sweep");
+        std::fs::write(&cpath, chunk_orig).unwrap();
+        assert!(pool.has_blob(&chunk_id));
+        assert_eq!(pool.get_blob(&manifest_id).unwrap().len(), big.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn replacing_one_link_keeps_the_remaining_group() {
-        let dir = scratch("incremental-broken-link");
-        let src = dir.join("src");
-        fs::create_dir_all(src.join("nested")).unwrap();
-        fs::write(src.join("file"), "before").unwrap();
-        fs::hard_link(src.join("file"), src.join("nested/one")).unwrap();
-        fs::hard_link(src.join("file"), src.join("nested/two")).unwrap();
-        let store = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        let opts = WriteOptions { temperature: Temperature::Cold, previous: None, exclude: vec![], similar: false };
-        let first = write_tree(&store, &src, &opts).unwrap();
-        let base = write::Base { tree: first.tree.unwrap(), times: first.times.unwrap() };
-        fs::remove_file(src.join("file")).unwrap();
-        fs::write(src.join("file"), "replacement").unwrap();
-        let inc = write::write_changed(&store, &src, &base, &[b"file".to_vec()], &opts).unwrap();
-        let full = write_tree(&store, &src, &opts).unwrap();
-        assert_eq!(inc.tree, full.tree);
-        assert_eq!(inc.times, full.times);
-        assert_eq!(inc.hard_link_groups, 1);
+    fn decode_loose_git_rejects_noncanonical_len_and_trailing_junk() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let z = |raw: &[u8]| {
+            let mut e = ZlibEncoder::new(Vec::new(), Compression::fast());
+            e.write_all(raw).unwrap();
+            e.finish().unwrap()
+        };
+        assert!(decode_loose_git(&z(b"blob 1\0x")).is_ok());
+        assert!(decode_loose_git(&z(b"blob 0\0")).is_ok());
+        assert!(decode_loose_git(&z(b"blob 01\0x")).is_err(), "leading zero must fail");
+        assert!(decode_loose_git(&z(b"blob +1\0x")).is_err(), "plus sign must fail");
+        let mut with_junk = z(b"blob 1\0x");
+        with_junk.extend_from_slice(b"trailing");
+        assert!(decode_loose_git(&with_junk).is_err(), "trailing zlib junk must fail");
+
+        let dup_tree = b"tree 1111111111111111111111111111111111111111\n\
+                         tree 2222222222222222222222222222222222222222\n\
+                         author A <a@b> 1 +0000\n\nmsg\n";
+        assert_eq!(decode_git_commit(dup_tree).unwrap().tree, GitOid([0x11; 20]));
+
+        let err = GitOid::from_hex("abcd").unwrap_err().to_string();
+        assert!(err.contains("40") && err.contains("4"), "expected length diagnostics, got: {err}");
     }
 
     #[test]
-    fn an_incremental_write_keeps_a_partly_touched_hard_link_group() {
-        let dir = scratch("incremental-link");
-        let src = dir.join("src");
-        fs::create_dir_all(src.join("nested")).unwrap();
-        fs::write(src.join("file"), "before").unwrap();
-        fs::hard_link(src.join("file"), src.join("nested/link")).unwrap();
-        let store = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        let opts = WriteOptions { temperature: Temperature::Cold, previous: None, exclude: vec![], similar: false };
-        let first = write_tree(&store, &src, &opts).unwrap();
-        let base = write::Base { tree: first.tree.unwrap(), times: first.times.unwrap() };
-        fs::write(src.join("file"), "after").unwrap();
-        let inc = write::write_changed(&store, &src, &base, &[b"file".to_vec()], &opts).unwrap();
-        let full = write_tree(&store, &src, &opts).unwrap();
-        assert_eq!(inc.tree, full.tree);
-        assert_eq!(inc.times, full.times);
-    }
+    fn gc_sweep_expands_nested_manifests_and_skips_symlink_buckets() {
+        let dir = tmp_dir("nested-manifest-sym");
+        let pool = ObjectPool::open(&dir).unwrap();
+        let leaf = pool.put_blob(b"leaf-payload").unwrap();
+        let m1 = pool.put_chunked_manifest(12, vec![leaf]).unwrap();
+        let m2 = pool.put_chunked_manifest(12, vec![m1]).unwrap();
+        let live: HashSet<ObjectId> = [m2].into_iter().collect();
+        let _ = pool.sweep_unreferenced(&live, &HashSet::new(), Duration::ZERO).unwrap();
+        assert!(pool.has_blob(&leaf), "transitive manifest chunk must survive GC");
+        assert_eq!(pool.get_blob(&m2).unwrap(), b"leaf-payload");
 
-    #[test]
-    fn injected_placeholder_times_are_normalized_in_full_and_incremental_writes() -> anyhow::Result<()> {
-        use anyhow::Context;
-        use write::Source;
-        struct ClassifiedFolder<'a>(&'a Path);
-        impl Source for ClassifiedFolder<'_> {
-            fn path(&self, relative: &[u8]) -> anyhow::Result<std::path::PathBuf> {
-                Ok(self.0.join(fsx::os(relative)))
-            }
-            fn names(&self, relative: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
-                use std::os::unix::ffi::OsStrExt;
-                fs::read_dir(self.path(relative)?)?.map(|e| Ok(e?.file_name().as_bytes().to_vec())).collect()
-            }
-            fn entry_kind(&self, path: &Path, _: &fs::Metadata) -> anyhow::Result<fsx::EntryKind> {
-                Ok(if path.file_name() == Some(std::ffi::OsStr::new(".git")) {
-                    fsx::EntryKind::SubvolumePlaceholder
-                } else {
-                    fsx::EntryKind::Ordinary
-                })
-            }
-        }
-        let dir = scratch("placeholder-writes");
-        let src = dir.join("src");
-        let stub = src.join(".git");
-        fs::create_dir_all(&stub)?;
-        fs::write(src.join("file"), "unchanged")?;
-        let source = ClassifiedFolder(&src);
-        let store = Store::open(&dir.join("store"), Keying::Plain)?;
-        let options = WriteOptions { temperature: Temperature::Hot, previous: None, exclude: vec![], similar: false };
-        let first = write::write_tree_from(&store, &source, &options)?;
-        let base = write::Base { tree: first.tree.context("missing tree")?, times: first.times.context("missing times")? };
-        let out = dir.join("out");
-        checkout_with(&store, &base.tree, Some(&base.times), &out)?;
-        assert_eq!(times::ns_of(&fs::symlink_metadata(out.join(".git"))?), 0);
-        times::set(&stub, 123_456_789)?;
-        let dirty = write::write_changed_with_dirty_from(&store, &source, &base, &[], &[b".git".to_vec()], &options)?;
-        let changed = write::write_changed_from(&store, &source, &base, &[b".git".to_vec()], &options)?;
-        let full = write::write_tree_from(&store, &source, &options)?;
-        for written in [dirty, changed, full] {
-            assert_eq!(written.tree, Some(base.tree));
-            assert_eq!(written.times, Some(base.times), "placeholder time drift must not enter the times table");
-        }
-        let root = write::write_tree_from(&store, &ClassifiedFolder(&stub), &options)?;
-        assert_eq!(store.get_times(&root.times.context("missing root times")?)?.own, 0, "a placeholder root also has no meaningful time");
-        Ok(())
-    }
-
-    #[test]
-    fn a_save_writes_only_the_times_on_the_way_to_a_change() {
-        let dir = scratch("times-path");
-        let src = dir.join("src");
-        fs::create_dir_all(src.join("a/b")).unwrap();
-        fs::create_dir_all(src.join("c/d")).unwrap();
-        fs::write(src.join("a/b/f"), "one\n").unwrap();
-        fs::write(src.join("c/d/g"), "two\n").unwrap();
-        // Distinct folder times keep equal-content subtrees from sharing one table.
-        for (path, ns) in
-            [("", 1_000_000_001), ("a", 2_000_000_002), ("a/b", 3_000_000_003), ("c", 4_000_000_004), ("c/d", 5_000_000_005)]
+        #[cfg(unix)]
         {
-            times::set(&src.join(path), ns).unwrap();
+            let git_oid = pool.put_git_object(GitObjKind::Blob, b"keep-me").unwrap();
+            let hex = git_oid.to_hex();
+            let real_bucket = dir.join("git").join(&hex[..2]);
+            let alias = if &hex[..2] == "00" { "01" } else { "00" };
+            std::os::unix::fs::symlink(&real_bucket, dir.join("git").join(alias)).unwrap();
+            let rep = pool.sweep_unreferenced(&live, &HashSet::from([git_oid]), Duration::ZERO).unwrap();
+            assert_eq!(rep.deleted_objects, 0, "symlinked bucket must abort sweep");
+            assert!(pool.has_git(&git_oid), "real live git object must not be deleted via symlinked bucket");
         }
-        let store = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        let opts = WriteOptions { temperature: Temperature::Cold, previous: None, exclude: vec![], similar: false };
-        let first = write_tree(&store, &src, &opts).unwrap();
-        let base = write::Base { tree: first.tree.unwrap(), times: first.times.unwrap() };
-        fs::write(src.join("a/b/f"), "changed\n").unwrap();
-        times::set(&src.join("a/b/f"), 5_000_000_000).unwrap();
-        let next = write::write_changed(&store, &src, &base, &[b"a/b/f".to_vec()], &opts).unwrap();
-        let before: std::collections::HashSet<Id> = store.times_ids(&base.times).unwrap().into_iter().collect();
-        let after = store.times_ids(&next.times.unwrap()).unwrap();
-        assert_eq!(after.len(), before.len(), "the same folders");
-        let new = after.iter().filter(|id| !before.contains(id)).count();
-        assert_eq!(new, 3, "the root, a and a/b are new; c and c/d are shared");
-        // The new state checks out with its times, the old one with its own.
-        let out = dir.join("out");
-        checkout_with(&store, &next.tree.unwrap(), Some(&next.times.unwrap()), &out).unwrap();
-        let cmp = compare_with(&src, &out, true).unwrap();
-        assert!(cmp.differences.is_empty(), "{:#?}", cmp.differences);
-        make_writable(&dir);
-    }
-
-    #[test]
-    fn every_checkout_write_goes_through_the_writer() {
-        let dir = scratch("writer");
-        let src = dir.join("src");
-        sample(&src);
-        let store = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        let opts = WriteOptions { temperature: Temperature::Cold, previous: None, exclude: vec![], similar: false };
-        let r = write_tree(&store, &src, &opts).unwrap();
-        let (tree, times) = (r.tree.unwrap(), r.times.unwrap());
-        let steps = std::sync::atomic::AtomicU64::new(0);
-        // The writer counts its steps: every entry, mode and time is one or more of them.
-        let counting = |f: &mut dyn FnMut() -> std::io::Result<()>| -> std::io::Result<()> {
-            steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            f()
-        };
-        let out = dir.join("out");
-        let co = checkout_as(&store, &tree, Some(&times), &out, &counting).unwrap();
-        let cmp = compare_with(&src, &out, true).unwrap();
-        assert!(cmp.differences.is_empty(), "{:#?}", cmp.differences);
-        let n = steps.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(n >= co.files + co.dirs + co.symlinks + co.times, "{n} steps for {co:?}");
-        // A writer that refuses (the caller may not write there) leaves nothing.
-        let refusing = |_: &mut dyn FnMut() -> std::io::Result<()>| -> std::io::Result<()> {
-            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-        };
-        assert!(checkout_as(&store, &tree, Some(&times), &dir.join("refused"), &refusing).is_err());
-        assert!(!dir.join("refused").exists());
-    }
-
-    #[test]
-    fn a_packed_store_round_trips() {
-        let dir = scratch("packed");
-        let src = dir.join("src");
-        sample(&src);
-        let store = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        let opts = WriteOptions { temperature: Temperature::Cold, previous: None, exclude: vec![], similar: false };
-        let tree = write_tree(&store, &src, &opts).unwrap().tree.unwrap();
-        let times = write_tree(&store, &src, &opts).unwrap().times.unwrap();
-        store.set_state("s1", &store::StateRef { tree, times }).unwrap();
-        let before = store.stat().unwrap();
-        assert!(before.loose_bytes() > 0 && before.packs == 0);
-        // A second store object (another process) reads the packs the first one writes. A third one opened then too
-        // finds them on `has` only after it lists the packs again.
-        let other = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        let listing = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        let report = store.pack().unwrap();
-        assert_eq!(report.packs, 1);
-        assert_eq!(
-            report.objects,
-            before.trees + before.whole_blobs + before.delta_blobs + before.chunked_blobs + before.chunks + before.times
-        );
-        assert!(!listing.has(&tree), "a store lists the packs at its open");
-        assert!(listing.refresh_packs().is_ok());
-        assert!(listing.has(&tree) && listing.has(&times));
-        let after = store.stat().unwrap();
-        assert_eq!(after.loose_bytes(), 0, "no loose object is left");
-        assert_eq!(after.packed_objects, report.objects);
-        let out = dir.join("out");
-        checkout(&other, &tree, &out).unwrap();
-        let cmp = compare(&src, &out).unwrap();
-        assert!(cmp.differences.is_empty(), "{:#?}", cmp.differences);
-        // Writing the same folder again adds nothing: packed objects count as present.
-        let added = store.added.objects.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(write_tree(&store, &src, &opts).unwrap().tree.unwrap(), tree);
-        assert_eq!(store.added.objects.load(std::sync::atomic::Ordering::Relaxed), added);
-        // A second pack run changes nothing.
-        let again = store.pack().unwrap();
-        assert_eq!((again.packs, again.objects, again.removed), (0, 0, 0));
-        // A loose copy of a packed object goes at the next run.
-        let (blob, _) = store.put_cold_bytes(b"fn main() {}\n", None).unwrap();
-        assert!(store.has(&blob));
-        let copy = Store::open(&dir.join("store2"), Keying::Plain).unwrap();
-        copy.put_cold_bytes(b"fn main() {}\n", None).unwrap();
-        let hex = blob.hex();
-        let loose = dir.join("store/objects").join(&hex[..2]).join(&hex[2..]);
-        fs::create_dir_all(loose.parent().unwrap()).unwrap();
-        fs::copy(dir.join("store2/objects").join(&hex[..2]).join(&hex[2..]), &loose).unwrap();
-        assert_eq!(store.pack().unwrap().removed, 1);
-        assert!(!loose.exists());
-        // A changed byte in a pack block is found on read.
-        let pack = fs::read_dir(dir.join("store/packs"))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|p| p.extension().is_some_and(|x| x == "pack"))
-            .unwrap();
-        let mut bytes = fs::read(&pack).unwrap();
-        let at = bytes.len() / 2;
-        bytes[at] ^= 0x55;
-        chmod(&pack, 0o644);
-        fs::write(&pack, bytes).unwrap();
-        let fresh = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        let broken = dir.join("broken");
-        let read = checkout(&fresh, &tree, &broken).map(|_| compare(&src, &broken).unwrap().differences);
-        assert!(!matches!(read, Ok(ref d) if d.is_empty()), "a corrupted pack must not check out cleanly");
-    }
-
-    #[test]
-    fn a_repack_trains_a_dictionary_for_small_loose_blobs() {
-        let dir = scratch("dict");
-        let store = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        let file = |i: usize| {
-            format!("// module {i}\nuse std::collections::HashMap;\n\npub fn handler_{i}(map: &HashMap<String, u64>) -> u64 {{\n    map.values().sum::<u64>() * {i}\n}}\n")
-        };
-        for i in 0..200 {
-            store.put_cold_bytes(file(i).as_bytes(), None).unwrap();
-        }
-        assert!(store.stat().unwrap().whole_blobs == 200);
-        store.pack().unwrap();
-        assert_eq!(fs::read_dir(dir.join("store/dicts")).unwrap().count(), 1, "the repack trained one dictionary");
-        let plain = layr_zstd_frame::compress(file(1000).as_bytes(), None).unwrap().len();
-        let (id, _) = store.put_cold_bytes(file(1000).as_bytes(), None).unwrap();
-        let hex = id.hex();
-        let loose = fs::read(dir.join("store/objects").join(&hex[..2]).join(&hex[2..])).unwrap();
-        assert_eq!(&loose[..6], b"LOB1by", "a small blob uses the dictionary");
-        assert!(loose.len() - 38 < plain, "and is smaller: {} against {plain}", loose.len() - 38);
-        // Another store object reads it (it loads the dictionary), and the next repack packs it raw.
-        let other = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        assert_eq!(other.read_blob(&id).unwrap(), file(1000).as_bytes());
-        store.pack().unwrap();
-        assert_eq!(Store::open(&dir.join("store"), Keying::Plain).unwrap().read_blob(&id).unwrap(), file(1000).as_bytes());
-        assert_eq!(fs::read_dir(dir.join("store/dicts")).unwrap().count(), 1, "the dictionary stays");
-    }
-
-    #[test]
-    fn hot_blobs_outside_the_kept_trees_turn_cold() {
-        let dir = scratch("evict");
-        let src = dir.join("src");
-        sample(&src);
-        let store = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        let opts = WriteOptions { temperature: Temperature::Hot, previous: None, exclude: vec![], similar: false };
-        let old = write_tree(&store, &src, &opts).unwrap().tree.unwrap();
-        fs::write(src.join("notes-new.txt"), "only in the new tree\n").unwrap();
-        fs::remove_file(src.join("big.bin")).unwrap();
-        let new = write_tree(&store, &src, &opts).unwrap().tree.unwrap();
-        let hot_before = store.stat().unwrap().hot_blobs;
-        // Keep the new tree hot: big.bin (only in the old tree) turns cold, as chunks.
-        let r = store.evict_hot(&[new]).unwrap();
-        assert_eq!(r.blobs, 1);
-        let s = store.stat().unwrap();
-        assert_eq!(s.hot_blobs, hot_before - 1);
-        assert!(s.chunked_blobs == 1 && s.chunks > 0);
-        // Both trees still check out; the old one decodes the evicted blob.
-        let out = dir.join("old");
-        let co = checkout(&store, &old, &out).unwrap();
-        assert_eq!(co.decoded, 1);
-        assert_eq!(fs::read(out.join("big.bin")).unwrap(), noise(3 << 20, 5));
-        // Nothing is kept: every hot blob turns cold, and the store still checks out after a pack.
-        store.evict_hot(&[]).unwrap();
-        assert_eq!(store.stat().unwrap().hot_blobs, 0);
-        store.pack().unwrap();
-        let again = dir.join("again");
-        checkout(&store, &new, &again).unwrap();
-        assert!(compare(&src, &again).unwrap().differences.is_empty());
-    }
-
-    /// The test vectors of docs/objects.md, section "Test vectors". A change here changes the format.
-    #[test]
-    fn format_test_vectors() {
-        let k = Keying::Plain;
-        let hello = k.id(Kind::Blob, b"hello\n");
-        let empty_tree = Tree::default();
-        let mut tree = Tree {
-            entries: vec![
-                Entry {
-                    name: b"a.txt".to_vec(),
-                    mode: 0o644,
-                    node: Node::File { size: 6, blob: hello },
-                    xattrs: vec![(b"user.k".to_vec(), b"v".to_vec())],
-                },
-                Entry {
-                    name: b"bin".to_vec(),
-                    mode: 0o755,
-                    node: Node::Dir { tree: k.id(Kind::Tree, &empty_tree.encode()) },
-                    xattrs: vec![],
-                },
-                Entry { name: b"link".to_vec(), mode: 0, node: Node::Symlink { target: b"a.txt".to_vec() }, xattrs: vec![] },
-            ],
-            links: vec![],
-        };
-        tree.normalize();
-        let t = 1_700_000_000_000_000_000i64;
-        let bin_times = times::Times { own: t + 1, records: vec![] };
-        let times = times::Times {
-            own: t,
-            records: vec![
-                times::Record::Time(t),
-                times::Record::Folder(k.id(Kind::Times, &bin_times.encode())),
-                times::Record::Time(t),
-            ],
-        };
-        let key = id::epoch_key("AGE-SECRET-KEY-1EXAMPLE", "epoch-1");
-        let lines = [
-            format!("blob \"\" {}", k.id(Kind::Blob, b"")),
-            format!("blob \"hello\\n\" {hello}"),
-            format!("chunk \"abc\" {}", k.id(Kind::Chunk, b"abc")),
-            format!("opaque \"\" {}", k.id(Kind::Opaque, b"")),
-            format!("empty tree {} {}", hex::encode(empty_tree.encode()), k.id(Kind::Tree, &empty_tree.encode())),
-            format!("tree {} {}", hex::encode(tree.encode()), k.id(Kind::Tree, &tree.encode())),
-            format!("times of bin {} {}", hex::encode(bin_times.encode()), k.id(Kind::Times, &bin_times.encode())),
-            format!("times {} {}", hex::encode(times.encode()), k.id(Kind::Times, &times.encode())),
-            format!("epoch key {}", hex::encode(key)),
-            format!("keyed blob \"hello\\n\" {}", Keying::Keyed(key).id(Kind::Blob, b"hello\n")),
-        ];
-        let got = lines.join("\n");
-        println!("{got}");
-        assert_eq!(got, VECTORS.trim());
-    }
-
-    const VECTORS: &str = "\
-blob \"\" 473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813
-blob \"hello\\n\" 2cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb4
-chunk \"abc\" ada203fc3bdbffd43c38aae4e8af47e642b35cf6d7985e81a29483c746db3309
-opaque \"\" 2b528cd00f2cb0427c1a0f8b5cc0c511032d28d1383fa0639ce3b13225c78132
-empty tree 010000 463e15cd99aa5c788c292f8d1c5e510ac9c2b9f79817c06c2457f0dcf3931242
-tree 010305612e74787401a403062cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb40106757365722e6b01760362696e02ed03463e15cd99aa5c788c292f8d1c5e510ac9c2b9f79817c06c2457f0dcf393124200046c696e6b030005612e7478740000 9e1e4e5228345fd99d1edcd9c3c6f946dcc323909dcdfbee7c6166869e1e41ae
-times of bin 028280d0e2c6bfce972f00 bd8e0715e895a66d44e355ee054bd1a6fdc7b0078bf13675bbba548ee832bb0a
-times 028080d0e2c6bfce972f03000001bd8e0715e895a66d44e355ee054bd1a6fdc7b0078bf13675bbba548ee832bb0a0000 659359727843b1f863d5e35780e7afb691ce30818fc86e68e7f561344d53b530
-epoch key 975c2d8e41c44ccf4aea50a2294bdd7b95ad5fab019182e8d24193e2951c398b
-keyed blob \"hello\\n\" ed428789bac0bafb394f8234a3fce8cc1069cf68a7dede6d0338ef3033971447";
-
-    #[test]
-    fn a_hard_link_group_cannot_leave_the_folder() {
-        let dir = scratch("hostile-links");
-        let outside = dir.join("outside");
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(outside.join("x"), "victim").unwrap();
-        let store = Store::open(&dir.join("store"), Keying::Plain).unwrap();
-        let (blob, size) = store.put_cold_bytes(b"x", None).unwrap();
-        let target = outside.as_os_str().as_encoded_bytes().to_vec();
-        let mut tree = Tree {
-            entries: vec![
-                Entry { name: b"a".to_vec(), mode: 0o644, node: Node::File { size, blob }, xattrs: vec![] },
-                Entry { name: b"l".to_vec(), mode: 0, node: Node::Symlink { target }, xattrs: vec![] },
-            ],
-            links: vec![vec![b"a".to_vec(), b"l/x".to_vec()]],
-        };
-        tree.normalize();
-        let id = store.put_tree(&tree).unwrap();
-        assert!(checkout(&store, &id, &dir.join("out")).is_err());
-        assert_eq!(fs::read_to_string(outside.join("x")).unwrap(), "victim", "nothing was written through the link");
-    }
-
-    #[test]
-    fn secret_ids_differ_from_plain_ids() {
-        let dir = scratch("secret");
-        let src = dir.join("src");
-        fs::create_dir_all(&src).unwrap();
-        fs::write(src.join("f"), "x").unwrap();
-        let opts = WriteOptions { temperature: Temperature::Hot, previous: None, exclude: vec![], similar: false };
-        let plain = Store::open(&dir.join("plain"), Keying::Plain).unwrap();
-        let secret = Store::open(&dir.join("secret"), Keying::Keyed(id::epoch_key("AGE-SECRET-KEY-1X", "p"))).unwrap();
-        let a = write_tree(&plain, &src, &opts).unwrap().tree.unwrap();
-        let b = write_tree(&secret, &src, &opts).unwrap().tree.unwrap();
-        assert_ne!(a, b);
-        assert!(!secret.has(&Keying::Plain.id(Kind::Blob, b"x")), "a keyed store names no plain blob");
-        checkout(&secret, &b, &dir.join("out")).unwrap();
-        assert_eq!(fs::read(dir.join("out/f")).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

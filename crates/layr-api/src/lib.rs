@@ -1,274 +1,392 @@
-//! Typed commands and JSON contracts shared by Layr and its consumers.
+//! Lightweight, dependency-minimal typed machine contract for Layr v2 CLI (`--json`) and MCP.
 //!
-//! Execute [`Command::args`] with the Layr binary, then deserialize its JSON
-//! stdout as `C::Output`. Keep that association in generic runners:
-//!
-//! ```
-//! use layr_api::{Command, StoreVersion};
-//! fn decode<C: Command>(_: &C, json: &str) -> C::Output {
-//!     serde_json::from_str(json).unwrap()
-//! }
-//! ```
+//! Only depends on `serde` and `serde_json` so external tools (Layr Studio, editors, agent
+//! orchestrators) can consume Layr's structured responses without pulling in core storage or VFS crates.
 
-#![forbid(unsafe_code)]
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::ffi::OsString;
-use std::num::NonZeroU32;
-
-/// The Layr release this contract ships with, maintained by release-please.
+/// Monotonic major schema version for `layr-api` DTOs.
+pub const API_MAJOR: u32 = 1;
+/// Layr release version compiled into this `layr-api` crate.
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
 
-/// Major version of the command/JSON contract. Bump for incompatible changes
-/// to command arguments or response types; additive response fields do not bump it.
-pub const API_MAJOR: u32 = 1;
+// =============================================================================
+// Status & working copy
+// =============================================================================
 
-mod sealed {
-    pub trait Sealed {}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum FileChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    Conflicted,
 }
 
-/// A command bound to its JSON response type.
-///
-/// Only this crate can implement commands, so consumers share the same contracts.
-///
-/// A runner cannot substitute one command's response for another command's
-/// associated output, even when both commands use JSON:
-///
-/// ```compile_fail,E0308
-/// use layr_api::{Command, StoreVersion};
-/// fn wrong_output<C: Command>(_: &C, report: <StoreVersion as Command>::Output) -> C::Output {
-///     report
-/// }
-/// ```
-pub trait Command: sealed::Sealed {
-    type Output: Serialize + DeserializeOwned;
-
-    /// Arguments after the executable, including JSON output selection.
-    fn args(&self) -> Vec<OsString>;
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileStatus {
+    pub path: String,
+    pub layer: String,
+    pub kind: FileChangeKind,
 }
 
-/// Inspect local store compatibility without opening or changing the store.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct StoreVersion;
-
-impl sealed::Sealed for StoreVersion {}
-
-impl Command for StoreVersion {
-    type Output = StoreVersionReport;
-
-    fn args(&self) -> Vec<OsString> {
-        vec!["store-version".into(), "--json".into()]
-    }
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
-/// Build identity and storage format of a binary or store marker.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct Version {
-    pub format: u32,
-    pub version: String,
-    pub build: String,
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompactCommit {
+    pub oid: String,
+    pub subject: String,
 }
 
-/// A positive database schema version, validated on construction and JSON decoding.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(transparent)]
-pub struct SchemaVersion(NonZeroU32);
-
-impl SchemaVersion {
-    pub const fn new(value: NonZeroU32) -> Self {
-        Self(value)
-    }
-
-    pub const fn get(self) -> u32 {
-        self.0.get()
-    }
-}
-
-/// CLI/daemon negotiation capabilities. Store markers continue to use [`Version`].
-///
-/// The flattened build fields preserve the existing hello reply; peers must also report
-/// a positive schema version before they can exchange commands.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct Peer {
-    /// Build identity and local store format supported by this peer.
-    #[serde(flatten)]
-    pub version: Version,
-    /// Database schema supported by this peer, independent of the local store format.
-    pub schema: SchemaVersion,
-}
-
-/// The closed set of store states emitted by `store-version`.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum StoreState {
-    Absent,
-    Empty,
-    Unmarked,
-    /// The marker has an older format whose data the binary reads; the next open writes the new
-    /// format (metadata only), and from then on binaries of the older format refuse the store.
-    Upgradable,
-    Compatible,
-    Incompatible,
-}
-
-impl StoreState {
-    /// Whether a command can safely open this store with the current binary.
-    pub const fn compatible(self) -> bool {
-        match self {
-            Self::Absent | Self::Empty | Self::Unmarked | Self::Upgradable | Self::Compatible => true,
-            Self::Incompatible => false,
-        }
-    }
-}
-
-/// The daemon of the caller in a store-version report: its binary, busy, or too old to name its version.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(untagged)]
-pub enum Daemon {
-    Running(Version),
-    Busy { busy: bool },
-    Old { version: Option<String> },
-}
-
-/// A metadata upgrade available on the next writable open.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct Upgrade {
-    pub metadata_only: bool,
-    pub from_format: u32,
-    pub to_format: u32,
-}
-
-/// The JSON response to [`StoreVersion`], validated on construction and decoding.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(try_from = "WireReport", into = "WireReport")]
-pub struct StoreVersionReport {
-    binary: Version,
-    store: Option<Version>,
-    state: StoreState,
-    upgrade: Option<Upgrade>,
-    api: u32,
-    daemon: Option<Daemon>,
-}
-
-/// A report whose state, stored format, or upgrade contradicts its other fields.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvalidReport;
-
-impl std::fmt::Display for InvalidReport {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("contradictory store-version report")
-    }
-}
-
-impl std::error::Error for InvalidReport {}
-
-impl StoreVersionReport {
-    /// Construct a report with consistent store identity and upgrade metadata.
-    pub fn new(
-        binary: Version,
-        store: Option<Version>,
-        state: StoreState,
-        upgrade: Option<Upgrade>,
-        api: u32,
-    ) -> Result<Self, InvalidReport> {
-        let valid_store = match state {
-            StoreState::Absent | StoreState::Empty | StoreState::Unmarked => store.is_none(),
-            StoreState::Upgradable => store.as_ref().is_some_and(|stored| stored.format < binary.format),
-            StoreState::Compatible => store.as_ref().is_some_and(|stored| stored.format == binary.format),
-            StoreState::Incompatible => store.as_ref().is_none_or(|stored| stored.format != binary.format),
-        };
-        let valid_upgrade = match (state, &upgrade) {
-            (StoreState::Unmarked, Some(upgrade)) => {
-                upgrade.metadata_only && upgrade.from_format == 0 && upgrade.to_format == binary.format
-            }
-            (StoreState::Upgradable, Some(upgrade)) => {
-                upgrade.metadata_only
-                    && store.as_ref().is_some_and(|stored| stored.format == upgrade.from_format)
-                    && upgrade.to_format == binary.format
-            }
-            (StoreState::Unmarked | StoreState::Upgradable, None) | (_, Some(_)) => false,
-            (_, None) => true,
-        };
-        if !valid_store || !valid_upgrade {
-            return Err(InvalidReport);
-        }
-        Ok(Self { binary, store, state, upgrade, api, daemon: None })
-    }
-
-    /// The report with the daemon of the caller: its version (`format`, `version`, `build`), `{"busy": true}`, or
-    /// `{"version": null}` for a daemon too old to name it. None: no daemon answers.
-    pub fn with_daemon(mut self, daemon: Option<Daemon>) -> Self {
-        self.daemon = daemon;
-        self
-    }
-
-    pub fn daemon(&self) -> Option<&Daemon> {
-        self.daemon.as_ref()
-    }
-
-    pub fn binary(&self) -> &Version {
-        &self.binary
-    }
-
-    pub fn store(&self) -> Option<&Version> {
-        self.store.as_ref()
-    }
-
-    pub const fn state(&self) -> StoreState {
-        self.state
-    }
-
-    pub const fn compatible(&self) -> bool {
-        self.state.compatible()
-    }
-
-    pub fn upgrade(&self) -> Option<&Upgrade> {
-        self.upgrade.as_ref()
-    }
-
-    pub const fn api(&self) -> u32 {
-        self.api
-    }
-}
-
-// The wire alone carries the redundant compatibility flag; the public model
-// derives it from the state and exposes no mutable invariant fields.
-#[derive(Deserialize, Serialize)]
-struct WireReport {
-    binary: Version,
-    store: Option<Version>,
-    compatible: bool,
-    state: StoreState,
-    upgrade: Option<Upgrade>,
-    api: u32,
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckpointBrief {
+    pub epoch: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    daemon: Option<Daemon>,
+    pub label: Option<String>,
 }
 
-impl TryFrom<WireReport> for StoreVersionReport {
-    type Error = InvalidReport;
-
-    fn try_from(wire: WireReport) -> Result<Self, Self::Error> {
-        if wire.compatible != wire.state.compatible() {
-            return Err(InvalidReport);
-        }
-        Ok(Self::new(wire.binary, wire.store, wire.state, wire.upgrade, wire.api)?.with_daemon(wire.daemon))
-    }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckBrief {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
 }
 
-impl From<StoreVersionReport> for WireReport {
-    fn from(report: StoreVersionReport) -> Self {
-        Self {
-            compatible: report.compatible(),
-            binary: report.binary,
-            store: report.store,
-            state: report.state,
-            upgrade: report.upgrade,
-            api: report.api,
-            daemon: report.daemon,
-        }
-    }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConflictHunk {
+    pub path: String,
+    /// 1-based start line of the conflict marker block in the merged file.
+    pub line: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
+    pub ours: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base: Vec<String>,
+    pub theirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StatusReport {
+    pub line: String,
+    pub layer_heads: BTreeMap<String, String>,
+    pub changes_by_layer: BTreeMap<String, Vec<FileStatus>>,
+    /// Local lines touching each dirty path. Includes work committed ahead of main.
+    pub overlaps: BTreeMap<String, Vec<String>>,
+    /// Subset of overlaps with only committed changes, without confirmed working edits.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unlanded_overlaps: BTreeMap<String, Vec<String>>,
+    /// Sibling lines inactive >7d that also touch dirty paths (folded unless `--all-overlaps`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_overlap_lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncovered_lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub head_has_conflicts: bool,
+    /// Public paths committed on this line ahead of `main` (not yet landed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlanded_paths: Vec<String>,
+    /// Number of commits on this line ahead of `merge_base(main, @)`.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub base_ahead: usize,
+    /// Up to 3 newest commits on this line ahead of `merge_base(main, @)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ahead_commits: Vec<CompactCommit>,
+    /// Number of commits `main` has advanced since this line's merge base.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub base_behind: usize,
+    /// Most recent 1ms working-copy checkpoint saved on this line, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_checkpoint: Option<CheckpointBrief>,
+    /// Latest check results recorded directly on this line's HEAD commit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks_at_head: Vec<CheckBrief>,
+    /// Computed 0-2 suggested next actions based on exact line state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next: Vec<String>,
+    /// Warning when native Git `HEAD` in this line drifted from Layr's recorded `main` head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_head_warning: Option<String>,
+}
+
+// =============================================================================
+// Exact-state reads (`layr show <rev>:<path>`, `layr blame --rev`)
+// =============================================================================
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileEncoding {
+    Utf8,
+    Base64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileAtRev {
+    pub oid: String,
+    pub layer: String,
+    pub path: String,
+    pub encoding: FileEncoding,
+    pub content: String,
+    pub byte_len: usize,
+    #[serde(default)]
+    pub is_symlink: bool,
+    /// True when content was capped by `max_bytes` / range limits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlameRow {
+    /// Full origin commit OID (40-char Git SHA-1 or 64-char private ObjectId), or `"unknown"` when unresolved.
+    pub oid: String,
+    pub author: String,
+    /// 1-based line number in the target file.
+    pub line: usize,
+    pub text: String,
+    /// True if history stopped before this line's origin could be established.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unresolved: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlameAtRev {
+    pub oid: String,
+    pub layer: String,
+    pub path: String,
+    pub rows: Vec<BlameRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_reason: Option<String>,
+}
+
+// =============================================================================
+// Pre-edit live overlap radar (`layr status <path>`)
+// =============================================================================
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WhoElseSource {
+    /// Confirmed via live LayrFS `OverlapRegistry`.
+    Live,
+    /// Confirmed by inspecting the single target path in the sibling line's working directory.
+    WorkingTree,
+    /// Committed on a sibling line, ahead of `merge_base(main, line)` and not yet landed.
+    Unlanded,
+    /// Path belongs to an open or queued change targeting `main`.
+    Queued,
+    /// From the sibling line's last persisted `status` snapshot (`dirty_paths_json`).
+    LastStatus,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WhoElseEntry {
+    pub line: String,
+    pub source: WhoElseSource,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WhoElseReport {
+    pub path: String,
+    pub active_line: String,
+    pub matches: Vec<WhoElseEntry>,
+    /// Sibling lines that were neither live-mounted nor directly readable on disk (offline/unmounted),
+    /// so callers can distinguish "confirmed clean" from "incomplete coverage".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncovered_lines: Vec<String>,
+    /// Recorded path-scoped notes (e.g. `rejected` / `decision`) attached to this path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<WhyNoteEvidence>,
+}
+
+// =============================================================================
+// Provenance & evidence (`layr why <rev> [-L A,B] -- <path>`)
+// =============================================================================
+
+/// Explicit evidentiary basis for a provenance relation in `layr why`.
+/// Coding models should treat `unrecorded` as genuinely absent rather than guessing.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WhyBasis {
+    /// Target OID matches the exact commit OID recorded on a change or attachment.
+    ExactCommit,
+    /// A merged `changes` row identifies its landed `head_oid` as the target commit.
+    QueueLanding,
+    /// Linked via shared stable `change_id` (e.g. sibling/rewritten revision of the same logical change).
+    ChangeIdLink,
+    /// Matched via explicit repo-relative path metadata (e.g. `layr close --reason` on an abandoned line).
+    PathMatch,
+    /// Requested provenance link is not recorded in Layr metadata (e.g. original pre-rebase head).
+    Unrecorded,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WhySpan {
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WhyChangeLink {
+    pub id: String,
+    pub change_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub status: String,
+    pub target_ref: String,
+    pub head_oid: String,
+    /// Original pre-landing commit OID preserved when a change is merged via queue landing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_head_oid: Option<String>,
+    pub author_peer: String,
+    pub basis: WhyBasis,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WhyNoteEvidence {
+    pub attachment_id: String,
+    /// Note category: `"decision"`, `"rejected"`, or `"note"`.
+    pub tag: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    pub author_peer: String,
+    pub created_at: i64,
+    pub basis: WhyBasis,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WhyReviewEvidence {
+    pub attachment_id: String,
+    pub target_kind: String,
+    pub target_id: String,
+    pub author_peer: String,
+    pub verdict: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    pub created_at: i64,
+    pub basis: WhyBasis,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WhyCheckEvidence {
+    pub attachment_id: String,
+    pub tested_oid: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_peer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_from_commit: Option<String>,
+    pub created_at: i64,
+    pub basis: WhyBasis,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WhyOrigin {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge: bool,
+    pub oid: String,
+    pub change_id: String,
+    pub author: String,
+    pub subject: String,
+    pub timestamp: i64,
+    pub spans: Vec<WhySpan>,
+    /// True if blame history stopped early and these spans could not be attributed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unresolved: bool,
+    /// True if a merged change landed on this commit and its original pre-landing source head
+    /// is not separately recorded (`basis: unrecorded`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_head_unrecorded: bool,
+    pub changes: Vec<WhyChangeLink>,
+    /// Sibling commits sharing the same `change_id` (e.g. earlier pre-rebase revisions).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_commits: Vec<String>,
+    pub reviews: Vec<WhyReviewEvidence>,
+    pub checks: Vec<WhyCheckEvidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<WhyNoteEvidence>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WhyReport {
+    #[serde(default)]
+    pub attribution_mode: String,
+    pub api_major: u32,
+    pub oid: String,
+    pub layer: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<WhySpan>,
+    pub origins: Vec<WhyOrigin>,
+    /// Decision / rejected-attempt notes recorded against this path (e.g. from `layr close --reason`
+    /// or `layr undo --reason`), surfaced automatically so agents avoid repeating failed approaches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_notes: Vec<WhyNoteEvidence>,
+    /// Other active lines or queued changes touching this path right now (live + unlanded + queued).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub siblings: Vec<WhoElseEntry>,
+    /// Offline/unmounted sibling lines whose working trees could not be inspected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncovered_siblings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_reason: Option<String>,
+}
+
+// =============================================================================
+// Compact run output digest (`layr run --json` & MCP `layr_run`)
+// =============================================================================
+
+/// Identity of one local attempt. Private layer names and lease tokens stay local.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunInfo {
+    pub id: String,
+    pub kind: String,
+    pub tree: String,
+    pub snapshot: String,
+    pub freshness: String,
+    pub lease: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_save_skipped: bool,
+}
+
+/// Token-compact execution summary. Full combined output is stored in the local
+/// content-addressed object pool under `log_ref` and can be read on demand.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunDigest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunInfo>,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_from_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub work_slots_saved: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_id: Option<String>,
+    pub total_lines: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signal_lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tail: Vec<String>,
 }
 
 #[cfg(test)]
@@ -276,96 +394,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn peer_hello_preserves_version_fields_and_requires_a_positive_schema() {
-        let version = Version { format: 1, version: RELEASE.into(), build: "test".into() };
-        let peer = Peer { version: version.clone(), schema: SchemaVersion::new(NonZeroU32::new(10).unwrap()) };
-        let mut json = serde_json::to_value(&version).unwrap();
-        assert!(serde_json::from_value::<Peer>(json.clone()).is_err(), "old hello lacks schema");
-        json["schema"] = 10.into();
-        assert_eq!(serde_json::to_value(&peer).unwrap(), json);
-        assert_eq!(serde_json::from_value::<Peer>(json.clone()).unwrap(), peer);
-        assert_eq!(peer.schema.get(), 10);
-        // Existing Studio probes can continue decoding the unchanged build fields.
-        assert_eq!(serde_json::from_value::<Version>(json.clone()).unwrap(), version);
-        for invalid in [
-            serde_json::json!(0),
-            serde_json::json!(-1),
-            serde_json::json!(1.5),
-            serde_json::json!(4294967296_u64),
-            serde_json::json!("10"),
-            serde_json::Value::Null,
-        ] {
-            json["schema"] = invalid;
-            assert!(serde_json::from_value::<Peer>(json.clone()).is_err(), "accepted {json}");
-        }
+    fn status_report_json_shape_is_stable() {
+        let mut heads = BTreeMap::new();
+        heads.insert("main".to_string(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string());
+        let rep = StatusReport {
+            line: "main".to_string(),
+            layer_heads: heads,
+            changes_by_layer: BTreeMap::new(),
+            overlaps: BTreeMap::new(),
+            unlanded_overlaps: BTreeMap::new(),
+            stale_overlap_lines: Vec::new(),
+            uncovered_lines: Vec::new(),
+            head_has_conflicts: false,
+            unlanded_paths: Vec::new(),
+            base_ahead: 0,
+            ahead_commits: Vec::new(),
+            base_behind: 0,
+            latest_checkpoint: None,
+            checks_at_head: Vec::new(),
+            next: Vec::new(),
+            git_head_warning: None,
+        };
+        let v = serde_json::to_value(&rep).unwrap();
+        assert_eq!(v["line"], "main");
+        assert_eq!(v["layer_heads"]["main"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert!(v["changes_by_layer"].is_object());
+        assert!(v["overlaps"].is_object());
+        let back: StatusReport = serde_json::from_value(v).unwrap();
+        assert_eq!(back, rep);
     }
 
     #[test]
-    fn contradictory_reports_are_rejected() {
-        let valid = serde_json::json!({
-            "binary": {"format": 1, "version": RELEASE, "build": "test"},
-            "store": null,
-            "compatible": true,
-            "state": "absent",
-            "upgrade": null,
-            "api": API_MAJOR
-        });
-        let mut cases = Vec::new();
-        let mut contradictory = valid.clone();
-        contradictory["state"] = "incompatible".into();
-        cases.push(contradictory);
-        let mut contradictory = valid.clone();
-        contradictory["upgrade"] = serde_json::json!({"metadataOnly": true, "fromFormat": 0, "toFormat": 1});
-        cases.push(contradictory);
-        let mut contradictory = valid.clone();
-        contradictory["state"] = "compatible".into();
-        cases.push(contradictory);
-        let mut contradictory = valid.clone();
-        contradictory["state"] = "unmarked".into();
-        cases.push(contradictory);
-        let mut contradictory = valid.clone();
-        contradictory["store"] = valid["binary"].clone();
-        cases.push(contradictory);
-        let upgrade = serde_json::json!({"metadataOnly": true, "fromFormat": 0, "toFormat": 1});
-        for (field, value) in [("metadataOnly", false.into()), ("fromFormat", 1.into()), ("toFormat", 2.into())] {
-            let mut contradictory = valid.clone();
-            contradictory["state"] = "unmarked".into();
-            contradictory["upgrade"] = upgrade.clone();
-            contradictory["upgrade"][field] = value;
-            cases.push(contradictory);
-        }
-        let mut contradictory = valid.clone();
-        contradictory["state"] = "incompatible".into();
-        contradictory["compatible"] = false.into();
-        contradictory["upgrade"] = upgrade;
-        cases.push(contradictory);
-        let mut contradictory = valid.clone();
-        contradictory["state"] = "incompatible".into();
-        contradictory["compatible"] = false.into();
-        contradictory["store"] = valid["binary"].clone();
-        cases.push(contradictory);
-        let mut contradictory = valid.clone();
-        contradictory["compatible"] = false.into();
-        cases.push(contradictory);
-        for json in cases {
-            assert!(serde_json::from_value::<StoreVersionReport>(json.clone()).is_err(), "accepted {json}");
-        }
-    }
-
-    #[test]
-    fn store_states_are_closed_and_keep_their_wire_names() {
-        for (state, name) in [
-            (StoreState::Absent, "absent"),
-            (StoreState::Empty, "empty"),
-            (StoreState::Unmarked, "unmarked"),
-            (StoreState::Upgradable, "upgradable"),
-            (StoreState::Compatible, "compatible"),
-            (StoreState::Incompatible, "incompatible"),
-        ] {
-            let json = serde_json::to_string(&state).unwrap();
-            assert_eq!(json, format!("\"{name}\""));
-            assert_eq!(serde_json::from_str::<StoreState>(&json).unwrap(), state);
-        }
-        assert!(serde_json::from_str::<StoreState>("\"future-state\"").is_err());
+    fn why_basis_serializes_as_snake_case() {
+        assert_eq!(serde_json::to_string(&WhyBasis::ExactCommit).unwrap(), "\"exact_commit\"");
+        assert_eq!(serde_json::to_string(&WhyBasis::QueueLanding).unwrap(), "\"queue_landing\"");
+        assert_eq!(serde_json::to_string(&WhyBasis::ChangeIdLink).unwrap(), "\"change_id_link\"");
+        assert_eq!(serde_json::to_string(&WhyBasis::Unrecorded).unwrap(), "\"unrecorded\"");
     }
 }

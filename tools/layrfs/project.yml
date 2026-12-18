@@ -20,7 +20,7 @@ settings:
     MACOSX_DEPLOYMENT_TARGET: "27.0"
     MARKETING_VERSION: "2.6.0"
     CURRENT_PROJECT_VERSION: "260"
-    LAYR_VFS2_LIB_DIR: "$(PROJECT_DIR)/../../v2/target/release"
+    LAYR_VFS2_LIB_DIR: "$(PROJECT_DIR)/../../target/release"
 
 targets:
   LayrFSHost:
@@ -45,7 +45,7 @@ targets:
     sources:
       - path: LayrFS
         excludes: ["Info.plist", "LayrFS.entitlements"]
-      - path: ../../v2/crates/layr-vfs-fskit/swift/LayrFS2Shim.swift
+      - path: ../../crates/layr-vfs-fskit/swift/LayrFS2Shim.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.layr.fshost.fs
@@ -54,8 +54,8 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         CODE_SIGN_ENTITLEMENTS: LayrFS/LayrFS.entitlements
         ENABLE_APP_SANDBOX: YES
-        SWIFT_OBJC_BRIDGING_HEADER: ../../v2/crates/layr-vfs-fskit/include/layr_vfs_fskit.h
-        HEADER_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/../../v2/crates/layr-vfs-fskit/include"
+        SWIFT_OBJC_BRIDGING_HEADER: ../../crates/layr-vfs-fskit/include/layr_vfs_fskit.h
+        HEADER_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/../../crates/layr-vfs-fskit/include"
         LIBRARY_SEARCH_PATHS: "$(inherited) $(LAYR_VFS2_LIB_DIR)"
         OTHER_LDFLAGS: "$(inherited) -llayr_vfs_fskit -lz -lc++ -liconv"
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks"

@@ -1,1 +1,0 @@
-disallowed-methods = ["std::process::Command::new"]

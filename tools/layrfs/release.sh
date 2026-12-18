@@ -42,20 +42,20 @@ if [ -z "$SKIP_APP_NOTARIZE" ] && [ -z "$NOTARY_PROFILE" ]; then
     DESTINATION=upload
 fi
 
-V2_DIR="$D/../../v2"
-V2_TARGET_DIR="${CARGO_TARGET_DIR:-$V2_DIR/target}"
-LAYR_VFS2_LIB_DIR="${LAYR_VFS2_LIB_DIR:-$V2_TARGET_DIR/release}"
+REPO_DIR="$D/../.."
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_DIR/target}"
+LAYR_VFS2_LIB_DIR="${LAYR_VFS2_LIB_DIR:-$TARGET_DIR/release}"
 if [ ! -f "$LAYR_VFS2_LIB_DIR/liblayr_vfs_fskit.a" ]; then
-    (cd "$V2_DIR" && CARGO_TARGET_DIR="$V2_TARGET_DIR" cargo build --release --locked -p layr-vfs-fskit)
+    (cd "$REPO_DIR" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release --locked -p layr-vfs-fskit)
 fi
 
 # Content-addressed cache of signed Layr.app: keyed by TEAM_ID, rust-toolchain.toml, and all
 # LayrFS / FSKit / VFS source trees (excluding release.sh & build artifacts). Reusing the
 # verified Developer-ID-signed Layr.app when FSKit sources are unchanged cuts ~25 s to < 0.5 s.
 APP_CACHE_ROOT="${LAYR_APP_CACHE_DIR:-$HOME/Library/Caches/layr-release/layr-app-cache}"
-APP_CACHE_KEY=$(python3 - "$D" "$V2_DIR" "$TEAM_ID" <<'PY'
+APP_CACHE_KEY=$(python3 - "$D" "$REPO_DIR" "$TEAM_ID" <<'PY'
 import hashlib, os, re, sys
-layrfs_dir, v2_dir, team = sys.argv[1:4]
+layrfs_dir, repo_dir, team = sys.argv[1:4]
 h = hashlib.sha256()
 h.update(f"team:{team}\n".encode())
 
@@ -74,16 +74,16 @@ def hash_tree(root, label, skip_files=()):
 
 hash_tree(layrfs_dir, "layrfs", skip_files=("release.sh",))
 for crate in ("layr-vfs-fskit", "layr-vfs-core", "layr-objects"):
-    hash_tree(os.path.join(v2_dir, "crates", crate), crate)
-toolchain = os.path.join(v2_dir, "..", "rust-toolchain.toml")
+    hash_tree(os.path.join(repo_dir, "crates", crate), crate)
+toolchain = os.path.join(repo_dir, "rust-toolchain.toml")
 if os.path.isfile(toolchain):
     h.update(b"rust-toolchain.toml\n")
     h.update(open(toolchain, "rb").read())
-v2_toml = os.path.join(v2_dir, "Cargo.toml")
-if os.path.isfile(v2_toml):
+cargo_toml = os.path.join(repo_dir, "Cargo.toml")
+if os.path.isfile(cargo_toml):
     # Ignore workspace patch version bumps so CLI-only releases hit the signed Layr.app cache.
-    txt = re.sub(r'^version = "[^"]+"$', 'version = "<masked>"', open(v2_toml).read(), flags=re.M)
-    h.update(b"v2/Cargo.toml\n")
+    txt = re.sub(r'^version = "[^"]+"$', 'version = "<masked>"', open(cargo_toml).read(), flags=re.M)
+    h.update(b"Cargo.toml\n")
     h.update(txt.encode())
 print(h.hexdigest()[:32])
 PY

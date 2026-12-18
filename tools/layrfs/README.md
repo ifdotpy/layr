@@ -4,9 +4,8 @@ LayrFS mounts a directory at a mount point. It has three modes:
 
 - Passthrough: it forwards every operation to the directory with POSIX calls (the first prototype, for FSKit cost).
 - Overlay: a directory with a `layrfs-view.conf` file mounts an upper folder over a read-only lower tree.
-  Layr uses this mode for virtual lines (`layr line new <name> --view virtual`, see [docs/views.md](../../docs/views.md)).
 - Git pack: a directory with a `layrfs-gitpack.conf` file shows the git blobs of a project's object store as
-  read-only git packs, read from `layr fs gitpack serve` through named pipes (see [docs/git-on-objects.md](../../docs/git-on-objects.md)).
+  read-only git packs, read from `layr fs gitpack serve` through named pipes.
 
 It uses the macOS 27 (FSKit V3) handler protocols and records every operation.
 

@@ -3,7 +3,7 @@ language: Rust
 severity: error
 message: Unpack warm caches through `layr_cache::ensure_unpacked_tree` or `layr_cache::prepare_fuse_caches` instead of calling `checkout_cache_tree` directly in `layr-cli` or `layr-run`.
 files:
-  - v2/crates/layr-cli/src/**/*.rs
-  - v2/crates/layr-run/src/**/*.rs
+  - crates/layr-cli/src/**/*.rs
+  - crates/layr-run/src/**/*.rs
 rule:
   pattern: $P.checkout_cache_tree($$$)
