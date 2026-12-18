@@ -2719,6 +2719,134 @@ mod tests {
         parent_reopened.unmount();
     }
 
+    #[test]
+    fn rollback_after_moved_managed_links_preserves_checkpoint_files_live_and_reopened() {
+        let dir = tmp_dir("rollback-moved-managed");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let open = |name: &str, state: PathBuf| {
+            open_vfs(name, state, pool.clone(), tc.clone(), vec![], 1_700_000_000)
+        };
+
+        // 1. Ancestor collision: nested managed link dir renamed onto vacated regular file name.
+        let s1 = dir.join("ancestor");
+        let v1 = open("anc", s1.clone());
+        v1.set_managed_link("pkg/out", "cache-anc").unwrap();
+        let src = v1.create(ROOT_INO, "source", 0o644).unwrap().ino;
+        v1.write(src, 0, b"app").unwrap();
+        let ep1 = v1.checkpoint("cp").unwrap();
+        v1.rename(ROOT_INO, "source", ROOT_INO, "backup").unwrap();
+        v1.rename(ROOT_INO, "pkg", ROOT_INO, "source").unwrap();
+        let rec = v1.create(ROOT_INO, "recent", 0o644).unwrap().ino;
+        v1.write(rec, 0, b"later").unwrap();
+        v1.rollback(ep1).unwrap();
+        let check_anc = |v: &LineVfs| {
+            let s = v.lookup(ROOT_INO, "source").unwrap();
+            assert_eq!((s.kind, v.read(s.ino, 0, 8).unwrap()), (FileType::Regular, b"app".to_vec()));
+            assert!(matches!(v.lookup(ROOT_INO, "backup"), Err(VfsError::NotFound)));
+            assert!(matches!(v.lookup(ROOT_INO, "recent"), Err(VfsError::NotFound)));
+            let pkg = v.lookup(ROOT_INO, "pkg").unwrap();
+            let out = v.lookup(pkg.ino, "out").unwrap();
+            assert_eq!(out.kind, FileType::Symlink);
+            assert_eq!(v.managed_links().get("pkg/out").map(String::as_str), Some("cache-anc"));
+        };
+        check_anc(&v1);
+        v1.unmount();
+        drop(v1);
+        let v1r = open("anc", s1);
+        check_anc(&v1r);
+        v1r.unmount();
+
+        // 2. Direct leaf collision: direct managed link moved onto vacated regular file name, plus fork.
+        let s2 = dir.join("direct");
+        let v2 = open("dir", s2.clone());
+        v2.set_managed_link("out", "cache-dir").unwrap();
+        let src = v2.create(ROOT_INO, "source", 0o644).unwrap().ino;
+        v2.write(src, 0, b"app").unwrap();
+        let ep2 = v2.checkpoint("cp").unwrap();
+        v2.rename(ROOT_INO, "source", ROOT_INO, "backup").unwrap();
+        v2.rename(ROOT_INO, "out", ROOT_INO, "source").unwrap();
+        v2.rollback(ep2).unwrap();
+        let check_dir = |v: &LineVfs| {
+            let s = v.lookup(ROOT_INO, "source").unwrap();
+            assert_eq!((s.kind, v.read(s.ino, 0, 8).unwrap()), (FileType::Regular, b"app".to_vec()));
+            assert!(matches!(v.lookup(ROOT_INO, "backup"), Err(VfsError::NotFound)));
+            assert_eq!(v.lookup(ROOT_INO, "out").unwrap().kind, FileType::Symlink);
+            assert_eq!(v.managed_links().get("out").map(String::as_str), Some("cache-dir"));
+        };
+        check_dir(&v2);
+        let c2_state = dir.join("direct-child");
+        let c2 = v2.fork_state(c2_state.clone(), "child").unwrap();
+        let check_c2 = |v: &LineVfs| {
+            let s = v.lookup(ROOT_INO, "source").unwrap();
+            assert_eq!((s.kind, v.read(s.ino, 0, 8).unwrap()), (FileType::Regular, b"app".to_vec()));
+            assert!(matches!(v.lookup(ROOT_INO, "out"), Err(VfsError::NotFound)));
+            assert!(v.managed_links().is_empty());
+        };
+        check_c2(&c2);
+        c2.unmount();
+        drop(c2);
+        let c2r = open("child", c2_state);
+        check_c2(&c2r);
+        c2r.unmount();
+        v2.unmount();
+        drop(v2);
+        let v2r = open("dir", s2);
+        check_dir(&v2r);
+        v2r.unmount();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_rename_journal_append_keeps_namespace_and_fork_isolation_intact() {
+        let dir = tmp_dir("failed-rename-fork");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let open = |name: &str, state: PathBuf| {
+            open_vfs(name, state, pool.clone(), tc.clone(), vec![], 1_700_000_000)
+        };
+        let p_state = dir.join("parent");
+        let p = open("parent", p_state.clone());
+        let journal = p_state.join("journal.bin");
+        p.set_managed_link("out", "parent-cache").unwrap();
+        p.set_managed_link("pkg/out", "parent-pkg-cache").unwrap();
+        let h = p.create(ROOT_INO, "h", 0o644).unwrap().ino;
+        p.write(h, 0, b"app").unwrap();
+
+        // Fail direct link move, directory-containing-link move, and rename-over link.
+        assert!(journal_limited(&journal, 3, || p.rename(ROOT_INO, "out", ROOT_INO, "source")).is_err());
+        assert!(journal_limited(&journal, 3, || p.rename(ROOT_INO, "pkg", ROOT_INO, "other")).is_err());
+        assert!(journal_limited(&journal, 3, || p.rename(ROOT_INO, "h", ROOT_INO, "out")).is_err());
+
+        assert_eq!(p.managed_links().get("out").map(String::as_str), Some("parent-cache"));
+        assert_eq!(p.managed_links().get("pkg/out").map(String::as_str), Some("parent-pkg-cache"));
+        assert_eq!(p.lookup(ROOT_INO, "out").unwrap().kind, FileType::Symlink);
+        assert!(matches!(p.lookup(ROOT_INO, "source"), Err(VfsError::NotFound)));
+        assert!(matches!(p.lookup(ROOT_INO, "other"), Err(VfsError::NotFound)));
+        let h_a = p.lookup(ROOT_INO, "h").unwrap();
+        assert_eq!(p.read(h_a.ino, 0, 8).unwrap(), b"app");
+
+        // Fork and reopen child: zero inherited parent links live or after reopen!
+        let c_state = dir.join("child");
+        let c = p.fork_state(c_state.clone(), "child").unwrap();
+        let check_c = |v: &LineVfs| {
+            assert!(v.managed_links().is_empty());
+            assert!(matches!(v.lookup(ROOT_INO, "out"), Err(VfsError::NotFound)));
+            assert!(matches!(v.lookup(ROOT_INO, "source"), Err(VfsError::NotFound)));
+            let pkg = v.lookup(ROOT_INO, "pkg").unwrap();
+            assert!(matches!(v.lookup(pkg.ino, "out"), Err(VfsError::NotFound)));
+            let h = v.lookup(ROOT_INO, "h").unwrap();
+            assert_eq!(v.read(h.ino, 0, 8).unwrap(), b"app");
+        };
+        check_c(&c);
+        c.unmount();
+        drop(c);
+        let cr = open("child", c_state);
+        check_c(&cr);
+        cr.unmount();
+        p.unmount();
+    }
+
     /// Only `(0, 0)` is a missing time: a lower file and directory at 1970 + 5 ns keep it, as pool
     /// checkout does (`rev5af1/lower.rs`), instead of taking the layer default.
     #[test]

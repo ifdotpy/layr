@@ -715,16 +715,31 @@ impl LineVfs {
 
         let src_shadows_lower = self.has_lower_entry(&old_pnode, old_name)?;
         let dst_had_lower = self.has_lower_entry(&new_pnode, new_name)?;
+        let src_is_managed = src.state.lock().unwrap().is_managed_link;
+        let dst_is_managed = dst_opt.as_ref().is_some_and(|d| d.state.lock().unwrap().is_managed_link);
         let promoted_link = if src.kind == FileType::Symlink && !src.in_upper.load(Ordering::Acquire) {
             Some(self.readlink_node(&src)?)
         } else {
             None
         };
 
-        // Lock parents in canonical inode order to prevent deadlocks.
-        let move_in_dirs = |old_dir: &mut DirState, new_dir: Option<&mut DirState>| -> VfsResult<()> {
+        // Lock parents in canonical inode order; revalidate and journal BEFORE mutating live state.
+        let want_dst = dst_opt.as_ref().map(|d| d.ino);
+        let mut changed = (0, 0);
+        let mut commit_in_dirs = |old_dir: &mut DirState, new_dir: Option<&mut DirState>| -> VfsResult<()> {
             if old_dir.children.get(old_name).copied() != Some(src.ino) {
                 return Err(VfsError::NotFound);
+            }
+            let dst_cur = match new_dir.as_deref() {
+                Some(d) => d.children.get(new_name).copied(),
+                None => old_dir.children.get(new_name).copied(),
+            };
+            if dst_cur != want_dst {
+                return Err(VfsError::NotFound);
+            }
+            changed = self.mtime_policy.upper_mtime();
+            if let (Some(from), Some(to)) = (&old_path, &new_path) {
+                self.append_journal(&JournalOp::Rename { from: from.clone(), to: to.clone(), mtime_ns: time_ns(changed) })?;
             }
             old_dir.children.remove(old_name);
             if src_shadows_lower { old_dir.whiteouts.insert(old_name.to_string()); }
@@ -739,7 +754,8 @@ impl LineVfs {
         };
         if old_parent == new_parent {
             let mut pst = old_pnode.state.lock().unwrap();
-            move_in_dirs(pst.dir.as_mut().ok_or(VfsError::NotDir)?, None)?;
+            commit_in_dirs(pst.dir.as_mut().ok_or(VfsError::NotDir)?, None)?;
+            old_pnode.entries_changed(changed);
         } else {
             let (mut old_st, mut new_st) = if old_parent < new_parent {
                 (old_pnode.state.lock().unwrap(), new_pnode.state.lock().unwrap())
@@ -747,16 +763,15 @@ impl LineVfs {
                 let n = new_pnode.state.lock().unwrap();
                 (old_pnode.state.lock().unwrap(), n)
             };
-            move_in_dirs(old_st.dir.as_mut().ok_or(VfsError::NotDir)?, Some(new_st.dir.as_mut().ok_or(VfsError::NotDir)?))?;
+            commit_in_dirs(old_st.dir.as_mut().ok_or(VfsError::NotDir)?, Some(new_st.dir.as_mut().ok_or(VfsError::NotDir)?))?;
+            old_pnode.entries_changed(changed);
+            new_pnode.entries_changed(changed);
         }
 
         self.finalize_renamed_inode(&src, new_parent, new_name, promoted_link, dst_had_lower);
         // FUSE `RENAME` returns no attributes; the kernel invalidates the moved inode's cached
         // `ctime` itself (`fuse_update_ctime`), so the next stat reads this one.
         src.touch();
-        let changed = self.mtime_policy.upper_mtime();
-        old_pnode.entries_changed(changed);
-        new_pnode.entries_changed(changed);
 
         // Detach overwritten destination (respecting nlookup and dropping stale read FD!).
         if let Some(dst) = dst_opt {
@@ -777,10 +792,9 @@ impl LineVfs {
         }
 
         if let (Some(from), Some(to)) = (old_path, new_path) {
-            self.update_managed_links_for_rename(&from, &to);
+            self.update_managed_links_for_rename(&from, &to, src.kind == FileType::Directory, src_is_managed, dst_is_managed);
             self.mark_dirty_path(&from);
             self.mark_dirty_path(&to);
-            self.append_journal(&JournalOp::Rename { from, to, mtime_ns: time_ns(changed) })?;
         }
         Ok(())
     }
@@ -982,7 +996,12 @@ impl LineVfs {
     pub fn rollback_with_invalidations(&self, epoch: u64) -> VfsResult<Vec<InvalidationTarget>> {
         let _eg = self.epoch_lock.write().unwrap();
         self.ensure_writable()?;
-        let (snap, new_active) = self.epochs.write().unwrap().rollback(epoch)?;
+        let (snap, new_active) = {
+            let ep = self.epochs.read().unwrap();
+            let (snap, next) = ep.peek_rollback(epoch)?;
+            ep.ensure_epoch_dir(next)?;
+            (snap, next)
+        };
 
         let mut extra_paths: HashSet<String> = self.dirty_paths.read().unwrap().clone();
         extra_paths.extend(snap.dirty_paths.iter().cloned());
@@ -992,11 +1011,13 @@ impl LineVfs {
         }
         let targets = self.collect_invalidation_targets(&extra_paths);
 
-        self.restore_overlay_snapshot(&snap)?;
+        // Journal before discarding active backing files or mutating live state.
         self.append_journal(&JournalOp::EpochRollback {
             target_epoch: epoch,
             new_active_epoch: new_active,
         })?;
+        self.restore_overlay_snapshot(&snap, true)?;
+        let _ = self.epochs.write().unwrap().rollback(epoch)?;
         Ok(targets)
     }
 
@@ -1065,7 +1086,7 @@ impl LineVfs {
             access_recorder: Arc::new(VfsAccessRecorder::new()),
         };
 
-        forked.restore_overlay_snapshot(&snap)?;
+        forked.restore_overlay_snapshot(&snap, false)?;
         // Managed targets belong to the parent. Durably clear inherited keys in the
         // copied journal without reinstalling them over the restored snapshot.
         for path in managed.keys() {
@@ -2042,6 +2063,7 @@ impl LineVfs {
             root_explicit_mtime: root.has_explicit_mtime.load(Ordering::Acquire),
             entries,
             dirty_paths: self.dirty_paths.read().unwrap().clone(),
+            managed_links: self.managed_links.read().unwrap().clone(),
         }
     }
 
@@ -2623,7 +2645,7 @@ impl LineVfs {
         self.slab.bump_all_generations();
     }
 
-    fn restore_overlay_snapshot(&self, snap: &OverlaySnapshot) -> VfsResult<()> {
+    fn restore_overlay_snapshot(&self, snap: &OverlaySnapshot, reconcile_managed: bool) -> VfsResult<()> {
         let old_dirty: HashSet<String> = self.dirty_paths.read().unwrap().clone();
         self.detach_all_non_root_inodes(false);
 
@@ -2694,8 +2716,10 @@ impl LineVfs {
             parent_node.state.lock().unwrap().dir.as_mut().ok_or(VfsError::NotDir)?.children.insert(base, node.ino);
         }
 
-        // Always keep managed links intact across rollbacks/forks!
-        self.reapply_managed_links()?;
+        // Reconcile line-owned managed links against the checkpoint without displacing restored data.
+        if reconcile_managed {
+            self.reconcile_managed_links_for_snapshot(snap)?;
+        }
 
         // Restore dirty paths & notify OverlapRegistry + FsMonitorLog.
         *self.dirty_paths.write().unwrap() = snap.dirty_paths.clone();
@@ -2792,8 +2816,9 @@ impl LineVfs {
                     if let (Ok(from_n), Ok(to_n)) = (normalize_rel_path(from), normalize_rel_path(to))
                         && let (Ok((op, on)), Ok((np, nn))) = (self.resolve_parent_dir(&from_n, None), self.resolve_parent_dir(&to_n, Some(ns_time(*mtime_ns))))
                     {
-                        let _ = self.replay_rename_inner(op, &on, np, &nn);
-                        self.update_managed_links_for_rename(&from_n, &to_n);
+                        if let Ok((src_is_dir, src_is_managed, dst_is_managed)) = self.replay_rename_inner(op, &on, np, &nn) {
+                            self.update_managed_links_for_rename(&from_n, &to_n, src_is_dir, src_is_managed, dst_is_managed);
+                        }
                         self.replay_entries_changed(&from_n, ns_time(*mtime_ns));
                         self.replay_entries_changed(&to_n, ns_time(*mtime_ns));
                         self.mark_dirty_path(&from_n);
@@ -2836,7 +2861,7 @@ impl LineVfs {
                 }
                 JournalOp::EpochRollback { target_epoch, new_active_epoch } => {
                     let snap = self.epochs.write().unwrap().replay_rollback(*target_epoch, *new_active_epoch)?;
-                    self.restore_overlay_snapshot(&snap)?;
+                    self.restore_overlay_snapshot(&snap, true)?;
                 }
                 JournalOp::Demote { .. } => {
                     self.detach_all_non_root_inodes(false);
@@ -2915,19 +2940,77 @@ impl LineVfs {
         src.parent_ino.store(new_parent, Ordering::Release);
     }
 
-    fn update_managed_links_for_rename(&self, from: &str, to: &str) {
+    fn update_managed_links_for_rename(&self, from: &str, to: &str, src_is_dir: bool, src_is_managed: bool, dst_is_managed: bool) {
+        if !src_is_dir {
+            if !src_is_managed && !dst_is_managed { return; }
+            let mut ml = self.managed_links.write().unwrap();
+            ml.remove(to);
+            if let Some(v) = ml.remove(from) { ml.insert(to.to_string(), v); }
+            return;
+        }
+        let prefix = format!("{from}/");
+        let has_nested = self.managed_links.read().unwrap().range(prefix.clone()..)
+            .next().is_some_and(|(k, _)| k.starts_with(&prefix));
+        if !has_nested { return; }
         let mut ml = self.managed_links.write().unwrap();
-        let mut moved = Vec::new();
-        ml.retain(|k, v| {
-            if k == to { return false; }
-            if k == from { moved.push((to.to_string(), v.clone())); return false; }
-            if let Some(rest) = k.strip_prefix(from).and_then(|r| r.strip_prefix('/')) {
-                moved.push((format!("{to}/{rest}"), v.clone()));
-                return false;
+        let moved: Vec<(String, String)> = ml.range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, v) in moved {
+            ml.remove(&k);
+            if let Some(rest) = k.strip_prefix(&prefix) {
+                ml.insert(format!("{to}/{rest}"), v);
             }
-            true
-        });
-        for (k, v) in moved { ml.insert(k, v); }
+        }
+    }
+
+    fn can_place_managed_link(&self, rel_path: &str, allow_existing_leaf: bool) -> bool {
+        let mut cur = ROOT_INO;
+        let parts: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() { return false; }
+        for (i, part) in parts.iter().enumerate() {
+            match self.resolve_child(cur, part, false) {
+                Ok(node) if i + 1 < parts.len() => {
+                    if node.kind != FileType::Directory { return false; }
+                    cur = node.ino;
+                }
+                Ok(_) => return allow_existing_leaf,
+                Err(VfsError::NotFound) => return true,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    fn reconcile_managed_links_for_snapshot(&self, snap: &OverlaySnapshot) -> VfsResult<()> {
+        let cur = self.managed_links.read().unwrap().clone();
+        if cur.is_empty() { return Ok(()); }
+        let mut snap_by_target: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (p, t) in &snap.managed_links {
+            snap_by_target.entry(t.as_str()).or_default().push(p.as_str());
+        }
+        let mut next = BTreeMap::new();
+        for (cur_path, target) in cur {
+            let chosen = if snap.managed_links.get(&cur_path).is_some_and(|t| t == &target) {
+                if let Some(paths) = snap_by_target.get_mut(target.as_str()) {
+                    if let Some(idx) = paths.iter().position(|p| *p == cur_path) { paths.remove(idx); }
+                }
+                Some((cur_path, true))
+            } else if let Some(snap_path) = snap_by_target.get_mut(target.as_str()).and_then(|v| (!v.is_empty()).then(|| v.remove(0))) {
+                Some((snap_path.to_string(), true))
+            } else {
+                Some((cur_path.clone(), snap.managed_links.contains_key(&cur_path)))
+            };
+            if let Some((path, allow_leaf)) = chosen
+                && !next.contains_key(&path)
+                && self.can_place_managed_link(&path, allow_leaf)
+            {
+                next.insert(path, target);
+            }
+        }
+        *self.managed_links.write().unwrap() = next;
+        self.reapply_managed_links()
     }
 
     fn replay_rename_inner(
@@ -2936,10 +3019,14 @@ impl LineVfs {
         old_name: &str,
         new_parent: u64,
         new_name: &str,
-    ) -> VfsResult<()> {
+    ) -> VfsResult<(bool, bool, bool)> {
         let old_pnode = self.slab.get(old_parent).ok_or(VfsError::NotFound)?;
         let new_pnode = self.slab.get(new_parent).ok_or(VfsError::NotFound)?;
         let src = self.resolve_child(old_parent, old_name, false)?;
+        let src_is_dir = src.kind == FileType::Directory;
+        let src_is_managed = src.state.lock().unwrap().is_managed_link;
+        let dst_is_managed = self.resolve_child(new_parent, new_name, false)
+            .ok().is_some_and(|d| d.state.lock().unwrap().is_managed_link);
         let src_shadows = self.has_lower_entry(&old_pnode, old_name).unwrap_or(false);
         let dst_had_lower = self.has_lower_entry(&new_pnode, new_name).unwrap_or(false);
         let promoted_link = if src.kind == FileType::Symlink && !src.in_upper.load(Ordering::Acquire) {
@@ -2966,7 +3053,7 @@ impl LineVfs {
             }
         }
         self.finalize_renamed_inode(&src, new_parent, new_name, promoted_link, dst_had_lower);
-        Ok(())
+        Ok((src_is_dir, src_is_managed, dst_is_managed))
     }
 
     /// Replay of a removal of `path`. `whiteout`: it hides the lower entry there and is a change.

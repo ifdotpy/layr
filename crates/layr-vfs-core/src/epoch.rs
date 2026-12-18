@@ -95,6 +95,7 @@ pub struct OverlaySnapshot {
     pub root_explicit_mtime: bool,
     pub entries: Vec<SnapshotEntry>,
     pub dirty_paths: HashSet<String>,
+    pub managed_links: BTreeMap<String, String>,
 }
 
 /// Manages `<state_dir>/epochs/` directories, CoW upper files, and checkpoint snapshots.
@@ -247,6 +248,12 @@ impl EpochManager {
     pub fn replay_push_checkpoint(&mut self, epoch_id: u64, snapshot: OverlaySnapshot) -> VfsResult<()> {
         self.freeze_snapshot(epoch_id, snapshot);
         self.activate_epoch(epoch_id.saturating_add(1))
+    }
+
+    /// Return the snapshot for `target_epoch` and the next active epoch ID without mutating state.
+    pub fn peek_rollback(&self, target_epoch: u64) -> VfsResult<(OverlaySnapshot, u64)> {
+        let snap = self.snapshots.get(&target_epoch).ok_or(VfsError::NotFound)?.clone();
+        Ok((snap, self.next_epoch_id))
     }
 
     /// Roll back to `target_epoch`, discarding snapshots newer than `target_epoch` and

@@ -486,7 +486,7 @@ fn an_install_publishes_while_its_record_matches_the_lockfile(backend: Backend) 
         assert_eq!(p.save(&p.main, "deps"), None);
         assert_eq!(p.rows(), 1);
         let report = p.fork_cache("a", "deps");
-    assert!(report.starts_with("exact"), "unexpected fork report: {report}");
+        assert!(report.starts_with("exact"), "unexpected fork report: {report}");
         assert_eq!(fs::read_to_string(p.line("a").join("node_modules/dep/version")).unwrap(), "A");
 
         // The lockfile moved on and nothing installed it: the record still names A.
