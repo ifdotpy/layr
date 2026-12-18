@@ -123,6 +123,8 @@ pub struct RepoConfig {
     pub git: GitDecl,
     #[serde(default, skip_serializing_if = "RebaseDecl::is_empty")]
     pub rebase: RebaseDecl,
+    #[serde(default, skip_serializing_if = "ActionCacheDecl::is_empty")]
+    pub action_cache: ActionCacheDecl,
     /// Project-local `[caches.<name>]` tables without `path`. They set only the eviction
     /// limits of a cache that the tracked `layr.toml` declares.
     #[serde(skip)]
@@ -154,6 +156,18 @@ pub fn take_cache_limits(tbl: &mut toml::Table) -> Result<BTreeMap<String, Cache
         out.insert(name, limits);
     }
     Ok(out)
+}
+
+/// `[action_cache]` in `layr.toml` (project-local or tracked).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActionCacheDecl {
+    /// Built-in Clang diagnostic plugins (without `-load`) that are read-only and safe to cache.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clang_plugins: Vec<String>,
+}
+
+impl ActionCacheDecl {
+    pub fn is_empty(&self) -> bool { self.clang_plugins.is_empty() }
 }
 
 /// `[rebase]` in `layr.toml`.
@@ -445,6 +459,37 @@ impl RepoConfig {
         let mut cfg = Self::parse(&toml::to_string(&tbl)?)?;
         cfg.cache_limits = limits;
         Ok(cfg)
+    }
+
+    /// Declared read-only Clang plugins from `<project_dir>/layr.toml` and the line's `layr.toml`.
+    pub fn load_action_cache_plugins(project_dir: &Path, cwd: &Path) -> Vec<String> {
+        #[derive(Deserialize, Default)]
+        struct ActionCacheOnly {
+            #[serde(default)]
+            action_cache: ActionCacheDecl,
+        }
+        let read_plugins = |path: PathBuf| -> Vec<String> {
+            fs::read_to_string(path).ok()
+                .and_then(|s| toml::from_str::<ActionCacheOnly>(&s).ok())
+                .map(|c| c.action_cache.clang_plugins)
+                .unwrap_or_default()
+        };
+        let mut out = Vec::new();
+        let mut push = |items: Vec<String>| {
+            for p in items {
+                if !p.is_empty() && !out.contains(&p) { out.push(p); }
+            }
+        };
+        push(read_plugins(project_dir.join("layr.toml")));
+        for dir in cwd.ancestors() {
+            let path = dir.join("layr.toml");
+            if path.is_file() {
+                push(read_plugins(path));
+                break;
+            }
+            if dir.join(".git").exists() { break; }
+        }
+        out
     }
 
     /// Render as a TOML table, with `cache_limits` back under `[caches]`.

@@ -634,10 +634,12 @@ pub fn cmd_cache_stats(ctx: &CliCtx) -> Result<()> {
     }
     println!("Build caches: {} entries, {:.2} MiB total ({} unpacked trees)",
         st.cache_entry_count, mib(st.total_bytes), st.unpacked_dir_count);
-    let extra: Vec<String> = [("direct", cc.direct_hits), ("remote", cc.remote_hits), ("remote_errors", cc.remote_errors)]
+    let hit_detail: Vec<String> = [("direct", cc.direct_hits), ("remote", cc.remote_hits)]
         .into_iter().filter(|(_, n)| *n > 0).map(|(k, n)| format!("{k}={n}")).collect();
-    let extra = if extra.is_empty() { String::new() } else { format!(" ({})", extra.join(", ")) };
-    println!("Action cache (layr-cc): {} entries, hits={}{extra}, misses={}", cc.stored_entries, cc.hits, cc.misses);
+    let hit_detail = if hit_detail.is_empty() { String::new() } else { format!(" ({})", hit_detail.join(", ")) };
+    let err_part = if cc.remote_errors > 0 { format!(", remote_errors={}", cc.remote_errors) } else { String::new() };
+    println!("Action cache (layr-cc): {} entries, hits={}{hit_detail}, misses={}{err_part}", cc.stored_entries, cc.hits, cc.misses);
+    if let Some(err) = &cc.last_remote_error { println!("  last remote error: {err}"); }
     if cc.passthroughs > 0 {
         println!("Uncached (layr-cc): {} commands; top reasons:", cc.passthroughs);
         let mut reasons: Vec<_> = cc.passthrough_reasons.iter().collect();

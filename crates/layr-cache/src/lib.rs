@@ -15,8 +15,8 @@ pub mod store;
 
 pub use action_cache::{
     ActionCache, ActionCacheRemote, ActionCacheStats, ActionExecCtx, ActionExecOutcome,
-    ActionLookupOutcome, PreparedCompileMiss, RemoteActionGet, CODEGEN_ENV_VARS, EXPLAIN_ENV,
-    explain_passthrough,
+    ActionLookupOutcome, PreparedCompileMiss, RemoteActionErrors, RemoteActionGet,
+    CODEGEN_ENV_VARS, EXPLAIN_ENV, explain_passthrough,
 };
 pub use adapters::{
     adapter_for_name, clamp_baseline_mtime, CacheAdapter, CacheOriginMeta, CargoAdapter,

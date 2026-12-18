@@ -4,7 +4,8 @@
 use crate::protocol::{net_runtime, validate_raw_blob_frame, PeerClient};
 use crate::remote::{effective_remotes, RemoteTransport, S3Store};
 use anyhow::Result;
-use layr_cache::{ActionCacheRemote, RemoteActionGet};
+use layr_cache::action_cache::{truncate_diagnostic, MAX_REMOTE_ERROR_BYTES};
+use layr_cache::{ActionCacheRemote, RemoteActionErrors, RemoteActionGet};
 use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo};
 use layr_objects::{GitOid, ObjectId, ObjectPool, ReadThroughFetcher};
 use std::collections::{HashMap, HashSet};
@@ -512,7 +513,7 @@ impl PeerActionCache {
         now < until
     }
 
-    fn mark_backoff(&self, ep: &ActionPeerEndpoint, op: &str, err: &anyhow::Error) {
+    fn mark_backoff(&self, ep: &ActionPeerEndpoint, op: &str, err: &anyhow::Error) -> String {
         let was_active = Self::is_in_backoff(&ep.backoff_file);
         if let Some(parent) = ep.backoff_file.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -530,14 +531,12 @@ impl PeerActionCache {
         } else {
             let _ = std::fs::write(&ep.backoff_file, &until_str);
         }
+        let raw = err.to_string();
+        let first = raw.lines().next().unwrap_or("unreachable").trim();
+        let compact = first.find("failed (").map(|i| &first[i..]).unwrap_or(first);
+        let reason = truncate_diagnostic(&format!("{} ({op}): {compact}", ep.name), MAX_REMOTE_ERROR_BYTES);
         if !was_active {
-            let summary = err
-                .to_string()
-                .lines()
-                .next()
-                .unwrap_or("unreachable")
-                .trim()
-                .to_string();
+            let summary = truncate_diagnostic(compact, 140);
             let notice = format!(
                 "layr-cc: peer_degraded peer={} url={} op={} backoff_secs={} reason={} (falling back to local cache)",
                 ep.name,
@@ -551,6 +550,7 @@ impl PeerActionCache {
                 *g = Some(notice);
             }
         }
+        reason
     }
 
     fn clear_backoff(path: &Path) {
@@ -562,51 +562,36 @@ impl PeerActionCache {
 
 impl ActionCacheRemote for PeerActionCache {
     fn get_action(&self, key: &str) -> RemoteActionGet {
-        let mut saw_error = false;
+        let mut errors = RemoteActionErrors::default();
         for ep in &self.peers {
-            if Self::is_in_backoff(&ep.backoff_file) {
-                saw_error = true;
-                continue;
-            }
+            if Self::is_in_backoff(&ep.backoff_file) { continue; }
             match ep.client.get_action_blocking(&self.project, key) {
                 Ok(Some((oid, bytes))) => {
                     Self::clear_backoff(&ep.backoff_file);
-                    return RemoteActionGet::Hit(oid, bytes);
+                    return RemoteActionGet { hit: Some((oid, bytes)), errors };
                 }
-                Ok(None) => {
-                    Self::clear_backoff(&ep.backoff_file);
-                }
+                Ok(None) => { Self::clear_backoff(&ep.backoff_file); }
                 Err(err) => {
-                    saw_error = true;
-                    self.mark_backoff(ep, "get", &err);
+                    errors.count += 1;
+                    errors.last_error = Some(self.mark_backoff(ep, "get", &err));
                 }
             }
         }
-        if saw_error {
-            RemoteActionGet::Error
-        } else {
-            RemoteActionGet::Miss
-        }
+        RemoteActionGet { hit: None, errors }
     }
 
-    fn put_action(&self, key: &str, object_id: &ObjectId, payload: &[u8]) -> bool {
-        let mut all_ok = true;
+    fn put_action(&self, key: &str, object_id: &ObjectId, payload: &[u8]) -> RemoteActionErrors {
+        let mut errors = RemoteActionErrors::default();
         for ep in &self.peers {
-            if Self::is_in_backoff(&ep.backoff_file) {
-                all_ok = false;
-                continue;
-            }
-            match ep
-                .client
-                .put_action_blocking(&self.project, key, object_id, payload)
-            {
+            if Self::is_in_backoff(&ep.backoff_file) { continue; }
+            match ep.client.put_action_blocking(&self.project, key, object_id, payload) {
                 Ok(()) => Self::clear_backoff(&ep.backoff_file),
                 Err(err) => {
-                    all_ok = false;
-                    self.mark_backoff(ep, "put", &err);
+                    errors.count += 1;
+                    errors.last_error = Some(self.mark_backoff(ep, "put", &err));
                 }
             }
         }
-        all_ok
+        errors
     }
 }

@@ -178,9 +178,7 @@ mod imp {
                         if !local_only && let Some(rem) = entry.remote.clone() {
                             let entry_bg = entry.clone();
                             tokio::task::spawn_blocking(move || {
-                                if !rem.put_action(&key, &oid, &payload) {
-                                    ActionCache::record_remote_error(&entry_bg.repo.db);
-                                }
+                                ActionCache::record_remote_errors(&entry_bg.repo.db, &rem.put_action(&key, &oid, &payload));
                             });
                         }
                         CcResp::Stored { degraded }

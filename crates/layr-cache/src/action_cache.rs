@@ -45,42 +45,58 @@ const PROFILE_DIGESTS_FILE_NAME: &str = "profile_digests.json";
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static PROFILE_DIGESTS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-/// Outcome of a remote peer action-cache lookup.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RemoteActionGet {
-    Hit(ObjectId, Vec<u8>),
-    Miss,
-    Error,
+/// Attempted RPC failure summary returned alongside a remote action-cache call.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteActionErrors {
+    pub count: u64,
+    pub last_error: Option<String>,
+}
+
+/// Outcome of a remote peer action-cache lookup, including any peer RPC failures
+/// observed before a later peer hit or all peers finished.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteActionGet {
+    pub hit: Option<(ObjectId, Vec<u8>)>,
+    pub errors: RemoteActionErrors,
 }
 
 /// Optional remote backend for `layr-cc` action cache read-through / write-through over Layr peers.
 ///
-/// Implementations must be fail-open: network errors or offline peers return `RemoteActionGet::Error`
-/// / `false` (and emit a visible degraded-mode diagnostic) so compiler invocations never fail while
-/// still surfacing peer degradation loudly.
+/// Implementations must be fail-open: attempted RPC failures are counted in `RemoteActionErrors`
+/// (peers skipped during offline backoff are not counted) and emit a visible degraded-mode
+/// diagnostic so compiler invocations never fail while still surfacing peer degradation loudly.
 pub trait ActionCacheRemote: Send + Sync {
-    /// Look up `key` on configured peer remote(s), returning `Hit`, `Miss`, or `Error`.
+    /// Look up `key` on configured peer remote(s), returning any hit plus attempted RPC failures.
     fn get_action(&self, key: &str) -> RemoteActionGet;
 
-    /// Publish `(object_id, artifact_payload)` for `key` to writable peer remote(s).
-    /// Returns `true` when all attempted peers succeeded, `false` if any peer failed or is in backoff.
-    fn put_action(&self, key: &str, object_id: &ObjectId, payload: &[u8]) -> bool;
+    /// Publish `(object_id, artifact_payload)` for `key` to writable peer remote(s),
+    /// returning any attempted RPC failures (backed-off peers are skipped).
+    fn put_action(&self, key: &str, object_id: &ObjectId, payload: &[u8]) -> RemoteActionErrors;
+}
+
+/// Maximum byte length persisted or printed for `last_remote_error`.
+pub const MAX_REMOTE_ERROR_BYTES: usize = 200;
+
+/// Single-line, UTF-8 safe diagnostic capped to `max_bytes`.
+pub fn truncate_diagnostic(text: &str, max_bytes: usize) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.len() <= max_bytes { return line.to_string(); }
+    let budget = max_bytes.saturating_sub(3);
+    let end = (0..=budget.min(line.len())).rev().find(|&i| line.is_char_boundary(i)).unwrap_or(0);
+    format!("{}...", &line[..end])
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct PersistedCounters {
     hits: u64,
-    #[serde(default)]
-    direct_hits: u64,
-    #[serde(default)]
-    remote_hits: u64,
-    #[serde(default)]
-    remote_errors: u64,
+    #[serde(default)] direct_hits: u64,
+    #[serde(default)] remote_hits: u64,
+    #[serde(default)] remote_errors: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")] last_remote_error: Option<String>,
     misses: u64,
     passthroughs: u64,
     /// Passthrough count per reason, such as `unsupported flag -fexample`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    passthrough_reasons: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] passthrough_reasons: BTreeMap<String, u64>,
 }
 
 /// Distinct passthrough reasons kept in the stats file. Later reasons count as `other`.
@@ -92,16 +108,13 @@ pub const EXPLAIN_ENV: &str = "LAYR_CC_EXPLAIN";
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActionCacheStats {
     pub hits: u64,
-    #[serde(default)]
-    pub direct_hits: u64,
-    #[serde(default)]
-    pub remote_hits: u64,
-    #[serde(default)]
-    pub remote_errors: u64,
+    #[serde(default)] pub direct_hits: u64,
+    #[serde(default)] pub remote_hits: u64,
+    #[serde(default)] pub remote_errors: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub last_remote_error: Option<String>,
     pub misses: u64,
     pub passthroughs: u64,
-    #[serde(default)]
-    pub passthrough_reasons: BTreeMap<String, u64>,
+    #[serde(default)] pub passthrough_reasons: BTreeMap<String, u64>,
     pub stored_entries: usize,
     pub stored_bytes: u64,
 }
@@ -217,6 +230,8 @@ pub struct PreparedCompileMiss {
     framework_search: Option<Box<clang::Search>>,
     #[serde(default)]
     depfile: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    plugin_inputs: Vec<(String, Vec<(usize, String)>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -303,7 +318,7 @@ impl ActionCache {
         let version = format!("{compiler}\0{version}");
 
         let frameworks = clang::frameworks(&parsed.canonical_args);
-        let direct = !ctx.disable_direct && parsed.response_files.is_empty()
+        let direct = !ctx.disable_direct && parsed.direct_allowed && parsed.response_files.is_empty()
             && (!frameworks || clang::supported(&parsed.canonical_args));
         let source_hash = blake3::hash(&raw_source);
         let direct_key = compute_direct_key(&version, &parsed, &source_hash, ctx);
@@ -330,6 +345,10 @@ impl ActionCache {
             None
         };
         let deps = (eligible && (!frameworks || framework_search.is_some())).then_some(pp.dependencies);
+        let plugin_inputs = parsed.plugin_args.into_iter()
+            .filter(|(flag, val, _)| flag != "-add-plugin" && !val.is_empty())
+            .map(|(_, val, files)| (val, files))
+            .collect();
         let prepared = PreparedCompileMiss {
             response_files: parsed.response_files,
             action_key: key.clone(),
@@ -341,6 +360,7 @@ impl ActionCache {
             dep_paths: deps,
             framework_search,
             depfile: parsed.dep_file.as_ref().map(|_| pp.depfile),
+            plugin_inputs,
         };
         let restore = |obj_bytes: &[u8]| -> Result<()> {
             restore_cc_outputs(
@@ -369,7 +389,11 @@ impl ActionCache {
         prepared: &PreparedCompileMiss,
     ) -> Result<Option<(String, ObjectId, Vec<u8>)>> {
         let _ = bump_counter(db, CounterKind::Miss);
-        if !prepared.response_files.unchanged() {
+        if !prepared.response_files.unchanged()
+            || !prepared.plugin_inputs.iter().all(|(val, expected)| {
+                observe_plugin_value(db, &prepared.cwd, "", val).ok().as_ref() == Some(expected)
+            })
+        {
             return Ok(None);
         }
         let abs_output = resolve_under(&prepared.cwd, &prepared.output_file);
@@ -386,9 +410,11 @@ impl ActionCache {
         Ok(Some((prepared.action_key.clone(), oid, payload)))
     }
 
-    /// Record a remote write-through error in persisted counters (used by async daemon uploader).
-    pub fn record_remote_error(db: &ProjectDb) {
-        let _ = bump_counter(db, CounterKind::RemoteError);
+    /// Record attempted remote RPC failures and their most recent concise reason.
+    pub fn record_remote_errors(db: &ProjectDb, errors: &RemoteActionErrors) {
+        if errors.count > 0 {
+            let _ = bump_counter(db, CounterKind::RemoteError(errors.count, errors.last_error.as_deref()));
+        }
     }
 
     /// Detailed variant with optional peer read-through / write-through remote.
@@ -423,8 +449,8 @@ impl ActionCache {
                 let Some((key, object_id, payload)) = Self::store_prepared(pool, db, &prepared)? else {
                     return Ok(ActionExecOutcome::Miss { key: prepared.action_key, object_id: ObjectId::ZERO, exit_code });
                 };
-                if let Some(rem) = remote && !rem.put_action(&key, &object_id, &payload) {
-                    Self::record_remote_error(db);
+                if let Some(rem) = remote {
+                    Self::record_remote_errors(db, &rem.put_action(&key, &object_id, &payload));
                 }
                 Ok(ActionExecOutcome::Miss { key, object_id, exit_code })
             }
@@ -446,6 +472,7 @@ impl ActionCache {
             direct_hits: counters.direct_hits,
             remote_hits: counters.remote_hits,
             remote_errors: counters.remote_errors,
+            last_remote_error: counters.last_remote_error.as_deref().map(|s| truncate_diagnostic(s, MAX_REMOTE_ERROR_BYTES)),
             misses: counters.misses,
             passthroughs: counters.passthroughs,
             passthrough_reasons: counters.passthrough_reasons,
@@ -475,9 +502,13 @@ struct ParsedCompile {
     dep_flags: Vec<String>,
     dep_target_flags: Vec<String>,
     explicit_compilation_dir: bool,
+    direct_allowed: bool,
     /// Original spellings of content-keyed file flags. The compiler names these
     /// files in the depfile, so a direct hit must match them too.
     content_paths: Vec<String>,
+    /// Key-only `-Xclang` plugin entries `(flag, raw_value, [(byte_offset, blake3_hex)])`.
+    /// Kept out of `canonical_args` so plugin payloads are never parsed as driver options.
+    plugin_args: Vec<(String, String, Vec<(usize, String)>)>,
     recorded_args: Option<Vec<String>>,
     canonical_args: Vec<String>,
     preprocess_args: Vec<String>,
@@ -491,17 +522,10 @@ struct PreprocessResult {
 }
 
 fn is_supported_cc_binary(compiler: &str) -> bool {
-    let base = Path::new(compiler)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let base = Path::new(compiler).file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     let base = base.strip_suffix(".exe").unwrap_or(&base);
     matches!(base, "clang" | "clang++" | "cc" | "c++" | "gcc" | "g++")
-        || base.starts_with("clang-")
-        || base.starts_with("clang++-")
-        || base.starts_with("gcc-")
-        || base.starts_with("g++-")
+        || ["clang-", "clang++-", "gcc-", "g++-"].iter().any(|p| base.starts_with(p))
 }
 
 fn is_clang_driver(compiler: &str) -> bool {
@@ -509,37 +533,30 @@ fn is_clang_driver(compiler: &str) -> bool {
 }
 
 fn is_c_cpp_source(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext,
-        "c" | "cc" | "cpp" | "cxx" | "C" | "m" | "mm" | "i" | "ii"
-    )
+    path.extension().and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext, "c" | "cc" | "cpp" | "cxx" | "C" | "m" | "mm" | "i" | "ii"))
 }
 
 fn flag_takes_separate_arg(flag: &str) -> bool {
-    matches!(
-        flag,
-        "-I" | "-isystem"
-            | "-iquote"
-            | "-idirafter"
-            | "-include"
-            | "-imacros"
-            | "-D"
-            | "-U"
-            | "-x"
-            | "-target"
-            | "-arch"
-            | "-isysroot"
-            | "-iframework"
-            | "-F"
-            | "-L"
-            | "-l"
-            | "-B"
-            | "--sysroot"
+    matches!(flag,
+        "-I" | "-isystem" | "-iquote" | "-idirafter" | "-include" | "-imacros"
+        | "-D" | "-U" | "-x" | "-target" | "-arch" | "-isysroot" | "-iframework"
+        | "-F" | "-L" | "-l" | "-B" | "--sysroot"
     )
 }
+
+// Positive/negative `-f<X>` / `-fno-<X>` codegen and diagnostic toggles.
+// The last flag wins in the compiler, so the key keeps every flag in command order.
+const TOGGLE_F_FLAGS: &[&str] = &[
+    "PIC", "pic", "PIE", "pie", "exceptions", "rtti", "function-sections", "data-sections",
+    "unique-section-names", "addrsig", "omit-frame-pointer", "visibility-inlines-hidden",
+    "strict-aliasing", "common", "color-diagnostics", "math-errno", "signed-zeros",
+    "unwind-tables", "asynchronous-unwind-tables", "record-command-line", "record-gcc-switches",
+    "delete-null-pointer-checks", "strict-overflow", "ident", "stack-protector",
+    "merge-all-constants", "lifetime-dse", "complete-member-pointers",
+    "diagnostics-show-inlining-chain", "tree-vectorize", "vectorize", "slp-vectorize",
+    "objc-weak", "blocks", "objc-arc", "objc-arc-exceptions",
+];
 
 // A hit can reproduce one object and its optional dependency file. Keep the
 // supported flag set explicit: new compiler modes can write other files or
@@ -547,39 +564,15 @@ fn flag_takes_separate_arg(flag: &str) -> bool {
 fn object_only_flag(arg: &str) -> bool {
     matches!(arg,
         "-g" | "-g0" | "-g1" | "-g2" | "-g3" | "-gline-tables-only" | "-ggdb"
+        | "-grecord-command-line" | "-gno-record-command-line" | "-grecord-gcc-switches" | "-gno-record-gcc-switches"
         | "-O" | "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz" | "-Og" | "-Ofast"
-        | "-fPIC" | "-fpic" | "-fPIE" | "-fpie" | "-fno-exceptions" | "-fno-rtti"
-        | "-ffunction-sections" | "-fdata-sections" | "-fno-omit-frame-pointer"
-        | "-fvisibility-inlines-hidden" | "-fno-strict-aliasing" | "-fno-common"
-        | "-fcolor-diagnostics" | "-fno-color-diagnostics" | "-fno-math-errno"
-        | "-fno-signed-zeros" | "-fsigned-zeros"
-        | "-funwind-tables" | "-fno-unwind-tables"
-        | "-fasynchronous-unwind-tables" | "-fno-asynchronous-unwind-tables"
-        | "-frecord-command-line" | "-frecord-gcc-switches" | "-grecord-command-line"
-        | "-gno-record-command-line" | "-gno-record-gcc-switches" | "-fno-record-command-line"
-        | "-fno-record-gcc-switches" | "-grecord-gcc-switches"
+        | "-fstack-protector-strong" | "-fstack-protector-all" | "-moutline" | "-mno-outline"
         | "-pthread" | "-pipe" | "-pedantic" | "-pedantic-errors" | "-w"
         | "-nostdinc" | "-nostdinc++" | "-m32" | "-m64"
         | "-Wall" | "-Wextra" | "-Wpedantic" | "-Werror"
-        // Code generation and diagnostics only. Each flag is in the key as written.
-        | "-fno-delete-null-pointer-checks" | "-fno-strict-overflow" | "-fno-ident"
-        | "-fstack-protector" | "-fstack-protector-strong" | "-fstack-protector-all"
-        | "-fno-stack-protector" | "-fmerge-all-constants" | "-fno-lifetime-dse"
-        | "-fcomplete-member-pointers" | "-fdiagnostics-show-inlining-chain" | "-mno-outline"
-        | "-fno-tree-vectorize" | "-ftree-vectorize" | "-fno-vectorize" | "-fvectorize"
-        | "-fno-slp-vectorize" | "-fslp-vectorize"
-        // Opposite forms of the flags above. The last one wins in the compiler, so the key
-        // keeps every flag in command order.
-        | "-fexceptions" | "-frtti" | "-fstrict-aliasing" | "-fcommon" | "-fomit-frame-pointer"
-        | "-fno-function-sections" | "-fno-data-sections" | "-fno-visibility-inlines-hidden"
-        | "-fmath-errno" | "-fdelete-null-pointer-checks" | "-fstrict-overflow" | "-fident"
-        | "-fno-merge-all-constants" | "-flifetime-dse" | "-fno-complete-member-pointers"
-        | "-fno-diagnostics-show-inlining-chain" | "-moutline"
-        | "-fno-PIC" | "-fno-pic" | "-fno-PIE" | "-fno-pie"
-        // Objective-C language and code generation modes. Each flag is in the key as written.
-        | "-fno-objc-weak" | "-fno-blocks" | "-fobjc-arc" | "-fno-objc-arc" | "-fobjc-weak" | "-fblocks"
-        | "-fobjc-arc-exceptions" | "-fno-objc-arc-exceptions"
     )
+        || arg.strip_prefix("-fno-").or_else(|| arg.strip_prefix("-f"))
+            .is_some_and(|name| TOGGLE_F_FLAGS.contains(&name))
         || ["-D", "-U", "-I", "-F", "-iframework", "-isystem", "-iquote", "-idirafter", "-std=", "-stdlib=",
             "--target=", "--sysroot=", "-fvisibility=",
             "-fdebug-prefix-map=", "-ffile-prefix-map=", "-fmacro-prefix-map=", "-gdwarf-"]
@@ -651,7 +644,6 @@ fn object_only_value_flag(arg: &str) -> bool {
         // module map flag (neither is accepted), Clang reads no module maps.
         "-fmodule-name" => !value.is_empty(),
         // Used only when the compiler crashes, and a failed compile is never stored.
-        // Still in the key as written; Chromium uses one relative path for every out-dir.
         "-fcrash-diagnostics-dir" => !value.is_empty(),
         _ => false,
     }
@@ -673,12 +665,68 @@ fn mllvm_option(value: &str) -> bool {
     })
 }
 
-// Front-end options accepted after -Xclang. -sys-header-deps (GN
-// system_headers_in_deps) adds system headers to the -MMD depfile and does not
-// change the object. The preprocessor run gets it too, so the stored depfile is
-// the one the compiler writes.
+// Front-end options accepted after -Xclang. -sys-header-deps adds system
+// headers to the -MMD depfile and does not change the object. Built-in plugins
+// declared read-only in `[action_cache] clang_plugins` in `layr.toml` are
+// accepted without `-load`; any plugin argument naming a regular file is
+// content-hashed into the key.
 fn xclang_option(value: &str) -> bool {
     value == "-sys-header-deps"
+}
+
+fn plugin_path_candidates(val: &str) -> impl Iterator<Item = (usize, &str)> {
+    let whole = (!val.is_empty()).then_some((0, val));
+    let suffixes = val.match_indices('=').filter_map(|(pos, _)| {
+        let start = pos + 1;
+        let tail = &val[start..];
+        (!tail.is_empty()).then_some((start, tail))
+    });
+    whole.into_iter().chain(suffixes)
+}
+
+fn observe_plugin_value(
+    db: &ProjectDb, cwd: &Path, next: &str, val: &str,
+) -> Result<Vec<(usize, String)>, String> {
+    let mut files = Vec::new();
+    for (offset, cand) in plugin_path_candidates(val) {
+        let abs = resolve_under(cwd, Path::new(cand));
+        match fs::metadata(&abs) {
+            Ok(meta) if meta.is_file() => {
+                let digest = profile_input_digest(db, &abs)
+                    .ok_or_else(|| format!("unreadable file in -Xclang {next}"))?;
+                files.push((offset, digest));
+            }
+            Ok(_) => return Err(format!("non-file path in -Xclang {next}")),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+            Err(_) => return Err(format!("inaccessible path in -Xclang {next}")),
+        }
+    }
+    Ok(files)
+}
+
+fn parse_xclang_plugin(
+    db: &ProjectDb, compiler: &str, args: &[String], i: usize, cwd: &Path,
+    plugins: &[String], plugin_args: &mut Vec<(String, String, Vec<(usize, String)>)>,
+) -> Result<usize, String> {
+    let next = args[i + 1].as_str();
+    let Some(val) = is_clang_driver(compiler)
+        .then(|| args.get(i + 2).filter(|s| s.as_str() == "-Xclang").and_then(|_| args.get(i + 3)))
+        .flatten()
+    else { return Err(unsupported(&format!("-Xclang {next}"))); };
+    if next == "-add-plugin" {
+        if val.is_empty() || !plugins.iter().any(|p| p == val) {
+            return Err(unsupported(&format!("-Xclang -add-plugin {val}")));
+        }
+        plugin_args.push((next.into(), val.clone(), Vec::new()));
+        return Ok(4);
+    }
+    let plugin = next.strip_prefix("-plugin-arg-").unwrap_or("");
+    if plugin.is_empty() || !plugins.iter().any(|p| p == plugin) {
+        return Err(unsupported(&format!("-Xclang {next}")));
+    }
+    let obs = observe_plugin_value(db, cwd, next, val)?;
+    plugin_args.push((next.into(), val.clone(), obs));
+    Ok(4)
 }
 
 // Flags that name a file the compiler reads. The key holds the file's
@@ -702,33 +750,8 @@ fn unsupported(flag: &str) -> String {
 }
 
 fn profile_use_flag_prefix(flag: &str) -> Option<(&'static str, &str)> {
-    for prefix in [
-        "-fprofile-use=",
-        "-fprofile-instr-use=",
-        "-fprofile-sample-use=",
-    ] {
-        if let Some(rest) = flag.strip_prefix(prefix) {
-            if !rest.is_empty() {
-                return Some((prefix, rest));
-            }
-        }
-    }
-    None
-}
-
-fn records_command_line(args: &[String]) -> bool {
-    let mut g_record = false;
-    let mut f_record = false;
-    for a in args {
-        match a.as_str() {
-            "-grecord-command-line" | "-grecord-gcc-switches" => g_record = true,
-            "-gno-record-command-line" | "-gno-record-gcc-switches" => g_record = false,
-            "-frecord-command-line" | "-frecord-gcc-switches" => f_record = true,
-            "-fno-record-command-line" | "-fno-record-gcc-switches" => f_record = false,
-            _ => {}
-        }
-    }
-    g_record || f_record
+    ["-fprofile-use=", "-fprofile-instr-use=", "-fprofile-sample-use="].into_iter()
+        .find_map(|p| flag.strip_prefix(p).filter(|r| !r.is_empty()).map(|r| (p, r)))
 }
 
 fn parse_cacheable_compile(
@@ -745,6 +768,8 @@ fn parse_cacheable_compile(
     let value = |i: usize| args.get(i + 1).ok_or_else(|| format!("flag {} without a value", args[i]));
     let mut has_c = false;
     let mut explicit_compilation_dir = false;
+    let mut direct_allowed = true;
+    let (mut g_record, mut f_record) = (false, false);
     let mut output_file: Option<PathBuf> = None;
     let mut output_spelling: Option<String> = None;
     let mut dep_file: Option<PathBuf> = None;
@@ -755,6 +780,8 @@ fn parse_cacheable_compile(
     let mut canonical_args: Vec<String> = Vec::new();
     let mut preprocess_args: Vec<String> = Vec::new();
     let mut content_paths: Vec<String> = Vec::new();
+    let mut plugin_args: Vec<(String, String, Vec<(usize, String)>)> = Vec::new();
+    let mut clang_plugins: Option<Vec<String>> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -844,13 +871,22 @@ fn parse_cacheable_compile(
         // and name any other argument in the reason.
         if a == "-Xclang" {
             let next = value(i)?;
-            if !xclang_option(next) {
-                return Err(unsupported(&format!("-Xclang {next}")));
+            if xclang_option(next) {
+                canonical_args.extend([a.clone(), next.clone()]);
+                preprocess_args.extend([a.clone(), next.clone()]);
+                i += 2;
+                continue;
             }
-            canonical_args.extend([a.clone(), next.clone()]);
-            preprocess_args.extend([a.clone(), next.clone()]);
-            i += 2;
-            continue;
+            if next == "-add-plugin" || next.starts_with("-plugin-arg-") {
+                let plugins = clang_plugins.get_or_insert_with(|| {
+                    db.path().parent()
+                        .map(|p| layr_core::RepoConfig::load_action_cache_plugins(p, cwd))
+                        .unwrap_or_default()
+                });
+                i += parse_xclang_plugin(db, compiler, &args, i, cwd, plugins, &mut plugin_args)?;
+                continue;
+            }
+            return Err(unsupported(&format!("-Xclang {next}")));
         }
         if let Some(lang) = a.strip_prefix("-x").filter(|lang| !lang.is_empty()) {
             if !supported_language(lang) {
@@ -880,12 +916,24 @@ fn parse_cacheable_compile(
             if input_file.replace(PathBuf::from(a)).is_some() { return Err("more than one input file".into()); }
         } else if let Some(("-fdebug-compilation-dir" | "-ffile-compilation-dir", dir)) = a.split_once('=') {
             explicit_compilation_dir = !dir.is_empty();
+        } else if a.strip_prefix("--gcc-toolchain=").is_some_and(|v| !v.is_empty()) {
+            // Clang selects the highest GCC version under this root dynamically, so
+            // direct manifests cannot validate new sibling versions; use -E hits only.
+            direct_allowed = false;
         } else if assembler_flag(a) {
             canonical_args.push(a.clone());
             i += 1;
             continue;
         } else if !object_only_flag(a) {
             return Err(unsupported(a));
+        } else {
+            match a.as_str() {
+                "-grecord-command-line" | "-grecord-gcc-switches" => g_record = true,
+                "-gno-record-command-line" | "-gno-record-gcc-switches" => g_record = false,
+                "-frecord-command-line" | "-frecord-gcc-switches" => f_record = true,
+                "-fno-record-command-line" | "-fno-record-gcc-switches" => f_record = false,
+                _ => {}
+            }
         }
         canonical_args.push(a.clone());
         preprocess_args.push(a.clone());
@@ -920,7 +968,7 @@ fn parse_cacheable_compile(
     }
 
     Ok(ParsedCompile {
-        recorded_args: records_command_line(&args).then(|| args.into_owned()),
+        recorded_args: (g_record || f_record).then(|| args.into_owned()),
         response_files,
         input_file,
         output_file,
@@ -929,7 +977,9 @@ fn parse_cacheable_compile(
         dep_flags,
         dep_target_flags,
         explicit_compilation_dir,
+        direct_allowed,
         content_paths,
+        plugin_args,
         canonical_args,
         preprocess_args,
     })
@@ -1042,6 +1092,22 @@ fn compile_key(
         hasher.update(arg.as_bytes());
         hasher.update(b"\0");
     }
+    if !parsed.plugin_args.is_empty() {
+        hasher.update(b"\0plugins-v2\0");
+        for (flag, val, files) in &parsed.plugin_args {
+            hasher.update(&(flag.len() as u64).to_le_bytes());
+            hasher.update(flag.as_bytes());
+            hasher.update(&(val.len() as u64).to_le_bytes());
+            hasher.update(val.as_bytes());
+            hasher.update(&(files.len() as u64).to_le_bytes());
+            for (offset, digest) in files {
+                let cand = &val[*offset..];
+                hasher.update(&(cand.len() as u64).to_le_bytes());
+                hasher.update(cand.as_bytes());
+                hasher.update(digest.as_bytes());
+            }
+        }
+    }
     hasher
 }
 
@@ -1111,7 +1177,7 @@ fn extract_include_search_dirs(input_file: &Path, canonical_args: &[String], cwd
     while let Some(arg) = args.next() {
         let Some(rest) = ["-I", "-isystem", "-iquote", "-idirafter"]
             .iter().find_map(|prefix| arg.strip_prefix(prefix)) else {
-            if flag_takes_separate_arg(arg) || arg == "-mllvm" {
+            if flag_takes_separate_arg(arg) || matches!(arg.as_str(), "-mllvm" | "-Xclang") {
                 args.next();
             }
             continue;
@@ -1291,11 +1357,7 @@ fn lookup_or_fetch_artifact(
     direct_key: Option<&str>,
     restore: &dyn Fn(&[u8]) -> Result<()>,
 ) -> Result<Option<ObjectId>> {
-    let (local_counter, remote_counter) = if direct_key.is_some() {
-        (CounterKind::DirectHit, CounterKind::DirectRemoteHit)
-    } else {
-        (CounterKind::Hit, CounterKind::RemoteHit)
-    };
+    let local_counter = if direct_key.is_some() { CounterKind::DirectHit } else { CounterKind::Hit };
     if let Some(oid) = lookup_action_oid(db, key)?
         && let Ok(raw) = pool.get_blob(&oid)
         && let Ok(obj_bytes) = decode_artifact(&raw)
@@ -1309,21 +1371,42 @@ fn lookup_or_fetch_artifact(
         return Ok(Some(oid));
     }
     let Some(rem) = remote else { return Ok(None) };
-    let hit = match rem.get_action(key) {
-        RemoteActionGet::Miss => return Ok(None),
-        RemoteActionGet::Error => None,
-        RemoteActionGet::Hit(oid, raw) => Some((oid, raw)),
-    };
-    // The decoded object borrows the frame, so a hit holds one copy through restore.
-    let verified = hit.as_ref().and_then(|(oid, raw)| {
-        decode_artifact(raw).ok().filter(|_| pool.put_blob(raw).is_ok_and(|stored| stored == *oid)).map(|obj| (*oid, raw, obj))
-    });
-    let Some((oid, raw, obj_bytes)) = verified else {
-        let _ = bump_counter(db, CounterKind::RemoteError);
+    let mut res = rem.get_action(key);
+    let Some((oid, raw)) = res.hit else {
+        ActionCache::record_remote_errors(db, &res.errors);
         return Ok(None);
     };
-    restore(obj_bytes)?;
-    upsert_action_row(db, key, &oid, raw.len() as i64)?;
+    let obj_bytes = match decode_artifact(&raw) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            res.errors.count += 1;
+            res.errors.last_error = Some("corrupt remote artifact".into());
+            ActionCache::record_remote_errors(db, &res.errors);
+            return Ok(None);
+        }
+    };
+    match pool.put_blob(&raw) {
+        Ok(stored) if stored == oid => {}
+        Ok(_) => {
+            res.errors.count += 1;
+            res.errors.last_error = Some("remote artifact object id mismatch".into());
+            ActionCache::record_remote_errors(db, &res.errors);
+            return Ok(None);
+        }
+        Err(err) => {
+            ActionCache::record_remote_errors(db, &res.errors);
+            return Err(err);
+        }
+    }
+    if let Err(err) = restore(obj_bytes).and_then(|()| upsert_action_row(db, key, &oid, raw.len() as i64)) {
+        ActionCache::record_remote_errors(db, &res.errors);
+        return Err(err);
+    }
+    let remote_counter = if direct_key.is_some() {
+        CounterKind::DirectRemoteHit(&res.errors)
+    } else {
+        CounterKind::RemoteHit(&res.errors)
+    };
     let _ = bump_counter(db, remote_counter);
     Ok(Some(oid))
 }
@@ -1569,50 +1652,43 @@ fn decode_artifact(raw: &[u8]) -> Result<&[u8]> {
 enum CounterKind<'a> {
     Hit,
     DirectHit,
-    RemoteHit,
-    DirectRemoteHit,
-    RemoteError,
+    RemoteHit(&'a RemoteActionErrors),
+    DirectRemoteHit(&'a RemoteActionErrors),
+    RemoteError(u64, Option<&'a str>),
     Miss,
     Passthrough(&'a str),
 }
 
+fn apply_remote_errors(c: &mut PersistedCounters, count: u64, reason: Option<&str>) {
+    if count > 0 {
+        c.remote_errors += count;
+        if let Some(r) = reason {
+            c.last_remote_error = Some(truncate_diagnostic(r, MAX_REMOTE_ERROR_BYTES));
+        }
+    }
+}
+
 fn bump_counter(db: &ProjectDb, kind: CounterKind<'_>) -> Result<()> {
     match kind {
-        CounterKind::Hit | CounterKind::DirectHit | CounterKind::RemoteHit | CounterKind::DirectRemoteHit => {
-            layr_objects::cost::inc(layr_objects::cost::Cost::ActionHits);
-        }
+        CounterKind::Hit | CounterKind::DirectHit | CounterKind::RemoteHit(_) | CounterKind::DirectRemoteHit(_) =>
+            layr_objects::cost::inc(layr_objects::cost::Cost::ActionHits),
         CounterKind::Miss => layr_objects::cost::inc(layr_objects::cost::Cost::ActionMisses),
-        CounterKind::Passthrough(_) => {
-            layr_objects::cost::inc(layr_objects::cost::Cost::ActionPassthroughs);
-        }
-        CounterKind::RemoteError => {}
+        CounterKind::Passthrough(_) => layr_objects::cost::inc(layr_objects::cost::Cost::ActionPassthroughs),
+        CounterKind::RemoteError(..) => {}
     }
     update_counters(db, |c| match kind {
         CounterKind::Hit => c.hits += 1,
-        CounterKind::DirectHit => {
-            c.hits += 1;
-            c.direct_hits += 1;
-        }
-        CounterKind::RemoteHit => {
-            c.hits += 1;
-            c.remote_hits += 1;
-        }
-        CounterKind::DirectRemoteHit => {
-            c.hits += 1;
-            c.direct_hits += 1;
-            c.remote_hits += 1;
-        }
-        CounterKind::RemoteError => c.remote_errors += 1,
+        CounterKind::DirectHit => { c.hits += 1; c.direct_hits += 1; }
+        CounterKind::RemoteHit(e) => { c.hits += 1; c.remote_hits += 1; apply_remote_errors(c, e.count, e.last_error.as_deref()); }
+        CounterKind::DirectRemoteHit(e) => { c.hits += 1; c.direct_hits += 1; c.remote_hits += 1; apply_remote_errors(c, e.count, e.last_error.as_deref()); }
+        CounterKind::RemoteError(n, reason) => apply_remote_errors(c, n, reason),
         CounterKind::Miss => c.misses += 1,
         CounterKind::Passthrough(reason) => {
             c.passthroughs += 1;
-            let reasons = &mut c.passthrough_reasons;
-            let key = if reasons.contains_key(reason) || reasons.len() < MAX_PASSTHROUGH_REASONS {
+            let key = if c.passthrough_reasons.contains_key(reason) || c.passthrough_reasons.len() < MAX_PASSTHROUGH_REASONS {
                 reason
-            } else {
-                OTHER_PASSTHROUGH_REASON
-            };
-            *reasons.entry(key.to_string()).or_default() += 1;
+            } else { OTHER_PASSTHROUGH_REASON };
+            *c.passthrough_reasons.entry(key.to_string()).or_default() += 1;
         }
     })
 }
@@ -1624,6 +1700,11 @@ fn update_counters(db: &ProjectDb, mutate: impl FnOnce(&mut PersistedCounters)) 
     let lock = fs::File::options().create(true).truncate(false).read(true).write(true).open(path.with_extension("lock"))?;
     lock.lock()?;
     let mut counters: PersistedCounters = read_json_file(&path);
+    if let Some(err) = &mut counters.last_remote_error
+        && (err.len() > MAX_REMOTE_ERROR_BYTES || err.contains('\n'))
+    {
+        *err = truncate_diagnostic(err, MAX_REMOTE_ERROR_BYTES);
+    }
     mutate(&mut counters);
     write_output_file_atomic(&path, &serde_json::to_vec(&counters)?, "stats")
 }

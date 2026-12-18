@@ -265,22 +265,38 @@ positions used by the compiler. Layr caches only recognized C/C++ options
 that produce one object and an optional dependency file. Other modes such as split DWARF go to the compiler.
 The compiler receives the original arguments. Nested files, quoting or escapes
 and more than 4 MiB of response text bypass caching.
-`-W` warning flags are supported, but
-`-Wa,`, `-Wl,` and `-Wp,` are not. Each supported flag is part of the cache key
-as written. For `--warning-suppression-mappings=` and `-fsanitize-ignorelist=`,
-the key holds the file contents. `-mllvm` is supported only with LLVM options
-that Layr knows. Objective-C sources (`.m`, `.mm`) are cached with `-fobjc-arc`,
-`-fno-objc-arc`, `-fobjc-arc-exceptions`, `-fno-objc-arc-exceptions`,
-`-fobjc-weak`, `-fblocks` and `-x objective-c` (also written
-`-xobjective-c`). `-Xclang` is supported only with `-sys-header-deps` (GN
-`system_headers_in_deps`). With it, the stored depfile also lists system
-headers, and an edit of a system header misses as always. Other `-Xclang`
-arguments are not supported: they can load front-end plugins or write other
-files. The passthrough reason names the argument. A compiler
-invocation can bypass the object cache while the build directory stays warm.
+`-W` warning flags, `--gcc-toolchain=<dir>` (preprocessed hits only, since Clang
+selects the highest GCC version under the root dynamically),
+`-fno-unique-section-names`, `-faddrsig` and `-Wa,--crel` (plus `--no-crel` and
+`--allow-experimental-crel`) are supported; other `-Wa,`, `-Wl,` and `-Wp,`
+options are not. Each supported flag is part of the cache key as written. For
+`--warning-suppression-mappings=` and `-fsanitize-ignorelist=`, the key holds
+the file contents. `-mllvm` is supported only with LLVM options that Layr knows.
+Objective-C sources (`.m`, `.mm`) are cached with `-fobjc-arc`, `-fno-objc-arc`,
+`-fobjc-arc-exceptions`, `-fno-objc-arc-exceptions`, `-fobjc-weak`, `-fblocks`
+and `-x objective-c` (also written `-xobjective-c`). `-Xclang` accepts
+`-sys-header-deps` (adds system headers to the `-MMD` depfile). Projects that
+use built-in Clang AST/diagnostic plugins (compiled into `clang`, without
+`-Xclang -load`) may declare their names under `[action_cache] clang_plugins =
+[...]` in tracked or project-local `layr.toml`. Opting a plugin in asserts that
+it is read-only, deterministic, and depends only on the source/headers, compiler
+binary, tracked codegen environment variables, and regular files named directly
+by its `-Xclang -plugin-arg-<name>` values (no directory scanning, nested config
+includes, extra environment variables, or side-effect outputs). Layr keeps the
+exact plugin argument text in the key, content-hashes any regular file named by
+the full value or a suffix after `=`, rechecks those observations before storing
+a miss, and bypasses caching when a candidate path is a directory, non-regular
+file, unreadable, or inaccessible (like source files and headers, plugin input
+files are assumed not to be mutated and reverted in place during a single
+compilation). Undeclared
+plugins, `-Xclang -load`, and other `-Xclang` arguments bypass caching and name
+the argument in the passthrough reason. A compiler invocation can bypass the
+object cache while the build directory stays warm.
 
-`layr sys stats` shows the number of uncached commands and the most frequent
-reasons, for example `unsupported flag -fexample`. The counts are also in
+`layr sys stats` shows the number of uncached commands, the most frequent
+reasons (for example `unsupported flag -fexample`), and the count and concise
+most recent reason for attempted remote action-cache RPC failures (peers skipped
+during offline backoff do not increment `remote_errors`). The counts are also in
 `action_cache_stats.json` and in `layr sys stats --json`. Set `LAYR_CC_EXPLAIN=1`
 to make `layr-cc` print `layr-cc: passthrough: <reason>` on stderr for each
 uncached command. `layr-cc --version` prints the Layr version, and
