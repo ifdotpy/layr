@@ -358,7 +358,7 @@ impl LayrFuseFs {
             blocks: attr.blocks,
             atime: unix_to_system_time(attr.atime, 0),
             mtime: unix_to_system_time(attr.mtime, attr.mtime_nsec),
-            ctime: unix_to_system_time(attr.ctime, attr.mtime_nsec),
+            ctime: unix_to_system_time(attr.ctime, attr.ctime_nsec),
             crtime: UNIX_EPOCH,
             kind: to_fuse_file_type(attr.kind),
             perm: (attr.mode & 0o7777) as u16,
@@ -1747,7 +1747,7 @@ mod tests {
                 kind: EntryKind::File,
                 mode: 0o600,
                 size: priv_src_bytes.len() as u64,
-                mtime: 1_750_000_000,
+                mtime: 1_750_000_000, mtime_nsec: 0,
                 git_oid: None,
                 object_id: Some(priv_src_blob_id),
                 symlink_target: None,
@@ -1774,7 +1774,7 @@ mod tests {
                 kind: EntryKind::File,
                 mode: 0o600,
                 size: secret_bytes.len() as u64,
-                mtime: 1_750_000_000,
+                mtime: 1_750_000_000, mtime_nsec: 0,
                 git_oid: None,
                 object_id: Some(secret_id),
                 symlink_target: None,
@@ -1787,7 +1787,7 @@ mod tests {
                 kind: EntryKind::Dir,
                 mode: 0o755,
                 size: 0,
-                mtime: 1_750_000_000,
+                mtime: 1_750_000_000, mtime_nsec: 0,
                 git_oid: None,
                 object_id: Some(priv_src_tree_id),
                 symlink_target: None,
@@ -2015,6 +2015,23 @@ mod tests {
             "modified in line-a\n"
         );
         assert!(fs::metadata(mnt_a.join("README.md")).unwrap().mtime() > baseline);
+
+        // R5: the kernel sees a real ctime. A same-size overwrite with its old mtime put back, and
+        // a rename (which returns no attributes), both move it forward.
+        let ctime = |p: &Path| { let m = fs::metadata(p).unwrap(); (m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec(), m.len()) };
+        let readme = mnt_a.join("README.md");
+        let before = ctime(&readme);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(&readme, b"MODIFIED IN LINE-A\n").unwrap();
+        let old_mtime = std::time::UNIX_EPOCH + std::time::Duration::new(before.2 as u64, before.3 as u32);
+        fs::File::options().write(true).open(&readme).unwrap().set_modified(old_mtime).unwrap();
+        let after = ctime(&readme);
+        assert_eq!((after.2, after.3, after.4), (before.2, before.3, before.4), "same size, mtime put back");
+        assert!((after.0, after.1) > (before.0, before.1), "a backdated same-size overwrite must advance ctime");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::rename(&readme, mnt_a.join("README.moved")).unwrap();
+        assert!((ctime(&mnt_a.join("README.moved")).0, ctime(&mnt_a.join("README.moved")).1) > (after.0, after.1), "rename must advance ctime");
+        fs::rename(mnt_a.join("README.moved"), &readme).unwrap();
 
         // Truncating a file (including clearing suid/sgid on size change!)
         let suid_path = mnt_a.join("suid_test.bin");

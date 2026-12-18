@@ -47,7 +47,7 @@ typedef struct LayrVfsAttr {
     uint32_t nlink;
     uint32_t uid;
     uint32_t gid;
-    uint32_t _pad;
+    uint32_t ctime_nsec;
     int64_t  ctime_sec;
     int64_t  atime_sec;
 } LayrVfsAttr;

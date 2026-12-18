@@ -321,6 +321,8 @@ impl LineVfs {
         let node = self.slab.get(ino).ok_or(VfsError::NotFound)?;
         let path_opt = self.slab.path_of(ino);
         self.check_inode_write_allowed(path_opt.as_deref())?;
+        // Before the host truncate: a change that fails partway still changed the inode.
+        if attr.mode.is_some() || attr.size.is_some() || attr.mtime.is_some() || attr.atime.is_some() { node.touch(); }
 
         // Mode change (logical only — never mutates host lower/upper file permissions!)
         if let Some(new_mode) = attr.mode {
@@ -343,7 +345,7 @@ impl LineVfs {
             if let Some(ref p) = path_opt {
                 self.mark_dirty_path(p);
                 self.append_journal(&JournalOp::Truncate {
-                    path: p.clone(), upper_file: upper_rel, epoch: upper_epoch, size: new_size, mtime: mtime_s,
+                    path: p.clone(), upper_file: upper_rel, epoch: upper_epoch, size: new_size, mtime: mtime_s, mtime_nsec: mtime_ns,
                 })?;
             }
         }
@@ -472,6 +474,7 @@ impl LineVfs {
         // Record the write before it starts: one that fails partway still changed the file.
         let rel_path = self.slab.path_of(ino);
         if let Some(rel) = &rel_path { self.mark_dirty_path(rel); }
+        node.touch();
         let written = pwrite_all(&file, offset, data)?;
 
         let end_pos = offset.saturating_add(written as u64);
@@ -482,6 +485,7 @@ impl LineVfs {
         let (mtime_s, mtime_ns) = self.mtime_policy.upper_mtime();
         node.mtime.store(mtime_s, Ordering::Release);
         node.mtime_nsec.store(mtime_ns, Ordering::Release);
+        node.touch();
         let mode = node.mode.load(Ordering::Acquire);
 
         if let Some(rel_path) = rel_path {
@@ -492,6 +496,7 @@ impl LineVfs {
                 size: new_size,
                 mtime: mtime_s,
                 mode,
+                mtime_nsec: mtime_ns,
             })?;
         }
         Ok(written)
@@ -526,6 +531,8 @@ impl LineVfs {
             dir.children.insert(name.to_string(), child.ino);
             dir.version = dir.version.saturating_add(1);
         }
+        child.touch();
+        parent_node.touch();
         if let Some(rel_path) = self.slab.path_of(child.ino) {
             self.mark_dirty_path(&rel_path);
             self.append_journal(&make_op(rel_path))?;
@@ -545,7 +552,7 @@ impl LineVfs {
                 upper_rel_path: Some(upper_rel.clone()), upper_epoch: Some(epoch),
                 ..InodeInit::new(FileType::Regular, parent, name.to_string(), perm, mtime_s)
             };
-            Ok((init, Some(upper_abs), Box::new(move |path| JournalOp::Create { path, upper_file: upper_rel, epoch, mode: perm, mtime: mtime_s })))
+            Ok((init, Some(upper_abs), Box::new(move |path| JournalOp::Create { path, upper_file: upper_rel, epoch, mode: perm, mtime: mtime_s, mtime_nsec: mtime_ns })))
         })
     }
 
@@ -558,7 +565,7 @@ impl LineVfs {
                 mtime_nsec: mtime_ns, in_upper: true, initial_nlookup: 1, opaque: true,
                 ..InodeInit::new(FileType::Directory, parent, name.to_string(), perm, mtime_s)
             };
-            Ok((init, None, Box::new(move |path| JournalOp::Mkdir { path, mode: perm, mtime: mtime_s, opaque: true })))
+            Ok((init, None, Box::new(move |path| JournalOp::Mkdir { path, mode: perm, mtime: mtime_s, opaque: true, mtime_nsec: mtime_ns })))
         })
     }
 
@@ -599,6 +606,8 @@ impl LineVfs {
         }
         child.parent_ino.store(0, Ordering::Release);
         if !expect_dir { child.nlink.store(0, Ordering::Release); }
+        child.touch();
+        parent_node.touch();
         if child.lookup_count() == 0 { self.reclaim_inode(&child); }
         if let Some(p) = rel_path { on_detached(p, is_managed)?; }
         Ok(())
@@ -723,6 +732,9 @@ impl LineVfs {
         }
 
         self.finalize_renamed_inode(&src, new_parent, new_name, promoted_link, dst_had_lower);
+        // FUSE `RENAME` returns no attributes; the kernel invalidates the moved inode's cached
+        // `ctime` itself (`fuse_update_ctime`), so the next stat reads this one.
+        for touched in [&src, &old_pnode, &new_pnode] { touched.touch(); }
 
         // Detach overwritten destination (respecting nlookup and dropping stale read FD!).
         if let Some(dst) = dst_opt {
@@ -736,6 +748,7 @@ impl LineVfs {
             if dst.kind != FileType::Directory {
                 dst.nlink.store(0, Ordering::Release);
             }
+            dst.touch();
             if dst.lookup_count() == 0 {
                 self.reclaim_inode(&dst);
             }
@@ -758,7 +771,7 @@ impl LineVfs {
                 initial_nlookup: 1, symlink_target: Some(target.clone()),
                 ..InodeInit::new(FileType::Symlink, parent, name.to_string(), 0o777, mtime_s)
             };
-            Ok((init, None, Box::new(move |path| JournalOp::Symlink { path, target, mtime: mtime_s })))
+            Ok((init, None, Box::new(move |path| JournalOp::Symlink { path, target, mtime: mtime_s, mtime_nsec: mtime_ns })))
         })
     }
 
@@ -1156,10 +1169,10 @@ impl LineVfs {
         }
         for entry in &snap.entries {
             match &entry.kind {
-                SnapshotEntryKind::UpperFile { upper_rel_path, upper_epoch, size, mode, mtime, .. } => {
+                SnapshotEntryKind::UpperFile { upper_rel_path, upper_epoch, size, mode, mtime, mtime_nsec } => {
                     ops.push(JournalOp::Write {
                         path: entry.rel_path.clone(), upper_file: upper_rel_path.clone(),
-                        epoch: *upper_epoch, size: *size, mtime: *mtime, mode: *mode,
+                        epoch: *upper_epoch, size: *size, mtime: *mtime, mode: *mode, mtime_nsec: *mtime_nsec,
                     });
                 }
                 SnapshotEntryKind::LowerFileMeta { mode, mtime, mtime_nsec, has_explicit_mtime, has_explicit_mode, .. } => {
@@ -1172,7 +1185,7 @@ impl LineVfs {
                 }
                 SnapshotEntryKind::Dir { mode, mtime, mtime_nsec, in_upper, has_explicit_mtime, has_explicit_mode, opaque, whiteouts, .. } => {
                     if *in_upper || *opaque {
-                        ops.push(JournalOp::Mkdir { path: entry.rel_path.clone(), mode: *mode, mtime: *mtime, opaque: *opaque });
+                        ops.push(JournalOp::Mkdir { path: entry.rel_path.clone(), mode: *mode, mtime: *mtime, opaque: *opaque, mtime_nsec: *mtime_nsec });
                     } else if *has_explicit_mode {
                         ops.push(JournalOp::Chmod { path: entry.rel_path.clone(), mode: *mode });
                     }
@@ -1181,8 +1194,8 @@ impl LineVfs {
                     }
                     ops.extend(whiteouts.iter().map(|wo| JournalOp::Unlink { path: format!("{}/{wo}", entry.rel_path) }));
                 }
-                SnapshotEntryKind::Symlink { target, mtime, is_managed_link, .. } if !is_managed_link => {
-                    ops.push(JournalOp::Symlink { path: entry.rel_path.clone(), target: target.clone(), mtime: *mtime });
+                SnapshotEntryKind::Symlink { target, mtime, mtime_nsec, is_managed_link, .. } if !is_managed_link => {
+                    ops.push(JournalOp::Symlink { path: entry.rel_path.clone(), target: target.clone(), mtime: *mtime, mtime_nsec: *mtime_nsec });
                 }
                 SnapshotEntryKind::Symlink { .. } => {}
             }
@@ -1210,18 +1223,18 @@ impl LineVfs {
             match self.resolve_from_lower_layers(bindings, &name)? {
                 Some(ResolvedLower::Dir { entry, default_mtime, sub_bindings }) => {
                     let mode = if entry.mode & 0o7777 != 0 { entry.mode & 0o7777 } else { 0o755 };
-                    let mtime = if entry.mtime > 0 { entry.mtime } else { default_mtime };
+                    let (mtime, mtime_nsec) = if entry.mtime > 0 { (entry.mtime, entry.mtime_nsec) } else { (default_mtime, 0) };
                     out.push(SnapshotEntry {
                         rel_path: rel.clone(),
                         kind: SnapshotEntryKind::Dir {
-                            mode, mtime, mtime_nsec: 0, in_upper: true, has_explicit_mtime: false,
+                            mode, mtime, mtime_nsec, in_upper: true, has_explicit_mtime: false,
                             has_explicit_mode: false, opaque: true, whiteouts: HashSet::new(), lower_ref: None,
                         },
                     });
                     self.materialize_relocated_bindings(&rel, &sub_bindings, &HashSet::new(), existing, epoch, out)?;
                 }
                 Some(ResolvedLower::NonDir { entry, binding }) => {
-                    let mtime = if entry.mtime > 0 { entry.mtime } else { binding.default_mtime };
+                    let (mtime, mtime_nsec) = if entry.mtime > 0 { (entry.mtime, entry.mtime_nsec) } else { (binding.default_mtime, 0) };
                     if entry.kind == EntryKind::Symlink {
                         let target = if let Some(t) = entry.symlink_target { t }
                             else if let Some(oid) = entry.git_oid {
@@ -1230,7 +1243,7 @@ impl LineVfs {
                             } else { String::new() };
                         out.push(SnapshotEntry {
                             rel_path: rel,
-                            kind: SnapshotEntryKind::Symlink { target, mode: 0o777, mtime, mtime_nsec: 0, in_upper: true, is_managed_link: false },
+                            kind: SnapshotEntryKind::Symlink { target, mode: 0o777, mtime, mtime_nsec, in_upper: true, is_managed_link: false },
                         });
                     } else if let Some(lref) = Self::lower_leaf_from_entry(&entry, &binding.tree_ref) {
                         let bytes = self.read_lower_blob(Some(&lref))?;
@@ -1241,7 +1254,7 @@ impl LineVfs {
                         let mode = if entry.mode & 0o7777 != 0 { entry.mode & 0o7777 } else { def_mode };
                         out.push(SnapshotEntry {
                             rel_path: rel,
-                            kind: SnapshotEntryKind::UpperFile { upper_rel_path: urel, upper_epoch: epoch, size: bytes.len() as u64, mode, mtime, mtime_nsec: 0 },
+                            kind: SnapshotEntryKind::UpperFile { upper_rel_path: urel, upper_epoch: epoch, size: bytes.len() as u64, mode, mtime, mtime_nsec },
                         });
                     }
                 }
@@ -1475,11 +1488,12 @@ impl LineVfs {
     fn build_lower_inode_init(&self, parent: u64, name: &str, resolved: ResolvedLower) -> VfsResult<InodeInit> {
         match resolved {
             ResolvedLower::Dir { entry, default_mtime, sub_bindings } => Ok(InodeInit {
-                lower_ref: Some(LowerRef::Dirs(sub_bindings)),
+                lower_ref: Some(LowerRef::Dirs(sub_bindings)), mtime_nsec: entry_nsec(&entry),
                 ..InodeInit::new(FileType::Directory, parent, name.to_string(), mode_or(entry.mode, 0o755), mtime_or(entry.mtime, default_mtime))
             }),
             ResolvedLower::NonDir { entry, binding } => {
                 let raw_mtime = mtime_or(entry.mtime, binding.default_mtime);
+                let mtime_nsec = entry_nsec(&entry);
                 if entry.kind == EntryKind::Symlink {
                     let (lower_ref, size) = if let Some(target) = entry.symlink_target {
                         let sz = target.len() as u64;
@@ -1490,7 +1504,7 @@ impl LineVfs {
                         (LowerRef::SymlinkInline(String::new()), 0)
                     };
                     return Ok(InodeInit {
-                        size, lower_ref: Some(lower_ref),
+                        size, lower_ref: Some(lower_ref), mtime_nsec,
                         ..InodeInit::new(FileType::Symlink, parent, name.to_string(), 0o777, raw_mtime)
                     });
                 }
@@ -1511,7 +1525,7 @@ impl LineVfs {
                     }
                 };
                 Ok(InodeInit {
-                    size, lower_ref: Some(lower_ref),
+                    size, lower_ref: Some(lower_ref), mtime_nsec,
                     ..InodeInit::new(FileType::Regular, parent, name.to_string(), mode, raw_mtime)
                 })
             }
@@ -1832,6 +1846,8 @@ impl LineVfs {
                     dir.whiteouts.remove(dir_name);
                     dir.children.insert(dir_name.to_string(), new_dir.ino);
                     dir.version = dir.version.saturating_add(1);
+                    new_dir.touch();
+                    parent_node.touch();
                     cur = new_dir.ino;
                 }
                 Err(e) => return Err(e),
@@ -1848,7 +1864,9 @@ impl LineVfs {
             dir.children.remove(name)
         };
         if let Some(cino) = old_ino {
+            parent_node.touch();
             for detached in self.slab.detach_subtree(cino) {
+                detached.touch();
                 if detached.lookup_count() == 0 {
                     self.reclaim_inode(&detached);
                 }
@@ -1876,6 +1894,8 @@ impl LineVfs {
             dir.children.insert(base, link.ino);
             dir.version = dir.version.saturating_add(1);
         }
+        link.touch();
+        parent_node.touch();
 
         Ok(link.attr(self.uid, self.gid, &self.mtime_policy))
     }
@@ -2046,6 +2066,7 @@ impl LineVfs {
     }
 
     fn materialize_leaf_to_upper(&self, node: &Arc<Inode>) -> VfsResult<()> {
+        node.touch();
         match node.kind {
             FileType::Regular if !node.in_upper.load(Ordering::Acquire) => {
                 let _ = self.ensure_writable_upper(node)?;
@@ -2260,6 +2281,7 @@ impl LineVfs {
                 && new_bindings.as_deref().is_some_and(|nb| lower_dirs_same(&cur_bindings, nb));
 
             if !same_as_new {
+                dir_node.touch();
                 let is_detached = parent_opaque
                     || is_opaque
                     || (!cur_bindings.is_empty()
@@ -2326,6 +2348,7 @@ impl LineVfs {
                     let drop_wo = (ctx.clear_set.contains(full.as_str()) || is_anc(&full))
                         && matches!(self.resolve_lower_path(ctx.new_root, &full), Ok(None));
                     if drop_wo {
+                        dir_node.touch();
                         ctx.dirty.remove(&full);
                         ctx.targets.push(InvalidationTarget { parent_ino: dir_ino, name: w.clone(), ino: None });
                     }
@@ -2347,6 +2370,8 @@ impl LineVfs {
             if ctx.clear_set.contains(crel.as_str()) && !dir_stays_opaque {
                 if let Some((new_lref, new_size)) = self.inode_matches_new_lower(&child, ctx.new_root, &crel, true) {
                     self.fd_cache.drop_all_for_ino(cino);
+                    child.touch();
+                    dir_node.touch();
                     let old_upper = {
                         let mut cst = child.state.lock().unwrap();
                         cst.lower_ref = Some(new_lref);
@@ -2387,6 +2412,8 @@ impl LineVfs {
                         cst.detached_parent_ino = dir_ino;
                     }
                     child.parent_ino.store(0, Ordering::Release);
+                    child.touch();
+                    dir_node.touch();
                     self.reclaim_inode(&child);
                     ctx.targets.push(InvalidationTarget { parent_ino: dir_ino, name: cname, ino: Some(cino) });
                 }
@@ -2403,6 +2430,7 @@ impl LineVfs {
                 })
             });
             if dir_clean {
+                dir_node.touch();
                 dir_node.in_upper.store(false, Ordering::Release);
                 let mode_matches = (dir_node.mode.load(Ordering::Acquire) & 0o777) == (lower_mode & 0o777);
                 let explicit_mtime = dir_node.has_explicit_mtime.load(Ordering::Acquire);
@@ -2610,23 +2638,23 @@ impl LineVfs {
                         }
                     }
                 }
-                JournalOp::Create { path, upper_file, epoch, mode, mtime } => {
+                JournalOp::Create { path, upper_file, epoch, mode, mtime, mtime_nsec } => {
                     let norm = normalize_rel_path(path)?;
-                    self.replay_upper_file(&norm, upper_file, *epoch, 0, *mode, *mtime)?;
+                    self.replay_upper_file(&norm, upper_file, *epoch, 0, *mode, (*mtime, *mtime_nsec))?;
                     self.mark_dirty_path(&norm);
                 }
-                JournalOp::Write { path, upper_file, epoch, size, mtime, mode } => {
+                JournalOp::Write { path, upper_file, epoch, size, mtime, mode, mtime_nsec } => {
                     let norm = normalize_rel_path(path)?;
-                    self.replay_upper_file(&norm, upper_file, *epoch, *size, *mode, *mtime)?;
+                    self.replay_upper_file(&norm, upper_file, *epoch, *size, *mode, (*mtime, *mtime_nsec))?;
                     self.mark_dirty_path(&norm);
                 }
-                JournalOp::Truncate { path, upper_file, epoch, size, mtime } => {
+                JournalOp::Truncate { path, upper_file, epoch, size, mtime, mtime_nsec } => {
                     let norm = normalize_rel_path(path)?;
                     let mode = self.resolve_path_ino(&norm).and_then(|i| self.slab.get(i)).map(|n| n.mode.load(Ordering::Acquire)).unwrap_or(0o644);
-                    self.replay_upper_file(&norm, upper_file, *epoch, *size, mode, *mtime)?;
+                    self.replay_upper_file(&norm, upper_file, *epoch, *size, mode, (*mtime, *mtime_nsec))?;
                     self.mark_dirty_path(&norm);
                 }
-                JournalOp::Mkdir { path, mode, mtime, opaque } => {
+                JournalOp::Mkdir { path, mode, mtime, opaque, mtime_nsec } => {
                     let norm = normalize_rel_path(path)?;
                     let (parent_ino, base) = self.resolve_parent_dir(&norm, true)?;
                     let parent_node = self.slab.get(parent_ino).ok_or(VfsError::NotFound)?;
@@ -2634,6 +2662,7 @@ impl LineVfs {
                         if existing.kind == FileType::Directory {
                             existing.mode.store(*mode & 0o7777, Ordering::Release);
                             existing.mtime.store(*mtime, Ordering::Release);
+                            existing.mtime_nsec.store(*mtime_nsec, Ordering::Release);
                             existing.in_upper.store(true, Ordering::Release);
                             if *opaque && let Some(d) = existing.state.lock().unwrap().dir.as_mut() {
                                 d.opaque = true;
@@ -2644,7 +2673,7 @@ impl LineVfs {
                         self.detach_child_by_name(parent_ino, &base)?;
                     }
                     let node = self.slab.alloc(InodeInit {
-                        in_upper: true, opaque: *opaque,
+                        in_upper: true, opaque: *opaque, mtime_nsec: *mtime_nsec,
                         ..InodeInit::new(FileType::Directory, parent_ino, base.clone(), *mode, *mtime)
                     });
                     insert_dir_child(&parent_node, base, node.ino)?;
@@ -2672,13 +2701,13 @@ impl LineVfs {
                         self.mark_dirty_path(&to_n);
                     }
                 }
-                JournalOp::Symlink { path, target, mtime } => {
+                JournalOp::Symlink { path, target, mtime, mtime_nsec } => {
                     let norm = normalize_rel_path(path)?;
                     let (parent_ino, base) = self.resolve_parent_dir(&norm, true)?;
                     self.detach_child_by_name(parent_ino, &base)?;
                     let parent_node = self.slab.get(parent_ino).ok_or(VfsError::NotFound)?;
                     let link = self.slab.alloc(InodeInit {
-                        size: target.len() as u64, in_upper: true, symlink_target: Some(target.clone()),
+                        size: target.len() as u64, in_upper: true, symlink_target: Some(target.clone()), mtime_nsec: *mtime_nsec,
                         ..InodeInit::new(FileType::Symlink, parent_ino, base.clone(), 0o777, *mtime)
                     });
                     insert_dir_child(&parent_node, base, link.ino)?;
@@ -2730,7 +2759,7 @@ impl LineVfs {
         epoch: u64,
         size: u64,
         mode: u32,
-        mtime: i64,
+        (mtime, mtime_nsec): (i64, u32),
     ) -> VfsResult<()> {
         let (parent_ino, base) = self.resolve_parent_dir(rel_path, true)?;
         let parent_node = self.slab.get(parent_ino).ok_or(VfsError::NotFound)?;
@@ -2740,6 +2769,7 @@ impl LineVfs {
                 existing.size.store(size, Ordering::Release);
                 existing.mode.store(mode & 0o7777, Ordering::Release);
                 existing.mtime.store(mtime, Ordering::Release);
+                existing.mtime_nsec.store(mtime_nsec, Ordering::Release);
                 existing.in_upper.store(true, Ordering::Release);
                 let mut st = existing.state.lock().unwrap();
                 st.upper_rel_path = Some(upper_file.to_string());
@@ -2751,7 +2781,7 @@ impl LineVfs {
         }
 
         let node = self.slab.alloc(InodeInit {
-            size, in_upper: true, upper_rel_path: Some(upper_file.to_string()), upper_epoch: Some(epoch),
+            size, in_upper: true, upper_rel_path: Some(upper_file.to_string()), upper_epoch: Some(epoch), mtime_nsec,
             ..InodeInit::new(FileType::Regular, parent_ino, base.clone(), mode, mtime)
         });
         let mut pst = parent_node.state.lock().unwrap();
@@ -2920,6 +2950,11 @@ fn join_rel(parent: &str, name: &str) -> String {
 
 fn mode_or(raw: u32, default: u32) -> u32 {
     if raw & 0o7777 != 0 { raw & 0o7777 } else { default }
+}
+
+/// Nanoseconds of a lower entry's own time; the layer default has none.
+fn entry_nsec(entry: &TreeEntry) -> u32 {
+    if entry.mtime > 0 { entry.mtime_nsec } else { 0 }
 }
 
 fn mtime_or(raw: i64, default: i64) -> i64 {

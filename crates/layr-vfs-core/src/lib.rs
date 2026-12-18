@@ -116,7 +116,7 @@ mod tests {
         let mut priv_src_entries = BTreeMap::new();
         priv_src_entries.insert(
             "secret.rs".into(),
-            TreeEntry { name: "secret.rs".into(), kind: EntryKind::File, mode: 0o600, size: extra_src.len() as u64, mtime: 1_750_000_000, git_oid: None, object_id: Some(extra_src_id), symlink_target: None },
+            TreeEntry { name: "secret.rs".into(), kind: EntryKind::File, mode: 0o600, size: extra_src.len() as u64, mtime: 1_750_000_000, mtime_nsec: 0, git_oid: None, object_id: Some(extra_src_id), symlink_target: None },
         );
         let priv_src_tree = Tree {
             entries: priv_src_entries,
@@ -128,15 +128,15 @@ mod tests {
         let mut root_entries = BTreeMap::new();
         root_entries.insert(
             ".env.secret".into(),
-            TreeEntry { name: ".env.secret".into(), kind: EntryKind::File, mode: 0o600, size: secret_bytes.len() as u64, mtime: 1_750_000_000, git_oid: None, object_id: Some(secret_id), symlink_target: None },
+            TreeEntry { name: ".env.secret".into(), kind: EntryKind::File, mode: 0o600, size: secret_bytes.len() as u64, mtime: 1_750_000_000, mtime_nsec: 0, git_oid: None, object_id: Some(secret_id), symlink_target: None },
         );
         root_entries.insert(
             "config.toml".into(),
-            TreeEntry { name: "config.toml".into(), kind: EntryKind::File, mode: 0o644, size: override_cfg.len() as u64, mtime: 1_750_000_000, git_oid: None, object_id: Some(override_cfg_id), symlink_target: None },
+            TreeEntry { name: "config.toml".into(), kind: EntryKind::File, mode: 0o644, size: override_cfg.len() as u64, mtime: 1_750_000_000, mtime_nsec: 0, git_oid: None, object_id: Some(override_cfg_id), symlink_target: None },
         );
         root_entries.insert(
             "src".into(),
-            TreeEntry { name: "src".into(), kind: EntryKind::Dir, mode: 0o755, size: 0, mtime: 1_750_000_000, git_oid: None, object_id: Some(priv_src_id), symlink_target: None },
+            TreeEntry { name: "src".into(), kind: EntryKind::Dir, mode: 0o755, size: 0, mtime: 1_750_000_000, mtime_nsec: 0, git_oid: None, object_id: Some(priv_src_id), symlink_target: None },
         );
         let priv_root = Tree {
             entries: root_entries,
@@ -351,7 +351,7 @@ mod tests {
         let mut entries = BTreeMap::new();
         entries.insert(
             "huge.bin".into(),
-            TreeEntry { name: "huge.bin".into(), kind: EntryKind::File, mode: 0o644, size: big_payload.len() as u64, mtime: 1_700_000_000, git_oid: None, object_id: Some(big_id), symlink_target: None },
+            TreeEntry { name: "huge.bin".into(), kind: EntryKind::File, mode: 0o644, size: big_payload.len() as u64, mtime: 1_700_000_000, mtime_nsec: 0, git_oid: None, object_id: Some(big_id), symlink_target: None },
         );
         let tree_id = pool_src.put_blob(&Tree { entries }.encode().unwrap()).unwrap();
 
@@ -426,7 +426,7 @@ mod tests {
                 kind: EntryKind::File,
                 mode: 0o444, // read-only file too!
                 size: 12,
-                mtime: 1_700_000_000,
+                mtime: 1_700_000_000, mtime_nsec: 0,
                 git_oid: None,
                 object_id: Some(mod_file_id),
                 symlink_target: None,
@@ -444,7 +444,7 @@ mod tests {
                 kind: EntryKind::Dir,
                 mode: 0o555, // read-only directory!
                 size: 0,
-                mtime: 1_700_000_000,
+                mtime: 1_700_000_000, mtime_nsec: 0,
                 git_oid: None,
                 object_id: Some(ro_tree_id),
                 symlink_target: None,
@@ -821,7 +821,7 @@ mod tests {
         let mut entries = BTreeMap::new();
         entries.insert(
             "big.bin".into(),
-            TreeEntry { name: "big.bin".into(), kind: EntryKind::File, mode: 0o644, size: payload.len() as u64, mtime: 1_700_000_000, git_oid: None, object_id: Some(big_id), symlink_target: None },
+            TreeEntry { name: "big.bin".into(), kind: EntryKind::File, mode: 0o644, size: payload.len() as u64, mtime: 1_700_000_000, mtime_nsec: 0, git_oid: None, object_id: Some(big_id), symlink_target: None },
         );
         let root_id = pool.put_blob(&Tree { entries }.encode().unwrap()).unwrap();
 
@@ -862,7 +862,7 @@ mod tests {
                     kind: EntryKind::File,
                     mode: 0o644,
                     size: data.len() as u64,
-                    mtime: 1_700_000_000,
+                    mtime: 1_700_000_000, mtime_nsec: 0,
                     git_oid: None,
                     object_id: Some(id),
                     symlink_target: None,
@@ -1672,7 +1672,7 @@ mod tests {
         let sec_blob = pool.put_blob(b"top-secret\n").unwrap();
         let mut flat_entries = BTreeMap::new();
         flat_entries.insert("secrets/dev".to_string(), TreeEntry {
-            name: "secrets/dev".into(), kind: EntryKind::File, mode: 0o644, size: 11, mtime: 1_700_000_000,
+            name: "secrets/dev".into(), kind: EntryKind::File, mode: 0o644, size: 11, mtime: 1_700_000_000, mtime_nsec: 0,
             git_oid: None, object_id: Some(sec_blob), symlink_target: None,
         });
         let priv_tree = pool.put_blob(&Tree { entries: flat_entries }.encode().unwrap()).unwrap();
@@ -2367,5 +2367,89 @@ mod tests {
         assert_eq!(reg.overlaps_for("line-a"), vec![("line-b".to_string(), vec!["README.md".to_string()])]);
         a.unmount();
         b_compacted.unmount();
+    }
+
+    /// R5: every change advances a wall-clock `ctime` that a supplied `mtime` never sets, so an
+    /// unchanged `(ino, size, mtime, ctime)` stands for unchanged bytes on LayrFS.
+    #[test]
+    fn real_ctime_advances_on_every_change_and_never_follows_a_supplied_mtime() {
+        let dir = tmp_dir("real-ctime");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let base = 1_700_000_000;
+        let main_of = |readme: &[u8]| {
+            let readme = gblob(&pool, readme);
+            let tree = encode_git_tree(&[
+                GitTreeEntry { mode: 0o100644, name: "README.md".into(), oid: readme },
+                GitTreeEntry { mode: 0o040000, name: "src".into(), oid: pool.put_git_object(GitObjKind::Tree, &encode_git_tree(&[])).unwrap() },
+            ]);
+            vec![LayerSpec::git("main", pool.put_git_object(GitObjKind::Tree, &tree).unwrap(), base)]
+        };
+        let (layers_a, layers_b) = (main_of(b"AAAAAA"), main_of(b"BBBBBB"));
+        let vfs = open_vfs("line", dir.join("state"), pool.clone(), tc.clone(), layers_a.clone(), base);
+        let key = |a: &FileAttr| (a.ino, a.size, a.mtime, a.mtime_nsec, a.ctime, a.ctime_nsec);
+        let ct = |vfs: &LineVfs, ino: u64| { let a = vfs.getattr(ino).unwrap(); (a.ctime, a.ctime_nsec) };
+        // Runs `op` and checks that it moved the `ctime` of every inode in `inos` forward.
+        let advances = |vfs: &LineVfs, inos: &[u64], what: &str, op: &dyn Fn()| {
+            let before: Vec<_> = inos.iter().map(|&i| ct(vfs, i)).collect();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            op();
+            for (&i, b) in inos.iter().zip(before) { assert!(ct(vfs, i) > b, "{what} must advance ctime of inode {i}"); }
+        };
+
+        let readme = vfs.lookup(ROOT_INO, "README.md").unwrap().ino;
+        let src = vfs.lookup(ROOT_INO, "src").unwrap().ino;
+        advances(&vfs, &[readme], "write", &|| { vfs.write(readme, 0, b"CCCCCC").unwrap(); });
+        advances(&vfs, &[readme], "truncate", &|| { vfs.setattr(readme, SetAttr { size: Some(3), ..Default::default() }).unwrap(); });
+        advances(&vfs, &[readme], "chmod", &|| { vfs.setattr(readme, SetAttr { mode: Some(0o600), ..Default::default() }).unwrap(); });
+        let old = vfs.getattr(readme).unwrap();
+        advances(&vfs, &[readme], "a backdated mtime", &|| { vfs.setattr(readme, SetAttr { mtime: Some(base - 50), mtime_nsec: Some(7), ..Default::default() }).unwrap(); });
+        let set = vfs.getattr(readme).unwrap();
+        assert_eq!((set.mtime, set.mtime_nsec), (base - 50, 7));
+        assert!((set.ctime, set.ctime_nsec) > (old.ctime, old.ctime_nsec) && set.ctime > base, "ctime follows the clock, not the mtime");
+
+        let made = std::cell::Cell::new(0);
+        advances(&vfs, &[src], "create", &|| made.set(vfs.create(src, "f", 0o644).unwrap().ino));
+        let f = made.get();
+        advances(&vfs, &[src], "mkdir", &|| made.set(vfs.mkdir(src, "d", 0o755).unwrap().ino));
+        let d = made.get();
+        advances(&vfs, &[src], "symlink", &|| { vfs.symlink(src, "l", "f").unwrap(); });
+        advances(&vfs, &[f, src, ROOT_INO], "rename", &|| vfs.rename(src, "f", ROOT_INO, "g").unwrap());
+        let (victim, mover) = (vfs.create(src, "victim", 0o644).unwrap().ino, vfs.create(src, "mover", 0o644).unwrap().ino);
+        advances(&vfs, &[victim, mover, src], "rename over a victim", &|| vfs.rename(src, "mover", src, "victim").unwrap());
+        advances(&vfs, &[d, src], "rmdir", &|| vfs.rmdir(src, "d").unwrap());
+        advances(&vfs, &[f, ROOT_INO], "unlink of an open file", &|| vfs.unlink(ROOT_INO, "g").unwrap());
+
+        // A rollback and a base switch to same-size bytes under the same mtime change the key.
+        let readme_key = key(&vfs.getattr(readme).unwrap());
+        let epoch = vfs.checkpoint("cp").unwrap();
+        vfs.write(readme, 0, b"DDDDDD").unwrap();
+        vfs.rollback(epoch).unwrap();
+        let rolled = key(&vfs.lookup(ROOT_INO, "README.md").unwrap());
+        assert_eq!((rolled.1, rolled.2, rolled.3), (readme_key.1, readme_key.2, readme_key.3));
+        assert!((rolled.4, rolled.5) > (readme_key.4, readme_key.5), "rollback must give a newer ctime");
+        vfs.switch_base(layers_a.clone(), Some(base), true).unwrap();
+        let at_a = key(&vfs.lookup(ROOT_INO, "README.md").unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        for reset_upper in [true, false] {
+            let next = if reset_upper { &layers_b } else { &layers_a };
+            vfs.switch_base(next.clone(), Some(base), reset_upper).unwrap();
+            let after = key(&vfs.lookup(ROOT_INO, "README.md").unwrap());
+            assert_eq!((after.1, after.2, after.3), (at_a.1, at_a.2, at_a.3), "same size and mtime");
+            assert!((after.4, after.5) > (at_a.4, at_a.5), "switch_base (reset_upper={reset_upper}) must give a newer ctime");
+        }
+
+        // Replay keeps exact mtime nanoseconds and stamps ctime at replay time.
+        let readme = vfs.lookup(ROOT_INO, "README.md").unwrap().ino;
+        vfs.write(readme, 0, b"EE").unwrap();
+        let written = vfs.getattr(readme).unwrap();
+        vfs.unmount();
+        drop(vfs);
+        let reopened_at = wall_clock_now();
+        let vfs = open_vfs("line", dir.join("state"), pool.clone(), tc.clone(), layers_a, base);
+        let replayed = vfs.lookup(ROOT_INO, "README.md").unwrap();
+        assert_eq!((replayed.mtime, replayed.mtime_nsec, replayed.size), (written.mtime, written.mtime_nsec, written.size));
+        assert!((replayed.ctime, replayed.ctime_nsec) >= reopened_at, "replay stamps ctime at replay time");
+        vfs.unmount();
     }
 }

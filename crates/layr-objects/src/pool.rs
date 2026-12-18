@@ -59,6 +59,10 @@ pub struct TreeEntry {
     pub mode: u32,
     pub size: u64,
     pub mtime: i64,
+    /// Nanoseconds of `mtime`. Build tools compare outputs written within one second, so cache
+    /// trees keep them; zero is omitted, which leaves source trees and older trees unchanged.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mtime_nsec: u32,
     /// Present for `Layer("main")` public files/symlinks/dirs (canonical Git SHA-1).
     pub git_oid: Option<GitOid>,
     /// Present for encrypted layer objects, cache trees, or chunked blobs (BLAKE3).
@@ -66,6 +70,8 @@ pub struct TreeEntry {
     /// Present for symlinks when stored inline.
     pub symlink_target: Option<String>,
 }
+
+fn is_zero(n: &u32) -> bool { *n == 0 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Tree {
@@ -598,7 +604,7 @@ impl ObjectPool {
                         kind: EntryKind::Symlink,
                         mode: 0o120000,
                         size: target.len() as u64,
-                        mtime: emtime,
+                        mtime: emtime, mtime_nsec: 0,
                         git_oid: None,
                         object_id: None,
                         symlink_target: Some(target),
@@ -700,7 +706,7 @@ impl ObjectPool {
                         kind,
                         mode: pf.mode,
                         size: len,
-                        mtime: pf.stat.mtime_secs,
+                        mtime: pf.stat.mtime_secs, mtime_nsec: 0,
                         git_oid: None,
                         object_id: Some(oid),
                         symlink_target: None,
@@ -725,7 +731,7 @@ impl ObjectPool {
                         kind: EntryKind::Dir,
                         mode: smode,
                         size: 0,
-                        mtime: smtime,
+                        mtime: smtime, mtime_nsec: 0,
                         git_oid: None,
                         object_id: Some(sub_id),
                         symlink_target: None,

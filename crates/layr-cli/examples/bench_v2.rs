@@ -251,7 +251,7 @@ fn main() {
                 kind: layr_objects::EntryKind::File,
                 mode: 0o644,
                 size: big_data.len() as u64,
-                mtime: baseline_mtime,
+                mtime: baseline_mtime, mtime_nsec: 0,
                 git_oid: None,
                 object_id: Some(big_blob_id),
                 symlink_target: None,

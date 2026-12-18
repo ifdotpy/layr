@@ -42,6 +42,7 @@ pub enum JournalOp {
         size: u64,
         mtime: i64,
         mode: u32,
+        mtime_nsec: u32,
     },
     Create {
         path: String,
@@ -49,12 +50,14 @@ pub enum JournalOp {
         epoch: u64,
         mode: u32,
         mtime: i64,
+        mtime_nsec: u32,
     },
     Mkdir {
         path: String,
         mode: u32,
         mtime: i64,
         opaque: bool,
+        mtime_nsec: u32,
     },
     Unlink {
         path: String,
@@ -70,6 +73,7 @@ pub enum JournalOp {
         path: String,
         target: String,
         mtime: i64,
+        mtime_nsec: u32,
     },
     /// Managed infrastructure symlink (`.git`, `target/`, `out/`) preserved across
     /// `save`, `goto`, `reset`, `switch_base`, compaction, and replay.
@@ -90,6 +94,7 @@ pub enum JournalOp {
         epoch: u64,
         size: u64,
         mtime: i64,
+        mtime_nsec: u32,
     },
     SetMtime {
         path: String,
@@ -344,6 +349,10 @@ impl<'a> Cursor<'a> {
         Self { buf, pos: 0 }
     }
 
+    fn is_empty(&self) -> bool {
+        self.pos >= self.buf.len()
+    }
+
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let end = self.pos.checked_add(n)?;
         if end > self.buf.len() {
@@ -388,14 +397,17 @@ impl JournalField for String {
     }
 }
 
+/// `; field` names a trailing field added after the format shipped: a frame written before it
+/// ends early and decodes the field as zero, and older readers ignore the extra bytes.
 macro_rules! journal_op_codec {
-    ($( $tag:ident => $variant:ident { $( $field:ident ),* $(,)? } ),* $(,)?) => {
+    ($( $tag:ident => $variant:ident { $( $field:ident ),* $(; $late:ident)? } ),* $(,)?) => {
         fn encode_op(op: &JournalOp) -> Vec<u8> {
             let mut out = Vec::with_capacity(64);
             match op {
-                $( JournalOp::$variant { $( $field ),* } => {
+                $( JournalOp::$variant { $( $field, )* $( $late )? } => {
                     out.push($tag);
                     $( $field.encode_to(&mut out); )*
+                    $( $late.encode_to(&mut out); )?
                 } )*
             }
             out
@@ -405,7 +417,10 @@ macro_rules! journal_op_codec {
             let mut c = Cursor::new(payload);
             let tag = c.take(1)?[0];
             match tag {
-                $( $tag => Some(JournalOp::$variant { $( $field: JournalField::decode_from(&mut c)? ),* }), )*
+                $( $tag => Some(JournalOp::$variant {
+                    $( $field: JournalField::decode_from(&mut c)?, )*
+                    $( $late: if c.is_empty() { 0 } else { JournalField::decode_from(&mut c)? }, )?
+                }), )*
                 _ => None,
             }
         }
@@ -413,17 +428,17 @@ macro_rules! journal_op_codec {
 }
 
 journal_op_codec! {
-    TAG_WRITE => Write { path, upper_file, epoch, size, mtime, mode },
-    TAG_CREATE => Create { path, upper_file, epoch, mode, mtime },
-    TAG_MKDIR => Mkdir { path, mode, mtime, opaque },
+    TAG_WRITE => Write { path, upper_file, epoch, size, mtime, mode; mtime_nsec },
+    TAG_CREATE => Create { path, upper_file, epoch, mode, mtime; mtime_nsec },
+    TAG_MKDIR => Mkdir { path, mode, mtime, opaque; mtime_nsec },
     TAG_UNLINK => Unlink { path },
     TAG_RMDIR => Rmdir { path },
     TAG_RENAME => Rename { from, to },
-    TAG_SYMLINK => Symlink { path, target, mtime },
+    TAG_SYMLINK => Symlink { path, target, mtime; mtime_nsec },
     TAG_MANAGED_LINK => ManagedLink { path, target },
     TAG_REMOVE_MANAGED_LINK => RemoveManagedLink { path },
     TAG_CHMOD => Chmod { path, mode },
-    TAG_TRUNCATE => Truncate { path, upper_file, epoch, size, mtime },
+    TAG_TRUNCATE => Truncate { path, upper_file, epoch, size, mtime; mtime_nsec },
     TAG_SET_MTIME => SetMtime { path, mtime, mtime_nsec },
     TAG_EPOCH_PUSH => EpochPush { epoch_id, label, timestamp },
     TAG_EPOCH_ROLLBACK => EpochRollback { target_epoch, new_active_epoch },
@@ -454,6 +469,7 @@ mod tests {
                 epoch: 0,
                 mode: 0o644,
                 mtime: 1_750_000_000,
+                mtime_nsec: 0,
             },
             JournalOp::Write {
                 path: "a.txt".into(),
@@ -462,6 +478,7 @@ mod tests {
                 size: 12,
                 mtime: 1_750_000_001,
                 mode: 0o644,
+                mtime_nsec: 123_456_789,
             },
             JournalOp::EpochPush {
                 epoch_id: 0,
@@ -474,6 +491,7 @@ mod tests {
                 epoch: 1,
                 size: 0,
                 mtime: 1_750_000_003,
+                mtime_nsec: 999_999_999,
             },
         ];
 
@@ -513,5 +531,15 @@ mod tests {
         assert_eq!(replayed2, compacted);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A frame written before `mtime_nsec` existed replays with zero nanoseconds.
+    #[test]
+    fn a_frame_without_nanoseconds_still_decodes() {
+        let op = JournalOp::Symlink { path: "l".into(), target: "t".into(), mtime: 5, mtime_nsec: 7 };
+        let full = encode_op(&op);
+        assert_eq!(decode_op(&full), Some(op));
+        let legacy = &full[..full.len() - 4];
+        assert_eq!(decode_op(legacy), Some(JournalOp::Symlink { path: "l".into(), target: "t".into(), mtime: 5, mtime_nsec: 0 }));
     }
 }

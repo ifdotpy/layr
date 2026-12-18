@@ -64,7 +64,7 @@ pub struct LayrVfsAttr {
     pub nlink: u32,
     pub uid: u32,
     pub gid: u32,
-    pub _pad: u32,
+    pub ctime_nsec: u32,
     pub ctime_sec: i64,
     pub atime_sec: i64,
 }
@@ -75,7 +75,7 @@ impl From<FileAttr> for LayrVfsAttr {
             ino: a.ino, generation: a.generation, size: a.size, blocks: a.blocks,
             mtime_sec: a.mtime, mtime_nsec: a.mtime_nsec, file_type: file_type_to_c(a.kind),
             mode: a.mode, posix_mode: a.posix_mode(), nlink: a.nlink, uid: a.uid, gid: a.gid,
-            _pad: 0, ctime_sec: a.ctime, atime_sec: a.atime,
+            ctime_nsec: a.ctime_nsec, ctime_sec: a.ctime, atime_sec: a.atime,
         }
     }
 }
@@ -829,7 +829,7 @@ mod tests {
                 kind: EntryKind::File,
                 mode: 0o600,
                 size: secret_bytes.len() as u64,
-                mtime: 1_750_000_000,
+                mtime: 1_750_000_000, mtime_nsec: 0,
                 git_oid: None,
                 object_id: Some(secret_id),
                 symlink_target: None,

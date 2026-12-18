@@ -858,7 +858,7 @@ impl Repo {
                     kind,
                     mode: f.mode,
                     size: f.bytes.len() as u64,
-                    mtime: f.mtime,
+                    mtime: f.mtime, mtime_nsec: 0,
                     git_oid: None,
                     object_id: Some(blob_id),
                     symlink_target: f.symlink.then(|| String::from_utf8_lossy(&f.bytes).to_string()),

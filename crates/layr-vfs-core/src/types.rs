@@ -124,6 +124,7 @@ pub struct FileAttr {
     pub mtime: i64,
     pub mtime_nsec: u32,
     pub ctime: i64,
+    pub ctime_nsec: u32,
     pub atime: i64,
 }
 

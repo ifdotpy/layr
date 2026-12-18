@@ -200,7 +200,7 @@ final class LayrFS2Volume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperatio
         a.supportsLimitedXAttrs = false; a.inhibitKernelOffloadedIO = false
         let mt = timespec(tv_sec: Int(c.mtime_sec), tv_nsec: Int(c.mtime_nsec))
         a.modifyTime = mt; a.birthTime = mt
-        a.changeTime = timespec(tv_sec: Int(c.ctime_sec), tv_nsec: 0)
+        a.changeTime = timespec(tv_sec: Int(c.ctime_sec), tv_nsec: Int(c.ctime_nsec))
         a.accessTime = timespec(tv_sec: Int(c.atime_sec), tv_nsec: 0)
         return a
     }

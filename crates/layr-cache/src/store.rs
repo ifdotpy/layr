@@ -1838,7 +1838,7 @@ fn attach_origin_meta_to_tree(
             kind: EntryKind::File,
             mode: 0o644,
             size: meta_bytes.len() as u64,
-            mtime: meta.baseline_mtime,
+            mtime: meta.baseline_mtime, mtime_nsec: 0,
             git_oid: None,
             object_id: Some(meta_oid),
             symlink_target: None,

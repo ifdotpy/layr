@@ -38,37 +38,34 @@ impl MtimePolicy {
         self.baseline_mtime.store(baseline, Ordering::Release);
     }
 
-    /// Compute deterministic `mtime` for an unmodified read-only lower-layer entry.
+    /// Compute deterministic `(secs, nsec)` for an unmodified read-only lower-layer entry.
     ///
-    /// Always satisfies `result <= self.baseline_mtime()`.
+    /// Always at or below `(baseline_mtime, 0)`; an older entry keeps its nanoseconds.
     #[inline]
-    pub fn lower_mtime(&self, entry_mtime: i64) -> i64 {
+    pub fn lower_mtime(&self, entry: (i64, u32)) -> (i64, u32) {
         let baseline = self.baseline_mtime.load(Ordering::Acquire);
-        let effective = if entry_mtime > 0 {
-            entry_mtime
-        } else {
-            self.default_lower_mtime.load(Ordering::Acquire)
-        };
-        effective.min(baseline)
+        let effective = if entry.0 > 0 { entry } else { (self.default_lower_mtime.load(Ordering::Acquire), 0) };
+        effective.min((baseline, 0))
     }
 
     /// Compute real wall-clock `mtime` `(secs, nsec)` for a newly dirtied upper file.
     ///
-    /// When `baseline_mtime` is in the past (the standard warm-cache case), this returns
-    /// exact wall-clock time (`secs > baseline`). If the wall clock is within the same
-    /// second as or behind `baseline_mtime`, `secs` is clamped to `baseline.saturating_add(1)`
-    /// so incremental build tools (`ninja`, `cargo`, `make`) always observe dirty edits as
-    /// strictly newer than the warm cache baseline.
+    /// Every lower entry reports at most `(baseline, 0)`, so the wall clock is strictly newer
+    /// whenever it is past that instant (the baseline is normally seconds in the past). Only a
+    /// baseline at or ahead of the clock gets the next representable tick after it, so a dirty
+    /// edit is never older than the warm cache and never more than that tick in the future.
     #[inline]
     pub fn upper_mtime(&self) -> (i64, u32) {
-        let (now_secs, now_nsec) = wall_clock_now();
-        let baseline = self.baseline_mtime.load(Ordering::Acquire);
-        if now_secs > baseline {
-            (now_secs, now_nsec)
-        } else {
-            (baseline.saturating_add(1), 0)
-        }
+        let now = wall_clock_now();
+        now.max((self.baseline_mtime.load(Ordering::Acquire), 1))
     }
+}
+
+/// Current wall-clock time in nanoseconds since the Unix epoch.
+#[inline]
+pub fn wall_clock_ns() -> u64 {
+    let (secs, nsec) = wall_clock_now();
+    (secs as u64).saturating_mul(1_000_000_000).saturating_add(u64::from(nsec))
 }
 
 /// Current wall-clock time as `(unix_secs, subsec_nanos)`.
@@ -89,23 +86,28 @@ mod tests {
         let baseline = 1_700_000_000i64;
         let policy = MtimePolicy::new(baseline);
 
-        // Older lower file keeps its own timestamp (<= baseline)
-        assert_eq!(policy.lower_mtime(1_600_000_000), 1_600_000_000);
+        // Older lower file keeps its own timestamp, nanoseconds included (<= baseline)
+        assert_eq!(policy.lower_mtime((1_600_000_000, 7)), (1_600_000_000, 7));
         // Newer lower file is clamped to baseline
-        assert_eq!(policy.lower_mtime(1_800_000_000), baseline);
+        assert_eq!(policy.lower_mtime((1_800_000_000, 5)), (baseline, 0));
+        assert_eq!(policy.lower_mtime((baseline, 5)), (baseline, 0));
         // Zero lower mtime uses default (<= baseline)
-        assert!(policy.lower_mtime(0) <= baseline);
+        assert!(policy.lower_mtime((0, 0)) <= (baseline, 0));
 
         // Dirty upper file reports real wall-clock time > baseline
-        let (upper_secs, _) = policy.upper_mtime();
-        assert!(upper_secs > baseline);
+        assert!(policy.upper_mtime() > (baseline, 0));
     }
 
+    /// A baseline in the current second never pushes a write into the next second: the write is
+    /// newer than every lower entry and not newer than the clock read after it.
     #[test]
-    fn upper_still_strictly_greater_when_baseline_equals_now() {
+    fn upper_is_newer_than_lower_and_never_in_the_future() {
         let (now, _) = wall_clock_now();
         let policy = MtimePolicy::new(now);
-        let (upper_secs, _) = policy.upper_mtime();
-        assert!(upper_secs > now);
+        let upper = policy.upper_mtime();
+        assert!(upper > policy.lower_mtime((now + 5, 0)));
+        assert!(upper <= wall_clock_now().max((now, 1)));
+        // A baseline ahead of the clock gets only the next tick after it.
+        assert_eq!(MtimePolicy::new(now + 100).upper_mtime(), (now + 100, 1));
     }
 }

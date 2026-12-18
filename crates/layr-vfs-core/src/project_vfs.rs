@@ -453,6 +453,7 @@ impl ProjectVfs {
             mtime: self.created_at,
             mtime_nsec: 0,
             ctime: self.created_at,
+            ctime_nsec: 0,
             atime: self.created_at,
         }
     }

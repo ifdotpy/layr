@@ -16,7 +16,7 @@
 //!   uses owner-writable `0o700`/`0o600`), eliminating the `0555` parent chmod trap
 //!   and `0444` git-pack `EACCES`.
 
-use crate::mtime::MtimePolicy;
+use crate::mtime::{wall_clock_ns, MtimePolicy};
 use crate::tree_cache::LowerTreeRef;
 use crate::types::{FileAttr, FileType, ROOT_INO};
 use layr_objects::{GitOid, LayerKey, ObjectId};
@@ -99,6 +99,9 @@ pub struct Inode {
     /// `MtimePolicy::lower_mtime` so baseline updates apply in O(1)).
     pub mtime: AtomicI64,
     pub mtime_nsec: AtomicU32,
+    /// Wall-clock nanoseconds of the last change to this inode's content or metadata, never taken
+    /// from a caller's `mtime`. Unchanged `(ino, size, mtime, ctime)` then means unchanged bytes.
+    pub ctime_ns: AtomicU64,
     pub has_explicit_mtime: AtomicBool,
     /// Logical POSIX permission bits (`0o7777`).
     pub mode: AtomicU32,
@@ -117,12 +120,9 @@ impl Inode {
         let size = self.size.load(Ordering::Acquire);
         let in_upper = self.in_upper.load(Ordering::Acquire);
         let explicit = self.has_explicit_mtime.load(Ordering::Acquire);
-        let raw_mtime = self.mtime.load(Ordering::Acquire);
-        let (mtime, mtime_nsec) = if in_upper || explicit {
-            (raw_mtime, self.mtime_nsec.load(Ordering::Acquire))
-        } else {
-            (mtime_policy.lower_mtime(raw_mtime), 0)
-        };
+        let raw = (self.mtime.load(Ordering::Acquire), self.mtime_nsec.load(Ordering::Acquire));
+        let (mtime, mtime_nsec) = if in_upper || explicit { raw } else { mtime_policy.lower_mtime(raw) };
+        let ctime_ns = self.ctime_ns.load(Ordering::Acquire);
         let nlink = match self.kind {
             // Merged directories MUST report st_nlink = 1 so GNU/BSD `find` & `fts`
             // disable subdirectory-count leaf optimization and descend into lower trees.
@@ -141,9 +141,16 @@ impl Inode {
             gid,
             mtime,
             mtime_nsec,
-            ctime: mtime,
+            ctime: (ctime_ns / 1_000_000_000) as i64,
+            ctime_nsec: (ctime_ns % 1_000_000_000) as u32,
             atime: mtime,
         }
+    }
+
+    /// Record a change: every mutation of content, size, mode, times, name or children calls this.
+    #[inline]
+    pub fn touch(&self) {
+        self.ctime_ns.store(wall_clock_ns(), Ordering::Release);
     }
 
     #[inline]
@@ -220,6 +227,9 @@ struct SlabInner {
     live_count: usize,
     /// Minimum generation assigned to newly allocated slots (bumped on rollback / switch_base).
     min_generation: u64,
+    /// `ctime` of inodes in never-used slots: the slab's creation or last generation bump. A
+    /// reused slot gets the current time instead, so its number never repeats an older `ctime`.
+    base_ctime_ns: u64,
 }
 
 /// Generational inode slab with O(1) lookup and free-list reuse.
@@ -245,6 +255,7 @@ impl InodeSlab {
             size: AtomicU64::new(0),
             mtime: AtomicI64::new(root_mtime),
             mtime_nsec: AtomicU32::new(0),
+            ctime_ns: AtomicU64::new(wall_clock_ns()),
             has_explicit_mtime: AtomicBool::new(false),
             mode: AtomicU32::new(0o755),
             in_upper: AtomicBool::new(false),
@@ -278,6 +289,7 @@ impl InodeSlab {
                 free_list: Vec::new(),
                 live_count: 1,
                 min_generation: 1,
+                base_ctime_ns: wall_clock_ns(),
             }),
         }
     }
@@ -302,10 +314,10 @@ impl InodeSlab {
     pub fn alloc(&self, init: InodeInit) -> Arc<Inode> {
         let mut g = self.inner.write().unwrap();
         let min_gen = g.min_generation;
-        let (idx, generation) = if let Some(free_idx) = g.free_list.pop() {
+        let (idx, generation, ctime_ns) = if let Some(free_idx) = g.free_list.pop() {
             let slot = &mut g.slots[free_idx];
             slot.generation = slot.generation.saturating_add(1).max(min_gen).max(1);
-            (free_idx, slot.generation)
+            (free_idx, slot.generation, wall_clock_ns())
         } else {
             let idx = g.slots.len();
             let generation = min_gen.max(1);
@@ -313,7 +325,7 @@ impl InodeSlab {
                 generation,
                 node: None,
             });
-            (idx, generation)
+            (idx, generation, g.base_ctime_ns)
         };
 
         let dir = if init.kind == FileType::Directory {
@@ -335,6 +347,7 @@ impl InodeSlab {
             size: AtomicU64::new(init.size),
             mtime: AtomicI64::new(init.mtime),
             mtime_nsec: AtomicU32::new(init.mtime_nsec),
+            ctime_ns: AtomicU64::new(ctime_ns),
             has_explicit_mtime: AtomicBool::new(init.has_explicit_mtime),
             mode: AtomicU32::new(init.mode & 0o7777),
             in_upper: AtomicBool::new(init.in_upper),
@@ -376,9 +389,10 @@ impl InodeSlab {
 
     /// Bump the generation epoch across all slots and live inodes (including `ROOT_INO`),
     /// guaranteeing that every inode allocated or queried after `rollback` or `switch_base`
-    /// carries a strictly greater `generation` than before.
+    /// carries a strictly greater `generation` and a newer `ctime` than before.
     pub fn bump_all_generations(&self) {
         let mut g = self.inner.write().unwrap();
+        g.base_ctime_ns = wall_clock_ns();
         g.min_generation = g.min_generation.saturating_add(1).max(1);
         let floor = g.min_generation;
         for slot in g.slots.iter_mut().skip(1) {
@@ -386,6 +400,7 @@ impl InodeSlab {
             slot.generation = next;
             if let Some(ref node) = slot.node {
                 node.generation.store(next, Ordering::Release);
+                node.touch();
             }
         }
     }
@@ -578,5 +593,23 @@ mod tests {
         dir.parent_ino.store(0, Ordering::Release);
         assert!(!slab.is_attached(child.ino));
         assert_eq!(slab.path_of(child.ino), None);
+    }
+
+    /// A freed slot reused for another file never repeats the earlier file's `ctime`, while a
+    /// never-used slot gets the slab's base time.
+    #[test]
+    fn a_reused_slot_gets_a_newer_ctime() {
+        let slab = InodeSlab::new_with_root(Vec::new(), 1_700_000_000);
+        let init = |name: &str| InodeInit::new(FileType::Regular, ROOT_INO, name.into(), 0o644, 100);
+        let first = slab.alloc(init("a"));
+        let fresh = slab.alloc(init("b"));
+        assert_eq!(first.ctime_ns.load(Ordering::Acquire), fresh.ctime_ns.load(Ordering::Acquire), "fresh slots share the base time");
+        first.touch();
+        let seen = first.ctime_ns.load(Ordering::Acquire);
+        slab.free(first.ino);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let reused = slab.alloc(init("c"));
+        assert_eq!(reused.ino, first.ino);
+        assert!(reused.ctime_ns.load(Ordering::Acquire) > seen);
     }
 }
