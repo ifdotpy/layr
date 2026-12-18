@@ -1933,14 +1933,9 @@ fn settle_restored_outputs(
         }
     }
     let root = dir.canonicalize()?;
-    let mut by_exact: std::collections::HashMap<SystemTime, Vec<&str>> = std::collections::HashMap::new();
-    let mut by_sec: std::collections::HashMap<u64, Vec<&str>> = std::collections::HashMap::new();
-    for (p, &req) in replayed {
-        by_exact.entry(req).or_default().push(p.as_str());
-        if let Ok(d) = req.duration_since(UNIX_EPOCH) { by_sec.entry(d.as_secs()).or_default().push(p.as_str()); }
-    }
+    let mut hit_exact: std::collections::HashSet<SystemTime> = std::collections::HashSet::new();
+    let mut hit_sec: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut newest: Option<i64> = None;
-    let mut ambiguous: BTreeSet<String> = BTreeSet::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for e in fs::read_dir(&d)? {
@@ -1960,18 +1955,20 @@ fn settle_restored_outputs(
             } else { lmeta };
             let modified = meta.modified()?;
             if modified >= fresh { return Err(std::io::Error::other(format!("cached output {} is not older than this machine's clock", path.display()))); }
-            if let Some(ps) = by_exact.remove(&modified) { ambiguous.extend(ps.iter().map(|&s| s.to_owned())); }
-            if (!by_exact.is_empty() || !by_sec.is_empty()) && path.file_name().is_some_and(|n| n == ".ninja_log")
-                && let Ok(text) = fs::read_to_string(&path)
-            {
-                let v5 = text.lines().next() == Some("# ninja log v5");
-                for line in text.lines().skip(1) {
-                    if let Some(Ok(raw)) = line.split('\t').nth(2).map(str::parse::<u64>) && raw > 0 {
-                        let secs_only = v5 && raw < 1_000_000_000_000;
-                        let dur = if secs_only { Duration::from_secs(raw) } else { Duration::from_nanos(raw) };
-                        if let Some(at) = UNIX_EPOCH.checked_add(dur) {
-                            if let Some(ps) = by_exact.remove(&at) { ambiguous.extend(ps.iter().map(|&s| s.to_owned())); }
-                            if secs_only && let Some(ps) = by_sec.remove(&raw) { ambiguous.extend(ps.iter().map(|&s| s.to_owned())); }
+            if !replayed.is_empty() {
+                hit_exact.insert(modified);
+                if path.file_name().is_some_and(|n| n == ".ninja_log")
+                    && let Ok(text) = fs::read_to_string(&path)
+                {
+                    let v5 = text.lines().next() == Some("# ninja log v5");
+                    for line in text.lines().skip(1) {
+                        if let Some(Ok(raw)) = line.split('\t').nth(2).map(str::parse::<u64>) && raw > 0 {
+                            let secs_only = v5 && raw < 1_000_000_000_000;
+                            let dur = if secs_only { Duration::from_secs(raw) } else { Duration::from_nanos(raw) };
+                            if let Some(at) = UNIX_EPOCH.checked_add(dur) {
+                                hit_exact.insert(at);
+                                if secs_only { hit_sec.insert(raw); }
+                            }
                         }
                     }
                 }
@@ -1982,14 +1979,20 @@ fn settle_restored_outputs(
             }
         }
     }
-    Ok((newest, ambiguous.into_iter().collect()))
+    let ambiguous = replayed.iter()
+        .filter(|(_, req)| hit_exact.contains(req) || req.duration_since(UNIX_EPOCH).ok().is_some_and(|d| hit_sec.contains(&d.as_secs())))
+        .map(|(p, _)| p.clone())
+        .collect();
+    Ok((newest, ambiguous))
 }
 
 /// Verify that every regular file in a forked live mtime cache copy kept its donor's exact mtime.
-/// Rejects copies where best-effort timestamp preservation failed or truncated timestamps.
+/// Fails closed if the donor directory is missing/unreadable or any copied file's timestamp drifted.
 fn verify_donor_copy_mtimes(copy_dir: &Path, donor_dir: &Path) -> Result<()> {
-    let (Ok(cc), Ok(dc)) = (copy_dir.canonicalize(), donor_dir.canonicalize()) else { return Ok(()); };
-    if cc == dc || !dc.is_dir() { return Ok(()); }
+    let cc = copy_dir.canonicalize().with_context(|| format!("canonicalize live cache copy {}", copy_dir.display()))?;
+    let dc = donor_dir.canonicalize().with_context(|| format!("donor cache {} unavailable", donor_dir.display()))?;
+    if !dc.is_dir() { bail!("donor cache {} is not a directory", donor_dir.display()); }
+    if cc == dc { return Ok(()); }
     let mut stack = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
         for e in fs::read_dir(cc.join(&rel))? {

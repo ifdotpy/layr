@@ -261,19 +261,25 @@ runs:
                     if printf '%s\n' "${OUT}" | grep -Fq "warm_hit=true"; then USE_LAYR="true"; BACKEND="s3"; continue; fi
                   fi
                 fi
-                # Cold start: resolve the declared path from layr.toml (defaulting to cache name) and seed if missing or empty.
+                # Cold start: resolve the declared path from layr.toml (defaulting to cache name only when undeclared) and seed if missing or empty.
                 CACHE_REL="${FALLBACK_CACHE}"
-                if [ -f "${INPUT_WORKSPACE}/layr.toml" ] && command -v python3 >/dev/null 2>&1; then
-                  DECL_PATH="$(python3 -c 'import sys, tomllib
-try:
-    c = tomllib.load(open(sys.argv[1], "rb")).get("caches", {}).get(sys.argv[2], {})
-    p = c.get("path")
-    if isinstance(p, str) and p: print(p)
-except Exception:
-    pass' "${INPUT_WORKSPACE}/layr.toml" "${FALLBACK_CACHE}" 2>/dev/null || true)"
-                  if [ -n "${DECL_PATH}" ]; then CACHE_REL="${DECL_PATH}"; fi
+                if [ -f "${INPUT_WORKSPACE}/layr.toml" ]; then
+                  if ! command -v python3 >/dev/null 2>&1; then
+                    echo "::warning::python3 unavailable; skipping cold seed for '${FALLBACK_CACHE}'." >&2
+                    continue
+                  fi
+                  if ! DECL_OUT="$(python3 -c 'import sys, tomllib; c = tomllib.load(open(sys.argv[1], "rb")).get("caches", {}); e = c.get(sys.argv[2]); print(e["path"] if isinstance(e, dict) and isinstance(e.get("path"), str) else ("__UNDECLARED__" if e is None else "__INVALID__"))' "${INPUT_WORKSPACE}/layr.toml" "${FALLBACK_CACHE}" 2>/dev/null)"; then
+                    echo "::warning::Layr skipped cold seed for '${FALLBACK_CACHE}': failed to parse layr.toml." >&2
+                    continue
+                  fi
+                  if [ "${DECL_OUT}" = "__INVALID__" ]; then
+                    echo "::warning::Layr skipped cold seed for '${FALLBACK_CACHE}': invalid declaration in layr.toml." >&2
+                    continue
+                  elif [ "${DECL_OUT}" != "__UNDECLARED__" ] && [ -n "${DECL_OUT}" ]; then
+                    CACHE_REL="${DECL_OUT}"
+                  fi
                 fi
-                if [[ "${CACHE_REL}" == /* || "${CACHE_REL}" == *\\* || "${CACHE_REL}" == *..* ]]; then
+                if [[ -z "${CACHE_REL}" || "${CACHE_REL}" == /* || "${CACHE_REL}" == *\\* || "/${CACHE_REL}/" == */../* || "${CACHE_REL}" == "." ]]; then
                   echo "::warning::Layr skipped cold seed for invalid cache path '${CACHE_REL}'." >&2
                   continue
                 fi

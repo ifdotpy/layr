@@ -96,7 +96,8 @@ pub struct OverlaySnapshot {
     pub entries: Vec<SnapshotEntry>,
     pub dirty_paths: HashSet<String>,
     pub managed_links: BTreeMap<String, String>,
-    pub legacy_moved_links: BTreeMap<String, Vec<String>>,
+    /// Persistent per-link identity (`link_id -> path`) at this checkpoint for exact legacy rename rollback.
+    pub managed_link_ids: BTreeMap<u64, String>,
 }
 
 /// Manages `<state_dir>/epochs/` directories, CoW upper files, and checkpoint snapshots.

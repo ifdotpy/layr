@@ -74,17 +74,11 @@ runs:
         fi
         echo "${WARM_JSON}"
         if command -v python3 >/dev/null 2>&1; then
-          COLD_CACHES="$(python3 -c 'import json, sys
-d = json.loads(sys.argv[1])
-caches = d.get("caches", d) if isinstance(d, dict) else {}
-for k, v in caches.items():
-    if isinstance(v, str) and v.startswith("cold"):
-        print(k)' "${WARM_JSON}" 2>/dev/null || true)"
-          for C in ${COLD_CACHES}; do
-            layr cache save "${C}" || true
-          done
-        elif printf '%s\n' "${WARM_JSON}" | grep -Eq ':[[:space:]]*"cold'; then
-          if [ -n "${LAYR_CACHE_NAME}" ]; then layr cache save "${LAYR_CACHE_NAME}" || true; else layr cache save || true; fi
+          while IFS= read -r C; do
+            [ -n "${C}" ] && layr cache save "${C}" || true
+          done < <(python3 -c 'import json, sys; d = json.loads(sys.argv[1]); cs = d.get("caches", d) if isinstance(d, dict) else {}; [print(k) for k, v in cs.items() if isinstance(v, str) and v.startswith("cold")]' "${WARM_JSON}" 2>/dev/null)
+        else
+          echo "::warning::python3 unavailable; skipping automatic cold-cache seeding after warm." >&2
         fi
 
     - name: Save and push warm build caches to Layr Cloud

@@ -313,6 +313,10 @@ impl<'a> LineQuery<'a> {
     }
 
     fn has_tracked_dir(&mut self, oid: &str, dir: &str) -> bool {
+        if oid.len() != 40 {
+            let Ok(Some(commit)) = self.repo.get_commit(oid) else { return false; };
+            return self.repo.has_private_dir(&commit.layer, &commit.tree_id, dir).unwrap_or(false);
+        }
         self.walk_entry(oid, dir).ok().flatten().is_some_and(|(_, mode)| mode == 0o040000)
     }
 
@@ -779,6 +783,14 @@ impl Repo {
         } else {
             self.read_private_file(&commit.layer, &commit.tree_id, &norm)
         }
+    }
+
+    fn has_private_dir(&self, layer: &str, tree_id: &str, dir: &str) -> Result<bool> {
+        let keys = self.layer_keys()?;
+        let plain = self.get_private_object_any_key(layer, "tree", &ObjectId::from_hex(tree_id)?, keys.get(layer))?;
+        let tree: layr_objects::Tree = serde_json::from_slice(&plain)?;
+        let prefix = format!("{dir}/");
+        Ok(tree.entries.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix)))
     }
 
     fn read_private_file(&self, layer: &str, tree_id: &str, norm: &str) -> Result<Option<(Vec<u8>, u32)>> {
