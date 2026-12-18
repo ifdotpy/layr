@@ -3035,8 +3035,18 @@ impl LineVfs {
             if reloc.is_none() { staying.insert(p.as_str()); }
             plan.push((p.as_str(), t.as_str(), id, reloc));
         }
+        loop {
+            let mut changed = false;
+            for (p, _, _, reloc) in &mut plan {
+                if reloc.is_some_and(|orig| staying.contains(orig)) {
+                    *reloc = None;
+                    changed |= staying.insert(*p);
+                }
+            }
+            if !changed { break; }
+        }
         let mut ordered: Vec<(String, String, u64, bool)> = plan.into_iter().map(|(p, t, id, reloc)| {
-            if let Some(orig) = reloc && !staying.contains(orig) {
+            if let Some(orig) = reloc {
                 (orig.to_string(), t.to_string(), id, true)
             } else {
                 (p.to_string(), t.to_string(), id, snap.managed_links.contains_key(p))

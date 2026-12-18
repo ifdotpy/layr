@@ -3242,10 +3242,41 @@ mod tests {
         vfs2.switch_base(layers.clone(), Some(base), false).unwrap();
         vfs2.unmount();
         drop(vfs2);
-        let reopened2 = open_vfs("compact-ml", st2, pool2, tc2, layers, base);
+        let reopened2 = open_vfs("compact-ml", st2, pool2.clone(), tc2.clone(), layers, base);
         let d_attr = reopened2.lookup(ROOT_INO, "d").unwrap();
         assert_eq!(d_attr.kind, FileType::Directory);
         assert_eq!(reopened2.lookup(d_attr.ino, "cache").unwrap().kind, FileType::Symlink);
         reopened2.unmount();
+
+        // 5. Chained legacy renames (`b->a`, `c->b`) followed by reusing `c->Z`: rolling back
+        //    propagates `staying` backward so all three links (`a->X`, `b->Y`, `c->Z`) survive.
+        let st3 = dir.join("state-chain-ml");
+        std::fs::create_dir_all(&st3).unwrap();
+        {
+            let mut j = crate::journal::MetadataJournal::open_and_replay(&st3.join("journal.bin")).unwrap().0;
+            for op in [
+                crate::journal::JournalOp::ManagedLink { path: "b".into(), target: "/tmp/X".into(), mtime_ns: 0 },
+                crate::journal::JournalOp::ManagedLink { path: "c".into(), target: "/tmp/Y".into(), mtime_ns: 0 },
+                crate::journal::JournalOp::EpochPush { epoch_id: 0, label: "cp0".into(), timestamp: base },
+                crate::journal::JournalOp::Rename { from: "b".into(), to: "a".into(), mtime_ns: 0 },
+                crate::journal::JournalOp::Rename { from: "c".into(), to: "b".into(), mtime_ns: 0 },
+                crate::journal::JournalOp::ManagedLink { path: "c".into(), target: "/tmp/Z".into(), mtime_ns: 0 },
+            ] { j.append(&op).unwrap(); }
+            j.sync().unwrap();
+        }
+        let vfs3 = open_vfs("chain-ml", st3.clone(), pool2.clone(), tc2.clone(), vec![], base);
+        vfs3.rollback(0).unwrap();
+        let ml = vfs3.managed_links();
+        assert_eq!(ml.get("a").map(String::as_str), Some("/tmp/X"));
+        assert_eq!(ml.get("b").map(String::as_str), Some("/tmp/Y"));
+        assert_eq!(ml.get("c").map(String::as_str), Some("/tmp/Z"));
+        vfs3.unmount();
+        drop(vfs3);
+        let reopened3 = open_vfs("chain-ml", st3, pool2, tc2, vec![], base);
+        let ml2 = reopened3.managed_links();
+        assert_eq!(ml2.get("a").map(String::as_str), Some("/tmp/X"));
+        assert_eq!(ml2.get("b").map(String::as_str), Some("/tmp/Y"));
+        assert_eq!(ml2.get("c").map(String::as_str), Some("/tmp/Z"));
+        reopened3.unmount();
     }
 }
