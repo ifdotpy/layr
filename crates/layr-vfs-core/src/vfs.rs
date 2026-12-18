@@ -609,9 +609,10 @@ impl LineVfs {
         // A managed link is no content: only the lower entry it uncovers or hides is a change.
         let dirty = !is_managed || shadows_lower;
         if dirty && let Some(p) = &rel_path { self.mark_dirty_path(p); }
-        let changed = self.mtime_policy.upper_mtime();
+        // The parent lock orders the records of its entries as their times: replay sets the same.
         {
             let mut pst = parent_node.state.lock().unwrap();
+            let changed = self.mtime_policy.upper_mtime();
             let dir = pst.dir.as_mut().ok_or(VfsError::NotDir)?;
             if dir.children.get(name).copied() != Some(child.ino) { return Err(VfsError::NotFound); }
             if let Some(path) = rel_path.clone() {
@@ -627,6 +628,7 @@ impl LineVfs {
             dir.children.remove(name);
             if shadows_lower { dir.whiteouts.insert(name.to_string()); }
             dir.version = dir.version.saturating_add(1);
+            parent_node.entries_changed(changed);
         }
         {
             let mut cst = child.state.lock().unwrap();
@@ -636,7 +638,6 @@ impl LineVfs {
         child.parent_ino.store(0, Ordering::Release);
         if !expect_dir { child.nlink.store(0, Ordering::Release); }
         child.touch();
-        parent_node.entries_changed(changed);
         if child.lookup_count() == 0 { self.reclaim_inode(&child); }
         if is_managed && let Some(p) = &rel_path { self.managed_links.write().unwrap().remove(p); }
         if !dirty { self.fsmonitor.bump_clock(); }
@@ -876,9 +877,11 @@ impl LineVfs {
     /// Persisted in `JournalOp::ManagedLink` so it survives `save`, `goto`, `reset`,
     /// `switch_base`, `rollback`, compaction, and daemon restarts. Does NOT pollute
     /// `dirty_paths()` or `OverlapRegistry`.
+    /// It excludes every other change, as [`Self::remove_managed_link`] does, so each record of a
+    /// directory's entries comes in the order of their times.
     pub fn set_managed_link(&self, rel_path: &str, target: &str) -> VfsResult<FileAttr> {
         let rel_path = normalize_rel_path(rel_path)?;
-        let _eg = self.epoch_lock.read().unwrap();
+        let _eg = self.epoch_lock.write().unwrap();
         self.ensure_writable()?;
         // Each mount installs its links again: the same link changes nothing.
         if self.managed_links.read().unwrap().get(&rel_path).is_some_and(|t| t == target)
@@ -905,23 +908,24 @@ impl LineVfs {
     }
 
     /// Remove a managed link. A lower entry it shadowed shows again, unlike after a POSIX unlink.
+    /// A name that now holds anything else keeps it; only the registry forgets the link.
     pub fn remove_managed_link(&self, rel_path: &str) -> VfsResult<()> {
         let rel_path = normalize_rel_path(rel_path)?;
-        let _eg = self.epoch_lock.read().unwrap();
+        let _eg = self.epoch_lock.write().unwrap();
         self.ensure_writable()?;
-        let parent = self.resolve_parent_dir(&rel_path, None).ok().and_then(|(ino, base)| self.slab.get(ino).zip(Some(base)));
-        let present = parent.as_ref().is_some_and(|(dir, base)| {
-            dir.state.lock().unwrap().dir.as_ref().is_some_and(|d| d.children.contains_key(base))
-        });
+        let link = self.resolve_path_ino(&rel_path).and_then(|ino| self.slab.get(ino))
+            .filter(|node| node.state.lock().unwrap().is_managed_link);
+        if link.is_none() && !self.managed_links.read().unwrap().contains_key(&rel_path) { return Ok(()); }
         let changed = self.mtime_policy.upper_mtime();
         // Recorded first: a failed record keeps the link, its registry entry and its parent's time.
         self.append_journal(&JournalOp::RemoveManagedLink {
-            path: rel_path.clone(), mtime_ns: if present { time_ns(changed) } else { 0 }, whiteout: false,
+            path: rel_path.clone(), mtime_ns: if link.is_some() { time_ns(changed) } else { 0 }, whiteout: false,
         })?;
         self.managed_links.write().unwrap().remove(&rel_path);
-        if let Some((dir, base)) = parent.filter(|_| present) {
-            self.detach_child_by_name(dir.ino, &base)?;
-            dir.entries_changed(changed);
+        if link.is_some() {
+            let (parent, base) = self.resolve_parent_dir(&rel_path, None)?;
+            self.detach_child_by_name(parent, &base)?;
+            self.slab.get(parent).ok_or(VfsError::NotFound)?.entries_changed(changed);
         }
         self.fsmonitor.bump_clock();
         Ok(())
@@ -1821,6 +1825,8 @@ impl LineVfs {
 
     /// Truncate regular file `node` to `new_size`; `commit` records the upper file and epoch and
     /// sets the inode's size. A shrink commits before it cuts, so a failed record keeps every byte.
+    /// Once committed, the shrink has happened: reads stop at the recorded size, so cutting the
+    /// upper file only frees space, and a failed cut must not tell the kernel the old size holds.
     /// A growth first cuts bytes no record covers, so it exposes zeros, and gives back what it
     /// added when its record fails.
     ///
@@ -1835,9 +1841,10 @@ impl LineVfs {
                 && let Some(rel) = st.upper_rel_path.clone()
             {
                 let abs = self.epochs.read().unwrap().resolve_upper_path(&rel);
+                let f = OpenOptions::new().write(true).open(&abs)?;
                 commit(rel, active_epoch)?;
                 self.fd_cache.drop_all_for_ino(node.ino);
-                OpenOptions::new().write(true).open(&abs)?.set_len(0)?;
+                cut_committed(&f, 0);
                 return Ok(());
             }
             // Lower file OR frozen epoch file -> directly create empty 0-byte upper file!
@@ -1860,7 +1867,7 @@ impl LineVfs {
         let old_size = node.size.load(Ordering::Acquire);
         if new_size <= old_size {
             commit(rel, ep)?;
-            f.set_len(new_size)?;
+            cut_committed(&f, new_size);
         } else {
             trim_unrecorded(&f, old_size)?;
             f.set_len(new_size)?;
@@ -2562,7 +2569,8 @@ impl LineVfs {
                     return None;
                 }
                 let urel = node.state.lock().unwrap().upper_rel_path.clone()?;
-                let cur_bytes = fs::read(self.epochs.read().unwrap().resolve_upper_path(&urel)).ok()?;
+                let mut cur_bytes = fs::read(self.epochs.read().unwrap().resolve_upper_path(&urel)).ok()?;
+                cur_bytes.truncate(usize::try_from(cur_sz).ok()?);
                 if let LowerRef::GitBlob(oid) = &new_lref {
                     return (layr_objects::git_hash(layr_objects::GitObjKind::Blob, &cur_bytes) == *oid)
                         .then_some((new_lref, cur_bytes.len() as u64));
@@ -2726,8 +2734,12 @@ impl LineVfs {
                     let _ = self.materialize_managed_link(&norm, target, Some(ns_time(*mtime_ns)).filter(|t| *t != (0, 0)));
                 }
                 JournalOp::RemoveManagedLink { path, mtime_ns, whiteout } => {
-                    if let Ok(norm) = normalize_rel_path(path) { self.managed_links.write().unwrap().remove(&norm); }
-                    self.replay_unlink(path, *mtime_ns, *whiteout)?;
+                    let Ok(norm) = normalize_rel_path(path) else { continue };
+                    self.managed_links.write().unwrap().remove(&norm);
+                    // As live: a name that holds anything else keeps it.
+                    if self.resolve_path_ino(&norm).and_then(|ino| self.slab.get(ino)).is_none_or(|n| n.state.lock().unwrap().is_managed_link) {
+                        self.replay_unlink(&norm, *mtime_ns, *whiteout)?;
+                    }
                 }
                 JournalOp::Create { path, upper_file, epoch, mode, mtime, mtime_nsec } => {
                     let norm = normalize_rel_path(path)?;
@@ -3078,6 +3090,12 @@ fn require_regular(node: &Inode, action: &str) -> VfsResult<()> {
         FileType::Directory => Err(VfsError::IsDir),
         _ => Err(VfsError::InvalidInput(format!("cannot {action} non-regular file"))),
     }
+}
+
+/// Free the bytes past a committed shrink to `size`. They stay unreadable when this fails, and the
+/// next growth or write past `size` cuts them first ([`trim_unrecorded`]).
+fn cut_committed(file: &File, size: u64) {
+    if let Err(e) = file.set_len(size) { eprintln!("warning: layrfs: cannot free bytes past a truncate to {size}: {e}"); }
 }
 
 /// Cut bytes past the recorded `size` (a write or truncate whose record failed can leave them), so

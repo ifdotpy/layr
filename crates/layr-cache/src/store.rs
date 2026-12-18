@@ -2350,26 +2350,28 @@ pub fn sync_workspace_source_mtimes_from_git_checked(
 ) -> Result<SourceMtimeSyncReport> {
     if !root.is_dir() { return Ok(SourceMtimeSyncReport::default()); }
     let git = |args: &[&str]| git_out(root, args);
-    let cache = Path::new(cache);
     let paths = || -> Option<(SourcePaths, HashSet<String>, Vec<String>)> {
         let mut changed = HashSet::new();
         if warm != head {
             let diff = git(&["diff", "--name-only", "--no-renames", "-z", warm, head])?;
             changed.extend(std::str::from_utf8(&diff).ok()?.split_terminator('\0').map(str::to_owned));
         }
-        // Untracked names are never given a time, yet each is new to the directories above it,
-        // which do get one. The cache and its staging siblings (`.tmp-*`) are no source.
-        let (status, mut untracked) = (git(&["status", "--porcelain", "--no-renames", "--untracked-files=normal", "-z"])?, Vec::new());
+        let status = git(&["status", "--porcelain", "--no-renames", "--untracked-files=no", "-z"])?;
         for entry in std::str::from_utf8(&status).ok()?.split_terminator('\0') {
-            match entry.split_at_checked(3)? {
-                ("?? ", name) => {
-                    let p = Path::new(name);
-                    let staging = p.parent() == cache.parent() && p.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b".tmp-"));
-                    if !p.starts_with(cache) && !staging { untracked.push(name.to_owned()); }
-                }
-                (_, name) => { changed.insert(name.to_owned()); }
-            }
+            changed.insert(entry.split_at_checked(3)?.1.to_owned());
         }
+        // Untracked files are never given a time, yet each is new to the directories above it,
+        // which do get one. List every file, since Git folds a directory without tracked files
+        // into one name. The cache and its staging siblings (`.tmp-*`) are no source.
+        let (dir, mut staging) = (cache.rsplit_once('/').map_or("", |(dir, _)| dir), String::from(":(exclude)"));
+        for c in dir.chars() {
+            if matches!(c, '\\' | '*' | '?' | '[') { staging.push('\\'); }
+            staging.push(c);
+        }
+        staging.push_str(if dir.is_empty() { ".tmp-*" } else { "/.tmp-*" });
+        let cache = format!(":(exclude,literal){cache}");
+        let others = git(&["ls-files", "--others", "--exclude-standard", "-z", "--", &cache, &staging])?;
+        let untracked = std::str::from_utf8(&others).ok()?.split_terminator('\0').map(str::to_owned).collect();
         let (mut blobs, mut warm_links) = (Vec::new(), HashSet::new());
         for (path, oid) in git_tree(root, head)? {
             match oid {

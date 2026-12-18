@@ -64,6 +64,8 @@ fn ninja_log_records_bound_the_baseline_or_fail_closed() {
 ///   a file. Its time is old, so only the restore can mark it changed.
 /// - `untracked`: the file it gains is one Git does not track (`rev5af3/untracked.sh`). The
 ///   directory gets a new time, and the file keeps its own.
+/// - `bare`, `bare-nested`: the same without any tracked file in the directory, which Git status
+///   folds into `watched/` (`rev5af4/untracked.sh`, `rev5af4/nested.sh`).
 #[test]
 fn git_install_marks_changed_inputs_and_their_directories_newer_than_outputs() {
     use crate::{store::install_git_cache, CacheOriginMeta, PlatformKey};
@@ -82,19 +84,27 @@ fn git_install_marks_changed_inputs_and_their_directories_newer_than_outputs() {
         ("nested", "mkdir watched/sub && echo C >watched/sub/C", "A\nsub\n"),
         ("deleted", "rm watched/A", ""),
         ("untracked", "echo B >watched/B", "A\nB\n"),
+        ("bare", "echo B >watched/B", "B\nsub\n"),
+        ("bare-nested", "echo B >watched/sub/B", "B\n"),
     ] {
         let root = Cleanup(std::env::temp_dir().join(format!("layr-ninja-git-{case}-{}", rand::random::<u64>())));
         fs::create_dir_all(root.0.join("out")).unwrap();
-        let rule = if matches!(case, "control" | "zero") { "cp ../input result\nbuild result: gen ../input" } else { "ls ../watched >result\nbuild result: gen ../watched" };
+        let rule = match case {
+            "control" | "zero" => "cp ../input result\nbuild result: gen ../input",
+            "bare-nested" => "ls ../watched/sub >result\nbuild result: gen ../watched/sub",
+            _ => "ls ../watched >result\nbuild result: gen ../watched",
+        };
         fs::write(root.0.join("out/build.ninja"), format!("rule gen\n  command = {rule}\n")).unwrap();
-        let warm = run(&root.0, "git init -q && mkdir watched && echo A >input && echo A >watched/A && git add input watched && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm warm --no-verify && git write-tree && ninja -C out >&2 && mv out saved");
+        let add = if case.starts_with("bare") { "mkdir -p watched/sub && git add input" } else { "mkdir watched && echo A >watched/A && git add input watched" };
+        let warm = run(&root.0, &format!("git init -q && echo A >input && {add} && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm warm --no-verify && git write-tree && ninja -C out >&2 && mv out saved"));
         run(&root.0, edit);
         if case == "zero" {
             fs::write(root.0.join("saved/other"), "").unwrap();
             at(&root.0.join("saved/other"), UNIX_EPOCH + Duration::from_nanos(5));
         }
-        for p in ["input", "watched", "watched/B"].iter().filter(|p| root.0.join(p).exists()) { at(&root.0.join(p), old); }
-        let head = run(&root.0, if case == "untracked" { "git write-tree" } else { "git add -A -- input watched && git write-tree" });
+        let untracked = ["watched/B", "watched/sub/B"].map(|p| root.0.join(p)).into_iter().filter(|p| p.exists());
+        for p in ["input", "watched", "watched/sub", "watched/B", "watched/sub/B"].iter().filter(|p| root.0.join(p).exists()) { at(&root.0.join(p), old); }
+        let head = run(&root.0, if case == "untracked" || case.starts_with("bare") { "git write-tree" } else { "git add -A -- input watched && git write-tree" });
         let mut meta = CacheOriginMeta::verified(warm.trim(), "ninja", &platform, Path::new("out"));
         meta.baseline_mtime = 1_700_000_000;
         meta.save(&root.0.join("saved")).unwrap();
@@ -102,6 +112,8 @@ fn git_install_marks_changed_inputs_and_their_directories_newer_than_outputs() {
         install_git_cache(&root.0.join("saved"), &root.0, &decl, &platform, meta.baseline_mtime, warm.trim(), head.trim()).unwrap();
         run(&root.0, "ninja -C out >&2");
         assert_eq!(fs::read_to_string(root.0.join("out/result")).unwrap(), expected, "{case}");
-        if case == "untracked" { assert_eq!(fs::metadata(root.0.join("watched/B")).unwrap().modified().unwrap(), old); }
+        if case == "untracked" || case.starts_with("bare") {
+            for p in untracked { assert_eq!(fs::metadata(p).unwrap().modified().unwrap(), old, "{case}"); }
+        }
     }
 }

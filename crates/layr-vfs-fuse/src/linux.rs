@@ -310,8 +310,6 @@ pub struct LayrFuseFs {
     cfg: FuseMountConfig,
     attr_ttl: Duration,
     use_uring_requested: bool,
-    /// Writable handles bypass the page cache (`FUSE_DIRECT_IO_ALLOW_MMAP` was negotiated).
-    direct_writes: bool,
     negotiated_no_opendir: AtomicBool,
     negotiated_uring: AtomicBool,
     dir_cursors: DirCursorCache,
@@ -322,7 +320,6 @@ impl std::fmt::Debug for LayrFuseFs {
         f.debug_struct("LayrFuseFs")
             .field("line_name", &self.vfs.line_name())
             .field("mount_point", &self.cfg.mount_point)
-            .field("direct_writes", &self.direct_writes)
             .field(
                 "no_opendir",
                 &self.negotiated_no_opendir.load(Ordering::Relaxed),
@@ -341,7 +338,6 @@ impl LayrFuseFs {
             cfg,
             attr_ttl,
             use_uring_requested,
-            direct_writes: false,
             negotiated_no_opendir: AtomicBool::new(false),
             negotiated_uring: AtomicBool::new(false),
             dir_cursors: DirCursorCache::new(DIR_CURSOR_CACHE_CAPACITY),
@@ -353,8 +349,10 @@ impl LayrFuseFs {
         &self.vfs
     }
 
-    fn file_open_flags(&self, open_flags: i32) -> FopenFlags {
-        if self.direct_writes && open_flags & libc::O_ACCMODE != libc::O_RDONLY {
+    /// Writable handles bypass the page cache, so bytes the core refuses or cuts short never show
+    /// in it ([`require_direct_io_mmap`]).
+    fn file_open_flags(open_flags: i32) -> FopenFlags {
+        if open_flags & libc::O_ACCMODE != libc::O_RDONLY {
             FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_DIRECT_IO
         } else {
             FopenFlags::FOPEN_KEEP_CACHE
@@ -474,7 +472,8 @@ impl Filesystem for LayrFuseFs {
         let _ = config.set_max_readahead(MAX_IO_SIZE);
 
         // Every open reaches `open`, which picks the handle's cache mode (no `FUSE_NO_OPEN_SUPPORT`).
-        self.direct_writes = config.add_capabilities(InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP).is_ok();
+        require_direct_io_mmap(caps)?;
+        let _ = config.add_capabilities(InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP);
 
         if caps.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT) {
             let _ = config.add_capabilities(InitFlags::FUSE_NO_OPENDIR_SUPPORT);
@@ -631,7 +630,7 @@ impl Filesystem for LayrFuseFs {
     }
 
     fn open(&self, _req: &Request, _ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        reply.opened(FileHandle(0), self.file_open_flags(flags.0));
+        reply.opened(FileHandle(0), Self::file_open_flags(flags.0));
     }
 
     fn read(
@@ -984,7 +983,7 @@ impl Filesystem for LayrFuseFs {
                     &fuse_attr,
                     Generation(attr.generation),
                     FileHandle(0),
-                    self.file_open_flags(flags),
+                    Self::file_open_flags(flags),
                 );
             }
             Err(e) => reply.error(vfs_err_to_errno(e)),
@@ -1139,7 +1138,8 @@ impl FuseHub {
         // returning to the caller.
         if let Err(err) = wait_until_mount_ready(&cfg.mount_point) {
             let _ = bg.umount();
-            let _ = bg.join();
+            // A session that refused the kernel (`init`) says why.
+            let err = bg.join().map_or_else(anyhow::Error::from, |()| err);
             return Err(err).with_context(|| {
                 format!(
                     "FUSE mount for line '{name}' at {} did not become ready",
@@ -1381,6 +1381,15 @@ impl Drop for FuseHub {
             if let Some(s) = m.session.as_mut() { s.disarm_mount(); }
         }
     }
+}
+
+/// A writable handle needs direct I/O that programs can still map: without it, the kernel would
+/// cache bytes the core refused, and a save could take them. Such a kernel gets no writable mount.
+fn require_direct_io_mmap(caps: InitFlags) -> io::Result<()> {
+    if caps.contains(InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP) { return Ok(()); }
+    Err(io::Error::new(io::ErrorKind::Unsupported, "this kernel's FUSE lacks FUSE_DIRECT_IO_ALLOW_MMAP (Linux 6.6 or later), \
+        which live lines need to keep written bytes coherent; upgrade the kernel, or use a native checkout \
+        (`layr line new <name> --attach <dir>`)"))
 }
 
 fn wait_until_mount_ready(mount_point: &Path) -> Result<()> {
@@ -2167,6 +2176,80 @@ mod tests {
         drop((rw, ro));
         hub.unmount_line("x").unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The upper file whose next `ftruncate` fails with `EIO`, as a host that cannot cut it would.
+    static FAIL_TRUNCATE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+    /// Every `File::set_len` of this test binary comes here (`rev5af4/shrink.rs`).
+    #[unsafe(no_mangle)]
+    extern "C" fn ftruncate64(fd: libc::c_int, len: libc::off64_t) -> libc::c_int {
+        let mut fail = FAIL_TRUNCATE.lock().unwrap();
+        if fail.is_some() && fs::read_link(format!("/proc/self/fd/{fd}")).ok() == *fail {
+            *fail = None;
+            // SAFETY: `errno` is this thread's.
+            unsafe { *libc::__errno_location() = libc::EIO };
+            return -1;
+        }
+        drop(fail);
+        // SAFETY: the plain system call with the caller's arguments.
+        unsafe { libc::syscall(libc::SYS_ftruncate, fd, len) as libc::c_int }
+    }
+
+    /// A shrink whose upper file cannot be cut after its record has still happened: the kernel
+    /// learns the new size at once, so a reader with cached pages and a direct reader agree before
+    /// any `stat`, and so do a reopen and a later growth, which reads zeros (`rev5af4/shrink.rs`).
+    #[test]
+    fn live_fuse_committed_shrink_holds_when_the_host_cannot_cut() {
+        use std::os::unix::fs::FileExt;
+        if !fuse_mount_available() {
+            eprintln!("skipping live FUSE test: /dev/fuse or fusermount3 unavailable");
+            return;
+        }
+        for size in [0, 1] {
+            let dir = tmp_dir("shrink");
+            let hub = FuseHub::with_defaults();
+            let pool = ObjectPool::open(dir.join("objects")).unwrap();
+            let open = || Arc::new(LineVfs::open(LineConfig::new("x", dir.join("state"), pool.clone(), hub.tree_cache().clone(), vec![], 1_700_000_000)).unwrap());
+            let vfs = open();
+            let mnt = dir.join("mnt");
+            hub.mount_line("x", vfs.clone(), FuseMountConfig::new(&mnt)).unwrap();
+            let f = mnt.join("f");
+            fs::write(&f, b"abcd").unwrap();
+            let (rw, ro) = (OpenOptions::new().read(true).write(true).open(&f).unwrap(), fs::File::open(&f).unwrap());
+            let ino = ro.metadata().unwrap().ino();
+            let read = |h: &fs::File| { let mut b = [0; 4]; let n = h.read_at(&mut b, 0).unwrap(); b[..n].to_vec() };
+            assert_eq!(read(&ro), b"abcd"); // the kernel caches the pages
+            let backing = fs::canonicalize(vfs.upper_file_for_ino(ino).unwrap().0).unwrap();
+            *FAIL_TRUNCATE.lock().unwrap() = Some(backing.clone());
+            rw.set_len(size).unwrap();
+            assert!(FAIL_TRUNCATE.lock().unwrap().is_none(), "the host failed the cut");
+            assert_eq!(fs::read(&backing).unwrap(), b"abcd");
+            let kept = b"abcd"[..size as usize].to_vec();
+            assert_eq!((read(&ro), read(&rw), vfs.read(ino, 0, 4).unwrap()), (kept.clone(), kept.clone(), kept.clone()), "size {size}");
+            assert_eq!(ro.metadata().unwrap().len(), size);
+            drop((rw, ro));
+            hub.unmount_line("x").unwrap();
+            drop(vfs);
+            let vfs = open();
+            let ino = vfs.lookup(ROOT_INO, "f").unwrap().ino;
+            assert_eq!(vfs.read(ino, 0, 8).unwrap(), kept, "size {size}: reopen");
+            vfs.setattr(ino, SetAttr { size: Some(4), ..Default::default() }).unwrap();
+            let grown = [kept.as_slice(), &[0; 4][size as usize..]].concat();
+            assert_eq!(vfs.read(ino, 0, 8).unwrap(), grown, "size {size}: growth reads zeros");
+            vfs.unmount();
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn writable_mounts_require_direct_io_mmap() {
+        let err = require_direct_io_mmap(InitFlags::empty()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("FUSE_DIRECT_IO_ALLOW_MMAP"), "{err}");
+        require_direct_io_mmap(InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP).unwrap();
+        assert_eq!(LayrFuseFs::file_open_flags(libc::O_RDWR), FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_DIRECT_IO);
+        assert_eq!(LayrFuseFs::file_open_flags(libc::O_RDONLY), FopenFlags::FOPEN_KEEP_CACHE);
     }
 
     #[test]

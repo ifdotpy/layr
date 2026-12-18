@@ -2585,6 +2585,68 @@ mod tests {
         vfs.unmount();
     }
 
+    /// A managed link removal and a POSIX unlink of the same link, started together in each of
+    /// many directories (`rev5af4/race.rs`): whichever wins, the parent keeps the time that a
+    /// reopen replays. A stale removal leaves anything else at the name alone: a file created
+    /// after the link went records nothing (`rev5af4/replacement.rs`), and one renamed over a
+    /// link that the registry still holds stays on replay.
+    #[test]
+    fn managed_link_removal_races_unlink_and_spares_what_replaced_it() {
+        let dir = tmp_dir("managed-race");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let open = || open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), vec![], 1_700_000_000);
+        let time = |vfs: &LineVfs, ino| { let a = vfs.getattr(ino).unwrap(); (a.mtime, a.mtime_nsec) };
+        let vfs = open();
+        let dirs: Vec<u64> = (0..1000).map(|i| {
+            vfs.set_managed_link(&format!("d{i}/l"), "cache").unwrap();
+            vfs.lookup(ROOT_INO, &format!("d{i}")).unwrap().ino
+        }).collect();
+        for (i, &d) in dirs.iter().enumerate() {
+            let (start, path) = (std::sync::Barrier::new(2), format!("d{i}/l"));
+            std::thread::scope(|s| {
+                s.spawn(|| { start.wait(); let _ = vfs.remove_managed_link(&path); });
+                s.spawn(|| { start.wait(); let _ = vfs.unlink(d, "l"); });
+            });
+        }
+        let live: Vec<_> = dirs.iter().map(|&d| time(&vfs, d)).collect();
+        assert!(vfs.managed_links().is_empty());
+
+        let journal = dir.join("state/journal.bin");
+        vfs.set_managed_link("f", "cache").unwrap();
+        vfs.unlink(ROOT_INO, "f").unwrap();
+        let f = vfs.create(ROOT_INO, "f", 0o644).unwrap().ino;
+        vfs.write(f, 0, b"app").unwrap();
+        let len = std::fs::metadata(&journal).unwrap().len();
+        vfs.remove_managed_link("f").unwrap();
+        assert_eq!(std::fs::metadata(&journal).unwrap().len(), len, "nothing to record");
+        vfs.set_managed_link("g", "cache").unwrap();
+        let h = vfs.create(ROOT_INO, "h", 0o644).unwrap().ino;
+        vfs.write(h, 0, b"new").unwrap();
+        vfs.rename(ROOT_INO, "h", ROOT_INO, "g").unwrap();
+        vfs.remove_managed_link("g").unwrap();
+        let root = time(&vfs, ROOT_INO);
+        let check = |vfs: &LineVfs| {
+            for (name, bytes) in [("f", b"app"), ("g", b"new")] {
+                let a = vfs.lookup(ROOT_INO, name).unwrap();
+                assert_eq!((a.kind, vfs.read(a.ino, 0, 8).unwrap()), (FileType::Regular, bytes.to_vec()), "{name}");
+            }
+            assert!(vfs.managed_links().is_empty());
+            assert_eq!(time(vfs, ROOT_INO), root);
+        };
+        check(&vfs);
+        vfs.unmount();
+        drop(vfs);
+        let vfs = open();
+        check(&vfs);
+        for (i, before) in live.iter().enumerate() {
+            let d = vfs.lookup(ROOT_INO, &format!("d{i}")).unwrap().ino;
+            assert!(matches!(vfs.lookup(d, "l"), Err(VfsError::NotFound)), "d{i}");
+            assert_eq!(&time(&vfs, d), before, "d{i}: reopen replays the live time");
+        }
+        vfs.unmount();
+    }
+
     /// Only `(0, 0)` is a missing time: a lower file and directory at 1970 + 5 ns keep it, as pool
     /// checkout does (`rev5af1/lower.rs`), instead of taking the layer default.
     #[test]
