@@ -2971,14 +2971,24 @@ impl LineVfs {
     fn reconcile_managed_links_for_snapshot(&self, snap: &OverlaySnapshot) -> VfsResult<()> {
         let cur = self.managed_links.read().unwrap().clone();
         if cur.is_empty() { return Ok(()); }
+        let mut by_target: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (p, t) in &snap.managed_links { by_target.entry(t.as_str()).or_default().push(p.as_str()); }
         // Place checkpoint-present paths first so post-checkpoint nested paths cannot block them.
-        let mut ordered: Vec<(String, String, bool)> = cur.into_iter()
-            .map(|(p, t)| { let in_snap = snap.managed_links.contains_key(&p); (p, t, in_snap) })
-            .collect();
+        let mut ordered: Vec<(String, String, bool)> = cur.into_iter().map(|(p, t)| {
+            if snap.managed_links.get(&p).is_some_and(|st| st == &t) {
+                if let Some(v) = by_target.get_mut(t.as_str()) && let Some(i) = v.iter().position(|x| *x == p) { v.remove(i); }
+                (p, t, true)
+            } else if let Some(sp) = by_target.get_mut(t.as_str()).and_then(|v| (!v.is_empty()).then(|| v.remove(0))) {
+                (sp.to_string(), t, true)
+            } else {
+                let in_snap = snap.managed_links.contains_key(&p);
+                (p, t, in_snap)
+            }
+        }).collect();
         ordered.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         let mut next = BTreeMap::new();
         for (path, target, allow_leaf) in ordered {
-            if self.can_place_managed_link(&path, allow_leaf) {
+            if !next.contains_key(&path) && self.can_place_managed_link(&path, allow_leaf) {
                 self.materialize_managed_link(&path, &target, None)?;
                 next.insert(path, target);
             }

@@ -2874,6 +2874,35 @@ mod tests {
         check_c(&cr);
         cr.unmount();
         p.unmount();
+
+        // Also check legacy journal where a moved managed link was rolled back before a regular file reused the name.
+        let h_state = dir.join("hist-parent");
+        std::fs::create_dir_all(&h_state).unwrap();
+        let (mut j, _) = MetadataJournal::open_and_replay(h_state.join("journal.bin")).unwrap();
+        j.append(&JournalOp::ManagedLink { path: "out".into(), target: "cache".into(), mtime_ns: 1_700_000_001_000_000_000 }).unwrap();
+        j.append(&JournalOp::EpochPush { epoch_id: 0, label: "orig".into(), timestamp: 1_700_000_002 }).unwrap();
+        j.append(&JournalOp::Rename { from: "out".into(), to: "saved".into(), mtime_ns: 1_700_000_003_000_000_000 }).unwrap();
+        j.append(&JournalOp::EpochRollback { target_epoch: 0, new_active_epoch: 2 }).unwrap();
+        drop(j);
+        let hp = open("hist", h_state.clone());
+        assert_eq!(hp.managed_links().get("out").map(String::as_str), Some("cache"));
+        assert!(!hp.managed_links().contains_key("saved"));
+        let f = hp.create(ROOT_INO, "saved", 0o644).unwrap().ino;
+        hp.write(f, 0, b"app").unwrap();
+        let cp = hp.checkpoint("keep").unwrap();
+        hp.rollback(cp).unwrap();
+        let check_hp = |v: &LineVfs| {
+            assert_eq!(v.managed_links().get("out").map(String::as_str), Some("cache"));
+            assert!(!v.managed_links().contains_key("saved"));
+            let s = v.lookup(ROOT_INO, "saved").unwrap();
+            assert_eq!((s.kind, v.read(s.ino, 0, 8).unwrap()), (FileType::Regular, b"app".to_vec()));
+        };
+        check_hp(&hp);
+        hp.unmount();
+        drop(hp);
+        let hpr = open("hist", h_state);
+        check_hp(&hpr);
+        hpr.unmount();
     }
 
     /// Only `(0, 0)` is a missing time: a lower file and directory at 1970 + 5 ns keep it, as pool
