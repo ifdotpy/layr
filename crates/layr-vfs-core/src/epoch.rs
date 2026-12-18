@@ -234,6 +234,11 @@ impl EpochManager {
         Ok(snap)
     }
 
+    /// Return `(active_epoch, next_epoch_id)` without mutating state.
+    pub fn peek_checkpoint(&self) -> (u64, u64) {
+        (self.active_epoch, self.next_epoch_id)
+    }
+
     /// Freeze the current active epoch with `snapshot` and open a fresh writable epoch on top.
     /// Returns the frozen checkpoint epoch ID.
     pub fn push_checkpoint(&mut self, snapshot: OverlaySnapshot) -> VfsResult<u64> {

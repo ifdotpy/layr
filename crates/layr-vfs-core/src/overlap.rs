@@ -178,58 +178,21 @@ impl OverlapRegistry {
         out
     }
 
-    /// Return sorted line names that touched `rel_path` (excluding `exclude_line`): candidates, not
-    /// confirmed changes.
+    /// Return sorted line names that touched `rel_path` or any ancestor directory of `rel_path`
+    /// (excluding `exclude_line`): candidates, not confirmed changes (catches renamed directories).
     pub fn lines_for_path(&self, rel_path: &str, exclude_line: Option<&str>) -> Vec<String> {
         let g = self.inner.read().unwrap();
-        let mut out: Vec<String> = g
-            .path_to_lines
-            .get(rel_path)
-            .map(|lines| {
-                lines
-                    .iter()
-                    .filter(|l| Some(l.as_str()) != exclude_line)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.sort();
-        out
-    }
-
-    /// Compute overlapping dirty files between `line_name` and all other active lines
-    /// strictly in `O(dirty_files_in_this_line)`.
-    ///
-    /// Returns deterministically sorted `Vec<(other_line_name, sorted_overlapping_paths)>`.
-    #[cfg(test)]
-    pub fn overlaps_for(&self, line_name: &str) -> Vec<(String, Vec<String>)> {
-        let g = self.inner.read().unwrap();
-        let my_paths = match g.line_to_paths.get(line_name) {
-            Some(p) if !p.is_empty() => p,
-            _ => return Vec::new(),
-        };
-
-        let mut by_other = std::collections::BTreeMap::<String, Vec<String>>::new();
-        for path in my_paths {
-            if let Some(lines) = g.path_to_lines.get(path) {
-                for other in lines {
-                    if other != line_name {
-                        by_other
-                            .entry(other.clone())
-                            .or_default()
-                            .push(path.clone());
-                    }
+        let mut seen = HashSet::new();
+        for probe in std::iter::successors(Some(rel_path), |p| p.rfind('/').map(|i| &p[..i])) {
+            if let Some(lines) = g.path_to_lines.get(probe) {
+                for l in lines {
+                    if Some(l.as_str()) != exclude_line { seen.insert(l.clone()); }
                 }
             }
         }
-
-        by_other
-            .into_iter()
-            .map(|(other, mut paths)| {
-                paths.sort();
-                (other, paths)
-            })
-            .collect()
+        let mut out: Vec<String> = seen.into_iter().collect();
+        out.sort();
+        out
     }
 }
 
@@ -410,14 +373,9 @@ mod tests {
         reg.mark_dirty("b", "src/shared.rs");
         reg.mark_dirty("b", "src/only_b.rs");
 
-        assert_eq!(
-            reg.overlaps_for("a"),
-            vec![("b".to_string(), vec!["src/shared.rs".to_string()])]
-        );
-        assert_eq!(
-            reg.overlaps_for("b"),
-            vec![("a".to_string(), vec!["src/shared.rs".to_string()])]
-        );
+        assert_eq!(reg.lines_for_path("src/shared.rs", Some("a")), vec!["b"]);
+        assert_eq!(reg.lines_for_path("src/shared.rs", Some("b")), vec!["a"]);
+        assert!(reg.lines_for_path("src/main.rs", Some("a")).is_empty());
 
         let log = FsMonitorLog::new();
         let t0 = log.current_token();
@@ -463,14 +421,14 @@ mod tests {
         let reg = Arc::new(OverlapRegistry::new());
         assert_eq!(reg.dirty_seq(), 0);
 
-        let observed: Arc<Mutex<Vec<(String, String, u64, Vec<String>, Vec<(String, Vec<String>)>)>>> =
+        let observed: Arc<Mutex<Vec<(String, String, u64, Vec<String>, Vec<String>)>>> =
             Arc::new(Mutex::new(Vec::new()));
 
         let reg_cb = reg.clone();
         let obs_cb = observed.clone();
         reg.set_dirty_listener(Some(Arc::new(move |line, path, seq| {
             let dirty = reg_cb.dirty_paths_for(line);
-            let overlaps = reg_cb.overlaps_for(line);
+            let overlaps = reg_cb.lines_for_path(path, Some(line));
             obs_cb
                 .lock()
                 .unwrap()
@@ -503,10 +461,7 @@ mod tests {
         assert_eq!(events[1].1, "src/lib.rs");
         assert_eq!(events[1].2, 2);
         assert_eq!(events[1].3, vec!["src/lib.rs".to_string()]);
-        assert_eq!(
-            events[1].4,
-            vec![("line-a".to_string(), vec!["src/lib.rs".to_string()])]
-        );
+        assert_eq!(events[1].4, vec!["line-a".to_string()]);
 
         assert_eq!(events[2].0, "line-a");
         assert_eq!(events[2].1, "src/lib.rs");

@@ -258,7 +258,7 @@ impl MetadataJournal {
     /// Append one `JournalOp` in `O(1)` without calling `fstat`. Fails closed while torn.
     pub fn append(&mut self, op: &JournalOp) -> VfsResult<u64> {
         if self.torn {
-            return Err(VfsError::Io(format!("journal {} ends in a torn frame", self.path.display())));
+            return Err(VfsError::Io(format!("journal {} ends in a torn frame (remount the line to compact and recover)", self.path.display())));
         }
         let frame = wrap_frame(&encode_op(op));
         if let Err(e) = self.file.write_all(&frame) {
@@ -303,8 +303,8 @@ impl MetadataJournal {
         let tmp_path = parent.join(tmp_name);
 
         let mut total_bytes = JOURNAL_MAGIC.len() as u64;
-        {
-            let mut tmp = File::create(&tmp_path)?;
+        let mut tmp = OpenOptions::new().create_new(true).read(true).write(true).open(&tmp_path)?;
+        let res = (|| -> VfsResult<()> {
             tmp.write_all(JOURNAL_MAGIC)?;
             for op in ops {
                 let payload = encode_op(op);
@@ -314,13 +314,16 @@ impl MetadataJournal {
             }
             tmp.flush()?;
             tmp.sync_data()?;
+            fs::rename(&tmp_path, &self.path)?;
+            if let Ok(dir) = File::open(parent) { let _ = dir.sync_all(); }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
         }
-
-        fs::rename(&tmp_path, &self.path)?;
-
-        let mut new_file = OpenOptions::new().read(true).write(true).open(&self.path)?;
-        new_file.seek(SeekFrom::Start(total_bytes))?;
-        self.file = new_file;
+        // Keep the already-open replacement descriptor so later appends never target an unlinked fd.
+        self.file = tmp;
         self.offset = total_bytes;
         self.record_count = ops.len() as u64;
         self.torn = false;

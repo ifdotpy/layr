@@ -79,24 +79,15 @@ impl StatEntry {
     }
 
     fn from_meta(meta: &fs::Metadata, git_oid: String) -> Self {
+        let k = layr_objects::fsutil::FileStatKey::of(meta);
         #[cfg(unix)]
-        {
-            Self {
-                dev: meta.dev() as i64, ino: meta.ino() as i64, size: meta.size() as i64,
-                mtime_sec: meta.mtime(), mtime_nsec: meta.mtime_nsec(),
-                ctime_sec: meta.ctime(), ctime_nsec: meta.ctime_nsec(),
-                mode: (meta.permissions().mode() & 0o777) as i64, git_oid,
-            }
-        }
+        let mode = (meta.permissions().mode() & 0o777) as i64;
         #[cfg(not(unix))]
-        {
-            let mt = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-            Self {
-                dev: 0, ino: 0, size: meta.len() as i64,
-                mtime_sec: mt.map(|d| d.as_secs() as i64).unwrap_or(0),
-                mtime_nsec: mt.map(|d| d.subsec_nanos() as i64).unwrap_or(0),
-                ctime_sec: 0, ctime_nsec: 0, mode: 0o644, git_oid,
-            }
+        let mode = 0o644;
+        Self {
+            dev: k.dev as i64, ino: k.ino as i64, size: k.size as i64,
+            mtime_sec: k.mtime_secs, mtime_nsec: k.mtime_nanos as i64,
+            ctime_sec: k.ctime_secs, ctime_nsec: k.ctime_nanos, mode, git_oid,
         }
     }
 
@@ -309,7 +300,12 @@ impl WorkspaceProbe {
         }
         let Some(leaf) = leaf else {
             let filter = self.filter.get_or_init(|| WorkspaceFilter::load(repo, root, HashSet::new(), HashSet::new()));
-            let dirty = (meta.is_file() || meta.is_symlink()) && !Path::new(rel).ancestors().any(|p| filter.cache_paths.contains(p.to_string_lossy().as_ref()))
+            let excluded = Path::new(rel).ancestors().skip(1).filter(|p| !p.as_os_str().is_empty()).any(|p| {
+                filter.cache_paths.contains(p.to_string_lossy().as_ref())
+                    || p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(".git") || n == ".layr-cache")
+                    || root.join(p).join(".git").symlink_metadata().is_ok()
+            });
+            let dirty = (meta.is_file() || meta.is_symlink()) && !excluded && !filter.cache_paths.contains(rel)
                 && (layer != "main" || !filter.ignored(&path, false));
             if dirty { self.note_meta(root, &meta); }
             return Ok(dirty);

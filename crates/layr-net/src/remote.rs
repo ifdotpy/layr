@@ -2626,11 +2626,12 @@ pub fn stream_fetch_and_warm_cache(
     let fetch_and_unpack_ms = t_fetch.elapsed().as_millis() as u64;
 
     let t_reloc = Instant::now();
+    let norm_path = layr_core::normalize_repo_path(cache_path.trim_end_matches('/'))?;
     let (warm_hit, exact_hit, cold_fallback, diagnostic) = match layr_cache::store::install_git_cache(
-        &tmp_dir, &workspace, &layr_core::CacheDecl { path: cache_path.into(), adapter: adapter_name.into(), history: None, limit_gb: None },
+        &tmp_dir, &workspace, &layr_core::CacheDecl { path: norm_path, adapter: adapter_name.into(), history: None, limit_gb: None },
         &PlatformKey::exact(&entry.os, &entry.arch, &entry.toolchain), entry.baseline_mtime, &entry.commit_oid, &head_oid,
     ) {
-        Ok(()) => (true, exact_hit, false, None),
+        Ok(diag) => (true, exact_hit, false, diag),
         Err(err) => {
             let _ = fs::remove_dir_all(&tmp_dir);
             (false, false, true, Some(format!("cache restore failed: {err:#}")))

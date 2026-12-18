@@ -100,7 +100,10 @@ impl Lock {
     fn recorded(&self) -> bool {
         let Some(record) = self.record else { return true };
         let dir = self.path.parent().unwrap_or(Path::new(""));
-        let read = || fs::read(dir.join("node_modules").join(record)).ok();
+        let read = || {
+            let p = dir.join("node_modules").join(record);
+            fs::symlink_metadata(&p).ok().filter(|m| m.is_file()).and_then(|_| fs::read(&p).ok())
+        };
         match self.manager {
             "pnpm" => read().is_some_and(|installed| pnpm_installed(&self.bytes, &installed)),
             "npm" => read().is_some_and(|installed| npm_installed(dir, &self.bytes, &installed)),
@@ -160,14 +163,20 @@ fn npm_installed(dir: &Path, lock: &[u8], hidden: &[u8]) -> bool {
 /// target's locked version. A link is followed from where it sits in the workspace, since a restore
 /// makes a link that leaves the cache absolute. A missing or unreadable package is not installed.
 fn npm_package_installed(dir: &Path, lock: &Map<String, Value>, path: &str, got: &Value) -> bool {
-    let version = |at: &Path| fs::read(at.join("package.json")).ok().and_then(|b| json(&b)).map(|m| m.get("version").cloned());
+    let normal_rel = |p: &str| !p.contains('\0') && Path::new(p).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !normal_rel(path) { return false; }
+    let version = |at: &Path| {
+        let pkg = at.join("package.json");
+        fs::symlink_metadata(&pkg).ok().filter(|m| m.is_file()).and_then(|_| fs::read(&pkg).ok()).and_then(|b| json(&b)).map(|m| m.get("version").cloned())
+    };
     let at = dir.join(path);
     if got.get("link") != Some(&true.into()) {
         return fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) && version(&at) == Some(got.get("version").cloned());
     }
-    let (Some(target), Ok(link)) = (got.get("resolved").and_then(Value::as_str), fs::read_link(&at)) else { return false };
+    let (Some(target), Ok(link), Ok(canon_dir)) = (got.get("resolved").and_then(Value::as_str), fs::read_link(&at), fs::canonicalize(dir)) else { return false };
     let (actual, want) = (super::lexical_join(at.parent().unwrap_or(dir), &link), super::lexical_join(dir, Path::new(target)));
-    let same = fs::canonicalize(&actual).is_ok_and(|a| fs::canonicalize(&want).is_ok_and(|w| a == w));
+    let same = fs::canonicalize(&actual).ok().zip(fs::canonicalize(&want).ok())
+        .is_some_and(|(a, w)| a == w && w.starts_with(&canon_dir));
     same && version(&want).is_some_and(|v| lock.get(target).is_none_or(|t| t.get("version").cloned() == v))
 }
 

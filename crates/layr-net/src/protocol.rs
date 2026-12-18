@@ -427,13 +427,9 @@ pub struct RemoteRunResponse {
     pub stderr: String,
     pub duration_ms: u64,
     pub runner_peer_id: String,
-    #[serde(default)]
-    pub check_attachment: Option<AttachmentRecord>,
-    #[serde(default)]
-    pub updated_caches: Vec<CacheEntryRecord>,
-    /// Caches the run asked to save but did not publish.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skipped_caches: Vec<layr_cache::SkippedSave>,
+    #[serde(default)] pub check_attachment: Option<AttachmentRecord>,
+    #[serde(default)] pub updated_caches: Vec<CacheEntryRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub skipped_caches: Vec<layr_cache::SkippedSave>,
 }
 
 /// Server-injected callback invoked on `POST /v2/projects/{project}/run`.

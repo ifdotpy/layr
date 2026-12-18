@@ -410,3 +410,46 @@ fn adopt_live_rejects_legacy_node_cache_missing_lockfile_hash() {
     assert!(diag.contains("missing recorded lockfile hash"), "{diag}");
     assert!(diag.len() <= 512, "diagnostic must stay <= 512 bytes: len={}", diag.len());
 }
+
+#[test]
+fn marked_node_donor_requires_install_record_and_save_rejects_platform_relabel() {
+    let dir = TempDirGuard::new("node-donor-and-relabel");
+    let repo = Repo::init(&dir.0.join("home"), "app").unwrap();
+    let ws = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+    let nm = ws.join("node_modules");
+    fs::create_dir_all(&nm).unwrap();
+    let lock = br#"{"lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/a":{"version":"1.0.0"}}}"#;
+    fs::write(ws.join("package-lock.json"), lock).unwrap();
+    fs::create_dir_all(nm.join("a")).unwrap();
+    fs::write(nm.join("a/package.json"), br#"{"name":"a","version":"1.0.0"}"#).unwrap();
+    fs::write(nm.join(".package-lock.json"), lock).unwrap();
+    let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
+    let decl = layr_core::CacheDecl { path: "node_modules".into(), adapter: "npm".into(), history: None, limit_gb: None };
+    let plat_a = PlatformKey::exact("linux", "x86_64", "v3/node-abi-115");
+    let plat_b = PlatformKey::exact("linux", "x86_64", "v3/node-abi-127");
+
+    // 1. Save with plat_a succeeds, then attempting to save the same dir under plat_b skips as Changed.
+    let saved = CacheManager::save_declared(&repo, &ws, &nm, true, &c1, "npm", &decl, &plat_a, &mut InstallChecks::default()).unwrap();
+    assert!(matches!(saved, SaveOutcome::Published(_)), "{saved:?}");
+    let relabel = CacheManager::save_declared(&repo, &ws, &nm, true, &c1, "npm", &decl, &plat_b, &mut InstallChecks::default()).unwrap();
+    assert!(matches!(&relabel, SaveOutcome::Skipped(s) if s.reason == crate::SkipReason::Changed), "{relabel:?}");
+
+    // 2. Tampering/removing `.package-lock.json` on a marked live donor causes adopt_or_restore to reject it.
+    fs::remove_file(nm.join(".package-lock.json")).unwrap();
+    let mut batch = crate::store::RestoreBatch::default();
+    let rep = CacheManager::adopt_or_restore(
+        &repo, "child", "npm", &decl, Some((&nm, &ws)), &ws, &mut batch,
+        None::<fn(&mut crate::store::RestoreBatch) -> anyhow::Result<crate::MaterializeReport>>,
+    ).unwrap().unwrap();
+    assert!(!rep.preserved, "marked donor missing .package-lock.json must not be adopted: {rep:?}");
+
+    // 3. Escaping path in lockfile fails install check.
+    let outside = dir.0.join("outside-pkg");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("package.json"), br#"{"name":"outside","version":"1.0.0"}"#).unwrap();
+    let bad_lock = br#"{"lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/../../outside-pkg":{"version":"1.0.0"}}}"#;
+    fs::create_dir_all(&nm).unwrap();
+    fs::write(ws.join("package-lock.json"), bad_lock).unwrap();
+    fs::write(nm.join(".package-lock.json"), bad_lock).unwrap();
+    assert!(super::installed("npm", &ws, Path::new("node_modules"), &mut InstallChecks::default()).is_none());
+}

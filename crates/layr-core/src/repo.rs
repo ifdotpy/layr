@@ -846,7 +846,7 @@ impl Repo {
                     kind,
                     mode: f.mode,
                     size: f.bytes.len() as u64,
-                    mtime: f.mtime, mtime_nsec: 0,
+                    mtime: f.mtime, mtime_nsec: 0, epoch_mtime: false,
                     git_oid: None,
                     object_id: Some(blob_id),
                     symlink_target: f.symlink.then(|| String::from_utf8_lossy(&f.bytes).to_string()),
@@ -2092,6 +2092,13 @@ impl Repo {
         self.status_with_options(line_name, true, |_| None, None)
     }
 
+    /// Map each layer head of `line` to its committed tree ID.
+    pub fn line_head_trees(&self, line: &LineRecord) -> Result<BTreeMap<String, String>> {
+        line.layer_heads.iter()
+            .map(|(layer, oid)| Ok((layer.clone(), self.get_commit(oid)?.context("missing head commit")?.tree_id)))
+            .collect()
+    }
+
     /// `live` lists another LayrFS line's dirty paths. `own` is what a live LayrFS host reports for
     /// this line: when its lower trees are the line's heads, only the paths it lists are read.
     pub fn status_with_options(
@@ -2099,10 +2106,7 @@ impl Repo {
     ) -> Result<StatusReport> {
         self.repair_pending_workspace(line_name)?;
         let line = self.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
-        let heads = || line.layer_heads.iter()
-            .map(|(layer, oid)| Ok((layer.clone(), self.get_commit(oid)?.context("missing head commit")?.tree_id)))
-            .collect::<Result<BTreeMap<_, _>>>();
-        let own = own.filter(|o| line.mount_kind == "fuse" && heads().is_ok_and(|h| h == o.trees)).map(|o| o.dirty);
+        let own = own.filter(|o| line.mount_kind == "fuse" && self.line_head_trees(&line).is_ok_and(|h| h == o.trees)).map(|o| o.dirty);
         let scan = self.scan_layers_against(&line, &self.effective_layers_for_line(Path::new(&line.path))?, None, own.as_ref())?;
         let (changes_by_layer, all_dirty) = (scan.changes, scan.dirty);
 

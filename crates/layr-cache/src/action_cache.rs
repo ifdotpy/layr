@@ -446,7 +446,7 @@ impl ActionCache {
                     let _ = bump_counter(db, CounterKind::Miss);
                     return Ok(ActionExecOutcome::Miss { key: prepared.action_key, object_id: ObjectId::ZERO, exit_code });
                 }
-                let Some((key, object_id, payload)) = Self::store_prepared(pool, db, &prepared)? else {
+                let Ok(Some((key, object_id, payload))) = Self::store_prepared(pool, db, &prepared) else {
                     return Ok(ActionExecOutcome::Miss { key: prepared.action_key, object_id: ObjectId::ZERO, exit_code });
                 };
                 if let Some(rem) = remote {

@@ -461,34 +461,33 @@ impl RepoConfig {
         Ok(cfg)
     }
 
-    /// Declared read-only Clang plugins from `<project_dir>/layr.toml` and the line's `layr.toml`.
+    /// Declared read-only Clang plugins from `<project_dir>/layr.toml` and the workspace root's
+    /// `layr.toml`, cached in-process by file stat key. Ignores symlinks and nested fixture files.
     pub fn load_action_cache_plugins(project_dir: &Path, cwd: &Path) -> Vec<String> {
+        use std::sync::{Mutex, OnceLock};
+        type CacheKey = (PathBuf, Option<layr_objects::fsutil::FileStatKey>);
+        static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, (CacheKey, Vec<String>)>>> = OnceLock::new();
         #[derive(Deserialize, Default)]
-        struct ActionCacheOnly {
-            #[serde(default)]
-            action_cache: ActionCacheDecl,
-        }
-        let read_plugins = |path: PathBuf| -> Vec<String> {
-            fs::read_to_string(path).ok()
+        struct ActionCacheOnly { #[serde(default)] action_cache: ActionCacheDecl }
+        let read_plugins = |path: &Path| -> Vec<String> {
+            let stat = fs::symlink_metadata(path).ok().filter(|m| m.is_file()).map(|m| layr_objects::fsutil::FileStatKey::of(&m));
+            let key = (path.to_path_buf(), stat.clone());
+            let map = CACHE.get_or_init(Default::default);
+            if let Some((k, v)) = map.lock().unwrap().get(path) && *k == key { return v.clone(); }
+            let val = stat.and_then(|_| fs::read_to_string(path).ok())
                 .and_then(|s| toml::from_str::<ActionCacheOnly>(&s).ok())
                 .map(|c| c.action_cache.clang_plugins)
-                .unwrap_or_default()
+                .unwrap_or_default();
+            map.lock().unwrap().insert(path.to_path_buf(), (key, val.clone()));
+            val
         };
         let mut out = Vec::new();
         let mut push = |items: Vec<String>| {
-            for p in items {
-                if !p.is_empty() && !out.contains(&p) { out.push(p); }
-            }
+            for p in items { if !p.is_empty() && !out.contains(&p) { out.push(p); } }
         };
-        push(read_plugins(project_dir.join("layr.toml")));
-        for dir in cwd.ancestors() {
-            let path = dir.join("layr.toml");
-            if path.is_file() {
-                push(read_plugins(path));
-                break;
-            }
-            if dir.join(".git").exists() { break; }
-        }
+        push(read_plugins(&project_dir.join("layr.toml")));
+        let line_root = cwd.ancestors().find(|d| d.join(".git").exists()).unwrap_or(cwd);
+        push(read_plugins(&line_root.join("layr.toml")));
         out
     }
 

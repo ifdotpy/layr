@@ -407,8 +407,6 @@ pub struct SkippedSave {
 pub enum SkipReason {
     /// No versioned evidence: a directory Layr did not restore, an older Layr, or a lost record.
     Unknown,
-    /// The outputs answer for another revision.
-    Inherited,
     /// Inputs changed after the outputs were built: restored differences, edits or command writes.
     PendingInputs,
     /// The package manager's record does not show that the install was made from the current lockfile.
@@ -423,7 +421,6 @@ impl std::fmt::Display for SkipReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Unknown => "its build history is unknown. Build with `layr run --save-caches -- <build>` where Layr can watch writes. For a manual build on a filesystem with trusted file times across commands, save the empty directory or run `layr cache warm <name>` at HEAD before building, then save",
-            Self::Inherited => "its outputs were built for another revision. Build it from a restore at this revision",
             Self::PendingInputs => "inputs changed after its outputs were built. Build it from a restore at this revision",
             Self::Unverified => "its package manager's record does not show an install from the current lockfile. Install from the lockfile, then save",
             Self::Changed => "its toolchain, adapter or path changed after its outputs were selected. Build it from a restore with this toolchain",

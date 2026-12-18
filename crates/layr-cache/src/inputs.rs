@@ -40,6 +40,7 @@ impl InputScan {
 
     fn stat(root: &Path, paths: BTreeMap<String, bool>) -> Option<Self> {
         let list: Vec<&String> = paths.keys().collect();
+        layr_objects::cost::add(layr_objects::cost::Cost::FilesStat, list.len() as u64);
         let stats = list.par_iter().map(|rel| match fs::symlink_metadata(root.join(rel)) {
             Ok(m) => Some(Some(FileStatKey::of(&m))),
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Some(None),
@@ -52,19 +53,18 @@ impl InputScan {
     /// The same paths now.
     pub fn rescan(&self, root: &Path) -> Option<Self> { Self::stat(root, self.paths.clone()) }
 
-    /// Inputs written between this scan and `post`, with their time in `post`. `clock` is a
-    /// [`file_clock`] reading taken after this scan: an input whose `ctime` reached it may have been
-    /// written again in the same clock tick without a visible change, so it counts as written.
+    /// Inputs written between this scan and `post`. Any write during a command has ambiguous
+    /// ordering relative to outputs written by that command, so its time is unknown (`(0, 0)`).
     pub fn written_until(&self, post: &Self, clock: Stamp) -> Vec<(String, Stamp)> {
-        self.written(post, |i| self.stats[i] != post.stats[i] || self.stats[i].as_ref().is_some_and(|k| ctime(k) >= clock))
+        self.written(post, false, |i| self.stats[i] != post.stats[i] || self.stats[i].as_ref().is_some_and(|k| ctime(k) >= clock))
     }
 
     /// Inputs written at or after `since`, a [`file_clock`] reading, or gone.
     pub fn written_since(&self, since: Stamp) -> Vec<(String, Stamp)> {
-        self.written(self, |i| self.stats[i].as_ref().is_none_or(|k| mtime(k).max(ctime(k)) >= since))
+        self.written(self, true, |i| self.stats[i].as_ref().is_none_or(|k| mtime(k).max(ctime(k)) >= since))
     }
 
-    fn written(&self, now: &Self, changed: impl Fn(usize) -> bool) -> Vec<(String, Stamp)> {
+    fn written(&self, now: &Self, keep_stamp: bool, changed: impl Fn(usize) -> bool) -> Vec<(String, Stamp)> {
         let index: BTreeMap<&str, usize> = self.paths.keys().enumerate().map(|(i, p)| (p.as_str(), i)).collect();
         let moved: BTreeSet<&str> = self.paths.iter().enumerate()
             .filter(|(i, (p, dir))| **dir && !p.is_empty() && changed(*i) && changed(index[parent(p)]))
@@ -78,10 +78,10 @@ impl InputScan {
             false
         };
         // A write is no older than its `ctime`, even when the old `mtime` was put back. A directory,
-        // or a file below a moved one, changed at no time of its own.
+        // a file below a moved one, or one written during a command has no proven time of its own.
         self.paths.iter().enumerate()
             .filter(|(i, (p, dir))| changed(*i) || (!**dir && under_moved(p)))
-            .map(|(i, (p, dir))| (p.clone(), now.stats[i].as_ref().filter(|_| !*dir && !under_moved(p)).map_or((0, 0), |k| mtime(k).max(ctime(k))))).collect()
+            .map(|(i, (p, dir))| (p.clone(), now.stats[i].as_ref().filter(|_| keep_stamp && !*dir && !under_moved(p)).map_or((0, 0), |k| mtime(k).max(ctime(k))))).collect()
     }
 }
 

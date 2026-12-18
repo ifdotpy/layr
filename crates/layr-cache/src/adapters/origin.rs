@@ -129,6 +129,9 @@ impl CacheOriginMeta {
         let p = cache_dir.join(CACHE_META_FILE);
         let bytes = serde_json::to_vec_pretty(self)?;
         if p.symlink_metadata().is_ok_and(|m| m.is_symlink()) { bail!("unsafe cache metadata link {}", p.display()); }
-        crate::cache_common::write_output_file_atomic(&p, &bytes, "meta")
+        let dir_mtime = std::fs::metadata(cache_dir).ok().and_then(|m| m.modified().ok());
+        crate::cache_common::write_output_file_atomic(&p, &bytes, "meta")?;
+        if let Some(t) = dir_mtime && let Ok(d) = std::fs::File::open(cache_dir) { let _ = d.set_modified(t); }
+        Ok(())
     }
 }

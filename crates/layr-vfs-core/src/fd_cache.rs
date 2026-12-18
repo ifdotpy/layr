@@ -46,6 +46,7 @@ pub struct FdCacheStats {
 pub struct FdCache {
     capacity: usize,
     inner: Mutex<StampedLru<FdKey, Arc<File>>>,
+    inval_gen: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
@@ -66,6 +67,7 @@ impl FdCache {
         Self {
             capacity,
             inner: Mutex::new(StampedLru::with_capacity(capacity)),
+            inval_gen: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
@@ -87,9 +89,13 @@ impl FdCache {
             }
         }
 
+        let gen_before = self.inval_gen.load(Ordering::Acquire);
         self.misses.fetch_add(1, Ordering::Relaxed);
         let arc = Arc::new(OpenOptions::new().read(true).open(path)?);
-        self.insert(FdKey { ino, mode: FdMode::Read }, arc.clone());
+        // Only cache if no copy-up / invalidation raced while opening `path`.
+        if self.inval_gen.load(Ordering::Acquire) == gen_before {
+            self.insert(FdKey { ino, mode: FdMode::Read }, arc.clone());
+        }
         Ok(arc)
     }
 
@@ -130,12 +136,14 @@ impl FdCache {
 
     /// Drop any cached read-only FD for `ino` (mandatory on copy-up / hardlink mutation).
     pub fn drop_read_fd(&self, ino: u64) {
+        self.inval_gen.fetch_add(1, Ordering::AcqRel);
         let removed = self.inner.lock().unwrap().remove(&FdKey { ino, mode: FdMode::Read });
         drop(removed);
     }
 
     /// Drop BOTH read and write cached FDs for `ino` (on copy-up, unlink/reclaim, epoch CoW, truncate).
     pub fn drop_all_for_ino(&self, ino: u64) {
+        self.inval_gen.fetch_add(1, Ordering::AcqRel);
         let (r, w) = {
             let mut g = self.inner.lock().unwrap();
             (

@@ -63,6 +63,9 @@ pub struct TreeEntry {
     /// trees keep them; zero is omitted, which leaves source trees and older trees unchanged.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub mtime_nsec: u32,
+    /// Distinguishes an explicit 1970-01-01T00:00:00Z timestamp from absent metadata.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub epoch_mtime: bool,
     /// Present for `Layer("main")` public files/symlinks/dirs (canonical Git SHA-1).
     pub git_oid: Option<GitOid>,
     /// Present for encrypted layer objects, cache trees, or chunked blobs (BLAKE3).
@@ -78,7 +81,7 @@ impl TreeEntry {
     /// 1970 or with invalid nanoseconds is an error: a restore cannot order it, so it fails
     /// rather than give the entry the time of the restore.
     pub fn modified(&self) -> Result<Option<SystemTime>> {
-        if (self.mtime, self.mtime_nsec) == (0, 0) { return Ok(None); }
+        if (self.mtime, self.mtime_nsec) == (0, 0) { return Ok(self.epoch_mtime.then_some(UNIX_EPOCH)); }
         if self.mtime < 0 || self.mtime_nsec >= 1_000_000_000 { bail!("{} has a time before 1970 or an invalid one", self.name); }
         UNIX_EPOCH.checked_add(Duration::new(self.mtime as u64, self.mtime_nsec)).map(Some).with_context(|| format!("{} has a time out of range", self.name))
     }
@@ -508,7 +511,7 @@ impl ObjectPool {
         struct PendingDir {
             name: String,
             mode: u32,
-            mtime: (i64, u32),
+            mtime: Option<(i64, u32)>,
             newest: Option<i64>,
             symlinks: Vec<TreeEntry>,
             files: Vec<usize>, // indices into flat `all_files`
@@ -573,7 +576,7 @@ impl ObjectPool {
             rel_prefix: &str,
             name: String,
             mode: u32,
-            mtime: (i64, u32),
+            mtime: Option<(i64, u32)>,
             all_files: &mut Vec<PendingFile>,
             metadata_name: &str,
             trust: &dyn Fn(&FileStatKey) -> bool,
@@ -595,34 +598,23 @@ impl ObjectPool {
                 // Only the root sidecar is metadata. A nested file of that name is an output.
                 if rel_prefix.is_empty() && ename == metadata_name { continue; }
                 // Exact and signed: a time before 1970 is kept, and fails a restore that needs it.
-                let emtime = meta.modified().ok().map(crate::fsutil::time_parts);
-                node.newest = node.newest.max(emtime.map(|t| t.0));
-                let emtime = emtime.unwrap_or_default();
+                let emtime_opt = meta.modified().ok().map(crate::fsutil::time_parts);
+                node.newest = node.newest.max(emtime_opt.map(|t| t.0));
                 #[cfg(unix)]
                 let emode = meta.permissions().mode() & 0o7777;
                 #[cfg(not(unix))]
                 let emode = 0o644u32;
-
-                let rel = if rel_prefix.is_empty() {
-                    ename.clone()
-                } else {
-                    format!("{rel_prefix}/{ename}")
-                };
-
+                let rel = if rel_prefix.is_empty() { ename.clone() } else { format!("{rel_prefix}/{ename}") };
                 if meta.file_type().is_symlink() {
                     let target = fs::read_link(&path)?.to_string_lossy().to_string();
+                    let (secs, nsec) = emtime_opt.unwrap_or_default();
                     node.symlinks.push(TreeEntry {
-                        name: ename,
-                        kind: EntryKind::Symlink,
-                        mode: 0o120000,
-                        size: target.len() as u64,
-                        mtime: emtime.0, mtime_nsec: emtime.1,
-                        git_oid: None,
-                        object_id: None,
-                        symlink_target: Some(target),
+                        name: ename, kind: EntryKind::Symlink, mode: 0o120000, size: target.len() as u64,
+                        mtime: secs, mtime_nsec: nsec, epoch_mtime: emtime_opt == Some((0, 0)),
+                        git_oid: None, object_id: None, symlink_target: Some(target),
                     });
                 } else if meta.is_dir() {
-                    let child = scan_dir(&path, &rel, ename, emode | 0o040000, emtime, all_files, metadata_name, trust)?;
+                    let child = scan_dir(&path, &rel, ename, emode | 0o040000, emtime_opt, all_files, metadata_name, trust)?;
                     node.newest = node.newest.max(child.newest);
                     node.subdirs.push(child);
                 } else if meta.is_file() {
@@ -654,12 +646,13 @@ impl ObjectPool {
         };
 
         let mut all_files = Vec::new();
-        let root_node = scan_dir(dir, "", String::new(), 0o040755, (0, 0), &mut all_files, metadata_name, &trust)?;
+        let root_node = scan_dir(dir, "", String::new(), 0o040755, None, &mut all_files, metadata_name, &trust)?;
 
         // Hard links of one inode share one read in a quiescent ingest: each file names the file it
-        // reuses. A link whose stat changed during the scan is read on its own.
+        // reuses. A link whose stat changed during the scan (or synthetic (0,0) ids) is read on its own.
         let mut first = HashMap::new();
         let source: Vec<usize> = all_files.iter().enumerate().map(|(i, pf)| {
+            if pf.stat.dev == 0 && pf.stat.ino == 0 { return i; }
             let p = *first.entry((pf.stat.dev, pf.stat.ino)).or_insert(i);
             if all_files[p].stat == pf.stat { p } else { i }
         }).collect();
@@ -691,75 +684,41 @@ impl ObjectPool {
 
         // Phase 3: deterministic bottom-up Tree encoding
         fn build_tree(
-            pool: &ObjectPool,
-            node: &PendingDir,
-            all_files: &[PendingFile],
-            file_results: &[(ObjectId, u64)],
+            pool: &ObjectPool, node: &PendingDir, all_files: &[PendingFile], file_results: &[(ObjectId, u64)],
         ) -> Result<(ObjectId, u64)> {
             let mut tree = Tree::default();
             let mut total_bytes = 0u64;
-
-            for sym in &node.symlinks {
-                tree.entries.insert(sym.name.clone(), sym.clone());
-            }
+            for sym in &node.symlinks { tree.entries.insert(sym.name.clone(), sym.clone()); }
             for &idx in &node.files {
-                let pf = &all_files[idx];
-                let (oid, len) = file_results[idx];
+                let (pf, &(oid, len)) = (&all_files[idx], &file_results[idx]);
                 total_bytes += len;
-                let kind = if pf.mode & 0o111 != 0 {
-                    EntryKind::Executable
-                } else {
-                    EntryKind::File
-                };
-                tree.entries.insert(
-                    pf.name.clone(),
-                    TreeEntry {
-                        name: pf.name.clone(),
-                        kind,
-                        mode: pf.mode,
-                        size: len,
-                        mtime: pf.stat.mtime_secs, mtime_nsec: pf.stat.mtime_nanos,
-                        git_oid: None,
-                        object_id: Some(oid),
-                        symlink_target: None,
-                    },
-                );
+                let kind = if pf.mode & 0o111 != 0 { EntryKind::Executable } else { EntryKind::File };
+                tree.entries.insert(pf.name.clone(), TreeEntry {
+                    name: pf.name.clone(), kind, mode: pf.mode, size: len,
+                    mtime: pf.stat.mtime_secs, mtime_nsec: pf.stat.mtime_nanos,
+                    epoch_mtime: (pf.stat.mtime_secs, pf.stat.mtime_nanos) == (0, 0),
+                    git_oid: None, object_id: Some(oid), symlink_target: None,
+                });
             }
-            let sub_results: Vec<(String, u32, (i64, u32), ObjectId, u64)> = node
-                .subdirs
-                .par_iter()
-                .map(|sub| -> Result<(String, u32, (i64, u32), ObjectId, u64)> {
+            let sub_results: Vec<_> = node.subdirs.par_iter()
+                .map(|sub| -> Result<_> {
                     let (sub_id, sub_bytes) = build_tree(pool, sub, all_files, file_results)?;
                     Ok((sub.name.clone(), sub.mode, sub.mtime, sub_id, sub_bytes))
-                })
-                .collect::<Result<Vec<_>>>()?;
-
-            for (sname, smode, smtime, sub_id, sub_bytes) in sub_results {
+                }).collect::<Result<_>>()?;
+            for (sname, smode, smtime_opt, sub_id, sub_bytes) in sub_results {
+                let (secs, nsec) = smtime_opt.unwrap_or_default();
                 total_bytes += sub_bytes;
-                tree.entries.insert(
-                    sname.clone(),
-                    TreeEntry {
-                        name: sname,
-                        kind: EntryKind::Dir,
-                        mode: smode,
-                        size: 0,
-                        mtime: smtime.0, mtime_nsec: smtime.1,
-                        git_oid: None,
-                        object_id: Some(sub_id),
-                        symlink_target: None,
-                    },
-                );
+                tree.entries.insert(sname.clone(), TreeEntry {
+                    name: sname, kind: EntryKind::Dir, mode: smode, size: 0,
+                    mtime: secs, mtime_nsec: nsec, epoch_mtime: smtime_opt == Some((0, 0)),
+                    git_oid: None, object_id: Some(sub_id), symlink_target: None,
+                });
             }
-
-            let encoded = tree.encode()?;
-            let tree_id = pool.put_blob(&encoded)?;
-            Ok((tree_id, total_bytes))
+            Ok((pool.put_blob(&tree.encode()?)?, total_bytes))
         }
 
         let (tree, bytes) = build_tree(self, &root_node, &all_files, &file_results)?;
-        let baseline = if oldest_output {
-            all_files.iter().filter(|f| f.name != metadata_name).map(|f| f.stat.mtime_secs).min()
-        } else { root_node.newest };
+        let baseline = if oldest_output { all_files.iter().map(|f| f.stat.mtime_secs).min() } else { root_node.newest };
         Ok((tree, bytes, baseline))
     }
 
@@ -768,58 +727,36 @@ impl ObjectPool {
     /// directory, deepest first, so writing a child never moves its parent's time again
     /// (required for Cargo/Ninja incremental build soundness).
     pub fn checkout_cache_tree(&self, tree_id: &ObjectId, dst: &Path) -> Result<()> {
-        fn collect_checkout_plan(
-            pool: &ObjectPool,
-            tree_id: &ObjectId,
-            dst: &Path,
-            files: &mut Vec<(PathBuf, TreeEntry)>,
-            dirs: &mut Vec<(PathBuf, SystemTime)>,
-        ) -> Result<()> {
+        fn collect(pool: &ObjectPool, tree_id: &ObjectId, dst: &Path, files: &mut Vec<(PathBuf, TreeEntry)>, dirs: &mut Vec<(PathBuf, SystemTime)>) -> Result<()> {
             fs::create_dir_all(dst)?;
-            let tree = Tree::decode(&pool.get_blob(tree_id)?)?;
-            for entry in tree.entries.into_values() {
+            for entry in Tree::decode(&pool.get_blob(tree_id)?)?.entries.into_values() {
                 let p = dst.join(&entry.name);
                 match entry.kind {
-                    EntryKind::Dir => {
-                        if let Some(sub) = entry.object_id {
-                            collect_checkout_plan(pool, &sub, &p, files, dirs)?;
-                            if let Some(time) = entry.modified()? { dirs.push((p, time)); }
+                    EntryKind::Dir => if let Some(sub) = entry.object_id {
+                        collect(pool, &sub, &p, files, dirs)?;
+                        if let Some(time) = entry.modified()? { dirs.push((p, time)); }
+                    },
+                    EntryKind::Symlink => if let Some(target) = &entry.symlink_target {
+                        if p.symlink_metadata().is_ok() { let _ = fs::remove_file(&p); }
+                        #[cfg(unix)]
+                        std::os::unix::fs::symlink(target, &p)?;
+                        if let Some(time) = entry.modified()? {
+                            crate::fsutil::set_link_mtime(&p, time).with_context(|| format!("set mtime of {}", p.display()))?;
                         }
-                    }
-                    EntryKind::Symlink => {
-                        if let Some(target) = &entry.symlink_target {
-                            if p.symlink_metadata().is_ok() {
-                                let _ = fs::remove_file(&p);
-                            }
-                            #[cfg(unix)]
-                            std::os::unix::fs::symlink(target, &p)?;
-                            if let Some(time) = entry.modified()? {
-                                crate::fsutil::set_link_mtime(&p, time).with_context(|| format!("set mtime of {}", p.display()))?;
-                            }
-                        }
-                    }
-                    EntryKind::File | EntryKind::Executable | EntryKind::Conflict => {
-                        if entry.object_id.is_some() { files.push((p, entry)); }
-                    }
+                    },
+                    EntryKind::File | EntryKind::Executable | EntryKind::Conflict => if entry.object_id.is_some() { files.push((p, entry)); },
                 }
             }
             Ok(())
         }
-
         let (mut files, mut dirs) = (Vec::new(), Vec::new());
-        collect_checkout_plan(self, tree_id, dst, &mut files, &mut dirs)?;
-
+        collect(self, tree_id, dst, &mut files, &mut dirs)?;
         files.par_iter().try_for_each(|(path, entry)| -> Result<()> {
             let bytes = self.get_blob(&entry.object_id.context("file without object")?)?;
-            let mut f = fs::File::create(path)
-                .with_context(|| format!("create {}", path.display()))?;
-            f.write_all(&bytes)
-                .with_context(|| format!("write {}", path.display()))?;
+            let mut f = fs::File::create(path).with_context(|| format!("create {}", path.display()))?;
+            f.write_all(&bytes).with_context(|| format!("write {}", path.display()))?;
             #[cfg(unix)]
-            {
-                let perm = if entry.mode != 0 { entry.mode & 0o777 } else { 0o644 };
-                let _ = f.set_permissions(fs::Permissions::from_mode(perm));
-            }
+            let _ = f.set_permissions(fs::Permissions::from_mode(if entry.mode != 0 { entry.mode & 0o777 } else { 0o644 }));
             if let Some(time) = entry.modified()? {
                 crate::fsutil::set_mtime(&f, time).with_context(|| format!("set mtime of {}", path.display()))?;
             }

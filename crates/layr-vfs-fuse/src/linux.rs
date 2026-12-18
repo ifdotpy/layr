@@ -74,6 +74,19 @@ thread_local! {
     static READ_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Check whether this Linux kernel supports `FUSE_DIRECT_IO_ALLOW_MMAP` (Linux 6.6+),
+/// which live writable FUSE lines require for coherent direct I/O + shared mappings.
+pub fn fuse_direct_io_mmap_available() -> bool {
+    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: `uts` is valid writable memory.
+    if unsafe { libc::uname(&mut uts) } != 0 { return false; }
+    // SAFETY: `uts.release` is NUL-terminated by `uname(2)`.
+    let rel = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) }.to_string_lossy();
+    let mut parts = rel.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty());
+    let (Some(maj), Some(min)) = (parts.next().and_then(|s| s.parse::<u32>().ok()), parts.next().and_then(|s| s.parse::<u32>().ok())) else { return false };
+    (maj, min) >= (6, 6)
+}
+
 /// Check whether Linux FUSE-over-`io_uring` is enabled in the kernel
 /// (`/sys/module/fuse/parameters/enable_uring == "Y"`) and `io_uring_setup(2)` is permitted
 /// in the current process/container.
@@ -629,7 +642,10 @@ impl Filesystem for LayrFuseFs {
         Self::send_empty(self.vfs.rename(parent.0, old_name, newparent.0, new_name), reply);
     }
 
-    fn open(&self, _req: &Request, _ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        if (flags.0 & libc::O_ACCMODE) != libc::O_RDONLY {
+            self.vfs.mark_ino_dirty_for_open(ino.0);
+        }
         reply.opened(FileHandle(0), Self::file_open_flags(flags.0));
     }
 
@@ -651,10 +667,11 @@ impl Filesystem for LayrFuseFs {
 
         // Fast path for upper files: positional read into reusable thread-local buffer
         // (zero `vec![0u8; 1MiB]` per call!).
-        if let Some((upper_abs, file_size)) = self.vfs.upper_file_for_ino(ino.0) {
+        if let Some((upper_abs, _)) = self.vfs.upper_file_for_ino(ino.0) {
             if let Ok(file) = self.vfs.fd_cache().get_or_open_read(ino.0, &upper_abs) {
-                // Confirm no concurrent CoW epoch transition swapped `upper_abs` while opening.
-                if self.vfs.upper_file_for_ino(ino.0).is_some_and(|(p, _)| p == upper_abs) {
+                // Confirm no concurrent CoW epoch transition swapped `upper_abs` while opening,
+                // and clamp to the freshly read committed size.
+                if let Some((p, file_size)) = self.vfs.upper_file_for_ino(ino.0) && p == upper_abs {
                     // Bytes past the recorded size belong to no write (`LineVfs::read` clamps too).
                     let want = (size as u64).min(file_size.saturating_sub(offset)) as usize;
                     READ_BUF.with(|cell| {
@@ -756,12 +773,15 @@ impl Filesystem for LayrFuseFs {
     fn fsync(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         _fh: FileHandle,
-        _datasync: bool,
+        datasync: bool,
         reply: ReplyEmpty,
     ) {
-        reply.ok();
+        match self.vfs.sync_inode(ino.0, datasync) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(vfs_err_to_errno(e)),
+        }
     }
 
     /// Returns `ENOSYS` when `FUSE_NO_OPENDIR_SUPPORT` was negotiated so the kernel
@@ -909,7 +929,10 @@ impl Filesystem for LayrFuseFs {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        reply.ok();
+        match self.vfs.sync_journal() {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(vfs_err_to_errno(e)),
+        }
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
@@ -1763,7 +1786,7 @@ mod tests {
                 kind: EntryKind::File,
                 mode: 0o600,
                 size: priv_src_bytes.len() as u64,
-                mtime: 1_750_000_000, mtime_nsec: 0,
+                mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(priv_src_blob_id),
                 symlink_target: None,
@@ -1790,7 +1813,7 @@ mod tests {
                 kind: EntryKind::File,
                 mode: 0o600,
                 size: secret_bytes.len() as u64,
-                mtime: 1_750_000_000, mtime_nsec: 0,
+                mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(secret_id),
                 symlink_target: None,
@@ -1803,7 +1826,7 @@ mod tests {
                 kind: EntryKind::Dir,
                 mode: 0o755,
                 size: 0,
-                mtime: 1_750_000_000, mtime_nsec: 0,
+                mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(priv_src_tree_id),
                 symlink_target: None,
@@ -2182,6 +2205,7 @@ mod tests {
     static FAIL_TRUNCATE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
     /// Every `File::set_len` of this test binary comes here (`rev5af4/shrink.rs`).
+    #[cfg(target_env = "gnu")]
     #[unsafe(no_mangle)]
     extern "C" fn ftruncate64(fd: libc::c_int, len: libc::off64_t) -> libc::c_int {
         let mut fail = FAIL_TRUNCATE.lock().unwrap();

@@ -42,7 +42,7 @@ Source trees (`main`, `private`) are served through `LayrFS`, while heavy write-
 To enable 10+ parallel incremental builds across separate `Line` folders without modifying build systems:
 
 - Every **unmodified** file served from a read-only `Layer` tree reports a **deterministic `mtime`** strictly `<=` the timestamp recorded when the attached warm `Cache` was produced.
-- Only files actually **created or modified** in the `Line`'s upper dirty layer receive the real current wall-clock `mtime`.
+- Only files actually **created or modified** in the `Line`'s upper dirty layer receive the real current wall-clock `mtime` (nanosecond precision, never forced forward by a whole second; build tools comparing only whole seconds or milliseconds must handle same-second edits as on a native filesystem).
 - Consequently, when an agent opens a new `Line` with a reflinked `out/` or `target/` and edits a single source file, `ninja` / `make` / `cargo` immediately sees 39,999 unchanged files with `mtime <= build_log` (`no work to do` in milliseconds) and recompiles **only** the edited file and its dependents.
 
 ### 4. 1-Millisecond FS Checkpoints (Upper-Layer Epochs)

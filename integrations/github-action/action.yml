@@ -256,8 +256,16 @@ runs:
                 if [ -n "${S3_URL}" ]; then
                   if OUT="$("${LAYR_BIN}" -p "${INPUT_PROJECT}" cache fetch-warm "${FALLBACK_CACHE}" --remote "${S3_URL}" --workspace "${INPUT_WORKSPACE}" 2>&1)"; then
                     echo "${OUT}"
-                    if printf '%s\n' "${OUT}" | grep -Fq "warm_hit=true"; then USE_LAYR="true"; BACKEND="s3"; fi
+                    if printf '%s\n' "${OUT}" | grep -Fq "warm_hit=true"; then USE_LAYR="true"; BACKEND="s3"; continue; fi
                   fi
+                fi
+                # Cold start: seed an empty verified cache directory so a later 'save' mode publishes.
+                if [ ! -e "${INPUT_WORKSPACE}/${FALLBACK_CACHE}" ]; then
+                  mkdir -p "${INPUT_WORKSPACE}/${FALLBACK_CACHE}"
+                  if [ ! -d "${LAYR_HOME}/projects/${INPUT_PROJECT}" ]; then
+                    "${LAYR_BIN}" new "${INPUT_PROJECT}" --from-git "${INPUT_WORKSPACE}" >/dev/null 2>&1 || true
+                  fi
+                  "${LAYR_BIN}" -p "${INPUT_PROJECT}" snap --artifact "${FALLBACK_CACHE}" --format tree --workspace "${INPUT_WORKSPACE}" >/dev/null 2>&1 || true
                 fi
               done
             fi
@@ -299,25 +307,30 @@ runs:
             if [ ! -d "${LAYR_HOME}/projects/${INPUT_PROJECT}" ]; then
               "${LAYR_BIN}" new "${INPUT_PROJECT}" --from-git "${INPUT_WORKSPACE}"
             fi
-            SNAP_ARGS=(-p "${INPUT_PROJECT}" snap --artifact "${ARTIFACT}" --format erofs --workspace "${INPUT_WORKSPACE}")
-            "${LAYR_BIN}" "${SNAP_ARGS[@]}"
-            if [ -n "${PEER_URL}" ]; then
-              "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote list 2>/dev/null | grep -Eq '^peer[[:space:]]' || \
-                "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote add peer "${PEER_URL}" --caches auto
-              attempt=1
-              while [ "${attempt}" -le "${INPUT_PEER_PUSH_RETRIES}" ]; do
-                if "${LAYR_BIN}" -p "${INPUT_PROJECT}" push peer --caches; then break; fi
-                if [ "${attempt}" -lt "${INPUT_PEER_PUSH_RETRIES}" ]; then sleep $((attempt * 2)); fi
-                attempt=$((attempt + 1))
-              done
+            SNAP_ARGS=(-p "${INPUT_PROJECT}" --json snap --artifact "${ARTIFACT}" --format tree --workspace "${INPUT_WORKSPACE}")
+            SAVE_JSON="$("${LAYR_BIN}" "${SNAP_ARGS[@]}")"
+            echo "${SAVE_JSON}"
+            if printf '%s\n' "${SAVE_JSON}" | grep -Eq '"tree"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"'; then
+              if [ -n "${PEER_URL}" ]; then
+                "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote list 2>/dev/null | grep -Eq '^peer[[:space:]]' || \
+                  "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote add peer "${PEER_URL}" --caches auto
+                attempt=1
+                while [ "${attempt}" -le "${INPUT_PEER_PUSH_RETRIES}" ]; do
+                  if "${LAYR_BIN}" -p "${INPUT_PROJECT}" push peer --caches; then break; fi
+                  if [ "${attempt}" -lt "${INPUT_PEER_PUSH_RETRIES}" ]; then sleep $((attempt * 2)); fi
+                  attempt=$((attempt + 1))
+                done
+              fi
+              if [ -n "${S3_URL}" ]; then
+                "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote list 2>/dev/null | grep -Eq '^s3[[:space:]]' || \
+                  "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote add s3 "${S3_URL}" --caches auto
+                "${LAYR_BIN}" -p "${INPUT_PROJECT}" push s3 --caches --keep-cache-entries "${INPUT_KEEP_CACHE_ENTRIES}"
+              fi
+              USE_LAYR="true"
+              BACKEND="save"
+            else
+              echo "::warning::Layr did not publish cache '${ARTIFACT}' (no verified cache entry saved); see JSON output above. Seed with 'layr run --save-caches' or warm/save an empty directory before building."
             fi
-            if [ -n "${S3_URL}" ]; then
-              "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote list 2>/dev/null | grep -Eq '^s3[[:space:]]' || \
-                "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote add s3 "${S3_URL}" --caches auto
-              "${LAYR_BIN}" -p "${INPUT_PROJECT}" push s3 --caches --keep-cache-entries "${INPUT_KEEP_CACHE_ENTRIES}"
-            fi
-            USE_LAYR="true"
-            BACKEND="save"
             ;;
 
           *)

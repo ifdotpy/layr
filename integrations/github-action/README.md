@@ -14,7 +14,7 @@ Supports **Linux (`x86_64`, `aarch64`)** and **macOS (`darwin-aarch64`)** with m
 | `version` | `latest` | Layr release tag (e.g. `v2.5.0`) or `latest`. |
 | `project` | `${{ github.event.repository.name }}` | Layr project name exported as `LAYR_PROJECT`. |
 | `remote` | `""` | Optional Layr peer (`http://layr-node-peer:7420`) or S3 (`s3://bucket/layr`) remote URL. |
-| `mount` | `""` | Comma-separated cache names to mount or warm (e.g. `target-erofs`). |
+| `mount` | `""` | Comma-separated cache names to warm (`target`) or mount (raw non-evidence images). |
 | `from-state` | `""` | Optional frozen PR `state_id` for cross-pod build-once mounts. |
 | `enable-cc` | `false` | Symlink `layr-cc` and export `CC`/`CXX` wrappers. |
 | `node-socket` | `/run/layr/api.sock` | Unix socket path of the host `layr-node` daemon. |
@@ -23,11 +23,11 @@ Supports **Linux (`x86_64`, `aarch64`)** and **macOS (`darwin-aarch64`)** with m
 
 ### Removed `layr-rustc` wrapper
 
-Layr releases after 2.14.x no longer ship the `layr-rustc` wrapper. An Action pinned to an older tag still downloads the
+Layr releases after 2.15.x no longer ship the `layr-rustc` wrapper. An Action pinned to an older tag still downloads the
 latest binary by default, and with `enable-rustc: "true"` it sets `RUSTC_WRAPPER=layr-rustc`, so
 Cargo fails before it compiles anything. Remove `enable-rustc` from the workflow and unset
 `RUSTC_WRAPPER` wherever it names `layr-rustc` (shell profile, job `env`, `build.rustc-wrapper` in
-`.cargo/config.toml`), or pin `version` to a 2.14.x release until you have migrated. `layr-cc` for
+`.cargo/config.toml`), or pin `version` to a 2.15.x release until you have migrated. `layr-cc` for
 C/C++ is unchanged. See [docs/removed-cache-features.md](../../docs/removed-cache-features.md) for the other changes.
 
 ## Outputs
@@ -49,11 +49,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: ifdotpy/layr/integrations/github-action@v2.5.0
+      - uses: ifdotpy/layr/integrations/github-action@v3
         with:
-          version: v2.5.0
           remote: ${{ vars.LAYR_REMOTE_URL }}
-          mount: target-erofs
+          mount: target
           enable-cc: "true"
 
       - run: cargo build --workspace
@@ -61,7 +60,7 @@ jobs:
 
 ### 2. EKS / ARC Runner with `layr-node` DaemonSet (Build-Once Fan-Out)
 
-Mount `/run/layr` as a `hostPath` volume in your runner pod spec, build once in an upstream job, and fan out the frozen `state_id` across parallel test pods in milliseconds:
+Mount `/run/layr` as a `hostPath` volume in your runner pod spec, warm build caches as trees (`mount: target`) or build once and freeze raw artifacts for parallel test pods:
 
 ```yaml
 jobs:
@@ -73,17 +72,19 @@ jobs:
       - uses: actions/checkout@v4
 
       - id: layr
-        uses: ifdotpy/layr/integrations/github-action@v2.5.0
+        uses: ifdotpy/layr/integrations/github-action@v3
         with:
           remote: http://layr-node-peer.layr-system.svc:7420
-          mount: target-erofs
+          mount: target
 
       - run: cargo test --no-run --workspace
 
       - id: freeze
-        run: |
-          STATE_ID="$(layr snap --artifact target --format erofs --remote http://layr-node-peer.layr-system.svc:7420 --json | jq -r '.state_id // .tree_id')"
-          echo "state-id=${STATE_ID}" >> "$GITHUB_OUTPUT"
+        uses: ifdotpy/layr/integrations/github-action@v3
+        with:
+          mode: save
+          remote: http://layr-node-peer.layr-system.svc:7420
+          target-path: target
 
   test:
     needs: build
@@ -94,11 +95,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: ifdotpy/layr/integrations/github-action@v2.5.0
+      - uses: ifdotpy/layr/integrations/github-action@v3
         with:
           remote: http://layr-node-peer.layr-system.svc:7420
-          mount: target-erofs
-          from-state: ${{ needs.build.outputs.state-id }}
+          mount: target
 
       - run: cargo nextest run --partition count:${{ matrix.shard }}/4
 ```

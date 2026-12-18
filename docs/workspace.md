@@ -180,7 +180,7 @@ either way. After an upgrade that changes the cache
 format, each cache starts cold once with `format_changed`; seed it the same way.
 A save without that evidence prints `Skipped cache 'build': <reason>`. With `--json`, `skipped` (and
 `skipped_caches` of `layr run --json`) gives `requested_commit`,
-`origin_commit` (the revision a Layr record names for the outputs, else null) and `reason`: `unknown`, `inherited`,
+`origin_commit` (the revision a Layr record names for the outputs, else null) and `reason`: `unknown`,
 `pending_inputs`, `unverified`, `changed` or `image`. The next restore at HEAD
 inherits the older build and gives the changed sources newer timestamps, so the
 build system rebuilds what they affect.

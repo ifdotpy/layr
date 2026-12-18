@@ -12,6 +12,11 @@ use std::sync::Arc;
 const UNSUPPORTED_MSG: &str = "Unsupported on this OS (Linux FUSE only)";
 
 /// Returns `false` on non-Linux operating systems.
+pub fn fuse_direct_io_mmap_available() -> bool {
+    false
+}
+
+/// Returns `false` on non-Linux operating systems.
 pub fn fuse_uring_available() -> bool {
     false
 }

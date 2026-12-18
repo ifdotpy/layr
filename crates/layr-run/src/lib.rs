@@ -11,7 +11,7 @@ pub use sandbox::{build_sandboxed_command, SandboxPolicy};
 use anyhow::{anyhow, bail, Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use layr_cache::{CacheEntryRecord, CacheManager, PlatformKey, SaveOutcome, SkippedSave, WorkSlots};
-use layr_objects::fsutil::{CtimeScope, FileStatKey};
+use layr_objects::fsutil::CtimeScope;
 use layr_collab::{
     atomic_merge_with_warm_cache_cas, attach_with_blobs, check_merge_gate, check_non_check_gate,
     list_attachments, list_changes, reopen_if_queued, verify_attachment, AttachmentKind,
@@ -132,10 +132,10 @@ impl Watch {
         let on_tracked_path = |d: &str| d.is_empty() || tracked.range(format!("{d}/")..).next().is_some_and(|t| t.starts_with(&format!("{d}/")));
         let listings: BTreeSet<&str> = changed.iter().filter(|p| !tracked.contains(*p))
             .map(|p| p.rsplit_once('/').map_or("", |(d, _)| d)).filter(|d| on_tracked_path(d)).collect();
-        Some(written.into_iter().map(|rel| {
-            let key = fs::symlink_metadata(root.join(rel)).ok().map(|m| FileStatKey::of(&m)).filter(|_| !below.contains(rel));
-            (rel.clone(), key.map_or((0, 0), |k| (k.mtime_secs, k.mtime_nanos).max((k.ctime_secs, k.ctime_nanos as u32))))
-        }).chain(listings.into_iter().map(|d| (d.to_owned(), (0, 0)))).collect())
+        // Any tracked input or listing written during a command has ambiguous ordering relative to
+        // outputs written by that command, so its time is unknown (`(0, 0)`).
+        Some(written.into_iter().map(|rel| (rel.clone(), (0, 0)))
+            .chain(listings.into_iter().map(|d| (d.to_owned(), (0, 0)))).collect())
     }
 }
 
@@ -623,11 +623,17 @@ fn run_local(
         let mut batch = layr_cache::store::RestoreBatch::for_snapshot(&ephemeral_line);
         for (name, decl) in layr_cache::restore_order(config.caches) {
             let staged = gate.as_ref().map_or(&[][..], |g| g.entries.as_slice());
-            let slot = slots.as_mut().map(|s| CacheManager::restore_work_slot(repo, s, &ephemeral_line.name, &name, &decl, commit_oid, &run_root, &mut batch));
-            let mut report = match slot.transpose()?.flatten() {
-                Some(r) => r,
-                None => CacheManager::restore_for_batch(repo, &ephemeral_line, &name, &decl, staged, &mut batch)?,
+            let mut slot_diag = None;
+            let mut report = match slots.as_mut().map(|s| CacheManager::restore_work_slot(repo, s, &ephemeral_line.name, &name, &decl, commit_oid, &run_root, &mut batch)).transpose()? {
+                Some(Ok(Some(r))) => r,
+                other => {
+                    if let Some(Err(diag)) = other { slot_diag = Some(diag); }
+                    CacheManager::restore_for_batch(repo, &ephemeral_line, &name, &decl, staged, &mut batch)?
+                }
             };
+            if let Some(d) = slot_diag {
+                report.diagnostic = Some(report.diagnostic.map_or(d.clone(), |old| format!("{d}; {old}")));
+            }
             batch.include(&decl, &mut report)?;
             warn_restore(&report);
             decls.push((name, decl));

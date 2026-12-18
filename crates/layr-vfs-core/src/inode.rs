@@ -21,7 +21,7 @@ use crate::tree_cache::LowerTreeRef;
 use crate::types::{FileAttr, FileType, ROOT_INO};
 use layr_objects::{GitOid, LayerKey, ObjectId};
 use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Maximum directory depth guarded against cycles during ancestor walks.
@@ -94,13 +94,14 @@ pub struct Inode {
     /// decremented by `forget`).
     pub nlookup: AtomicU64,
     pub size: AtomicU64,
-    /// When `in_upper || has_explicit_mtime`, holds the exact Unix seconds mtime.
+    /// When `in_upper || has_explicit_mtime`, holds the exact `(secs, nsec)` mtime.
     /// When unmodified lower, holds the raw lower entry mtime (clamped dynamically by
-    /// `MtimePolicy::lower_mtime` so baseline updates apply in O(1)).
-    pub mtime: AtomicI64,
-    pub mtime_nsec: AtomicU32,
+    /// `MtimePolicy::lower_mtime` so baseline updates apply in O(1)). Guarded by a mutex
+    /// so `attr()` never observes a torn `(secs, nsec)` pair across concurrent updates.
+    mtime: Mutex<(i64, u32)>,
     /// Wall-clock nanoseconds of the last change to this inode's content or metadata, never taken
-    /// from a caller's `mtime`. Unchanged `(ino, size, mtime, ctime)` then means unchanged bytes.
+    /// from a caller's `mtime`. Invariant: every mutation must call `touch()` so external
+    /// consumers (such as Git's `trustctime` index stat cache) observe every change.
     pub ctime_ns: AtomicU64,
     pub has_explicit_mtime: AtomicBool,
     /// Logical POSIX permission bits (`0o7777`).
@@ -122,7 +123,7 @@ impl Inode {
         let size = self.size.load(Ordering::Acquire);
         let in_upper = self.in_upper.load(Ordering::Acquire);
         let explicit = self.has_explicit_mtime.load(Ordering::Acquire);
-        let raw = (self.mtime.load(Ordering::Acquire), self.mtime_nsec.load(Ordering::Acquire));
+        let raw = self.get_mtime();
         let (mtime, mtime_nsec) = if in_upper || explicit { raw } else { mtime_policy.lower_mtime(raw) };
         let (ctime, ctime_nsec) = ns_time(self.ctime_ns.load(Ordering::Acquire));
         let nlink = match self.kind {
@@ -155,11 +156,20 @@ impl Inode {
         self.ctime_ns.store(wall_clock_ns(), Ordering::Release);
     }
 
+    #[inline]
+    pub fn get_mtime(&self) -> (i64, u32) {
+        *self.mtime.lock().unwrap()
+    }
+
+    #[inline]
+    pub fn set_mtime(&self, pair: (i64, u32)) {
+        *self.mtime.lock().unwrap() = pair;
+    }
+
     /// This directory's entries changed at `(secs, nsec)`. Like a kernel filesystem, its `mtime`
     /// moves with its `ctime`, so a build tool that watches the directory sees the change.
-    pub fn entries_changed(&self, (secs, nsec): (i64, u32)) {
-        self.mtime.store(secs, Ordering::Release);
-        self.mtime_nsec.store(nsec, Ordering::Release);
+    pub fn entries_changed(&self, pair: (i64, u32)) {
+        self.set_mtime(pair);
         self.has_explicit_mtime.store(true, Ordering::Release);
         self.touch();
     }
@@ -264,8 +274,7 @@ impl InodeSlab {
             kind: FileType::Directory,
             nlookup: AtomicU64::new(1),
             size: AtomicU64::new(0),
-            mtime: AtomicI64::new(root_mtime),
-            mtime_nsec: AtomicU32::new(0),
+            mtime: Mutex::new((root_mtime, 0)),
             ctime_ns: AtomicU64::new(wall_clock_ns()),
             has_explicit_mtime: AtomicBool::new(false),
             mode: AtomicU32::new(0o755),
@@ -357,8 +366,7 @@ impl InodeSlab {
             kind: init.kind,
             nlookup: AtomicU64::new(init.initial_nlookup),
             size: AtomicU64::new(init.size),
-            mtime: AtomicI64::new(init.mtime),
-            mtime_nsec: AtomicU32::new(init.mtime_nsec),
+            mtime: Mutex::new((init.mtime, init.mtime_nsec)),
             ctime_ns: AtomicU64::new(ctime_ns),
             has_explicit_mtime: AtomicBool::new(init.has_explicit_mtime),
             mode: AtomicU32::new(init.mode & 0o7777),

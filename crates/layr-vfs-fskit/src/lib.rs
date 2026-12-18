@@ -829,7 +829,7 @@ mod tests {
                 kind: EntryKind::File,
                 mode: 0o600,
                 size: secret_bytes.len() as u64,
-                mtime: 1_750_000_000, mtime_nsec: 0,
+                mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(secret_id),
                 symlink_target: None,

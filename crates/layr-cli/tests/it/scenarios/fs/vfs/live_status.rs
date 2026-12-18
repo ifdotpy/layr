@@ -44,6 +44,15 @@ fn status_reads_only_written_paths(backend: Backend) {
     // A clean live line stats nothing: every file is its head entry.
     assert_cost!(cost, { FilesHashed == 0, FilesStat == 0 });
 
+    // A newly created directory whose leaves are snapped must leave dirty_paths empty
+    // so an immediate second `status` stats and hashes zero files.
+    fs::create_dir_all(live.join("fresh_dir/nested")).unwrap();
+    fs::write(live.join("fresh_dir/nested/x.txt"), "hello").unwrap();
+    sb.layr(layr_bin(), Some(&live), ["snap", "-m", "add fresh_dir"]).ok().unwrap();
+    let (changes, cost) = status(&sb, &live);
+    assert!(changes.is_empty(), "expected clean line after snapping new dir, got {changes:?}");
+    assert_cost!(cost, { FilesHashed == 0, FilesStat == 0 });
+
     fs::write(live.join("edit"), "B").unwrap();
     fs::remove_file(live.join("gone")).unwrap();
     fs::rename(live.join("old"), live.join("new")).unwrap();
@@ -74,6 +83,7 @@ fn status_reads_only_written_paths(backend: Backend) {
     }).unwrap();
     let (changes, cost) = status(&sb, &live);
     let mut expected = written;
+    expected.insert(("fresh_dir/nested/x.txt".into(), "Added".into()));
     expected.insert(("src/f1".into(), "Modified".into()));
     assert_eq!(changes, expected);
     assert_cost!(cost, { FilesHashed >= 208, FilesStat >= 208 });

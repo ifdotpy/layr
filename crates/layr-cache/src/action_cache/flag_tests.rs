@@ -35,7 +35,7 @@ impl Checkout {
     fn new(name: &str) -> Self {
         let root = std::env::temp_dir().join(format!("layr-cc-flags-{name}-{}", rand::random::<u64>()));
         let repo = Repo::init(&root.join("home"), "chromium").unwrap();
-        for dir in ["src", "build/config", "out/A/obj", "out/B/obj"] {
+        for dir in [".git", "src", "build/config", "out/A/obj", "out/B/obj"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         fs::write(root.join("src/a.h"), "#define VALUE 7\n").unwrap();

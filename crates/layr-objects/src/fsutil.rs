@@ -108,9 +108,15 @@ pub fn set_mtime(file: &File, time: SystemTime) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Set the `mtime` of the symlink `path` itself, never of its target, and check the filesystem
-/// kept exactly that time.
+/// Set the `mtime` of the symlink `path` itself, never of its target. With `exact`, check the
+/// filesystem kept exactly that time.
+#[cfg(unix)]
 pub fn set_link_mtime(path: &Path, time: SystemTime) -> std::io::Result<()> {
+    set_link_mtime_inner(path, time, true)
+}
+
+#[cfg(unix)]
+pub(crate) fn set_link_mtime_inner(path: &Path, time: SystemTime, exact: bool) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let (secs, nsec) = time_parts(time);
     let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())?;
@@ -122,11 +128,17 @@ pub fn set_link_mtime(path: &Path, time: SystemTime) -> std::io::Result<()> {
     if unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    if path.symlink_metadata()?.modified()? != time {
+    if exact && path.symlink_metadata()?.modified()? != time {
         return Err(std::io::Error::other("the filesystem did not keep the exact link time"));
     }
     Ok(())
 }
+
+#[cfg(not(unix))]
+pub fn set_link_mtime(_path: &Path, _time: SystemTime) -> std::io::Result<()> { Ok(()) }
+
+#[cfg(not(unix))]
+pub(crate) fn set_link_mtime_inner(_path: &Path, _time: SystemTime, _exact: bool) -> std::io::Result<()> { Ok(()) }
 
 /// `(secs, nsec)` of `time` since the Unix epoch, signed like `timespec`: before 1970 the seconds
 /// are negative and the nanoseconds still count forward.

@@ -1054,7 +1054,10 @@ impl Repo {
             for (layer, files) in &st.changes_by_layer {
                 for file in files {
                     let path = file.path.as_str();
-                    let live_hit = dirty.as_ref().map(|paths| paths.contains(path));
+                    // Check `path` and every non-empty ancestor directory so renamed directories match.
+                    let live_hit = dirty.as_ref().map(|paths| {
+                        std::iter::successors(Some(path), |p| p.rfind('/').map(|i| &p[..i])).any(|p| paths.contains(p))
+                    });
                     if let Some(source) = query.source(line, layer, path, live_hit, &mut probe, &mut st.uncovered_lines) {
                         hits.push((path, source));
                     }

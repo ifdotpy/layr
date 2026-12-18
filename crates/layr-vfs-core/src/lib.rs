@@ -134,7 +134,7 @@ mod tests {
         let mut priv_src_entries = BTreeMap::new();
         priv_src_entries.insert(
             "secret.rs".into(),
-            TreeEntry { name: "secret.rs".into(), kind: EntryKind::File, mode: 0o600, size: extra_src.len() as u64, mtime: 1_750_000_000, mtime_nsec: 0, git_oid: None, object_id: Some(extra_src_id), symlink_target: None },
+            TreeEntry { name: "secret.rs".into(), kind: EntryKind::File, mode: 0o600, size: extra_src.len() as u64, mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(extra_src_id), symlink_target: None },
         );
         let priv_src_tree = Tree {
             entries: priv_src_entries,
@@ -146,15 +146,15 @@ mod tests {
         let mut root_entries = BTreeMap::new();
         root_entries.insert(
             ".env.secret".into(),
-            TreeEntry { name: ".env.secret".into(), kind: EntryKind::File, mode: 0o600, size: secret_bytes.len() as u64, mtime: 1_750_000_000, mtime_nsec: 0, git_oid: None, object_id: Some(secret_id), symlink_target: None },
+            TreeEntry { name: ".env.secret".into(), kind: EntryKind::File, mode: 0o600, size: secret_bytes.len() as u64, mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(secret_id), symlink_target: None },
         );
         root_entries.insert(
             "config.toml".into(),
-            TreeEntry { name: "config.toml".into(), kind: EntryKind::File, mode: 0o644, size: override_cfg.len() as u64, mtime: 1_750_000_000, mtime_nsec: 0, git_oid: None, object_id: Some(override_cfg_id), symlink_target: None },
+            TreeEntry { name: "config.toml".into(), kind: EntryKind::File, mode: 0o644, size: override_cfg.len() as u64, mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(override_cfg_id), symlink_target: None },
         );
         root_entries.insert(
             "src".into(),
-            TreeEntry { name: "src".into(), kind: EntryKind::Dir, mode: 0o755, size: 0, mtime: 1_750_000_000, mtime_nsec: 0, git_oid: None, object_id: Some(priv_src_id), symlink_target: None },
+            TreeEntry { name: "src".into(), kind: EntryKind::Dir, mode: 0o755, size: 0, mtime: 1_750_000_000, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(priv_src_id), symlink_target: None },
         );
         let priv_root = Tree {
             entries: root_entries,
@@ -369,7 +369,7 @@ mod tests {
         let mut entries = BTreeMap::new();
         entries.insert(
             "huge.bin".into(),
-            TreeEntry { name: "huge.bin".into(), kind: EntryKind::File, mode: 0o644, size: big_payload.len() as u64, mtime: 1_700_000_000, mtime_nsec: 0, git_oid: None, object_id: Some(big_id), symlink_target: None },
+            TreeEntry { name: "huge.bin".into(), kind: EntryKind::File, mode: 0o644, size: big_payload.len() as u64, mtime: 1_700_000_000, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(big_id), symlink_target: None },
         );
         let tree_id = pool_src.put_blob(&Tree { entries }.encode().unwrap()).unwrap();
 
@@ -444,7 +444,7 @@ mod tests {
                 kind: EntryKind::File,
                 mode: 0o444, // read-only file too!
                 size: 12,
-                mtime: 1_700_000_000, mtime_nsec: 0,
+                mtime: 1_700_000_000, mtime_nsec: 0, epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(mod_file_id),
                 symlink_target: None,
@@ -462,7 +462,7 @@ mod tests {
                 kind: EntryKind::Dir,
                 mode: 0o555, // read-only directory!
                 size: 0,
-                mtime: 1_700_000_000, mtime_nsec: 0,
+                mtime: 1_700_000_000, mtime_nsec: 0, epoch_mtime: false,
                 git_oid: None,
                 object_id: Some(ro_tree_id),
                 symlink_target: None,
@@ -715,8 +715,8 @@ mod tests {
         );
 
         // O(dirty) Overlap Radar detects exact overlap on `src/lib.rs`!
-        assert_eq!(proj.overlap_registry().overlaps_for("a"), vec![("b".to_string(), vec!["src/lib.rs".to_string()])]);
-        assert_eq!(proj.overlap_registry().overlaps_for("b"), vec![("a".to_string(), vec!["src/lib.rs".to_string()])]);
+        assert_eq!(proj.overlap_registry().lines_for_path("src/lib.rs", Some("a")), vec!["b"]);
+        assert_eq!(proj.overlap_registry().lines_for_path("src/lib.rs", Some("b")), vec!["a"]);
 
         // Built-in `git fsmonitor` v2 query returns exact dirty file since `tok0` in O(dirty)!
         let (tok1, changed) = proj.fsmonitor_since("a", tok0).unwrap();
@@ -839,7 +839,7 @@ mod tests {
         let mut entries = BTreeMap::new();
         entries.insert(
             "big.bin".into(),
-            TreeEntry { name: "big.bin".into(), kind: EntryKind::File, mode: 0o644, size: payload.len() as u64, mtime: 1_700_000_000, mtime_nsec: 0, git_oid: None, object_id: Some(big_id), symlink_target: None },
+            TreeEntry { name: "big.bin".into(), kind: EntryKind::File, mode: 0o644, size: payload.len() as u64, mtime: 1_700_000_000, mtime_nsec: 0, epoch_mtime: false, git_oid: None, object_id: Some(big_id), symlink_target: None },
         );
         let root_id = pool.put_blob(&Tree { entries }.encode().unwrap()).unwrap();
 
@@ -880,7 +880,7 @@ mod tests {
                     kind: EntryKind::File,
                     mode: 0o644,
                     size: data.len() as u64,
-                    mtime: 1_700_000_000, mtime_nsec: 0,
+                    mtime: 1_700_000_000, mtime_nsec: 0, epoch_mtime: false,
                     git_oid: None,
                     object_id: Some(id),
                     symlink_target: None,
@@ -1250,7 +1250,7 @@ mod tests {
         let cb: DirtyEventCallback = Arc::new(move |line, path, seq| {
             // Querying the registry inside the callback MUST NOT deadlock!
             let dirty = reg_cb.dirty_paths_for(line);
-            let _ = reg_cb.overlaps_for(line);
+            let _ = reg_cb.lines_for_path(path, Some(line));
             ev_cb
                 .lock()
                 .unwrap()
@@ -1690,7 +1690,7 @@ mod tests {
         let sec_blob = pool.put_blob(b"top-secret\n").unwrap();
         let mut flat_entries = BTreeMap::new();
         flat_entries.insert("secrets/dev".to_string(), TreeEntry {
-            name: "secrets/dev".into(), kind: EntryKind::File, mode: 0o644, size: 11, mtime: 1_700_000_000, mtime_nsec: 0,
+            name: "secrets/dev".into(), kind: EntryKind::File, mode: 0o644, size: 11, mtime: 1_700_000_000, mtime_nsec: 0, epoch_mtime: false,
             git_oid: None, object_id: Some(sec_blob), symlink_target: None,
         });
         let priv_tree = pool.put_blob(&Tree { entries: flat_entries }.encode().unwrap()).unwrap();
@@ -2348,13 +2348,13 @@ mod tests {
         let updated = b.setattr(b_readme.ino, SetAttr { mtime: Some(1_699_999_900), mtime_nsec: Some(0), ..Default::default() }).unwrap();
         assert_eq!(updated.mtime, 1_699_999_900);
         assert!(b.dirty_paths().is_empty(), "SetMtime must not mark lower file dirty");
-        assert!(reg.overlaps_for("line-a").is_empty());
+        assert!(reg.lines_for_path("README.md", Some("line-a")).is_empty());
         assert_ne!(b.fsmonitor_query_v2(&tok_before).0, tok_before, "fsmonitor must still see stat update");
 
         // Line A makes a real edit to README.md: line B must NOT appear in overlaps.
         let a_readme = a.lookup(ROOT_INO, "README.md").unwrap();
         a.write(a_readme.ino, 0, b"real edit\n").unwrap();
-        assert!(reg.overlaps_for("line-a").is_empty(), "clean sibling with SetMtime must not overlap: {:?}", reg.overlaps_for("line-a"));
+        assert!(reg.lines_for_path("README.md", Some("line-a")).is_empty(), "clean sibling with SetMtime must not overlap");
 
         // Replaying the journal on remount must keep line B clean while preserving explicit mtime.
         b.unmount();
@@ -2362,7 +2362,7 @@ mod tests {
         let b_readme2 = b_reopened.lookup(ROOT_INO, "README.md").unwrap();
         assert_eq!(b_readme2.mtime, 1_699_999_900);
         assert!(b_reopened.dirty_paths().is_empty(), "replayed SetMtime must not mark file dirty");
-        assert!(reg.overlaps_for("line-a").is_empty());
+        assert!(reg.lines_for_path("README.md", Some("line-a")).is_empty());
 
         // Journal compaction via base switch + remount must NOT emit a spurious Chmod and
         // resurrect false overlaps for mtime-only lower entries, while still preserving explicit
@@ -2376,13 +2376,13 @@ mod tests {
         let b_readme3 = b_compacted.lookup(ROOT_INO, "README.md").unwrap();
         assert_eq!(b_readme3.mtime, 1_699_999_900);
         assert!(!b_compacted.dirty_paths().iter().any(|p| p == "README.md"), "replayed compacted SetMtime must not mark file dirty");
-        assert!(reg.overlaps_for("line-a").is_empty());
+        assert!(reg.lines_for_path("README.md", Some("line-a")).is_empty());
         let src_after = b_compacted.lookup(ROOT_INO, "src").unwrap();
         assert_eq!(src_after.mode & 0o7777, 0o2755, "compaction must preserve special dir permission bits");
 
         // Real edit on line B still registers overlap immediately.
         b_compacted.write(b_readme3.ino, 0, b"other edit\n").unwrap();
-        assert_eq!(reg.overlaps_for("line-a"), vec![("line-b".to_string(), vec!["README.md".to_string()])]);
+        assert_eq!(reg.lines_for_path("README.md", Some("line-a")), vec!["line-b"]);
         a.unmount();
         b_compacted.unmount();
     }
@@ -3167,5 +3167,62 @@ mod tests {
             assert_eq!(vfs.lookup(b.ino, "out").unwrap().kind, FileType::Symlink);
             vfs.unmount();
         }
+    }
+
+    #[test]
+    fn failed_setattr_and_checkpoint_and_retargeted_managed_link_stay_consistent() {
+        let dir = tmp_dir("consistency-fixes");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let base = 1_700_000_000i64;
+        let state = dir.join("state");
+
+        // 1. OverlapRegistry matches descendants of a renamed/dirty directory prefix.
+        let reg = Arc::new(OverlapRegistry::new());
+        reg.mark_dirty("other", "src");
+        assert_eq!(reg.lines_for_path("src/sub/main.rs", None), vec!["other".to_string()]);
+
+        // 2. Retargeting a managed link `a -> Y` and adding an unrelated alias `b -> X` must
+        //    keep both links across rollback (never conflate `b` with a legacy rename of `a`).
+        let vfs = open_vfs("retarget", state.clone(), pool.clone(), tc.clone(), vec![], base);
+        vfs.set_managed_link("a", "/tmp/X").unwrap();
+        let cp = vfs.checkpoint("cp1").unwrap();
+        vfs.set_managed_link("a", "/tmp/Y").unwrap();
+        vfs.set_managed_link("b", "/tmp/X").unwrap();
+        vfs.rollback(cp).unwrap();
+        let links = vfs.managed_links();
+        assert_eq!(links.get("a").map(String::as_str), Some("/tmp/Y"));
+        assert_eq!(links.get("b").map(String::as_str), Some("/tmp/X"));
+
+        // 3. Failed setattr and failed checkpoint journal append must leave live state unchanged
+        //    and keep subsequent rollback + reopen clean.
+        #[cfg(unix)]
+        {
+            let f = vfs.create(ROOT_INO, "f.txt", 0o644).unwrap();
+            vfs.write(f.ino, 0, b"hello").unwrap();
+            let before = vfs.getattr(f.ino).unwrap();
+            let epochs_before = vfs.epochs().len();
+            let jlen = state.join("journal.bin").metadata().unwrap().len();
+            unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN); }
+            let mut old_lim: libc::rlimit = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut old_lim) }, 0);
+            let tight = libc::rlimit { rlim_cur: jlen + 3, ..old_lim };
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &tight) }, 0);
+            let bad_attr = vfs.setattr(f.ino, SetAttr { mode: Some(0o755), mtime: Some(1_700_000_999), ..Default::default() });
+            let bad_cp = vfs.checkpoint("should-fail");
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &old_lim) }, 0);
+            assert!(bad_attr.is_err());
+            assert!(bad_cp.is_err());
+            let after = vfs.getattr(f.ino).unwrap();
+            assert_eq!(after.mode, before.mode);
+            assert_eq!(after.mtime, before.mtime);
+            assert_eq!(vfs.epochs().len(), epochs_before, "failed checkpoint must not register an unlogged epoch");
+        }
+        vfs.unmount();
+        drop(vfs);
+        let reopened = open_vfs("retarget", state, pool, tc, vec![], base);
+        assert_eq!(reopened.managed_links().get("a").map(String::as_str), Some("/tmp/Y"));
+        assert_eq!(reopened.managed_links().get("b").map(String::as_str), Some("/tmp/X"));
+        reopened.unmount();
     }
 }

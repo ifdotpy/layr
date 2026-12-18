@@ -158,7 +158,9 @@
 ## Code
 
 - `crates/layr-cache/src/store.rs`
+- `crates/layr-cache/src/inputs.rs`
 - `crates/layr-cache/src/adapters/mod.rs`
+- `crates/layr-cache/src/adapters/origin.rs`
 - `crates/layr-cache/src/adapters/registry.rs`
 - `crates/layr-run/src/lib.rs`
 

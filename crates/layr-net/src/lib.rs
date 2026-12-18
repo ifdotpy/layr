@@ -503,7 +503,7 @@ mod tests {
         fn skipped(commit: &str) -> layr_cache::SkippedSave {
             layr_cache::SkippedSave {
                 cache_name: "target".into(), requested_commit: commit.into(), origin_commit: Some("a".repeat(40)),
-                reason: layr_cache::SkipReason::Inherited,
+                reason: layr_cache::SkipReason::PendingInputs,
             }
         }
         let handler: RemoteRunHandler = Arc::new(move |req: RemoteRunRequest| {

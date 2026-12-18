@@ -160,6 +160,9 @@ pub struct WhoElseHostResponse {
     pub covered_lines: Vec<String>,
     /// Subset of `covered_lines` that touched the queried path: candidates, not confirmed changes.
     pub dirty_lines: Vec<String>,
+    /// Lower tree IDs per covered line so callers verify the mounted view matches line heads.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lower_by_line: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 fn hub_key(project: &str, line_name: &str) -> String {
@@ -242,7 +245,7 @@ impl VfsHostState {
         let hub = Arc::new(FuseHub::new(Arc::new(TreeCache::new()), Arc::new(OverlapRegistry::new())));
         let sync = Arc::new(crate::sync_loop::SyncCoordinator::new(home.clone()));
         sync.attach_overlap_registry(hub.overlap_registry());
-        let vfs_backend = if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() {
+        let vfs_backend = if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() && layr_vfs_fuse::fuse_direct_io_mmap_available() {
             if fuse_uring_available() { "linux-fuse3-uring" } else { "linux-fuse3-devfuse" }
         } else if cfg!(target_os = "macos") { "macos-fskit" } else { "materialized" }.to_string();
         Self { home, hub, vfs_backend, sync, trash_reaper: Arc::new(TrashReaperSignal::new()) }
@@ -468,9 +471,17 @@ async fn handle_control_req(
             let strip = |it: Vec<String>| -> Vec<String> {
                 it.into_iter().filter_map(|k| k.strip_prefix(&prefix).map(ToOwned::to_owned)).collect()
             };
+            let mounted = state.hub.list_mounted();
+            let mut lower_by_line = BTreeMap::new();
+            for key in &mounted {
+                if let Some(line) = key.strip_prefix(&prefix) && let Some(vfs) = state.hub.get_line(key) {
+                    lower_by_line.insert(line.to_owned(), vfs.dirty_against_lower().0);
+                }
+            }
             json_resp(StatusCode::OK, &WhoElseHostResponse {
-                covered_lines: strip(state.hub.list_mounted()),
+                covered_lines: strip(mounted),
                 dirty_lines: strip(state.hub.overlap_registry().lines_for_path(&rel_path, None)),
+                lower_by_line,
             })
         }
         (Method::GET, "/_host/fsmonitor") => {
@@ -1174,9 +1185,32 @@ pub fn host_try_switch_base(
 
 /// Query a running LayrFS host for live pre-edit overlap on `rel_path`.
 /// Returns a map of `mounted_line_name -> is_dirty_on_rel_path` for lines covered by the host.
+#[cfg(test)]
 pub fn host_try_who_else(home: &Path, project: &str, rel_path: &str) -> Option<std::collections::HashMap<String, bool>> {
+    let out = host_try_who_else_raw(home, project, rel_path)?;
+    let dirty_set: std::collections::HashSet<String> = out.dirty_lines.into_iter().collect();
+    Some(out.covered_lines.into_iter().map(|line| { let d = dirty_set.contains(&line); (line, d) }).collect())
+}
+
+pub fn host_try_who_else_verified(repo: &layr_core::Repo, rel_path: &str) -> Option<std::collections::HashMap<String, bool>> {
+    let out = host_try_who_else_raw(&repo.home, &repo.project, rel_path)?;
+    let dirty_set: std::collections::HashSet<String> = out.dirty_lines.into_iter().collect();
+    let mut map = std::collections::HashMap::new();
+    for line in out.covered_lines {
+        if let Some(lower) = out.lower_by_line.get(&line)
+            && let Ok(Some(lr)) = repo.get_line(&line)
+            && repo.line_head_trees(&lr).ok().as_ref() != Some(lower)
+        {
+            continue;
+        }
+        map.insert(line.clone(), dirty_set.contains(&line));
+    }
+    Some(map)
+}
+
+fn host_try_who_else_raw(home: &Path, project: &str, rel_path: &str) -> Option<WhoElseHostResponse> {
     let ep = percent_encode(rel_path);
-    let out: WhoElseHostResponse = fskit_try_json::<(), _>(home, project, "GET", &format!("/_host/who-else?path={ep}"), None)
+    fskit_try_json::<(), _>(home, project, "GET", &format!("/_host/who-else?path={ep}"), None)
         .or_else(|| {
             let st = load_host_state(home)?;
             let url = format!("/_host/who-else?project={}&path={ep}", percent_encode(project));
@@ -1185,11 +1219,10 @@ pub fn host_try_who_else(home: &Path, project: &str, rel_path: &str) -> Option<s
                 && let Some(previous) = host_get_json::<WhoElseHostResponse>(&old, &url) {
                 out.covered_lines.extend(previous.covered_lines);
                 out.dirty_lines.extend(previous.dirty_lines);
+                out.lower_by_line.extend(previous.lower_by_line);
             }
             Some(out)
-        })?;
-    let dirty_set: std::collections::HashSet<String> = out.dirty_lines.into_iter().collect();
-    Some(out.covered_lines.into_iter().map(|line| { let d = dirty_set.contains(&line); (line, d) }).collect())
+        })
 }
 
 /// A crashed extension may leave a socket behind. Only fall back to the

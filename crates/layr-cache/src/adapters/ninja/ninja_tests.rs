@@ -36,13 +36,14 @@ fn ninja_log_records_bound_the_baseline_or_fail_closed() {
     assert_eq!(relocate("# ninja log v7\n1\t2\t1500000000\tresult\t8e34135c908fe275\n").unwrap().baseline_mtime, Some(1));
     assert_eq!(relocate("# ninja log v6\n1\t2\t0\tresult\t8e34135c908fe275\n").unwrap().baseline_mtime, Some(t as i64));
     assert_eq!(relocate(&format!("# ninja log v5\n1\t2\t{}\tresult\t8e34135c\n", t - 7)).unwrap().baseline_mtime, Some(t as i64 - 7));
+    // Ninja 1.9-1.11 write v5 logs with nanosecond timestamps (>= 1e12).
+    assert_eq!(relocate(&format!("# ninja log v5\n1\t2\t{}\tresult\t8e34135c\n", (t - 9) * 1_000_000_000 + 5)).unwrap().baseline_mtime, Some(t as i64 - 9));
     let tomorrow = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 86_400;
     let rejected = [
         record(tomorrow),
+        format!("# ninja log v5\n1\t2\t{}\tresult\t8e34135c\n", tomorrow * 1_000_000_000),
         "# ninja log v4\n".into(),
         "# ninja log v7\n0\t1\tsoon\tresult\t0\n".into(),
-        // A v5 log from Ninja 1.9 to 1.11 holds nanoseconds: as seconds, it is after the log's write.
-        format!("# ninja log v5\n1\t2\t{}\tresult\t8e34135c\n", t * 1_000_000_000),
         // Records need exactly five fields with numeric times (`rev5af1/logcase.sh`).
         "# ninja log v7\njunk\tjunk\t1500000000\n".into(),
         "# ninja log v7\n1\t2\t1500000000\tresult\n".into(),
@@ -363,4 +364,85 @@ fn an_adopted_live_copy_carries_the_donors_writes() {
     assert!(r.preserved, "{:?}", r.diagnostic);
     run(&to, "ninja -C out");
     assert_eq!(run(&to, "cat out/result"), "A");
+}
+
+#[test]
+fn ninja_v5_nanosecond_log_and_epoch_zero_round_trip() {
+    let dir = Cleanup(std::env::temp_dir().join(format!("layr-ninja-v5-ns-{}", rand::random::<u64>())));
+    let out = dir.0.join("out");
+    fs::create_dir_all(&out).unwrap();
+    // Ninja 1.9-1.11 writes v5 logs with nanosecond timestamps; Ninja 1.8 wrote v5 seconds.
+    fs::write(
+        out.join(".ninja_log"),
+        "# ninja log v5\n0\t5\t1700000000123456789\tns.o\taaaa\n",
+    ).unwrap();
+    let mut base = Some(i64::MAX);
+    super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base).unwrap();
+    assert_eq!(base, Some(1_700_000_000));
+    fs::write(
+        out.join(".ninja_log"),
+        "# ninja log v5\n0\t5\t1700000005\tsec.o\tbbbb\n",
+    ).unwrap();
+    let mut base_sec = Some(i64::MAX);
+    super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base_sec).unwrap();
+    assert_eq!(base_sec, Some(1_700_000_005));
+
+    // Exact Unix epoch zero (1970-01-01T00:00:00Z) round-trips through ObjectPool cache trees.
+    let pool = layr_objects::ObjectPool::open(dir.0.join("objects")).unwrap();
+    let src = dir.0.join("epoch-src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("zero.o"), b"epoch-zero").unwrap();
+    at(&src.join("zero.o"), UNIX_EPOCH);
+    let (tree_id, _) = pool.ingest_dir_as_cache_tree(&src).unwrap();
+    let dst = dir.0.join("epoch-dst");
+    pool.checkout_cache_tree(&tree_id, &dst).unwrap();
+    assert_eq!(fs::metadata(dst.join("zero.o")).unwrap().modified().unwrap(), UNIX_EPOCH);
+}
+
+#[test]
+fn git_install_rejects_empty_registry_bad_toml_and_preserves_dir_mtime() {
+    use crate::{store::install_git_cache, CacheOriginMeta, PlatformKey};
+    use std::process::Command;
+    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) { return eprintln!("skipping: ninja unavailable"); }
+    let run = |dir: &Path, cmd: &str| {
+        let out = Command::new("sh").args(["-ec", cmd]).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "{cmd}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let root = Cleanup(std::env::temp_dir().join(format!("layr-ninja-git-hard-{}", rand::random::<u64>())));
+    fs::create_dir_all(root.0.join("out/sub")).unwrap();
+    fs::write(root.0.join("out/build.ninja"), "rule cp\n  command = cp $in $out\nbuild sub/result: cp ../input\n").unwrap();
+    let head = run(&root.0, "git init -q && echo A >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm A --no-verify && ninja -C out >&2 && mv out saved && git rev-parse HEAD");
+    let platform = PlatformKey::current("ninja-1.13.2");
+    let old = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+    let ns = old.duration_since(UNIX_EPOCH).unwrap().as_nanos().to_string();
+    let log_path = root.0.join("saved/.ninja_log");
+    let log: String = fs::read_to_string(&log_path).unwrap().lines().enumerate().map(|(i, l)| {
+        let mut f: Vec<&str> = l.split('\t').collect();
+        if i > 0 && f.len() > 2 { f[2] = &ns; }
+        f.join("\t") + "\n"
+    }).collect();
+    fs::write(&log_path, log).unwrap();
+    for p in ["saved/build.ninja", "saved/.ninja_log", "saved/sub/result", "saved/sub", "saved"] { at(&root.0.join(p), old); }
+    let mut m = CacheOriginMeta::verified(&head, "ninja", &platform, Path::new("out"));
+    m.baseline_mtime = 1_700_000_100;
+    m.save(&root.0.join("saved")).unwrap();
+    let decl = layr_core::CacheDecl { path: "out".into(), adapter: "ninja".into(), history: None, limit_gb: None };
+
+    // 1. Existing 0-byte registry and invalid entries fail closed.
+    for raw in ["", "layr-git-caches-v1\n[\".\"]\n", "layr-git-caches-v1\n[\"../escape\"]\n"] {
+        fs::write(root.0.join(".git/layr-git-caches"), raw).unwrap();
+        assert!(install_git_cache(&root.0.join("saved"), &root.0, &decl, &platform, 1_700_000_100, &head, &head).is_err(), "{raw:?}");
+    }
+    fs::remove_file(root.0.join(".git/layr-git-caches")).unwrap();
+
+    // 2. Malformed layr.toml fails closed rather than dropping sibling protection.
+    fs::write(root.0.join("layr.toml"), "[caches.bad\nnot valid toml").unwrap();
+    assert!(install_git_cache(&root.0.join("saved"), &root.0, &decl, &platform, 1_700_000_100, &head, &head).is_err());
+    fs::remove_file(root.0.join("layr.toml")).unwrap();
+
+    // 3. Valid install succeeds and preserves restored directory mtimes even after meta.save.
+    assert_eq!(install_git_cache(&root.0.join("saved"), &root.0, &decl, &platform, 1_700_000_100, &head, &head).unwrap(), None);
+    assert_eq!(fs::metadata(root.0.join("out")).unwrap().modified().unwrap(), old);
+    assert_eq!(fs::metadata(root.0.join("out/sub")).unwrap().modified().unwrap(), old);
 }

@@ -165,7 +165,7 @@ impl TreeCache {
             for seg in parents {
                 let child_rel = if prefix.is_empty() { (*seg).to_string() } else { format!("{prefix}/{seg}") };
                 dirs.entry(prefix.clone()).or_default().entry((*seg).to_string()).or_insert_with(|| TreeEntry {
-                    name: (*seg).to_string(), kind: EntryKind::Dir, mode: 0o755, size: 0, mtime: te.mtime, mtime_nsec: 0,
+                    name: (*seg).to_string(), kind: EntryKind::Dir, mode: 0o755, size: 0, mtime: te.mtime, mtime_nsec: 0, epoch_mtime: false,
                     git_oid: None, object_id: Some(dir_id(&child_rel)), symlink_target: None,
                 });
                 dirs.entry(child_rel.clone()).or_default();
@@ -213,7 +213,7 @@ impl TreeCache {
                     // Git trees don't store blob sizes; resolved lazily via `git_blob_size`.
                     // Submodule gitlinks (`0o160000`) point to commits, not trees: expose as empty dir.
                     size: 0,
-                    mtime: 0, mtime_nsec: 0,
+                    mtime: 0, mtime_nsec: 0, epoch_mtime: false,
                     git_oid: (ge.mode != 0o160000).then_some(ge.oid),
                     object_id: None,
                     symlink_target: None,

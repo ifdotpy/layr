@@ -2,7 +2,7 @@ use crate::context::CliCtx;
 use crate::host_vfs::{
     host_health, host_try_checkpoint, host_try_fork, host_try_fsmonitor, host_try_mount_line,
     host_try_rollback, host_try_switch_base, host_try_unmount_line,
-    host_try_who_else, Detach,
+    host_try_who_else_verified, Detach,
     ForkLineRequest, MountLineRequest,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -77,7 +77,9 @@ pub fn query_status_opts(ctx: &CliCtx, all_overlaps: bool) -> Result<(String, la
     let own = repo.get_line(&line)?.filter(|l| l.mount_kind == "fuse").and_then(|_| host_try_fsmonitor(&ctx.home, &repo.project, &line, "0"))
         .and_then(|fm| Some(layr_core::LiveLower { trees: fm.lower?, dirty: fm.dirty_paths?.into_iter().collect() }));
     let mut st = repo.status_with_options(&line, all_overlaps, |name| {
+        let lr = repo.get_line(name).ok().flatten()?;
         let fm = host_try_fsmonitor(&ctx.home, &repo.project, name, "0")?;
+        if let Some(lower) = &fm.lower && repo.line_head_trees(&lr).ok().as_ref() != Some(lower) { return None; }
         Some(fm.dirty_paths.unwrap_or(fm.paths).into_iter().collect())
     }, own)?;
 
@@ -647,7 +649,7 @@ pub fn cmd_blame(ctx: &CliCtx, path: String, rev: Option<String>, layer: Option<
 
 pub fn query_who_else(ctx: &CliCtx, path: &str) -> Result<layr_api::WhoElseReport> {
     let (repo, line, norm, layer, _) = resolve_file_ctx(ctx, path, None, None)?;
-    let live = host_try_who_else(&ctx.home, &repo.project, &norm);
+    let live = host_try_who_else_verified(&repo, &norm);
     let mut rep = repo.who_else(&line, &norm, live.as_ref())?;
     rep.notes = layr_collab::notes_for_path(&repo, &norm, &layer).unwrap_or_default();
     Ok(rep)
@@ -698,7 +700,7 @@ pub fn query_why(ctx: &CliCtx, rev: &str, path: &str, explicit_layer: Option<&st
     let (repo, line, norm, _, oid) = resolve_file_ctx(ctx, path, explicit_layer, Some(rev))?;
     let mut rep = layr_collab::explain_why(&repo, &oid, &norm, range)?;
     // Embed active sibling edits/unlanded/queued status so pre-edit context takes 1 call.
-    let live = host_try_who_else(&ctx.home, &repo.project, &norm);
+    let live = host_try_who_else_verified(&repo, &norm);
     match repo.who_else(&line, &norm, live.as_ref()) {
         Ok(who) => { rep.siblings = who.matches; rep.uncovered_siblings = who.uncovered_lines; }
         Err(e) => rep.uncovered_siblings.push(format!("<sibling-lookup-error: {e}>")),
@@ -1549,22 +1551,25 @@ fn create_live_line(repo: &Repo, name: String, layer_heads: BTreeMap<String, Str
         state_dir, baseline_mtime: warm.baseline_mtime, managed_links, layer_heads: line.layer_heads.clone(),
         use_uring: volume.is_none(), write_policy,
     };
-    let mounted = if volume.is_some() {
-        if let Err(e) = crate::host_vfs::mount_fskit(&repo.home, &mut req, source.map(|s| s.name.as_str())) {
-            // A lost response may leave this state mounted. Do not remove
-            // another line of the same name or unlink a live backing store.
-            owned.disarm();
-            return Err(e);
-        }
-        true
+    let mount_res = if volume.is_some() {
+        crate::host_vfs::mount_fskit(&repo.home, &mut req, source.map(|s| s.name.as_str())).map(|()| true)
     } else if let Some(src) = source {
         host_try_fork(&repo.home, &ForkLineRequest {
             project: repo.project.clone(), src_line: src.name.clone(), dst_line: line.name.clone(),
             dst_mount_point: line.path.clone(), dst_state_dir: req.state_dir.clone(),
             dst_managed_links: std::mem::take(&mut req.managed_links),
-        })?
+        })
     } else {
-        host_try_mount_line(&repo.home, &req)?
+        host_try_mount_line(&repo.home, &req)
+    };
+    let mounted = match mount_res {
+        Ok(v) => v,
+        Err(e) => {
+            // A lost or timed-out response may leave this state mounted. Never remove
+            // backing dirs or recurse through a potentially live mountpoint.
+            owned.disarm();
+            return Err(e);
+        }
     };
     if !mounted { bail!("host declined live LayrFS line '{}'", line.name); }
     let result = (|| {

@@ -432,8 +432,14 @@ pub fn cmd_cache_save(
         let image = image.then(|| crate::cmd_node::save_erofs_cache_entry(
             &repo, &head, &format!("{cname}-erofs"), &dir, platform, external.then(|| root.to_string_lossy().into_owned()), None, ctx.json,
         )).transpose()?;
-        // Evict only after every part of this save succeeded.
-        let eviction = entry.as_ref().map(|e| CacheManager::evict_after_save(&repo, e, decl.history, decl.limit_gb)).transpose()?;
+        // Evict only after every part of this save succeeded; cleanup errors never fail a committed save.
+        let eviction = entry.as_ref().and_then(|e| match CacheManager::evict_after_save(&repo, e, decl.history, decl.limit_gb) {
+            Ok(ev) => Some(ev),
+            Err(err) => {
+                if !ctx.json { eprintln!("warning: post-save eviction failed: {err:#}"); }
+                None
+            }
+        });
         if let Some(ev) = &eviction && !ctx.json { print_save_eviction(ev); }
         results.push(serde_json::json!({
             "cache": cname, "commit": head, "bytes": entry.as_ref().map(|e| e.bytes), "tree": entry.as_ref().map(|e| e.tree_id.to_hex()),
@@ -497,7 +503,10 @@ pub fn cmd_cache_fetch_warm(ctx: &CliCtx, args: FetchWarmArgs) -> Result<()> {
         }
     });
     let decl = rcfg.caches.get(&cname).cloned().unwrap_or_else(|| layr_cache::adapters::workspace_cache(None));
-    let eff_path = cache_path.unwrap_or(decl.path);
+    let eff_path = match cache_path {
+        Some(p) => layr_core::normalize_repo_path(p.trim_end_matches('/'))?,
+        None => decl.path,
+    };
     let eff_adapter = adapter.unwrap_or(decl.adapter);
 
     let cfg = layr_core::GlobalConfig::load_or_init(&ctx.home)?;
