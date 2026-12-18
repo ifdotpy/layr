@@ -6,9 +6,9 @@
 //!   always invalidate the cache because the kernel advances `ctime`.
 //! - Requires BOTH `mtime` and `ctime` to be positive and strictly outside the 1-second racy
 //!   window (`sec + 1 < now`) on both lookup and insert.
-//! - Only trusts local filesystems with kernel-maintained `ctime` (ext2/3/4, btrfs, XFS,
-//!   ZFS on Linux; APFS/HFS+ on macOS). Files on LayrFS (FUSE/FSKit, where `ctime == mtime`),
-//!   network mounts, or non-Unix platforms are always hashed directly.
+//! - Only trusts filesystems that advance `ctime` on every change: ext2/3/4, btrfs, XFS and ZFS
+//!   on Linux, APFS/HFS+ on macOS, and a LayrFS mount its live host vouches for. Other FUSE or
+//!   FSKit mounts, network mounts and non-Unix platforms are always hashed directly.
 //! - Opens the file once, reads `fstat` on that descriptor, hashes it, and verifies `fstat` is
 //!   unchanged before inserting into the memo.
 
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
 /// Hash a file's contents using BLAKE3 with a process-local, racy-safe stat memo on trusted
-/// local filesystems. Always hashes directly on FUSE/FSKit, non-Unix, or within the 1s racy window.
+/// filesystems (see the module docs). Always hashes directly elsewhere or within the 1s racy window.
 pub(crate) fn hash_file_blake3_cached(path: &Path) -> Result<String> {
     static CACHE: OnceLock<RwLock<HashMap<PathBuf, (FileStatKey, String)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));

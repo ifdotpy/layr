@@ -133,8 +133,10 @@ impl RepoFixture {
     }
 }
 
-/// A `layr host` started for a test, stopped on drop.
-pub struct Host(Option<std::process::Child>);
+/// A `layr host` started for a test. On drop it stops the host and lazily
+/// unmounts any LayrFS mount still left under its home, so a failed or
+/// killed test never leaves an `ENOTCONN` mount behind.
+pub struct Host(Option<std::process::Child>, PathBuf);
 
 impl Host {
     pub fn start(mut cmd: Command, home: &Path) -> anyhow::Result<Self> {
@@ -155,7 +157,7 @@ impl Host {
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        Ok(Self(Some(child)))
+        Ok(Self(Some(child), home.to_path_buf()))
     }
 
     /// A host for `sb` when `backend` needs one.
@@ -168,6 +170,7 @@ impl Host {
         })
     }
 
+    /// Kill the host like a crash would. Its mounts stay behind until drop.
     pub fn kill_and_disarm(&mut self) {
         if let Some(mut child) = self.0.take() {
             let _ = child.kill();
@@ -181,12 +184,17 @@ impl Drop for Host {
         if let Some(mut child) = self.0.take() {
             let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while std::time::Instant::now() < deadline {
-                if child.try_wait().ok().flatten().is_some() { return; }
+            while child.try_wait().ok().flatten().is_none() && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             let _ = child.kill();
             let _ = child.wait();
+        }
+        let home = std::fs::canonicalize(&self.1).unwrap_or_else(|_| self.1.clone());
+        for row in layr_objects::mountinfo::read().unwrap_or_default() {
+            if row.source.starts_with("layr:") && row.mount_point.starts_with(&home) {
+                let _ = Command::new("fusermount3").arg("-uz").arg(&row.mount_point).status();
+            }
         }
     }
 }

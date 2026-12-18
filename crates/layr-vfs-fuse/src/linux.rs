@@ -1170,6 +1170,7 @@ impl FuseHub {
         // Attach the hub's shared OverlapRegistry only after verification succeeds (under `mount_lock`)
         // so a failed or losing concurrent mount can never overwrite or unregister a live line.
         vfs.attach_overlap_registry(self.overlap_registry.clone());
+        layr_objects::fsutil::forget_layrfs_trust();
         self.mounted.write().unwrap().insert(
             name,
             MountedLine {
@@ -1238,6 +1239,7 @@ impl FuseHub {
         // of the same name can never open `journal.bin` while the old VFS is still syncing.
         vfs.mark_closed_and_unmount();
         let mounted = self.mounted.write().unwrap().remove(name);
+        layr_objects::fsutil::forget_layrfs_trust();
         let reap = mounted.and_then(|mut m| {
             let mut session = m.session.take()?;
             let abort_fd = m.abort_fd.take();
@@ -1263,6 +1265,11 @@ impl FuseHub {
         let deadline = std::time::Instant::now() + Duration::from_millis(500);
         for h in reaps { wait_reap(h, deadline); }
         first_err.map_or(Ok(()), Err)
+    }
+
+    /// `(line, mount point, device)` of every mounted line, each verified in mountinfo when mounted.
+    pub fn mounts(&self) -> Vec<(String, PathBuf, u64)> {
+        self.mounted.read().unwrap().iter().map(|(name, m)| (name.clone(), m.mount_point.clone(), m.mount_dev)).collect()
     }
 
     /// Return deterministically sorted names of all currently mounted lines.

@@ -146,6 +146,8 @@ mod imp {
     }
 
     fn handle_request(state: &Arc<CcDaemonState>, req: CcReq) -> CcResp {
+        // A LayrFS mount may have changed hands since the last request: ask its host again.
+        layr_objects::fsutil::forget_layrfs_trust();
         let project = match &req {
             CcReq::Lookup { project, .. } | CcReq::Store { project, .. } => project.as_str(),
         };

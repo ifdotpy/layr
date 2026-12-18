@@ -128,6 +128,9 @@ pub struct HostHealthResponse {
     pub checked_unmount: bool,
     #[serde(default)]
     pub trash_reaper: bool,
+    /// `(line, mount point, device)` of each line this host serves with a real per-inode `ctime`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub real_ctime: Vec<(String, PathBuf, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,7 +388,7 @@ async fn handle_control_req(
                 pid: std::process::id(), vfs_backend: state.vfs_backend.clone(),
                 uring_available: fuse_uring_available(), mounted_lines: state.hub.list_mounted(),
                 sync: Some(state.sync.snapshot()), partial_switch_base: true,
-                checked_unmount: true, trash_reaper: state.trash_reaper.is_active(),
+                checked_unmount: true, trash_reaper: state.trash_reaper.is_active(), real_ctime: state.hub.mounts(),
             },
         ),
         (Method::POST, "/_host/mount") => {
@@ -646,6 +649,42 @@ fn line_owner(home: &Path, project: &str, line: &str) -> Option<HostStateFile> {
         return Some(*old);
     }
     Some(st)
+}
+
+/// The hub of this process when it is the LayrFS host.
+static HOSTED: std::sync::OnceLock<Arc<FuseHub>> = std::sync::OnceLock::new();
+
+pub fn host_here(hub: Arc<FuseHub>) {
+    let _ = HOSTED.set(hub);
+}
+
+/// Let this process trust `ctime` on LayrFS mounts whose host in `home` vouches for them.
+pub fn trust_layrfs_hosts(home: &Path) {
+    let home = home.to_path_buf();
+    layr_objects::fsutil::set_layrfs_resolver(move |dev| layrfs_real_ctime(&home, dev));
+}
+
+/// R5: whether the LayrFS mount with device `dev` keeps a real per-inode `ctime`. A live host must
+/// report it for the line it serves at that device, and that line must be the topmost mount at its
+/// mount point (Linux mountinfo) or the project's FSKit volume. Older hosts, foreign FUSE mounts,
+/// files below nested mounts and failed queries all fail closed: their files are hashed.
+pub fn layrfs_real_ctime(home: &Path, dev: u64) -> bool {
+    let is_dev = |p: &Path| fs::metadata(p).is_ok_and(|m| layr_objects::fsutil::FileStatKey::of(&m).dev == dev);
+    let fuse = match HOSTED.get() {
+        Some(hub) => hub.mounts(),
+        // Off the async runtime: a blocking client cannot run inside one.
+        None => load_host_state(home)
+            .and_then(|st| std::thread::scope(|s| s.spawn(|| health_at(&st)).join().ok().flatten()))
+            .map_or_else(Vec::new, |h| h.real_ctime),
+    };
+    let rows = layr_objects::mountinfo::read().unwrap_or_default();
+    fuse.iter().any(|(line, point, d)| {
+        *d == dev && is_dev(point) && rows.iter().rev().find(|r| r.mount_point == *point).is_some_and(|r| r.is_layr(dev, line))
+    }) || fs::read_dir(home.join("projects")).into_iter().flatten().flatten().any(|p| {
+        let project = p.file_name().to_string_lossy().into_owned();
+        fskit_try_json::<(), serde_json::Value>(home, &project, "GET", "/_host/health", None).is_some_and(|h| h["real_ctime"] == true)
+            && mounted_fskit_root(&p.path()).ok().flatten().is_some_and(|root| is_dev(&root))
+    })
 }
 
 pub fn host_health(home: &Path) -> Option<HostHealthResponse> {

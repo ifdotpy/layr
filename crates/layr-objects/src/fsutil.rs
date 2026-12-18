@@ -1,7 +1,9 @@
 //! Single source of truth for local filesystem magic constants and `ctime` trust probes.
 
+use std::collections::BTreeMap;
 use std::fs::{File, Metadata};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 pub const EXT_SUPER_MAGIC: i64 = 0xEF53;
@@ -9,6 +11,7 @@ pub const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
 pub const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
 pub const ZFS_SUPER_MAGIC: i64 = 0x2FC1_2FC1;
 pub const OVERLAYFS_SUPER_MAGIC: i64 = 0x794C_7630;
+pub const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
 
 /// How long the `ctime` of a filesystem's files can stand for their content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -22,21 +25,57 @@ pub enum CtimeScope {
     Durable,
 }
 
+/// Who keeps `ctime` on a filesystem: its kernel driver, or a LayrFS server (FUSE3 on Linux,
+/// FSKit `layrfs2` on macOS) that only its host can vouch for.
+enum Clock {
+    Kernel(CtimeScope),
+    Layrfs,
+}
+
 #[cfg(target_os = "linux")]
-fn statfs_scope(st: &libc::statfs) -> Option<CtimeScope> {
+fn statfs_clock(st: &libc::statfs) -> Option<Clock> {
     match st.f_type as i64 {
-        EXT_SUPER_MAGIC | BTRFS_SUPER_MAGIC | XFS_SUPER_MAGIC | ZFS_SUPER_MAGIC => Some(CtimeScope::Durable),
-        OVERLAYFS_SUPER_MAGIC => Some(CtimeScope::Mount),
+        EXT_SUPER_MAGIC | BTRFS_SUPER_MAGIC | XFS_SUPER_MAGIC | ZFS_SUPER_MAGIC => Some(Clock::Kernel(CtimeScope::Durable)),
+        OVERLAYFS_SUPER_MAGIC => Some(Clock::Kernel(CtimeScope::Mount)),
+        FUSE_SUPER_MAGIC => Some(Clock::Layrfs),
         _ => None,
     }
 }
 
 #[cfg(target_os = "macos")]
-fn statfs_scope(st: &libc::statfs) -> Option<CtimeScope> {
+fn statfs_clock(st: &libc::statfs) -> Option<Clock> {
     let name = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) }
         .to_string_lossy()
         .to_ascii_lowercase();
-    matches!(name.as_str(), "apfs" | "hfs").then_some(CtimeScope::Durable)
+    match name.as_str() {
+        "apfs" | "hfs" => Some(Clock::Kernel(CtimeScope::Durable)),
+        "layrfs2" => Some(Clock::Layrfs),
+        _ => None,
+    }
+}
+
+type LayrfsResolver = Box<dyn Fn(u64) -> bool + Send + Sync>;
+static LAYRFS_RESOLVER: OnceLock<LayrfsResolver> = OnceLock::new();
+static LAYRFS_TRUST: Mutex<BTreeMap<u64, bool>> = Mutex::new(BTreeMap::new());
+
+/// Install, once per process, the check whether the LayrFS mount with a device keeps a real
+/// per-inode `ctime`: its live host must report it for the line it serves at that device. Without
+/// it, or when it says no (an older host, a foreign FUSE mount), such files are always hashed.
+pub fn set_layrfs_resolver(resolver: impl Fn(u64) -> bool + Send + Sync + 'static) {
+    let _ = LAYRFS_RESOLVER.set(Box::new(resolver));
+}
+
+/// Drop every remembered answer, so the next file on a LayrFS device asks its host again. Call
+/// it when a mount comes or goes, and per request in a long-lived process that serves others.
+pub fn forget_layrfs_trust() {
+    LAYRFS_TRUST.lock().unwrap().clear();
+}
+
+fn layrfs_trusted(dev: u64) -> bool {
+    if let Some(&known) = LAYRFS_TRUST.lock().unwrap().get(&dev) { return known; }
+    let trusted = LAYRFS_RESOLVER.get().is_some_and(|resolve| resolve(dev));
+    LAYRFS_TRUST.lock().unwrap().insert(dev, trusted);
+    trusted
 }
 
 /// Where a stat was read: an open descriptor, or a path.
@@ -46,12 +85,15 @@ pub enum StatAt<'a> {
     Path(&'a Path),
 }
 
-/// How long `ctime` on the filesystem of `at` stands for content. `None`: the kernel does not
-/// keep it for every content write (FUSE, network filesystems, and tmpfs, whose mapped writes
-/// keep both times). A descriptor is asked directly, so the answer is about the opened object.
+/// How long `ctime` on the filesystem of `at` stands for content. `None`: nothing keeps it for
+/// every content write (network filesystems, foreign or older FUSE servers, and tmpfs, whose
+/// mapped writes keep both times). A LayrFS mount counts only as its host reports it (see
+/// [`set_layrfs_resolver`]). A descriptor is asked directly, so the answer is about the opened
+/// object.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn ctime_scope(at: StatAt<'_>) -> Option<CtimeScope> {
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::AsRawFd;
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: the descriptor is open, the path is NUL-terminated and `st` is writable POD memory.
@@ -62,7 +104,13 @@ pub fn ctime_scope(at: StatAt<'_>) -> Option<CtimeScope> {
             unsafe { libc::statfs(cpath.as_ptr(), &mut st) }
         }
     };
-    if rc == 0 { statfs_scope(&st) } else { None }
+    match (rc == 0).then(|| statfs_clock(&st)).flatten()? {
+        Clock::Kernel(scope) => Some(scope),
+        Clock::Layrfs => {
+            let meta = match at { StatAt::File(file) => file.metadata(), StatAt::Path(path) => std::fs::metadata(path) };
+            layrfs_trusted(meta.ok()?.dev()).then_some(CtimeScope::Durable)
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

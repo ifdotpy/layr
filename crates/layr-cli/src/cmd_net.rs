@@ -675,6 +675,7 @@ pub fn cmd_host_start(
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         let vfs_state = Arc::new(VfsHostState::new(ctx.home.clone()));
+        crate::host_vfs::host_here(vfs_state.hub.clone());
         let (control_addr, control_shutdown) = bind_host_control_server(vfs_state.clone()).await?;
         #[cfg(unix)]
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
