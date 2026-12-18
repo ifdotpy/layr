@@ -2,8 +2,8 @@
 //! materialization with managed symlinks, and unified LRU eviction (ADR-0006).
 
 use crate::adapters::{
-    adapter_for_name, clamp_baseline_mtime, dir_disk_usage, node::{installed, InstallChecks}, CacheOriginMeta,
-    RelocateContext, RelocateReport, Stamp, CACHE_META_FILE, ORIGIN_VERSION,
+    adapter_for_name, adapter_known_non_mtime, clamp_baseline_mtime, dir_disk_usage, node::{installed, InstallChecks},
+    CacheOriginMeta, RelocateContext, RelocateReport, Stamp, CACHE_META_FILE, ORIGIN_VERSION,
 };
 use crate::inputs::{file_clock, stamp_of};
 use layr_objects::fsutil::CtimeScope;
@@ -1048,6 +1048,9 @@ impl CacheManager {
             // restore, settled in the donor, carry over. The recipient gets each of their times before
             // the copy is attached; `include` adds the times this batch gives.
             if let Some(commit) = meta.commit().map(str::to_owned) { settle(&mut meta, History::Layr(repo), &commit, Some(from), true); }
+            if handler.uses_mtime() && meta.origin().is_none() && !graph_is_empty(dir)? {
+                bail!("unverified: donor build history is unknown");
+            }
             meta.recorded_at = file_clock(to, CtimeScope::Durable);
             meta.origin_root = Some(from.to_string_lossy().into_owned());
             meta.baseline_mtime = oldest_mtime(dir).unwrap_or_else(now_unix);
@@ -1586,29 +1589,47 @@ fn check_row(dir: &Path, commit: &str, platform: &PlatformKey, decl: &CacheDecl)
     Ok(meta)
 }
 
-/// Keep the old Git build until both relocation and source checks succeed.
-/// Some adapters require the final checkout-relative path during validation.
+/// Keep the old Git build until relocation, source checks, initial metadata and registry update
+/// succeed under the Git cache registry lock. Clean sources are lowered only after the replacement
+/// commits, so any failure restores the old graph with its inputs intact.
 pub fn install_git_cache(
     staged: &Path, root: &Path, decl: &CacheDecl, platform: &PlatformKey, baseline: i64, warm: &str, head: &str,
 ) -> Result<()> {
     let (path, adapter) = (decl.path.as_str(), decl.adapter.as_str());
     let origin = check_row(staged, warm, platform, decl)?;
     let dst = root.join(path);
-    replace_dir(staged, &dst, |displaced| {
+    let mtime_lock = (adapter_is_mtime_based(adapter) && root.is_dir()).then(|| lock_git_cache_registry(root)).transpose()?;
+    let committed = replace_dir(staged, &dst, |displaced| {
         let (_, effective, old_root, mut meta) = relocate_dir(&dst, origin, root, path, adapter, baseline)?;
-        if adapter_is_mtime_based(adapter) {
-            let displaced = displaced.and_then(|p| p.strip_prefix(root).ok()).and_then(Path::to_str);
-            let owed = meta.obligations.clone();
-            let changed = sync_workspace_source_mtimes_from_git(root, path, displaced, warm, head, effective, owed.as_ref(), |unbumpable, bumped_links| {
-                verify_unbumpable_dir(&dst, root, path, Some(adapter), effective, old_root.as_deref(), unbumpable, bumped_links).map(|_| ())
-            })?;
-            // Keep the fetched origin and add what this checkout changed; a later save compares against it.
-            if let Some(pending) = &mut meta.obligations { pending.extend(changed); }
-            meta.recorded_at = file_clock(root, CtimeScope::Durable);
-            meta.save(&dst)?;
+        let Some((reg, _)) = &mtime_lock else { return Ok(None) };
+        let displaced = displaced.and_then(|p| p.strip_prefix(root).ok()).and_then(Path::to_str);
+        let owed = meta.obligations.clone();
+        let (batch, reg_bytes) = plan_git_workspace_mtimes(root, reg, path, displaced, warm, head, effective, owed.as_ref(), |unbumpable, bumped_links| {
+            verify_unbumpable_dir(&dst, root, path, Some(adapter), effective, old_root.as_deref(), unbumpable, bumped_links).map(|_| ())
+        })?;
+        // Persist mandatory obligations (without `recorded_at`) and update the sibling registry
+        // before committing the swap, so any failure rolls back before clean sources are lowered.
+        if let Some(pending) = &mut meta.obligations { pending.extend(batch.pending()); }
+        meta.recorded_at = None;
+        meta.save(&dst)?;
+        if let Some(bytes) = reg_bytes {
+            crate::cache_common::write_output_file_atomic(reg, &bytes, "list")?;
         }
-        Ok(())
-    })
+        Ok(Some((batch, meta)))
+    })?;
+    if let Some((mut batch, mut meta)) = committed {
+        let lowered = batch.lower(root)?;
+        batch.bumped.extend(lowered.into_iter().map(|(p, t)| (p, Some(t))));
+        if let Some(pending) = &mut meta.obligations {
+            for (p, &t) in &batch.replay {
+                if let Some(slot) = pending.get_mut(p) && *slot != (0, 0) { *slot = stamp_of(t); }
+            }
+            pending.extend(batch.pending());
+        }
+        meta.recorded_at = file_clock(root, CtimeScope::Durable);
+        meta.save(&dst)?;
+    }
+    Ok(())
 }
 
 /// Move `staged` to `dst`, replacing what is there; restores the old `dst` if the move fails.
@@ -2319,14 +2340,17 @@ impl RestoreBatch {
     }
 
     /// A live graph can be older than HEAD even when its sources are clean.
-    /// Keep inputs that may already be newer than its oldest output fresh. A graph of unknown
-    /// `adapter` may compare times.
+    /// Keep inputs that may already be newer than its oldest output fresh. Only a positively
+    /// identified non-mtime `adapter` is exempt; unknown adapters or unreadable bounds suppress
+    /// lowering conservatively.
     pub fn preserve(&mut self, adapter: Option<&str>, dir: &Path, baseline: Option<i64>) {
-        if adapter.is_none_or(adapter_is_mtime_based)
-            && let Some(ts) = baseline.or_else(|| oldest_mtime(dir))
-        {
-            self.live_floor = Some(self.live_floor.map_or(ts, |old| old.min(ts)));
-        }
+        if adapter.is_some_and(adapter_known_non_mtime) { return; }
+        let ts = match baseline.filter(|&t| t > 0) {
+            Some(ts) => ts,
+            None if graph_is_empty(dir).ok() == Some(true) => return,
+            None => comparison_floor(dir).unwrap_or(0),
+        };
+        self.live_floor = Some(self.live_floor.map_or(ts, |old| old.min(ts)));
     }
 
     /// Lower what may be lowered, then install each graph's evidence once, stamped after the last
@@ -2340,7 +2364,12 @@ impl RestoreBatch {
         let recorded_at = file_clock(root, CtimeScope::Durable);
         let pending: Vec<_> = self.pending().collect();
         for (dir, mut meta) in std::mem::take(&mut self.stamps) {
-            if meta.origin().is_some() && let Some(owed) = &mut meta.obligations { owed.extend(pending.iter().cloned()); }
+            if meta.origin().is_some() && let Some(owed) = &mut meta.obligations {
+                for (p, &t) in &self.replay {
+                    if let Some(slot) = owed.get_mut(p) && *slot != (0, 0) { *slot = stamp_of(t); }
+                }
+                owed.extend(pending.iter().cloned());
+            }
             let meta = CacheOriginMeta { recorded_at, ..meta };
             meta.save(&dir)?;
             for report in reports.iter_mut().filter(|r| r.native_dir == dir) { report.origin = Some(meta.clone()); }
@@ -2415,27 +2444,25 @@ impl RestoreBatch {
     }
 }
 
-/// Plan the native Git checkout at `root` for one graph of `warm`, without importing its history
-/// into Layr: its status is dirt, and untracked files are new to the directories above them.
-/// Sibling mtime caches (from `layr.toml`, or listed in the checkout's Git directory by earlier
-/// installs) bound lowering, so no source goes back below a sibling's outputs. The list is read and
-/// extended under its lock, so concurrent installs plan against each other; an unreadable or
-/// unwritable list fails the install. `verify` checks unbumpable paths and bumped links before any
-/// clean source is lowered; missing history fails. `cache` (and a `displaced` old copy) is the
-/// graph's path in `root`. Returns the graph's new pending inputs.
-#[allow(clippy::too_many_arguments)]
-pub fn sync_workspace_source_mtimes_from_git(
-    root: &Path, cache: &str, displaced: Option<&str>, warm: &str, head: &str, baseline: i64, owed: Option<&BTreeMap<String, Stamp>>,
-    verify: impl FnOnce(&[String], &[String]) -> Result<()>,
-) -> Result<BTreeMap<String, Stamp>> {
-    if !root.is_dir() { return Ok(BTreeMap::new()); }
-    let git = |args: &[&str]| git_out(root, args).and_then(|o| String::from_utf8(o).ok()).ok_or_else(|| anyhow!(no_history()));
-    let cache_norm = cache.trim_end_matches('/');
-    let reg = root.join(git(&["rev-parse", "--git-path", "layr-git-caches"])?.trim());
+fn lock_git_cache_registry(root: &Path) -> Result<(PathBuf, fs::File)> {
+    let git_path = git_out(root, &["rev-parse", "--git-path", "layr-git-caches"])
+        .and_then(|o| String::from_utf8(o).ok())
+        .ok_or_else(|| anyhow!(no_history()))?;
+    let reg = root.join(git_path.trim());
     let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(reg.with_extension("lock"))
         .with_context(|| format!("open {}.lock", reg.display()))?;
     lock.lock().with_context(|| format!("lock {}.lock", reg.display()))?;
-    let listed = match fs::read_to_string(&reg) {
+    Ok((reg, lock))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_git_workspace_mtimes(
+    root: &Path, reg: &Path, cache: &str, displaced: Option<&str>, warm: &str, head: &str, baseline: i64,
+    owed: Option<&BTreeMap<String, Stamp>>, verify: impl FnOnce(&[String], &[String]) -> Result<()>,
+) -> Result<(RestoreBatch, Option<Vec<u8>>)> {
+    let git = |args: &[&str]| git_out(root, args).and_then(|o| String::from_utf8(o).ok()).ok_or_else(|| anyhow!(no_history()));
+    let cache_norm = cache.trim_end_matches('/');
+    let listed = match fs::read_to_string(reg) {
         Ok(text) => text.lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
         Err(e) => return Err(e).with_context(|| format!("read {}", reg.display())),
@@ -2455,24 +2482,56 @@ pub fn sync_workspace_source_mtimes_from_git(
     let args: Vec<&str> = ["ls-files", "--others", "--exclude-standard", "-z", "--"].into_iter().chain(excludes.iter().map(String::as_str)).collect();
     let untracked = git(&args)?.split_terminator('\0').map(str::to_owned).collect();
     let mut batch = RestoreBatch { head: Some(head.to_owned()), dirty, untracked, ..Default::default() };
-    for (sib, adapter) in &siblings {
+    for (sib, cfg_adapter) in &siblings {
         let dir = root.join(sib);
         if !dir.is_dir() { continue; }
-        let meta = CacheOriginMeta::load(&dir).ok().flatten();
-        let adapter = adapter.clone().or_else(|| meta.as_ref().map(|m| m.adapter.clone()).filter(|s| !s.is_empty()));
-        batch.preserve(adapter.as_deref(), &dir, meta.map(|m| m.baseline_mtime));
+        let (exempt, baseline) = match CacheOriginMeta::load(&dir) {
+            Ok(meta) => {
+                let exempt = match (cfg_adapter.as_deref(), &meta) {
+                    (Some(a), None) => adapter_known_non_mtime(a),
+                    (Some(a), Some(m)) => adapter_known_non_mtime(a) && adapter_known_non_mtime(&m.adapter),
+                    (None, Some(m)) => adapter_known_non_mtime(&m.adapter),
+                    (None, None) => false,
+                };
+                (exempt, meta.map(|m| m.baseline_mtime))
+            }
+            Err(_) => (false, None),
+        };
+        if !exempt { batch.preserve(None, &dir, baseline); }
     }
     let (unbumpable, links) = batch.prepare(History::Git(root), root, Some(warm), Some(baseline), owed)?;
     if !unbumpable.is_empty() || !links.is_empty() { verify(&unbumpable, &links)?; }
     // The graph's newest output is not read here: an input that differs from `warm` keeps the fresh time.
     batch.fixed.extend(batch.diffs.get(warm).into_iter().flatten().cloned());
     batch.restored_graph(warm, baseline, None);
+    let reg_bytes = (!listed.contains(cache_norm)).then(|| {
+        let names: Vec<&str> = listed.iter().map(String::as_str).chain([cache_norm]).collect::<BTreeSet<_>>().into_iter().collect();
+        (names.join("\n") + "\n").into_bytes()
+    });
+    Ok((batch, reg_bytes))
+}
+
+/// Plan the native Git checkout at `root` for one graph of `warm`, without importing its history
+/// into Layr: its status is dirt, and untracked files are new to the directories above them.
+/// Sibling mtime caches (from `layr.toml`, or listed in the checkout's Git directory by earlier
+/// installs) bound lowering, so no source goes back below a sibling's outputs. The list is read and
+/// extended under its lock before any clean source is lowered, so concurrent installs plan against
+/// each other and an unreadable or unwritable list fails cleanly. `verify` checks unbumpable paths
+/// and bumped links before any clean source is lowered; missing history fails. `cache` (and a
+/// `displaced` old copy) is the graph's path in `root`. Returns the graph's new pending inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_workspace_source_mtimes_from_git(
+    root: &Path, cache: &str, displaced: Option<&str>, warm: &str, head: &str, baseline: i64, owed: Option<&BTreeMap<String, Stamp>>,
+    verify: impl FnOnce(&[String], &[String]) -> Result<()>,
+) -> Result<BTreeMap<String, Stamp>> {
+    if !root.is_dir() { return Ok(BTreeMap::new()); }
+    let (reg, _lock) = lock_git_cache_registry(root)?;
+    let (mut batch, reg_bytes) = plan_git_workspace_mtimes(root, &reg, cache, displaced, warm, head, baseline, owed, verify)?;
+    if let Some(bytes) = reg_bytes {
+        crate::cache_common::write_output_file_atomic(&reg, &bytes, "list")?;
+    }
     let lowered = batch.lower(root)?;
     batch.bumped.extend(lowered.into_iter().map(|(p, t)| (p, Some(t))));
-    if !listed.contains(cache_norm) {
-        let names: Vec<&str> = listed.iter().map(String::as_str).chain([cache_norm]).collect::<BTreeSet<_>>().into_iter().collect();
-        crate::cache_common::write_output_file_atomic(&reg, (names.join("\n") + "\n").as_bytes(), "list")?;
-    }
     Ok(batch.pending().collect())
 }
 

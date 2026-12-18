@@ -157,8 +157,9 @@ fn git_install_protects_sibling_caches_from_lowering() {
         String::from_utf8(out.stdout).unwrap()
     };
     let platform = PlatformKey::current("ninja-1.13.2");
-    // Either install order keeps both graphs correct; a sibling list that cannot be read fails it.
-    for case in ["ancestor-first", "exact-first", "unreadable-list"] {
+    // Either install order keeps both graphs correct; unknown/conflicting sibling adapters remain
+    // protected; unreadable or unwritable sibling lists fail without lowering clean sources.
+    for case in ["ancestor-first", "exact-first", "unknown-adapter", "conflicting-adapter", "unreadable-list", "unwritable-list"] {
         let root = Cleanup(std::env::temp_dir().join(format!("layr-ninja-git-sib-{}", rand::random::<u64>())));
         fs::create_dir_all(root.0.join("out/one")).unwrap();
         fs::create_dir_all(root.0.join("out/two")).unwrap();
@@ -200,9 +201,38 @@ fn git_install_protects_sibling_caches_from_lowering() {
         match case {
             "ancestor-first" => { one().unwrap(); two().unwrap(); }
             "exact-first" => { two().unwrap(); one().unwrap(); }
-            _ => {
+            "unknown-adapter" => {
+                one().unwrap();
+                let mut m = CacheOriginMeta::load(&root.0.join("out/one")).unwrap().unwrap();
+                m.adapter = "retired".into();
+                m.save(&root.0.join("out/one")).unwrap();
+                two().unwrap();
+            }
+            "conflicting-adapter" => {
+                one().unwrap();
+                fs::write(root.0.join("layr.toml"), "[caches.one]\npath = \"out/one\"\nadapter = \"npm\"\n").unwrap();
+                two().unwrap();
+            }
+            "unreadable-list" => {
                 fs::create_dir(root.0.join(".git/layr-git-caches")).unwrap();
                 assert!(one().is_err(), "an unreadable sibling list must fail the install");
+                continue;
+            }
+            _ => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    // Place old graph A at `out/two`, then fail exact B install on unwritable `.git`.
+                    fs::rename(root.0.join("saved_one"), root.0.join("out/two")).unwrap();
+                    let git_dir = root.0.join(".git");
+                    fs::write(git_dir.join("layr-git-caches.lock"), b"").unwrap();
+                    fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o555)).unwrap();
+                    let err = two();
+                    fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o755)).unwrap();
+                    assert!(err.is_err(), "an unwritable sibling list must fail the install");
+                    run(&root.0, "ninja -C out/two >&2");
+                    assert_eq!(fs::read_to_string(root.0.join("out/two/result")).unwrap(), "B\n", "rolled-back graph must still rebuild B");
+                }
                 continue;
             }
         }

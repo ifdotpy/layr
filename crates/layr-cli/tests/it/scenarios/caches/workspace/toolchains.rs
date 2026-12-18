@@ -55,9 +55,10 @@ inputs = ["source"]
         let report: Value = serde_json::from_str(&cli(&[&["fork", name, "--mount", "build", "--json"][..], opts].concat())).unwrap();
         report["caches"]["build"].as_str().unwrap().into()
     };
-    assert!(fork("unmarked", true).contains("unverified_toolchain"));
-    assert_eq!(fs::read(lines.join("unmarked/out/Default/x"))?, b"built by A");
-    // An unmarked graph is never published. Build again from an empty directory Layr recorded.
+    // An unmarked nonempty graph has unknown build history: live adoption refuses it and manual save skips it.
+    assert!(fork("unmarked", true).contains("unverified"));
+    assert!(!lines.join("unmarked/out/Default/x").exists());
+    // Build again from an empty directory Layr recorded.
     assert!(cli(&["cache", "save", "build"]).contains("Skipped cache 'build'"));
     fs::remove_dir_all(root.join("out"))?;
     cli(&["cache", "warm", "build"]);

@@ -35,6 +35,7 @@
 | `evidence` | `empty_seed::btrfs` | empty seed btrfs |
 | `evidence` | `empty_seed::overlayfs` | empty seed overlayfs |
 | `evidence` | `empty_seed::plain` | empty seed plain |
+| `evidence` | `fuse_donor::fuse` | fuse donor fuse |
 | `evidence` | `install_origin::btrfs` | install origin btrfs |
 | `evidence` | `install_origin::fuse` | install origin fuse |
 | `evidence` | `install_origin::plain` | install origin plain |

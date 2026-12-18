@@ -192,12 +192,12 @@ fn a_live_copy_carries_its_donors_edits(backend: Backend) {
     p.fork("copy", &["--from-line", "main"]);
     let copy = p.line("copy");
     assert_eq!(fs::read_to_string(copy.join("input")).unwrap(), "A");
-    assert_eq!(fs::read_to_string(copy.join("out/result")).unwrap(), "Z");
-    // The donor's write is carried at once; without a filesystem that keeps `ctime` across
-    // commands, the history is unknown instead.
-    let obligations = layr_cache::CacheOriginMeta::load(&copy.join("out")).unwrap().unwrap().obligations;
+    // Without a filesystem that keeps `ctime` across commands, the donor's writes since its
+    // restore are unknown, so the unverified live copy is rejected and replaced by the warm cache.
     let durable = durable_ctime(&p.main);
-    assert_eq!(obligations.map(|o| o.contains_key("input")), durable.then_some(true));
+    assert_eq!(fs::read_to_string(copy.join("out/result")).unwrap(), if durable { "Z" } else { "A" });
+    let obligations = layr_cache::CacheOriginMeta::load(&copy.join("out")).unwrap().unwrap().obligations;
+    assert_eq!(obligations.as_ref().map(|o| o.contains_key("input")), Some(durable));
     let save: serde_json::Value = serde_json::from_str(&p.layr(&copy, &["--json", "cache", "save", "graph"])).unwrap();
     assert_eq!(save["saved"][0]["skipped"]["reason"].as_str(), (!durable).then_some("unknown"), "{save}");
     // A save for the same revision replaces its row.
@@ -205,8 +205,35 @@ fn a_live_copy_carries_its_donors_edits(backend: Backend) {
     let (_, result) = p.fork("next", &[]);
     assert_eq!(result.as_deref(), Some(if durable { "Z" } else { "A" }));
     assert_eq!(p.rebuilt("next"), "A");
+    assert_eq!(p.rebuilt("copy"), "A");
 }
 layr_testkit::backends!(dirty_donor, [plain, btrfs, overlayfs, fuse, apfs], a_live_copy_carries_its_donors_edits);
+
+/// A mounted FUSE3 line has no durable file clock, so a nonempty graph edited and reverted there
+/// has unknown history: manual save skips it and a fork from that line rejects the unverified copy
+/// instead of attaching stale outputs.
+fn unverified_live_fuse_donor_is_rejected(backend: Backend) {
+    let Some(p) = Project::ninja("fuse-donor", backend) else { return };
+    p.ok(&["snap", "-m", "A"]);
+    let (outcome, result) = p.fork("live", &[]);
+    assert!(outcome.starts_with("cold"), "{outcome}");
+    assert_eq!(result, None);
+    let live = p.line("live");
+    fs::write(live.join("input"), "B").unwrap();
+    p.build(&live);
+    assert_eq!(fs::read_to_string(live.join("out/result")).unwrap(), "B");
+    fs::write(live.join("input"), "A").unwrap();
+    let old = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    fs::File::options().write(true).open(live.join("input")).unwrap().set_modified(old).unwrap();
+    let save: serde_json::Value = serde_json::from_str(&p.layr(&live, &["--json", "cache", "save", "graph"])).unwrap();
+    assert_eq!(save["saved"][0]["skipped"]["reason"].as_str(), Some("unknown"), "{save}");
+    let (child_outcome, child_result) = p.fork("child", &["--from-line", "live"]);
+    assert!(child_outcome.starts_with("cold"), "{child_outcome}");
+    assert_eq!(child_result, None);
+    p.build(&p.line("child"));
+    assert_eq!(fs::read_to_string(p.line("child").join("out/result")).unwrap(), "A");
+}
+layr_testkit::backends!(fuse_donor, [fuse], unverified_live_fuse_donor_is_rejected);
 
 /// A link that cannot be followed while a restore relocates the graph cannot let an older
 /// graph pass as built at HEAD.

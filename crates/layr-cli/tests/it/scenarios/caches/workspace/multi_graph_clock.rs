@@ -224,12 +224,18 @@ build extra: copy ../../extra
             if selection == "a" {
                 // A later restore must not hide a rebuild already pending in
                 // the live graph, either in a copy or in the original line.
+                // A FUSE donor has no durable file clock, so its unverified live
+                // copy is rejected instead of attached.
                 let mixed = format!("{kind}-mixed");
                 run(&["fork", &mixed, "--from-line", &name, "--mount", "b"]);
                 let child = repo.project_dir.join("lines").join(&mixed);
                 assert!(child.join("out/two/result").exists());
-                build(&child, "one");
-                assert_eq!(fs::read_to_string(child.join("out/one/result"))?, "two");
+                if kind == "native" {
+                    build(&child, "one");
+                    assert_eq!(fs::read_to_string(child.join("out/one/result"))?, "two");
+                } else {
+                    assert!(!child.join("out/one/result").exists());
+                }
                 let warm = command().current_dir(&line).args(["cache", "warm", "b"]).output()?;
                 assert!(warm.status.success(), "{warm:?}");
             }
@@ -277,7 +283,11 @@ build extra: copy ../../extra
                 assert!(out.status.success(), "{out:?}");
             }
             let report = run(&["fork", &child, "--from-line", &parent, "--mount", "b"]);
-            assert!(report.contains("preserved"), "{report}");
+            if kind == "native" {
+                assert!(report.contains("preserved"), "{report}");
+            } else {
+                assert!(report.contains("unverified"), "{report}");
+            }
             let copy = main.with_file_name(&child);
             let log = build(&copy, "two");
             assert_eq!(fs::read_to_string(copy.join("out/two/result"))?, "new", "{log}");

@@ -180,6 +180,13 @@ pub fn adapter_is_mtime_based(adapter: &str) -> bool {
     adapter_for_name(adapter).uses_mtime()
 }
 
+/// True only for a registered adapter known not to compare file modification times.
+/// Unrecognized or empty names return `false` so sibling mtime protection fails closed.
+pub(crate) fn adapter_known_non_mtime(adapter: &str) -> bool {
+    let key = adapter.to_ascii_lowercase();
+    registry::resolve_alias(&key).is_some() && !adapter_is_mtime_based(&key)
+}
+
 /// Private `run --work` slots keep managed timestamp graphs. One predicate gates the mutation
 /// scan, the slot restore and the slot save.
 pub fn work_slot_eligible(adapter: &str) -> bool {

@@ -2226,9 +2226,28 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let native = cache_native_dir(&repo.project_dir, "parent", "out", "out");
         std::os::unix::fs::symlink(&native, parent.join("out")).unwrap();
         let none = None::<fn(&mut store::RestoreBatch) -> anyhow::Result<MaterializeReport>>;
+        // An unmarked nonempty live Ninja copy has unknown history and is refused before attachment.
+        write_file_all(&native.join("build.ninja"), b"rule w\n  command = echo CHILD > $out\nbuild stamp: w\n");
+        let unmarked_child = PathBuf::from(repo.line_fork("parent", "child-unmarked").unwrap().path);
+        let unmarked_rep = CacheManager::adopt_or_restore(&repo, "child-unmarked", "out", &decl("out", "ninja"),
+            Some((&unmarked_child.join("out"), &parent)), &unmarked_child, &mut store::RestoreBatch::default(), none).unwrap().unwrap();
+        assert!(!unmarked_rep.preserved, "{unmarked_rep:?}");
+        assert!(unmarked_rep.diagnostic.as_deref().is_some_and(|d| d.contains("unverified")), "{unmarked_rep:?}");
+        let mut donor_meta = CacheOriginMeta {
+            version: adapters::ORIGIN_VERSION,
+            adapter: "ninja".into(),
+            source_commit: Some(c1.clone()),
+            obligations: Some(std::collections::BTreeMap::new()),
+            graph_path: Some("out".into()),
+            recorded_at: inputs::file_clock(&parent, layr_objects::fsutil::CtimeScope::Durable),
+            ..Default::default()
+        };
+        donor_meta.save(&native).unwrap();
         for (i, target) in [format!("{}/out/stamp", parent.display()), "stamp".to_string()].iter().enumerate() {
             let graph = format!("rule w\n  command = echo CHILD > $out\nbuild {target}: w\n");
             write_file_all(&native.join("build.ninja"), graph.as_bytes());
+            donor_meta.recorded_at = inputs::file_clock(&parent, layr_objects::fsutil::CtimeScope::Durable);
+            donor_meta.save(&native).unwrap();
             let child = PathBuf::from(repo.line_fork("parent", &format!("child{i}")).unwrap().path);
             let rep = CacheManager::adopt_or_restore(&repo, &format!("child{i}"), "out", &decl("out", "ninja"),
                 Some((&child.join("out"), &parent)), &child, &mut store::RestoreBatch::default(), none).unwrap().unwrap();
