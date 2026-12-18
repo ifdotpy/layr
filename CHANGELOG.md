@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.15.0](https://github.com/ifdotpy/layr/compare/v2.14.5...v2.15.0) (2026-12-18)
+
+
+### Features
+
+* **workspace:** remove Layr v1 and promote v2 workspace to repository root ([f6b82cb](https://github.com/ifdotpy/layr/commit/f6b82cba5e9c60d9b7165b72d064ced0647dd842))
+
 ## [2.14.5](https://github.com/ifdotpy/layr/compare/v2.14.4...v2.14.5) (2026-12-17)
 
 
