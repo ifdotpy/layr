@@ -1560,10 +1560,10 @@ fn stage_warm_entry(
         };
         if adapter_for_name(&decl.adapter).in_workspace() {
             // Some build systems validate paths relative to their installed location.
-            replace_dir(&staging, native_dir, || relocate(native_dir))
+            replace_dir(&staging, native_dir, |_| relocate(native_dir))
         } else {
             let out = relocate(&staging)?;
-            replace_dir(&staging, native_dir, || Ok(out))
+            replace_dir(&staging, native_dir, |_| Ok(out))
         }
     })();
     if res.is_err() {
@@ -1596,10 +1596,11 @@ pub fn install_git_cache(
     let (path, adapter) = (decl.path.as_str(), decl.adapter.as_str());
     let origin = check_row(staged, warm, platform, decl)?;
     let dst = root.join(path);
-    replace_dir(staged, &dst, || {
+    replace_dir(staged, &dst, |displaced| {
         let (_, effective, old_root, mut meta) = relocate_dir(&dst, origin, root, path, adapter, baseline)?;
         if adapter_is_mtime_based(adapter) {
-            let sync = sync_workspace_source_mtimes_from_git_checked(root, path, warm, head, effective, |unbumpable, bumped_links| {
+            let displaced = displaced.and_then(|p| p.strip_prefix(root).ok()).and_then(Path::to_str);
+            let sync = sync_workspace_source_mtimes_from_git(root, path, displaced, warm, head, effective, |unbumpable, bumped_links| {
                 verify_unbumpable_dir(&dst, root, path, Some(adapter), effective, old_root.as_deref(), unbumpable, bumped_links).map(|_| ())
             })?;
             // Keep the fetched origin and add what this checkout changed; a later save compares against it.
@@ -1612,7 +1613,8 @@ pub fn install_git_cache(
 }
 
 /// Move `staged` to `dst`, replacing what is there; restores the old `dst` if the move fails.
-fn replace_dir<T>(staged: &Path, dst: &Path, validate: impl FnOnce() -> Result<T>) -> Result<T> {
+/// Passes the displaced old directory's temporary path (when `dst` existed) to `validate`.
+fn replace_dir<T>(staged: &Path, dst: &Path, validate: impl FnOnce(Option<&Path>) -> Result<T>) -> Result<T> {
     let old = tmp_sibling(staged, "old")?;
     let had_old = match fs::rename(dst, &old) {
         Ok(()) => true,
@@ -1625,7 +1627,7 @@ fn replace_dir<T>(staged: &Path, dst: &Path, validate: impl FnOnce() -> Result<T
         }
         return Err(err).with_context(|| format!("publish cache dir {}", dst.display()));
     }
-    let result = validate();
+    let result = validate(had_old.then_some(old.as_path()));
     if result.is_err() {
         fs::rename(dst, staged)?;
         if had_old { fs::rename(&old, dst)?; }
@@ -2029,7 +2031,7 @@ fn install_managed_symlink(native_dir: &Path, symlink_path: &Path) -> Result<()>
         let directory = symlink_path.symlink_metadata()?.is_dir();
         symlink(native_dir, &staged)?;
         let result = if directory {
-            replace_dir(&staged, symlink_path, || Ok(()))
+            replace_dir(&staged, symlink_path, |_| Ok(()))
         } else {
             fs::rename(&staged, symlink_path).map_err(Into::into)
         };
@@ -2348,6 +2350,13 @@ pub fn sync_workspace_source_mtimes_from_git_checked(
     root: &Path, cache: &str, warm: &str, head: &str, baseline: i64,
     verify: impl FnOnce(&[String], &[String]) -> Result<()>,
 ) -> Result<SourceMtimeSyncReport> {
+    sync_workspace_source_mtimes_from_git(root, cache, None, warm, head, baseline, verify)
+}
+
+fn sync_workspace_source_mtimes_from_git(
+    root: &Path, cache: &str, displaced: Option<&str>, warm: &str, head: &str, baseline: i64,
+    verify: impl FnOnce(&[String], &[String]) -> Result<()>,
+) -> Result<SourceMtimeSyncReport> {
     if !root.is_dir() { return Ok(SourceMtimeSyncReport::default()); }
     let git = |args: &[&str]| git_out(root, args);
     let paths = || -> Option<(SourcePaths, HashSet<String>, Vec<String>)> {
@@ -2362,15 +2371,12 @@ pub fn sync_workspace_source_mtimes_from_git_checked(
         }
         // Untracked files are never given a time, yet each is new to the directories above it,
         // which do get one. List every file, since Git folds a directory without tracked files
-        // into one name. The cache and its staging siblings (`.tmp-*`) are no source.
-        let (dir, mut staging) = (cache.rsplit_once('/').map_or("", |(dir, _)| dir), String::from(":(exclude)"));
-        for c in dir.chars() {
-            if matches!(c, '\\' | '*' | '?' | '[') { staging.push('\\'); }
-            staging.push(c);
-        }
-        staging.push_str(if dir.is_empty() { ".tmp-*" } else { "/.tmp-*" });
-        let cache = format!(":(exclude,literal){cache}");
-        let others = git(&["ls-files", "--others", "--exclude-standard", "-z", "--", &cache, &staging])?;
+        // into one name. Exclude only the cache and any exact displaced old cache literally.
+        let cache_excl = format!(":(exclude,literal){}", cache.trim_end_matches('/'));
+        let displaced_excl = displaced.map(|d| format!(":(exclude,literal){}", d.trim_end_matches('/')));
+        let mut ls_args = vec!["ls-files", "--others", "--exclude-standard", "-z", "--", &cache_excl];
+        if let Some(d) = &displaced_excl { ls_args.push(d); }
+        let others = git(&ls_args)?;
         let untracked = std::str::from_utf8(&others).ok()?.split_terminator('\0').map(str::to_owned).collect();
         let (mut blobs, mut warm_links) = (Vec::new(), HashSet::new());
         for (path, oid) in git_tree(root, head)? {

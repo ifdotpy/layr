@@ -2647,6 +2647,66 @@ mod tests {
         vfs.unmount();
     }
 
+    #[test]
+    fn fork_after_rename_over_managed_link_keeps_replacement_and_clears_inherited_links() {
+        let dir = tmp_dir("fork-rename-managed");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let shadow_oid = gblob(&pool, b"lower");
+        let root_tree = pool.put_git_object(
+            GitObjKind::Tree,
+            &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "shadow".into(), oid: shadow_oid }]),
+        ).unwrap();
+        let layers = vec![LayerSpec { name: "main".into(), source: LayerSource::GitTree { root_tree, default_mtime: 1_700_000_000 } }];
+        let open = |name: &str, state: PathBuf| {
+            open_vfs(name, state, pool.clone(), tc.clone(), layers.clone(), 1_700_000_000)
+        };
+        let time = |vfs: &LineVfs, ino| { let a = vfs.getattr(ino).unwrap(); (a.mtime, a.mtime_nsec) };
+
+        let parent_state = dir.join("parent");
+        let child_state = dir.join("child");
+        let parent = open("parent", parent_state.clone());
+        parent.set_managed_link("out", "cache1").unwrap();
+        parent.set_managed_link("keep", "cache2").unwrap();
+        parent.set_managed_link("shadow", "cache3").unwrap();
+        parent.set_managed_link("a/b/sub", "cache4").unwrap();
+        let h = parent.create(ROOT_INO, "h", 0o644).unwrap().ino;
+        parent.write(h, 0, b"app").unwrap();
+        parent.rename(ROOT_INO, "h", ROOT_INO, "out").unwrap();
+
+        let child = parent.fork_state(child_state.clone(), "child").unwrap();
+        let root_t = time(&child, ROOT_INO);
+        let b_t = time(&child, child.lookup(child.lookup(ROOT_INO, "a").unwrap().ino, "b").unwrap().ino);
+        let check_child = |vfs: &LineVfs| {
+            let out = vfs.lookup(ROOT_INO, "out").unwrap();
+            assert_eq!((out.kind, vfs.read(out.ino, 0, 8).unwrap()), (FileType::Regular, b"app".to_vec()));
+            assert!(matches!(vfs.lookup(ROOT_INO, "keep"), Err(VfsError::NotFound)));
+            let shadow = vfs.lookup(ROOT_INO, "shadow").unwrap();
+            assert_eq!((shadow.kind, vfs.read(shadow.ino, 0, 8).unwrap()), (FileType::Regular, b"lower".to_vec()));
+            let a = vfs.lookup(ROOT_INO, "a").unwrap();
+            let b = vfs.lookup(a.ino, "b").unwrap();
+            assert_eq!(time(vfs, b.ino), b_t);
+            assert!(matches!(vfs.lookup(b.ino, "sub"), Err(VfsError::NotFound)));
+            assert!(vfs.managed_links().is_empty());
+            assert_eq!(time(vfs, ROOT_INO), root_t);
+        };
+        check_child(&child);
+        child.unmount();
+        drop(child);
+        let child_reopened = open("child", child_state);
+        check_child(&child_reopened);
+        child_reopened.unmount();
+
+        let out = parent.lookup(ROOT_INO, "out").unwrap();
+        assert_eq!((out.kind, parent.read(out.ino, 0, 8).unwrap()), (FileType::Regular, b"app".to_vec()));
+        parent.unmount();
+        drop(parent);
+        let parent_reopened = open("parent", parent_state);
+        let out = parent_reopened.lookup(ROOT_INO, "out").unwrap();
+        assert_eq!((out.kind, parent_reopened.read(out.ino, 0, 8).unwrap()), (FileType::Regular, b"app".to_vec()));
+        parent_reopened.unmount();
+    }
+
     /// Only `(0, 0)` is a missing time: a lower file and directory at 1970 + 5 ns keep it, as pool
     /// checkout does (`rev5af1/lower.rs`), instead of taking the layer default.
     #[test]

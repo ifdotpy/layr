@@ -485,7 +485,8 @@ fn an_install_publishes_while_its_record_matches_the_lockfile(backend: Backend) 
         p.install(&p.main, manager);
         assert_eq!(p.save(&p.main, "deps"), None);
         assert_eq!(p.rows(), 1);
-        assert!(p.fork_cache("a", "deps").starts_with("exact"));
+        let report = p.fork_cache("a", "deps");
+    assert!(report.starts_with("exact"), "unexpected fork report: {report}");
         assert_eq!(fs::read_to_string(p.line("a").join("node_modules/dep/version")).unwrap(), "A");
 
         // The lockfile moved on and nothing installed it: the record still names A.
@@ -562,7 +563,8 @@ fn an_install_without_a_lockfile_belongs_to_its_declared_manager(backend: Backen
     assert!(out.status.success(), "{out:?}");
     p.ok(&["snap", "-m", "A"]);
     assert_eq!(p.save(&p.main, "deps"), None);
-    assert!(p.fork_cache("a", "deps").starts_with("exact"));
+    let report = p.fork_cache("a", "deps");
+    assert!(report.starts_with("exact"), "unexpected fork report: {report}");
     assert_eq!(p.dep("a").as_deref(), Some("A"));
     p.declare("pnpm");
     p.ok(&["snap", "-m", "pnpm"]);
@@ -582,7 +584,8 @@ fn a_yarn_lockfile_decides_an_npm_declaration(backend: Backend) {
     p.install(&p.main, "yarn");
     assert_eq!(p.save(&p.main, "deps"), None);
     let npm = p.sb.shim_script("npm", "#!/bin/sh\nexit 1\n").unwrap();
-    assert!(p.fork_cache("a", "deps").starts_with("exact"));
+    let report = p.fork_cache("a", "deps");
+    assert!(report.starts_with("exact"), "unexpected fork report: {report}");
     assert_eq!(p.dep("a").as_deref(), Some("A"));
     fs::remove_file(npm).unwrap();
 
@@ -637,7 +640,8 @@ fn quoted_and_grouped_yarn_patterns_match_the_record(backend: Backend) {
     assert_eq!(fs::read_to_string(p.main.join("yarn.lock")).unwrap(), lock);
     p.ok(&["snap", "-m", "A"]);
     assert_eq!(p.save(&p.main, "deps"), None);
-    assert!(p.fork_cache("a", "deps").starts_with("exact"));
+    let report = p.fork_cache("a", "deps");
+    assert!(report.starts_with("exact"), "unexpected fork report: {report}");
     assert_eq!(p.dep("a").as_deref(), Some("A"));
     assert!(p.line("a").join("node_modules/other/package.json").is_file());
 }
@@ -680,7 +684,8 @@ fn a_shrinkwrap_restores_through_npm(backend: Backend) {
     p.declare("node");
     p.ok(&["snap", "-m", "A"]);
     assert_eq!(p.save(&p.main, "deps"), None);
-    assert!(p.fork_cache("a", "deps").starts_with("exact"));
+    let report = p.fork_cache("a", "deps");
+    assert!(report.starts_with("exact"), "unexpected fork report: {report}");
     assert_eq!(p.dep("a").as_deref(), Some("A"));
     p.sb.shim_script("npm", "#!/bin/sh\nexit 1\n").unwrap();
     for alias in ["yarn", "node"] {
@@ -747,7 +752,8 @@ fn a_pnpm_record_matches_the_main_document_of_its_lockfile(backend: Backend) {
     p.ok(&["snap", "-m", "A"]);
     p.install(&p.main, "pnpm");
     assert_eq!(p.save(&p.main, "deps"), None);
-    assert!(p.fork_cache("a", "deps").starts_with("exact"));
+    let report = p.fork_cache("a", "deps");
+    assert!(report.starts_with("exact"), "unexpected fork report: {report}");
     assert_eq!(p.dep("a").as_deref(), Some("A"));
 }
 layr_testkit::backends!(pnpm_pinned, [plain, btrfs, fuse], a_pnpm_record_matches_the_main_document_of_its_lockfile);

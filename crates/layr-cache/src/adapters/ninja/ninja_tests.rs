@@ -66,6 +66,8 @@ fn ninja_log_records_bound_the_baseline_or_fail_closed() {
 ///   directory gets a new time, and the file keeps its own.
 /// - `bare`, `bare-nested`: the same without any tracked file in the directory, which Git status
 ///   folds into `watched/` (`rev5af4/untracked.sh`, `rev5af4/nested.sh`).
+/// - `tmp-sibling`, `tmp-bare`: ordinary `.tmp-*` source trees beside the cache (`rev5af5/tmp-inputs.sh`).
+/// - `displaced`: an existing old cache displaced by `replace_dir` must not bump workspace dirs.
 #[test]
 fn git_install_marks_changed_inputs_and_their_directories_newer_than_outputs() {
     use crate::{store::install_git_cache, CacheOriginMeta, PlatformKey};
@@ -86,33 +88,59 @@ fn git_install_marks_changed_inputs_and_their_directories_newer_than_outputs() {
         ("untracked", "echo B >watched/B", "A\nB\n"),
         ("bare", "echo B >watched/B", "B\nsub\n"),
         ("bare-nested", "echo B >watched/sub/B", "B\n"),
+        ("tmp-sibling", "echo B >.tmp-inputs/sub/B", "A\nB\n"),
+        ("tmp-bare", "echo B >.tmp-inputs/sub/B", "B\n"),
+        ("displaced", "mkdir -p a/b/out && echo old >a/b/out/stale", "b\n"),
     ] {
         let root = Cleanup(std::env::temp_dir().join(format!("layr-ninja-git-{case}-{}", rand::random::<u64>())));
-        fs::create_dir_all(root.0.join("out")).unwrap();
+        let cache_rel = if case == "displaced" { "a/b/out" } else { "out" };
+        let cache_dir = root.0.join(cache_rel);
+        let staged_dir = if case == "displaced" { root.0.join("a/b/saved") } else { root.0.join("saved") };
+        fs::create_dir_all(&cache_dir).unwrap();
         let rule = match case {
             "control" | "zero" => "cp ../input result\nbuild result: gen ../input",
             "bare-nested" => "ls ../watched/sub >result\nbuild result: gen ../watched/sub",
+            "tmp-sibling" | "tmp-bare" => "ls ../.tmp-inputs/sub >result\nbuild result: gen ../.tmp-inputs/sub",
+            "displaced" => "ls ../../../a >result\nbuild result: gen ../../../a",
             _ => "ls ../watched >result\nbuild result: gen ../watched",
         };
-        fs::write(root.0.join("out/build.ninja"), format!("rule gen\n  command = {rule}\n")).unwrap();
-        let add = if case.starts_with("bare") { "mkdir -p watched/sub && git add input" } else { "mkdir watched && echo A >watched/A && git add input watched" };
-        let warm = run(&root.0, &format!("git init -q && echo A >input && {add} && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm warm --no-verify && git write-tree && ninja -C out >&2 && mv out saved"));
+        fs::write(cache_dir.join("build.ninja"), format!("rule gen\n  command = {rule}\n")).unwrap();
+        let add = match case {
+            "bare" | "bare-nested" => "mkdir -p watched/sub && git add input",
+            "tmp-sibling" => "mkdir -p .tmp-inputs/sub && echo A >.tmp-inputs/sub/A && git add input .tmp-inputs",
+            "tmp-bare" => "mkdir -p .tmp-inputs/sub && git add input",
+            "displaced" => "echo A >a/b/keep && git add input a/b/keep",
+            _ => "mkdir watched && echo A >watched/A && git add input watched",
+        };
+        let saved_rel = if case == "displaced" { "a/b/saved" } else { "saved" };
+        let warm = run(&root.0, &format!("git init -q && echo A >input && {add} && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm warm --no-verify && git write-tree && ninja -C {cache_rel} >&2 && mv {cache_rel} {saved_rel}"));
         run(&root.0, edit);
         if case == "zero" {
-            fs::write(root.0.join("saved/other"), "").unwrap();
-            at(&root.0.join("saved/other"), UNIX_EPOCH + Duration::from_nanos(5));
+            fs::write(staged_dir.join("other"), "").unwrap();
+            at(&staged_dir.join("other"), UNIX_EPOCH + Duration::from_nanos(5));
         }
-        let untracked = ["watched/B", "watched/sub/B"].map(|p| root.0.join(p)).into_iter().filter(|p| p.exists());
-        for p in ["input", "watched", "watched/sub", "watched/B", "watched/sub/B"].iter().filter(|p| root.0.join(p).exists()) { at(&root.0.join(p), old); }
-        let head = run(&root.0, if case == "untracked" || case.starts_with("bare") { "git write-tree" } else { "git add -A -- input watched && git write-tree" });
-        let mut meta = CacheOriginMeta::verified(warm.trim(), "ninja", &platform, Path::new("out"));
+        let is_untracked = matches!(case, "untracked" | "bare" | "bare-nested" | "tmp-sibling" | "tmp-bare");
+        let untracked: Vec<_> = ["watched/B", "watched/sub/B", ".tmp-inputs/sub/B"].map(|p| root.0.join(p)).into_iter().filter(|p| p.exists()).collect();
+        for p in [
+            "input", "watched", "watched/sub", "watched/B", "watched/sub/B",
+            ".tmp-inputs", ".tmp-inputs/sub", ".tmp-inputs/sub/B", "a",
+        ].iter().filter(|p| root.0.join(p).exists()) { at(&root.0.join(p), old); }
+        let head = run(&root.0, if is_untracked || case == "displaced" { "git write-tree" } else { "git add -A -- input watched && git write-tree" });
+        let mut meta = CacheOriginMeta::verified(warm.trim(), "ninja", &platform, Path::new(cache_rel));
         meta.baseline_mtime = 1_700_000_000;
-        meta.save(&root.0.join("saved")).unwrap();
-        let decl = layr_core::CacheDecl { path: "out".into(), adapter: "ninja".into(), history: None, limit_gb: None };
-        install_git_cache(&root.0.join("saved"), &root.0, &decl, &platform, meta.baseline_mtime, warm.trim(), head.trim()).unwrap();
-        run(&root.0, "ninja -C out >&2");
-        assert_eq!(fs::read_to_string(root.0.join("out/result")).unwrap(), expected, "{case}");
-        if case == "untracked" || case.starts_with("bare") {
+        meta.save(&staged_dir).unwrap();
+        let decl = layr_core::CacheDecl { path: cache_rel.into(), adapter: "ninja".into(), history: None, limit_gb: None };
+        install_git_cache(&staged_dir, &root.0, &decl, &platform, meta.baseline_mtime, warm.trim(), head.trim()).unwrap();
+        if case == "displaced" {
+            assert_eq!(fs::metadata(root.0.join("a")).unwrap().modified().unwrap(), old, "displaced cache bumped ancestor dir");
+            let out = run(&root.0, &format!("ninja -C {cache_rel}"));
+            assert!(out.contains("no work to do"), "displaced cache triggered rebuild: {out}");
+            assert!(!cache_dir.join("stale").exists());
+        } else {
+            run(&root.0, &format!("ninja -C {cache_rel} >&2"));
+        }
+        assert_eq!(fs::read_to_string(cache_dir.join("result")).unwrap(), expected, "{case}");
+        if is_untracked {
             for p in untracked { assert_eq!(fs::metadata(p).unwrap().modified().unwrap(), old, "{case}"); }
         }
     }

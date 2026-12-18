@@ -777,6 +777,7 @@ impl LineVfs {
         }
 
         if let (Some(from), Some(to)) = (old_path, new_path) {
+            self.retire_managed_links_for_rename(&from, &to);
             self.mark_dirty_path(&from);
             self.mark_dirty_path(&to);
             self.append_journal(&JournalOp::Rename { from, to, mtime_ns: time_ns(changed) })?;
@@ -1055,7 +1056,7 @@ impl LineVfs {
             journal: Mutex::new(journal),
             journal_torn: AtomicBool::new(false),
             dirty_paths: RwLock::new(HashSet::new()),
-            managed_links: RwLock::new(managed),
+            managed_links: RwLock::new(BTreeMap::new()),
             overlap_registry: RwLock::new(None),
             fsmonitor: FsMonitorLog::new(),
             has_write_policy: AtomicBool::new(has_write_policy),
@@ -1065,9 +1066,11 @@ impl LineVfs {
         };
 
         forked.restore_overlay_snapshot(&snap)?;
-        // Managed targets belong to the parent. Record their removal for journal
-        // replay too. The mount owner installs the child's own targets before use.
-        for path in forked.managed_links().keys() { forked.remove_managed_link(path)?; }
+        // Managed targets belong to the parent. Durably clear inherited keys in the
+        // copied journal without reinstalling them over the restored snapshot.
+        for path in managed.keys() {
+            forked.append_journal(&JournalOp::RemoveManagedLink { path: path.clone(), mtime_ns: 0, whiteout: false })?;
+        }
         Ok(forked)
     }
 
@@ -2790,6 +2793,7 @@ impl LineVfs {
                         && let (Ok((op, on)), Ok((np, nn))) = (self.resolve_parent_dir(&from_n, None), self.resolve_parent_dir(&to_n, Some(ns_time(*mtime_ns))))
                     {
                         let _ = self.replay_rename_inner(op, &on, np, &nn);
+                        self.retire_managed_links_for_rename(&from_n, &to_n);
                         self.replay_entries_changed(&from_n, ns_time(*mtime_ns));
                         self.replay_entries_changed(&to_n, ns_time(*mtime_ns));
                         self.mark_dirty_path(&from_n);
@@ -2902,6 +2906,7 @@ impl LineVfs {
         {
             let mut sst = src.state.lock().unwrap();
             sst.name = new_name.to_string();
+            sst.is_managed_link = false;
             if src.kind == FileType::Directory && dst_had_lower && sst.lower_ref.is_none()
                 && let Some(d) = sst.dir.as_mut()
             {
@@ -2909,6 +2914,23 @@ impl LineVfs {
             }
         }
         src.parent_ino.store(new_parent, Ordering::Release);
+    }
+
+    fn retire_managed_links_for_rename(&self, from: &str, to: &str) {
+        let mut moved = Vec::new();
+        self.managed_links.write().unwrap().retain(|k, _| {
+            if k == from || k == to { return false; }
+            if let Some(rest) = k.strip_prefix(from).and_then(|r| r.strip_prefix('/')) {
+                moved.push(format!("{to}/{rest}"));
+                return false;
+            }
+            true
+        });
+        for path in moved {
+            if let Some(n) = self.resolve_path_ino(&path).and_then(|i| self.slab.get(i)) {
+                n.state.lock().unwrap().is_managed_link = false;
+            }
+        }
     }
 
     fn replay_rename_inner(
