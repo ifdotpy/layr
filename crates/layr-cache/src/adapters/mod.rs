@@ -95,13 +95,9 @@ impl PlatformKey {
         Self::for_workspace(adapter, Path::new("."))
     }
 
-    /// Adapters that need build evidence use their own namespace (`ORIGIN_VERSION`): a reader
-    /// never sees rows written without that evidence, and older readers never see these rows.
     pub fn for_workspace(adapter: &str, root: &Path) -> Self {
-        let handler = adapter_for_name(adapter);
-        let key = handler.identity(adapter, root)
+        let key = adapter_for_name(adapter).identity(adapter, root)
             .unwrap_or_else(|| if adapter.is_empty() { "none".into() } else { adapter.to_ascii_lowercase() });
-        let key = if handler.evidence() == Evidence::None { key } else { format!("v{ORIGIN_VERSION}/{key}") };
         Self::exact(std::env::consts::OS, std::env::consts::ARCH, key)
     }
 
@@ -112,6 +108,25 @@ impl PlatformKey {
     pub fn known(&self) -> bool {
         !self.toolchain.ends_with(UNKNOWN_TOOLCHAIN_SUFFIX)
     }
+
+    /// Toolchain key under the `v<ORIGIN_VERSION>/` namespace for rows carrying obligations.
+    pub fn versioned_toolchain(&self) -> String {
+        let pfx = format!("v{ORIGIN_VERSION}/");
+        if self.toolchain.starts_with(&pfx) { self.toolchain.clone() } else { format!("{pfx}{}", self.toolchain) }
+    }
+
+    /// Strip any `v<ORIGIN_VERSION>/` prefix so sidecar identities match 2.15.x peers.
+    pub fn raw(&self) -> Self {
+        let pfx = format!("v{ORIGIN_VERSION}/");
+        match self.toolchain.strip_prefix(&pfx) {
+            Some(tc) => Self::exact(&self.os, &self.arch, tc),
+            None => self.clone(),
+        }
+    }
+}
+
+pub fn legacy_rows_enabled() -> bool {
+    !matches!(std::env::var("LAYR_CACHE_LEGACY_ROWS").ok().as_deref(), Some("0" | "false"))
 }
 
 /// Compatibility default for Git workspaces without a cache declaration.

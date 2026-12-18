@@ -56,10 +56,6 @@ pub struct CacheOriginMeta {
     /// Empty: the outputs were verified at `source_commit`. Absent: unknown history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obligations: Option<BTreeMap<String, Stamp>>,
-    /// Only on a live directory: when a restore installed this evidence. A later write to a
-    /// tracked input is an unrecorded change.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recorded_at: Option<Stamp>,
 }
 
 impl CacheOriginMeta {
@@ -76,7 +72,7 @@ impl CacheOriginMeta {
     /// Identity of outputs selected for `adapter`, `platform` and the cache path `rel`.
     pub fn selected(adapter: &str, platform: Option<&PlatformKey>, rel: &Path) -> Self {
         Self {
-            adapter: adapter.into(), platform: platform.filter(|p| p.known()).cloned(),
+            adapter: adapter.into(), platform: platform.filter(|p| p.known()).map(PlatformKey::raw),
             graph_path: adapter_for_name(adapter).in_workspace().then(|| rel.to_owned()), ..Default::default()
         }
     }
@@ -89,19 +85,9 @@ impl CacheOriginMeta {
     /// Whether the outputs were selected for this identity. A missing part never matches.
     pub fn selected_for(&self, adapter: &str, platform: &PlatformKey, rel: &Path) -> bool {
         let handler = adapter_for_name(adapter);
-        adapter_for_name(&self.adapter).name() == handler.name() && self.platform.as_ref() == Some(platform)
+        adapter_for_name(&self.adapter).name() == handler.name()
+            && self.platform.as_ref().map(PlatformKey::raw) == Some(platform.raw())
             && (!handler.in_workspace() || self.graph_path.as_deref() == Some(rel))
-    }
-
-    /// Add the `tracked` inputs written in the live checkout at `root` since `recorded_at`, when
-    /// a restore installed this record. Without that time, the inputs, or a filesystem at `root`
-    /// that keeps `ctime`, the history becomes unknown.
-    pub(crate) fn add_unrecorded(&mut self, root: &Path, tracked: Option<Vec<String>>) {
-        let since = self.recorded_at.filter(|_| layr_objects::fsutil::path_has_trusted_ctime(root));
-        match since.zip(tracked).and_then(|(since, tracked)| Some(crate::inputs::InputScan::new(root, tracked)?.written_since(since))) {
-            Some(written) => self.obligations.get_or_insert_default().extend(written),
-            None => self.obligations = None,
-        }
     }
 
     pub(crate) fn check_path(&self, path: &Path) -> Result<()> {

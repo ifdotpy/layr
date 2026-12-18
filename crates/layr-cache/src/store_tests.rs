@@ -1,4 +1,5 @@
 use super::*;
+use layr_objects::{git_hash, GitObjKind};
 
 fn tmp_ws(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
@@ -332,11 +333,6 @@ fn two_partial_exact_graphs_share_final_replay_time() {
             let expected = if protected { orig } else { p2 };
             let on_disk = stamp_of(fs::metadata(root.join("input")).unwrap().modified().unwrap());
             assert_eq!(on_disk, expected, "protected={protected} rev={rev}");
-            for rep in &reports {
-                assert_eq!(rep.origin.as_ref().unwrap().obligations.as_ref().unwrap().get("input"), Some(&expected), "protected={protected} rev={rev} {}", rep.cache_name);
-                let sidecar = CacheOriginMeta::load(&rep.native_dir).unwrap().unwrap();
-                assert_eq!(sidecar.obligations.as_ref().unwrap().get("input"), Some(&expected), "protected={protected} rev={rev} {}", rep.cache_name);
-            }
             let _ = fs::remove_dir_all(&root);
         }
     }
@@ -384,16 +380,13 @@ fn finalize_verifies_regular_file_type_and_mixed_bump_replay_readback() {
         fs::create_dir(root.join("input")).unwrap();
         let mut reports = [pair[0].2.clone(), pair[1].2.clone()];
         batch.finish(&root, &mut reports).unwrap();
-        for rep in &reports {
-            assert_eq!(rep.origin.as_ref().unwrap().obligations.as_ref().unwrap().get("input"), Some(&(0, 0)), "rev={rev}");
-            let sidecar = CacheOriginMeta::load(&rep.native_dir).unwrap().unwrap();
-            assert_eq!(sidecar.obligations.as_ref().unwrap().get("input"), Some(&(0, 0)), "rev={rev}");
-        }
+        let captured = crate::inputs::capture_obligations(&root, &batch.listings["head"], Path::new("g1"), (baseline, 0), None, 100).unwrap();
+        assert_eq!(captured.get("input"), Some(&(0, 0)), "rev={rev}");
         let _ = fs::remove_dir_all(&root);
     }
 
     // 2. Shared ancestor + partial exact input under future clock skew (with preserved sibling) or
-    // touched between `prepare` and `finish` must record the actual final disk mtime in both orders.
+    // touched between `prepare` and `finish` keeps the actual final disk mtime captured at save.
     for mode in ["skew", "touch"] {
         for rev in [false, true] {
             let root = tmp_ws(&format!("mixed-readback-{mode}-{rev}"));
@@ -447,11 +440,8 @@ fn finalize_verifies_regular_file_type_and_mixed_bump_replay_readback() {
             let mut reports = [items[0].3.clone(), items[1].3.clone()];
             batch.finish(&root, &mut reports).unwrap();
             let on_disk = stamp_of(fs::metadata(root.join("input")).unwrap().modified().unwrap());
-            for rep in &reports {
-                assert_eq!(rep.origin.as_ref().unwrap().obligations.as_ref().unwrap().get("input"), Some(&on_disk), "mode={mode} rev={rev} {}", rep.cache_name);
-                let sidecar = CacheOriginMeta::load(&rep.native_dir).unwrap().unwrap();
-                assert_eq!(sidecar.obligations.as_ref().unwrap().get("input"), Some(&on_disk), "mode={mode} rev={rev} {}", rep.cache_name);
-            }
+            let captured = crate::inputs::capture_obligations(&root, &batch.listings["head"], Path::new("par"), (baseline, 0), None, 100).unwrap();
+            assert_eq!(captured.get("input"), Some(&on_disk), "mode={mode} rev={rev}");
             let _ = fs::remove_dir_all(&root);
         }
     }

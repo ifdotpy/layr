@@ -55,16 +55,8 @@ inputs = ["source"]
         let report: Value = serde_json::from_str(&cli(&[&["fork", name, "--mount", "build", "--json"][..], opts].concat())).unwrap();
         report["caches"]["build"].as_str().unwrap().into()
     };
-    // An unmarked nonempty graph has unknown build history: live adoption refuses it and manual save skips it.
-    assert!(fork("unmarked", true).contains("unverified"));
-    assert!(!lines.join("unmarked/out/Default/x").exists());
-    // Build again from an empty directory Layr recorded.
-    assert!(cli(&["cache", "save", "build"]).contains("Skipped cache 'build'"));
-    fs::remove_dir_all(root.join("out"))?;
-    cli(&["cache", "warm", "build"]);
-    fs::create_dir_all(&graph)?;
-    fs::write(graph.join("build.ninja"), "build x: phony\n")?;
-    fs::write(graph.join("x"), "built by A")?;
+    // An unmarked cold build now saves cleanly without cold-seeding, and a toolchain roll
+    // refuses relabeling and restores cold until the matching compiler returns.
     cli(&["cache", "save", "build"]);
     tool(&bin.join("clang"), "18.0.1-B")?;
     for opts in [&["--erofs-only"][..], &[][..]] {

@@ -494,6 +494,8 @@ struct PairArgs {
 
 #[derive(clap::Args, Debug, Clone)]
 struct SweepArgs {
+    /// Deprecated positional cache name (no-op; run state is swept project-wide)
+    name: Option<String>,
     /// List what would be removed; remove nothing
     #[arg(long)]
     dry_run: bool,
@@ -501,7 +503,7 @@ struct SweepArgs {
     #[arg(long, default_value_t = 3600)]
     grace_secs: u64,
     /// Internal: drain `.layr-trash` across projects
-    #[arg(long, hide = true, conflicts_with_all = ["dry_run", "grace_secs"])]
+    #[arg(long, hide = true, conflicts_with_all = ["name", "dry_run", "grace_secs"])]
     trash_only: bool,
 }
 
@@ -827,6 +829,15 @@ enum CacheCmd {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// Deprecated: runs the command uncached (use `layr run --memo`)
+    #[command(hide = true)]
+    Retest {
+        test_name: String,
+        #[arg(long = "input")]
+        inputs: Vec<PathBuf>,
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -990,6 +1001,24 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
+    if bin_name == "layr-rustc" || bin_name == "layr2-rustc" {
+        let rustc_args: Vec<String> = args.collect();
+        match rustc_args.first().map(String::as_str) {
+            Some("--version" | "-V") if rustc_args.len() == 1 => {
+                println!("{bin_name} {} (deprecated passthrough)", env!("CARGO_PKG_VERSION"));
+                return Some(ExitCode::SUCCESS);
+            }
+            Some("--help" | "-h") | None => {
+                println!("Usage: {bin_name} <rustc> [args...]\n\nDeprecated no-op passthrough; build-cache sharing uses `layr cache` and `layr run`.");
+                return Some(if rustc_args.is_empty() { ExitCode::from(2) } else { ExitCode::SUCCESS });
+            }
+            Some(rustc) => {
+                let code = std::process::Command::new(rustc).args(&rustc_args[1..]).status()
+                    .map(|s| s.code().unwrap_or(1)).unwrap_or(127);
+                return Some(ExitCode::from((code & 0xff) as u8));
+            }
+        }
+    }
     if bin_name != "layr-cc" && bin_name != "layr2-cc" {
         return None;
     }
@@ -1390,7 +1419,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 grace_secs,
                 max_cache_gb,
             } => cmd_net::cmd_gc(&ctx, stats, grace_secs, max_cache_gb)?,
-            SysCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.dry_run, s.grace_secs, s.trash_only)?,
+            SysCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs, s.trash_only)?,
             SysCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
             SysCmd::Doctor => cmd_net::cmd_doctor(&ctx)?,
             SysCmd::Config { sub } => match sub {
@@ -1480,10 +1509,11 @@ fn run_cli(cli: Cli) -> Result<i32> {
             CacheCmd::Warm { name } => cmd_collab::cmd_cache_warm(&ctx, name)?,
             CacheCmd::FetchWarm(args) => cmd_collab::cmd_cache_fetch_warm(&ctx, args)?,
             CacheCmd::Stats => cmd_collab::cmd_cache_stats(&ctx)?,
-            CacheCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.dry_run, s.grace_secs, s.trash_only)?,
+            CacheCmd::Sweep(s) => cmd_collab::cmd_cache_sweep(&ctx, s.name, s.dry_run, s.grace_secs, s.trash_only)?,
             CacheCmd::Clean => cmd_collab::cmd_cache_clean(&ctx)?,
             CacheCmd::Gc { max_gb } => cmd_collab::cmd_cache_gc(&ctx, max_gb)?,
             CacheCmd::Cc { args } => return cmd_collab::cmd_cache_cc(&ctx, args),
+            CacheCmd::Retest { test_name, inputs: _, command } => return cmd_collab::cmd_cache_retest(&ctx, test_name, command),
         },
         Cmd::Bisect {
             good,

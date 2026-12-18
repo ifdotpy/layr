@@ -354,6 +354,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                     "api_major": layr_api::API_MAJOR, "release": layr_api::RELEASE,
                     "caches": CacheManager::stats(&repo)?,
                     "action_cache": ActionCache::stats(&repo.db)?,
+                    "rustc_cache": crate::cmd_collab::rustc_cache_compat_stats(),
                 }))?)
             }
             "layr_review" => {

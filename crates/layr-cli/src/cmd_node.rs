@@ -93,10 +93,6 @@ pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
         _ => None,
     };
 
-    // An older daemon also attaches build images by name, without their build evidence.
-    if tree_id.is_none() && !node_health(&socket)?.raw_images_by_name {
-        bail!("the NodeDaemon at {} may attach a build image by name; upgrade it or pass --tree-id", socket.display());
-    }
     let req = MountRequest {
         project,
         pod_id,

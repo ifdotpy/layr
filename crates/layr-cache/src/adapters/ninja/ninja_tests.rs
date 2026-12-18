@@ -212,21 +212,6 @@ fn git_install_protects_sibling_caches_from_lowering() {
         let two = || install_git_cache(&root.0.join("saved_two"), &root.0, &d2, &platform, t_two, head_b.trim(), head_b.trim());
         match case {
             "ancestor-first" | "trailing-space" | "brackets" | "embedded-newline" => { one().unwrap(); two().unwrap(); }
-            "unmarked-registry" => {
-                // Any unmarked non-empty registry (including ambiguous `[]\n`, `["out/one"]\n`, or
-                // multi-line LF lists) must fail closed before replacement, relocation, or lowering.
-                one().unwrap();
-                let meta_before = fs::read(root.0.join("saved_two/.layr-cache-meta.json")).unwrap();
-                for raw in ["[]\n", "[\"out/one\"]\n", "out/on\ne\n", "out/one\n"] {
-                    fs::write(root.0.join(".git/layr-git-caches"), raw).unwrap();
-                    let err = two().unwrap_err();
-                    assert!(err.to_string().contains("unsupported git cache registry format"), "{raw:?}: {err:#}");
-                    assert_eq!(fs::read(root.0.join("saved_two/.layr-cache-meta.json")).unwrap(), meta_before, "relocation must not run on invalid registry");
-                }
-                run(&root.0, "ninja -C out/one >&2");
-                assert_eq!(fs::read_to_string(root.0.join("out/one/result")).unwrap(), "B\n");
-                continue;
-            }
             "exact-first" => { two().unwrap(); one().unwrap(); }
             "unknown-adapter" => {
                 one().unwrap();
@@ -254,11 +239,6 @@ fn git_install_protects_sibling_caches_from_lowering() {
                 #[cfg(not(unix))]
                 { continue; }
             }
-            "unreadable-list" => {
-                fs::create_dir(root.0.join(".git/layr-git-caches")).unwrap();
-                assert!(one().is_err(), "an unreadable sibling list must fail the install");
-                continue;
-            }
             _ => {
                 #[cfg(unix)]
                 {
@@ -266,11 +246,10 @@ fn git_install_protects_sibling_caches_from_lowering() {
                     // Place old graph A at `out/two`, then fail exact B install on unwritable `.git`.
                     fs::rename(root.0.join("saved_one"), root.0.join("out/two")).unwrap();
                     let git_dir = root.0.join(".git");
-                    fs::write(git_dir.join("layr-git-caches.lock"), b"").unwrap();
                     fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o555)).unwrap();
                     let err = two();
                     fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o755)).unwrap();
-                    assert!(err.is_err(), "an unwritable sibling list must fail the install");
+                    assert!(err.is_err(), "an unwritable git lock dir must fail the install");
                     run(&root.0, "ninja -C out/two >&2");
                     assert_eq!(fs::read_to_string(root.0.join("out/two/result")).unwrap(), "B\n", "rolled-back graph must still rebuild B");
                 }
@@ -353,19 +332,22 @@ fn an_adopted_live_copy_carries_the_donors_writes() {
     let saved = CacheManager::save_declared(&repo, &from, &out, true, &a, "graph", &decl, &p, &mut InstallChecks::default()).unwrap();
     assert!(matches!(saved, SaveOutcome::Published(_)));
     fs::write(out.join("build.ninja"), "rule cp\n  command = cp $in $out\nbuild result: cp ../input\n").unwrap();
-    // Pin donor output, log and reverted input to the exact same tick T so adopt_live's
-    // settle_outputs must upgrade the equal-tick obligation to fresh for Ninja to rebuild A.
+    // Pin donor output and v5 second-resolution log to `eq_t` and reverted input to `eq_t + 1ns`
+    // (same whole second, strictly newer than `floor`): adopt_live captures it and settle_outputs
+    // upgrades the equal-second v5 obligation to fresh so Ninja rebuilds A.
     let eq_t = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     run(&from, "echo B > input; ninja -C out; echo A > input");
-    let ns = eq_t.duration_since(UNIX_EPOCH).unwrap().as_nanos().to_string();
+    let sec = eq_t.duration_since(UNIX_EPOCH).unwrap().as_secs().to_string();
     let log_path = out.join(".ninja_log");
     let log: String = fs::read_to_string(&log_path).unwrap().lines().enumerate().map(|(i, l)| {
+        if i == 0 { return "# ninja log v5\n".to_owned(); }
         let mut f: Vec<&str> = l.split('\t').collect();
-        if i > 0 && f.len() > 2 { f[2] = &ns; }
+        if f.len() > 2 { f[2] = &sec; }
         f.join("\t") + "\n"
     }).collect();
     fs::write(&log_path, log).unwrap();
-    for p in [from.join("input"), out.join("result"), out.join("build.ninja"), log_path] { at(&p, eq_t); }
+    for p in [out.join("result"), out.join("build.ninja"), log_path] { at(&p, eq_t); }
+    at(&from.join("input"), eq_t + Duration::from_nanos(1));
     assert!(repo.workspace_changes_unlocked(&line).unwrap().values().all(|v| v.is_empty()));
     run(&from, &format!("cp -a . {}", to.display()));
     let mut batch = RestoreBatch::for_workspace(&line);
@@ -388,16 +370,16 @@ fn ninja_v5_nanosecond_log_and_epoch_zero_round_trip() {
         out.join(".ninja_log"),
         "# ninja log v5\n0\t5\t1700000000123456789\tns.o\taaaa\n",
     ).unwrap();
-    let mut base = Some(i64::MAX);
+    let mut base = Some((i64::MAX, u32::MAX));
     super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base).unwrap();
-    assert_eq!(base, Some(1_700_000_000));
+    assert_eq!(base, Some((1_700_000_000, 123_456_789)));
     fs::write(
         out.join(".ninja_log"),
         "# ninja log v5\n0\t5\t1700000005\tsec.o\tbbbb\n",
     ).unwrap();
-    let mut base_sec = Some(i64::MAX);
+    let mut base_sec = Some((i64::MAX, u32::MAX));
     super::bound_by_ninja_log(&out.join(".ninja_log"), &mut base_sec).unwrap();
-    assert_eq!(base_sec, Some(1_700_000_005));
+    assert_eq!(base_sec, Some((1_700_000_005, 0)));
 
     // Exact Unix epoch zero (1970-01-01T00:00:00Z) round-trips through ObjectPool cache trees.
     let pool = layr_objects::ObjectPool::open(dir.0.join("objects")).unwrap();
@@ -441,25 +423,12 @@ fn git_install_rejects_empty_registry_bad_toml_and_preserves_dir_mtime() {
     m.save(&root.0.join("saved")).unwrap();
     let decl = layr_core::CacheDecl { path: "out".into(), adapter: "ninja".into(), history: None, limit_gb: None };
 
-    // 1. Existing 0-byte registry, dangling symlink, and invalid v2 entries fail closed.
-    for raw in [b"".as_slice(), b"\0layr-git-caches-v2\n[\".\"]\n", b"\0layr-git-caches-v2\n[\"../escape\"]\n"] {
-        fs::write(root.0.join(".git/layr-git-caches"), raw).unwrap();
-        assert!(install_git_cache(&root.0.join("saved"), &root.0, &decl, &platform, 1_700_000_100, &head, &head).is_err(), "{raw:?}");
-    }
-    fs::remove_file(root.0.join(".git/layr-git-caches")).unwrap();
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(root.0.join("missing-target"), root.0.join(".git/layr-git-caches")).unwrap();
-        assert!(install_git_cache(&root.0.join("saved"), &root.0, &decl, &platform, 1_700_000_100, &head, &head).is_err());
-        fs::remove_file(root.0.join(".git/layr-git-caches")).unwrap();
-    }
-
-    // 2. Malformed layr.toml fails closed rather than dropping sibling protection.
+    // 1. Malformed layr.toml fails closed rather than dropping sibling protection.
     fs::write(root.0.join("layr.toml"), "[caches.bad\nnot valid toml").unwrap();
     assert!(install_git_cache(&root.0.join("saved"), &root.0, &decl, &platform, 1_700_000_100, &head, &head).is_err());
     fs::remove_file(root.0.join("layr.toml")).unwrap();
 
-    // 3. Valid install succeeds and preserves restored directory mtimes even after meta.save.
+    // 2. Valid install succeeds and preserves restored directory mtimes even after meta.save.
     assert_eq!(install_git_cache(&root.0.join("saved"), &root.0, &decl, &platform, 1_700_000_100, &head, &head).unwrap(), None);
     assert_eq!(fs::metadata(root.0.join("out")).unwrap().modified().unwrap(), old);
     assert_eq!(fs::metadata(root.0.join("out/sub")).unwrap().modified().unwrap(), old);

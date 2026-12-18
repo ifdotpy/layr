@@ -143,23 +143,20 @@ impl Repo {
             storage_keys.insert(line.storage_key().to_owned());
             storage_keys.insert(line.name);
         }
-        // Prune work-slot stores (both current and legacy) belonging to closed/deleted lines.
-        // Live lines' legacy `.work-slots` are preserved for older-client coexistence.
+        // Prune work-slot stores belonging to closed/deleted lines.
         if let Some(caches) = self.validated_project_subdir("caches") && !dry_run {
             let locks = |dir: &Path| fs::read_dir(dir).and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect::<std::io::Result<BTreeSet<_>>>())
                 .ok().map(|paths| paths.into_iter().filter(|p| p.extension().is_some_and(|x| x == "lock")).collect::<BTreeSet<_>>());
-            for dir_name in [".work-slots", crate::WORK_SLOTS_DIR] {
-                for store in fs::read_dir(caches.join(dir_name)).into_iter().flatten().flatten() {
-                    let key = store.file_name().to_string_lossy().into_owned();
-                    if storage_keys.contains(&key) || !store.file_type().is_ok_and(|ft| ft.is_dir()) { continue; }
-                    let Some(listed) = locks(&store.path()) else { continue };
-                    let held: Option<Vec<_>> = listed.iter()
-                        .map(|p| fs::OpenOptions::new().read(true).write(true).open(p).ok().filter(|f| f.try_lock().is_ok())).collect();
-                    if held.is_some() && locks(&store.path()).as_ref() == Some(&listed)
-                        && !self.list_lines()?.iter().any(|l| l.storage_key() == key || l.name == key)
-                    {
-                        let _ = fs::remove_dir_all(store.path());
-                    }
+            for store in fs::read_dir(caches.join(crate::WORK_SLOTS_DIR)).into_iter().flatten().flatten() {
+                let key = store.file_name().to_string_lossy().into_owned();
+                if storage_keys.contains(&key) || !store.file_type().is_ok_and(|ft| ft.is_dir()) { continue; }
+                let Some(listed) = locks(&store.path()) else { continue };
+                let held: Option<Vec<_>> = listed.iter()
+                    .map(|p| fs::OpenOptions::new().read(true).write(true).open(p).ok().filter(|f| f.try_lock().is_ok())).collect();
+                if held.is_some() && locks(&store.path()).as_ref() == Some(&listed)
+                    && !self.list_lines()?.iter().any(|l| l.storage_key() == key || l.name == key)
+                {
+                    let _ = fs::remove_dir_all(store.path());
                 }
             }
         }

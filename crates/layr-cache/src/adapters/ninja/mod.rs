@@ -112,7 +112,7 @@ fn verify_graph(
         let (path, kind, name) = (entry.path(), entry.file_type()?, entry.file_name().to_string_lossy().into_owned());
         // Sources go no later than every time Ninja compares: directories, followed links and log records.
         if unbumpable.is_empty() && path.exists() { report.baseline_mtime = report.baseline_mtime.min(Some(super::output_secs(&path)?)); }
-        if unbumpable.is_empty() && name == ".ninja_log" { bound_by_ninja_log(&path, &mut report.baseline_mtime)?; }
+        if unbumpable.is_empty() && name == ".ninja_log" { let mut f = report.baseline_mtime.map(|s| (s, 0)); bound_by_ninja_log(&path, &mut f)?; report.baseline_mtime = f.map(|s| s.0); }
         if kind.is_dir() { verify_graph(&path, old, ctx, report, unbumpable, scan)?; continue; }
         if name == ".siso_deps" && !dir.join(".siso_fs_state").is_file() { bail!("unsupported_format: Siso dependencies without filesystem state"); }
         if name.ends_with(".ninja") || name.ends_with(".d") || matches!(&*name, "args.gn" | ".ninja_deps" | ".siso_fs_state") {
@@ -138,7 +138,7 @@ fn verify_graph(
 
 /// The oldest `.ninja_log` restat time (start ms, end ms, time: 0 if missing, ns in v6/v7 and
 /// Ninja 1.9-1.11 v5, s in earlier v5, output, hash) bounds `baseline`. Future times are foreign.
-pub(crate) fn bound_by_ninja_log(path: &Path, baseline: &mut Option<i64>) -> Result<()> {
+pub(crate) fn bound_by_ninja_log(path: &Path, baseline: &mut Option<crate::adapters::Stamp>) -> Result<()> {
     let (text, written) = (fs::read_to_string(path)?, fs::metadata(path)?.modified()?);
     let bad = |what: &str| MtimeUnavailable(format!("{what} in {}", path.display()));
     let unit: fn(u64) -> Duration = match text.lines().next() { Some("# ninja log v5") => |v| if v >= 1_000_000_000_000 { Duration::from_nanos(v) } else { Duration::from_secs(v) }, Some("# ninja log v6" | "# ninja log v7") => Duration::from_nanos, _ => bail!(bad("unknown Ninja log format")) };
@@ -146,7 +146,7 @@ pub(crate) fn bound_by_ninja_log(path: &Path, baseline: &mut Option<i64>) -> Res
         let mut f = line.split('\t');
         let (Some(Ok(_)), Some(Ok(_)), Some(Ok(at)), Some(out), Some(hash), None) = (f.next().map(str::parse::<u64>), f.next().map(str::parse::<u64>), f.next().map(|t| t.parse().map(unit)), f.next(), f.next(), f.next()) else { bail!(bad("malformed record")) };
         if out.is_empty() || hash.is_empty() || UNIX_EPOCH.checked_add(at).is_none_or(|t| t > written) { bail!(bad("malformed record or one after the last write")); }
-        if !at.is_zero() { *baseline = (*baseline).min(Some(at.as_secs() as i64)); }
+        if !at.is_zero() { *baseline = (*baseline).min(Some((at.as_secs() as i64, at.subsec_nanos()))); }
     }
     Ok(())
 }

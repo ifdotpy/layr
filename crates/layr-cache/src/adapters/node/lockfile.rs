@@ -93,15 +93,25 @@ pub fn installed(alias: &str, root: &Path, rel: &Path, checks: &mut InstallCheck
     let (id, lock) = inputs(alias, root, Some(rel)).ok()?;
     let Some(lock) = lock else { return Some(id) };
     let path = lock.path.clone();
-    checks.0.entry(path).or_insert_with(|| lock.recorded()).then_some(id)
+    checks.0.entry(path).or_insert_with(|| lock.recorded_in(None)).then_some(id)
+}
+
+/// Verify an unpacked/staged `modules_dir` against the workspace lockfile (used when restoring a
+/// legacy 2.15.x row that lacks `ORIGIN_VERSION` evidence).
+pub(crate) fn installed_at(alias: &str, root: &Path, rel: &Path, modules_dir: &Path) -> Option<String> {
+    let (id, lock) = inputs(alias, root, Some(rel)).ok()?;
+    let Some(lock) = lock else { return Some(id) };
+    let beside = lock.path.parent().unwrap_or(Path::new("")).join("node_modules");
+    let target = (beside == root.join(rel)).then_some(modules_dir);
+    lock.recorded_in(target).then_some(id)
 }
 
 impl Lock {
-    fn recorded(&self) -> bool {
+    fn recorded_in(&self, modules_dir: Option<&Path>) -> bool {
         let Some(record) = self.record else { return true };
         let dir = self.path.parent().unwrap_or(Path::new(""));
         let read = || {
-            let p = dir.join("node_modules").join(record);
+            let p = modules_dir.map(|d| d.join(record)).unwrap_or_else(|| dir.join("node_modules").join(record));
             fs::symlink_metadata(&p).ok().filter(|m| m.is_file()).and_then(|_| fs::read(&p).ok())
         };
         match self.manager {

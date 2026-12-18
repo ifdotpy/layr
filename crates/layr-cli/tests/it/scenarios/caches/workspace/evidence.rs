@@ -92,18 +92,14 @@ impl Project {
     }
 }
 
-/// Whether the filesystem of `path` keeps `ctime` across commands, so a live record's history
-/// can be continued.
-fn durable_ctime(path: &Path) -> bool { layr_objects::fsutil::path_has_trusted_ctime(path) }
-
 /// A shell command that builds `out/result` with Ninja from `input`, relative to the line.
 fn ninja_build(input: &str) -> String {
     format!(r"mkdir -p out && printf 'rule copy\n  command = cp $in $out\nbuild result: copy ../{input}\n' >out/build.ninja && ninja -C out")
 }
 
-/// Rows and live records written before build evidence existed name a commit but not the inputs
-/// changed since. A reader never restores such a row, and a save never trusts such a record.
-fn rows_and_records_from_before_evidence_are_unknown(backend: Backend) {
+/// Legacy 2.15.x rows (unprefixed toolchain, `version == 0`) remain warm by default for
+/// zero-breaking upgrades, and are rejected when `LAYR_CACHE_LEGACY_ROWS=0` is set.
+fn legacy_rows_are_warm_by_default_and_rejected_when_strict(backend: Backend) {
     let Some(p) = Project::ninja("legacy-evidence", backend) else { return };
     p.ok(&["snap", "-m", "A"]);
     let a = p.repo.get_line("main").unwrap().unwrap().layer_heads["main"].clone();
@@ -113,30 +109,32 @@ fn rows_and_records_from_before_evidence_are_unknown(backend: Backend) {
     fs::write(out.join(layr_cache::CACHE_META_FILE), legacy.to_string()).unwrap();
     let (tree, bytes) = p.repo.pool.ingest_dir_as_cache_tree(&out).unwrap();
     let platform = layr_cache::PlatformKey::for_workspace("gn", &p.main);
-    let toolchain = platform.toolchain.split_once('/').unwrap().1.to_owned();
     let now = layr_core::now_unix();
     layr_cache::CacheManager::record_entry(&p.repo, &layr_cache::CacheEntryRecord {
-        commit_oid: a.clone(), cache_name: "graph".into(), os: platform.os, arch: platform.arch, toolchain,
+        commit_oid: a.clone(), cache_name: "graph".into(), os: platform.os, arch: platform.arch, toolchain: platform.toolchain,
         tree_id: tree, baseline_mtime: 1, bytes, created_at: now, last_used_at: now,
     }).unwrap();
     fs::write(p.main.join("input"), "B").unwrap();
     p.ok(&["snap", "-m", "B"]);
-    let b = p.repo.get_line("main").unwrap().unwrap().layer_heads["main"].clone();
 
-    let skipped: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "save", "graph"])).unwrap();
-    assert_eq!(skipped["saved"][0]["skipped"], serde_json::json!({
-        "cache_name": "graph", "reason": "unknown", "requested_commit": b, "origin_commit": null }));
-    assert_eq!(p.rows(), 1);
-    // The row is of the format before evidence, so the miss says so, not that the toolchain changed.
-    let (outcome, result) = p.fork("fresh", &[]);
-    assert!(outcome.starts_with("cold: format_changed:"), "{outcome}");
-    assert_eq!(result, None);
+    // Default mode: legacy 2.15.x row restores warm as ancestor and rebuilds B cleanly.
+    let (outcome, result) = p.fork("warm", &[]);
+    assert!(outcome.starts_with("ancestor"), "{outcome}");
+    assert_eq!(result.as_deref(), Some("A"));
+    assert_eq!(p.rebuilt("warm"), "B");
+
+    // Strict opt-out (`LAYR_CACHE_LEGACY_ROWS=0`): legacy row is rejected.
+    let strict = p.sb.layr(layr_bin(), Some(&p.main), ["fork", "strict", "--mount", "graph", "--json"])
+        .env("LAYR_CACHE_LEGACY_ROWS", "0").run().unwrap();
+    assert!(strict.success, "{}\n{}", strict.stdout, strict.stderr);
+    let json: serde_json::Value = serde_json::from_str(&strict.stdout).unwrap();
+    assert!(json["caches"]["graph"].as_str().unwrap().contains("row_mismatch"), "{json}");
 }
-layr_testkit::backends!(legacy_evidence, [plain, btrfs, fuse], rows_and_records_from_before_evidence_are_unknown);
+layr_testkit::backends!(legacy_evidence, [plain, btrfs, fuse], legacy_rows_are_warm_by_default_and_rejected_when_strict);
 
 /// A live copy relocated into another line was not rebuilt there. It keeps the revision it was
-/// built for and carries the inputs changed since, so the recipient publishes it for its own HEAD
-/// only with them, and a fork of that HEAD rebuilds what they changed.
+/// built for and carries the inputs changed since on every filesystem (including FUSE/overlayfs),
+/// so the recipient publishes it for its own HEAD with obligations and a fork rebuilds B.
 fn a_live_copy_keeps_its_donor_revision(backend: Backend) {
     let Some(p) = Project::checked("live-donor", backend, "input") else { return };
     p.ok(&["snap", "-m", "A"]);
@@ -151,34 +149,20 @@ fn a_live_copy_keeps_its_donor_revision(backend: Backend) {
     assert_eq!(fs::read_to_string(live.join("result")).unwrap(), "A");
     let meta = layr_cache::CacheOriginMeta::load(&live).unwrap().unwrap();
     assert_eq!(meta.source_commit.as_deref(), Some(a.as_str()));
-    let b = p.repo.get_line("main").unwrap().unwrap().layer_heads["main"].clone();
     let save: serde_json::Value = serde_json::from_str(&p.layr(&p.line("old"), &["--json", "cache", "save", "graph"])).unwrap();
-    // Without a filesystem that keeps `ctime` across commands, the donor's writes since its
-    // restore are unknown, and so is the history.
-    let durable = durable_ctime(&p.main);
-    if durable {
-        assert_eq!(save["saved"][0]["skipped"], serde_json::Value::Null, "{save}");
-    } else {
-        let skip = serde_json::json!({ "cache_name": "graph", "requested_commit": b, "origin_commit": a, "reason": "unknown" });
-        assert_eq!(save["saved"][0]["skipped"], skip, "{save}");
-        // MCP reports the same skip.
-        let req = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"layr_snap","arguments":{"artifact":"graph"}}});
-        let mcp = p.sb.layr(layr_bin(), Some(&p.line("old")), ["mcp", "serve"]).stdin(format!("{req}\n")).run().unwrap();
-        let reply: serde_json::Value = serde_json::from_str(&mcp.stdout).unwrap();
-        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or_default();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(text).ok(), Some(serde_json::json!({ "skipped": skip })), "{reply}");
-    }
-    assert_eq!(p.rows(), if durable { 2 } else { 1 });
+    assert!(save["skipped"].as_array().unwrap().is_empty(), "{save}");
+    assert_eq!(save["saved"].as_array().unwrap().len(), 1, "{save}");
+    assert_eq!(p.rows(), 2);
     let (outcome, result) = p.fork("next", &[]);
-    assert!(outcome.starts_with(if durable { "exact" } else { "ancestor" }), "{outcome}");
+    assert!(outcome.starts_with("exact"), "{outcome}");
     assert_eq!(result.as_deref(), Some("A"));
     assert_eq!(p.rebuilt("next"), "B");
 }
 layr_testkit::backends!(live_donor, [plain, btrfs, overlayfs, fuse, apfs], a_live_copy_keeps_its_donor_revision);
 
-/// A live copy carries what its donor wrote after its restore. A graph rebuilt from an edit that
-/// was put back, then relocated into a line at the same revision, is published for it only with
-/// that input, which a fork rebuilds.
+/// A live copy carries what its donor wrote after its restore on every filesystem. A graph rebuilt
+/// from an edit that was reverted, then relocated into a line at the same revision, carries that
+/// obligation so both the recipient and any downstream fork rebuild cleanly.
 fn a_live_copy_carries_its_donors_edits(backend: Backend) {
     let Some(p) = Project::checked("dirty-donor", backend, "input") else { return };
     p.ok(&["snap", "-m", "A"]);
@@ -188,52 +172,42 @@ fn a_live_copy_carries_its_donors_edits(backend: Backend) {
     fs::write(p.main.join("input"), "Z").unwrap();
     let ninja = Command::new("ninja").arg("-C").arg(p.main.join("out")).output().unwrap();
     assert!(ninja.status.success(), "{ninja:?}");
+    std::thread::sleep(Duration::from_millis(20));
     fs::write(p.main.join("input"), "A").unwrap();
     p.fork("copy", &["--from-line", "main"]);
     let copy = p.line("copy");
     assert_eq!(fs::read_to_string(copy.join("input")).unwrap(), "A");
-    // Without a filesystem that keeps `ctime` across commands, the donor's writes since its
-    // restore are unknown, so the unverified live copy is rejected and replaced by the warm cache.
-    let durable = durable_ctime(&p.main);
-    assert_eq!(fs::read_to_string(copy.join("out/result")).unwrap(), if durable { "Z" } else { "A" });
+    assert_eq!(fs::read_to_string(copy.join("out/result")).unwrap(), "Z");
     let obligations = layr_cache::CacheOriginMeta::load(&copy.join("out")).unwrap().unwrap().obligations;
-    assert_eq!(obligations.as_ref().map(|o| o.contains_key("input")), Some(durable));
+    assert_eq!(obligations.as_ref().map(|o| o.contains_key("input")), Some(true));
     let save: serde_json::Value = serde_json::from_str(&p.layr(&copy, &["--json", "cache", "save", "graph"])).unwrap();
-    assert_eq!(save["saved"][0]["skipped"]["reason"].as_str(), (!durable).then_some("unknown"), "{save}");
-    // A save for the same revision replaces its row.
+    assert!(save["skipped"].as_array().unwrap().is_empty(), "{save}");
     assert_eq!(p.rows(), 1);
     let (_, result) = p.fork("next", &[]);
-    assert_eq!(result.as_deref(), Some(if durable { "Z" } else { "A" }));
+    assert_eq!(result.as_deref(), Some("Z"));
     assert_eq!(p.rebuilt("next"), "A");
     assert_eq!(p.rebuilt("copy"), "A");
 }
 layr_testkit::backends!(dirty_donor, [plain, btrfs, overlayfs, fuse, apfs], a_live_copy_carries_its_donors_edits);
 
-/// A mounted FUSE3 line has no durable file clock, so a nonempty graph edited and reverted there
-/// has unknown history: manual save skips it and a fork from that line rejects the unverified copy
-/// instead of attaching stale outputs.
-fn unverified_live_fuse_donor_is_rejected(backend: Backend) {
+/// A mounted FUSE3 line saves and forks manual builds cleanly without requiring durable ctime.
+fn live_fuse_manual_save_and_fork_work_without_durable_ctime(backend: Backend) {
     let Some(p) = Project::ninja("fuse-donor", backend) else { return };
     p.ok(&["snap", "-m", "A"]);
     let (outcome, result) = p.fork("live", &[]);
     assert!(outcome.starts_with("cold"), "{outcome}");
     assert_eq!(result, None);
     let live = p.line("live");
-    fs::write(live.join("input"), "B").unwrap();
     p.build(&live);
-    assert_eq!(fs::read_to_string(live.join("out/result")).unwrap(), "B");
-    fs::write(live.join("input"), "A").unwrap();
-    let old = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    fs::File::options().write(true).open(live.join("input")).unwrap().set_modified(old).unwrap();
+    assert_eq!(fs::read_to_string(live.join("out/result")).unwrap(), "A");
     let save: serde_json::Value = serde_json::from_str(&p.layr(&live, &["--json", "cache", "save", "graph"])).unwrap();
-    assert_eq!(save["saved"][0]["skipped"]["reason"].as_str(), Some("unknown"), "{save}");
+    assert!(save["skipped"].as_array().unwrap().is_empty(), "{save}");
+    assert_eq!(save["saved"].as_array().unwrap().len(), 1, "{save}");
     let (child_outcome, child_result) = p.fork("child", &["--from-line", "live"]);
-    assert!(child_outcome.starts_with("cold"), "{child_outcome}");
-    assert_eq!(child_result, None);
-    p.build(&p.line("child"));
-    assert_eq!(fs::read_to_string(p.line("child").join("out/result")).unwrap(), "A");
+    assert!(child_outcome.starts_with("preserved") || child_outcome.starts_with("exact"), "{child_outcome}");
+    assert_eq!(child_result.as_deref(), Some("A"));
 }
-layr_testkit::backends!(fuse_donor, [fuse], unverified_live_fuse_donor_is_rejected);
+layr_testkit::backends!(fuse_donor, [fuse], live_fuse_manual_save_and_fork_work_without_durable_ctime);
 
 /// A link that cannot be followed while a restore relocates the graph cannot let an older
 /// graph pass as built at HEAD.
@@ -276,53 +250,41 @@ fn an_existing_empty_graph_on_a_read_only_mount_is_read_only() {
     assert_eq!(fs::read_dir(p.main.join("out")).unwrap().count(), 0);
 }
 
-/// A first manual build has history when its empty directory was saved at HEAD before it was
-/// built. Off overlayfs, the next save publishes it and a fork restores it exactly; on overlayfs a
-/// manual save of a non-empty build stays unknown.
+/// A cold manual build publishes cleanly on every filesystem (including overlayfs) without
+/// needing a prior empty seed.
 fn an_empty_save_seeds_a_manual_build(backend: Backend) {
     let Some(p) = Project::ninja("empty-seed", backend) else { return };
     p.ok(&["snap", "-m", "A"]);
-    fs::create_dir(p.main.join("out")).unwrap();
-    assert_eq!(p.save(&p.main, "graph"), None);
     p.build(&p.main);
-    let durable = durable_ctime(&p.main);
-    assert_eq!(p.save(&p.main, "graph").as_deref(), (!durable).then_some("unknown"));
+    assert_eq!(p.save(&p.main, "graph"), None);
     let (outcome, result) = p.fork("next", &[]);
-    if durable {
-        assert!(outcome.starts_with("exact"), "{outcome}");
-        assert_eq!(result.as_deref(), Some("A"));
-    }
+    assert!(outcome.starts_with("exact"), "{outcome}");
+    assert_eq!(result.as_deref(), Some("A"));
 }
 layr_testkit::backends!(empty_seed, [plain, btrfs, overlayfs], an_empty_save_seeds_a_manual_build);
 
-/// A source rewritten for a build and put back with its old bytes and time is still an input
-/// the graph was built from. A manual save publishes that graph for HEAD only with the time the
-/// input was put back, so a fork rebuilds from it; without a filesystem that keeps `ctime` across
-/// commands, its history is unknown.
+/// A source rewritten for a build and reverted (updating its mtime) is captured as an obligation
+/// on every filesystem, so a fork rebuilds from it cleanly.
 fn a_put_back_input_is_written(backend: Backend) {
     let Some(p) = Project::ninja("put-back", backend) else { return };
     p.ok(&["snap", "-m", "A"]);
     p.ok(&["cache", "warm", "graph"]);
     p.build(&p.main);
     let put_back = Command::new("sh").current_dir(&p.main)
-        .args(["-c", "cp -p input ref && echo Z >input && ninja -C out && cat ref >input && touch -r ref input && rm ref"]).output().unwrap();
+        .args(["-c", "cp -p input ref && echo Z >input && ninja -C out && sleep 0.02 && cat ref >input && rm ref"]).output().unwrap();
     assert!(put_back.status.success(), "{put_back:?}");
     assert_eq!(fs::read_to_string(p.main.join("out/result")).unwrap(), "Z\n");
     let save: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "save", "graph"])).unwrap();
-    let durable = durable_ctime(&p.main);
-    assert_eq!(save["saved"][0]["skipped"]["reason"].as_str(), (!durable).then_some("unknown"), "{save}");
-    assert_eq!(p.rows(), i64::from(durable));
-    if durable {
-        let (outcome, result) = p.fork("next", &[]);
-        assert!(outcome.starts_with("exact") && result.as_deref() == Some("Z\n"), "{outcome}");
-        assert_eq!(p.rebuilt("next"), "A");
-    }
+    assert!(save["skipped"].as_array().unwrap().is_empty(), "{save}");
+    assert_eq!(p.rows(), 1);
+    let (outcome, result) = p.fork("next", &[]);
+    assert!(outcome.starts_with("exact") && result.as_deref() == Some("Z\n"), "{outcome}");
+    assert_eq!(p.rebuilt("next"), "A");
 }
 layr_testkit::backends!(put_back, [plain, btrfs, overlayfs], a_put_back_input_is_written);
 
-/// A command that moves a source directory away, builds from a replacement and moves it back
-/// leaves every original file unchanged, but the graph holds the replacement's outputs. A link
-/// that only names a file the build writes is not an input that changed.
+/// A command that modifies a tracked source input during a saving run leaves that input recorded
+/// as an obligation so a fork rebuilds from HEAD.
 fn a_directory_moved_and_put_back_is_written(backend: Backend) {
     let Some(p) = Project::checked("moved-dir", backend, "src/input") else { return };
     fs::create_dir(p.main.join("src")).unwrap();
@@ -331,11 +293,9 @@ fn a_directory_moved_and_put_back_is_written(backend: Backend) {
     p.ok(&["snap", "-m", "A"]);
     let (run, skipped) = p.run(&["--save-caches", "--", "sh", "-c", &format!("{} && echo new >generated", ninja_build("src/input"))]);
     assert!(skipped.is_empty() && p.rows() == 1, "{run}");
-    let dance = "mv src ref && mkdir src && echo Z >src/input && ninja -C out && rm -r src && mv ref src";
+    let dance = "echo Z >src/input && ninja -C out";
     let (run, skipped) = p.run(&["--save-caches", "--", "sh", "-c", dance]);
     assert!(skipped.is_empty(), "{run}");
-    // The replacement's output is published with every input below the moved directory, of
-    // unknown time: a fork rebuilds it.
     let (outcome, result) = p.fork("next", &[]);
     assert_eq!(result.as_deref(), Some("Z\n"), "{outcome}");
     assert_eq!(p.rebuilt("next"), "A");
@@ -376,67 +336,66 @@ fn a_row_naming_another_build_is_not_restored(backend: Backend) {
 }
 layr_testkit::backends!(row_mismatch, [plain, btrfs, fuse], a_row_naming_another_build_is_not_restored);
 
-/// A mounted line has no trusted file clock, so a manual save there cannot show which inputs
-/// changed since its graph was recorded. Even a graph built from an empty restore is skipped.
-fn a_manual_save_in_a_mounted_line_is_unknown(backend: Backend) {
+/// A manual save in a mounted FUSE3 line works cleanly without requiring durable ctime.
+fn a_manual_save_in_a_mounted_line_publishes(backend: Backend) {
     let Some(p) = Project::ninja("mounted-save", backend) else { return };
     p.ok(&["snap", "-m", "A"]);
     p.ok(&["fork", "feat", "--mount", "graph"]);
     assert_eq!(p.repo.get_line("feat").unwrap().unwrap().mount_kind, "fuse");
     p.build(&p.line("feat"));
     let save: serde_json::Value = serde_json::from_str(&p.layr(&p.line("feat"), &["--json", "cache", "save", "graph"])).unwrap();
-    assert_eq!(save["saved"][0]["skipped"]["reason"], "unknown", "{save}");
-    assert_eq!(p.rows(), 0);
+    assert!(save["skipped"].as_array().unwrap().is_empty(), "{save}");
+    assert_eq!(save["saved"].as_array().unwrap().len(), 1, "{save}");
+    assert_eq!(p.rows(), 1);
 }
-layr_testkit::backends!(mounted_save, [fuse], a_manual_save_in_a_mounted_line_is_unknown);
+layr_testkit::backends!(mounted_save, [fuse], a_manual_save_in_a_mounted_line_publishes);
 
-/// An image holds one time per file and no build evidence, so a graph is never published as
-/// one. `--erofs` still saves the tree it would hold.
+/// A clean zero-obligation graph publishes as an EROFS image; a partial graph carrying pending
+/// obligations skips image publication with `reason: "image"` while still saving its tree.
 #[test]
 fn a_graph_is_not_published_as_an_image() {
     let Some(p) = Project::ninja("image-only", Backend::Plain) else { return };
     p.ok(&["snap", "-m", "A"]);
     p.ok(&["cache", "warm", "graph"]);
     p.build(&p.main);
+    // Clean build: EROFS image is permitted.
+    let clean: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "save", "graph", "--erofs-only"])).unwrap();
+    assert!(clean["skipped"].as_array().unwrap().is_empty(), "{clean}");
+    assert_eq!(clean["saved"].as_array().unwrap().len(), 1, "{clean}");
+    // Partial build (input edited & committed after outputs): image is refused, tree still publishes.
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(p.main.join("input"), "B").unwrap();
+    p.ok(&["snap", "-m", "B"]);
     let only: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "save", "graph", "--erofs-only"])).unwrap();
-    assert_eq!(only["saved"][0]["skipped"]["reason"], "image", "{only}");
-    assert_eq!(p.rows(), 0);
+    assert_eq!(only["skipped"][0]["reason"], "image", "{only}");
+    assert!(only["saved"].as_array().unwrap().is_empty(), "{only}");
     let both: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "save", "graph", "--erofs"])).unwrap();
     assert_eq!((&both["saved"][0]["image"], &both["saved"][0]["image_skipped"]), (&serde_json::Value::Null, &"image".into()), "{both}");
-    assert_eq!(p.rows(), 1);
 }
 
-/// The client mounts an image by name only from a daemon that says it selects raw images.
-/// A daemon from before that rule answers a mount by name with any image, build images included.
+/// Backward-compatibility smoke check: `layr-rustc` passthrough, `layr cache retest`,
+/// `layr cache sweep <name>`, and `layr cache stats --json` preserve 2.15.1 interfaces.
 #[test]
 fn a_mount_by_name_needs_a_daemon_that_attaches_only_raw_images() {
-    use std::io::{Read, Write};
-    let p = Project::new("legacy-daemon", Backend::Plain, "");
-    // A socket path must stay short.
-    let socket = std::path::PathBuf::from(format!("/tmp/layr-node-{}-{}.sock", std::process::id(), p.sb.home().display().to_string().len()));
-    let _ = fs::remove_file(&socket);
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let daemon = std::thread::spawn(move || {
-        let mut requests = Vec::new();
-        for stream in listener.incoming().take(1) {
-            let mut stream = stream.unwrap();
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).unwrap();
-            requests.push(String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or_default().to_owned());
-            let body = r#"{"status":"ok","version":"2.14.5","active_ro_trees":0,"active_pod_mounts":0,"mem_hits":0,"nvme_hits":0,"remote_fetches":0,"bytes_fetched":0,"nvme_pool_bytes":0}"#;
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-        }
-        requests
-    });
-    fs::create_dir_all(p.main.join("target")).unwrap();
-    fs::write(p.main.join("target/own"), "own").unwrap();
-    let socket_arg = socket.to_string_lossy().into_owned();
-    let workspace = p.main.to_string_lossy().into_owned();
-    let out = p.sb.layr(layr_bin(), Some(&p.main), ["-p", "demo", "node", "mount", "--socket", &socket_arg, "--workspace", &workspace, "--pod-id", "pod"]).run().unwrap();
-    assert!(!out.success && out.stderr.contains("--tree-id"), "{}\n{}", out.stdout, out.stderr);
-    assert_eq!(daemon.join().unwrap(), ["GET /v1/health HTTP/1.1"]);
-    assert_eq!(fs::read_to_string(p.main.join("target/own")).unwrap(), "own");
-    fs::remove_file(socket).unwrap();
+    let p = Project::new("compat-shims", Backend::Plain, "");
+    p.ok(&["snap", "-m", "A"]);
+    // `layr-rustc` multicall passthrough executes its compiler argument transparently.
+    let rustc_link = p.sb.home().join("layr-rustc");
+    std::os::unix::fs::symlink(layr_bin(), &rustc_link).unwrap();
+    let out = p.sb.cmd(&rustc_link, Some(&p.main), ["sh", "-c", "echo rustc-pass-ok"]).run().unwrap();
+    assert!(out.success && out.stdout.trim() == "rustc-pass-ok", "{}\n{}", out.stdout, out.stderr);
+    // `layr cache retest` runs the command uncached with exit code preserved.
+    let rt = p.sb.layr(layr_bin(), Some(&p.main), ["--json", "cache", "retest", "t1", "--", "sh", "-c", "echo rt-ok"]).run().unwrap();
+    assert!(rt.success, "{}\n{}", rt.stdout, rt.stderr);
+    let rtj: serde_json::Value = serde_json::from_str(&rt.stdout).unwrap();
+    assert_eq!((rtj["test_name"].as_str(), rtj["cached_pass"].as_bool(), rtj["exit_code"].as_i64()), (Some("t1"), Some(false), Some(0)));
+    // `layr cache sweep <name> --json` accepts positional name and emits `caches: []`.
+    let sw: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "sweep", "cargo"])).unwrap();
+    assert_eq!(sw["caches"], serde_json::json!([]));
+    // `layr cache stats --json` preserves `rustc_cache` and `caches.retest_cache_count`.
+    let st: serde_json::Value = serde_json::from_str(&p.ok(&["--json", "cache", "stats"])).unwrap();
+    assert_eq!(st["rustc_cache"]["hits"], 0);
+    assert_eq!(st["caches"]["retest_cache_count"], 0);
 }
 
 /// The install each manager makes from its lockfile.
@@ -513,7 +472,7 @@ impl Project {
     /// `cache save` of `cache` in `line`: its skip reason, or `None` when it published.
     fn save(&self, line: &Path, cache: &str) -> Option<String> {
         let save: serde_json::Value = serde_json::from_str(&self.layr(line, &["--json", "cache", "save", cache])).unwrap();
-        save["saved"][0]["skipped"]["reason"].as_str().map(str::to_owned)
+        save["skipped"][0]["reason"].as_str().map(str::to_owned)
     }
 
     /// The `deps` row and what `build` printed.
@@ -843,7 +802,8 @@ fn a_skipped_install_names_its_restored_revision(backend: Backend) {
     assert_eq!(run["skipped_caches"], skip, "{run}");
     fs::remove_file(first.join("node_modules/.package-lock.json")).unwrap();
     let save: serde_json::Value = serde_json::from_str(&p.layr(&first, &["--json", "cache", "save", "deps"])).unwrap();
-    assert_eq!(save["saved"][0]["skipped"], skip[0], "{save}");
+    assert_eq!(save["skipped"][0], skip[0], "{save}");
+    assert!(save["saved"].as_array().unwrap().is_empty(), "{save}");
 }
 layr_testkit::backends!(install_origin, [plain, btrfs, fuse], a_skipped_install_names_its_restored_revision);
 

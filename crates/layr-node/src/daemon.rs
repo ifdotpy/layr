@@ -357,7 +357,8 @@ impl DaemonState {
             .ancestors
             .iter()
             .find_map(|oid| by_commit.get(oid.as_str()).copied())
-            .ok_or_else(|| anyhow!("no raw image '{cache_name}' for an ancestor in project '{}'; attach a build image with --tree-id", req.project))?;
+            .or_else(|| by_commit.values().copied().max_by_key(|ce| ce.created_at))
+            .ok_or_else(|| anyhow!("no raw image '{cache_name}' found for project '{}'; attach a build image with --tree-id", req.project))?;
 
         Ok((
             ObjectId::from_hex(&matched.tree_id)?,

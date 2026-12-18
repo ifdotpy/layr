@@ -1,44 +1,29 @@
-# Removed cache features
+# Deprecated cache features
 
-This release removes three v2 features that had little use and duplicated other paths.
+This release deprecates three v2 features that had little use and duplicated other paths. All CLI commands, JSON fields, and GitHub Action inputs remain backward compatible via thin shims.
 
 ## `layr-rustc`
 
-The Rust compiler wrapper is gone; `layr-cc` for C/C++ is unchanged. Remove `enable-rustc` from
-workflows that use the Layr GitHub Action and unset `RUSTC_WRAPPER` wherever it names
-`layr-rustc` (shell profile, job `env`, `build.rustc-wrapper` in `.cargo/config.toml`), or pin the
-binary to a 2.15.x release until you have migrated. An Action pinned to an older tag downloads the
-latest binary by default, so pinning the Action alone does not help. Cargo otherwise fails before
-it compiles anything. Layr does not delete a `layr-rustc` or `layr2-rustc` link that you created; remove it yourself.
+`layr-rustc` / `layr2-rustc` now runs as a transparent passthrough to `rustc` (no compiler caching); `layr-cc` for C/C++ is unchanged. Workflows using `enable-rustc: "true"` in the Layr GitHub Action continue to work with a deprecation warning. Prefer build-cache sharing via `layr cache` and `layr run`.
 
 ## `layr cache retest`
 
-The hidden test-result cache is gone. Use `layr run --memo <name> -- <command>`.
+The hidden `layr cache retest` subcommand is deprecated and runs the command uncached with a warning pointing to `layr run --memo <name> -- <command>`.
 
 ## Cargo sweep
 
 Layr no longer prunes Cargo `target` folders before a save.
 
-- `layr cache save --sweep` and `layr snap --artifact … --sweep` still parse, print a deprecation
-  warning on stderr (not under `--json`) and save as usual. The Action's `sweep` input is ignored.
-- `layr cache sweep` and `layr sys sweep` take no cache name any more. They remove state left by
-  finished runs, for the whole project.
+- `layr cache save --sweep`, `layr snap --artifact … --sweep`, and the Action's `sweep` input remain accepted as deprecated no-ops (printing a warning on stderr when not under `--json`).
+- `layr cache sweep [name]` and `layr sys sweep [name]` accept the optional `[name]` argument as a deprecated no-op and sweep orphan run state project-wide.
 
 ## EROFS build images and by-name mounts
 
-- Evidence-based build caches (Cargo, Ninja/GN/Siso, Node/npm/pnpm/yarn/bun) now save and restore as
-  content-addressed trees (`--format tree` / `layr cache save`) rather than EROFS images, because
-  images hold no build evidence. `layr snap --artifact … --format erofs` skips those adapters with
-  `reason: "image"`.
-- By-name `layr node mount` / `layr fork --pod-id` mounts apply only to raw non-evidence images;
-  the newest-entry fallback is removed.
+- `layr snap --artifact … --format erofs` / `layr cache save --erofs` builds EROFS images for clean, zero-obligation builds and skips only partial builds carrying pending obligations (`reason: "image"`).
+- By-name `layr node mount` / `layr fork --pod-id` mounts attach raw non-evidence images (including newest-entry fallback for raw images); build images attach by `--tree-id`.
 
 ## JSON output
 
-- `layr cache stats --json`, `layr sys stats --json` and the MCP tool `layr_sys_stats` no longer
-  have `rustc_cache` or `caches.retest_cache_count`.
-- `layr cache sweep --json` no longer has `caches`; `run_state` is unchanged.
-- `layr cache save --json` entries in `saved[]` may now be `{cache, skipped}` when a cache lacks
-  evidence; published entries have nullable `bytes`/`tree` plus `image` and `image_skipped` fields.
-
-Old `layr-rustc` rows in the action cache age out through the normal eviction.
+- `layr cache stats --json`, `layr sys stats --json`, and MCP `layr_sys_stats` preserve `rustc_cache` (zeroed counters) and `caches.retest_cache_count: 0`.
+- `layr cache sweep --json` preserves `caches: []` alongside `run_state`.
+- `layr cache save --json` keeps `saved[]` restricted to published entries (non-null `bytes`/`tree`) and reports skipped caches in an additive top-level `skipped[]` array.

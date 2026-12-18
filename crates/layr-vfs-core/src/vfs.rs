@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 const LIFECYCLE_OPEN: u8 = 0;
@@ -99,9 +99,6 @@ pub struct LineVfs {
     journal_torn: AtomicBool,
     dirty_paths: RwLock<HashSet<String>>,
     managed_links: RwLock<BTreeMap<String, String>>,
-    /// Persistent per-link identity (`path -> link_id`) preserved across legacy journal `Rename` records.
-    managed_link_ids: RwLock<BTreeMap<String, u64>>,
-    next_link_id: AtomicU64,
     overlap_registry: RwLock<Option<Arc<OverlapRegistry>>>,
     fsmonitor: FsMonitorLog,
     has_write_policy: AtomicBool,
@@ -136,7 +133,6 @@ impl LineVfs {
             fd_cache: FdCache::new(fd_cap), readdir_cache: ReaddirCache::new(readdir_cap),
             journal: Mutex::new(journal), journal_torn: AtomicBool::new(false),
             dirty_paths: RwLock::new(HashSet::new()), managed_links: RwLock::new(BTreeMap::new()),
-            managed_link_ids: RwLock::new(BTreeMap::new()), next_link_id: AtomicU64::new(1),
             overlap_registry: RwLock::new(overlap_registry),
             fsmonitor: FsMonitorLog::new(), has_write_policy: AtomicBool::new(has_write_policy),
             write_policy: RwLock::new(write_policy), lifecycle: AtomicU8::new(LIFECYCLE_OPEN),
@@ -768,11 +764,7 @@ impl LineVfs {
 
         let src_shadows_lower = self.has_lower_entry(&old_pnode, old_name)?;
         let dst_had_lower = self.has_lower_entry(&new_pnode, new_name)?;
-        if src.state.lock().unwrap().is_managed_link
-            || (src.kind == FileType::Directory && old_path.as_deref().is_some_and(|p| self.has_managed_link_under(p)))
-        {
-            return Err(VfsError::Busy);
-        }
+        let src_is_managed = src.state.lock().unwrap().is_managed_link;
         let dst_is_managed = dst_opt.as_ref().is_some_and(|d| d.state.lock().unwrap().is_managed_link);
         let promoted_link = if src.kind == FileType::Symlink && !src.in_upper.load(Ordering::Acquire) {
             Some(self.readlink_node(&src)?)
@@ -837,7 +829,7 @@ impl LineVfs {
         }
 
         if let (Some(from), Some(to)) = (old_path, new_path) {
-            if dst_is_managed { self.forget_managed_link(&to); }
+            self.move_managed_links(&from, &to, src.kind == FileType::Directory, src_is_managed, dst_is_managed);
             self.mark_dirty_path(&from);
             self.mark_dirty_path(&to);
         }
@@ -962,8 +954,6 @@ impl LineVfs {
             mtime_ns: time_ns(changed),
         })?;
         self.managed_links.write().unwrap().insert(rel_path.clone(), target.to_string());
-        let lid = self.next_link_id.fetch_add(1, Ordering::Relaxed);
-        self.managed_link_ids.write().unwrap().insert(rel_path.clone(), lid);
         let attr = self.materialize_managed_link(&rel_path, target, Some(changed))?;
         self.fsmonitor.bump_clock();
         Ok(attr)
@@ -973,7 +963,6 @@ impl LineVfs {
     /// A name that now holds anything else keeps it; only the registry forgets the link.
     fn forget_managed_link(&self, rel_path: &str) {
         self.managed_links.write().unwrap().remove(rel_path);
-        self.managed_link_ids.write().unwrap().remove(rel_path);
     }
 
     pub fn remove_managed_link(&self, rel_path: &str) -> VfsResult<()> {
@@ -1157,7 +1146,6 @@ impl LineVfs {
             None, self.has_write_policy.load(Ordering::Acquire), self.write_policy.read().unwrap().clone(),
         );
 
-        forked.next_link_id.store(self.next_link_id.load(Ordering::Acquire), Ordering::Release);
         forked.restore_overlay_snapshot(&snap, false)?;
         // Managed targets belong to the parent. Durably clear inherited keys in the
         // copied journal without reinstalling them over the restored snapshot.
@@ -2116,7 +2104,6 @@ impl LineVfs {
             entries,
             dirty_paths: self.dirty_paths.read().unwrap().clone(),
             managed_links: self.managed_links.read().unwrap().clone(),
-            managed_link_ids: self.managed_link_ids.read().unwrap().iter().map(|(p, &id)| (id, p.clone())).collect(),
         }
     }
 
@@ -2803,8 +2790,6 @@ impl LineVfs {
                 JournalOp::ManagedLink { path, target, mtime_ns } => {
                     let norm = normalize_rel_path(path)?;
                     self.managed_links.write().unwrap().insert(norm.clone(), target.clone());
-                    let lid = self.next_link_id.fetch_add(1, Ordering::Relaxed);
-                    self.managed_link_ids.write().unwrap().insert(norm.clone(), lid);
                     self.materialize_managed_link(&norm, target, Some(ns_time(*mtime_ns)).filter(|t| *t != (0, 0)))?;
                 }
                 JournalOp::RemoveManagedLink { path, mtime_ns, whiteout } => {
@@ -2866,7 +2851,7 @@ impl LineVfs {
                             (Ok((op, on)), Ok((np, nn))) => {
                                 match self.replay_rename_inner(op, &on, np, &nn) {
                                     Ok((src_is_dir, src_is_managed, dst_is_managed)) => {
-                                        self.replay_update_managed_links(&from_n, &to_n, src_is_dir, src_is_managed, dst_is_managed);
+                                        self.move_managed_links(&from_n, &to_n, src_is_dir, src_is_managed, dst_is_managed);
                                     }
                                     Err(VfsError::NotFound) => {}
                                     Err(e) => return Err(e),
@@ -2996,12 +2981,6 @@ impl LineVfs {
         src.parent_ino.store(new_parent, Ordering::Release);
     }
 
-    fn has_managed_link_under(&self, dir_path: &str) -> bool {
-        let prefix = format!("{dir_path}/");
-        self.managed_links.read().unwrap().range(prefix.clone()..)
-            .next().is_some_and(|(k, _)| k.starts_with(&prefix))
-    }
-
     fn can_place_managed_link(&self, rel_path: &str, allow_existing_leaf: bool) -> bool {
         let mut cur = ROOT_INO;
         let parts: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
@@ -3020,64 +2999,62 @@ impl LineVfs {
         true
     }
 
+    /// Reconcile managed links on rollback: links unchanged at their snapshot path stay in place;
+    /// links moved after the snapshot relocate back to their snapshot path unless that path is
+    /// occupied by a staying link; newer links and aliases are preserved when their path is free.
     fn reconcile_managed_links_for_snapshot(&self, snap: &OverlaySnapshot) -> VfsResult<()> {
         let cur = self.managed_links.read().unwrap().clone();
         if cur.is_empty() { return Ok(()); }
-        let ids = self.managed_link_ids.read().unwrap().clone();
-        // Links that do not relocate reserve their current paths so a relocated legacy link never
-        // overwrites a reused path, while genuine swaps (where both endpoints relocate) still succeed.
+        let mut snap_used: HashSet<&str> = HashSet::new();
         let mut staying: HashSet<&str> = HashSet::new();
-        let mut plan: Vec<(&str, &str, u64, Option<&str>)> = Vec::with_capacity(cur.len());
+        let mut plan: Vec<(&str, &str, Option<&str>)> = Vec::with_capacity(cur.len());
         for (p, t) in &cur {
-            let id = ids.get(p).copied().unwrap_or_else(|| self.next_link_id.fetch_add(1, Ordering::Relaxed));
-            let reloc = snap.managed_link_ids.get(&id).map(String::as_str)
-                .filter(|&orig| orig != p.as_str() && snap.managed_links.get(orig).is_some_and(|st| st == t));
-            if reloc.is_none() { staying.insert(p.as_str()); }
-            plan.push((p.as_str(), t.as_str(), id, reloc));
+            if snap.managed_links.get(p).is_some_and(|st| st == t) {
+                snap_used.insert(p.as_str());
+                staying.insert(p.as_str());
+                plan.push((p.as_str(), t.as_str(), None));
+            }
+        }
+        for (p, t) in &cur {
+            if staying.contains(p.as_str()) { continue; }
+            let orig = snap.managed_links.iter()
+                .find(|(sp, st)| *st == t && !snap_used.contains(sp.as_str()) && cur.get(*sp).is_none_or(|ct| ct != t))
+                .map(|(sp, _)| sp.as_str());
+            if let Some(o) = orig { snap_used.insert(o); } else { staying.insert(p.as_str()); }
+            plan.push((p.as_str(), t.as_str(), orig));
         }
         loop {
             let mut changed = false;
-            for (p, _, _, reloc) in &mut plan {
-                if reloc.is_some_and(|orig| staying.contains(orig)) {
+            for (p, _, reloc) in &mut plan {
+                if reloc.is_some_and(|o| staying.contains(o)) {
                     *reloc = None;
                     changed |= staying.insert(*p);
                 }
             }
             if !changed { break; }
         }
-        let mut ordered: Vec<(String, String, u64, bool)> = plan.into_iter().map(|(p, t, id, reloc)| {
-            if let Some(orig) = reloc {
-                (orig.to_string(), t.to_string(), id, true)
-            } else {
-                (p.to_string(), t.to_string(), id, snap.managed_links.contains_key(p))
-            }
+        let mut ordered: Vec<(String, String, bool)> = plan.into_iter().map(|(p, t, reloc)| {
+            if let Some(o) = reloc { (o.to_string(), t.to_string(), true) }
+            else { (p.to_string(), t.to_string(), snap.managed_links.contains_key(p)) }
         }).collect();
-        ordered.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+        ordered.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         let mut next = BTreeMap::new();
-        let mut next_ids = BTreeMap::new();
-        for (path, target, id, allow_leaf) in ordered {
+        for (path, target, allow_leaf) in ordered {
             if !next.contains_key(&path) && self.can_place_managed_link(&path, allow_leaf) {
                 self.materialize_managed_link(&path, &target, None)?;
-                next.insert(path.clone(), target);
-                next_ids.insert(path, id);
+                next.insert(path, target);
             }
         }
         *self.managed_links.write().unwrap() = next;
-        *self.managed_link_ids.write().unwrap() = next_ids;
         Ok(())
     }
 
-    fn replay_update_managed_links(&self, from: &str, to: &str, src_is_dir: bool, src_is_managed: bool, dst_is_managed: bool) {
+    fn move_managed_links(&self, from: &str, to: &str, src_is_dir: bool, src_is_managed: bool, dst_is_managed: bool) {
         let mut ml = self.managed_links.write().unwrap();
-        let mut ids = self.managed_link_ids.write().unwrap();
         if !src_is_dir {
             if !src_is_managed && !dst_is_managed { return; }
             ml.remove(to);
-            ids.remove(to);
-            if let Some(v) = ml.remove(from) {
-                ml.insert(to.to_string(), v);
-                if let Some(id) = ids.remove(from) { ids.insert(to.to_string(), id); }
-            }
+            if let Some(v) = ml.remove(from) { ml.insert(to.to_string(), v); }
             return;
         }
         let prefix = format!("{from}/");
@@ -3087,12 +3064,7 @@ impl LineVfs {
             .collect();
         for (k, v) in entries {
             ml.remove(&k);
-            let id = ids.remove(&k);
-            if let Some(rest) = k.strip_prefix(&prefix) {
-                let dst = format!("{to}/{rest}");
-                ml.insert(dst.clone(), v);
-                if let Some(id) = id { ids.insert(dst, id); }
-            }
+            if let Some(rest) = k.strip_prefix(&prefix) { ml.insert(format!("{to}/{rest}"), v); }
         }
     }
 

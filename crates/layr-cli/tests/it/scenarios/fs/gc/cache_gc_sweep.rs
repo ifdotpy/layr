@@ -40,7 +40,7 @@ fn sys_gc_and_sweep_preserve_live_lines_and_their_caches() -> Result<()> {
     layr_testkit::fixtures::write_tool_shim(&shim_old, "cargo", "cargo 1.99.9 (test)")?;
     let path_old = format!("{}:{base_path}", shim_old.display());
     let swept: serde_json::Value = fx.layr(&live, ["sys", "sweep", "--json"]).env("PATH", &path_old).json()?;
-    assert!(swept["run_state"].is_object() && swept.get("caches").is_none(), "{swept}");
+    assert!(swept["run_state"].is_object() && swept["caches"] == serde_json::json!([]), "{swept}");
     assert!(live.join("target/debug/.fingerprint").is_dir(), "sweep must keep the mounted cache");
     Ok(())
 }

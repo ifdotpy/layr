@@ -245,7 +245,7 @@ impl VfsHostState {
         let hub = Arc::new(FuseHub::new(Arc::new(TreeCache::new()), Arc::new(OverlapRegistry::new())));
         let sync = Arc::new(crate::sync_loop::SyncCoordinator::new(home.clone()));
         sync.attach_overlap_registry(hub.overlap_registry());
-        let vfs_backend = if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() && layr_vfs_fuse::fuse_direct_io_mmap_available() {
+        let vfs_backend = if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() {
             if fuse_uring_available() { "linux-fuse3-uring" } else { "linux-fuse3-devfuse" }
         } else if cfg!(target_os = "macos") { "macos-fskit" } else { "materialized" }.to_string();
         Self { home, hub, vfs_backend, sync, trash_reaper: Arc::new(TrashReaperSignal::new()) }
@@ -462,6 +462,23 @@ async fn handle_control_req(
                 Ok(_) => ok_json(),
                 Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
             }
+        }
+        (Method::GET, "/_host/overlaps") => {
+            let params = parse_query(&query);
+            let (project, line) = (params.get("project").cloned().unwrap_or_default(), params.get("line").cloned().unwrap_or_default());
+            let key = hub_key(&project, &line);
+            let prefix = format!("{project}/");
+            let mut overlaps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            if let Some(cur) = state.hub.get_line(&key) {
+                for p in cur.dirty_paths() {
+                    let sibs: Vec<String> = state.hub.list_mounted().into_iter()
+                        .filter_map(|k| (k != key).then(|| k.strip_prefix(&prefix).map(ToOwned::to_owned)).flatten()
+                            .filter(|_| state.hub.get_line(&k).is_some_and(|v| v.who_else_snapshot(&p).is_some_and(|(_, d)| d))))
+                        .collect();
+                    if !sibs.is_empty() { overlaps.insert(p, sibs); }
+                }
+            }
+            json_resp(StatusCode::OK, &serde_json::json!({ "overlaps": overlaps }))
         }
         (Method::GET, "/_host/who-else") => {
             let params = parse_query(&query);

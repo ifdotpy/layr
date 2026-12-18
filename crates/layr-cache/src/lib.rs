@@ -713,7 +713,8 @@ cat "$src" >> "$out"
         for version in ["v22", "v24"] {
             fs::write(&node, format!("#!/bin/sh\necho {version}\n"))?;
             fs::set_permissions(&node, fs::Permissions::from_mode(0o755))?;
-            assert_eq!(PlatformKey::for_adapter("node").toolchain, format!("v{}/{version}", adapters::ORIGIN_VERSION));
+            assert_eq!(PlatformKey::for_adapter("node").toolchain, version);
+            assert_eq!(PlatformKey::for_adapter("node").versioned_toolchain(), format!("v{}/{version}", adapters::ORIGIN_VERSION));
         }
         fs::remove_file(node)?;
         assert!(!PlatformKey::for_adapter("node").known());
@@ -2233,20 +2234,18 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             Some((&unmarked_child.join("out"), &parent)), &unmarked_child, &mut store::RestoreBatch::default(), none).unwrap().unwrap();
         assert!(!unmarked_rep.preserved, "{unmarked_rep:?}");
         assert!(unmarked_rep.diagnostic.as_deref().is_some_and(|d| d.contains("unverified")), "{unmarked_rep:?}");
-        let mut donor_meta = CacheOriginMeta {
+        let donor_meta = CacheOriginMeta {
             version: adapters::ORIGIN_VERSION,
             adapter: "ninja".into(),
             source_commit: Some(c1.clone()),
             obligations: Some(std::collections::BTreeMap::new()),
             graph_path: Some("out".into()),
-            recorded_at: inputs::file_clock(&parent, layr_objects::fsutil::CtimeScope::Durable),
             ..Default::default()
         };
         donor_meta.save(&native).unwrap();
         for (i, target) in [format!("{}/out/stamp", parent.display()), "stamp".to_string()].iter().enumerate() {
             let graph = format!("rule w\n  command = echo CHILD > $out\nbuild {target}: w\n");
             write_file_all(&native.join("build.ninja"), graph.as_bytes());
-            donor_meta.recorded_at = inputs::file_clock(&parent, layr_objects::fsutil::CtimeScope::Durable);
             donor_meta.save(&native).unwrap();
             let child = PathBuf::from(repo.line_fork("parent", &format!("child{i}")).unwrap().path);
             let rep = CacheManager::adopt_or_restore(&repo, &format!("child{i}"), "out", &decl("out", "ninja"),

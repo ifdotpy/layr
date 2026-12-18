@@ -813,6 +813,19 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> HttpResponse {
                 Err(e) => HttpResponse::from_vfs_error(e),
             }
         }
+        ("GET", "/_host/overlaps") => {
+            let line = parse_query(&req.query).remove("line").unwrap_or_default();
+            let mut overlaps: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+            if let Some(cur) = state.project.line(&line) {
+                for p in cur.dirty_paths() {
+                    let sibs: Vec<String> = state.project.list_lines().into_iter()
+                        .filter(|l| l != &line && state.project.line(l).is_some_and(|v| v.who_else_snapshot(&p).is_some_and(|(_, d)| d)))
+                        .collect();
+                    if !sibs.is_empty() { overlaps.insert(p, sibs); }
+                }
+            }
+            HttpResponse::json(200, &serde_json::json!({ "overlaps": overlaps }))
+        }
         ("GET", "/_host/who-else") => {
             let rel_path = parse_query(&req.query).remove("path").unwrap_or_default();
             let mut covered_lines = Vec::new();

@@ -45,6 +45,9 @@ inputs:
   enable-cc:
     description: Install layr-cc symlink and export CC/CXX wrappers.
     default: "false"
+  enable-rustc:
+    description: Deprecated passthrough compatibility flag (installs layr-rustc passthrough symlink).
+    default: "false"
   node-socket:
     description: Path to the local layr-node daemon Unix socket.
     default: /run/layr/api.sock
@@ -106,6 +109,7 @@ runs:
         INPUT_LAYR_HOME: ${{ inputs.layr-home }}
         INPUT_PEER_CONFIG: ${{ inputs.peer-config }}
         INPUT_ENABLE_CC: ${{ inputs.enable-cc }}
+        INPUT_ENABLE_RUSTC: ${{ inputs.enable-rustc }}
       run: |
         set -euo pipefail
         LAYR_HOME_DIR="${INPUT_LAYR_HOME:-${LAYR_HOME:-${RUNNER_TEMP:-$HOME}/layr-home}}"
@@ -125,10 +129,11 @@ runs:
             LAYR_BIN="${PRE}"
             RESOLVED_TAG="v$(printf '%s' "${VER_OUT}" | awk '{print $2}')"
             echo "layr: reusing preinstalled ${LAYR_BIN} (${VER_OUT})"
-            if [ "${INPUT_ENABLE_CC}" = "true" ]; then
-              # The C/C++ wrapper must be this binary, whatever else is on PATH.
+            if [ "${INPUT_ENABLE_CC}" = "true" ] || [ "${INPUT_ENABLE_RUSTC}" = "true" ]; then
               CC_DIR="${RUNNER_TEMP:-$HOME}/layr-cc-bin"
-              mkdir -p "${CC_DIR}" && ln -sf "${PRE}" "${CC_DIR}/layr-cc"
+              mkdir -p "${CC_DIR}"
+              [ "${INPUT_ENABLE_CC}" = "true" ] && ln -sf "${PRE}" "${CC_DIR}/layr-cc"
+              [ "${INPUT_ENABLE_RUSTC}" = "true" ] && ln -sf "${PRE}" "${CC_DIR}/layr-rustc"
               echo "${CC_DIR}" >> "${GITHUB_PATH}"
             fi
           fi
@@ -159,14 +164,19 @@ runs:
           tar -xzf "${TMP}/${ASSET}" -C "${TMP}/extract"
           install -m 0755 "$(find "${TMP}/extract" -type f -name layr | head -n1)" "${BIN_DIR}/layr"
           ln -sf layr "${BIN_DIR}/layr-cc"
+          ln -sf layr "${BIN_DIR}/layr-rustc"
           echo "${BIN_DIR}" >> "${GITHUB_PATH}"
           LAYR_BIN="${BIN_DIR}/layr"
         fi
 
+        if [ "${INPUT_ENABLE_RUSTC}" = "true" ]; then
+          echo "::warning::enable-rustc is deprecated; layr-rustc runs as a transparent passthrough." >&2
+        fi
         {
           echo "LAYR_HOME=${LAYR_HOME_DIR}"
           echo "LAYR_PROJECT=${INPUT_PROJECT}"
           if [ "${INPUT_ENABLE_CC}" = "true" ]; then echo "CC=layr-cc ${CC:-cc}"; echo "CXX=layr-cc ${CXX:-c++}"; fi
+          if [ "${INPUT_ENABLE_RUSTC}" = "true" ]; then echo "RUSTC_WRAPPER=layr-rustc"; fi
         } >> "${GITHUB_ENV}"
         printf 'version=%s\nlayr-bin=%s\n' "${RESOLVED_TAG}" "${LAYR_BIN}" >> "${GITHUB_OUTPUT}"
 
@@ -261,33 +271,6 @@ runs:
                     if printf '%s\n' "${OUT}" | grep -Fq "warm_hit=true"; then USE_LAYR="true"; BACKEND="s3"; continue; fi
                   fi
                 fi
-                # Cold start: resolve the declared path from layr.toml (defaulting to cache name only when undeclared) and seed if missing or empty.
-                CACHE_REL="${FALLBACK_CACHE}"
-                if [ -f "${INPUT_WORKSPACE}/layr.toml" ]; then
-                  if ! command -v python3 >/dev/null 2>&1; then
-                    echo "::warning::python3 unavailable; skipping cold seed for '${FALLBACK_CACHE}'." >&2
-                    continue
-                  fi
-                  if ! CACHE_REL="$(python3 -c 'import sys, tomllib; c = tomllib.load(open(sys.argv[1], "rb")).get("caches", {}); e = c.get(sys.argv[2]); p = sys.argv[2] if e is None else (e.get("path") if isinstance(e, dict) else None); sys.exit(1) if not isinstance(p, str) or not p else print(p)' "${INPUT_WORKSPACE}/layr.toml" "${FALLBACK_CACHE}" 2>/dev/null)"; then
-                    echo "::warning::Layr skipped cold seed for '${FALLBACK_CACHE}': invalid or unreadable declaration in layr.toml." >&2
-                    continue
-                  fi
-                fi
-                if [[ -z "${CACHE_REL}" || "${CACHE_REL}" == /* || "${CACHE_REL}" == *\\* || "/${CACHE_REL}/" == */../* || "${CACHE_REL}" == "." ]]; then
-                  echo "::warning::Layr skipped cold seed for invalid cache path '${CACHE_REL}'." >&2
-                  continue
-                fi
-                CACHE_DIR="${INPUT_WORKSPACE}/${CACHE_REL}"
-                if [ ! -e "${CACHE_DIR}" ] || { [ -d "${CACHE_DIR}" ] && [ -z "$(ls -A "${CACHE_DIR}" 2>/dev/null)" ]; }; then
-                  mkdir -p "${CACHE_DIR}"
-                  if [ ! -d "${LAYR_HOME}/projects/${INPUT_PROJECT}" ]; then
-                    "${LAYR_BIN}" new "${INPUT_PROJECT}" --from-git "${INPUT_WORKSPACE}" >/dev/null 2>&1 || true
-                  fi
-                  SEED_JSON="$("${LAYR_BIN}" -p "${INPUT_PROJECT}" --json snap --artifact "${FALLBACK_CACHE}" --format tree --workspace "${INPUT_WORKSPACE}" 2>&1 || true)"
-                  if ! printf '%s\n' "${SEED_JSON}" | grep -Eq '"tree"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"'; then
-                    echo "::warning::Layr cold seed for '${FALLBACK_CACHE}' (${CACHE_REL}) did not produce a receipt: ${SEED_JSON}" >&2
-                  fi
-                fi
               done
             fi
             ;;
@@ -358,7 +341,7 @@ runs:
                 echo "::warning::Layr saved '${ARTIFACT}' locally, but remote push failed." >&2
               fi
             else
-              echo "::warning::Layr did not publish cache '${ARTIFACT}' (no verified cache entry saved); see JSON output above. Seed with 'layr run --save-caches' or warm/save an empty directory before building."
+              echo "::warning::Layr did not publish cache '${ARTIFACT}' (no cache entry saved); see JSON output above."
             fi
             ;;
 

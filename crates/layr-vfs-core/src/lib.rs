@@ -2737,10 +2737,10 @@ mod tests {
         let h = parent.create(ROOT_INO, "h", 0o644).unwrap().ino;
         parent.write(h, 0, b"app").unwrap();
         parent.rename(ROOT_INO, "h", ROOT_INO, "out").unwrap();
-        assert_eq!(parent.rename(ROOT_INO, "moved", ROOT_INO, "saved"), Err(VfsError::Busy));
-        assert_eq!(parent.rename(ROOT_INO, "pkg", ROOT_INO, "other"), Err(VfsError::Busy));
-        assert_eq!(parent.managed_links().get("moved").map(String::as_str), Some("cache5"));
-        assert_eq!(parent.managed_links().get("pkg/out").map(String::as_str), Some("cache6"));
+        parent.rename(ROOT_INO, "moved", ROOT_INO, "saved").unwrap();
+        parent.rename(ROOT_INO, "pkg", ROOT_INO, "other").unwrap();
+        assert_eq!(parent.managed_links().get("saved").map(String::as_str), Some("cache5"));
+        assert_eq!(parent.managed_links().get("other/out").map(String::as_str), Some("cache6"));
         assert!(!parent.managed_links().contains_key("out"));
 
         let child = parent.fork_state(child_state.clone(), "child").unwrap();
@@ -2750,9 +2750,9 @@ mod tests {
             let out = vfs.lookup(ROOT_INO, "out").unwrap();
             assert_eq!((out.kind, vfs.read(out.ino, 0, 8).unwrap()), (FileType::Regular, b"app".to_vec()));
             assert!(matches!(vfs.lookup(ROOT_INO, "keep"), Err(VfsError::NotFound)));
-            assert!(matches!(vfs.lookup(ROOT_INO, "moved"), Err(VfsError::NotFound)));
-            let pkg = vfs.lookup(ROOT_INO, "pkg").unwrap();
-            assert!(matches!(vfs.lookup(pkg.ino, "out"), Err(VfsError::NotFound)));
+            assert!(matches!(vfs.lookup(ROOT_INO, "saved"), Err(VfsError::NotFound)));
+            let other = vfs.lookup(ROOT_INO, "other").unwrap();
+            assert!(matches!(vfs.lookup(other.ino, "out"), Err(VfsError::NotFound)));
             let shadow = vfs.lookup(ROOT_INO, "shadow").unwrap();
             assert_eq!((shadow.kind, vfs.read(shadow.ino, 0, 8).unwrap()), (FileType::Regular, b"lower".to_vec()));
             let a = vfs.lookup(ROOT_INO, "a").unwrap();
@@ -2887,9 +2887,9 @@ mod tests {
         let h = p.create(ROOT_INO, "h", 0o644).unwrap().ino;
         p.write(h, 0, b"app").unwrap();
 
-        // Moving a managed link or its ancestor dir fails with Busy; rename-over failing journal append rolls back cleanly.
-        assert_eq!(p.rename(ROOT_INO, "out", ROOT_INO, "source"), Err(VfsError::Busy));
-        assert_eq!(p.rename(ROOT_INO, "pkg", ROOT_INO, "other"), Err(VfsError::Busy));
+        // A rename whose journal append fails rolls back cleanly, preserving managed links and live state.
+        assert!(journal_limited(&journal, 3, || p.rename(ROOT_INO, "out", ROOT_INO, "source")).is_err());
+        assert!(journal_limited(&journal, 3, || p.rename(ROOT_INO, "pkg", ROOT_INO, "other")).is_err());
         assert!(journal_limited(&journal, 3, || p.rename(ROOT_INO, "h", ROOT_INO, "out")).is_err());
 
         assert_eq!(p.managed_links().get("out").map(String::as_str), Some("parent-cache"));

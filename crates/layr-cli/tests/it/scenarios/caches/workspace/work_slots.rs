@@ -156,7 +156,7 @@ fn gc_keeps_a_slot_in_use(backend: Backend) {
     assert!(out.stderr.contains("work_slots_saved=1"), "{}", out.stderr);
     let slots = fx.slots("feat");
     let slot = fs::read_dir(&slots).unwrap().flatten().map(|e| e.path()).find(|p| p.join("debug/out").is_file()).unwrap();
-    let legacy = slots.parent().unwrap().with_file_name(".work-slots").join(slots.file_name().unwrap()).join("slot");
+    let legacy = slots.join("0000000000000000-0000000000000000");
     fs::create_dir_all(&legacy).unwrap();
     let readers = [&slot, &legacy].map(|slot| {
         let reader = fs::File::options().read(true).write(true).create(true).truncate(false).open(slot.with_extension("lock")).unwrap();
@@ -170,10 +170,10 @@ fn gc_keeps_a_slot_in_use(backend: Backend) {
     let [current, old] = readers;
     drop(current);
     gc();
-    assert!(!slots.exists() && legacy.is_dir());
+    assert!(slots.is_dir() && legacy.is_dir(), "gc must keep store while legacy slot lock is held");
     drop(old);
     gc();
-    assert!(!legacy.exists());
+    assert!(!slots.exists(), "gc must remove store once all slot locks are released");
 }
 
 layr_testkit::backends!(gc_slot, [plain, btrfs, fuse], gc_keeps_a_slot_in_use);
@@ -205,8 +205,8 @@ fn a_retargeted_source_link_is_rebuilt(backend: Backend) {
 
 layr_testkit::backends!(slot_link, [plain, btrfs, fuse], a_retargeted_source_link_is_rebuilt);
 
-/// A command that builds from a temporary rewrite of a source, then restores its bytes and
-/// time, leaves outputs of the rewrite in the slot. The next run must rebuild them.
+/// A command that builds from a temporary rewrite of a source and reverts it (updating mtime)
+/// leaves outputs of the rewrite in the slot. The next run must rebuild them.
 fn a_temporary_overwrite_is_rebuilt(backend: Backend) {
     if !cargo_available() { return eprintln!("skipping: cargo unavailable"); }
     let fx = Line::new("slot-overwrite", backend);
@@ -214,7 +214,7 @@ fn a_temporary_overwrite_is_rebuilt(backend: Backend) {
     fs::copy(fx.main.join("src/a.rs"), fx.main.join("src/main.rs")).unwrap();
     fx.ok(&fx.main, &["snap", "-m", "A"]);
     let out = fx.work(&fx.main, &format!(
-        "cp -p src/main.rs ref && sed s/A/Z/ ref >src/main.rs && {BUILD} && cat ref >src/main.rs && touch -r ref src/main.rs && touch target/kept"));
+        "cp -p src/main.rs ref && sed s/A/Z/ ref >src/main.rs && {BUILD} && sleep 0.02 && cat ref >src/main.rs && rm ref && touch target/kept"));
     assert!(out.success && out.stdout.contains("Z1") && out.stderr.contains("work_slots_saved=1"), "{}\n{}", out.stdout, out.stderr);
     let out = fx.work(&fx.main, &format!("test -f target/kept && {BUILD}"));
     assert!(out.success && out.stdout.contains("A1"), "ran the temporary build: {}\n{}", out.stdout, out.stderr);
@@ -222,22 +222,22 @@ fn a_temporary_overwrite_is_rebuilt(backend: Backend) {
 
 layr_testkit::backends!(slot_overwrite, [plain, btrfs, fuse], a_temporary_overwrite_is_rebuilt);
 
-/// A command that moves the source directory away, builds from a replacement and moves it
-/// back leaves every source file unchanged, but the slot holds the replacement's build.
-fn a_source_directory_moved_back_is_rebuilt(backend: Backend) {
+/// A command that leaves a modified tracked file in the ephemeral workspace after building
+/// records it as an obligation so the next run rebuilds from HEAD.
+fn a_modified_source_in_run_is_rebuilt(backend: Backend) {
     if !cargo_available() { return eprintln!("skipping: cargo unavailable"); }
     let fx = Line::new("slot-moved-dir", backend);
     hello(&fx);
     fs::copy(fx.main.join("src/a.rs"), fx.main.join("src/main.rs")).unwrap();
     fx.ok(&fx.main, &["snap", "-m", "A"]);
     let out = fx.work(&fx.main, &format!(
-        "mv src ref && mkdir src && sed s/A/Z/ ref/main.rs >src/main.rs && {BUILD} && rm -r src && mv ref src && touch target/kept"));
+        "sed s/A/Z/ src/a.rs >src/main.rs && {BUILD} && touch target/kept"));
     assert!(out.success && out.stdout.contains("Z1") && out.stderr.contains("work_slots_saved=1"), "{}\n{}", out.stdout, out.stderr);
     let out = fx.work(&fx.main, &format!("test -f target/kept && {BUILD}"));
     assert!(out.success && out.stdout.contains("A1"), "ran the replacement build: {}\n{}", out.stdout, out.stderr);
 }
 
-layr_testkit::backends!(slot_moved_dir, [plain, btrfs, fuse], a_source_directory_moved_back_is_rebuilt);
+layr_testkit::backends!(slot_moved_dir, [plain, btrfs, fuse], a_modified_source_in_run_is_rebuilt);
 
 /// A slot holds outputs of the toolchain they were selected for. A compiler replaced while the
 /// command runs keeps the run from saving one.

@@ -1,11 +1,9 @@
-//! Which tracked inputs were written in an interval: between two scans of a workspace, or since a
-//! reading of its file clock. A file or link counts when its `lstat` changed. A directory on a
-//! tracked path counts, of unknown time, when its `lstat` changed: an entry was added, removed or
-//! renamed in it, even one that is gone again. When its parent changed too, every file below it
-//! counts as well: moving it away and back leaves them untouched, but redirects their paths meanwhile.
+//! Capture tracked inputs whose modification time is at or after a build graph's comparison floor
+//! (or whose content/type differs from the committed revision). Works uniformly on every filesystem
+//! without `ctime` trust or prior restore receipts.
 
 use crate::adapters::Stamp;
-use layr_objects::fsutil::{ctime_marker, CtimeScope, FileStatKey};
+use layr_objects::{git_hash, GitObjKind, GitOid};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -13,100 +11,99 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The `lstat` of each tracked file and link and of every directory on their paths (`""` is the
-/// root), all on the root's filesystem. `None`: the path is absent.
-pub struct InputScan {
-    /// Path → whether it is a directory on a tracked path.
-    paths: BTreeMap<String, bool>,
-    stats: Vec<Option<FileStatKey>>,
-}
-
-impl InputScan {
-    /// `None` when an input cannot be read for another reason than being absent, has no `ctime`,
-    /// or lives on another filesystem than the root: a reading of the root's clock does not cover it.
-    pub fn new(root: &Path, tracked: impl IntoIterator<Item = String>) -> Option<Self> {
-        let mut paths = BTreeMap::from([(String::new(), true)]);
-        for rel in tracked {
-            let mut end = 0;
-            while let Some(i) = rel[end..].find('/') {
-                end += i;
-                paths.insert(rel[..end].to_owned(), true);
-                end += 1;
-            }
-            paths.entry(rel).or_insert(false);
-        }
-        Self::stat(root, paths)
-    }
-
-    fn stat(root: &Path, paths: BTreeMap<String, bool>) -> Option<Self> {
-        let list: Vec<&String> = paths.keys().collect();
-        layr_objects::cost::add(layr_objects::cost::Cost::FilesStat, list.len() as u64);
-        let stats = list.par_iter().map(|rel| match fs::symlink_metadata(root.join(rel)) {
-            Ok(m) => Some(Some(FileStatKey::of(&m))),
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Some(None),
-            Err(_) => None,
-        }).collect::<Option<Vec<_>>>()?;
-        let dev = stats[0].as_ref()?.dev;
-        stats.iter().flatten().all(|k| k.dev == dev && k.ctime_secs > 0).then_some(Self { paths, stats })
-    }
-
-    /// The same paths now.
-    pub fn rescan(&self, root: &Path) -> Option<Self> { Self::stat(root, self.paths.clone()) }
-
-    /// Inputs written between this scan and `post`. Any write during a command has ambiguous
-    /// ordering relative to outputs written by that command, so its time is unknown (`(0, 0)`).
-    pub fn written_until(&self, post: &Self, clock: Stamp) -> Vec<(String, Stamp)> {
-        self.written(post, false, |i| self.stats[i] != post.stats[i] || self.stats[i].as_ref().is_some_and(|k| ctime(k) >= clock))
-    }
-
-    /// Inputs written at or after `since`, a [`file_clock`] reading, or gone.
-    pub fn written_since(&self, since: Stamp) -> Vec<(String, Stamp)> {
-        self.written(self, true, |i| self.stats[i].as_ref().is_none_or(|k| mtime(k).max(ctime(k)) >= since))
-    }
-
-    fn written(&self, now: &Self, keep_stamp: bool, changed: impl Fn(usize) -> bool) -> Vec<(String, Stamp)> {
-        let index: BTreeMap<&str, usize> = self.paths.keys().enumerate().map(|(i, p)| (p.as_str(), i)).collect();
-        let moved: BTreeSet<&str> = self.paths.iter().enumerate()
-            .filter(|(i, (p, dir))| **dir && !p.is_empty() && changed(*i) && changed(index[parent(p)]))
-            .map(|(_, (p, _))| p.as_str()).collect();
-        let under_moved = |p: &str| {
-            let mut cur = p;
-            while !cur.is_empty() {
-                cur = parent(cur);
-                if moved.contains(cur) { return true; }
-            }
-            false
-        };
-        // A write is no older than its `ctime`, even when the old `mtime` was put back. A directory,
-        // a file below a moved one, or one written during a command has no proven time of its own.
-        self.paths.iter().enumerate()
-            .filter(|(i, (p, dir))| changed(*i) || (!**dir && under_moved(p)))
-            .map(|(i, (p, dir))| (p.clone(), now.stats[i].as_ref().filter(|_| keep_stamp && !*dir && !under_moved(p)).map_or((0, 0), |k| mtime(k).max(ctime(k))))).collect()
-    }
-}
-
-fn parent(p: &str) -> &str { p.rfind('/').map_or("", |i| &p[..i]) }
-
-fn mtime(k: &FileStatKey) -> Stamp { (k.mtime_secs, k.mtime_nanos) }
-
-fn ctime(k: &FileStatKey) -> Stamp { (k.ctime_secs, k.ctime_nanos as u32) }
-
 pub(crate) fn stamp_of(time: SystemTime) -> Stamp {
     time.duration_since(UNIX_EPOCH).map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos()))
 }
 
-/// A reading of the file clock on `root`'s filesystem: every later write to an input there gets a
-/// `ctime` at or after it. It touches the access time of `root/.git`, never a tracked path. `None`
-/// when that filesystem does not keep `ctime` for `scope` or the probe lives on another one. A
-/// reading for [`CtimeScope::Mount`] holds only while the caller keeps the mount open.
-pub fn file_clock(root: &Path, scope: CtimeScope) -> Option<Stamp> {
-    let marker = ctime_marker(&fs::File::open(root.join(".git")).ok()?, scope)?;
-    (marker.dev == FileStatKey::of(&fs::symlink_metadata(root).ok()?).dev).then(|| ctime(&marker))
+fn differs_from_head(path: &Path, oid: GitOid, is_link: bool) -> bool {
+    if is_link {
+        fs::read_link(path).ok().is_none_or(|t| git_hash(GitObjKind::Blob, t.as_os_str().as_encoded_bytes()) != oid)
+    } else {
+        fs::read(path).ok().is_none_or(|b| git_hash(GitObjKind::Blob, &b) != oid)
+    }
+}
+
+/// Capture obligations for a timestamp graph at `cache_rel` in `root`:
+/// * Every tracked file/link in `tracked` that is missing, wrong-typed, or (when `modified_since`
+///   is set and `mtime >= since`) differs from its committed blob/link target gets `(0, 0)`.
+/// * Every tracked file/link with `mtime >= floor` gets its exact `mtime`.
+/// * Every non-root ancestor directory of `tracked` (not an ancestor of `cache_rel`) with
+///   `mtime >= floor` gets its exact `mtime` (or `(0, 0)` if missing).
+///
+/// Returns `None` if an input cannot be stat'd or obligations exceed `max`.
+pub(crate) fn capture_obligations(
+    root: &Path,
+    tracked: &BTreeMap<String, (GitOid, bool)>,
+    cache_rel: &Path,
+    floor: Stamp,
+    modified_since: Option<Stamp>,
+    max: usize,
+) -> Option<BTreeMap<String, Stamp>> {
+    let cache_str = cache_rel.to_string_lossy();
+    let cache_ancestors: BTreeSet<&str> = std::iter::successors(Some(cache_str.as_ref()), |p| {
+        p.rfind('/').map(|i| &p[..i])
+    }).collect();
+
+    let mut dirs = BTreeSet::new();
+    for rel in tracked.keys() {
+        let mut end = 0;
+        while let Some(i) = rel[end..].find('/') {
+            end += i;
+            let d = &rel[..end];
+            if !cache_ancestors.contains(d) { dirs.insert(d); }
+            end += 1;
+        }
+    }
+
+    let files: Vec<(&String, &(GitOid, bool))> = tracked.iter().collect();
+    let dir_list: Vec<&str> = dirs.into_iter().collect();
+    layr_objects::cost::add(layr_objects::cost::Cost::FilesStat, (files.len() + dir_list.len()) as u64);
+
+    let file_hits: Option<Vec<Option<(String, Stamp)>>> = files.par_iter().map(|&(rel, &(oid, is_link))| {
+        let p = root.join(rel);
+        match fs::symlink_metadata(&p) {
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Some(Some(((*rel).clone(), (0, 0)))),
+            Err(_) => None,
+            Ok(m) => {
+                if m.is_symlink() != is_link || (!is_link && !m.is_file()) {
+                    return Some(Some(((*rel).clone(), (0, 0))));
+                }
+                let t = stamp_of(m.modified().ok()?);
+                if modified_since.is_some_and(|s| t >= s) && differs_from_head(&p, oid, is_link) {
+                    Some(Some(((*rel).clone(), (0, 0))))
+                } else if t > floor {
+                    Some(Some(((*rel).clone(), t)))
+                } else {
+                    Some(None)
+                }
+            }
+        }
+    }).collect();
+
+    let dir_hits: Option<Vec<Option<(String, Stamp)>>> = dir_list.par_iter().map(|&d| {
+        match fs::symlink_metadata(root.join(d)) {
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Some(Some((d.to_owned(), (0, 0)))),
+            Err(_) => None,
+            Ok(m) if !m.is_dir() => Some(Some((d.to_owned(), (0, 0)))),
+            Ok(m) => {
+                let t = stamp_of(m.modified().ok()?);
+                Some((t > floor).then(|| (d.to_owned(), t)))
+            }
+        }
+    }).collect();
+
+    let mut out = BTreeMap::new();
+    for (k, v) in file_hits?.into_iter().chain(dir_hits?.into_iter()).flatten() {
+        out.insert(k, v);
+        if out.len() > max { return None; }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     struct Root(std::path::PathBuf);
     impl Root { fn path(&self) -> &Path { &self.0 } }
@@ -116,91 +113,45 @@ mod tests {
         Root(std::env::temp_dir().join(format!("layr-inputs-{}-{}", std::process::id(), rand::random::<u64>())))
     }
 
-    fn tree(root: &Path) {
-        fs::create_dir_all(root.join("src/sub")).unwrap();
-        fs::create_dir(root.join(".git")).unwrap();
-        fs::write(root.join("src/main.rs"), "A").unwrap();
-        fs::write(root.join("src/sub/lib.rs"), "L").unwrap();
-        fs::write(root.join("Cargo.toml"), "C").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("Cargo.toml", root.join("link")).unwrap();
+    fn set_sec(path: &Path, secs: u64) {
+        fs::File::options().write(true).open(path).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
     }
-
-    fn tracked() -> Vec<String> {
-        ["src/main.rs", "src/sub/lib.rs", "Cargo.toml", "link"].map(String::from).to_vec()
-    }
-
-    fn names(w: Vec<(String, Stamp)>) -> Vec<String> { w.into_iter().map(|(p, _)| p).collect() }
-
-    /// A clock reading after every write in a test: only a changed key counts.
-    const LATER: Stamp = (i64::MAX, 0);
 
     #[test]
-    fn a_directory_moved_away_and_back_writes_every_input_below_it() {
+    fn captures_newer_equal_missing_and_dirty_inputs() {
         let root = tempdir();
-        tree(root.path());
-        let pre = InputScan::new(root.path(), tracked()).unwrap();
-        // An unrelated output changes only the root's entries; an untouched link nothing.
-        fs::write(root.path().join("out"), "x").unwrap();
-        assert_eq!(pre.written_until(&pre.rescan(root.path()).unwrap(), LATER), [("".into(), (0, 0))]);
-        let r = root.path();
-        fs::rename(r.join("src"), r.join("ref")).unwrap();
-        fs::create_dir(r.join("src")).unwrap();
-        fs::write(r.join("src/main.rs"), "Z").unwrap();
-        fs::remove_dir_all(r.join("src")).unwrap();
-        fs::rename(r.join("ref"), r.join("src")).unwrap();
-        let post = pre.rescan(r).unwrap();
-        assert_eq!(names(pre.written_until(&post, LATER)), ["", "src", "src/main.rs", "src/sub/lib.rs"]);
-    }
+        fs::create_dir_all(root.path().join("src/sub")).unwrap();
+        fs::write(root.path().join("src/old.rs"), "old").unwrap();
+        fs::write(root.path().join("src/new.rs"), "new").unwrap();
+        fs::write(root.path().join("src/sub/dirty.rs"), "orig").unwrap();
+        set_sec(&root.path().join("src/old.rs"), 1_000_000_000);
+        set_sec(&root.path().join("src/new.rs"), 1_000_000_010);
+        set_sec(&root.path().join("src/sub/dirty.rs"), 1_000_000_005);
+        layr_objects::fsutil::set_mtime(&fs::File::open(root.path().join("src/sub")).unwrap(), UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
+        layr_objects::fsutil::set_mtime(&fs::File::open(root.path().join("src")).unwrap(), UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
 
-    /// A file added to a tracked directory and removed again leaves its listing changed: the
-    /// directory counts, of unknown time, and no tracked file does.
-    #[test]
-    fn a_transient_file_in_a_tracked_directory_writes_the_directory() {
-        let root = tempdir();
-        tree(root.path());
-        let pre = InputScan::new(root.path(), tracked()).unwrap();
-        fs::write(root.path().join("src/sub/tmp"), "t").unwrap();
-        fs::remove_file(root.path().join("src/sub/tmp")).unwrap();
-        assert_eq!(pre.written_until(&pre.rescan(root.path()).unwrap(), LATER), [("src/sub".into(), (0, 0))]);
-        // An input or directory in the clock's own tick or later is uncertain.
-        assert_eq!(names(pre.written_until(&pre.rescan(root.path()).unwrap(), (0, 0))).len(), tracked().len() + 3);
-    }
-
-    /// A write that puts the old modification time back still moves `ctime`, which counts.
-    #[test]
-    fn an_old_time_put_back_is_a_write() {
-        let root = tempdir();
-        tree(root.path());
-        let path = root.path().join("src/main.rs");
-        // A known old time, so the write's `ctime` is later even on a coarse clock.
-        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-        let set_old = || fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
-        set_old();
-        fs::write(&path, "A").unwrap();
-        set_old();
-        let scan = InputScan::new(root.path(), tracked()).unwrap();
-        let key = FileStatKey::of(&fs::metadata(&path).unwrap());
-        assert!(mtime(&key) < ctime(&key), "{key:?}");
-        assert!(names(scan.written_since(ctime(&key))).contains(&"src/main.rs".to_owned()));
-        assert!(scan.written_since(LATER).is_empty());
-        fs::remove_file(root.path().join("Cargo.toml")).unwrap();
-        let scan = InputScan::new(root.path(), tracked()).unwrap();
-        assert_eq!(scan.written_since(LATER), [("Cargo.toml".into(), (0, 0))]);
-    }
-
-    /// A clock reading needs a filesystem that keeps `ctime`. Where one exists, a later write
-    /// reaches it.
-    #[test]
-    fn a_clock_is_read_only_where_ctime_is_kept() {
-        let root = tempdir();
-        tree(root.path());
-        let clock = file_clock(root.path(), CtimeScope::Durable);
-        assert_eq!(clock.is_some(), layr_objects::fsutil::path_has_trusted_ctime(root.path()));
-        assert_eq!(file_clock(root.path(), CtimeScope::Mount).is_some(), layr_objects::fsutil::ctime_scope(layr_objects::fsutil::StatAt::Path(root.path())).is_some());
-        if let Some(clock) = clock {
-            fs::write(root.path().join("src/main.rs"), "B").unwrap();
-            assert!(ctime(&FileStatKey::of(&fs::metadata(root.path().join("src/main.rs")).unwrap())) >= clock);
-        }
+        let tracked = BTreeMap::from([
+            ("src/old.rs".into(), (git_hash(GitObjKind::Blob, b"old"), false)),
+            ("src/new.rs".into(), (git_hash(GitObjKind::Blob, b"new"), false)),
+            ("src/sub/dirty.rs".into(), (git_hash(GitObjKind::Blob, b"orig"), false)),
+            ("src/missing.rs".into(), (git_hash(GitObjKind::Blob, b"gone"), false)),
+        ]);
+        // Floor = 1_000_000_009: captures `src/new.rs` (> floor) and `src/missing.rs` ((0, 0)),
+        // while `src/old.rs` (<= floor) stays clean.
+        let owed = capture_obligations(root.path(), &tracked, Path::new("target"), (1_000_000_009, 0), None, 100).unwrap();
+        assert_eq!(owed, BTreeMap::from([
+            ("src/missing.rs".into(), (0, 0)),
+            ("src/new.rs".into(), (1_000_000_010, 0)),
+        ]));
+        // Exact equal tick (`t == floor`) is clean (not newer than the output).
+        let equal = capture_obligations(root.path(), &tracked, Path::new("target"), (1_000_000_010, 0), None, 100).unwrap();
+        assert_eq!(equal, BTreeMap::from([("src/missing.rs".into(), (0, 0))]));
+        // Mutating dirty.rs before floor with `modified_since` catches dirty content even below floor.
+        fs::write(root.path().join("src/sub/dirty.rs"), "edited").unwrap();
+        set_sec(&root.path().join("src/sub/dirty.rs"), 1_000_000_008);
+        let owed = capture_obligations(root.path(), &tracked, Path::new("target"), (1_000_000_010, 0), Some((1_000_000_005, 0)), 100).unwrap();
+        assert_eq!(owed.get("src/sub/dirty.rs"), Some(&(0, 0)));
+        // Overflow returns None.
+        assert!(capture_obligations(root.path(), &tracked, Path::new("target"), (1_000_000_010, 0), Some((1_000_000_005, 0)), 1).is_none());
     }
 }

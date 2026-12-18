@@ -20,6 +20,17 @@ fn run_layr(home: &Path, cwd: &Path, args: &[&str]) -> String {
 
 /// Give every file and directory under `dir` the time `when`, as if Ninja had built it then.
 /// `.ninja_log` records that time too: a restore refuses a record after the log's last write.
+fn age_sources(root: &Path, when: std::time::SystemTime) -> anyhow::Result<()> {
+    for e in fs::read_dir(root)? {
+        let p = e?.path();
+        if p.file_name().is_some_and(|n| n == ".git" || n == "out") { continue; }
+        if p.symlink_metadata()?.is_file() {
+            fs::File::options().write(true).open(&p)?.set_modified(when)?;
+        }
+    }
+    Ok(())
+}
+
 fn age_outputs(dir: &Path, when: std::time::SystemTime) -> anyhow::Result<()> {
     for e in fs::read_dir(dir)? {
         let (e, path) = { let e = e?; (e.file_type()?, e.path()) };
@@ -133,6 +144,7 @@ build extra: copy ../../extra
             // Force distinct baselines even when both snapshots are saved
             // in the same second. The unchanged edge must remain clean.
             let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            age_sources(&main, old)?;
             fs::File::open(cache.join("extra"))?.set_modified(old)?;
         }
         run(&["cache", "save", name]);
@@ -223,19 +235,13 @@ build extra: copy ../../extra
             if selection != "a" { assert!(report.contains("exact"), "{report}"); }
             if selection == "a" {
                 // A later restore must not hide a rebuild already pending in
-                // the live graph, either in a copy or in the original line.
-                // A FUSE donor has no durable file clock, so its unverified live
-                // copy is rejected instead of attached.
+                // the live graph, either in a copy or in the original line (native and FUSE alike).
                 let mixed = format!("{kind}-mixed");
                 run(&["fork", &mixed, "--from-line", &name, "--mount", "b"]);
                 let child = repo.project_dir.join("lines").join(&mixed);
                 assert!(child.join("out/two/result").exists());
-                if kind == "native" {
-                    build(&child, "one");
-                    assert_eq!(fs::read_to_string(child.join("out/one/result"))?, "two");
-                } else {
-                    assert!(!child.join("out/one/result").exists());
-                }
+                build(&child, "one");
+                assert_eq!(fs::read_to_string(child.join("out/one/result"))?, "two");
                 let warm = command().current_dir(&line).args(["cache", "warm", "b"]).output()?;
                 assert!(warm.status.success(), "{warm:?}");
             }
@@ -283,11 +289,7 @@ build extra: copy ../../extra
                 assert!(out.status.success(), "{out:?}");
             }
             let report = run(&["fork", &child, "--from-line", &parent, "--mount", "b"]);
-            if kind == "native" {
-                assert!(report.contains("preserved"), "{report}");
-            } else {
-                assert!(report.contains("unverified"), "{report}");
-            }
+            assert!(report.contains("preserved"), "{report}");
             let copy = main.with_file_name(&child);
             let log = build(&copy, "two");
             assert_eq!(fs::read_to_string(copy.join("out/two/result"))?, "new", "{log}");
@@ -787,8 +789,10 @@ fn save_two_graphs(home: &Path, main: &Path, older_age: u64, newer_age: u64) -> 
         fs::create_dir_all(&cache)?;
         fs::write(cache.join("build.ninja"), "rule copy\n  command = cp $in $out\nbuild result: copy ../../input\nbuild extra: copy ../../extra\n")?;
         run_ninja(&cache);
-        // Give the saved outputs a known baseline (the oldest output time).
-        age_outputs(&cache, std::time::SystemTime::now() - std::time::Duration::from_secs(age))?;
+        // Give the saved outputs (and their sources) a known baseline, as if built `age` secs ago.
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+        age_sources(main, when)?;
+        age_outputs(&cache, when)?;
         run_layr(home, main, &["cache", "save", name]);
     }
     Ok(())
@@ -893,6 +897,7 @@ fn empty_ancestor_cache_does_not_dirty_an_exact_graph() -> anyhow::Result<()> {
     fs::write(two.join("build.ninja"), "rule copy\n  command = cp $in $out\nbuild result: copy ../../input\nbuild extra: copy ../../extra\n")?;
     build(&main);
     let baseline = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+    age_sources(&main, baseline)?;
     age_outputs(&two, baseline)?;
     run(&main, &["cache", "save", "b"]);
 
@@ -925,11 +930,12 @@ fn folders_of_an_ancestor_cache_do_not_dirty_an_exact_graph() -> anyhow::Result<
     let run = |cwd: &Path, args: &[&str]| run_layr(&home, cwd, args);
     let build = |line: &Path, out_dir: &str| run_ninja(&line.join(out_dir));
     // Everything under `dir` gets one age, as if the build ran `secs` ago.
-    fn age(dir: &Path, secs: u64) -> anyhow::Result<std::time::SystemTime> {
+    let age = |dir: &Path, secs: u64| -> anyhow::Result<std::time::SystemTime> {
         let time = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        age_sources(&main, time)?;
         age_outputs(dir, time)?;
         Ok(time)
-    }
+    };
     let rules = |input: &str| format!("rule copy\n  command = cp $in $out\nbuild sub/deep/result: copy ../../{input}\n");
     fs::write(main.join("layr.toml"), "[caches.a]\npath = \"out/one\"\nadapter = \"gn\"\n[caches.b]\npath = \"out/two\"\nadapter = \"gn\"\n")?;
     fs::write(main.join("shared"), "first")?;

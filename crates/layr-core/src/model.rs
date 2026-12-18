@@ -266,8 +266,7 @@ pub struct LayerPinRecord {
 pub const STALE_OVERLAP_SECS: i64 = 7 * 86_400;
 
 /// Private `run --work` build slots under `<project>/caches/`, one directory per line instance.
-/// The suffix is the slot format: a reader never opens another format's slots.
-pub const WORK_SLOTS_DIR: &str = ".work-slots-v3";
+pub const WORK_SLOTS_DIR: &str = ".work-slots";
 
 pub fn format_age(age_secs: i64) -> String {
     let s = age_secs.max(0);

@@ -2388,18 +2388,20 @@ pub fn stream_fetch_and_warm_cache(
             }
         };
 
-    // 3. Match nearest warm cache entry for current (os, arch, toolchain).
+    // 3. Match nearest warm cache entry for current (os, arch, toolchain), accepting both
+    // clean unprefixed rows and `v<N>/` rows carrying obligations.
     let platform = PlatformKey::for_workspace(adapter_name, &workspace);
     if !platform.known() { bail!("toolchain_unavailable: cannot verify adapter '{adapter_name}'"); }
+    let ver_tc = platform.versioned_toolchain();
     let mut by_commit: HashMap<&str, &crate::protocol::CacheEntryRecord> = HashMap::new();
     for ce in &snap.cache_entries {
         if (ce.cache_name == cache_name || ce.cache_name == cache_path)
             && ce.os == platform.os
             && ce.arch == platform.arch
-            && ce.toolchain == platform.toolchain
+            && (ce.toolchain == platform.toolchain || ce.toolchain == ver_tc)
         {
             match by_commit.get(ce.commit_oid.as_str()) {
-                Some(prev) if prev.created_at >= ce.created_at => {}
+                Some(prev) if (prev.created_at, prev.toolchain == ver_tc) >= (ce.created_at, ce.toolchain == ver_tc) => {}
                 _ => {
                     by_commit.insert(ce.commit_oid.as_str(), ce);
                 }
