@@ -138,7 +138,7 @@ fn verify_graph(
 
 /// The oldest `.ninja_log` restat time (start ms, end ms, time: 0 if missing, ns in v6/v7, s in v5, output,
 /// hash) bounds `baseline`. One after the log's write (or a v5 log in ns, Ninja 1.9-1.11) is foreign.
-fn bound_by_ninja_log(path: &Path, baseline: &mut Option<i64>) -> Result<()> {
+pub(crate) fn bound_by_ninja_log(path: &Path, baseline: &mut Option<i64>) -> Result<()> {
     let (text, written) = (fs::read_to_string(path)?, fs::metadata(path)?.modified()?);
     let bad = |what: &str| MtimeUnavailable(format!("{what} in {}", path.display()));
     let unit: fn(u64) -> Duration = match text.lines().next() { Some("# ninja log v5") => Duration::from_secs, Some("# ninja log v6" | "# ninja log v7") => Duration::from_nanos, _ => bail!(bad("unknown Ninja log format")) };

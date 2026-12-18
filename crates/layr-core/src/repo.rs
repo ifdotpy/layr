@@ -2081,7 +2081,7 @@ impl Repo {
             .iter()
             .map(|l| (l.name.clone(), BTreeMap::new()))
             .collect();
-        self.walk_workspace(line, &layers, &[], |rel, owner, path, meta| {
+        self.walk_workspace(line, &layers, &[], None, |rel, owner, path, meta| {
             by_layer.entry(owner).or_default().insert(rel, FlatFile::read(path, meta)?);
             Ok(())
         })?;

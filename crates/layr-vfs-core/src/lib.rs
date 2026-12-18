@@ -2564,12 +2564,14 @@ mod tests {
         vfs.set_managed_link("out", "cache").unwrap();
         vfs.set_managed_link("gone", "cache").unwrap();
         // Each limit stops inside the one frame of each removal.
+        let (dirty, (token, _)) = (vfs.dirty_paths(), vfs.fsmonitor_since(0));
         for extra in [0, 3, 20] {
             let before = root_time(&vfs);
             assert!(journal_limited(&journal, extra, || vfs.unlink(ROOT_INO, "out")).is_err());
             assert!(journal_limited(&journal, extra, || vfs.remove_managed_link("gone")).is_err());
             assert_eq!((kind(&vfs, "out").unwrap(), kind(&vfs, "gone").unwrap()), (FileType::Symlink, FileType::Symlink));
             assert_eq!((root_time(&vfs), vfs.managed_links().len()), (before, 2));
+            assert_eq!((vfs.dirty_paths(), vfs.fsmonitor_since(token).1), (dirty.clone(), Vec::new()));
         }
         vfs.unlink(ROOT_INO, "out").unwrap();
         vfs.remove_managed_link("gone").unwrap();
@@ -2680,6 +2682,7 @@ mod tests {
         let live: Vec<_> = dirs.iter().map(|&d| time(&vfs, d)).collect();
 
         let journal = dir.join("state/journal.bin");
+        let (dirty, (token, _)) = (vfs.dirty_paths(), vfs.fsmonitor_since(0));
         for extra in [0, 3, 20] {
             let before = time(&vfs, ROOT_INO);
             assert!(journal_limited(&journal, extra, || vfs.create(ROOT_INO, "f", 0o644)).is_err());
@@ -2687,6 +2690,8 @@ mod tests {
             assert!(journal_limited(&journal, extra, || vfs.symlink(ROOT_INO, "h", "f")).is_err());
             for name in ["f", "g", "h"] { assert!(matches!(vfs.lookup(ROOT_INO, name), Err(VfsError::NotFound)), "{name}"); }
             assert_eq!(time(&vfs, ROOT_INO), before);
+            // A failed record is no change: neither the dirty set nor the monitor sees one.
+            assert_eq!((vfs.dirty_paths(), vfs.fsmonitor_since(token).1), (dirty.clone(), Vec::new()));
         }
         vfs.create(ROOT_INO, "f", 0o644).unwrap();
         let root = time(&vfs, ROOT_INO);
@@ -2772,6 +2777,29 @@ mod tests {
         let out = parent_reopened.lookup(ROOT_INO, "out").unwrap();
         assert_eq!((out.kind, parent_reopened.read(out.ino, 0, 8).unwrap()), (FileType::Regular, b"app".to_vec()));
         parent_reopened.unmount();
+    }
+
+    /// A link added after a checkpoint to the target of a link the checkpoint holds is another
+    /// link: rollback keeps both, live and after reopen.
+    #[test]
+    fn rollback_keeps_a_later_alias_of_a_checkpointed_managed_link() {
+        let dir = tmp_dir("rollback-alias");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let open = || open_vfs("x", dir.join("state"), pool.clone(), tc.clone(), vec![], 1_700_000_000);
+        let vfs = open();
+        vfs.set_managed_link("z", "cache").unwrap();
+        let ep = vfs.checkpoint("z").unwrap();
+        vfs.set_managed_link("a", "cache").unwrap();
+        vfs.rollback(ep).unwrap();
+        let check = |vfs: &LineVfs| {
+            assert_eq!(vfs.managed_links().into_iter().collect::<Vec<_>>(), [("a".into(), "cache".into()), ("z".into(), "cache".into())]);
+            for name in ["a", "z"] { assert_eq!(vfs.lookup(ROOT_INO, name).unwrap().kind, FileType::Symlink, "{name}"); }
+        };
+        check(&vfs);
+        vfs.unmount();
+        drop(vfs);
+        check(&open());
     }
 
     #[test]

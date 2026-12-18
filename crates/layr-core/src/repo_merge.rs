@@ -152,46 +152,47 @@ impl WorkspaceFilter {
     fn ignored(&self, path: &Path, is_dir: bool) -> bool {
         self.gi.as_ref().is_some_and(|g| g.matched_path_or_any_parents(path, is_dir).is_ignore())
     }
-}
 
-fn walk_workspace_dir<F>(
-    root: &Path,
-    dir: &Path,
-    filter: &WorkspaceFilter,
-    router: &LayerRouter,
-    visit: &mut F,
-) -> Result<()>
-where
-    F: FnMut(String, String, &Path, &fs::Metadata) -> Result<()>,
-{
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let fname = entry.file_name();
-        if fname.to_string_lossy().eq_ignore_ascii_case(".git") || fname == ".layr-cache" {
-            continue;
-        }
-        let rel = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
-        let meta = fs::symlink_metadata(&path)?;
-        let is_dir = meta.is_dir() && !meta.file_type().is_symlink();
-        if filter.cache_paths.contains(&rel) || (is_dir && filter.skip_dirs.contains(&rel)) {
-            continue;
-        }
-        if is_dir && !filter.tracked_main_or_dir.contains(&rel) && path.join(".git").symlink_metadata().is_ok() {
-            continue;
-        }
-        let owner = router.layer_for_path(&rel).to_string();
+    /// The layer of the workspace entry `rel`, or `None` when the walk leaves it out: Git or Layr
+    /// data, a cache, a skipped or nested repository directory, or an ignored untracked main-layer path.
+    fn owner(&self, router: &LayerRouter, path: &Path, rel: &str, meta: &fs::Metadata) -> Option<String> {
+        let is_dir = meta.is_dir();
+        if path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".git") || n == ".layr-cache") { return None; }
+        if self.cache_paths.contains(rel) || (is_dir && self.skip_dirs.contains(rel)) { return None; }
+        if is_dir && !self.tracked_main_or_dir.contains(rel) && path.join(".git").symlink_metadata().is_ok() { return None; }
+        let owner = router.layer_for_path(rel).to_string();
         // Match Git semantics: `.gitignore` ignores only UNTRACKED main-layer paths, never tracked
         // files (in any layer) or directories that could contain files routed to an upper layer!
-        let upper_dir = is_dir && router.could_match_dir(&rel);
-        if owner == crate::layer::MAIN_LAYER && !upper_dir && !filter.tracked_main_or_dir.contains(&rel)
-            && filter.ignored(&path, is_dir)
-        { continue; }
-        if is_dir {
-            walk_workspace_dir(root, &path, filter, router, visit)?;
-        } else if meta.file_type().is_symlink() || meta.is_file() {
-            visit(rel, owner, &path, &meta)?;
-        }
+        let upper_dir = is_dir && router.could_match_dir(rel);
+        (owner != crate::layer::MAIN_LAYER || upper_dir || self.tracked_main_or_dir.contains(rel) || !self.ignored(path, is_dir)).then_some(owner)
+    }
+}
+
+type Visit<'a> = dyn FnMut(String, String, &Path, &fs::Metadata) -> Result<()> + 'a;
+
+fn walk_workspace_dir(root: &Path, dir: &Path, filter: &WorkspaceFilter, router: &LayerRouter, visit: &mut Visit) -> Result<()> {
+    for entry in fs::read_dir(dir)? { walk_workspace_entry(root, &entry?.path(), filter, router, visit)?; }
+    Ok(())
+}
+
+/// Visit the workspace file or link at `path`, or every one the walk reaches below the directory.
+fn walk_workspace_entry(root: &Path, path: &Path, filter: &WorkspaceFilter, router: &LayerRouter, visit: &mut Visit) -> Result<()> {
+    let (rel, meta) = (path.strip_prefix(root)?.to_string_lossy().replace('\\', "/"), fs::symlink_metadata(path)?);
+    let Some(owner) = filter.owner(router, path, &rel, &meta) else { return Ok(()) };
+    if meta.is_dir() { return walk_workspace_dir(root, path, filter, router, visit); }
+    if meta.file_type().is_symlink() || meta.is_file() { visit(rel, owner, path, &meta)?; }
+    Ok(())
+}
+
+/// Walk only the workspace entries at or below `paths`, as the full walk reaches them: one that is
+/// gone, or below a directory the walk would not enter, is left out.
+fn walk_workspace_paths(root: &Path, paths: &HashSet<String>, filter: &WorkspaceFilter, router: &LayerRouter, visit: &mut Visit) -> Result<()> {
+    let above = |p: &str| std::iter::successors(p.rsplit_once('/').map(|(d, _)| d.to_owned()), |d| d.rsplit_once('/').map(|(d, _)| d.to_owned()));
+    let found = |rel: &str| fs::symlink_metadata(root.join(rel)).map(Some)
+        .or_else(|e| if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) { Ok(None) } else { Err(e) });
+    for rel in paths.iter().filter(|p| !above(p).any(|d| paths.contains(&d))) {
+        let entered = above(rel).try_fold(true, |ok, d| anyhow::Ok(ok && found(&d)?.is_some_and(|m| m.is_dir() && filter.owner(router, &root.join(&d), &d, &m).is_some())))?;
+        if entered && found(rel)?.is_some() { walk_workspace_entry(root, &root.join(rel), filter, router, visit)?; }
     }
     Ok(())
 }
@@ -757,7 +758,11 @@ impl Repo {
         Ok(out)
     }
 
-    pub(crate) fn walk_workspace<F>(&self, line: &LineRecord, layers: &[LayerRecord], isolated: &[String], mut visit: F) -> Result<BTreeMap<String, GitOid>>
+    /// Visit every workspace file and link, or with `only` just those at or below its paths when
+    /// no tracked path lies in a cache. Returns the populated gitlinks, and whether only `only` was walked.
+    pub(crate) fn walk_workspace<F>(
+        &self, line: &LineRecord, layers: &[LayerRecord], isolated: &[String], only: Option<&HashSet<String>>, mut visit: F,
+    ) -> Result<(BTreeMap<String, GitOid>, bool)>
     where
         F: FnMut(String, String, &Path, &fs::Metadata) -> Result<()>,
     {
@@ -765,7 +770,7 @@ impl Repo {
         if !root.is_absolute() {
             bail!("line '{}' has an ambiguous relative workspace path '{}'; recreate or re-attach with an absolute path", line.name, line.path);
         }
-        if !root.is_dir() { return Ok(BTreeMap::new()); }
+        if !root.is_dir() { return Ok((BTreeMap::new(), false)); }
         let router = LayerRouter::from_layers(layers)?;
         // The same index read supplies the gitlink OIDs and the directories
         // to skip. Files inside a populated submodule belong to that repository.
@@ -794,8 +799,9 @@ impl Repo {
         }
         let mut filter = WorkspaceFilter::load(self, root, skip_dirs, tracked_main_or_dir);
         filter.cache_paths.extend(isolated.iter().cloned());
-        walk_workspace_dir(root, root, &filter, &router, &mut visit)?;
-        Ok(links)
+        let only = only.filter(|_| !filter.cache_paths.iter().any(|c| filter.tracked_main_or_dir.contains(c)));
+        if let Some(paths) = only { walk_workspace_paths(root, paths, &filter, &router, &mut visit)? } else { walk_workspace_dir(root, root, &filter, &router, &mut visit)? }
+        Ok((links, only.is_some()))
     }
 
     /// Fast `status` for native lines using racy-safe SQLite `stat_cache` + Git tree OIDs.
@@ -877,10 +883,7 @@ impl Repo {
         let (root_dev, now_sec) = (trusted_device(root), now_unix());
         let stat_map = self.load_stat_cache(&line.name, root_dev.is_some());
         let mut pending = Vec::new();
-        let links = self.walk_workspace(line, &layers, isolated, |rel, _, path, meta| {
-            pending.push((rel, path.to_path_buf(), meta.clone()));
-            Ok(())
-        })?;
+        let (links, _) = self.walk_workspace(line, &layers, isolated, None, |rel, _, path, meta| Ok(pending.push((rel, path.to_path_buf(), meta.clone()))))?;
         let hashed: Vec<(String, (u32, GitOid))> = pending.par_iter().map(|(rel, path, meta)| {
             let (mode, oid, _, _) = Self::stat_hash_file(path, meta, rel, &stat_map, root_dev, now_sec, false)?;
             Ok((rel.clone(), (mode, oid)))
@@ -905,11 +908,9 @@ impl Repo {
         if self.vfs_offline(line) { bail!("line '{}' is an offline LayrFS line; start `layr host` first", line.name); }
         self.sync_git_alternates_if_stale(&root.join(".git"));
 
-        let root_dev = trusted_device(root);
+        let (root_dev, now_sec) = (trusted_device(root), now_unix());
         let trusted_ctime = root_dev.is_some();
         let stat_map = self.load_stat_cache(&line.name, trusted_ctime);
-
-        let now_sec = now_unix();
         let mut scan = WorkspaceScan::default();
         for l in layers {
             if l.name == "main" || l.visibility.is_git_backed() { scan.git.insert(l.name.clone(), BTreeMap::new()); } else { scan.private.insert(l.name.clone(), BTreeMap::new()); }
@@ -920,7 +921,12 @@ impl Repo {
         }))).collect::<Result<_>>()?;
         let mut stat_updates = Vec::new();
         let mut seen_git_paths = HashSet::new();
-        let links = self.walk_workspace(line, layers, &[], |rel, owner, path, meta| {
+        let under = |dirty: &HashSet<String>, rel: &str| std::iter::successors(Some(rel), |p| p.rsplit_once('/').map(|(d, _)| d)).any(|p| dirty.contains(p));
+        // Every entry that differs from the heads, an untracked one included, is on or below a path the
+        // host saw written. When the main layer routes every path and the ignore and cache rules are
+        // the heads', only those paths are walked: the others are their head entries, not even stat.
+        let only = live_dirty.filter(|d| layers.iter().all(|l| l.name == crate::layer::MAIN_LAYER) && !d.contains(".gitignore") && !d.contains("layr.toml"));
+        let (links, sparse) = self.walk_workspace(line, layers, &[], only, |rel, owner, path, meta| {
             layr_objects::cost::inc(layr_objects::cost::Cost::FilesStat);
             let Some(files) = scan.git.get_mut(&owner) else {
                 scan.private.entry(owner).or_default().insert(rel, FlatFile::read(path, meta)?);
@@ -928,7 +934,7 @@ impl Repo {
             };
             seen_git_paths.insert(rel.clone());
             if let Some(dirty) = live_dirty
-                && !std::iter::successors(Some(rel.as_str()), |p| p.rsplit_once('/').map(|(d, _)| d)).any(|p| dirty.contains(p))
+                && !under(dirty, &rel)
                 && let Some(leaf) = heads.get(&owner).and_then(|(entries, _)| entries.get(&rel))
             {
                 files.insert(rel, (leaf.clone(), None));
@@ -941,18 +947,18 @@ impl Repo {
         })?;
 
         if let Some(main) = scan.git.get_mut(crate::layer::MAIN_LAYER) {
-            for (p, oid) in links {
-                main.insert(p, (GitTreeLeaf::from_git_mode(0o160000, oid), None));
-            }
+            // A sparse walk left every other path at its head entry.
+            let clean = heads.get(crate::layer::MAIN_LAYER).zip(only.filter(|_| sparse)).into_iter()
+                .flat_map(|((entries, _), dirty)| entries.iter().filter(move |(p, leaf)| !leaf.is_gitlink() && !under(dirty, p)));
+            for (p, leaf) in clean { seen_git_paths.insert(p.clone()); main.insert(p.clone(), (leaf.clone(), None)); }
+            for (p, oid) in links { main.insert(p, (GitTreeLeaf::from_git_mode(0o160000, oid), None)); }
         }
 
         let stale_paths: Vec<String> = stat_map.keys().filter(|k| !seen_git_paths.contains(*k)).cloned().collect();
         if trusted_ctime && (!stat_updates.is_empty() || !stale_paths.is_empty()) {
             let _ = self.db.write(|tx| {
-                if !stale_paths.is_empty() {
-                    let mut del = tx.prepare_cached("DELETE FROM stat_cache WHERE line_name = ?1 AND path = ?2")?;
-                    for p in &stale_paths { del.execute(params![line.name, p])?; }
-                }
+                let mut del = tx.prepare_cached("DELETE FROM stat_cache WHERE line_name = ?1 AND path = ?2")?;
+                for p in &stale_paths { del.execute(params![line.name, p])?; }
                 Self::insert_stat_entries_tx(tx, &line.name, &stat_updates)
             });
         }

@@ -29,7 +29,7 @@ fn plan(root: &Path, baseline: i64, blobs: Vec<(String, GitOid)>, changed: HashS
     batch.listings.insert("w".into(), blobs.into_iter().map(|(p, oid)| (p, (oid, false))).collect());
     let (unbumpable, _) = batch.prepare(History::Git(root), root, Some("w"), Some(baseline), None).unwrap();
     batch.restored_graph("w", baseline, None);
-    batch.lower(root);
+    batch.lower(root).unwrap();
     unbumpable
 }
 
@@ -53,7 +53,7 @@ fn changed_link_bumps_tracked_target_and_never_backdates_it() {
     changed.insert("ports/etcher/port/ui/attar-host/native-sink.js".to_owned());
     assert!(plan(&root, baseline, vec![a.clone(), b.clone()], changed).is_empty());
     assert!(root.join(&a.0).metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
-    assert_eq!(root.join(&b.0).metadata().unwrap().modified().unwrap(), UNIX_EPOCH + Duration::from_secs((baseline - 1) as u64));
+    assert_eq!(root.join(&b.0).metadata().unwrap().modified().unwrap(), old);
     assert_eq!(link.symlink_metadata().unwrap().modified().unwrap(), link_lstat_before);
     let _ = fs::remove_dir_all(&root);
 }
@@ -155,9 +155,9 @@ fn unix_literal_backslash_target_is_not_normalized_to_slash() {
     let mut changed = HashSet::new();
     changed.insert("link".to_owned());
     assert!(plan(&root, baseline, vec![literal.clone(), nested.clone()], changed).is_empty());
-    // `a\b` must be bumped, while `a/b` stays clamped old.
+    // `a\b` must be bumped, while `a/b`, already older than the outputs, keeps its time.
     assert!(root.join(&literal.0).metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
-    assert_eq!(root.join(&nested.0).metadata().unwrap().modified().unwrap(), UNIX_EPOCH + Duration::from_secs((baseline - 1) as u64));
+    assert_eq!(root.join(&nested.0).metadata().unwrap().modified().unwrap(), old);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -190,7 +190,7 @@ fn read_only_inputs_take_timestamps() {
     changed.insert(dirty.0.clone());
     assert!(plan(&root, baseline, vec![clean.clone(), dirty.clone()], changed).is_empty());
     assert!(dirty_path.metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
-    assert_eq!(clean_path.metadata().unwrap().modified().unwrap(), UNIX_EPOCH + Duration::from_secs((baseline - 1) as u64));
+    assert_eq!(clean_path.metadata().unwrap().modified().unwrap(), old);
 
     let _ = fs::set_permissions(&clean_path, fs::Permissions::from_mode(0o644));
     let _ = fs::set_permissions(&dirty_path, fs::Permissions::from_mode(0o644));
@@ -258,4 +258,25 @@ fn only_changed_directory_entries_bump_their_directory() {
     assert_eq!(bumped, ["", "new", "new/sub", "moved"]);
     assert!(fs::metadata(root.join("src/a")).unwrap().modified().unwrap() > old);
     let _ = fs::remove_dir_all(&root);
+}
+
+/// Eviction removes an unpacked tree only while no row references it, checked under the write lock
+/// every publisher takes: a row saved after the victims were chosen keeps its directory.
+#[test]
+fn unpacked_tree_of_a_saved_row_survives_eviction_cleanup() {
+    let dir = tmp_ws("evict-recheck");
+    let repo = Repo::init(&dir.join("home"), "demo").unwrap();
+    let src = dir.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("f"), "x").unwrap();
+    let rec = CacheManager::save_seed(&repo, &format!("{:040x}", 1), "c", &src, "none", &PlatformKey::current("test")).unwrap();
+    let tree = rec.tree_id.to_hex();
+    let unpacked = ensure_unpacked_tree(&repo, &rec.tree_id).unwrap();
+    assert!(!remove_unpacked_if_unused(&repo, &tree).unwrap());
+    assert!(unpacked.is_dir());
+    repo.db.write(|tx| { tx.execute("DELETE FROM cache_entries", [])?; Ok(()) }).unwrap();
+    assert!(remove_unpacked_if_unused(&repo, &tree).unwrap());
+    let left: Vec<_> = fs::read_dir(unpacked.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(!unpacked.exists() && left.is_empty(), "{left:?}");
+    let _ = fs::remove_dir_all(&dir);
 }

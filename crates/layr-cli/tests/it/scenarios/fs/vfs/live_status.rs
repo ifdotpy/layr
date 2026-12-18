@@ -41,7 +41,8 @@ fn status_reads_only_written_paths(backend: Backend) {
 
     let (changes, cost) = status(&sb, &live);
     assert!(changes.is_empty(), "{changes:?}");
-    assert_cost!(cost, { FilesHashed == 0 });
+    // A clean live line stats nothing: every file is its head entry.
+    assert_cost!(cost, { FilesHashed == 0, FilesStat == 0 });
 
     fs::write(live.join("edit"), "B").unwrap();
     fs::remove_file(live.join("gone")).unwrap();
@@ -61,7 +62,7 @@ fn status_reads_only_written_paths(backend: Backend) {
     let (changes, cost) = status(&sb, &live);
     assert_eq!(changes, written);
     // edit, new, moved/a, moved/b, untracked, keep.sh, link and src/f0: not the 200 others.
-    assert_cost!(cost, { FilesHashed == 8 });
+    assert_cost!(cost, { FilesHashed == 8, FilesStat == 8 });
 
     // The line's head moves without the host: its dirty paths no longer say what differs.
     fs::write(main.join("src/f1"), "changed").unwrap();
@@ -75,6 +76,6 @@ fn status_reads_only_written_paths(backend: Backend) {
     let mut expected = written;
     expected.insert(("src/f1".into(), "Modified".into()));
     assert_eq!(changes, expected);
-    assert_cost!(cost, { FilesHashed >= 208 });
+    assert_cost!(cost, { FilesHashed >= 208, FilesStat >= 208 });
 }
 layr_testkit::backends!(live_status_reads_written_paths, [fuse], status_reads_only_written_paths);

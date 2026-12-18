@@ -600,13 +600,13 @@ pub(crate) fn warm_line_mode(
                 if let Ok(dir) = CacheManager::declared_dir(repo, root, Some(&line.name), &name, &decl)
                     && dir.is_dir()
                 {
-                    batch.preserve(&decl, &dir, None);
+                    batch.preserve(Some(&decl.adapter), &dir, None);
                 }
             }
             None => {}
         }
     }
-    batch.finish(root)?;
+    batch.finish(root, &mut [])?;
     Ok(outcomes)
 }
 

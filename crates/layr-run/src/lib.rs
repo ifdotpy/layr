@@ -127,10 +127,15 @@ impl Watch {
             tracked.range(dir.clone()..).take_while(move |t| t.starts_with(&dir))
         }).collect();
         let written: BTreeSet<&String> = changed.iter().filter_map(|p| tracked.get(p)).chain(below.iter().copied()).collect();
+        // Any other entry added, removed or renamed, even one gone again, changed the listing of its
+        // directory, of unknown time when that directory is on a tracked path.
+        let on_tracked_path = |d: &str| d.is_empty() || tracked.range(format!("{d}/")..).next().is_some_and(|t| t.starts_with(&format!("{d}/")));
+        let listings: BTreeSet<&str> = changed.iter().filter(|p| !tracked.contains(*p))
+            .map(|p| p.rsplit_once('/').map_or("", |(d, _)| d)).filter(|d| on_tracked_path(d)).collect();
         Some(written.into_iter().map(|rel| {
             let key = fs::symlink_metadata(root.join(rel)).ok().map(|m| FileStatKey::of(&m)).filter(|_| !below.contains(rel));
             (rel.clone(), key.map_or((0, 0), |k| (k.mtime_secs, k.mtime_nanos).max((k.ctime_secs, k.ctime_nanos as u32))))
-        }).collect())
+        }).chain(listings.into_iter().map(|d| (d.to_owned(), (0, 0)))).collect())
     }
 }
 
@@ -610,7 +615,7 @@ fn run_local(
         repo.materialize_fresh_line_layers(&ephemeral_line)?;
         repo.sync_workspace_git(&run_root, &run_root.join(".git"), "main", Some(commit_oid))?;
         if let Some(input) = work { repo.apply_work_tree(&ephemeral_line, input)?; }
-        let mut dirs = Vec::new();
+        let (mut decls, mut reports) = (Vec::new(), Vec::new());
         let config = match &spec.preview {
             Some(target) => repo.load_effective_config_at_commit(Some(target))?,
             None => repo.load_effective_config(Some(&run_root))?,
@@ -625,11 +630,13 @@ fn run_local(
             };
             batch.include(&decl, &mut report)?;
             warn_restore(&report);
-            dirs.push((name, decl, report.native_dir, report.origin));
+            decls.push((name, decl));
+            reports.push(report);
         }
         if let Some(slots) = slots.as_mut() { slots.absorb(&batch); }
-        batch.finish(&run_root)?;
-        dirs
+        // Staging compares against the evidence the restore installed, once every source time is final.
+        batch.finish(&run_root, &mut reports)?;
+        decls.into_iter().zip(reports).map(|((name, decl), r)| (name, decl, r.native_dir, r.origin)).collect::<Vec<_>>()
     };
 
     // Directory-only ignore rules miss symlinks. Scope literal exclusions to this run's Git dir.
@@ -1403,8 +1410,10 @@ mod tests {
             Some(written.into_iter().map(|(p, _)| p).collect())
         };
         let start = Some(("layr:1:5", &[][..]));
-        // A moved directory changed every input below it; an untracked path is no input.
-        assert_eq!(watch(&[start, Some(("layr:1:9", &["src", "other"]))]), Some(vec!["src/a".to_owned()]));
+        // A moved directory changed every input below it; an untracked path is no input, but it
+        // changed the listing of its directory when that directory is on a tracked path.
+        assert_eq!(watch(&[start, Some(("layr:1:9", &["src", "other"]))]), Some(vec!["src/a".to_owned(), String::new()]));
+        assert_eq!(watch(&[start, Some(("layr:1:9", &["src/tmp", "out/x"]))]), Some(vec!["src".to_owned()]));
         assert_eq!(watch(&[start, Some(("layr:1:5", &[]))]), Some(vec![]));
         for end in [None, Some(("layr:1:9", &["/"][..])), Some(("layr:2:9", &[])), Some(("layr:1:4", &[])), Some(("layr:1:+9", &[]))] {
             assert_eq!(watch(&[start, end]), None, "{end:?}");

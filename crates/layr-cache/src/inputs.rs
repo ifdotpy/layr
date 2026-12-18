@@ -1,7 +1,8 @@
 //! Which tracked inputs were written in an interval: between two scans of a workspace, or since a
 //! reading of its file clock. A file or link counts when its `lstat` changed. A directory on a
-//! tracked path counts when both it and its parent changed: moving it away and back leaves every
-//! file below untouched, but redirects their paths meanwhile.
+//! tracked path counts, of unknown time, when its `lstat` changed: an entry was added, removed or
+//! renamed in it, even one that is gone again. When its parent changed too, every file below it
+//! counts as well: moving it away and back leaves them untouched, but redirects their paths meanwhile.
 
 use crate::adapters::Stamp;
 use layr_objects::fsutil::{ctime_marker, CtimeScope, FileStatKey};
@@ -76,11 +77,11 @@ impl InputScan {
             }
             false
         };
-        // A write is no older than its `ctime`, even when the old `mtime` was put back. A file below
-        // a moved directory changed at no time of its own.
+        // A write is no older than its `ctime`, even when the old `mtime` was put back. A directory,
+        // or a file below a moved one, changed at no time of its own.
         self.paths.iter().enumerate()
-            .filter(|(i, (p, dir))| !**dir && (changed(*i) || under_moved(p)))
-            .map(|(i, (p, _))| (p.clone(), now.stats[i].as_ref().filter(|_| !under_moved(p)).map_or((0, 0), |k| mtime(k).max(ctime(k))))).collect()
+            .filter(|(i, (p, dir))| changed(*i) || (!**dir && under_moved(p)))
+            .map(|(i, (p, dir))| (p.clone(), now.stats[i].as_ref().filter(|_| !*dir && !under_moved(p)).map_or((0, 0), |k| mtime(k).max(ctime(k))))).collect()
     }
 }
 
@@ -139,9 +140,9 @@ mod tests {
         let root = tempdir();
         tree(root.path());
         let pre = InputScan::new(root.path(), tracked()).unwrap();
-        // An unrelated output and an untouched link change nothing.
+        // An unrelated output changes only the root's entries; an untouched link nothing.
         fs::write(root.path().join("out"), "x").unwrap();
-        assert!(pre.written_until(&pre.rescan(root.path()).unwrap(), LATER).is_empty());
+        assert_eq!(pre.written_until(&pre.rescan(root.path()).unwrap(), LATER), [("".into(), (0, 0))]);
         let r = root.path();
         fs::rename(r.join("src"), r.join("ref")).unwrap();
         fs::create_dir(r.join("src")).unwrap();
@@ -149,18 +150,21 @@ mod tests {
         fs::remove_dir_all(r.join("src")).unwrap();
         fs::rename(r.join("ref"), r.join("src")).unwrap();
         let post = pre.rescan(r).unwrap();
-        assert_eq!(names(pre.written_until(&post, LATER)), ["src/main.rs", "src/sub/lib.rs"]);
+        assert_eq!(names(pre.written_until(&post, LATER)), ["", "src", "src/main.rs", "src/sub/lib.rs"]);
     }
 
+    /// A file added to a tracked directory and removed again leaves its listing changed: the
+    /// directory counts, of unknown time, and no tracked file does.
     #[test]
-    fn a_new_file_in_a_tracked_directory_writes_nothing_tracked() {
+    fn a_transient_file_in_a_tracked_directory_writes_the_directory() {
         let root = tempdir();
         tree(root.path());
         let pre = InputScan::new(root.path(), tracked()).unwrap();
-        fs::create_dir(root.path().join("src/sub/__pycache__")).unwrap();
-        assert!(pre.written_until(&pre.rescan(root.path()).unwrap(), LATER).is_empty());
-        // An input in the clock's own tick or later is uncertain.
-        assert_eq!(names(pre.written_until(&pre.rescan(root.path()).unwrap(), (0, 0))).len(), tracked().len());
+        fs::write(root.path().join("src/sub/tmp"), "t").unwrap();
+        fs::remove_file(root.path().join("src/sub/tmp")).unwrap();
+        assert_eq!(pre.written_until(&pre.rescan(root.path()).unwrap(), LATER), [("src/sub".into(), (0, 0))]);
+        // An input or directory in the clock's own tick or later is uncertain.
+        assert_eq!(names(pre.written_until(&pre.rescan(root.path()).unwrap(), (0, 0))).len(), tracked().len() + 3);
     }
 
     /// A write that puts the old modification time back still moves `ctime`, which counts.

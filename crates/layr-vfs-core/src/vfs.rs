@@ -540,13 +540,16 @@ impl LineVfs {
         let rel_path = self.slab.path_of(parent).map(|p| if p.is_empty() { name.to_owned() } else { format!("{p}/{name}") });
         let (inode_init, cleanup_file, make_op) = init()?;
         let child = self.slab.alloc(inode_init);
-        if let Some(p) = &rel_path { self.mark_dirty_path(p); }
         let added = (|| {
             let mut pst = parent_node.state.lock().unwrap();
             let dir = pst.dir.as_mut().ok_or(VfsError::NotDir)?;
             if dir.children.contains_key(name) { return Err(VfsError::AlreadyExists); }
             let changed = self.mtime_policy.upper_mtime();
-            if let Some(path) = rel_path { self.append_journal(&make_op(path, changed))?; }
+            // Only a recorded entry is a change: a failed record leaves the dirty set and monitor as they were.
+            if let Some(path) = rel_path {
+                self.append_journal(&make_op(path.clone(), changed))?;
+                self.mark_dirty_path(&path);
+            }
             child.mtime.store(changed.0, Ordering::Release);
             child.mtime_nsec.store(changed.1, Ordering::Release);
             dir.whiteouts.remove(name);
@@ -612,7 +615,6 @@ impl LineVfs {
         let shadows_lower = self.has_lower_entry(&parent_node, name)?;
         // A managed link is no content: only the lower entry it uncovers or hides is a change.
         let dirty = !is_managed || shadows_lower;
-        if dirty && let Some(p) = &rel_path { self.mark_dirty_path(p); }
         // The parent lock orders the records of its entries as their times: replay sets the same.
         {
             let mut pst = parent_node.state.lock().unwrap();
@@ -622,12 +624,13 @@ impl LineVfs {
             if let Some(path) = rel_path.clone() {
                 let mtime_ns = time_ns(changed);
                 self.append_journal(&if is_managed {
-                    JournalOp::RemoveManagedLink { path, mtime_ns, whiteout: shadows_lower }
+                    JournalOp::RemoveManagedLink { path: path.clone(), mtime_ns, whiteout: shadows_lower }
                 } else if expect_dir {
-                    JournalOp::Rmdir { path, mtime_ns }
+                    JournalOp::Rmdir { path: path.clone(), mtime_ns }
                 } else {
-                    JournalOp::Unlink { path, mtime_ns }
+                    JournalOp::Unlink { path: path.clone(), mtime_ns }
                 })?;
+                if dirty { self.mark_dirty_path(&path); }
             }
             dir.children.remove(name);
             if shadows_lower { dir.whiteouts.insert(name.to_string()); }
@@ -2986,12 +2989,16 @@ impl LineVfs {
     fn reconcile_managed_links_for_snapshot(&self, snap: &OverlaySnapshot) -> VfsResult<()> {
         let cur = self.managed_links.read().unwrap().clone();
         if cur.is_empty() { return Ok(()); }
+        // A checkpoint path not held by the same link now is what a legacy rename moved: the first
+        // live link to its target without an exact checkpoint entry goes back there. Exact pairs
+        // are reserved first, so a later alias of the same target keeps its own path.
         let mut by_target: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for (p, t) in &snap.managed_links { by_target.entry(t.as_str()).or_default().push(p.as_str()); }
+        for (p, t) in &snap.managed_links {
+            if cur.get(p) != Some(t) { by_target.entry(t.as_str()).or_default().push(p.as_str()); }
+        }
         // Place checkpoint-present paths first so post-checkpoint nested paths cannot block them.
         let mut ordered: Vec<(String, String, bool)> = cur.into_iter().map(|(p, t)| {
             if snap.managed_links.get(&p).is_some_and(|st| st == &t) {
-                if let Some(v) = by_target.get_mut(t.as_str()) && let Some(i) = v.iter().position(|x| *x == p) { v.remove(i); }
                 (p, t, true)
             } else if let Some(sp) = by_target.get_mut(t.as_str()).and_then(|v| (!v.is_empty()).then(|| v.remove(0))) {
                 (sp.to_string(), t, true)
