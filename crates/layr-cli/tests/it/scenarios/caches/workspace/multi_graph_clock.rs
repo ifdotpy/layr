@@ -1202,3 +1202,45 @@ fn nested_node_lockfile_invalidates_cached_node_modules() -> anyhow::Result<()> 
     );
     Ok(())
 }
+
+/// Warming one cache on a native line must not lower inputs below an unselected sibling whose
+/// sidecar names a timestamp graph, even if `layr.toml` declares a non-mtime adapter for it.
+#[test]
+fn native_warm_protects_sibling_with_conflicting_non_mtime_declaration() -> anyhow::Result<()> {
+    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipping: ninja unavailable");
+        return Ok(());
+    }
+    let home = std::env::temp_dir().join(format!("conflict-sib-{}", uuid::Uuid::now_v7()));
+    let repo = layr_core::Repo::init(&home, "demo")?;
+    let main = repo.project_dir.join("lines/main");
+    let run = |args: &[&str]| run_layr(&home, &main, args);
+    let gn_cfg = "[caches.one]\npath = \"out/one\"\nadapter = \"gn\"\n[caches.two]\npath = \"out/two\"\nadapter = \"gn\"\n";
+    let npm_cfg = "[caches.one]\npath = \"out/one\"\nadapter = \"npm\"\n[caches.two]\npath = \"out/two\"\nadapter = \"gn\"\n";
+    fs::write(main.join("layr.toml"), gn_cfg)?;
+    fs::write(main.join("input"), "B")?;
+    run(&["snap", "-m", "B"]);
+    run(&["cache", "warm", "one"]);
+    run(&["cache", "warm", "two"]);
+    let ninja = "rule copy\n  command = cp $in $out\nbuild result: copy ../../input\n";
+    fs::write(main.join("out/one/build.ninja"), ninja)?;
+    fs::write(main.join("out/two/build.ninja"), ninja)?;
+    run_ninja(&main.join("out/two"));
+    run(&["cache", "save", "two"]);
+    // Build `one` from A, then restore B so `one` owes a rebuild while status stays clean.
+    fs::write(main.join("input"), "A")?;
+    run_ninja(&main.join("out/one"));
+    assert_eq!(fs::read_to_string(main.join("out/one/result"))?, "A");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(main.join("input"), "B")?;
+    // Switch `one`'s declaration to `npm` (conflicting with its `gn` sidecar), then warm `two`.
+    fs::write(main.join("layr.toml"), npm_cfg)?;
+    let warm: serde_json::Value = serde_json::from_str(&run(&["--json", "cache", "warm", "two"]))?;
+    assert!(warm["two"].as_str().is_some_and(|s| s.starts_with("exact")), "{warm}");
+    fs::write(main.join("layr.toml"), gn_cfg)?;
+    assert!(run(&["status"]).contains("Working copy clean"));
+    run_ninja(&main.join("out/one"));
+    assert_eq!(fs::read_to_string(main.join("out/one/result"))?, "B");
+    let _ = fs::remove_dir_all(&home);
+    Ok(())
+}

@@ -107,6 +107,7 @@
 | `multi_graph_clock` | `empty_ancestor_cache_does_not_dirty_an_exact_graph` | #486 follow-up: an inherited cache entry with no output files must not keep changed |
 | `multi_graph_clock` | `five_cargo_caches_stay_warm_after_unrelated_workspace_symlink_is_committed` | Unrelated workspace symlinks keep all 5 Cargo caches warm while referenced symlinks invalidate only their unit. |
 | `multi_graph_clock` | `folders_of_an_ancestor_cache_do_not_dirty_an_exact_graph` | An ancestor graph with outputs in folders, and an exact graph. The restore creates the |
+| `multi_graph_clock` | `native_warm_protects_sibling_with_conflicting_non_mtime_declaration` | Warming one cache on a native line must not lower inputs below an unselected sibling whose |
 | `multi_graph_clock` | `nested_node_lockfile_invalidates_cached_node_modules` | Nested `node_modules` caches (`web-npm/node_modules`) stay warm across unrelated symlinks and |
 | `multi_graph_clock` | `relative_build_graph_survives_restore_and_fork` | relative build graph survives restore and fork |
 | `multi_graph_clock` | `run_work_slot_keeps_inherited_changes::apfs` | run work slot keeps inherited changes apfs |

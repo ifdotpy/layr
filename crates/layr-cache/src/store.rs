@@ -1618,14 +1618,8 @@ pub fn install_git_cache(
         Ok(Some((batch, meta)))
     })?;
     if let Some((mut batch, mut meta)) = committed {
-        let lowered = batch.lower(root)?;
-        batch.bumped.extend(lowered.into_iter().map(|(p, t)| (p, Some(t))));
-        if let Some(pending) = &mut meta.obligations {
-            for (p, &t) in &batch.replay {
-                if let Some(slot) = pending.get_mut(p) && *slot != (0, 0) { *slot = stamp_of(t); }
-            }
-            pending.extend(batch.pending());
-        }
+        let (replayed, pending) = batch.finalize(root)?;
+        if let Some(owed) = &mut meta.obligations { RestoreBatch::apply_obligations(owed, &replayed, &pending); }
         meta.recorded_at = file_clock(root, CtimeScope::Durable);
         meta.save(&dst)?;
     }
@@ -2340,17 +2334,68 @@ impl RestoreBatch {
     }
 
     /// A live graph can be older than HEAD even when its sources are clean.
-    /// Keep inputs that may already be newer than its oldest output fresh. Only a positively
-    /// identified non-mtime `adapter` is exempt; unknown adapters or unreadable bounds suppress
-    /// lowering conservatively.
+    /// Keep inputs that may already be newer than its oldest output fresh. Only a genuinely absent
+    /// directory or a directory whose declared and sidecar identities are positively non-mtime is
+    /// exempt; unknown, conflicting, or unreadable siblings suppress lowering conservatively.
     pub fn preserve(&mut self, adapter: Option<&str>, dir: &Path, baseline: Option<i64>) {
-        if adapter.is_some_and(adapter_known_non_mtime) { return; }
-        let ts = match baseline.filter(|&t| t > 0) {
+        match fs::metadata(dir) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => { self.live_floor = Some(0); return; }
+        }
+        let (exempt, sidecar_baseline) = match CacheOriginMeta::load(dir) {
+            Ok(meta) => {
+                let exempt = match (adapter, &meta) {
+                    (Some(a), None) => adapter_known_non_mtime(a),
+                    (Some(a), Some(m)) => adapter_known_non_mtime(a) && adapter_known_non_mtime(&m.adapter),
+                    (None, Some(m)) => adapter_known_non_mtime(&m.adapter),
+                    (None, None) => false,
+                };
+                (exempt, meta.map(|m| m.baseline_mtime))
+            }
+            Err(_) => (false, None),
+        };
+        if exempt { return; }
+        let ts = match baseline.filter(|&t| t > 0).or_else(|| sidecar_baseline.filter(|&t| t > 0)) {
             Some(ts) => ts,
             None if graph_is_empty(dir).ok() == Some(true) => return,
             None => comparison_floor(dir).unwrap_or(0),
         };
         self.live_floor = Some(self.live_floor.map_or(ts, |old| old.min(ts)));
+    }
+
+    /// Lower what may be lowered, then resolve the verified final time on disk for every pure
+    /// replay path and every bumped input. Shared by workspace and Git finalization.
+    fn finalize(&mut self, root: &Path) -> Result<(BTreeMap<String, Stamp>, Vec<(String, Stamp)>)> {
+        let lowered = self.lower(root)?;
+        self.bumped.extend(lowered.into_iter().map(|(p, t)| (p, Some(t))));
+        let root_dir = RootDir::open(root).ok();
+        let mut replayed = BTreeMap::new();
+        for (p, &req) in &self.replay {
+            if self.bumped.contains_key(p) { continue; }
+            let stamp = root_dir.as_ref()
+                .and_then(|rd| match open_regular_nofollow(rd, Path::new(p)) {
+                    Ok(OpenRegular::File(f)) => f.metadata().ok()?.modified().ok(),
+                    _ => None,
+                })
+                .filter(|&t| t >= req)
+                .map_or((0, 0), stamp_of);
+            replayed.insert(p.clone(), stamp);
+        }
+        let pending = self.pending().collect();
+        Ok((replayed, pending))
+    }
+
+    fn apply_obligations(
+        owed: &mut BTreeMap<String, Stamp>, replayed: &BTreeMap<String, Stamp>, pending: &[(String, Stamp)],
+    ) {
+        if !replayed.is_empty() {
+            for (p, slot) in owed.iter_mut() {
+                if *slot != (0, 0) && let Some(&stamp) = replayed.get(p) { *slot = stamp; }
+            }
+        }
+        owed.extend(pending.iter().cloned());
     }
 
     /// Lower what may be lowered, then install each graph's evidence once, stamped after the last
@@ -2359,16 +2404,11 @@ impl RestoreBatch {
     /// keeps the record saved with its tree, which has no `recorded_at`, so a later save reads its
     /// history as unknown.
     pub fn finish(&mut self, root: &Path, reports: &mut [MaterializeReport]) -> Result<()> {
-        let lowered = self.lower(root)?;
-        self.bumped.extend(lowered.into_iter().map(|(p, t)| (p, Some(t))));
+        let (replayed, pending) = self.finalize(root)?;
         let recorded_at = file_clock(root, CtimeScope::Durable);
-        let pending: Vec<_> = self.pending().collect();
         for (dir, mut meta) in std::mem::take(&mut self.stamps) {
             if meta.origin().is_some() && let Some(owed) = &mut meta.obligations {
-                for (p, &t) in &self.replay {
-                    if let Some(slot) = owed.get_mut(p) && *slot != (0, 0) { *slot = stamp_of(t); }
-                }
-                owed.extend(pending.iter().cloned());
+                Self::apply_obligations(owed, &replayed, &pending);
             }
             let meta = CacheOriginMeta { recorded_at, ..meta };
             meta.save(&dir)?;
@@ -2455,6 +2495,21 @@ fn lock_git_cache_registry(root: &Path) -> Result<(PathBuf, fs::File)> {
     Ok((reg, lock))
 }
 
+fn read_git_cache_registry(reg: &Path) -> Result<BTreeSet<String>> {
+    let raw = match fs::read(reg) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", reg.display())),
+    };
+    if raw.is_empty() { return Ok(BTreeSet::new()); }
+    if raw[0] == b'[' {
+        let items: Vec<String> = serde_json::from_slice(&raw).with_context(|| format!("parse {}", reg.display()))?;
+        return Ok(items.into_iter().filter(|s| !s.is_empty()).collect());
+    }
+    let text = String::from_utf8(raw).with_context(|| format!("decode {}", reg.display()))?;
+    Ok(text.split('\n').filter(|s| !s.is_empty()).map(str::to_owned).collect())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan_git_workspace_mtimes(
     root: &Path, reg: &Path, cache: &str, displaced: Option<&str>, warm: &str, head: &str, baseline: i64,
@@ -2462,11 +2517,7 @@ fn plan_git_workspace_mtimes(
 ) -> Result<(RestoreBatch, Option<Vec<u8>>)> {
     let git = |args: &[&str]| git_out(root, args).and_then(|o| String::from_utf8(o).ok()).ok_or_else(|| anyhow!(no_history()));
     let cache_norm = cache.trim_end_matches('/');
-    let listed = match fs::read_to_string(reg) {
-        Ok(text) => text.lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
-        Err(e) => return Err(e).with_context(|| format!("read {}", reg.display())),
-    };
+    let listed = read_git_cache_registry(reg)?;
     let mut siblings: BTreeMap<String, Option<String>> = listed.iter().map(|p| (p.clone(), None)).collect();
     if let Ok(cfg) = layr_core::RepoConfig::load(root) {
         siblings.extend(cfg.caches.into_values().map(|decl| (decl.path.trim_end_matches('/').to_owned(), Some(decl.adapter))));
@@ -2483,31 +2534,19 @@ fn plan_git_workspace_mtimes(
     let untracked = git(&args)?.split_terminator('\0').map(str::to_owned).collect();
     let mut batch = RestoreBatch { head: Some(head.to_owned()), dirty, untracked, ..Default::default() };
     for (sib, cfg_adapter) in &siblings {
-        let dir = root.join(sib);
-        if !dir.is_dir() { continue; }
-        let (exempt, baseline) = match CacheOriginMeta::load(&dir) {
-            Ok(meta) => {
-                let exempt = match (cfg_adapter.as_deref(), &meta) {
-                    (Some(a), None) => adapter_known_non_mtime(a),
-                    (Some(a), Some(m)) => adapter_known_non_mtime(a) && adapter_known_non_mtime(&m.adapter),
-                    (None, Some(m)) => adapter_known_non_mtime(&m.adapter),
-                    (None, None) => false,
-                };
-                (exempt, meta.map(|m| m.baseline_mtime))
-            }
-            Err(_) => (false, None),
-        };
-        if !exempt { batch.preserve(None, &dir, baseline); }
+        batch.preserve(cfg_adapter.as_deref(), &root.join(sib), None);
     }
     let (unbumpable, links) = batch.prepare(History::Git(root), root, Some(warm), Some(baseline), owed)?;
     if !unbumpable.is_empty() || !links.is_empty() { verify(&unbumpable, &links)?; }
     // The graph's newest output is not read here: an input that differs from `warm` keeps the fresh time.
     batch.fixed.extend(batch.diffs.get(warm).into_iter().flatten().cloned());
     batch.restored_graph(warm, baseline, None);
-    let reg_bytes = (!listed.contains(cache_norm)).then(|| {
+    let reg_bytes = (!listed.contains(cache_norm)).then(|| -> Result<Vec<u8>> {
         let names: Vec<&str> = listed.iter().map(String::as_str).chain([cache_norm]).collect::<BTreeSet<_>>().into_iter().collect();
-        (names.join("\n") + "\n").into_bytes()
-    });
+        let mut bytes = serde_json::to_vec(&names)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }).transpose()?;
     Ok((batch, reg_bytes))
 }
 
@@ -2530,9 +2569,9 @@ pub fn sync_workspace_source_mtimes_from_git(
     if let Some(bytes) = reg_bytes {
         crate::cache_common::write_output_file_atomic(&reg, &bytes, "list")?;
     }
-    let lowered = batch.lower(root)?;
-    batch.bumped.extend(lowered.into_iter().map(|(p, t)| (p, Some(t))));
-    Ok(batch.pending().collect())
+    let (mut replayed, pending) = batch.finalize(root)?;
+    replayed.extend(pending);
+    Ok(replayed)
 }
 
 fn ancestors(rel: &str) -> impl Iterator<Item = &str> {

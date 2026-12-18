@@ -281,51 +281,63 @@ fn unpacked_tree_of_a_saved_row_survives_eviction_cleanup() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Two partial exact graphs carrying different replay times for the same input converge to their
-/// maximum on disk, in both sidecars, and in both reports regardless of restore order.
+/// Two partial exact graphs carrying different replay times for the same input converge to the
+/// verified final file time on disk, in both sidecars, and in both reports regardless of restore
+/// order—both when lowered to max(P) and when a preserved live sibling retains a newer file time.
 #[test]
 fn two_partial_exact_graphs_share_final_replay_time() {
     let now = layr_core::now_unix();
     let p1 = (now - 10, 111_000_000u32);
     let p2 = (now - 5, 222_000_000u32);
+    let orig = (now - 1, 333_000_000u32);
     let baseline = now - 60;
-    for rev in [false, true] {
-        let root = tmp_ws(&format!("two-replay-{rev}"));
-        let input = tracked(&root, "input", b"A");
-        set_mtime(&root, "input", UNIX_EPOCH + Duration::from_secs((now - 1) as u64));
-        let listing: Listing = [(input.0.clone(), (input.1, false))].into();
-        let (d1, d2) = (root.join("g1"), root.join("g2"));
-        fs::create_dir_all(&d1).unwrap();
-        fs::create_dir_all(&d2).unwrap();
-        let platform = PlatformKey::current("ninja-1.13.2");
-        let make = |dir: &Path, path: &str, stamp: Stamp| {
-            let mut m = CacheOriginMeta::verified("head", "ninja", &platform, Path::new(path));
-            m.obligations.as_mut().unwrap().insert("input".into(), stamp);
-            m.save(dir).unwrap();
-            let mut rep = MaterializeReport::empty("line", path, dir.to_path_buf(), dir.to_path_buf());
-            rep.warm_hit = true;
-            rep.exact_hit = true;
-            rep.platform = Some(platform.clone());
-            (CacheDecl { path: path.into(), adapter: "ninja".into(), history: None, limit_gb: None }, m, rep)
-        };
-        let mut pair = [make(&d1, "g1", p1), make(&d2, "g2", p2)];
-        if rev { pair.reverse(); }
-        let mut batch = RestoreBatch { head: Some("head".into()), ..Default::default() };
-        batch.listings.insert("head".into(), listing);
-        for (decl, meta, rep) in &mut pair {
-            batch.prepare(History::Git(&root), &root, Some("head"), Some(baseline), meta.obligations.as_ref()).unwrap();
-            batch.restored_graph("head", baseline, Some(baseline));
-            batch.include(decl, rep).unwrap();
+    for protected in [false, true] {
+        for rev in [false, true] {
+            let root = tmp_ws(&format!("two-replay-{protected}-{rev}"));
+            let input = tracked(&root, "input", b"A");
+            set_mtime(&root, "input", UNIX_EPOCH + Duration::new(orig.0 as u64, orig.1));
+            let listing: Listing = [(input.0.clone(), (input.1, false))].into();
+            let (d1, d2) = (root.join("g1"), root.join("g2"));
+            fs::create_dir_all(&d1).unwrap();
+            fs::create_dir_all(&d2).unwrap();
+            let platform = PlatformKey::current("ninja-1.13.2");
+            let make = |dir: &Path, path: &str, stamp: Stamp| {
+                let mut m = CacheOriginMeta::verified("head", "ninja", &platform, Path::new(path));
+                m.obligations.as_mut().unwrap().insert("input".into(), stamp);
+                m.save(dir).unwrap();
+                let mut rep = MaterializeReport::empty("line", path, dir.to_path_buf(), dir.to_path_buf());
+                rep.warm_hit = true;
+                rep.exact_hit = true;
+                rep.platform = Some(platform.clone());
+                (CacheDecl { path: path.into(), adapter: "ninja".into(), history: None, limit_gb: None }, m, rep)
+            };
+            let mut pair = [make(&d1, "g1", p1), make(&d2, "g2", p2)];
+            if rev { pair.reverse(); }
+            let mut batch = RestoreBatch { head: Some("head".into()), ..Default::default() };
+            batch.listings.insert("head".into(), listing);
+            if protected {
+                let sib = root.join("sib");
+                fs::create_dir_all(&sib).unwrap();
+                fs::write(sib.join("out"), "old").unwrap();
+                set_mtime(&root, "sib/out", UNIX_EPOCH + Duration::from_secs((now - 30) as u64));
+                batch.preserve(Some("ninja"), &sib, Some(now - 30));
+            }
+            for (decl, meta, rep) in &mut pair {
+                batch.prepare(History::Git(&root), &root, Some("head"), Some(baseline), meta.obligations.as_ref()).unwrap();
+                batch.restored_graph("head", baseline, Some(baseline));
+                batch.include(decl, rep).unwrap();
+            }
+            let mut reports = [pair[0].2.clone(), pair[1].2.clone()];
+            batch.finish(&root, &mut reports).unwrap();
+            let expected = if protected { orig } else { p2 };
+            let on_disk = stamp_of(fs::metadata(root.join("input")).unwrap().modified().unwrap());
+            assert_eq!(on_disk, expected, "protected={protected} rev={rev}");
+            for rep in &reports {
+                assert_eq!(rep.origin.as_ref().unwrap().obligations.as_ref().unwrap().get("input"), Some(&expected), "protected={protected} rev={rev} {}", rep.cache_name);
+                let sidecar = CacheOriginMeta::load(&rep.native_dir).unwrap().unwrap();
+                assert_eq!(sidecar.obligations.as_ref().unwrap().get("input"), Some(&expected), "protected={protected} rev={rev} {}", rep.cache_name);
+            }
+            let _ = fs::remove_dir_all(&root);
         }
-        let mut reports = [pair[0].2.clone(), pair[1].2.clone()];
-        batch.finish(&root, &mut reports).unwrap();
-        let on_disk = stamp_of(fs::metadata(root.join("input")).unwrap().modified().unwrap());
-        assert_eq!(on_disk, p2, "rev={rev}");
-        for rep in &reports {
-            assert_eq!(rep.origin.as_ref().unwrap().obligations.as_ref().unwrap().get("input"), Some(&p2), "rev={rev} {}", rep.cache_name);
-            let sidecar = CacheOriginMeta::load(&rep.native_dir).unwrap().unwrap();
-            assert_eq!(sidecar.obligations.as_ref().unwrap().get("input"), Some(&p2), "rev={rev} {}", rep.cache_name);
-        }
-        let _ = fs::remove_dir_all(&root);
     }
 }

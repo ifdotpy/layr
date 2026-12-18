@@ -157,17 +157,25 @@ fn git_install_protects_sibling_caches_from_lowering() {
         String::from_utf8(out.stdout).unwrap()
     };
     let platform = PlatformKey::current("ninja-1.13.2");
-    // Either install order keeps both graphs correct; unknown/conflicting sibling adapters remain
-    // protected; unreadable or unwritable sibling lists fail without lowering clean sources.
-    for case in ["ancestor-first", "exact-first", "unknown-adapter", "conflicting-adapter", "unreadable-list", "unwritable-list"] {
+    // Either install order keeps both graphs correct; unknown/conflicting/unreadable/spaced sibling
+    // caches remain protected; unreadable or unwritable sibling lists fail without lowering sources.
+    for case in [
+        "ancestor-first", "exact-first", "unknown-adapter", "conflicting-adapter",
+        "unreadable-parent", "trailing-space", "unreadable-list", "unwritable-list",
+    ] {
+        let one_rel = match case {
+            "unreadable-parent" => "obj/one",
+            "trailing-space" => "out/one ",
+            _ => "out/one",
+        };
         let root = Cleanup(std::env::temp_dir().join(format!("layr-ninja-git-sib-{}", rand::random::<u64>())));
-        fs::create_dir_all(root.0.join("out/one")).unwrap();
+        fs::create_dir_all(root.0.join(one_rel)).unwrap();
         fs::create_dir_all(root.0.join("out/two")).unwrap();
         let build = "rule cp\n  command = cp $in $out\nbuild result: cp ../../input\n";
-        fs::write(root.0.join("out/one/build.ninja"), build).unwrap();
+        fs::write(root.0.join(one_rel).join("build.ninja"), build).unwrap();
         fs::write(root.0.join("out/two/build.ninja"), build).unwrap();
         // Commit A: build sibling `one` (older outputs) and save it aside.
-        let warm_a = run(&root.0, "git init -q && echo A >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm A --no-verify && git write-tree && ninja -C out/one >&2 && mv out/one saved_one");
+        let warm_a = run(&root.0, &format!("git init -q && echo A >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm A --no-verify && git write-tree && ninja -C '{one_rel}' >&2 && mv '{one_rel}' saved_one"));
         // Commit B: edit `input` to B, build `two`, age `two` older than `one` so lowering `two` would break `one`.
         let head_b = run(&root.0, "echo B >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm B --no-verify && git write-tree && ninja -C out/two >&2 && mv out/two saved_two");
         let t_one = 1_700_000_200i64;
@@ -188,30 +196,44 @@ fn git_install_protects_sibling_caches_from_lowering() {
                 at(&p, when);
             }
         }
-        let mut m1 = CacheOriginMeta::verified(warm_a.trim(), "ninja", &platform, Path::new("out/one"));
+        let mut m1 = CacheOriginMeta::verified(warm_a.trim(), "ninja", &platform, Path::new(one_rel));
         m1.baseline_mtime = t_one;
         m1.save(&root.0.join("saved_one")).unwrap();
         let mut m2 = CacheOriginMeta::verified(head_b.trim(), "ninja", &platform, Path::new("out/two"));
         m2.baseline_mtime = t_two;
         m2.save(&root.0.join("saved_two")).unwrap();
-        let d1 = layr_core::CacheDecl { path: "out/one".into(), adapter: "ninja".into(), history: None, limit_gb: None };
+        let d1 = layr_core::CacheDecl { path: one_rel.into(), adapter: "ninja".into(), history: None, limit_gb: None };
         let d2 = layr_core::CacheDecl { path: "out/two".into(), adapter: "ninja".into(), history: None, limit_gb: None };
         let one = || install_git_cache(&root.0.join("saved_one"), &root.0, &d1, &platform, t_one, warm_a.trim(), head_b.trim());
         let two = || install_git_cache(&root.0.join("saved_two"), &root.0, &d2, &platform, t_two, head_b.trim(), head_b.trim());
         match case {
-            "ancestor-first" => { one().unwrap(); two().unwrap(); }
+            "ancestor-first" | "trailing-space" => { one().unwrap(); two().unwrap(); }
             "exact-first" => { two().unwrap(); one().unwrap(); }
             "unknown-adapter" => {
                 one().unwrap();
-                let mut m = CacheOriginMeta::load(&root.0.join("out/one")).unwrap().unwrap();
+                let mut m = CacheOriginMeta::load(&root.0.join(one_rel)).unwrap().unwrap();
                 m.adapter = "retired".into();
-                m.save(&root.0.join("out/one")).unwrap();
+                m.save(&root.0.join(one_rel)).unwrap();
                 two().unwrap();
             }
             "conflicting-adapter" => {
                 one().unwrap();
                 fs::write(root.0.join("layr.toml"), "[caches.one]\npath = \"out/one\"\nadapter = \"npm\"\n").unwrap();
                 two().unwrap();
+            }
+            "unreadable-parent" => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    one().unwrap();
+                    let obj = root.0.join("obj");
+                    fs::set_permissions(&obj, fs::Permissions::from_mode(0o000)).unwrap();
+                    let res = two();
+                    fs::set_permissions(&obj, fs::Permissions::from_mode(0o755)).unwrap();
+                    res.unwrap();
+                }
+                #[cfg(not(unix))]
+                { continue; }
             }
             "unreadable-list" => {
                 fs::create_dir(root.0.join(".git/layr-git-caches")).unwrap();
@@ -236,8 +258,8 @@ fn git_install_protects_sibling_caches_from_lowering() {
                 continue;
             }
         }
-        run(&root.0, "ninja -C out/one >&2");
-        assert_eq!(fs::read_to_string(root.0.join("out/one/result")).unwrap(), "B\n", "{case}: sibling `one` must not be made stale by `two`");
+        run(&root.0, &format!("ninja -C '{one_rel}' >&2"));
+        assert_eq!(fs::read_to_string(root.0.join(one_rel).join("result")).unwrap(), "B\n", "{case}: sibling `one` must not be made stale by `two`");
         // `two`'s outputs are older than `one`'s: no time of `input` keeps both warm, so it rebuilds.
         run(&root.0, "ninja -C out/two >&2");
         assert_eq!(fs::read_to_string(root.0.join("out/two/result")).unwrap(), "B\n", "{case}");

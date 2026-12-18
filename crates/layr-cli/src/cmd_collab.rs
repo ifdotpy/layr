@@ -596,13 +596,10 @@ pub(crate) fn warm_line_mode(
                 outcomes.insert(name, cache_outcome(&rep));
             }
             None if selected => { outcomes.insert(name, "cold: no commit".into()); }
-            None if source.is_none() => {
-                if let Ok(dir) = CacheManager::declared_dir(repo, root, Some(&line.name), &name, &decl)
-                    && dir.is_dir()
-                {
-                    batch.preserve(Some(&decl.adapter), &dir, None);
-                }
-            }
+            None if source.is_none() => match CacheManager::declared_dir(repo, root, Some(&line.name), &name, &decl) {
+                Ok(dir) => batch.preserve(Some(&decl.adapter), &dir, None),
+                Err(_) => batch.preserve(None, &path, None),
+            },
             None => {}
         }
     }
