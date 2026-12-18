@@ -2836,6 +2836,46 @@ mod tests {
         p.unmount();
     }
 
+    #[test]
+    fn legacy_journal_with_renamed_managed_links_replays_and_forks_cleanly() {
+        let dir = tmp_dir("legacy-rename-managed");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let open = |name: &str, state: PathBuf| {
+            open_vfs(name, state, pool.clone(), tc.clone(), vec![], 1_700_000_000)
+        };
+        let p_state = dir.join("parent");
+        std::fs::create_dir_all(&p_state).unwrap();
+        let (mut j, _) = MetadataJournal::open_and_replay(p_state.join("journal.bin")).unwrap();
+        j.append(&JournalOp::ManagedLink { path: "out".into(), target: "parent-cache".into(), mtime_ns: 1_700_000_001_000_000_000 }).unwrap();
+        j.append(&JournalOp::ManagedLink { path: "pkg/target".into(), target: "parent-pkg".into(), mtime_ns: 1_700_000_002_000_000_000 }).unwrap();
+        j.append(&JournalOp::Rename { from: "out".into(), to: "saved".into(), mtime_ns: 1_700_000_003_000_000_000 }).unwrap();
+        j.append(&JournalOp::Rename { from: "pkg".into(), to: "renamed".into(), mtime_ns: 1_700_000_004_000_000_000 }).unwrap();
+        drop(j);
+
+        let p = open("parent", p_state);
+        assert_eq!(p.managed_links().get("saved").map(String::as_str), Some("parent-cache"));
+        assert_eq!(p.managed_links().get("renamed/target").map(String::as_str), Some("parent-pkg"));
+        assert!(!p.managed_links().contains_key("out"));
+        assert!(!p.managed_links().contains_key("pkg/target"));
+
+        let c_state = dir.join("child");
+        let c = p.fork_state(c_state.clone(), "child").unwrap();
+        let check_c = |v: &LineVfs| {
+            assert!(v.managed_links().is_empty());
+            assert!(matches!(v.lookup(ROOT_INO, "saved"), Err(VfsError::NotFound)));
+            let ren = v.lookup(ROOT_INO, "renamed").unwrap();
+            assert!(matches!(v.lookup(ren.ino, "target"), Err(VfsError::NotFound)));
+        };
+        check_c(&c);
+        c.unmount();
+        drop(c);
+        let cr = open("child", c_state);
+        check_c(&cr);
+        cr.unmount();
+        p.unmount();
+    }
+
     /// Only `(0, 0)` is a missing time: a lower file and directory at 1970 + 5 ns keep it, as pool
     /// checkout does (`rev5af1/lower.rs`), instead of taking the layer default.
     #[test]

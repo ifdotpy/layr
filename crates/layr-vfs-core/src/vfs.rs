@@ -2820,8 +2820,8 @@ impl LineVfs {
                     if let (Ok(from_n), Ok(to_n)) = (normalize_rel_path(from), normalize_rel_path(to))
                         && let (Ok((op, on)), Ok((np, nn))) = (self.resolve_parent_dir(&from_n, None), self.resolve_parent_dir(&to_n, Some(ns_time(*mtime_ns))))
                     {
-                        if let Ok(dst_is_managed) = self.replay_rename_inner(op, &on, np, &nn) && dst_is_managed {
-                            self.managed_links.write().unwrap().remove(&to_n);
+                        if let Ok((src_is_dir, src_is_managed, dst_is_managed)) = self.replay_rename_inner(op, &on, np, &nn) {
+                            self.replay_update_managed_links(&from_n, &to_n, src_is_dir, src_is_managed, dst_is_managed);
                         }
                         self.replay_entries_changed(&from_n, ns_time(*mtime_ns));
                         self.replay_entries_changed(&to_n, ns_time(*mtime_ns));
@@ -2987,16 +2987,38 @@ impl LineVfs {
         Ok(())
     }
 
+    fn replay_update_managed_links(&self, from: &str, to: &str, src_is_dir: bool, src_is_managed: bool, dst_is_managed: bool) {
+        if !src_is_dir {
+            if !src_is_managed && !dst_is_managed { return; }
+            let mut ml = self.managed_links.write().unwrap();
+            ml.remove(to);
+            if let Some(v) = ml.remove(from) { ml.insert(to.to_string(), v); }
+            return;
+        }
+        let prefix = format!("{from}/");
+        let mut ml = self.managed_links.write().unwrap();
+        let moved: Vec<(String, String)> = ml.range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, v) in moved {
+            ml.remove(&k);
+            if let Some(rest) = k.strip_prefix(&prefix) { ml.insert(format!("{to}/{rest}"), v); }
+        }
+    }
+
     fn replay_rename_inner(
         &self,
         old_parent: u64,
         old_name: &str,
         new_parent: u64,
         new_name: &str,
-    ) -> VfsResult<bool> {
+    ) -> VfsResult<(bool, bool, bool)> {
         let old_pnode = self.slab.get(old_parent).ok_or(VfsError::NotFound)?;
         let new_pnode = self.slab.get(new_parent).ok_or(VfsError::NotFound)?;
         let src = self.resolve_child(old_parent, old_name, false)?;
+        let src_is_dir = src.kind == FileType::Directory;
+        let src_is_managed = src.state.lock().unwrap().is_managed_link;
         let dst_is_managed = self.resolve_child(new_parent, new_name, false)
             .ok().is_some_and(|d| d.state.lock().unwrap().is_managed_link);
         let src_shadows = self.has_lower_entry(&old_pnode, old_name).unwrap_or(false);
@@ -3025,7 +3047,7 @@ impl LineVfs {
             }
         }
         self.finalize_renamed_inode(&src, new_parent, new_name, promoted_link, dst_had_lower);
-        Ok(dst_is_managed)
+        Ok((src_is_dir, src_is_managed, dst_is_managed))
     }
 
     /// Replay of a removal of `path`. `whiteout`: it hides the lower entry there and is a change.
