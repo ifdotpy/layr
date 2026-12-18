@@ -9,12 +9,14 @@ pub mod cargo;
 pub mod exec;
 pub mod ninja;
 pub mod node;
+mod origin;
 pub mod registry;
 
 pub use cargo::CargoAdapter;
 pub use exec::NoopAdapter;
 pub use ninja::NinjaAdapter;
 pub use node::NodeAdapter;
+pub use origin::{adapter_evidence, CacheOriginMeta, Evidence, Stamp, CACHE_META_FILE, ORIGIN_VERSION};
 pub(crate) use exec::ExecutableAdapter;
 
 const MTIME_SAFETY_MARGIN_SECS: i64 = 2;
@@ -70,7 +72,7 @@ pub(crate) fn checkout_revisions(root: &Path, paths: &[&str]) -> Option<String> 
 }
 
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -97,9 +99,13 @@ impl PlatformKey {
         Self::for_workspace(adapter, Path::new("."))
     }
 
+    /// Adapters that need build evidence use their own namespace (`ORIGIN_VERSION`): a reader
+    /// never sees rows written without that evidence, and older readers never see these rows.
     pub fn for_workspace(adapter: &str, root: &Path) -> Self {
-        let key = adapter_for_name(adapter).identity(adapter, root)
+        let handler = adapter_for_name(adapter);
+        let key = handler.identity(adapter, root)
             .unwrap_or_else(|| if adapter.is_empty() { "none".into() } else { adapter.to_ascii_lowercase() });
+        let key = if handler.evidence() == Evidence::None { key } else { format!("v{ORIGIN_VERSION}/{key}") };
         Self::exact(std::env::consts::OS, std::env::consts::ARCH, key)
     }
 
@@ -178,65 +184,11 @@ pub fn adapter_is_mtime_based(adapter: &str) -> bool {
     adapter_for_name(adapter).uses_mtime()
 }
 
-/// Sidecar metadata stored inside content-addressed cache trees so relocation adapters
-/// know where the cache originated without mutating the SQLite schema.
-pub const CACHE_META_FILE: &str = ".layr-cache-meta.json";
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CacheOriginMeta {
-    pub origin_root: Option<String>,
-    pub adapter: String,
-    pub baseline_mtime: i64,
-    #[serde(default)]
-    pub lockfile_hash: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub platform: Option<PlatformKey>,
-    /// Source revision of a saved build, retained when copying a live directory.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_commit: Option<String>,
-    /// Moving a graph within a checkout changes the meaning of its relative inputs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub graph_path: Option<PathBuf>,
-}
-
-impl CacheOriginMeta {
-    /// Never label an existing build with a different compiler or graph location.
-    pub fn check_save(dir: &Path, path: Option<&Path>, platform: &PlatformKey) -> Result<()> {
-        let Some(saved) = Self::load(dir)? else { return Ok(()); };
-        if let Some(path) = path { saved.check_path(path)?; }
-        if saved.platform.is_some_and(|p| p != *platform) {
-            bail!("toolchain_changed: start a clean build before saving {}", dir.display());
-        }
-        Ok(())
-    }
-
-    pub(crate) fn check_path(&self, path: &Path) -> Result<()> {
-        if let Some(old) = &self.graph_path && old != path {
-            bail!("cache_path_changed: {} moved to {}. Regenerate the build graph", old.display(), path.display());
-        }
-        Ok(())
-    }
-
-    pub fn load(cache_dir: &Path) -> Result<Option<Self>> {
-        let p = cache_dir.join(CACHE_META_FILE);
-        match p.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-            Ok(m) if !m.is_file() => bail!("unsafe cache metadata {}", p.display()),
-            Ok(_) => {}
-        }
-        let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
-        let meta: Self =
-            serde_json::from_str(&raw).with_context(|| format!("parse {}", p.display()))?;
-        Ok(Some(meta))
-    }
-
-    pub fn save(&self, cache_dir: &Path) -> Result<()> {
-        let p = cache_dir.join(CACHE_META_FILE);
-        let bytes = serde_json::to_vec_pretty(self)?;
-        if p.symlink_metadata().is_ok_and(|m| m.is_symlink()) { bail!("unsafe cache metadata link {}", p.display()); }
-        crate::cache_common::write_output_file_atomic(&p, &bytes, "meta", false)
-    }
+/// Private `run --work` slots keep managed timestamp graphs. One predicate gates the mutation
+/// scan, the slot restore and the slot save.
+pub fn work_slot_eligible(adapter: &str) -> bool {
+    let handler = adapter_for_name(adapter);
+    handler.uses_mtime() && !handler.in_workspace()
 }
 
 /// Context passed to a `CacheAdapter` when materializing a warm cache into a line.
@@ -252,6 +204,8 @@ pub struct RelocateContext {
     pub cache_rel_path: String,
     /// Baseline mtime (unix seconds) recorded when the cache was saved.
     pub baseline_mtime: i64,
+    /// The cache's record as the caller read it before relocation.
+    pub origin: Option<CacheOriginMeta>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -266,13 +220,7 @@ pub struct RelocateReport {
     pub warnings: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SweepReport {
-    pub removed_files: usize,
-    pub freed_bytes: u64,
-}
-
-/// Build-system-specific relocation and maintenance contract (ADR-0006).
+/// Build-system-specific relocation contract (ADR-0006).
 pub trait CacheAdapter: Send + Sync {
     fn name(&self) -> &'static str;
 
@@ -291,12 +239,12 @@ pub trait CacheAdapter: Send + Sync {
     fn hotness_tier(&self, _ancestors: &[&str], _name: &str) -> u8 { 3 }
 
     fn uses_mtime(&self) -> bool { false }
+    fn evidence(&self) -> Evidence { if self.uses_mtime() { Evidence::History } else { Evidence::None } }
     fn allows_partial_work_cache(&self) -> bool { false }
     fn in_workspace(&self) -> bool { false }
 
     /// Some adapters verify dependencies in the destination checkout after mount.
     fn needs_workspace(&self) -> bool { false }
-    fn capture_inputs(&self, _root: Option<&Path>, _cache_rel_path: Option<&Path>, _meta: &mut CacheOriginMeta) -> Result<()> { Ok(()) }
 
     /// Validate and (where needed) relocate build metadata in `ctx.cache_dir`.
     /// Returning `Err` signals `CacheManager` to fall back cleanly to a cold cache directory.
@@ -311,9 +259,6 @@ pub trait CacheAdapter: Send + Sync {
         }
         Ok(Vec::new())
     }
-
-    /// Remove stale/orphaned artifacts inside `cache_dir` while preserving live units.
-    fn sweep(&self, _cache_dir: &Path) -> Result<SweepReport> { Ok(SweepReport::default()) }
 }
 
 pub(crate) const C_DRIVERS: [&str; 6] = ["clang", "clang++", "cc", "c++", "gcc", "g++"];
@@ -335,7 +280,7 @@ pub fn adapter_for_name(name: &str) -> Box<dyn CacheAdapter> {
     let key = name.to_ascii_lowercase();
     match registry::resolve_alias(&key) {
         Some(("cargo", _)) => Box::new(CargoAdapter),
-        Some(("node", _)) => Box::new(NodeAdapter),
+        Some(("node", canonical)) => Box::new(NodeAdapter(canonical)),
         Some(("ninja", _)) => Box::new(NinjaAdapter),
         Some(("exec", canonical)) => Box::new(ExecutableAdapter(canonical)),
         _ => Box::new(NoopAdapter),
@@ -354,20 +299,10 @@ pub(crate) fn set_clean_mtime(path: &Path, orig_mtime: Option<SystemTime>, basel
     Ok(())
 }
 
-pub(crate) fn dir_disk_usage(path: &Path) -> (usize, u64) {
-    let (mut files, mut bytes) = (0usize, 0u64);
-    for e in fs::read_dir(path).into_iter().flatten().flatten() {
-        let p = e.path();
-        if let Ok(ft) = e.file_type() {
-            if ft.is_dir() {
-                let (sf, sb) = dir_disk_usage(&p);
-                files += sf;
-                bytes += sb;
-            } else {
-                files += 1;
-                bytes += fs::symlink_metadata(&p).map(|m| m.len()).unwrap_or(0);
-            }
-        }
-    }
-    (files, bytes)
+pub(crate) fn dir_disk_usage(path: &Path) -> u64 {
+    fs::read_dir(path).into_iter().flatten().flatten().map(|e| match e.file_type() {
+        Ok(ft) if ft.is_dir() => dir_disk_usage(&e.path()),
+        Ok(_) => fs::symlink_metadata(e.path()).map(|m| m.len()).unwrap_or(0),
+        Err(_) => 0,
+    }).sum()
 }

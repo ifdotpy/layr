@@ -20,12 +20,12 @@
 
 mod clang;
 use crate::cache_common::{
-    action_cache_prefix_totals, command_version_output, find_makefile_rule_colon,
-    is_native_executable_binary, lookup_action_oid, read_json_counters, resolve_under,
-    run_passthrough, tokenize_makefile_prereqs, touch_action_keys, update_json_counters,
-    upsert_action_row, ResponseFiles,
+    find_makefile_rule_colon, is_native_executable_binary, lookup_action_oid, read_json_file,
+    resolve_under, run_passthrough, tokenize_makefile_prereqs, touch_action_keys,
+    upsert_action_row, write_json_file, write_output_file_atomic, ResponseFiles,
 };
-use crate::digest_cache::{file_stat_key, hash_file_blake3, hash_file_blake3_cached, FileStatKey};
+use crate::digest_cache::{hash_file_blake3, hash_file_blake3_cached};
+use layr_objects::fsutil::FileStatKey;
 use anyhow::{anyhow, bail, Context, Result};
 use layr_core::{now_unix, ProjectDb};
 use layr_objects::{ObjectId, ObjectPool};
@@ -250,9 +250,11 @@ impl ActionCache {
         args: &[String],
         remote: Option<&dyn ActionCacheRemote>,
     ) -> i32 {
-        crate::cache_common::exec_with_passthrough(args, || {
-            Self::exec_compiler_detailed_with_remote(pool, db, args, remote)
-        })
+        match Self::exec_compiler_detailed_with_remote(pool, db, args, remote) {
+            Ok(outcome) => outcome.exit_code(),
+            Err(_) if args.is_empty() => 1,
+            Err(_) => run_passthrough(&args[0], &args[1..]).unwrap_or(1),
+        }
     }
 
     /// Detailed variant returning whether the command was a `Hit`, `Miss`, or `Passthrough`.
@@ -413,31 +415,32 @@ impl ActionCache {
                 Ok(ActionExecOutcome::Passthrough { exit_code: code })
             }
             ActionLookupOutcome::Miss(prepared) => {
-                crate::cache_common::run_and_store_miss(
-                    compiler,
-                    compiler_args,
-                    prepared.action_key.clone(),
-                    || {
-                        let _ = bump_counter(db, CounterKind::Miss);
-                    },
-                    || {
-                        let Some((key, oid, payload)) = Self::store_prepared(pool, db, &prepared)? else {
-                            return Ok(None);
-                        };
-                        if let Some(rem) = remote && !rem.put_action(&key, &oid, &payload) {
-                            Self::record_remote_error(db);
-                        }
-                        Ok(Some((key, oid)))
-                    },
-                )
+                let exit_code = run_passthrough(compiler, compiler_args)?;
+                if exit_code != 0 {
+                    let _ = bump_counter(db, CounterKind::Miss);
+                    return Ok(ActionExecOutcome::Miss { key: prepared.action_key, object_id: ObjectId::ZERO, exit_code });
+                }
+                let Some((key, object_id, payload)) = Self::store_prepared(pool, db, &prepared)? else {
+                    return Ok(ActionExecOutcome::Miss { key: prepared.action_key, object_id: ObjectId::ZERO, exit_code });
+                };
+                if let Some(rem) = remote && !rem.put_action(&key, &object_id, &payload) {
+                    Self::record_remote_error(db);
+                }
+                Ok(ActionExecOutcome::Miss { key, object_id, exit_code })
             }
         }
     }
 
     /// Read compiler action cache hit/miss/passthrough counters and stored entry totals.
     pub fn stats(db: &ProjectDb) -> Result<ActionCacheStats> {
-        let counters: PersistedCounters = read_json_counters(db, STATS_FILE_NAME);
-        let (stored_entries, stored_bytes) = action_cache_prefix_totals(db, "cc:%")?;
+        let counters: PersistedCounters = read_json_file(&db.path().with_file_name(STATS_FILE_NAME));
+        let (stored_entries, stored_bytes) = db.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM action_cache WHERE key LIKE 'cc:%'",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?.max(0) as usize, r.get::<_, i64>(1)?.max(0) as u64)),
+            )?)
+        })?;
         Ok(ActionCacheStats {
             hits: counters.hits,
             direct_hits: counters.direct_hits,
@@ -454,7 +457,7 @@ impl ActionCache {
     /// Reset hit/miss/passthrough counters to zero.
     #[cfg(test)]
     pub fn zero_stats(db: &ProjectDb) -> Result<()> {
-        crate::cache_common::write_json_counters(db, STATS_FILE_NAME, &PersistedCounters::default())
+        update_counters(db, |c| *c = PersistedCounters::default())
     }
 }
 
@@ -738,14 +741,7 @@ fn parse_cacheable_compile(
         return Err("not a C/C++ compiler driver".into());
     }
 
-    let (args, response_files) = ResponseFiles::expand(args, cwd, |text| {
-        // GCC and Clang agree on space, tab, CR and LF, but not VT, FF or quoting rules.
-        if text.contains(['"', '\'', '\\', '\x0b', '\x0c']) {
-            return None;
-        }
-        Some(text.split_ascii_whitespace().collect())
-    })
-    .ok_or("unsupported response file")?;
+    let (args, response_files) = ResponseFiles::expand(args, cwd).ok_or("unsupported response file")?;
     let value = |i: usize| args.get(i + 1).ok_or_else(|| format!("flag {} without a value", args[i]));
     let mut has_c = false;
     let mut explicit_compilation_dir = false;
@@ -1282,19 +1278,9 @@ fn restore_cc_outputs(
 ) -> Result<()> {
     if let Some(dest) = dep_file {
         let text = dep_text.context("missing depfile content")?;
-        crate::cache_common::write_output_file_atomic(
-            &resolve_under(cwd, dest),
-            text.as_bytes(),
-            "layr-cc",
-            false,
-        )?;
+        write_output_file_atomic(&resolve_under(cwd, dest), text.as_bytes(), "layr-cc")?;
     }
-    crate::cache_common::write_output_file_atomic(
-        &resolve_under(cwd, output_file),
-        obj_bytes,
-        "layr-cc",
-        false,
-    )
+    write_output_file_atomic(&resolve_under(cwd, output_file), obj_bytes, "layr-cc")
 }
 
 fn lookup_or_fetch_artifact(
@@ -1314,7 +1300,7 @@ fn lookup_or_fetch_artifact(
         && let Ok(raw) = pool.get_blob(&oid)
         && let Ok(obj_bytes) = decode_artifact(&raw)
     {
-        restore(&obj_bytes)?;
+        restore(obj_bytes)?;
         match direct_key {
             Some(dk) => touch_action_keys(db, &[key, dk]),
             None => touch_action_keys(db, &[key]),
@@ -1322,20 +1308,22 @@ fn lookup_or_fetch_artifact(
         let _ = bump_counter(db, local_counter);
         return Ok(Some(oid));
     }
-    let Some((oid, raw_len, obj_bytes)) = crate::cache_common::fetch_remote_verified(
-        pool,
-        remote,
-        key,
-        None,
-        decode_artifact,
-        || {
-            let _ = bump_counter(db, CounterKind::RemoteError);
-        },
-    ) else {
+    let Some(rem) = remote else { return Ok(None) };
+    let hit = match rem.get_action(key) {
+        RemoteActionGet::Miss => return Ok(None),
+        RemoteActionGet::Error => None,
+        RemoteActionGet::Hit(oid, raw) => Some((oid, raw)),
+    };
+    // The decoded object borrows the frame, so a hit holds one copy through restore.
+    let verified = hit.as_ref().and_then(|(oid, raw)| {
+        decode_artifact(raw).ok().filter(|_| pool.put_blob(raw).is_ok_and(|stored| stored == *oid)).map(|obj| (*oid, raw, obj))
+    });
+    let Some((oid, raw, obj_bytes)) = verified else {
+        let _ = bump_counter(db, CounterKind::RemoteError);
         return Ok(None);
     };
-    restore(&obj_bytes)?;
-    upsert_action_row(db, key, &oid, raw_len as i64)?;
+    restore(obj_bytes)?;
+    upsert_action_row(db, key, &oid, raw.len() as i64)?;
     let _ = bump_counter(db, remote_counter);
     Ok(Some(oid))
 }
@@ -1378,15 +1366,14 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
     > = OnceLock::new();
 
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let now = now_unix();
     let mut file = fs::File::open(&canon).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() {
         return None;
     }
-    let stat_key = file_stat_key(&meta);
-    let now = now_unix();
-    let safe_to_cache = crate::digest_cache::stat_is_outside_racy_window(&stat_key, now)
-        && crate::digest_cache::dev_has_trusted_ctime(stat_key.dev, &file);
+    let stat_key = FileStatKey::of(&meta);
+    let safe_to_cache = stat_key.trusted(&file, now);
 
     let mem = MEM_CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
     if safe_to_cache
@@ -1400,7 +1387,7 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
     let cache_path = db.path().with_file_name(PROFILE_DIGESTS_FILE_NAME);
     let path_key = canon.to_string_lossy().to_string();
     if safe_to_cache {
-        let map: BTreeMap<String, CachedProfileDigest> = crate::cache_common::read_json_file(&cache_path);
+        let map: BTreeMap<String, CachedProfileDigest> = read_json_file(&cache_path);
         if let Some(entry) = map.get(&path_key)
             && (entry.dev, entry.ino, entry.size, entry.mtime_secs, entry.mtime_nanos, entry.ctime_secs, entry.ctime_nanos)
                 == (stat_key.dev, stat_key.ino, stat_key.size, stat_key.mtime_secs, stat_key.mtime_nanos, stat_key.ctime_secs, stat_key.ctime_nanos)
@@ -1428,7 +1415,7 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
         && file
             .metadata()
             .ok()
-            .is_some_and(|m2| file_stat_key(&m2) == stat_key);
+            .is_some_and(|m2| FileStatKey::of(&m2) == stat_key);
     if stable_after {
         if let Ok(mut guard) = mem.write() {
             if guard.len() >= 1024 {
@@ -1438,7 +1425,7 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
         }
         let lock = PROFILE_DIGESTS_LOCK.get_or_init(|| Mutex::new(()));
         if let Ok(_guard) = lock.lock() {
-            let mut map: BTreeMap<String, CachedProfileDigest> = crate::cache_common::read_json_file(&cache_path);
+            let mut map: BTreeMap<String, CachedProfileDigest> = read_json_file(&cache_path);
             map.insert(
                 path_key,
                 CachedProfileDigest {
@@ -1452,15 +1439,14 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
                     blake3: digest.clone(),
                 },
             );
-            crate::cache_common::write_json_file(&cache_path, &map, "prof");
+            write_json_file(&cache_path, &map, "prof");
         }
     }
     Some(digest)
 }
 
 // Compiler version probing & live preprocessor execution
-// (File BLAKE3 stat-cached hashing lives in `crate::digest_cache` so both
-// `layr-cc` and `layr-rustc` share identical ctime + FUSE-safe soundness rules.)
+// (File BLAKE3 stat-cached hashing lives in `crate::digest_cache`.)
 
 fn probe_compiler_version_live(
     compiler: &str,
@@ -1476,7 +1462,14 @@ fn probe_compiler_version_live(
             cmd.env_remove(var);
         }
     }
-    command_version_output(&mut cmd)
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    [&out.stdout, &out.stderr]
+        .into_iter()
+        .map(|bytes| String::from_utf8_lossy(bytes).trim().to_string())
+        .find(|text| !text.is_empty())
 }
 
 /// Content-addressed compiler fingerprint (`blake3:<hex>\n<--version>`).
@@ -1507,7 +1500,7 @@ fn compiler_version_fingerprint(
 
     let cache_path = db.path().with_file_name(COMPILER_DIGESTS_FILE_NAME);
     let path_key = format!("{compiler}\0{}", resolved.display());
-    let mut map: BTreeMap<String, CachedCompilerDigest> = crate::cache_common::read_json_file(&cache_path);
+    let mut map: BTreeMap<String, CachedCompilerDigest> = read_json_file(&cache_path);
 
     if let Some(entry) = map.get(&path_key).cloned()
         && (entry.len, entry.mtime_secs, entry.mtime_nanos) == (len, mtime_secs, mtime_nanos)
@@ -1520,7 +1513,7 @@ fn compiler_version_fingerprint(
             let mut updated = entry.clone();
             updated.version_output = Some(combined.clone());
             map.insert(path_key, updated);
-            crate::cache_common::write_json_file(&cache_path, &map, "comp");
+            write_json_file(&cache_path, &map, "comp");
         }
         return Some(format!("blake3:{}\n{combined}", entry.blake3));
     }
@@ -1538,7 +1531,7 @@ fn compiler_version_fingerprint(
                     version_output: is_native.then(|| combined.clone()),
                 },
             );
-            crate::cache_common::write_json_file(&cache_path, &map, "comp");
+            write_json_file(&cache_path, &map, "comp");
             format!("blake3:{digest}")
         }
         Err(_) => format!("{}|{}|{}", resolved.display(), len, mtime_secs),
@@ -1558,7 +1551,7 @@ fn encode_artifact(obj_bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn decode_artifact(raw: &[u8]) -> Result<Vec<u8>> {
+fn decode_artifact(raw: &[u8]) -> Result<&[u8]> {
     if raw.len() < 12 || &raw[..4] != ARTIFACT_MAGIC {
         bail!("invalid action cache artifact frame");
     }
@@ -1569,7 +1562,7 @@ fn decode_artifact(raw: &[u8]) -> Result<Vec<u8>> {
     if raw.len() != expected {
         bail!("corrupted action cache artifact size");
     }
-    Ok(raw[12..].to_vec())
+    Ok(&raw[12..])
 }
 
 #[derive(Clone, Copy)]
@@ -1594,7 +1587,7 @@ fn bump_counter(db: &ProjectDb, kind: CounterKind<'_>) -> Result<()> {
         }
         CounterKind::RemoteError => {}
     }
-    update_json_counters(db, STATS_FILE_NAME, |c: &mut PersistedCounters| match kind {
+    update_counters(db, |c| match kind {
         CounterKind::Hit => c.hits += 1,
         CounterKind::DirectHit => {
             c.hits += 1;
@@ -1622,6 +1615,17 @@ fn bump_counter(db: &ProjectDb, kind: CounterKind<'_>) -> Result<()> {
             *reasons.entry(key.to_string()).or_default() += 1;
         }
     })
+}
+
+// Each compiler wrapper is a separate process. Lock a stable sibling because
+// the JSON file itself is replaced atomically on every update.
+fn update_counters(db: &ProjectDb, mutate: impl FnOnce(&mut PersistedCounters)) -> Result<()> {
+    let path = db.path().with_file_name(STATS_FILE_NAME);
+    let lock = fs::File::options().create(true).truncate(false).read(true).write(true).open(path.with_extension("lock"))?;
+    lock.lock()?;
+    let mut counters: PersistedCounters = read_json_file(&path);
+    mutate(&mut counters);
+    write_output_file_atomic(&path, &serde_json::to_vec(&counters)?, "stats")
 }
 
 #[cfg(all(test, unix))]

@@ -30,14 +30,8 @@ jobs:
             {
               include: [
                 {
-                  row: "floor-relocate",
-                  rust: req(.floor_by_op["cargo:relocate:cargo"]; "cargo:relocate:cargo"),
-                  pnpm: req(.floor.pnpm; "floor.pnpm"),
-                  npm:  req(.floor.npm;  "floor.npm")
-                },
-                {
-                  row: "floor-sweep",
-                  rust: req(.floor_by_op["cargo:sweep:cargo"]; "cargo:sweep:cargo"),
+                  row: "floor",
+                  rust: req(.floor.cargo; "floor.cargo"),
                   pnpm: req(.floor.pnpm; "floor.pnpm"),
                   npm:  req(.floor.npm;  "floor.npm")
                 },

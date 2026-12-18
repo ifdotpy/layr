@@ -63,7 +63,7 @@ When `LayrFS` serves a `read()` for an object not yet present in `~/.layr/object
 Because `LayrFS` intercepts all mutations to every mounted `Line`'s upper layer, `layr-vfs-core` maintains an exact `dirty_inodes` set per active local `Line`:
 
 - **`layr status` overlap radar** runs in `O(dirty_files_in_this_line)` (`< 5 ms`), immediately warning when another active local agent is modifying the same file(s) — without branch scans or mandatory path-locking ceremonies.
-- **Built-in `git fsmonitor` v2 hook** answers Git directly from `dirty_inodes` in `< 1 ms` (outperforming native Git and eliminating `FSEvents`/`inotify` watcher limits on 400k-file trees), and provides exact dirty-file invalidation for `retest` and `layr watch`.
+- **Built-in `git fsmonitor` v2 hook** answers Git directly from `dirty_inodes` in `< 1 ms` (outperforming native Git and eliminating `FSEvents`/`inotify` watcher limits on 400k-file trees), and provides exact dirty-file invalidation for `layr watch`.
 
 ## Consequences
 

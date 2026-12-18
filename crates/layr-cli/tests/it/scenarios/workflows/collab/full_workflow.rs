@@ -3,7 +3,7 @@ use std::process::Command;
 use crate::support::{layr_bin, layr_ok, run_layr, tmp_dir};
 
 #[test]
-fn cli_full_workflow_layers_checkpoints_overlap_retest_queue_and_import_v1() {
+fn cli_full_workflow_layers_checkpoints_overlap_queue_and_import_v1() {
     let home = tmp_dir("workflow");
 
     // 1. Doctor & Peer ID
@@ -61,18 +61,7 @@ fn cli_full_workflow_layers_checkpoints_overlap_retest_queue_and_import_v1() {
     // Restore clean `main/app.txt` before landing `agent-1`'s change to `app.txt` via queue.
     fs::write(main_dir.join("app.txt"), "hello v2\n").unwrap();
 
-    // 6. Retest memoization (1st miss -> 2nd CACHED_PASS)
-    let r1 = layr_ok(&home,
-            Some(&a1_dir),
-            &["cache", "retest", "unit-smoke", "--input", "app.txt", "--", "sh", "-c", "echo RAN_TEST"],);
-    assert!(r1.contains("RAN_TEST"));
-    let r2 = layr_ok(&home,
-            Some(&a1_dir),
-            &["cache", "retest", "unit-smoke", "--input", "app.txt", "--", "sh", "-c", "echo SHOULD_NOT_RUN"],);
-    assert!(r2.contains("CACHED_PASS"));
-    assert!(!r2.contains("SHOULD_NOT_RUN"));
-
-    // 7. layr-cc multicall symlink dispatch (non-C command passes through transparently)
+    // 6. layr-cc multicall symlink dispatch (non-C command passes through transparently)
     let cc_dir = tmp_dir("cc-symlink");
     let cc_link = cc_dir.join("layr-cc");
     #[cfg(unix)]
@@ -86,7 +75,7 @@ fn cli_full_workflow_layers_checkpoints_overlap_retest_queue_and_import_v1() {
     assert!(cc_out.status.success());
     assert!(String::from_utf8_lossy(&cc_out.stdout).contains("LAYR_CC_OK"));
 
-    // 8. Run (normal + OS --sandbox --no-private --no-net) + Speculative Merge Queue + Op Log
+    // 7. Run (normal + OS --sandbox --no-private --no-net) + Speculative Merge Queue + Op Log
     layr_ok(&home, Some(&a1_dir), &["commit", "--layer", "main", "-m", "agent fix"]);
     let run_out = layr_ok(&home, Some(&a1_dir), &["run", "@", "--", "cat", "app.txt"]);
     assert!(run_out.contains("edit-from-agent-1"));
@@ -113,7 +102,7 @@ fn cli_full_workflow_layers_checkpoints_overlap_retest_queue_and_import_v1() {
     let op_out = layr_ok(&home, Some(&a1_dir), &["op", "log"]);
     assert!(!op_out.trim().is_empty());
 
-    // 9. One-shot non-destructive `migrate-v1 --verify` from a realistic Layr v1 store layout
+    // 8. One-shot non-destructive `migrate-v1 --verify` from a realistic Layr v1 store layout
     //    (`projects/legacy-app/git`, `meta/db/layr.sqlite`, `refs/layr/states/<display>`, dirty files, config!)
     let v1_store = tmp_dir("v1-store");
     let v1_work = tmp_dir("v1-work");
@@ -195,7 +184,7 @@ fn cli_full_workflow_layers_checkpoints_overlap_retest_queue_and_import_v1() {
     .to_string();
     assert_eq!(v2_sha, expected_sha, "migrate-v1 MUST preserve exact native .git SHA-1 parity!");
 
-    // 10. GC stats & GC run
+    // 9. GC stats & GC run
     let gc_stats = layr_ok(&home, Some(&main_dir), &["gc", "--stats"]);
     assert!(gc_stats.contains("ObjectPool:"));
     layr_ok(&home, Some(&main_dir), &["gc", "--grace-secs", "0"]);

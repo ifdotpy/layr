@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+layr-api.workspace = true
 layr-objects.workspace = true
 layr-core.workspace = true
 anyhow.workspace = true

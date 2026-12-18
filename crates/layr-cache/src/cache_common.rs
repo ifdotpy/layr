@@ -1,6 +1,6 @@
-//! Shared SQLite `action_cache` table helpers, atomic output writers, binary magic detection,
-//! subprocess passthrough, and persisted JSON counter utilities used by both `layr-cc`
-//! (`action_cache.rs`) and `layr-rustc` (`rustc_cache.rs`).
+//! SQLite `action_cache` table helpers, atomic output writers, binary magic detection,
+//! subprocess passthrough, response files and dep-file parsing for `layr-cc`
+//! (`action_cache.rs`) and the build-graph adapters.
 
 use anyhow::{Context, Result};
 use layr_core::{now_unix, ProjectDb};
@@ -19,16 +19,6 @@ static COMMON_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn resolve_under(cwd: &Path, p: &Path) -> PathBuf {
     if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) }
-}
-
-pub(crate) fn action_cache_prefix_totals(db: &ProjectDb, like_pattern: &str) -> Result<(usize, u64)> {
-    db.read(|conn| {
-        Ok(conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM action_cache WHERE key LIKE ?1",
-            params![like_pattern],
-            |r| Ok((r.get::<_, i64>(0)?.max(0) as usize, r.get::<_, i64>(1)?.max(0) as u64)),
-        )?)
-    })
 }
 
 /// Find the first unescaped rule colon in a Makefile `.d` line (skipping Windows `C:\...` drive colons).
@@ -235,6 +225,8 @@ pub(crate) fn upsert_action_row(
 
 /// Expand before option parsing (including values such as `-D @definitions`), only for
 /// lookup. The compiler always receives the original argv and reopens the files on a miss.
+/// Only whitespace-separated arguments are expanded: GCC and Clang agree on space, tab, CR
+/// and LF, but not on VT, FF, quoting, escapes or nested response files.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct ResponseFiles(Vec<(PathBuf, String)>);
 
@@ -243,11 +235,7 @@ impl ResponseFiles {
         self.0.is_empty()
     }
 
-    pub(crate) fn expand<'a>(
-        args: &'a [String],
-        cwd: &Path,
-        decode: fn(&str) -> Option<Vec<&str>>,
-    ) -> Option<(Cow<'a, [String]>, Self)> {
+    pub(crate) fn expand<'a>(args: &'a [String], cwd: &Path) -> Option<(Cow<'a, [String]>, Self)> {
         if !args.iter().any(|a| a.starts_with('@')) {
             return Some((Cow::Borrowed(args), Self::default()));
         }
@@ -268,12 +256,12 @@ impl ResponseFiles {
             let mut text = String::new();
             fs::File::open(&path).ok()?.take(remaining + 1).read_to_string(&mut text).ok()?;
             remaining = remaining.checked_sub(text.len() as u64)?;
-            if text.starts_with('\u{feff}') || text.contains('\0') {
+            if text.starts_with('\u{feff}') || text.contains(['\0', '"', '\'', '\\', '\x0b', '\x0c']) {
                 return None;
             }
-            for token in decode(&text)? {
+            for token in text.split_ascii_whitespace() {
                 if token.starts_with('@') {
-                    return None; // Compiler-specific nesting and escaping rules.
+                    return None;
                 }
                 expanded.push(token.to_owned());
             }
@@ -309,19 +297,6 @@ pub(crate) fn touch_action_keys(db: &ProjectDb, keys: &[&str]) {
     });
 }
 
-pub(crate) fn command_version_output(cmd: &mut Command) -> Option<String> {
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    if !stdout.trim().is_empty() {
-        return Some(stdout.trim().to_string());
-    }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    (!stderr.trim().is_empty()).then(|| stderr.trim().to_string())
-}
-
 pub(crate) fn is_native_executable_binary(path: &Path) -> bool {
     let Ok(mut f) = fs::File::open(path) else {
         return false;
@@ -342,12 +317,7 @@ pub(crate) fn is_native_executable_binary(path: &Path) -> bool {
     ) || &magic[..2] == b"MZ"
 }
 
-pub(crate) fn write_output_file_atomic(
-    path: &Path,
-    bytes: &[u8],
-    tag: &str,
-    executable: bool,
-) -> Result<()> {
+pub(crate) fn write_output_file_atomic(path: &Path, bytes: &[u8], tag: &str) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -365,13 +335,6 @@ pub(crate) fn write_output_file_atomic(
     ));
     let mut file = fs::File::create_new(&tmp).with_context(|| format!("create temp {}", tmp.display()))?;
     let written = file.write_all(bytes);
-    #[cfg(unix)]
-    if executable {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o755));
-    }
-    #[cfg(not(unix))]
-    let _ = executable;
     drop(file);
     if let Err(e) = written.and_then(|_| fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
@@ -389,121 +352,8 @@ pub(crate) fn read_json_file<T: DeserializeOwned + Default>(path: &Path) -> T {
 
 pub(crate) fn write_json_file<T: Serialize>(path: &Path, value: &T, tag: &str) {
     if let Ok(bytes) = serde_json::to_vec(value) {
-        let _ = write_output_file_atomic(path, &bytes, tag, false);
+        let _ = write_output_file_atomic(path, &bytes, tag);
     }
-}
-
-pub(crate) fn run_and_store_miss(
-    compiler: &str,
-    compiler_args: &[String],
-    fallback_key: String,
-    on_compile_failed: impl FnOnce(),
-    store_and_push: impl FnOnce() -> Result<Option<(String, ObjectId)>>,
-) -> Result<crate::action_cache::ActionExecOutcome> {
-    let exit_code = run_passthrough(compiler, compiler_args)?;
-    if exit_code != 0 {
-        on_compile_failed();
-        return Ok(crate::action_cache::ActionExecOutcome::Miss {
-            key: fallback_key,
-            object_id: ObjectId::ZERO,
-            exit_code,
-        });
-    }
-    let (key, object_id) = match store_and_push()? {
-        Some(stored) => stored,
-        None => (fallback_key, ObjectId::ZERO),
-    };
-    Ok(crate::action_cache::ActionExecOutcome::Miss {
-        key,
-        object_id,
-        exit_code: 0,
-    })
-}
-
-pub(crate) fn exec_with_passthrough(
-    args: &[String],
-    detailed: impl FnOnce() -> Result<crate::action_cache::ActionExecOutcome>,
-) -> i32 {
-    match detailed() {
-        Ok(outcome) => outcome.exit_code(),
-        Err(_) => {
-            if args.is_empty() {
-                return 1;
-            }
-            run_passthrough(&args[0], &args[1..]).unwrap_or(1)
-        }
-    }
-}
-
-pub(crate) fn fetch_remote_verified<T>(
-    pool: &layr_objects::ObjectPool,
-    remote: Option<&dyn crate::action_cache::ActionCacheRemote>,
-    key: &str,
-    skip_oid: Option<ObjectId>,
-    decode: impl FnOnce(&[u8]) -> Result<T>,
-    on_error: impl FnOnce(),
-) -> Option<(ObjectId, usize, T)> {
-    let rem = remote?;
-    match rem.get_action(key) {
-        crate::action_cache::RemoteActionGet::Hit(expected_oid, raw) if skip_oid != Some(expected_oid) => {
-            if let Ok(decoded) = decode(&raw)
-                && let Ok(stored_oid) = pool.put_blob(&raw)
-                && stored_oid == expected_oid
-            {
-                return Some((stored_oid, raw.len(), decoded));
-            }
-            on_error();
-        }
-        crate::action_cache::RemoteActionGet::Error => on_error(),
-        crate::action_cache::RemoteActionGet::Hit(..) | crate::action_cache::RemoteActionGet::Miss => {}
-    }
-    None
-}
-
-pub(crate) fn read_json_counters<T: DeserializeOwned + Default>(
-    db: &ProjectDb,
-    file_name: &str,
-) -> T {
-    read_json_file(&db.path().with_file_name(file_name))
-}
-
-// Each compiler wrapper is a separate process. Lock a stable sibling because
-// the JSON file itself is replaced atomically on every update.
-fn lock_counters(db: &ProjectDb, file_name: &str) -> Result<fs::File> {
-    let path = db.path().with_file_name(file_name).with_extension("lock");
-    let file = fs::File::options().create(true).truncate(false).read(true).write(true).open(path)?;
-    file.lock()?;
-    Ok(file)
-}
-
-#[cfg(test)]
-pub(crate) fn write_json_counters<T: Serialize>(
-    db: &ProjectDb,
-    file_name: &str,
-    value: &T,
-) -> Result<()> {
-    let _guard = lock_counters(db, file_name)?;
-    write_json_counters_unlocked(db, file_name, value)
-}
-
-pub(crate) fn update_json_counters<T: Serialize + DeserializeOwned + Default>(
-    db: &ProjectDb,
-    file_name: &str,
-    mutate: impl FnOnce(&mut T),
-) -> Result<()> {
-    let _guard = lock_counters(db, file_name)?;
-    let mut cur: T = read_json_counters(db, file_name);
-    mutate(&mut cur);
-    write_json_counters_unlocked(db, file_name, &cur)
-}
-
-fn write_json_counters_unlocked<T: Serialize>(
-    db: &ProjectDb,
-    file_name: &str,
-    value: &T,
-) -> Result<()> {
-    let path = db.path().with_file_name(file_name);
-    write_output_file_atomic(&path, &serde_json::to_vec(value)?, "stats", false)
 }
 
 #[cfg(test)]

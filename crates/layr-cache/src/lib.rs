@@ -3,17 +3,14 @@
 //! Unifies:
 //! - Content-addressed whole-directory warm caches (`target/`, `out/`, `node_modules/`)
 //!   with `inherit-warm` ancestor lookup, native reflink materialization, and managed symlinks
-//! - Build-system relocation & sweep adapters (`CargoAdapter`, `NodeAdapter`, `NinjaAdapter`)
+//! - Build-system relocation adapters (`CargoAdapter`, `NodeAdapter`, `NinjaAdapter`)
 //! - Optional C/C++ compiler action cache (`ActionCache` / `layr-cc`)
-//! - Content-addressed Rust compiler action cache (`RustcActionCache` / `layr-rustc`)
-//! - Incremental test result memoization (`TestCache` / `retest`)
 
 pub mod action_cache;
 pub mod adapters;
 mod cache_common;
 mod digest_cache;
-pub mod retest;
-pub mod rustc_cache;
+pub mod inputs;
 pub mod store;
 
 pub use action_cache::{
@@ -23,21 +20,19 @@ pub use action_cache::{
 };
 pub use adapters::{
     adapter_for_name, clamp_baseline_mtime, CacheAdapter, CacheOriginMeta, CargoAdapter,
-    NinjaAdapter, NodeAdapter, NoopAdapter, RelocateContext, RelocateReport, SweepReport,
+    NinjaAdapter, NodeAdapter, NoopAdapter, RelocateContext, RelocateReport,
     CACHE_META_FILE,
 };
-pub use retest::{RetestLookup, TestCache, TestResultRecord, TestStatus};
-pub use rustc_cache::{
-    PreparedRustcMiss, RustcActionCache, RustcCacheStats, RustcExecCtx, RustcLookupOutcome,
-    RUSTC_CODEGEN_ENV_VARS,
-};
+pub use adapters::node::InstallChecks;
 pub use store::{
-    adapter_is_mtime_based, cache_native_dir, ensure_unpacked_tree,
-    prepare_fuse_caches, restore_selected,
+    adapter_is_mtime_based, adapter_evidence, cache_native_dir, Evidence, work_slot_eligible, ensure_unpacked_tree,
+    prepare_fuse_caches, restore_order, restore_selected,
     sync_workspace_source_mtimes_from_git_checked,
     verify_unbumpable_dir, CacheEntryRecord, CacheManager,
     CacheStats, CleanReport,
-    EvictReport, EvictedEntry, FuseWarmCaches, MaterializeReport, PlatformKey, SaveEviction, SourceMtimeSyncReport,
+    EvictReport, EvictedEntry, FuseWarmCaches, MaterializeReport, PlatformKey, SaveEviction, SaveOutcome, SkipReason,
+    SkippedSave, SourceMtimeSyncReport,
+    WorkSlots,
     lock_unpacked_shared, UnpackedLock, EVICT_PROTECT_RECENT_SECS,
 };
 
@@ -95,7 +90,7 @@ mod tests {
         let target_dir = main_dir.join("target");
         write_file_all(&target_dir.join("debug/libdemo.rlib"), b"FAKE-RLIB-V1");
         let platform = PlatformKey::current("rustc-1.84-test");
-        let saved = CacheManager::save_cache(&repo, &c1_oid, "target", &target_dir, "cargo", &platform)
+        let saved = CacheManager::save_seed(&repo, &c1_oid, "target", &target_dir, "cargo", &platform)
             .unwrap();
         assert_eq!(saved.commit_oid, c1_oid);
         assert_eq!(saved.cache_name, "target");
@@ -128,7 +123,7 @@ mod tests {
 
         // Saving a closer cache at c2 makes c3 inherit c2 instead of c1
         write_file_all(&target_dir.join("debug/libdemo.rlib"), b"FAKE-RLIB-V2");
-        let saved_c2 = CacheManager::save_cache(&repo, &c2[0].oid, "target", &target_dir, "cargo", &platform)
+        let saved_c2 = CacheManager::save_seed(&repo, &c2[0].oid, "target", &target_dir, "cargo", &platform)
             .unwrap();
         let nearest = CacheManager::find_warm_cache(&repo, &c3_oid, "target", &platform)
             .unwrap()
@@ -187,7 +182,7 @@ mod tests {
         );
 
         let platform = PlatformKey::for_adapter("cargo");
-        let saved = CacheManager::save_cache(&repo, &c1_oid, "target", &target_dir, "cargo", &platform)
+        let saved = CacheManager::save_seed(&repo, &c1_oid, "target", &target_dir, "cargo", &platform)
             .unwrap();
 
         // Create a second commit + new agent line
@@ -244,43 +239,6 @@ mod tests {
         let rel_report = rep.relocate_report.unwrap();
         assert_eq!(rel_report.rewritten_files, 2);
 
-        // Verify CargoAdapter::sweep() removes stale duplicate fingerprint + orphaned deps artifact
-        let old_fp_dir = rep
-            .native_dir
-            .join("debug/.fingerprint/app-aaaaaaaaaaaaaaaa");
-        write_file_all(&old_fp_dir.join("lib-app.json"), b"{}");
-        let old_time = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
-        let _ = fs::OpenOptions::new()
-            .write(true)
-            .open(old_fp_dir.join("lib-app.json"))
-            .unwrap()
-            .set_modified(old_time);
-        let old_dep_file = rep.native_dir.join("debug/deps/libapp-aaaaaaaaaaaaaaaa.rlib");
-        write_file_all(&old_dep_file, b"STALE-RLIB-PAYLOAD");
-        let _ = fs::OpenOptions::new()
-            .write(true)
-            .open(&old_dep_file)
-            .unwrap()
-            .set_modified(old_time);
-
-        let sweep = if crate::adapters::registry::check_runtime_gate("cargo", "sweep", &agent_root, Some(Path::new("target"))).is_ok() {
-            CacheManager::sweep_line_cache_path(&repo, "agent-1", "target", "target", "cargo").unwrap()
-        } else {
-            let err = CacheManager::sweep_line_cache_path(&repo, "agent-1", "target", "target", "cargo").unwrap_err();
-            assert!(
-                err.to_string().contains("unsupported_version"),
-                "expected unsupported_version when host cargo is below sweep floor, got: {err:#}"
-            );
-            CargoAdapter.sweep(&rep.native_dir).unwrap()
-        };
-        assert!(sweep.removed_files >= 2);
-        assert!(!old_fp_dir.exists());
-        assert!(!old_dep_file.exists());
-        assert!(rep
-            .native_dir
-            .join("debug/deps/libapp-0123456789abcdef.rlib")
-            .is_file());
-
         // Now test graceful cold fallback when fingerprint JSON is corrupted!
         let corrupt_target = main_dir.join("target_corrupt");
         write_file_all(
@@ -291,7 +249,7 @@ mod tests {
             &corrupt_target.join("debug/deps/libapp-deadbeefdeadbeef.rlib"),
             b"SHOULD-BE-WIPED",
         );
-        CacheManager::save_cache(&repo, &c2[0].oid, "target", &corrupt_target, "cargo", &platform)
+        CacheManager::save_seed(&repo, &c2[0].oid, "target", &corrupt_target, "cargo", &platform)
             .unwrap();
 
         let agent2 = repo.line_new("agent-2", Some(&c2[0].oid), None).unwrap();
@@ -324,7 +282,7 @@ mod tests {
 
         // --- NodeAdapter ---
         write_file_all(&new_ws.join("package-lock.json"), b"{\"lockfileVersion\":3}");
-        let lock_hash = NodeAdapter::compute_lockfile_hash(&new_ws).unwrap().unwrap();
+        let lock_hash = NodeAdapter("npm").compute_lockfile_hash(&new_ws).unwrap();
         let nm_dir = root.join("node_modules");
         write_file_all(&nm_dir.join("pkg/cli.js"), b"console.log('ok');\n");
         fs::create_dir_all(nm_dir.join(".bin")).unwrap();
@@ -346,19 +304,20 @@ mod tests {
             cache_dir: nm_dir.clone(),
             cache_rel_path: "node_modules".to_string(),
             baseline_mtime: 1_700_000_000,
+            origin: CacheOriginMeta::load(&nm_dir).unwrap(),
         };
-        let node_rep = NodeAdapter.relocate(&node_ctx).unwrap();
+        let node_rep = NodeAdapter("npm").relocate(&node_ctx).unwrap();
         assert_eq!(node_rep.checked_files, 1);
 
         // Changing lockfile must trigger stale error
         write_file_all(&new_ws.join("package-lock.json"), b"{\"lockfileVersion\":3,\"v\":2}");
-        assert!(NodeAdapter.relocate(&node_ctx).is_err());
+        assert!(NodeAdapter("npm").relocate(&node_ctx).is_err());
 
         // Restore lockfile, break symlink -> must error
         write_file_all(&new_ws.join("package-lock.json"), b"{\"lockfileVersion\":3}");
         #[cfg(unix)]
         std::os::unix::fs::symlink("../pkg/does-not-exist.js", nm_dir.join(".bin/broken")).unwrap();
-        assert!(NodeAdapter.relocate(&node_ctx).is_err());
+        assert!(NodeAdapter("npm").relocate(&node_ctx).is_err());
 
         // --- NinjaAdapter ---
         let out_dir = root.join("out");
@@ -383,6 +342,7 @@ mod tests {
             cache_dir: out_dir.clone(),
             cache_rel_path: "out".to_string(),
             baseline_mtime: 1_700_001_234,
+            origin: None,
         };
         let ninja_rep = NinjaAdapter.relocate(&ninja_ctx).unwrap();
         assert_eq!(ninja_rep.checked_files, 2);
@@ -416,7 +376,7 @@ mod tests {
             let payload = vec![b'A' + (i as u8); 1000];
             write_file_all(&src.join("artifact.bin"), &payload);
             let commit_oid = format!("{:040x}", i + 1);
-            let rec = CacheManager::save_cache(&repo, &commit_oid, "target", &src, "none", &platform)
+            let rec = CacheManager::save_seed(&repo, &commit_oid, "target", &src, "none", &platform)
                 .unwrap();
             // Set strictly increasing timestamps so LRU order is deterministic
             let ts = 1_700_000_000 + (i as i64) * 100;
@@ -641,91 +601,6 @@ cat "$src" >> "$out"
 
     }
 
-    #[test]
-    fn retest_cache_hits_when_inputs_unchanged_and_misses_on_change() {
-        let home = tmp_dir("retest-cache");
-        let repo = Repo::init(&home, "retest").unwrap();
-        let ws = home.join("ws");
-        write_file_all(&ws.join("src/math.rs"), b"pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
-        write_file_all(&ws.join("tests/math_test.rs"), b"#[test] fn t() { assert_eq!(1+1, 2); }\n");
-
-        let inputs = vec![
-            PathBuf::from("src/math.rs"),
-            PathBuf::from("tests/math_test.rs"),
-        ];
-
-        // Initially a miss
-        let miss1 = TestCache::check(&repo.pool, &repo.db, "unit::math", &ws, &inputs).unwrap();
-        assert!(!miss1.is_hit());
-
-        // Record passing test result
-        let rec = TestCache::record(
-            &repo.pool,
-            &repo.db,
-            "unit::math",
-            &ws,
-            &inputs,
-            TestStatus::Pass,
-            0,
-            42,
-            "ok".to_string(),
-            String::new(),
-        )
-        .unwrap();
-
-        // Check again with identical inputs -> instant CACHED_PASS
-        let hit = TestCache::check(&repo.pool, &repo.db, "unit::math", &ws, &inputs).unwrap();
-        assert!(hit.is_cached_pass());
-        match hit {
-            RetestLookup::CachedPass(got) => {
-                assert_eq!(got.test_name, "unit::math");
-                assert_eq!(got.input_hash, rec.input_hash);
-                assert_eq!(got.duration_ms, 42);
-            }
-            other => panic!("expected CachedPass, got {other:?}"),
-        }
-
-        // Different test name with same inputs -> miss
-        let other_test =
-            TestCache::check(&repo.pool, &repo.db, "unit::other", &ws, &inputs).unwrap();
-        assert!(!other_test.is_hit());
-
-        // Modify one input file -> must miss!
-        write_file_all(
-            &ws.join("src/math.rs"),
-            b"pub fn add(a: i32, b: i32) -> i32 { a + b + 1 }\n",
-        );
-        let after_edit =
-            TestCache::check(&repo.pool, &repo.db, "unit::math", &ws, &inputs).unwrap();
-        assert!(!after_edit.is_hit());
-
-        // Record a failing run on the edited input -> CachedFail
-        TestCache::record(
-            &repo.pool,
-            &repo.db,
-            "unit::math",
-            &ws,
-            &inputs,
-            TestStatus::Fail,
-            101,
-            15,
-            String::new(),
-            "assertion failed".to_string(),
-        )
-        .unwrap();
-        let hit_fail =
-            TestCache::check(&repo.pool, &repo.db, "unit::math", &ws, &inputs).unwrap();
-        assert!(matches!(hit_fail, RetestLookup::CachedFail(_)));
-
-        // Unified CacheManager::stats() reflects retest entries
-        let st = CacheManager::stats(&repo).unwrap();
-        assert_eq!(st.retest_cache_count, 2);
-
-        let cleared = TestCache::clear_all(&repo.db).unwrap();
-        assert_eq!(cleared, 2);
-
-    }
-
     #[cfg(unix)]
     #[test]
     fn check_tools_use_only_declared_versions_in_the_effective_environment() {
@@ -780,7 +655,7 @@ cat "$src" >> "$out"
     }
 
     #[test]
-    fn cache_timestamp_ignores_metadata_without_changing_the_tree() -> anyhow::Result<()> {
+    fn cache_ingest_leaves_out_root_metadata() -> anyhow::Result<()> {
         let home = tmp_dir("cache-mtime");
         let repo = Repo::init(&home, "demo")?;
         let root = home.join("cache");
@@ -791,7 +666,9 @@ cat "$src" >> "$out"
         }
         fs::File::open(root.join("sub"))?.set_modified(UNIX_EPOCH + Duration::from_secs(expected - 1))?;
         let (tree, bytes, newest) = repo.pool.ingest_cache_with_mtime(&root, CACHE_META_FILE)?;
-        assert_eq!(newest, Some(expected as i64));
+        // Only the root sidecar is metadata. A nested file of that name is an output.
+        assert_eq!(newest, Some(expected as i64 + 10));
+        fs::remove_file(root.join(CACHE_META_FILE))?;
         assert_eq!((tree, bytes), repo.pool.ingest_dir_as_cache_tree(&root)?);
         fs::remove_dir_all(&home)?;
         Ok(())
@@ -836,7 +713,7 @@ cat "$src" >> "$out"
         for version in ["v22", "v24"] {
             fs::write(&node, format!("#!/bin/sh\necho {version}\n"))?;
             fs::set_permissions(&node, fs::Permissions::from_mode(0o755))?;
-            assert_eq!(PlatformKey::for_adapter("node").toolchain, version);
+            assert_eq!(PlatformKey::for_adapter("node").toolchain, format!("v{}/{version}", adapters::ORIGIN_VERSION));
         }
         fs::remove_file(node)?;
         assert!(!PlatformKey::for_adapter("node").known());
@@ -892,7 +769,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         let expected = output(&main)?;
         assert!(expected.status.success() && expected.stdout == b"ok:42\n");
         let plat = PlatformKey::for_adapter("cargo");
-        CacheManager::save_cache(&repo, &c1, "target", &main.join("target"), "cargo", &plat)?;
+        CacheManager::save_seed(&repo, &c1, "target", &main.join("target"), "cargo", &plat)?;
         let decl = adapters::workspace_cache(None);
         let restore = |name, rev| CacheManager::materialize_into_line_with_platform(&repo, name, "target", &decl, rev, &plat);
 
@@ -1203,7 +1080,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         write_file_all(&target_dir.join("debug/deps/libdirect.rlib"), b"DIRECT-RLIB");
 
         let platform = PlatformKey::for_adapter("cargo");
-        let saved = CacheManager::save_cache(&repo, &c1, "target", &target_dir, "cargo", &platform)
+        let saved = CacheManager::save_seed(&repo, &c1, "target", &target_dir, "cargo", &platform)
             .unwrap();
 
         let ci_line = repo.line_new("ci-line", Some(&c1), None).unwrap();
@@ -1251,47 +1128,18 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
     }
 
     #[test]
-    fn cargo_sweep_preserves_same_session_feature_units_and_relocate_fixes_build_output_and_cmake() {
-        let dir = tmp_dir("cargo-sweep-cmake");
+    fn cargo_relocate_fixes_build_output_and_cmake() {
+        let dir = tmp_dir("cargo-relocate-cmake");
         let target = dir.join("target");
         let old_root = "/old/ci/warm/lines/main";
         let new_root = dir.join("ws");
         fs::create_dir_all(&new_root).unwrap();
-
         let now = std::time::SystemTime::now();
-        let prev_warm = now - Duration::from_secs(7200);
-        let restored_baseline = now - Duration::from_secs(14 * 86_400);
-        let stale = now - Duration::from_secs(10 * 86_400);
-        let restored_baseline_secs = restored_baseline
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
         fs::create_dir_all(&target).unwrap();
-        CacheOriginMeta {
-            origin_root: Some(old_root.to_string()),
-            adapter: "cargo".to_string(),
-            baseline_mtime: restored_baseline_secs,
-            ..Default::default()
-        }
-        .save(&target)
-        .unwrap();
-
-        // Live sibling units: newest (`now`), cached sibling from 2h ago (`prev_warm`),
-        // untouched baseline-restored sibling (`restored_baseline`), plus genuinely stale 10d-old unit.
-        let fp_live_a = target.join("debug/.fingerprint/highs-sys-1111111111111111/run-build-script.json");
-        let fp_live_b = target.join("debug/.fingerprint/highs-sys-2222222222222222/run-build-script.json");
-        let fp_live_base = target.join("debug/.fingerprint/highs-sys-4444444444444444/run-build-script.json");
-        let fp_stale = target.join("debug/.fingerprint/highs-sys-3333333333333333/run-build-script.json");
-        write_file_all(&fp_live_a, b"{}");
-        write_file_all(&fp_live_b, b"{}");
-        write_file_all(&fp_live_base, b"{}");
-        write_file_all(&fp_stale, b"{}");
-        fs::OpenOptions::new().write(true).open(&fp_live_a).unwrap().set_modified(now).unwrap();
-        fs::OpenOptions::new().write(true).open(&fp_live_b).unwrap().set_modified(prev_warm).unwrap();
-        fs::OpenOptions::new().write(true).open(&fp_live_base).unwrap().set_modified(restored_baseline).unwrap();
-        fs::OpenOptions::new().write(true).open(&fp_stale).unwrap().set_modified(stale).unwrap();
-
-        // Matching build dirs: live + stale
+        CacheOriginMeta { origin_root: Some(old_root.to_string()), adapter: "cargo".to_string(), ..Default::default() }
+            .save(&target)
+            .unwrap();
+        write_file_all(&target.join("debug/.fingerprint/highs-sys-2222222222222222/run-build-script.json"), b"{}");
         let build_live_b = target.join("debug/build/highs-sys-2222222222222222");
         write_file_all(
             &build_live_b.join("output"),
@@ -1305,16 +1153,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             &build_live_b.join("out/build/CMakeCache.txt"),
             format!("CMAKE_CACHEFILE_DIR:INTERNAL={old_root}/target/debug/build/highs-sys-2222222222222222/out/build\n").as_bytes(),
         );
-        let build_stale = target.join("debug/build/highs-sys-3333333333333333");
-        write_file_all(&build_stale.join("out/build/CMakeCache.txt"), b"stale");
-
-        let sweep = CargoAdapter.sweep(&target).unwrap();
-        assert!(sweep.removed_files >= 2);
-        assert!(fp_live_a.is_file(), "newest live unit must be kept");
-        assert!(fp_live_b.is_file(), "2-hour-old cached sibling feature unit must be kept");
-        assert!(fp_live_base.is_file(), "origin_baseline cached sibling unit must be kept");
-        assert!(!fp_stale.exists(), "10-day-old stale unit must be evicted");
-        assert!(!build_stale.exists(), "stale matching build dir must be removed with its fingerprint");
 
         // Add a realistic earlier-built `deps/*.rmeta` artifact + `build/*/invoked.timestamp`
         // (from 5 minutes before `baseline`) so we verify `relocate` aligns ALL target files
@@ -1337,6 +1175,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
                 cache_dir: target.clone(),
                 cache_rel_path: "target".to_string(),
                 baseline_mtime: baseline_secs,
+                origin: None,
             })
             .unwrap();
         assert!(rrep.rewritten_files >= 3);
@@ -1360,121 +1199,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             out_ts <= rmeta_ts && inv_ts <= rmeta_ts,
             "build_script_build output/timestamp must never be newer than deps/*.rmeta"
         );
-
-    }
-
-    #[test]
-    fn cargo_sweep_prunes_incremental_sessions_working_dirs_locks_and_stale_crate_hashes() {
-        let dir = tmp_dir("cargo-sweep-incremental");
-        let target = dir.join("target");
-        fs::create_dir_all(&target).unwrap();
-
-        let now = std::time::SystemTime::now();
-        let baseline_secs = now
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            .saturating_sub(8 * 86_400);
-        let baseline_time = UNIX_EPOCH + Duration::from_secs(baseline_secs);
-        let ten_days_ago = now - Duration::from_secs(10 * 86_400);
-        let two_hours_ago = now - Duration::from_secs(2 * 3600);
-
-        CacheOriginMeta {
-            origin_root: Some("/old/ci/warm".to_string()),
-            adapter: "cargo".to_string(),
-            baseline_mtime: baseline_secs as i64,
-            ..Default::default()
-        }
-        .save(&target)
-        .unwrap();
-
-        // Profile dir requires `.fingerprint` to be recognized by `find_cargo_profile_dirs`.
-        let fp_live = target.join("debug/.fingerprint/my_crate-1111111111111111/lib-my_crate.json");
-        write_file_all(&fp_live, b"{}");
-
-        // 1. Live crate dir with 2 finalized sessions + 1 aborted `-working` dir + locks.
-        let crate_live = target.join("debug/incremental/my_crate-2abcde1234567");
-        let sess_old = crate_live.join("s-1700000001-oldhash-aaaa");
-        let sess_new = crate_live.join("s-1700000002-newhash-bbbb");
-        let sess_working = crate_live.join("s-1700000003-workhash-working");
-        write_file_all(&sess_old.join("dep-graph.bin"), b"old-dep-graph-bytes");
-        write_file_all(&sess_new.join("dep-graph.bin"), b"new-dep-graph-bytes");
-        write_file_all(&sess_working.join("dep-graph.bin"), b"aborted-working");
-        let lock_old = crate_live.join("s-1700000001-oldhash.lock");
-        let lock_new_short = crate_live.join("s-1700000002-newhash.lock");
-        let lock_new_full = crate_live.join("s-1700000002-newhash-bbbb.lock");
-        let lock_orphan = crate_live.join("s-1600000000-orphan.lock");
-        write_file_all(&lock_old, b"");
-        write_file_all(&lock_new_short, b"");
-        write_file_all(&lock_new_full, b"");
-        write_file_all(&lock_orphan, b"");
-        let _ = fs::OpenOptions::new()
-            .write(true)
-            .open(sess_old.join("dep-graph.bin"))
-            .unwrap()
-            .set_modified(two_hours_ago);
-        let _ = fs::OpenOptions::new()
-            .write(true)
-            .open(sess_new.join("dep-graph.bin"))
-            .unwrap()
-            .set_modified(now);
-
-        // 2. Sibling crate hash within 7 days (e.g. test target) -> kept.
-        let crate_sibling = target.join("debug/incremental/my_crate-3bcdef2345678");
-        let sib_sess = crate_sibling.join("s-1700000001-sibhash");
-        write_file_all(&sib_sess.join("dep-graph.bin"), b"sibling-session");
-        let _ = fs::OpenOptions::new()
-            .write(true)
-            .open(sib_sess.join("dep-graph.bin"))
-            .unwrap()
-            .set_modified(two_hours_ago);
-
-        // 3. Sibling crate hash pinned at origin_baseline (older than 7d, cached hit) -> kept.
-        let crate_baseline = target.join("debug/incremental/my_crate-4cdef03456789");
-        let base_sess = crate_baseline.join("s-1700000000-basehash");
-        write_file_all(&base_sess.join("dep-graph.bin"), b"baseline-session");
-        let _ = fs::OpenOptions::new()
-            .write(true)
-            .open(base_sess.join("dep-graph.bin"))
-            .unwrap()
-            .set_modified(baseline_time);
-        let _ = fs::File::open(&base_sess).and_then(|f| f.set_modified(baseline_time));
-
-        // 4. Stale crate hash older than 7 days and not at origin_baseline -> evicted.
-        let crate_stale = target.join("debug/incremental/my_crate-5def01456789a");
-        let stale_sess = crate_stale.join("s-1600000000-stalehash");
-        write_file_all(&stale_sess.join("dep-graph.bin"), b"stale-session");
-        let _ = fs::OpenOptions::new()
-            .write(true)
-            .open(stale_sess.join("dep-graph.bin"))
-            .unwrap()
-            .set_modified(ten_days_ago);
-        let _ = fs::File::open(&stale_sess).and_then(|f| f.set_modified(ten_days_ago));
-
-        // 5. Orphaned crate dir with only a `-working` dir and stray lock -> removed completely.
-        let crate_aborted = target.join("debug/incremental/aborted_crate-6ef01256789ab");
-        write_file_all(
-            &crate_aborted.join("s-1700000004-crash-working/query-cache.bin"),
-            b"crash",
-        );
-        write_file_all(&crate_aborted.join("s-1700000004-crash.lock"), b"");
-
-        let sweep = CargoAdapter.sweep(&target).unwrap();
-        assert!(sweep.removed_files >= 5);
-        assert!(sweep.freed_bytes > 0);
-
-        assert!(sess_new.is_dir(), "newest finalized session must be kept");
-        assert!(!sess_old.exists(), "older finalized session must be removed");
-        assert!(!sess_working.exists(), "-working session dir must be removed");
-        assert!(lock_new_short.is_file(), "short lock for newest session must be kept");
-        assert!(lock_new_full.is_file(), "full lock for newest session must be kept");
-        assert!(!lock_old.exists(), "old session lock must be removed");
-        assert!(!lock_orphan.exists(), "orphan lock must be removed");
-
-        assert!(sib_sess.is_dir(), "live sibling crate hash dir must be kept");
-        assert!(base_sess.is_dir(), "origin_baseline sibling crate hash dir must be kept");
-        assert!(!crate_stale.exists(), "10-day-old stale crate hash dir must be evicted");
-        assert!(!crate_aborted.exists(), "empty aborted crate dir must be removed");
 
     }
 
@@ -1748,345 +1472,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
 
     }
 
-    #[test]
-    fn rustc_action_cache_round_trip_dep_info_invalidation_and_incremental_passthrough() {
-        let home = tmp_dir("rustc-action-cache");
-        let work = tmp_dir("rustc-action-work");
-        let repo = Repo::init(&home, "rsproj").unwrap();
-
-        let src_dir = work.join("src");
-        let out_dir = work.join("out");
-        fs::create_dir_all(&out_dir).unwrap();
-
-        let lib_rs = src_dir.join("lib.rs");
-        let sub_rs = src_dir.join("sub.rs");
-        let data_txt = src_dir.join("data.txt");
-        write_file_all(&data_txt, b"hello-v1");
-        write_file_all(
-            &lib_rs,
-            b"pub mod sub;\npub fn answer() -> (&'static str, u32) { (sub::DATA, sub::VALUE) }\n",
-        );
-        write_file_all(
-            &sub_rs,
-            b"pub const VALUE: u32 = 42;\npub const DATA: &str = include_str!(\"data.txt\");\n",
-        );
-
-        let args = vec![
-            "rustc".to_string(),
-            "--crate-name".to_string(),
-            "demo_lib".to_string(),
-            "--crate-type".to_string(),
-            "rlib".to_string(),
-            "--emit=dep-info,metadata,link".to_string(),
-            "--out-dir".to_string(),
-            out_dir.to_string_lossy().to_string(),
-            lib_rs.to_string_lossy().to_string(),
-        ];
-
-        let out_rlib = out_dir.join("libdemo_lib.rlib");
-        let out_rmeta = out_dir.join("libdemo_lib.rmeta");
-        let out_d = out_dir.join("demo_lib.d");
-
-        // 1st compile: Miss -> invokes rustc and produces .rlib, .rmeta, .d
-        let r1 = RustcActionCache::exec_rustc_detailed(&repo.pool, &repo.db, &args).unwrap();
-        assert!(
-            matches!(r1, ActionExecOutcome::Miss { exit_code: 0, .. }),
-            "expected Miss on 1st compile, got {r1:?}"
-        );
-        assert!(out_rlib.is_file(), "expected .rlib output");
-        assert!(out_rmeta.is_file(), "expected .rmeta output");
-        assert!(out_d.is_file(), "expected .d dep-info output");
-        let rlib_v1 = fs::read(&out_rlib).unwrap();
-        let rmeta_v1 = fs::read(&out_rmeta).unwrap();
-        let d_v1 = fs::read(&out_d).unwrap();
-        assert!(!rlib_v1.is_empty());
-        assert!(!rmeta_v1.is_empty());
-        assert!(!d_v1.is_empty());
-
-        // Delete outputs -> 2nd compile: Hit -> restores byte-identical .rlib + .rmeta + .d!
-        fs::remove_file(&out_rlib).unwrap();
-        fs::remove_file(&out_rmeta).unwrap();
-        fs::remove_file(&out_d).unwrap();
-
-        let r2 = RustcActionCache::exec_rustc_detailed(&repo.pool, &repo.db, &args).unwrap();
-        assert!(
-            matches!(r2, ActionExecOutcome::Hit { .. }),
-            "expected Hit on 2nd compile, got {r2:?}"
-        );
-        assert_eq!(fs::read(&out_rlib).unwrap(), rlib_v1);
-        assert_eq!(fs::read(&out_rmeta).unwrap(), rmeta_v1);
-        assert_eq!(fs::read(&out_d).unwrap(), d_v1);
-
-        let st = RustcActionCache::stats(&repo.db).unwrap();
-        assert_eq!(st.hits, 1);
-        assert_eq!(st.misses, 1);
-        assert_eq!(st.stored_entries, 1);
-        assert!(st.stored_bytes > 0);
-        // Must not pollute C/C++ ActionCache stats
-        assert_eq!(ActionCache::stats(&repo.db).unwrap().stored_entries, 0);
-
-        // Edit transitive module `sub.rs` -> 3rd compile MUST Miss!
-        write_file_all(
-            &sub_rs,
-            b"pub const VALUE: u32 = 99;\npub const DATA: &str = include_str!(\"data.txt\");\n",
-        );
-        let r3 = RustcActionCache::exec_rustc_detailed(&repo.pool, &repo.db, &args).unwrap();
-        assert!(
-            matches!(r3, ActionExecOutcome::Miss { exit_code: 0, .. }),
-            "editing transitive mod sub.rs must invalidate cache, got {r3:?}"
-        );
-        assert_ne!(
-            fs::read(&out_rlib).unwrap(),
-            rlib_v1,
-            "recompiled .rlib after sub.rs edit must differ"
-        );
-
-        // Edit transitive `include_str!("data.txt")` file -> MUST Miss via `.d` manifest!
-        write_file_all(&data_txt, b"hello-v2");
-        let r4 = RustcActionCache::exec_rustc_detailed(&repo.pool, &repo.db, &args).unwrap();
-        assert!(
-            matches!(r4, ActionExecOutcome::Miss { exit_code: 0, .. }),
-            "editing include_str! input must invalidate cache, got {r4:?}"
-        );
-
-        // Split-phase daemon API (`lookup_in_ctx` + `PreparedRustcMiss` serde round-trip + `store_prepared`)
-        // with a distinct `CARGO_CFG_*` env var must miss, serialize/deserialize cleanly, store, then hit!
-        let mut ctx_cfg = RustcExecCtx::from_current_process();
-        ctx_cfg
-            .env
-            .insert("CARGO_CFG_LAYR_TEST_FLAG".to_string(), "enabled".to_string());
-        let split_miss =
-            RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx_cfg, None).unwrap();
-        let prepared = match split_miss {
-            RustcLookupOutcome::Miss(p) => p,
-            other => panic!("expected split-phase Miss for new CARGO_CFG_*, got {other:?}"),
-        };
-        let encoded_prep = serde_json::to_vec(&prepared).unwrap();
-        let decoded_prep: PreparedRustcMiss = serde_json::from_slice(&encoded_prep).unwrap();
-        let status = std::process::Command::new(&args[0])
-            .args(&args[1..])
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let stored =
-            RustcActionCache::store_prepared(&repo.pool, &repo.db, &decoded_prep).unwrap();
-        assert!(stored.is_some(), "store_prepared must persist LRC1 bundle");
-        fs::remove_file(&out_rlib).unwrap();
-        let split_hit =
-            RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx_cfg, None).unwrap();
-        assert!(
-            matches!(split_hit, RustcLookupOutcome::Hit { .. }),
-            "expected split-phase Hit after store_prepared, got {split_hit:?}"
-        );
-        assert!(out_rlib.is_file());
-
-        // Invocation with `-C incremental=...` MUST Passthrough!
-        let inc_dir = work.join("inc");
-        let mut inc_args = args.clone();
-        inc_args.insert(1, "-C".to_string());
-        inc_args.insert(2, format!("incremental={}", inc_dir.display()));
-        let r_inc = RustcActionCache::exec_rustc_detailed(&repo.pool, &repo.db, &inc_args).unwrap();
-        assert!(
-            matches!(r_inc, ActionExecOutcome::Passthrough { exit_code: 0 }),
-            "incremental build must pass through, got {r_inc:?}"
-        );
-
-        // Probe flags (`-vV`, `--print`) and `--test` without `--out-dir` MUST Passthrough!
-        let r_vv = RustcActionCache::exec_rustc_detailed(
-            &repo.pool,
-            &repo.db,
-            &["rustc".to_string(), "-vV".to_string()],
-        )
-        .unwrap();
-        assert!(matches!(r_vv, ActionExecOutcome::Passthrough { exit_code: 0 }));
-
-        let r_print = RustcActionCache::exec_rustc_detailed(
-            &repo.pool,
-            &repo.db,
-            &["rustc".to_string(), "--print".to_string(), "cfg".to_string()],
-        )
-        .unwrap();
-        assert!(matches!(r_print, ActionExecOutcome::Passthrough { exit_code: 0 }));
-
-        // Missing `--extern` path MUST Passthrough during `lookup_in_ctx`!
-        let mut bad_extern = args.clone();
-        bad_extern.insert(1, "--extern".to_string());
-        bad_extern.insert(2, format!("ghost={}", work.join("does_not_exist.rlib").display()));
-        let ctx = RustcExecCtx::from_current_process();
-        let bad_ext_out =
-            RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &bad_extern, &ctx, None).unwrap();
-        assert!(matches!(bad_ext_out, RustcLookupOutcome::Passthrough));
-
-        // `--test` without `--out-dir` MUST Passthrough during `lookup_in_ctx`!
-        let test_no_outdir = vec![
-            "rustc".to_string(),
-            "--crate-name".to_string(),
-            "demo_test".to_string(),
-            "--test".to_string(),
-            "--emit=dep-info,link".to_string(),
-            "-o".to_string(),
-            work.join("demo_test_bin").to_string_lossy().to_string(),
-            lib_rs.to_string_lossy().to_string(),
-        ];
-        let test_pt =
-            RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &test_no_outdir, &ctx, None)
-                .unwrap();
-        assert!(matches!(test_pt, RustcLookupOutcome::Passthrough));
-
-        let st_final = RustcActionCache::stats(&repo.db).unwrap();
-        assert_eq!(st_final.hits, 2);
-        assert_eq!(st_final.misses, 4);
-        assert_eq!(st_final.stored_entries, 4);
-        assert!(st_final.passthroughs >= 5);
-
-        RustcActionCache::zero_stats(&repo.db).unwrap();
-        let st_zero = RustcActionCache::stats(&repo.db).unwrap();
-        assert_eq!(st_zero.hits, 0);
-        assert_eq!(st_zero.misses, 0);
-        assert_eq!(st_zero.passthroughs, 0);
-        assert_eq!(st_zero.stored_entries, 4);
-
-    }
-
-    #[test]
-    fn rustc_action_cache_extern_invalidation_and_remote_read_write_through() {
-        use std::collections::HashMap;
-        use std::sync::Mutex;
-
-        struct MemRemote {
-            store: Mutex<HashMap<String, (layr_objects::ObjectId, Vec<u8>)>>,
-        }
-        impl ActionCacheRemote for MemRemote {
-            fn get_action(&self, key: &str) -> RemoteActionGet {
-                let guard = self.store.lock().unwrap();
-                match guard.get(key) {
-                    Some((oid, bytes)) => RemoteActionGet::Hit(*oid, bytes.clone()),
-                    None => RemoteActionGet::Miss,
-                }
-            }
-            fn put_action(&self, key: &str, oid: &layr_objects::ObjectId, payload: &[u8]) -> bool {
-                self.store
-                    .lock()
-                    .unwrap()
-                    .insert(key.to_string(), (*oid, payload.to_vec()));
-                true
-            }
-        }
-
-        let home = tmp_dir("rustc-extern-home");
-        let work = tmp_dir("rustc-extern-work");
-        let repo = Repo::init(&home, "rsext").unwrap();
-        let out_dir = work.join("out");
-        fs::create_dir_all(&out_dir).unwrap();
-
-        let dep_rs = work.join("dep.rs");
-        let app_rs = work.join("app.rs");
-        write_file_all(&dep_rs, b"pub fn magic() -> u32 { 7 }\n");
-        write_file_all(&app_rs, b"pub fn doubled() -> u32 { dep::magic() * 2 }\n");
-
-        // Compile upstream crate `dep`
-        let dep_args = vec![
-            "rustc".to_string(),
-            "--crate-name".to_string(),
-            "dep".to_string(),
-            "--crate-type".to_string(),
-            "rlib".to_string(),
-            "--emit=dep-info,metadata,link".to_string(),
-            "--out-dir".to_string(),
-            out_dir.to_string_lossy().to_string(),
-            dep_rs.to_string_lossy().to_string(),
-        ];
-        assert_eq!(RustcActionCache::exec_rustc(&repo.pool, &repo.db, &dep_args), 0);
-        let dep_rlib = out_dir.join("libdep.rlib");
-        assert!(dep_rlib.is_file());
-
-        // Compile downstream crate `app` with `--extern dep=...` + remote write-through
-        let remote = MemRemote { store: Mutex::new(HashMap::new()) };
-        let app_args = vec![
-            "rustc".to_string(),
-            "--crate-name".to_string(),
-            "app".to_string(),
-            "--crate-type".to_string(),
-            "rlib".to_string(),
-            "--edition=2021".to_string(),
-            "--emit=dep-info,metadata,link".to_string(),
-            "--extern".to_string(),
-            format!("dep={}", dep_rlib.display()),
-            "--out-dir".to_string(),
-            out_dir.to_string_lossy().to_string(),
-            app_rs.to_string_lossy().to_string(),
-        ];
-        let a1 = RustcActionCache::exec_rustc_detailed_with_remote(
-            &repo.pool,
-            &repo.db,
-            &app_args,
-            Some(&remote),
-        )
-        .unwrap();
-        let app_key = match a1 {
-            ActionExecOutcome::Miss { key, exit_code: 0, .. } => key,
-            other => panic!("expected Miss for app, got {other:?}"),
-        };
-        assert!(remote.store.lock().unwrap().contains_key(&app_key));
-
-        // Evict local `rc:` row for `app` (keeping `rdm:` manifest) and delete outputs ->
-        // next compile must hit via remote read-through and increment `remote_hits`!
-        let app_rlib = out_dir.join("libapp.rlib");
-        let app_rlib_bytes = fs::read(&app_rlib).unwrap();
-        fs::remove_file(&app_rlib).unwrap();
-        repo.db
-            .write(|tx| {
-                tx.execute("DELETE FROM action_cache WHERE key = ?1", params![&app_key])?;
-                Ok(())
-            })
-            .unwrap();
-        let a2 = RustcActionCache::exec_rustc_detailed_with_remote(
-            &repo.pool,
-            &repo.db,
-            &app_args,
-            Some(&remote),
-        )
-        .unwrap();
-        assert!(matches!(a2, ActionExecOutcome::Hit { .. }));
-        assert_eq!(fs::read(&app_rlib).unwrap(), app_rlib_bytes);
-        assert_eq!(RustcActionCache::stats(&repo.db).unwrap().remote_hits, 1);
-
-        // Cold ephemeral CI runner test: brand-new empty Repo (no local `rdm:` manifest AND no
-        // local `rc:` blob) MUST discover `rdm:` from remote and restore `app` with ZERO rustc run!
-        let cold_home = tmp_dir("rustc-cold-runner-home");
-        let cold_repo = layr_core::Repo::init(&cold_home, "demo-cold").unwrap();
-        fs::remove_file(&app_rlib).unwrap();
-        let cold_hit = RustcActionCache::exec_rustc_detailed_with_remote(
-            &cold_repo.pool,
-            &cold_repo.db,
-            &app_args,
-            Some(&remote),
-        )
-        .unwrap();
-        assert!(
-            matches!(cold_hit, ActionExecOutcome::Hit { .. }),
-            "cold runner with empty SQLite must hit remote rdm:+rc:, got {cold_hit:?}"
-        );
-        assert_eq!(fs::read(&app_rlib).unwrap(), app_rlib_bytes);
-        assert_eq!(RustcActionCache::stats(&cold_repo.db).unwrap().remote_hits, 1);
-
-        // Rebuild upstream `dep` with different body -> `--extern` BLAKE3 changes -> `app` MUST Miss!
-        write_file_all(&dep_rs, b"pub fn magic() -> u32 { 123 }\n");
-        assert_eq!(RustcActionCache::exec_rustc(&repo.pool, &repo.db, &dep_args), 0);
-        let a3 = RustcActionCache::exec_rustc_detailed_with_remote(
-            &repo.pool,
-            &repo.db,
-            &app_args,
-            Some(&remote),
-        )
-        .unwrap();
-        assert!(
-            matches!(a3, ActionExecOutcome::Miss { exit_code: 0, .. }),
-            "upstream --extern .rlib edit must invalidate downstream crate, got {a3:?}"
-        );
-
-    }
-
     #[cfg(unix)]
     #[test]
     fn action_cache_pgo_profile_use_caches_normalizes_path_and_invalidates() {
@@ -2320,7 +1705,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         for (i, used) in [now - 7200, now - 3600, now - 300, now].into_iter().enumerate() {
             write_file_all(&src.join("artifact.bin"), &vec![b'A' + i as u8; 1000]);
             let commit = format!("{:040x}", i + 1);
-            let rec = CacheManager::save_cache(&repo, &commit, "target", &src, "none", &platform).unwrap();
+            let rec = CacheManager::save_seed(&repo, &commit, "target", &src, "none", &platform).unwrap();
             repo.db.write(|tx| {
                 tx.execute("UPDATE cache_entries SET created_at = ?1, last_used_at = ?1 WHERE commit_oid = ?2", params![used, commit])?;
                 Ok(())
@@ -2328,7 +1713,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             recs.push(rec);
         }
         // Another cache name is never touched.
-        CacheManager::save_cache(&repo, &format!("{:040x}", 9), "other", &src, "none", &platform).unwrap();
+        CacheManager::save_seed(&repo, &format!("{:040x}", 9), "other", &src, "none", &platform).unwrap();
         let saved = &recs[3];
         let count = |name: &str| repo.db.read(|c| Ok(c.query_row(
             "SELECT COUNT(*) FROM cache_entries WHERE cache_name = ?1", params![name], |r| r.get::<_, i64>(0))?)).unwrap();
@@ -2380,6 +1765,64 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
         assert_eq!(ev.evicted[0].reason, "limit_gb");
         assert_eq!(ev.freed_bytes, recs[2].bytes);
         assert_eq!(count("target"), 1);
+    }
+
+    /// An empty graph seeds without history only from a directory with no record. A restore that
+    /// degraded, or a run whose watch failed, leaves the history unknown but keeps the revision.
+    #[test]
+    fn an_empty_graph_seeds_only_without_a_record() {
+        let home = tmp_dir("empty-seed");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let (root, rel) = (home.join("ws"), Path::new("out"));
+        fs::create_dir_all(root.join(rel)).unwrap();
+        let platform = PlatformKey::current("gn-empty-test");
+        let head = format!("{:040x}", 1);
+        let stage = |origin: Option<&CacheOriginMeta>| CacheManager::stage_cache(
+            &repo, &head, "graph", &root.join(rel), "gn", &platform, Some(&root), Some(rel), origin, &mut Default::default()).unwrap();
+        let skip = |origin| match stage(Some(&origin)) { SaveOutcome::Skipped(s) => (s.reason, s.origin_commit), out => panic!("{out:?}") };
+        assert!(matches!(stage(None), SaveOutcome::Published(_)));
+        assert_eq!(skip(CacheOriginMeta::selected("gn", Some(&platform), rel)), (SkipReason::Unknown, None));
+        let built = CacheOriginMeta::verified(&head, "gn", &platform, rel);
+        assert_eq!(skip(CacheOriginMeta { obligations: None, ..built.clone() }), (SkipReason::Unknown, Some(head.clone())));
+        assert!(matches!(stage(Some(&built)), SaveOutcome::Published(_)));
+    }
+
+    /// Eviction picks its victims in one transaction and deletes them in another. A save
+    /// that replaces a victim in between must survive.
+    #[test]
+    #[ignore = "repro: fixed by slice 4"]
+    fn eviction_keeps_a_row_replaced_after_it_was_chosen() {
+        let home = tmp_dir("evict-race");
+        let repo = Repo::init(&home, "evict").unwrap();
+        let src = home.join("build_out");
+        let platform = PlatformKey::current("rustc-evict-test");
+        let (old, new) = (format!("{:040x}", 1), format!("{:040x}", 2));
+        write_file_all(&src.join("artifact.bin"), b"old");
+        CacheManager::save_seed(&repo, &old, "target", &src, "none", &platform).unwrap();
+        let unused = layr_core::now_unix() - 7200;
+        repo.db.write(|tx| {
+            tx.execute("UPDATE cache_entries SET created_at = ?1, last_used_at = ?1 WHERE commit_oid = ?2", params![unused, old])?;
+            Ok(())
+        }).unwrap();
+        write_file_all(&src.join("artifact.bin"), b"new");
+        let saved = CacheManager::save_seed(&repo, &new, "target", &src, "none", &platform).unwrap();
+        write_file_all(&src.join("artifact.bin"), b"replacement");
+        let SaveOutcome::Published(replacement) = CacheManager::stage_cache(&repo, &old, "target", &src, "none", &platform, None, None, None, &mut Default::default()).unwrap() else { panic!() };
+
+        // Hold the writer lock: eviction reads its victims, then waits to delete them.
+        let mut conn = repo.db.connect().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let evicted = std::thread::scope(|s| {
+            let eviction = s.spawn(|| CacheManager::evict_after_save(&repo, &saved, Some(1), None));
+            std::thread::sleep(Duration::from_millis(500));
+            let now = layr_core::now_unix();
+            replacement.warm_root().record_tx(&tx, &old, now, now).unwrap();
+            tx.commit().unwrap();
+            eviction.join().unwrap().unwrap()
+        });
+        let tree: Option<String> = repo.db.read(|c| Ok(c.query_row(
+            "SELECT tree_id FROM cache_entries WHERE commit_oid = ?1", params![old], |r| r.get(0)).ok())).unwrap();
+        assert_eq!(tree, Some(replacement.tree_id.to_hex()), "evicted: {:?}", evicted.evicted);
     }
 
     #[test]
@@ -2525,129 +1968,6 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
 
     }
 
-    #[test]
-    fn rustc_action_cache_issue_461_v2_soundness_regressions() {
-        // Verifies all three v2.5+ regressions caught against #461:
-        // 1. Custom `option_env!()` / `env!()` via `# env-dep:` (unset vs empty vs value)
-        // 2. Same-size in-place edit with restored old mtime (Case 5)
-        // 3. Rustup-like proxy binary (sibling `rustup` present) is probed live on cwd/env change
-        if std::process::Command::new("rustc").arg("-vV").output().is_err() {
-            return;
-        }
-        let home = tmp_dir("rustc-461-soundness");
-        let work = tmp_dir("rustc-461-work");
-        let repo = Repo::init(&home, "r461").unwrap();
-
-        let src_dir = work.join("src");
-        let out_dir = work.join("out");
-        fs::create_dir_all(&src_dir).unwrap();
-        fs::create_dir_all(&out_dir).unwrap();
-
-        let lib_rs = src_dir.join("lib.rs");
-        let nested_rs = src_dir.join("nested.rs");
-        fs::write(
-            &lib_rs,
-            "mod nested;\npub fn val() -> (&'static str, Option<&'static str>) { (nested::VAL, option_env!(\"LAYR_TEST_CUSTOM_ENV\")) }\n",
-        )
-        .unwrap();
-        fs::write(&nested_rs, "pub const VAL: &str = \"11\";\n").unwrap();
-
-        // Age source files well past the 1s racy window so the stat cache engages on trusted FS.
-        let past = std::time::SystemTime::now() - Duration::from_secs(60);
-        fs::OpenOptions::new().write(true).open(&lib_rs).unwrap().set_modified(past).unwrap();
-        fs::OpenOptions::new().write(true).open(&nested_rs).unwrap().set_modified(past).unwrap();
-
-        let args = vec![
-            "rustc".to_string(),
-            "--crate-name".to_string(),
-            "r461sample".to_string(),
-            "--crate-type".to_string(),
-            "rlib".to_string(),
-            "--emit=dep-info,link".to_string(),
-            "--out-dir".to_string(),
-            out_dir.to_string_lossy().to_string(),
-            lib_rs.to_string_lossy().to_string(),
-        ];
-
-        // (A) First compile with LAYR_TEST_CUSTOM_ENV unset -> Miss, then repeat -> Hit
-        let mut ctx_unset = RustcExecCtx::from_current_process();
-        ctx_unset.cwd = work.to_path_buf();
-        ctx_unset.env.remove("LAYR_TEST_CUSTOM_ENV");
-
-        let miss1 = match RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx_unset, None).unwrap() {
-            RustcLookupOutcome::Miss(p) => p,
-            other => panic!("expected Miss for first compile, got {other:?}"),
-        };
-        let status = std::process::Command::new("rustc")
-            .args(&args[1..])
-            .current_dir(&work)
-            .env_remove("LAYR_TEST_CUSTOM_ENV")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        assert!(RustcActionCache::store_prepared(&repo.pool, &repo.db, &miss1).unwrap().is_some());
-
-        // Repeat with identical env -> Hit
-        assert!(matches!(
-            RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx_unset, None).unwrap(),
-            RustcLookupOutcome::Hit { .. }
-        ));
-
-        // (B) Change custom env var to empty "" -> MUST Miss (unset != empty!)
-        let mut ctx_empty = ctx_unset.clone();
-        ctx_empty.env.insert("LAYR_TEST_CUSTOM_ENV".to_string(), String::new());
-        let miss_empty = match RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx_empty, None).unwrap() {
-            RustcLookupOutcome::Miss(p) => p,
-            other => panic!("expected Miss when custom env-dep changes unset->empty, got {other:?}"),
-        };
-        assert!(std::process::Command::new("rustc")
-            .args(&args[1..])
-            .current_dir(&work)
-            .env("LAYR_TEST_CUSTOM_ENV", "")
-            .status()
-            .unwrap()
-            .success());
-        assert!(RustcActionCache::store_prepared(&repo.pool, &repo.db, &miss_empty).unwrap().is_some());
-
-        // (C) Change custom env var to "alpha" -> MUST Miss (empty != "alpha")
-        let mut ctx_alpha = ctx_unset.clone();
-        ctx_alpha.env.insert("LAYR_TEST_CUSTOM_ENV".to_string(), "alpha".to_string());
-        assert!(matches!(
-            RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx_alpha, None).unwrap(),
-            RustcLookupOutcome::Miss(_)
-        ));
-
-        // (D) Case 5: Same-size in-place edit of nested.rs with restored old mtime -> MUST Miss!
-        fs::write(&nested_rs, "pub const VAL: &str = \"22\";\n").unwrap();
-        fs::OpenOptions::new().write(true).open(&nested_rs).unwrap().set_modified(past).unwrap();
-        assert!(
-            matches!(
-                RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx_unset, None).unwrap(),
-                RustcLookupOutcome::Miss(_)
-            ),
-            "same-size edit with restored mtime must invalidate rustc cache (#461 Case 5)"
-        );
-
-        // (E) Leading `+toolchain` selector must pass through cleanly
-        let plus_args = vec![
-            "rustc".to_string(),
-            "+stable".to_string(),
-            "--crate-name".to_string(),
-            "r461sample".to_string(),
-            "--crate-type".to_string(),
-            "rlib".to_string(),
-            "--emit=dep-info,link".to_string(),
-            "--out-dir".to_string(),
-            out_dir.to_string_lossy().to_string(),
-            lib_rs.to_string_lossy().to_string(),
-        ];
-        assert!(matches!(
-            RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &plus_args, &ctx_unset, None).unwrap(),
-            RustcLookupOutcome::Passthrough
-        ));
-
-    }
-
     #[cfg(unix)]
     #[test]
     fn fork_isolates_nested_managed_links_and_preserves_ordinary_links() {
@@ -2778,7 +2098,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
 
         let corrupt = home.join("corrupt");
         write_file_all(&corrupt.join("debug/.fingerprint/app-deadbeefdeadbeef/lib-app.json"), b"{ NOT JSON");
-        CacheManager::save_cache(&repo, &c1, "target", &corrupt, "cargo", &PlatformKey::for_adapter("cargo"))
+        CacheManager::save_seed(&repo, &c1, "target", &corrupt, "cargo", &PlatformKey::for_adapter("cargo"))
             .unwrap();
         let rep = CacheManager::materialize_into_line(&repo, "agent", &d, &c1).unwrap();
         assert!(!rep.warm_hit && rep.cold_fallback && rep.preserved);
@@ -2801,9 +2121,10 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             .clone();
         let nm = main_dir.join("node_modules");
         write_file_all(&nm.join(".pnpm/lodash@4/node_modules/lodash/index.js"), b"x");
+        write_file_all(&nm.join(".modules.yaml"), b"{}");
         std::os::unix::fs::symlink("../packages/demo", nm.join("demo")).unwrap();
         std::os::unix::fs::symlink(".pnpm/lodash@4/node_modules/lodash", nm.join("lodash")).unwrap();
-        CacheManager::save_cache(&repo, &c1, "node_modules", &nm, "pnpm", &PlatformKey::for_adapter("pnpm"))
+        CacheManager::save_seed(&repo, &c1, "node_modules", &nm, "pnpm", &PlatformKey::for_adapter("pnpm"))
             .unwrap();
 
         let d = decl("node_modules", "pnpm");
@@ -2851,8 +2172,9 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
                 cache_dir: direct.clone(),
                 cache_rel_path: "node_modules".into(),
                 baseline_mtime: 1_700_000_000,
+                origin: CacheOriginMeta::load(&direct).unwrap(),
             };
-            NodeAdapter.relocate(&ctx).unwrap();
+            NodeAdapter("pnpm").relocate(&ctx).unwrap();
             assert_eq!(fs::read_link(direct.join("demo")).unwrap(), child.join("packages/demo"));
             assert_eq!(
                 fs::read_link(direct.join("lodash")).unwrap(),
@@ -2862,10 +2184,11 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             fs::remove_dir_all(bare.join("packages")).unwrap();
             let direct_bare = home.join("direct-nm-bare");
             layr_objects::reflink_dir_no_replace(&nm, &direct_bare).unwrap();
-            let err = NodeAdapter
+            let err = NodeAdapter("pnpm")
                 .relocate(&RelocateContext {
                     old_root: Some(main_dir.clone()),
                     new_root: bare,
+                    origin: CacheOriginMeta::load(&direct_bare).unwrap(),
                     cache_dir: direct_bare,
                     cache_rel_path: "node_modules".into(),
                     baseline_mtime: 1_700_000_000,
@@ -2901,7 +2224,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             let mut warm = store::prepare_fuse_caches(&repo, &format!("fuse{i}"), &mount,
                 Some(&c1), 0, &[], Some(&src)).unwrap();
             assert!(!warm.managed_links.contains_key("out"));
-            warm.finish_mount(&repo, &format!("fuse{i}"), &mount, Some(&c1)).unwrap();
+            warm.finish_mount(&repo, &format!("fuse{i}"), &mount, Some(&c1), None).unwrap();
             let ninja_admitted =
                 crate::adapters::registry::check_runtime_gate("ninja", "relocate", &child, Some(Path::new("out"))).is_ok();
             for rep in [&rep, &warm.reports[0]] {
@@ -2927,6 +2250,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
                     cache_dir: check_dir,
                     cache_rel_path: "out".into(),
                     baseline_mtime: 1_700_000_000,
+                    origin: None,
                 });
                 if i == 0 {
                     assert!(res.unwrap_err().to_string().contains("foreign absolute path"));
@@ -2948,7 +2272,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             .clone();
         let out = home.join("out-src");
         write_file_all(&out.join("bin/app"), b"APP");
-        CacheManager::save_cache(&repo, &c1, "build", &out, "none", &PlatformKey::for_adapter("none")).unwrap();
+        CacheManager::save_seed(&repo, &c1, "build", &out, "none", &PlatformKey::for_adapter("none")).unwrap();
 
         let mount = home.join("mnt");
         let warm = prepare_fuse_caches(&repo, "run-1", &mount, Some(&c1), 0, &[], None).unwrap();

@@ -10,7 +10,8 @@ pub use sandbox::{build_sandboxed_command, SandboxPolicy};
 
 use anyhow::{anyhow, bail, Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use layr_cache::{CacheEntryRecord, CacheManager, PlatformKey};
+use layr_cache::{CacheEntryRecord, CacheManager, PlatformKey, SaveOutcome, SkippedSave, WorkSlots};
+use layr_objects::fsutil::{CtimeScope, FileStatKey};
 use layr_collab::{
     atomic_merge_with_warm_cache_cas, attach_with_blobs, check_merge_gate, check_non_check_gate,
     list_attachments, list_changes, reopen_if_queued, verify_attachment, AttachmentKind,
@@ -23,7 +24,7 @@ use layr_net::{
 use layr_objects::ObjectId;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -65,6 +66,9 @@ pub struct RunResult {
     pub workspace_path: Option<String>,
     pub check_attachment_id: Option<String>,
     pub saved_caches: Vec<CacheEntryRecord>,
+    /// Caches this run asked to save but did not publish, with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_caches: Vec<SkippedSave>,
     #[serde(default)]
     pub work_slots_saved: usize,
     #[serde(default)]
@@ -80,15 +84,52 @@ pub struct BisectResult {
     pub tested: Vec<(String, i32)>,
 }
 
-#[cfg(unix)]
-fn file_stat_tuple(m: fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
-    use std::os::unix::fs::MetadataExt;
-    (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+type Stamp = (i64, u32);
+
+/// How a run learns which tracked inputs its command wrote.
+enum Watch {
+    /// A native workspace: the `lstat` of every tracked input and directory before the command,
+    /// a reading of its file clock taken after, and the root held open from before the scan. The
+    /// open root keeps its mount alive, so no other mount can take its device number and show other
+    /// files under the same keys. On overlayfs that makes the clock hold for the run.
+    Scan(layr_cache::inputs::InputScan, Stamp, fs::File),
+    /// A LayrFS mount: its change log token, taken after the restore.
+    Log(String),
 }
-#[cfg(not(unix))]
-fn file_stat_tuple(m: fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
-    let mt = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
-    (0, 0, m.len(), mt.as_secs() as i64, mt.subsec_nanos() as i64, 0, 0)
+
+use layr_vfs_core::overlap::fsmonitor_position as position;
+
+impl Watch {
+    fn start(repo: &Repo, commit: &str, root: &std::path::Path, host: Option<&dyn RunHost>, id: &str, skip: &BTreeSet<String>) -> Option<Self> {
+        if let Some(host) = host { return host.changes(repo, id, "0").map(|(token, _)| token).filter(|t| position(t).is_some()).map(Self::Log); }
+        let tracked = repo.committed_inputs(commit).ok()?.into_iter().filter(|p| !skip.contains(p));
+        let mount = fs::File::open(root).ok()?;
+        let scan = layr_cache::inputs::InputScan::new(root, tracked)?;
+        Some(Self::Scan(scan, layr_cache::inputs::file_clock(root, CtimeScope::Mount)?, mount))
+    }
+
+    /// Tracked inputs the command wrote, with their time now. `None`: the evidence is incomplete.
+    fn written(self, repo: &Repo, commit: &str, root: &std::path::Path, host: Option<&dyn RunHost>, id: &str) -> Option<Vec<(String, Stamp)>> {
+        let token = match self {
+            Self::Scan(pre, clock, _mount) => return Some(pre.written_until(&pre.rescan(root)?, clock)),
+            Self::Log(token) => token,
+        };
+        let (next, changed) = host?.changes(repo, id, &token)?;
+        // A remounted or reset log (`/`: everything may have changed) cannot cover the interval.
+        let ((generation, clock), next) = (position(&token)?, position(&next)?);
+        if next.0 != generation || next.1 < clock || changed.iter().any(|p| p == "/") { return None; }
+        if changed.is_empty() { return Some(Vec::new()); }
+        let tracked: BTreeSet<String> = repo.committed_inputs(commit).ok()?.into_iter().collect();
+        // A moved or removed directory changes every tracked input below it.
+        let written: BTreeSet<&String> = changed.iter().flat_map(|p| {
+            let dir = format!("{p}/");
+            tracked.get(p).into_iter().chain(tracked.range(dir.clone()..).take_while(move |t| t.starts_with(&dir)))
+        }).collect();
+        Some(written.into_iter().map(|rel| {
+            let key = fs::symlink_metadata(root.join(rel)).ok().map(|m| FileStatKey::of(&m));
+            (rel.clone(), key.map_or((0, 0), |k| (k.mtime_secs, k.mtime_nanos)))
+        }).collect())
+    }
 }
 
 /// Checks and compact run digests must refer to the same log object.
@@ -252,7 +293,7 @@ pub fn try_reuse_unchanged_check(
                 return Ok(Some(RunResult {
                     run: None, commit_oid: commit_oid.to_string(), exit_code: 0, stdout: String::new(), stderr: String::new(),
                     duration_ms: 0, runner_peer: repo.global_cfg.peer.id.clone(), workspace_path: None,
-                    check_attachment_id: Some(new_att.id), saved_caches: Vec::new(), work_slots_saved: 0, skipped_unchanged: true, reused_from_commit: Some(cand_oid),
+                    check_attachment_id: Some(new_att.id), saved_caches: Vec::new(), skipped_caches: Vec::new(), work_slots_saved: 0, skipped_unchanged: true, reused_from_commit: Some(cand_oid),
                 }));
             }
             break;
@@ -272,7 +313,10 @@ pub fn run_workspace(repo: &Repo, spec: RunSpec) -> Result<RunResult> {
 /// have the same ordering for mounted and materialized workspaces.
 pub trait RunHost {
     fn mount(&self, repo: &Repo, line: &LineRecord, warm: &mut layr_cache::FuseWarmCaches) -> Result<()>;
-    fn live(&self, repo: &Repo, id: &str) -> bool;
+    /// Paths the mount changed since `token` (`"0"`: since it was mounted) and the token for the
+    /// next query. The log covers writes, explicit time changes, links and moves. `None`: the
+    /// mount is gone.
+    fn changes(&self, repo: &Repo, id: &str, token: &str) -> Option<(String, Vec<String>)>;
     fn unmount(&self, repo: &Repo, id: &str) -> bool;
 }
 
@@ -323,9 +367,14 @@ impl GateCaches {
         self.entries.iter().map(CacheEntryRecord::warm_root).collect()
     }
 
+    /// A later check replaces the roots it saved and keeps the others. The combined set is
+    /// pinned before the old pin is dropped.
     fn stage(&mut self, repo: &Repo, entries: Vec<CacheEntryRecord>) -> Result<()> {
-        let pin = repo.pin_cache_trees(&entries.iter().map(|c| c.tree_id).collect::<Vec<_>>())?;
-        *self = Self { entries, _pin: Some(pin) };
+        fn key(c: &CacheEntryRecord) -> (&str, &str, &str, &str) { (&c.cache_name, &c.os, &c.arch, &c.toolchain) }
+        let mut merged: Vec<_> = self.entries.iter().filter(|old| entries.iter().all(|new| key(new) != key(old))).cloned().collect();
+        merged.extend(entries);
+        let pin = repo.pin_cache_trees(&merged.iter().map(|c| c.tree_id).collect::<Vec<_>>())?;
+        *self = Self { entries: merged, _pin: Some(pin) };
         Ok(())
     }
 }
@@ -411,9 +460,6 @@ fn run_local(
     }
     let mut work = (spec.work && pinned.is_none())
         .then(|| repo.capture_work_tree(line.context("--work requires a line")?, commit_oid)).transpose()?;
-    let work_slot_src = if spec.work && spec.preview.is_none() && !transient && !spec.isolate_work_cache && host.is_none() {
-        line.and_then(|n| repo.get_line(n).ok().flatten()).map(|l| (l.name.clone(), l.storage_key().to_string()))
-    } else { None };
     let frozen = pinned.or(work.as_ref());
     let run_id = job.map(|j| j.id.clone()).unwrap_or_else(|| format!("run-{}", uuid::Uuid::now_v7().simple()));
     if frozen.is_some_and(|w| w.dirty_paths.iter().any(|p| p == "layr.toml")) {
@@ -519,7 +565,10 @@ fn run_local(
             cache_warning(job, format!("cache '{}': {reason}", report.cache_name));
         }
     };
-    let mut slot_dirty: std::collections::BTreeSet<String> = ephemeral_line.dirty_paths.iter().cloned().collect();
+    // Slots belong to the line instance the input was captured from, even after a queue wait.
+    let mut slots = line.filter(|_| spec.work && spec.preview.is_none() && !transient && !spec.isolate_work_cache)
+        .zip(work.and_then(|w| w.storage_key.clone())).map(|(line, storage_key)| WorkSlots { storage_key, line: line.to_owned(),
+            no_private: spec.sandbox.no_private, dirty: ephemeral_line.dirty_paths.iter().cloned().collect() });
     let materialized_caches = if let Some(host) = host {
         let git = repo.project_dir.join("git").join(format!("{run_id}.git"));
         let state = repo.project_dir.join("vfs-state").join(&run_id);
@@ -535,7 +584,7 @@ fn run_local(
         guard.mounted = Some(host);
         let mounted = host.mount(repo, &ephemeral_line, &mut warm);
         #[cfg(unix)]
-        if mounted.is_err() && !host.live(repo, &run_id) {
+        if mounted.is_err() && host.changes(repo, &run_id, "0").is_none() {
             use std::os::unix::fs::MetadataExt;
             if run_root.metadata()?.dev() == runs_dir.metadata()?.dev() { guard.mounted = None; }
         }
@@ -551,9 +600,10 @@ fn run_local(
             repo.apply_work_tree(&ephemeral_line, input)?;
             warm.bump_paths.extend(input.dirty_paths.iter().cloned());
         }
-        warm.finish_mount(repo, &run_id, &run_root, Some(commit_oid))?;
+        warm.finish_mount(repo, &run_id, &run_root, Some(commit_oid), slots.as_mut())?;
         warm.reports.iter().for_each(warn_restore);
-        warm.cache_dirs
+        let origin = |name: &str| warm.reports.iter().find(|r| r.cache_name == name).and_then(|r| r.origin.clone());
+        warm.cache_dirs.iter().map(|(name, decl, dir)| (name.clone(), decl.clone(), dir.clone(), origin(name))).collect()
     } else {
         repo.materialize_fresh_line_layers(&ephemeral_line)?;
         repo.sync_workspace_git(&run_root, &run_root.join(".git"), "main", Some(commit_oid))?;
@@ -564,21 +614,19 @@ fn run_local(
             None => repo.load_effective_config(Some(&run_root))?,
         };
         let mut batch = layr_cache::store::RestoreBatch::for_snapshot(&ephemeral_line);
-        for (name, decl) in config.caches {
+        for (name, decl) in layr_cache::restore_order(config.caches) {
             let staged = gate.as_ref().map_or(&[][..], |g| g.entries.as_slice());
-            let slot_rep = if let Some((_, ref sk)) = work_slot_src {
-                let (_, key) = CacheManager::work_slot_key(commit_oid, spec.sandbox.no_private, &name);
-                CacheManager::restore_work_slot(repo, sk, &key, &ephemeral_line, &name, &decl, commit_oid, &run_root, &mut batch, &mut slot_dirty)?
-            } else { None };
-            let report = match slot_rep {
+            let slot = slots.as_mut().map(|s| CacheManager::restore_work_slot(repo, s, &ephemeral_line.name, &name, &decl, commit_oid, &run_root, &mut batch));
+            let mut report = match slot.transpose()?.flatten() {
                 Some(r) => r,
                 None => CacheManager::restore_for_batch(repo, &ephemeral_line, &name, &decl, staged, &mut batch)?,
             };
-            batch.include(&decl, &report);
+            batch.include(&decl, &mut report)?;
             warn_restore(&report);
-            dirs.push((name, decl, report.native_dir));
+            dirs.push((name, decl, report.native_dir, report.origin));
         }
-        batch.finish(&run_root);
+        if let Some(slots) = slots.as_mut() { slots.absorb(&batch); }
+        batch.finish(&run_root)?;
         dirs
     };
 
@@ -587,33 +635,29 @@ fn run_local(
         let info = run_root.join(".git/info");
         fs::create_dir_all(&info)?;
         let mut rules = String::new();
-        for (_, decl, _) in &materialized_caches {
+        for (_, decl, _, _) in &materialized_caches {
             if decl.path.contains(['\n', '\r']) { continue; }
-            let path = decl.path.trim_end_matches('/').replace('\\', "\\\\")
+            let path = decl.path.replace('\\', "\\\\")
                 .replace('*', "\\*").replace('?', "\\?").replace('[', "\\[").replace(' ', "\\ ");
             rules.push_str(&format!("/{path}\n"));
         }
         std::io::Write::write_all(&mut fs::File::create_new(info.join("exclude"))?, rules.as_bytes())?;
     }
 
-    // Capture pre-exec file metadata of clean tracked files before invoking the command so
-    // post-exec mutation detection has zero false positives on cold starts and catches `touch -r` / deletes.
-    let pre_exec_tracked: Option<Vec<(String, layr_objects::GitOid, Option<(u64, u64, u64, i64, i64, i64, i64)>)>> =
-        if work_slot_src.is_some() && !spec.keep_workspace && !materialized_caches.is_empty() {
-            use rayon::prelude::*;
-            repo.committed_source_blobs(commit_oid).ok().map(|blobs| {
-                blobs.into_par_iter().filter(|(rel, _)| !slot_dirty.contains(rel)).map(|(rel, oid)| {
-                    let st = fs::symlink_metadata(run_root.join(&rel)).ok().filter(|m| m.is_file()).map(file_stat_tuple);
-                    (rel, oid, st)
-                }).collect()
-            })
-        } else { None };
+    // A save needs every input the command wrote: stat tracked inputs now and after the command.
+    let may_publish = spec.save_caches && (publish || (spec.preview.is_some() && gate.is_some()));
+    let slot_scan = slots.is_some() && !spec.keep_workspace
+        && materialized_caches.iter().any(|(_, decl, _, _)| layr_cache::work_slot_eligible(&decl.adapter));
+    let publish_scan = may_publish && materialized_caches.iter().any(|(_, decl, _, _)| layr_cache::adapter_evidence(&decl.adapter) == layr_cache::Evidence::History);
+    let watch = (slot_scan || publish_scan).then(|| {
+        let skip = slots.as_ref().map(|s| s.dirty.clone()).unwrap_or_default();
+        Watch::start(repo, commit_oid, &run_root, host, &run_id, &skip)
+    }).flatten();
 
-    let pre_exec_sec = now_unix();
     let started = Instant::now();
     if effective_sandbox.enabled {
         // Allow writes into materialized native cache directories linked into the workspace
-        for (_, _, native_dir) in &materialized_caches {
+        for (_, _, native_dir, _) in &materialized_caches {
             effective_sandbox.extra_rw_paths.push(native_dir.clone());
         }
         // Deny reads of sibling working lines inside this project
@@ -633,13 +677,7 @@ fn run_local(
     if fp.is_none() && let Some((decl, _)) = &check {
         cache_warning(job, format!("toolchain_unavailable: cannot verify declared tools [{}]", decl.tools.as_deref().unwrap_or_default().join(", ")));
     }
-    let mut cmd = build_sandboxed_command(
-        &spec.command[0],
-        &spec.command[1..],
-        &run_root,
-        &repo.home,
-        &effective_sandbox,
-    )?;
+    let mut cmd = build_sandboxed_command(&spec.command[0], &spec.command[1..], &run_root, &repo.home, &effective_sandbox)?;
     cmd.current_dir(&run_root);
     if let Some((_, env)) = &check {
         cmd.env_clear().envs(env);
@@ -662,59 +700,40 @@ fn run_local(
             String::from_utf8_lossy(&output.stderr).into_owned())
     };
     let duration_ms = started.elapsed().as_millis() as u64;
-    // Refuse to publish results from a detached or replaced mount.
+    // Missing evidence leaves `None`: no slot is saved and no evidence-based cache is published.
+    let written = watch.and_then(|w| w.written(repo, commit_oid, &run_root, host, &run_id));
+    // Refuse to publish results from a detached or replaced mount. A host that answered the
+    // watch is attached.
     if let Some(host) = host {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if run_root.metadata().ok().map(|m| m.dev()) != mount_dev { bail!("FUSE mount '{run_id}' changed during execution"); }
         }
-        if !host.live(repo, &run_id) { bail!("FUSE mount '{run_id}' detached during execution"); }
+        if written.is_none() && host.changes(repo, &run_id, "0").is_none() { bail!("FUSE mount '{run_id}' detached during execution"); }
     }
     if exit_code != 0 && let Some(hook) = on_failure {
         // Use the mounts prepared before execution, even if the command edited layr.toml.
         let mut managed: BTreeMap<_, _> = materialized_caches.iter()
-            .map(|(_, decl, dir)| (run_root.join(&decl.path), (dir.clone(), cutoff))).collect();
+            .map(|(_, decl, dir, _)| (run_root.join(&decl.path), (dir.clone(), cutoff))).collect();
         if host.is_some() {
             managed.insert(run_root.join(".git"), (repo.project_dir.join("git").join(format!("{run_id}.git")), 0));
         }
         hook(&run_root, spec, exit_code, &managed);
     }
 
-    let stage = spec.preview.is_some() && gate.is_some();
-    let will_save_caches = exit_code == 0 && spec.save_caches && (publish || stage) && !materialized_caches.is_empty();
+    let will_save_caches = exit_code == 0 && may_publish && !materialized_caches.is_empty();
     let mut work_slots_saved = 0usize;
-    if let Some((ref src_name, ref src_sk)) = work_slot_src
-        && !spec.keep_workspace
-        && !materialized_caches.is_empty()
-        && let Some(tracked) = pre_exec_tracked
-    {
-        use rayon::prelude::*;
-        let mutated: Vec<String> = tracked.into_par_iter().filter_map(|(rel, expected_oid, pre)| {
-            let p = run_root.join(&rel);
-            let post = fs::symlink_metadata(&p).ok().filter(|m| m.is_file()).map(file_stat_tuple);
-            let unchanged = match (pre, post) {
-                (Some(a), Some(b)) if a == b => {
-                    // Anchor ctime window to pre-exec time so an early same-second edit + `touch -r`
-                    // followed by a long build still verifies its blob hash.
-                    pre_exec_sec > a.5 + 1 || layr_objects::hash_git_blob_file(&p, b.2).is_ok_and(|(o, _)| o == expected_oid)
-                }
-                _ => false,
-            };
-            (!unchanged).then_some(rel)
-        }).collect();
-        slot_dirty.extend(mutated);
-        for (name, decl, dir) in &materialized_caches {
-            let (pfx, key) = CacheManager::work_slot_key(commit_oid, spec.sandbox.no_private, name);
-            if CacheManager::save_work_slot(
-                repo, &pfx, &key, src_name, src_sk, commit_oid, decl, dir, &run_root, &slot_dirty, exit_code,
-            ).unwrap_or(false) {
+    if let Some(slots) = &mut slots && slot_scan && let Some(written) = &written {
+        slots.dirty.extend(written.iter().map(|(rel, _)| rel.clone()));
+        for (name, decl, dir, origin) in &materialized_caches {
+            if CacheManager::save_work_slot(repo, slots, commit_oid, name, decl, dir, &run_root, exit_code, origin.as_ref()).unwrap_or(false) {
                 work_slots_saved += 1;
             }
         }
     }
 
-    let mut saved_caches = Vec::new();
+    let (mut saved_caches, mut skipped_caches) = (Vec::new(), Vec::new());
     let mut cache_failed = false;
     // A preview can stage inputs for the next check but never publishes a root.
     if will_save_caches {
@@ -722,17 +741,43 @@ fn run_local(
         let save = || -> Result<()> {
             let barrier = Repo::snapshot_barrier(&repo.home)?;
             barrier.lock_shared()?;
-            let entries = materialized_caches.iter().map(|(name, decl, dir)| {
-                CacheManager::stage_cache(repo, commit_oid, name, dir, &decl.adapter,
-                    &PlatformKey::for_workspace(&decl.adapter, &run_root), Some(&run_root), Some(std::path::Path::new(&decl.path)))
-            }).collect::<Result<Vec<_>>>()?;
+            let (mut entries, mut checks, mut failed) = (Vec::new(), layr_cache::InstallChecks::default(), None);
+            for (name, decl, _, origin) in &materialized_caches {
+                // Save what the declared path holds now: the command may have replaced the managed
+                // link with a directory of its own (`npm ci` does).
+                let staged = CacheManager::declared_dir(repo, &run_root, Some(&run_id), name, decl).and_then(|dir| {
+                    if !dir.try_exists()? { return Ok(None); }
+                    // The command's writes are inputs changed after the restored outputs were built.
+                    // Without a watch they are unknown, and without a restore record so is the history.
+                    let mut origin = origin.clone().unwrap_or_default();
+                    match (&mut origin.obligations, &written) {
+                        (Some(pending), Some(written)) => pending.extend(written.iter().cloned()),
+                        (pending, None) => *pending = None,
+                        (None, Some(_)) => {}
+                    }
+                    CacheManager::stage_cache(repo, commit_oid, name, &dir, &decl.adapter, &PlatformKey::for_workspace(&decl.adapter, &run_root),
+                        Some(&run_root), Some(std::path::Path::new(&decl.path)), Some(&origin), &mut checks).map(Some)
+                });
+                match staged {
+                    Ok(Some(SaveOutcome::Published(rec))) => entries.push(rec),
+                    Ok(Some(SaveOutcome::Skipped(skip))) => {
+                        cache_warning(job, format!("cache '{}' not saved for {}: {}", skip.cache_name, layr_core::short_oid(commit_oid), skip.reason));
+                        skipped_caches.push(skip);
+                    }
+                    Ok(None) => cache_warning(job, format!("cache '{name}' not saved: the command left no {}", decl.path)),
+                    Err(err) => if let Some(prev) = failed.replace(err.context(format!("cache '{name}'"))) {
+                        cache_warning(job, format!("cache save failed: {prev:#}"));
+                    },
+                }
+            }
+            // One cache's error keeps the others' entries.
             if let Some(gate) = gate {
                 gate.stage(repo, entries)?;
             } else {
                 CacheManager::record_entries(repo, &entries)?;
                 saved_caches = entries;
             }
-            Ok(())
+            failed.map_or(Ok(()), Err)
         };
         if let Err(err) = save() {
             if protected { return Err(err.context("check passed, but staging its caches failed")); }
@@ -772,7 +817,7 @@ fn run_local(
 
     let mut result = finish(RunResult {
         run: None, commit_oid: commit_oid.to_string(), exit_code, stdout, stderr, duration_ms,
-        runner_peer: repo.global_cfg.peer.id.clone(), workspace_path, check_attachment_id, saved_caches, work_slots_saved,
+        runner_peer: repo.global_cfg.peer.id.clone(), workspace_path, check_attachment_id, saved_caches, skipped_caches, work_slots_saved,
         skipped_unchanged: false, reused_from_commit: None,
     }, fp)?;
     if cache_failed && let Some(info) = &mut result.run { info.cache_save_skipped = true; }
@@ -841,6 +886,7 @@ fn run_on_remote_peer(repo: &Repo, commit_oid: &str, remote_name: &str, spec: &R
         workspace_path: None,
         check_attachment_id,
         saved_caches,
+        skipped_caches: resp.skipped_caches,
         work_slots_saved: 0,
         skipped_unchanged: false,
         reused_from_commit: None,
@@ -922,6 +968,7 @@ pub fn build_remote_run_handler(home: PathBuf) -> RemoteRunHandler {
             runner_peer_id: res.runner_peer,
             check_attachment,
             updated_caches,
+            skipped_caches: res.skipped_caches,
         })
     })
 }
@@ -1325,6 +1372,44 @@ mod tests {
     use layr_collab::{open_change, queue_change};
     use layr_core::{CacheDecl, CheckDecl, CommitOptions};
     use layr_net::{pair_with_peer, PeerPairState, PeerServer};
+
+    /// A mount host whose change log answers each query with the next scripted reply.
+    struct ScriptedLog(std::cell::RefCell<Vec<Option<(String, Vec<String>)>>>);
+
+    impl RunHost for ScriptedLog {
+        fn mount(&self, _: &Repo, _: &LineRecord, _: &mut layr_cache::FuseWarmCaches) -> Result<()> { unreachable!() }
+        fn changes(&self, _: &Repo, _: &str, _: &str) -> Option<(String, Vec<String>)> { self.0.borrow_mut().remove(0) }
+        fn unmount(&self, _: &Repo, _: &str) -> bool { true }
+    }
+
+    /// A mount's change log shows what a command wrote only over one continuous interval of one
+    /// mount: a missing end, a reset, another generation, a clock that went back or a malformed
+    /// token leaves the writes unknown.
+    #[test]
+    fn a_change_log_covers_a_run_only_over_one_continuous_interval() {
+        let home = tmp_home("watch-log");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        fs::create_dir(main.join("src")).unwrap();
+        fs::write(main.join("src/a"), "A").unwrap();
+        fs::write(main.join("b"), "B").unwrap();
+        let commit = repo.commit("main", CommitOptions { message: "A".into(), ..Default::default() }).unwrap()[0].oid.clone();
+        let watch = |replies: &[Option<(&str, &[&str])>]| -> Option<Vec<String>> {
+            let host = ScriptedLog(replies.iter().map(|r| r.map(|(t, p)| (t.to_owned(), p.iter().map(|p| p.to_string()).collect()))).collect::<Vec<_>>().into());
+            let written = Watch::start(&repo, &commit, &main, Some(&host), "run", &BTreeSet::new())?
+                .written(&repo, &commit, &main, Some(&host), "run")?;
+            Some(written.into_iter().map(|(p, _)| p).collect())
+        };
+        let start = Some(("layr:1:5", &[][..]));
+        // A moved directory changed every input below it; an untracked path is no input.
+        assert_eq!(watch(&[start, Some(("layr:1:9", &["src", "other"]))]), Some(vec!["src/a".to_owned()]));
+        assert_eq!(watch(&[start, Some(("layr:1:5", &[]))]), Some(vec![]));
+        for end in [None, Some(("layr:1:9", &["/"][..])), Some(("layr:2:9", &[])), Some(("layr:1:4", &[])), Some(("layr:1:+9", &[]))] {
+            assert_eq!(watch(&[start, end]), None, "{end:?}");
+        }
+        assert_eq!(watch(&[Some(("layr:x:5", &[]))]), None);
+        fs::remove_dir_all(&home).unwrap();
+    }
 
     fn tmp_home(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("layr2-run-{}-{}", name, uuid::Uuid::now_v7().simple()));

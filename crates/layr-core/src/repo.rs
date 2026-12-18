@@ -80,6 +80,8 @@ pub struct WorkTree {
     pub tree_id: String,
     pub dirty_paths: Vec<String>,
     pub layer_heads: BTreeMap<String, String>,
+    /// The line instance this input was captured from, read under its workspace lock.
+    pub storage_key: Option<String>,
     pub(crate) edits: Option<(Entries, Entries)>,
     _pin: RunPin,
 }
@@ -817,6 +819,12 @@ impl Repo {
         Ok(self.read_commit_git_entries(commit)?.into_iter()
             .filter(|(_, leaf)| !leaf.is_symlink() && !leaf.is_gitlink())
             .map(|(path, leaf)| (path, leaf.oid)).collect())
+    }
+
+    /// Every committed file and link of `commit`, from one walk.
+    pub fn committed_inputs(&self, commit: &str) -> Result<Vec<String>> {
+        Ok(self.read_commit_git_entries(commit)?.into_iter()
+            .filter(|(_, leaf)| !leaf.is_gitlink()).map(|(path, _)| path).collect())
     }
 
     pub fn committed_symlinks(&self, commit: &str) -> Result<HashSet<String>> {
@@ -2275,7 +2283,10 @@ impl Repo {
             bail!("input_changed: workspace changed while capturing the tree");
         }
         let tree_id = self.write_git_tree_from_entries(&entries)?.to_hex();
-        self.pin_tree(tree_id, line.layer_heads, dirty_paths)
+        let storage_key = line.storage_key().to_owned();
+        let mut tree = self.pin_tree(tree_id, line.layer_heads, dirty_paths)?;
+        tree.storage_key = Some(storage_key);
+        Ok(tree)
     }
 
     /// Keep a detached revision reachable while a local check is queued or running.
@@ -2288,7 +2299,7 @@ impl Repo {
     /// The caller holds the shared snapshot barrier through object creation and pinning.
     pub(crate) fn pin_tree(&self, tree_id: String, layer_heads: BTreeMap<String, String>, dirty_paths: Vec<String>) -> Result<WorkTree> {
         let pin = self.pin_run_roots("tree", &(&tree_id, &layer_heads))?;
-        Ok(WorkTree { tree_id, layer_heads, dirty_paths, edits: None, _pin: pin })
+        Ok(WorkTree { tree_id, layer_heads, dirty_paths, storage_key: None, edits: None, _pin: pin })
     }
 
     /// The caller holds the shared snapshot barrier from ingestion through pinning.

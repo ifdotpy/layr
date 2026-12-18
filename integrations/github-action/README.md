@@ -1,6 +1,6 @@
 # Layr GitHub Action
 
-Thin composite GitHub Action for installing **Layr v2.3+** (with `layr-cc` and `layr-rustc` compiler wrappers) and warming build caches via either:
+Thin composite GitHub Action for installing **Layr v2.3+** (with the `layr-cc` compiler wrapper) and warming build caches via either:
 
 - **Instant CoW node mounts** (`layr fork --pod-id ...`) when running on EKS / self-hosted runners with the [`layr-node` DaemonSet](../helm/layr-node/README.md) socket mounted at `/run/layr/api.sock`, or
 - **Single-pass streaming cache warm** (`layr cache fetch-warm`) on standard GitHub-hosted runners when `remote` is configured.
@@ -16,10 +16,19 @@ Supports **Linux (`x86_64`, `aarch64`)** and **macOS (`darwin-aarch64`)** with m
 | `remote` | `""` | Optional Layr peer (`http://layr-node-peer:7420`) or S3 (`s3://bucket/layr`) remote URL. |
 | `mount` | `""` | Comma-separated cache names to mount or warm (e.g. `target-erofs`). |
 | `from-state` | `""` | Optional frozen PR `state_id` for cross-pod build-once mounts. |
-| `enable-cc` | `true` | Symlink `layr-cc` and export `CC`/`CXX` wrappers. |
-| `enable-rustc` | `false` | Symlink `layr-rustc` and export `RUSTC_WRAPPER=layr-rustc`. |
+| `enable-cc` | `false` | Symlink `layr-cc` and export `CC`/`CXX` wrappers. |
 | `node-socket` | `/run/layr/api.sock` | Unix socket path of the host `layr-node` daemon. |
 | `pod-id` | `${{ github.run_id }}-${{ github.job }}` | Unique pod/job identifier passed to `layr fork --pod-id`. |
+| `sweep` | `false` | Deprecated and ignored. Layr no longer prunes Cargo caches before a save. |
+
+### Removed `layr-rustc` wrapper
+
+Layr releases after 2.14.x no longer ship the `layr-rustc` wrapper. An Action pinned to an older tag still downloads the
+latest binary by default, and with `enable-rustc: "true"` it sets `RUSTC_WRAPPER=layr-rustc`, so
+Cargo fails before it compiles anything. Remove `enable-rustc` from the workflow and unset
+`RUSTC_WRAPPER` wherever it names `layr-rustc` (shell profile, job `env`, `build.rustc-wrapper` in
+`.cargo/config.toml`), or pin `version` to a 2.14.x release until you have migrated. `layr-cc` for
+C/C++ is unchanged. See [docs/removed-cache-features.md](../../docs/removed-cache-features.md) for the other changes.
 
 ## Outputs
 
@@ -46,7 +55,6 @@ jobs:
           remote: ${{ vars.LAYR_REMOTE_URL }}
           mount: target-erofs
           enable-cc: "true"
-          enable-rustc: "true"
 
       - run: cargo build --workspace
 ```
@@ -69,7 +77,6 @@ jobs:
         with:
           remote: http://layr-node-peer.layr-system.svc:7420
           mount: target-erofs
-          enable-rustc: "true"
 
       - run: cargo test --no-run --workspace
 

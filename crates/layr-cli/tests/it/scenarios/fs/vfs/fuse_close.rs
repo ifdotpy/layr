@@ -92,15 +92,38 @@ impl std::ops::Deref for TmpHome {
     fn deref(&self) -> &Path { &self.0 }
 }
 
-impl Drop for TmpHome {
-    fn drop(&mut self) {
+impl TmpHome {
+    fn remove_inner(&self) -> Result<()> {
         #[cfg(target_os = "linux")]
         if let Ok(rows) = layr_objects::mountinfo::read() {
             for r in rows.iter().rev().filter(|r| r.mount_point.starts_with(&self.0)) {
                 let _ = Command::new("fusermount3").args(["-u", "-q", "-z", "--"]).arg(&r.mount_point).status();
             }
         }
-        let _ = fs::remove_dir_all(&self.0);
+        // The detached trash reaper may still create its lock while the home is removed.
+        for attempt in 0..50 {
+            match fs::remove_dir_all(&self.0) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty && attempt + 1 < 50 => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn cleanup(self) -> Result<()> {
+        self.remove_inner()
+    }
+}
+
+impl Drop for TmpHome {
+    fn drop(&mut self) {
+        if self.0.exists() && let Err(e) = self.remove_inner() {
+            eprintln!("TmpHome cleanup failed for {}: {e}", self.0.display());
+        }
     }
 }
 
@@ -146,8 +169,8 @@ fn dead_host_force_close_detaches_enotconn_mount_and_core_guard_blocks_raw_delet
         !rows.iter().any(|r| r.is_layr_source("demo/dead-line")),
         "stale mount remained in mountinfo: {rows:?}"
     );
-
-    fs::remove_dir_all(&home)?;
+    drop(host);
+    home.cleanup()?;
     Ok(())
 }
 
@@ -193,8 +216,7 @@ fn land_close_preserves_merge_success_on_close_failure_and_close_expect_tip_guar
         "expected kept_open_reason in {out}"
     );
     assert!(repo.get_line("stash-line")?.is_some());
-
-    fs::remove_dir_all(&home)?;
+    home.cleanup()?;
     Ok(())
 }
 
@@ -232,7 +254,6 @@ fn legacy_null_storage_id_fuse_line_reports_clear_error_and_retires_dirs_on_forc
     for rel in ["lines/legacy-fuse", "vfs-state/legacy-fuse", "git/legacy-fuse.git", "checkpoints/legacy-fuse"] {
         assert!(!repo.project_dir.join(rel).exists(), "{rel} should have been retired");
     }
-
-    fs::remove_dir_all(&home)?;
+    home.cleanup()?;
     Ok(())
 }

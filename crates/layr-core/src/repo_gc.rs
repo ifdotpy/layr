@@ -3,7 +3,7 @@
 use crate::repo::Repo;
 use anyhow::{bail, Result};
 use layr_objects::{git_codec::git_tree_entries, EntryKind, GcReport, GitObjKind, GitOid, ObjectId, ObjectPool, Tree};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -132,14 +132,23 @@ impl Repo {
             storage_keys.insert(line.storage_key().to_owned());
             storage_keys.insert(line.name);
         }
-        // Prune `.work-slots/<storage_key>` directories belonging to deleted lines even when no `run-*` dirs exist.
-        if let Some(caches) = self.validated_project_subdir("caches")
-            && let Ok(rd) = fs::read_dir(caches.join(".work-slots"))
-        {
-            for entry in rd.flatten() {
-                let sk = entry.file_name().to_string_lossy().into_owned();
-                if !storage_keys.contains(&sk) && entry.file_type().is_ok_and(|ft| ft.is_dir()) && !dry_run {
-                    let _ = fs::remove_dir_all(entry.path());
+        // Prune the slots of deleted lines, in both formats, even when no `run-*` dirs exist. A
+        // store goes only while GC holds every slot lock in a complete listing of it, taken without
+        // waiting, the listing is unchanged after that, and no line has its key or name. Readers
+        // and writers check that their lock file is still the one linked.
+        if let Some(caches) = self.validated_project_subdir("caches") && !dry_run {
+            let locks = |dir: &Path| fs::read_dir(dir).and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect::<std::io::Result<BTreeSet<_>>>())
+                .ok().map(|paths| paths.into_iter().filter(|p| p.extension().is_some_and(|x| x == "lock")).collect::<BTreeSet<_>>());
+            for store in [".work-slots", crate::WORK_SLOTS_DIR].iter().flat_map(|d| fs::read_dir(caches.join(d)).into_iter().flatten().flatten()) {
+                let key = store.file_name().to_string_lossy().into_owned();
+                if storage_keys.contains(&key) || !store.file_type().is_ok_and(|ft| ft.is_dir()) { continue; }
+                let Some(listed) = locks(&store.path()) else { continue };
+                let held: Option<Vec<_>> = listed.iter()
+                    .map(|p| fs::OpenOptions::new().read(true).write(true).open(p).ok().filter(|f| f.try_lock().is_ok())).collect();
+                if held.is_some() && locks(&store.path()).as_ref() == Some(&listed)
+                    && !self.list_lines()?.iter().any(|l| l.storage_key() == key || l.name == key)
+                {
+                    let _ = fs::remove_dir_all(store.path());
                 }
             }
         }

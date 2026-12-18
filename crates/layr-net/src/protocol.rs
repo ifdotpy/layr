@@ -430,6 +430,9 @@ pub struct RemoteRunResponse {
     pub check_attachment: Option<AttachmentRecord>,
     #[serde(default)]
     pub updated_caches: Vec<CacheEntryRecord>,
+    /// Caches the run asked to save but did not publish.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_caches: Vec<layr_cache::SkippedSave>,
 }
 
 /// Server-injected callback invoked on `POST /v2/projects/{project}/run`.
@@ -515,7 +518,7 @@ pub fn read_project_meta_snapshot(
             Vec::new()
         };
 
-        // Action cache entries (`cc:*` / `dm:*` / `retest:*`) are served on-demand via
+        // Action cache entries (`cc:*` / `dm:*`) are served on-demand via
         // `GET`/`PUT /v2/projects/{project}/action/{key}` rather than dumped into ProjectMetaSnapshot.
         let changes: Vec<ChangeRecord> = query_rows(
             conn,

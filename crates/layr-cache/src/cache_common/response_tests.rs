@@ -1,4 +1,4 @@
-use crate::{ActionCache, ActionExecCtx, ActionLookupOutcome, RustcActionCache, RustcExecCtx, RustcLookupOutcome};
+use crate::{ActionCache, ActionExecCtx, ActionLookupOutcome};
 use anyhow::Result;
 use layr_core::Repo;
 use std::fs;
@@ -123,58 +123,6 @@ fn cc_expands_before_flag_values_and_tracks_depfile_mode() -> Result<()> {
 }
 
 #[test]
-fn rustc_preserves_literal_lines_and_validates_transitive_inputs() -> Result<()> {
-    let (repo, cwd) = workspace()?;
-    let ctx = RustcExecCtx { cwd: cwd.clone(), ..RustcExecCtx::from_current_process() };
-    let args = ["rustc", "@args/compile.rsp", "--cfg", "@feature"].map(String::from);
-    let lookup = || RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx, None);
-    let feature = cwd.join("feature");
-    let rsp = cwd.join("args/compile.rsp");
-    let src = cwd.join("lib src.rs");
-    let data = cwd.join("data.txt");
-    let metadata = cwd.join("out/libsample.rmeta");
-    fs::create_dir(cwd.join("args"))?;
-    fs::create_dir(cwd.join("out"))?;
-    fs::write(&data, "first")?;
-    fs::write(&src, "pub const A: &str = include_str!(\"data.txt\");\n")?;
-    fs::write(&feature, "feature=\"one two\"\n")?;
-    let flags = "--crate-name\r\nsample\r\n--crate-type=rlib\n--emit=dep-info,metadata\n--out-dir\nout\nlib src.rs";
-    fs::write(&rsp, flags)?;
-
-    let RustcLookupOutcome::Miss(miss) = lookup()? else { panic!("expected first compile") };
-    let miss = serde_json::from_slice(&serde_json::to_vec(&miss)?)?;
-    compile(&args, &cwd)?;
-    fs::write(&feature, "feature=\"two two\"\n")?;
-    assert!(RustcActionCache::store_prepared(&repo.pool, &repo.db, &miss)?.is_none());
-    fs::write(&feature, "feature=\"one two\"\n")?;
-    assert!(RustcActionCache::store_prepared(&repo.pool, &repo.db, &miss)?.is_some());
-
-    let original = fs::read(&metadata)?;
-    fs::remove_file(&metadata)?;
-    assert!(matches!(lookup()?, RustcLookupOutcome::Hit { .. }));
-    assert_eq!(fs::read(&metadata)?, original);
-    fs::write(&feature, "feature=\"two two\"\n")?;
-    assert!(matches!(lookup()?, RustcLookupOutcome::Miss(_)));
-    fs::write(&feature, "feature=\"one two\"\n")?;
-    fs::write(&data, "other")?;
-    assert!(matches!(lookup()?, RustcLookupOutcome::Miss(_)));
-    for option in [
-        "-Cincremental=inc", "-Csplit-debuginfo=unpacked", "--codegen=split_debuginfo=packed",
-        "-C\nsave-temps", "-Clink-arg=-Wl,-Map,output.map", "-gCsplit-debuginfo=unpacked",
-        "-OCextra-filename=-new", "-Whelp", "--warn=help", "--allow\nhelp",
-        "-Ctarget-cpu=help", "--codegen=target_feature=help", "-C\ntarget_cpu=help",
-        "-Cpasses=list", "-Cllvm-args=--help", "--extern\nhelper", "--extern=helper",
-        "-Lout", "-L\nnative=out", "-lstatic=helper",
-    ] {
-        fs::write(&rsp, format!("{flags}\n{option}\n"))?;
-        assert!(matches!(lookup()?, RustcLookupOutcome::Passthrough), "{option}");
-    }
-    drop(repo);
-    fs::remove_dir_all(cwd)?;
-    Ok(())
-}
-
-#[test]
 fn cc_system_header_edits_invalidate_mmd_response_compiles() -> Result<()> {
     for compiler in ["clang", "gcc"] {
         if Command::new(compiler).arg("--version").output().is_err() {
@@ -200,78 +148,6 @@ fn cc_system_header_edits_invalidate_mmd_response_compiles() -> Result<()> {
             fs::remove_dir_all(cwd)?;
         }
     }
-    Ok(())
-}
-
-#[test]
-fn rustc_never_uses_an_old_depfile_for_link_only_builds() -> Result<()> {
-    let (repo, cwd) = workspace()?;
-    let ctx = RustcExecCtx { cwd: cwd.clone(), ..RustcExecCtx::from_current_process() };
-    let args = ["rustc", "@args.rsp"].map(String::from);
-    let lookup = || RustcActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx, None);
-    let src = cwd.join("rs.rs");
-    fs::create_dir(cwd.join("out"))?;
-    fs::write(&src, "fn main() {}\n")?;
-    compile(&["rustc", "--crate-name", "foo", "--out-dir", "out", "--emit=dep-info", "rs.rs"].map(String::from), &cwd)?;
-    fs::write(&src, r#"fn main() { println!("{}", include_str!("data.txt")); }"#)?;
-    let rsp = cwd.join("args.rsp");
-    let flags = "--crate-name\nfoo\n--out-dir\nout\n--emit=link\nrs.rs";
-    fs::write(&rsp, flags)?;
-    for expected in ["one", "two"] {
-        fs::write(cwd.join("data.txt"), expected)?;
-        match lookup()? {
-            RustcLookupOutcome::Miss(miss) => {
-                compile(&args, &cwd)?;
-                RustcActionCache::store_prepared(&repo.pool, &repo.db, &miss)?;
-            }
-            RustcLookupOutcome::Hit { .. } => {}
-            RustcLookupOutcome::Passthrough => compile(&args, &cwd)?,
-        }
-        let output = Command::new(cwd.join("out/foo")).output()?;
-        assert_eq!(String::from_utf8(output.stdout)?.trim(), expected);
-    }
-    assert_eq!(RustcActionCache::stats(&repo.db)?.passthroughs, 2);
-
-    fs::write(&rsp, flags.replace("link", "link,dep-info=out/selected.d"))?;
-    let RustcLookupOutcome::Miss(miss) = lookup()? else { panic!("expected first compile") };
-    compile(&args, &cwd)?;
-    fs::remove_file(cwd.join("out/selected.d"))?;
-    assert!(RustcActionCache::store_prepared(&repo.pool, &repo.db, &miss)?.is_none());
-
-    // rustc accepts underscore spellings. Only the matching .d describes
-    // this invocation, even if an old foo.d and binary are still present.
-    fs::write(&rsp, flags.replace("link", "link,dep-info\n-Cextra_filename=-new"))?;
-    let RustcLookupOutcome::Miss(miss) = lookup()? else { panic!("expected renamed compile") };
-    compile(&args, &cwd)?;
-    assert!(RustcActionCache::store_prepared(&repo.pool, &repo.db, &miss)?.is_some());
-    for name in ["foo-new", "foo-new.d"] { fs::remove_file(cwd.join("out").join(name))?; }
-    assert!(matches!(lookup()?, RustcLookupOutcome::Hit { .. }));
-    assert!(cwd.join("out/foo-new").is_file() && cwd.join("out/foo-new.d").is_file());
-
-    // A dep-info-only action must never bundle a previous binary or unrelated .d.
-    fs::write(&rsp, flags.replace("link", "dep-info=out/selected.d"))?;
-    let RustcLookupOutcome::Miss(miss) = lookup()? else { panic!("expected dep-info compile") };
-    compile(&args, &cwd)?;
-    assert!(RustcActionCache::store_prepared(&repo.pool, &repo.db, &miss)?.is_some());
-    fs::remove_file(cwd.join("out/selected.d"))?;
-    fs::remove_file(cwd.join("out/foo"))?;
-    fs::remove_file(cwd.join("out/foo.d"))?;
-    assert!(matches!(lookup()?, RustcLookupOutcome::Hit { .. }));
-    assert!(cwd.join("out/selected.d").is_file());
-    assert!(!cwd.join("out/foo.d").exists());
-    assert!(!cwd.join("out/foo").exists());
-
-    // rustc's dep-info can name a different link target for -o with library outputs.
-    for opts in [
-        "--crate-type=lib\n--emit=metadata,dep-info,link\n-o\nout/tool.xyz",
-        "--out-dir=out\n--emit=link,dep-info,dep-info=out/other.d",
-        "--out-dir=out\n--emit=link,dep-info=-",
-    ] {
-        fs::write(&rsp, format!("--crate-name=foo\n{opts}\nrs.rs"))?;
-        assert!(matches!(lookup()?, RustcLookupOutcome::Passthrough), "{opts:?}");
-    }
-    drop(repo);
-    fs::remove_dir_all(cwd)?;
     Ok(())
 }
 

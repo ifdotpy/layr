@@ -53,7 +53,7 @@ Layr adopts a clear separation of responsibilities between Git forges and `layr-
 
 - **Git Forge (GitHub / GitLab / self-hosted Git) owns:** human collaboration UI (PRs, inline code review, Issues, Teams/RBAC/SSO, audit logs, rulesets, and `release-please` release PRs) across both `main` and `git`-backed access layers.
 - **`layr-cloud` owns the high-leverage infrastructure Git forges cannot provide:**
-  1. **Unlimited Content-Addressed Build & Action Caches:** `layr cache` trees, `layr-cc` compilation cache, and shared test results (`retest`) transported via LBP1 binary batching over HTTP/2 + S3/CDN, shared seamlessly across developer machines and CI runners without 10 GB cache caps.
+  1. **Unlimited Content-Addressed Build & Action Caches:** `layr cache` trees, `layr-cc` compilation cache, and memoized command results (`layr run --memo`) transported via LBP1 binary batching over HTTP/2 + S3/CDN, shared seamlessly across developer machines and CI runners without 10 GB cache caps.
   2. **Zero-Knowledge Encrypted Layers:** Storage and Ed25519 peer-authenticated sync for `private` layers that must not exist on a Git forge.
   3. **Warm Runner Execution & GitHub Check-Run Bridge:** Persistent warm runners (AWS Spot with kept disks, local Linux FUSE3 / macOS FSKit builders) executing `layr run --sandbox` with strict per-job layer scoping (`--layers`), publishing Ed25519-signed check attachments to `layr-cloud` **and** native Check Runs back to GitHub PRs, and pre-warming caches on merge-queue commits prior to merge.
   4. **Two-Phase Release Distribution:** Fast plaintext release hosting (`/p/<project>/release`), `install.sh`, `layr update`, and automated host/runner self-update.

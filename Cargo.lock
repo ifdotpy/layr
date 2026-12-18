@@ -1212,6 +1212,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "hex",
+ "layr-api",
  "layr-core",
  "layr-objects",
  "libc",
@@ -1229,6 +1230,7 @@ name = "layr-cli"
 version = "2.15.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "bytes",
  "clap",
  "flate2",
@@ -1400,6 +1402,7 @@ dependencies = [
  "layr-core",
  "layr-net",
  "layr-objects",
+ "layr-vfs-core",
  "libc",
  "rayon",
  "rusqlite",

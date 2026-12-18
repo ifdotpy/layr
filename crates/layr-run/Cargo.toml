@@ -11,6 +11,7 @@ layr-core.workspace = true
 layr-cache.workspace = true
 layr-collab.workspace = true
 layr-net.workspace = true
+layr-vfs-core.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 globset.workspace = true

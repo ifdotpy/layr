@@ -208,7 +208,8 @@ pub struct LayerDecl {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CacheDecl {
-    /// Directory relative to the workspace root.
+    /// Directory relative to the workspace root, without `.` components or a trailing slash.
+    #[serde(deserialize_with = "workspace_rel")]
     pub path: String,
     /// Opaque relocation adapter identifier.
     #[serde(default = "default_adapter")]
@@ -219,6 +220,14 @@ pub struct CacheDecl {
     /// Keep the entries of this cache under this size. Unset: no automatic eviction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_gb: Option<u64>,
+}
+
+/// Spell a declared path one way, so `./a//b/` is `a/b` everywhere. A path that is not
+/// workspace-relative stays as written for the mount's validation to reject.
+fn workspace_rel<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    let raw = String::deserialize(d)?;
+    let parts: Vec<&str> = raw.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    Ok(if raw.starts_with('/') || parts.is_empty() { raw } else { parts.join("/") })
 }
 
 fn default_adapter() -> String {

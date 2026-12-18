@@ -1,6 +1,10 @@
 //! Node/pnpm/npm/yarn/bun workspace cache relocation adapter.
 
 mod lockfile;
+pub use lockfile::{installed, InstallChecks};
+pub(crate) use lockfile::nearest_lock;
+#[cfg(test)]
+pub(crate) use lockfile::install_identity;
 
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -8,28 +12,20 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use super::{
-    normalize_prefix, workspace_version, CacheAdapter, CacheOriginMeta, RelocateContext,
-    RelocateReport,
+    normalize_prefix, workspace_version, CacheAdapter, Evidence, RelocateContext, RelocateReport,
 };
-use lockfile::{compute_lockfile_hash_for, verify_lockfile, NO_LOCKFILE_SENTINEL};
+use lockfile::verify_lockfile;
 
-/// Verifies `node_modules` symlinks and lockfile freshness (ADR-0006).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NodeAdapter;
+/// Verifies `node_modules` symlinks and the install identity (ADR-0006) for the declared alias:
+/// `node`, or the manager `npm`, `pnpm`, `yarn` or `bun`. A lockfile's manager overrides it.
+#[derive(Clone, Copy, Debug)]
+pub struct NodeAdapter(pub &'static str);
 
 impl NodeAdapter {
-    /// Compute a deterministic BLAKE3 fingerprint of any recognized JS/TS lockfile in `repo_root`.
+    /// The identity of the install at the workspace root.
     #[cfg(test)]
-    pub(crate) fn compute_lockfile_hash(repo_root: &Path) -> Result<Option<String>> {
-        compute_lockfile_hash_for(repo_root, None)
-    }
-
-    /// Fingerprint lockfiles from `repo_root` through every ancestor of a nested `node_modules`.
-    pub fn compute_lockfile_hash_for(
-        repo_root: &Path,
-        cache_rel_path: Option<&Path>,
-    ) -> Result<Option<String>> {
-        compute_lockfile_hash_for(repo_root, cache_rel_path)
+    pub(crate) fn compute_lockfile_hash(&self, repo_root: &Path) -> Result<String> {
+        lockfile::install_identity(self.0, repo_root, None)
     }
 }
 
@@ -46,23 +42,8 @@ impl CacheAdapter for NodeAdapter {
         true
     }
 
-    fn capture_inputs(
-        &self,
-        root: Option<&Path>,
-        cache_rel_path: Option<&Path>,
-        meta: &mut CacheOriginMeta,
-    ) -> Result<()> {
-        if meta.lockfile_hash.is_none() {
-            let root = root.context("cannot save node cache without a workspace root")?;
-            let rel = cache_rel_path
-                .filter(|p| !p.as_os_str().is_empty())
-                .context("cannot save node cache without a workspace-relative path")?;
-            meta.lockfile_hash = Some(
-                compute_lockfile_hash_for(root, Some(rel))?
-                    .unwrap_or_else(|| NO_LOCKFILE_SENTINEL.to_string()),
-            );
-        }
-        Ok(())
+    fn evidence(&self) -> Evidence {
+        Evidence::Install
     }
 
     fn relocate(&self, ctx: &RelocateContext) -> Result<RelocateReport> {
@@ -70,14 +51,10 @@ impl CacheAdapter for NodeAdapter {
             bail!("node cache dir does not exist: {}", ctx.cache_dir.display());
         }
 
-        let origin_meta = CacheOriginMeta::load(&ctx.cache_dir)?;
-        let old_root = ctx
-            .old_root
-            .clone()
-            .or_else(|| origin_meta.as_ref().and_then(|m| m.origin_root.as_deref().map(PathBuf::from)));
+        let old_root = ctx.old_root.clone();
 
-        // 1. Verify lockfile freshness across root, intermediate, and subproject directories.
-        verify_lockfile(&ctx.cache_dir, &ctx.new_root, &ctx.cache_rel_path, origin_meta.as_ref())?;
+        // 1. The lockfiles and manifests from the root to the cache, and the manager, are unchanged.
+        verify_lockfile(self.0, &ctx.new_root, &ctx.cache_rel_path, ctx.origin.as_ref().and_then(|m| m.lockfile_hash.as_deref()))?;
 
         // 2. Re-point links that leave the cache, then verify every link resolves. Absolute links
         //    under the old root move to the new root. Relative links that climb out of the cache

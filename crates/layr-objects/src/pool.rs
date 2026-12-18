@@ -1,10 +1,11 @@
 use crate::crypto::LayerKey;
+use crate::fsutil::{ctime_marker, has_trusted_ctime, CtimeScope, FileStatKey, StatAt};
 use crate::git_codec::{decode_loose_git, encode_loose_git, GitObjKind};
 use crate::id::{GitOid, ObjectId};
 use anyhow::{anyhow, bail, Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,8 @@ const ZSTD_LEVEL: i32 = 3;
 const MIN_BLOB_FRAME_LEN: u64 = 16;
 /// Minimum byte length of a valid zlib-compressed loose Git object (2-byte header + payload + 4-byte adler32).
 const MIN_GIT_OBJECT_LEN: u64 = 8;
+/// `stat_index/*.tsv`: `dev ino size mtime mtime_ns ctime ctime_ns oid path` per trusted file.
+const STAT_INDEX_HEADER: &str = "#v2";
 
 /// True only when `path` is a regular file with at least `min_len` bytes, so truncated or
 /// zero-byte leftovers from a crash / read-only remount are never silently deduplicated against.
@@ -452,10 +455,7 @@ impl ObjectPool {
     /// then reads, FastCDC-chunks, BLAKE3-hashes, and zstd-compresses all regular files
     /// across all CPU cores before encoding deterministic bottom-up `Tree` objects.
     ///
-    /// Uses a racy-safe per-directory stat-index (`<objects>/stat_index/<hash>.tsv`) keyed by
-    /// `(rel_path, dev, ino, size, mtime_secs, mtime_nanos)` so unchanged files in large build
-    /// caches (`target/`, `node_modules/`) skip re-reading, re-hashing, and re-compressing when
-    /// their blob is already present in `ObjectPool`.
+    /// See [`Self::ingest_cache`] for the stat index and the caller's contract.
     pub fn ingest_dir_as_cache_tree(&self, dir: &Path) -> Result<(ObjectId, u64)> {
         let (tree, bytes, _) = self.ingest_cache_with_mtime(dir, "")?;
         Ok((tree, bytes))
@@ -466,18 +466,27 @@ impl ObjectPool {
         self.ingest_cache(dir, metadata_name, false)
     }
 
-    /// Build graphs need a baseline older than every output, including previous builds.
+    /// Build graphs need a baseline older than every output, including previous builds. The root
+    /// file `metadata_name` is left out: the caller attaches its own.
+    ///
+    /// A racy-safe per-directory stat index (`<objects>/stat_index/<hash>.tsv`) keyed by `rel_path`
+    /// and the full `FileStatKey` (device, inode, size, `mtime` and `ctime`) lets unchanged files skip
+    /// re-reading, re-hashing and re-compressing when their blob is present. A key stands for its
+    /// content when its `ctime` is strictly older than a marker taken on `dir` itself before any stat
+    /// (`FileStatKey::before`), or, without a marker, when both times are outside the racy window.
+    /// The same test applies when a row is written and when it is used. Contract for callers:
+    /// the producer is quiescent and has closed every writable shared mapping of a file under `dir`
+    /// before the call. A write through a mapping keeps both times, so the index would return the
+    /// old blob. Filesystems that never advance times for such writes (tmpfs) get no reuse.
     pub fn ingest_cache(&self, dir: &Path, metadata_name: &str, oldest_output: bool) -> Result<(ObjectId, u64, Option<i64>)> {
         struct PendingFile {
             path: PathBuf,
             rel_path: String,
             name: String,
             mode: u32,
-            mtime: i64,
-            mtime_nanos: u32,
-            size: u64,
-            dev: u64,
-            ino: u64,
+            stat: FileStatKey,
+            /// Whether `stat` stands for the content, decided once per file.
+            trusted: bool,
         }
         struct PendingDir {
             name: String,
@@ -488,15 +497,6 @@ impl ObjectPool {
             files: Vec<usize>, // indices into flat `all_files`
             subdirs: Vec<PendingDir>,
         }
-        #[derive(Clone, Copy)]
-        struct CachedStatEntry {
-            dev: u64,
-            ino: u64,
-            size: u64,
-            mtime: i64,
-            mtime_nanos: u32,
-            oid: ObjectId,
-        }
 
         fn stat_index_path(pool_root: &Path, dir: &Path) -> PathBuf {
             let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -504,70 +504,45 @@ impl ObjectPool {
             pool_root.join("stat_index").join(format!("{key}.tsv"))
         }
 
-        fn load_stat_index(path: &Path) -> (i64, std::collections::HashMap<String, CachedStatEntry>) {
-            let mut map = std::collections::HashMap::new();
-            let Ok(text) = fs::read_to_string(path) else {
-                return (0, map);
-            };
+        /// Rows are only written for trusted keys. A row from an older format misses once.
+        fn load_stat_index(path: &Path) -> HashMap<String, (FileStatKey, ObjectId)> {
+            let mut map = HashMap::new();
+            let Ok(text) = fs::read_to_string(path) else { return map };
             let mut lines = text.lines();
-            let saved_at = lines
-                .next()
-                .and_then(|hdr| hdr.strip_prefix("#v1 "))
-                .and_then(|s| s.trim().parse::<i64>().ok())
-                .unwrap_or(0);
+            if lines.next() != Some(STAT_INDEX_HEADER) { return map; }
             for line in lines {
-                let mut cols = line.split('\t');
-                let (Some(dev), Some(ino), Some(size), Some(mtime), Some(nanos), Some(oid_hex), Some(rel)) = (
-                    cols.next().and_then(|v| v.parse::<u64>().ok()),
-                    cols.next().and_then(|v| v.parse::<u64>().ok()),
-                    cols.next().and_then(|v| v.parse::<u64>().ok()),
-                    cols.next().and_then(|v| v.parse::<i64>().ok()),
-                    cols.next().and_then(|v| v.parse::<u32>().ok()),
-                    cols.next(),
-                    cols.next(),
-                ) else {
-                    continue;
-                };
-                if let Ok(oid) = ObjectId::from_hex(oid_hex) {
-                    map.insert(
-                        rel.to_string(),
-                        CachedStatEntry {
-                            dev,
-                            ino,
-                            size,
-                            mtime,
-                            mtime_nanos: nanos,
-                            oid,
-                        },
-                    );
+                let mut cols = line.splitn(9, '\t');
+                let row = (|| Some((FileStatKey {
+                    dev: cols.next()?.parse().ok()?, ino: cols.next()?.parse().ok()?, size: cols.next()?.parse().ok()?,
+                    mtime_secs: cols.next()?.parse().ok()?, mtime_nanos: cols.next()?.parse().ok()?,
+                    ctime_secs: cols.next()?.parse().ok()?, ctime_nanos: cols.next()?.parse().ok()?,
+                }, ObjectId::from_hex(cols.next()?).ok()?, cols.next()?)))();
+                if let Some((key, oid, rel)) = row {
+                    map.insert(rel.to_string(), (key, oid));
                 }
             }
-            (saved_at, map)
+            map
         }
 
-        fn save_stat_index(path: &Path, now_secs: i64, all_files: &[PendingFile], results: &[(ObjectId, u64)]) {
-            if let Some(parent) = path.parent() {
-                if fs::create_dir_all(parent).is_err() {
-                    return;
-                }
+        fn save_stat_index(path: &Path, all_files: &[PendingFile], results: &[(ObjectId, u64)]) {
+            if let Some(parent) = path.parent()
+                && fs::create_dir_all(parent).is_err()
+            {
+                return;
             }
-            let mut buf = String::with_capacity(all_files.len().saturating_mul(96) + 32);
-            buf.push_str(&format!("#v1 {now_secs}\n"));
+            let mut buf = String::with_capacity(all_files.len().saturating_mul(112) + 32);
+            buf.push_str(STAT_INDEX_HEADER);
+            buf.push('\n');
             for (pf, (oid, _len)) in all_files.iter().zip(results.iter()) {
-                if pf.rel_path.contains('\t') || pf.rel_path.contains('\n') {
+                if !pf.trusted || pf.rel_path.contains('\t') || pf.rel_path.contains('\n') {
                     continue;
                 }
                 use std::fmt::Write;
+                let k = &pf.stat;
                 let _ = writeln!(
                     buf,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    pf.dev,
-                    pf.ino,
-                    pf.size,
-                    pf.mtime,
-                    pf.mtime_nanos,
-                    oid.to_hex(),
-                    pf.rel_path
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    k.dev, k.ino, k.size, k.mtime_secs, k.mtime_nanos, k.ctime_secs, k.ctime_nanos, oid.to_hex(), pf.rel_path
                 );
             }
             let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
@@ -584,6 +559,7 @@ impl ObjectPool {
             mtime: i64,
             all_files: &mut Vec<PendingFile>,
             metadata_name: &str,
+            trust: &dyn Fn(&FileStatKey) -> bool,
         ) -> Result<PendingDir> {
             let mut node = PendingDir {
                 name,
@@ -600,18 +576,14 @@ impl ObjectPool {
                 let path = entry.path();
                 let meta = fs::symlink_metadata(&path)?;
                 let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-                if ename != metadata_name {
-                    node.newest = node.newest.max(modified.map(|d| d.as_secs() as i64));
-                }
-                let time = modified.unwrap_or_default();
-                let (emtime, emtime_nanos) = (time.as_secs() as i64, time.subsec_nanos());
+                // Only the root sidecar is metadata. A nested file of that name is an output.
+                if rel_prefix.is_empty() && ename == metadata_name { continue; }
+                node.newest = node.newest.max(modified.map(|d| d.as_secs() as i64));
+                let emtime = modified.unwrap_or_default().as_secs() as i64;
                 #[cfg(unix)]
-                let (emode, edev, eino) = {
-                    use std::os::unix::fs::MetadataExt;
-                    (meta.permissions().mode() & 0o7777, meta.dev(), meta.ino())
-                };
+                let emode = meta.permissions().mode() & 0o7777;
                 #[cfg(not(unix))]
-                let (emode, edev, eino) = (0o644u32, 0u64, 0u64);
+                let emode = 0o644u32;
 
                 let rel = if rel_prefix.is_empty() {
                     ename.clone()
@@ -632,24 +604,14 @@ impl ObjectPool {
                         symlink_target: Some(target),
                     });
                 } else if meta.is_dir() {
-                    let child = scan_dir(&path, &rel, ename, emode | 0o040000, emtime, all_files, metadata_name)?;
-                    if child.name != metadata_name {
-                        node.newest = node.newest.max(child.newest);
-                    }
+                    let child = scan_dir(&path, &rel, ename, emode | 0o040000, emtime, all_files, metadata_name, trust)?;
+                    node.newest = node.newest.max(child.newest);
                     node.subdirs.push(child);
                 } else if meta.is_file() {
                     let idx = all_files.len();
-                    all_files.push(PendingFile {
-                        path,
-                        rel_path: rel,
-                        name: ename,
-                        mode: emode,
-                        mtime: emtime,
-                        mtime_nanos: emtime_nanos,
-                        size: meta.len(),
-                        dev: edev,
-                        ino: eino,
-                    });
+                    let stat = FileStatKey::of(&meta);
+                    let trusted = trust(&stat);
+                    all_files.push(PendingFile { path, rel_path: rel, name: ename, mode: emode, stat, trusted });
                     node.files.push(idx);
                 }
             }
@@ -657,43 +619,57 @@ impl ObjectPool {
         }
 
         let idx_path = stat_index_path(&self.root, dir);
-        let (index_saved_at, prev_stats) = load_stat_index(&idx_path);
-        let now_secs = std::time::SystemTime::now()
+        let prev_stats = load_stat_index(&idx_path);
+        // Taken before any stat, so a trusted key is outside the racy window when it is read.
+        let now = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
+        // Without a marker, a settled key on the directory's own device, if its filesystem keeps
+        // `ctime` across commands. overlayfs keeps it only for one mount, so it gets no rows.
+        let opened = fs::File::open(dir).ok();
+        let marker = opened.as_ref().and_then(|d| ctime_marker(d, CtimeScope::Durable));
+        let durable_dev = opened.filter(|d| marker.is_none() && has_trusted_ctime(StatAt::File(d))).and_then(|d| Some(FileStatKey::of(&d.metadata().ok()?).dev));
+        let trust = |stat: &FileStatKey| match &marker {
+            Some(marker) => stat.before(marker),
+            None => durable_dev == Some(stat.dev) && stat.settled(now),
+        };
 
         let mut all_files = Vec::new();
-        let root_node = scan_dir(dir, "", String::new(), 0o040755, 0, &mut all_files, metadata_name)?;
+        let root_node = scan_dir(dir, "", String::new(), 0o040755, 0, &mut all_files, metadata_name, &trust)?;
 
-        // Phase 2: parallel file read + FastCDC chunking + zstd compression + atomic blob store
-        // (skipping unchanged files whose `(dev, ino, size, mtime)` match the racy-safe stat-index
-        // and whose blob still exists in ObjectPool).
-        let file_results: Vec<(ObjectId, u64)> = all_files
+        // Hard links of one inode share one read in a quiescent ingest: each file names the file it
+        // reuses. A link whose stat changed during the scan is read on its own.
+        let mut first = HashMap::new();
+        let source: Vec<usize> = all_files.iter().enumerate().map(|(i, pf)| {
+            let p = *first.entry((pf.stat.dev, pf.stat.ino)).or_insert(i);
+            if all_files[p].stat == pf.stat { p } else { i }
+        }).collect();
+
+        // Phase 2: parallel file read + FastCDC chunking + zstd compression + atomic blob store,
+        // skipping files whose trusted stat key matches the stat index and whose blob exists.
+        let read: Vec<Option<(ObjectId, u64)>> = all_files
             .par_iter()
-            .map(|pf| -> Result<(ObjectId, u64)> {
-                if index_saved_at > 0 && pf.mtime + 1 < index_saved_at {
-                    if let Some(prev) = prev_stats.get(&pf.rel_path) {
-                        if prev.dev == pf.dev
-                            && prev.ino == pf.ino
-                            && prev.size == pf.size
-                            && prev.mtime == pf.mtime
-                            && prev.mtime_nanos == pf.mtime_nanos
-                            && self.has_blob(&prev.oid)
-                        {
-                            return Ok((prev.oid, pf.size));
-                        }
-                    }
+            .enumerate()
+            .map(|(i, pf)| -> Result<Option<(ObjectId, u64)>> {
+                if source[i] != i { return Ok(None); }
+                if pf.trusted
+                    && let Some((key, oid)) = prev_stats.get(&pf.rel_path)
+                    && *key == pf.stat
+                    && self.has_blob(oid)
+                {
+                    return Ok(Some((*oid, pf.stat.size)));
                 }
                 let bytes = fs::read(&pf.path)
                     .with_context(|| format!("read {}", pf.path.display()))?;
                 let len = bytes.len() as u64;
                 let oid = self.put_blob(&bytes)?;
-                Ok((oid, len))
+                Ok(Some((oid, len)))
             })
             .collect::<Result<Vec<_>>>()?;
+        let file_results: Vec<(ObjectId, u64)> = source.iter().map(|&p| read[p].context("missing hard link source")).collect::<Result<_>>()?;
 
-        save_stat_index(&idx_path, now_secs, &all_files, &file_results);
+        save_stat_index(&idx_path, &all_files, &file_results);
 
         // Phase 3: deterministic bottom-up Tree encoding
         fn build_tree(
@@ -724,7 +700,7 @@ impl ObjectPool {
                         kind,
                         mode: pf.mode,
                         size: len,
-                        mtime: pf.mtime,
+                        mtime: pf.stat.mtime_secs,
                         git_oid: None,
                         object_id: Some(oid),
                         symlink_target: None,
@@ -764,7 +740,7 @@ impl ObjectPool {
 
         let (tree, bytes) = build_tree(self, &root_node, &all_files, &file_results)?;
         let baseline = if oldest_output {
-            all_files.iter().filter(|f| f.name != metadata_name).map(|f| f.mtime).min()
+            all_files.iter().filter(|f| f.name != metadata_name).map(|f| f.stat.mtime_secs).min()
         } else { root_node.newest };
         Ok((tree, bytes, baseline))
     }

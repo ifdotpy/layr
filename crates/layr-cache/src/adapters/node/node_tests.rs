@@ -1,7 +1,7 @@
-use super::lockfile::NO_LOCKFILE_SENTINEL;
-use super::NodeAdapter;
+use super::lockfile::{install_identity, NO_LOCKFILE_SENTINEL};
+use super::{InstallChecks, NodeAdapter};
 use crate::adapters::{CacheAdapter, CacheOriginMeta, RelocateContext, CACHE_META_FILE};
-use crate::{CacheManager, PlatformKey};
+use crate::{CacheManager, PlatformKey, SaveOutcome};
 use layr_core::{CommitOptions, Repo};
 use layr_objects::{ObjectId, Tree};
 use std::fs;
@@ -30,6 +30,7 @@ fn mk_ctx(ws: &Path, nm: &Path, rel: &str) -> RelocateContext {
         cache_dir: nm.to_path_buf(),
         cache_rel_path: rel.to_string(),
         baseline_mtime: 1_700_000_000,
+        origin: CacheOriginMeta::load(nm).unwrap(),
     }
 }
 
@@ -43,27 +44,26 @@ fn nested_and_intermediate_lockfile_edits_invalidate_relocate() {
     fs::write(ws.join("packages/pnpm-lock.yaml"), b"lockfileVersion: '9.0'\n").unwrap();
     fs::write(ws.join("packages/web/package-lock.json"), b"{\"web\":1}\n").unwrap();
 
-    let mut meta = CacheOriginMeta {
+    let meta = CacheOriginMeta {
         origin_root: Some(ws.to_string_lossy().to_string()),
         adapter: "npm".into(),
+        lockfile_hash: Some(install_identity("npm", &ws, Some(Path::new("packages/web/node_modules"))).unwrap()),
         ..Default::default()
     };
-    NodeAdapter.capture_inputs(Some(&ws), Some(Path::new("packages/web/node_modules")), &mut meta).unwrap();
-    assert!(meta.lockfile_hash.is_some());
     meta.save(&nm).unwrap();
 
     let ctx = mk_ctx(&ws, &nm, "packages/web/node_modules");
-    NodeAdapter.relocate(&ctx).unwrap();
+    NodeAdapter("npm").relocate(&ctx).unwrap();
 
     // Intermediate monorepo lockfile edit invalidates
     fs::write(ws.join("packages/pnpm-lock.yaml"), b"lockfileVersion: '9.1'\n").unwrap();
-    assert!(NodeAdapter.relocate(&ctx).unwrap_err().to_string().contains("lockfile stale"));
+    assert!(NodeAdapter("npm").relocate(&ctx).unwrap_err().to_string().contains("lockfile stale"));
     fs::write(ws.join("packages/pnpm-lock.yaml"), b"lockfileVersion: '9.0'\n").unwrap();
-    NodeAdapter.relocate(&ctx).unwrap();
+    NodeAdapter("npm").relocate(&ctx).unwrap();
 
     // Leaf subproject lockfile edit invalidates
     fs::write(ws.join("packages/web/package-lock.json"), b"{\"web\":2}\n").unwrap();
-    assert!(NodeAdapter.relocate(&ctx).unwrap_err().to_string().contains("lockfile stale"));
+    assert!(NodeAdapter("npm").relocate(&ctx).unwrap_err().to_string().contains("lockfile stale"));
 }
 
 #[test]
@@ -73,69 +73,217 @@ fn adding_first_lockfile_invalidates_lockfile_free_cache() {
     let nm = ws.join("packages/web/node_modules");
     fs::create_dir_all(&nm).unwrap();
 
-    let mut meta = CacheOriginMeta {
+    let meta = CacheOriginMeta {
         origin_root: Some(ws.to_string_lossy().to_string()),
         adapter: "npm".into(),
+        lockfile_hash: Some(install_identity("npm", &ws, Some(Path::new("packages/web/node_modules"))).unwrap()),
         ..Default::default()
     };
-    NodeAdapter.capture_inputs(Some(&ws), Some(Path::new("packages/web/node_modules")), &mut meta).unwrap();
-    assert_eq!(meta.lockfile_hash.as_deref(), Some(NO_LOCKFILE_SENTINEL));
+    assert!(meta.lockfile_hash.as_deref().is_some_and(|h| h.starts_with(NO_LOCKFILE_SENTINEL)), "{meta:?}");
     meta.save(&nm).unwrap();
 
     let ctx = mk_ctx(&ws, &nm, "packages/web/node_modules");
-    NodeAdapter.relocate(&ctx).unwrap();
+    NodeAdapter("npm").relocate(&ctx).unwrap();
 
     fs::write(ws.join("packages/web/package-lock.json"), b"{\"v\":1}\n").unwrap();
-    let err = NodeAdapter.relocate(&ctx).unwrap_err().to_string();
-    assert!(err.contains("saved without a lockfile"), "{err}");
+    let err = NodeAdapter("npm").relocate(&ctx).unwrap_err().to_string();
+    assert!(err.contains("lockfile stale"), "{err}");
 }
 
 #[cfg(unix)]
 #[test]
-fn external_lockfile_symlink_is_rejected_while_internal_symlink_works() {
+fn a_linked_lockfile_or_manifest_is_refused() {
     let dir = TempDirGuard::new("symlink");
     let ws = dir.0.join("ws");
-    let nm = ws.join("web/node_modules");
-    fs::create_dir_all(&nm).unwrap();
-    let outside = dir.0.join("outside-lock.json");
-    fs::write(&outside, b"{\"secret\":true}\n").unwrap();
-
-    std::os::unix::fs::symlink(&outside, ws.join("web/package-lock.json")).unwrap();
-    let err = NodeAdapter
-        .capture_inputs(Some(&ws), Some(Path::new("web/node_modules")), &mut CacheOriginMeta::default())
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("escapes workspace root"), "{err}");
-
-    // Replace with internal symlink: must succeed and detect target content changes
-    fs::remove_file(ws.join("web/package-lock.json")).unwrap();
+    fs::create_dir_all(ws.join("web")).unwrap();
     fs::write(ws.join("shared-lock.json"), b"{\"v\":1}\n").unwrap();
-    std::os::unix::fs::symlink("../shared-lock.json", ws.join("web/package-lock.json")).unwrap();
-    let mut meta = CacheOriginMeta {
-        origin_root: Some(ws.to_string_lossy().to_string()),
-        adapter: "npm".into(),
-        ..Default::default()
-    };
-    NodeAdapter.capture_inputs(Some(&ws), Some(Path::new("web/node_modules")), &mut meta).unwrap();
-    meta.save(&nm).unwrap();
+    for name in ["package-lock.json", "package.json"] {
+        let link = ws.join("web").join(name);
+        std::os::unix::fs::symlink("../shared-lock.json", &link).unwrap();
+        let err = install_identity("npm", &ws, Some(Path::new("web/node_modules"))).unwrap_err().to_string();
+        assert!(err.contains("not a regular file"), "{name}: {err}");
+        fs::remove_file(link).unwrap();
+    }
+}
 
-    let ctx = mk_ctx(&ws, &nm, "web/node_modules");
-    NodeAdapter.relocate(&ctx).unwrap();
-    fs::write(ws.join("shared-lock.json"), b"{\"v\":2}\n").unwrap();
-    assert!(NodeAdapter.relocate(&ctx).unwrap_err().to_string().contains("lockfile stale"));
+/// A lockfile's manager makes the install whatever Node alias is declared. Without a lockfile the
+/// declared alias names the manager.
+#[test]
+fn manifests_managers_and_ambiguous_lockfiles_decide_the_identity() {
+    let dir = TempDirGuard::new("identity");
+    let ws = dir.0.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("package.json"), br#"{"scripts":{"postinstall":"echo A"}}"#).unwrap();
+    let id = |alias| NodeAdapter(alias).compute_lockfile_hash(&ws);
+    assert_ne!(id("npm").unwrap(), id("pnpm").unwrap(), "no lockfile: the declared manager");
+    fs::write(ws.join("package-lock.json"), b"{}").unwrap();
+    let a = id("npm").unwrap();
+    assert_eq!((id("node").unwrap(), id("pnpm").unwrap()), (a.clone(), a.clone()), "the lockfile's manager");
+    fs::write(ws.join("package.json"), br#"{"scripts":{"postinstall":"echo B"}}"#).unwrap();
+    assert_ne!(id("npm").unwrap(), a);
+    fs::rename(ws.join("package-lock.json"), ws.join("npm-shrinkwrap.json")).unwrap();
+    assert_ne!(id("npm").unwrap(), a, "another lockfile");
+    fs::write(ws.join("yarn.lock"), b"").unwrap();
+    assert!(id("node").unwrap_err().to_string().contains("ambiguous lockfiles"));
 }
 
 #[test]
-fn malformed_non_ascii_sidecar_hash_does_not_panic() {
+fn an_install_publishes_only_from_its_managers_record_of_the_current_lockfile() {
+    let dir = TempDirGuard::new("record");
+    let ws = dir.0.join("ws");
+    let nm = ws.join("node_modules");
+    fs::create_dir_all(nm.join(".pnpm")).unwrap();
+    let rel = Path::new("node_modules");
+    let installed = |alias, rel| super::installed(alias, &ws, rel, &mut InstallChecks::default()).is_some();
+    let npm = br#"{"packages":{"":{},"node_modules/a":{"version":"1.0.0","integrity":"x"},"node_modules/o":{"version":"1.0.0","optional":true}}}"#;
+    fs::write(ws.join("package-lock.json"), npm).unwrap();
+    assert!(!installed("npm", rel), "no record");
+    fs::write(nm.join(".package-lock.json"), br#"{"packages":{"node_modules/a":{"version":"1.0.0","integrity":"x","dev":false}}}"#).unwrap();
+    assert!(!installed("npm", rel), "a record written without installing");
+    fs::create_dir_all(nm.join("a")).unwrap();
+    fs::write(nm.join("a/package.json"), br#"{"version":"1.0.0"}"#).unwrap();
+    assert!(installed("npm", rel), "a skipped optional package and other fields");
+    assert!(installed("yarn", rel), "the lockfile's manager, whatever alias is declared");
+    fs::rename(ws.join("package-lock.json"), ws.join("npm-shrinkwrap.json")).unwrap();
+    assert!(installed("npm", rel), "a shrinkwrap");
+    fs::rename(ws.join("npm-shrinkwrap.json"), ws.join("package-lock.json")).unwrap();
+    fs::write(nm.join(".package-lock.json"), br#"{"packages":{"node_modules/a":{"version":"2.0.0","integrity":"y"}}}"#).unwrap();
+    assert!(!installed("npm", rel), "another version");
+    fs::write(nm.join(".package-lock.json"), br#"{"packages":{}}"#).unwrap();
+    assert!(!installed("npm", rel), "a missing package");
+    let unversioned = br#"{"packages":{"node_modules/u":{"resolved":"u"}}}"#;
+    fs::write(ws.join("package-lock.json"), unversioned).unwrap();
+    fs::write(nm.join(".package-lock.json"), unversioned).unwrap();
+    assert!(!installed("npm", rel), "a missing package without a recorded version");
+
+    // `npm install --package-lock-only` moved a link to B; the installed link still names A.
+    let linked = br#"{"packages":{"B":{"name":"dep","version":"2.0.0"},"node_modules/dep":{"resolved":"B","link":true}}}"#;
+    fs::write(ws.join("package-lock.json"), linked).unwrap();
+    fs::write(nm.join(".package-lock.json"), linked).unwrap();
+    for (name, version) in [("A", "1.0.0"), ("B", "2.0.0")] {
+        fs::create_dir_all(ws.join(name)).unwrap();
+        fs::write(ws.join(name).join("package.json"), format!(r#"{{"name":"dep","version":"{version}"}}"#)).unwrap();
+    }
+    std::os::unix::fs::symlink("../A", nm.join("dep")).unwrap();
+    assert!(!installed("npm", rel), "a link to another target");
+    fs::remove_file(nm.join("dep")).unwrap();
+    std::os::unix::fs::symlink("../B", nm.join("dep")).unwrap();
+    assert!(installed("npm", rel), "the recorded link");
+    fs::remove_file(nm.join("dep")).unwrap();
+    std::os::unix::fs::symlink(ws.join("B"), nm.join("dep")).unwrap();
+    assert!(installed("npm", rel), "a link a restore made absolute");
+    fs::write(ws.join("B/package.json"), br#"{"name":"dep","version":"1.0.0"}"#).unwrap();
+    assert!(!installed("npm", rel), "a target of another version");
+    let tarball = br#"{"packages":{"node_modules/dep":{"version":"1.0.0","resolved":"dep.tgz"}}}"#;
+    fs::write(ws.join("package-lock.json"), tarball).unwrap();
+    fs::write(nm.join(".package-lock.json"), tarball).unwrap();
+    assert!(!installed("npm", rel), "a link where the lockfile names a package of its version");
+
+    fs::remove_file(ws.join("package-lock.json")).unwrap();
+    let pnpm = "lockfileVersion: '9.0'\n\nimporters: {}\n";
+    let lock = format!("---\nlockfileVersion: '9.0'\n\nimporters:\n  .:\n    packageManagerDependencies: {{}}\n\n---\n{pnpm}");
+    fs::write(nm.join(".pnpm/lock.yaml"), pnpm).unwrap();
+    let other = "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies:\n      b: 1.0.0\n";
+    for (lock, want) in [(pnpm.to_owned(), true), (lock.clone(), true), (lock.replace('\n', "\r\n"), true),
+        (lock.replace("lockfileVersion: '9.0'\n\nimporters: {}", "lockfileVersion: '9.1'\n\nimporters: {}"), false),
+        (format!("---\n{pnpm}---\n"), false), (format!("{other}---\n{pnpm}"), false), (format!("---\n{other}---\n{pnpm}"), false),
+        (format!("{lock}---\n{pnpm}"), false), (format!("garbage\n---\n{pnpm}"), false),
+        (lock.replacen("\n---\n", &format!("\n--- # extra\n{other}---\n"), 1), false), (lock.replacen("\n---\n", "\n---  \n---\n", 1), false)] {
+        fs::write(ws.join("pnpm-lock.yaml"), &lock).unwrap();
+        assert_eq!(installed("pnpm", rel), want, "{lock:?}");
+    }
+    let extra = format!("{pnpm}--- # extra\n");
+    fs::write(ws.join("pnpm-lock.yaml"), &extra).unwrap();
+    fs::write(nm.join(".pnpm/lock.yaml"), &extra).unwrap();
+    assert!(!installed("pnpm", rel), "a record of a lockfile with another document");
+    fs::write(nm.join(".pnpm/lock.yaml"), pnpm).unwrap();
+    fs::write(ws.join("pnpm-lock.yaml"), &lock).unwrap();
+    assert!(installed("pnpm", Path::new("packages/a/node_modules")), "the root record covers a package");
+
+    fs::remove_file(ws.join("pnpm-lock.yaml")).unwrap();
+    let yarn = "# yarn lockfile v1\n\n\n\"a@^1\", a@~1:\n  version \"1.0.0\"\n  resolved \"https://r/a-1.0.0.tgz#1\"\n  dependencies:\n    resolved \"^2\"\n";
+    let both = r#"{"lockfileEntries":{"a@^1":"https://r/a-1.0.0.tgz#1","a@~1":"https://r/a-1.0.0.tgz#1"}}"#;
+    for (lock, record, want) in [(yarn.to_owned(), both, true), (yarn.replace('\n', "\r\n"), both, true),
+        (yarn.to_owned(), r#"{"lockfileEntries":{"a@^1":"https://r/a-1.0.0.tgz#1"}}"#, false),
+        (yarn.replace('\n', "\r\n"), r#"{"lockfileEntries":{"a@^1":"https://r/a-1.0.0.tgz#1"}}"#, false),
+        (yarn.to_owned(), r#"{"lockfileEntries":{"a@^1":"https://r/a-1.0.0.tgz#1","a@~1":"https://r/a-1.0.0.tgz#1","b@1":""}}"#, false),
+        (yarn.to_owned(), "{", false), (yarn.replace("a@~1:", "a@~1"), both, false),
+        (yarn.replace("# yarn lockfile v1", "# yarn lockfile"), both, false),
+        (BERRY.into(), "{", true), ("__metadata:\r\n  version: 8\r\n".into(), "{", true),
+        (format!("__metadata:\n  version: 8\n\n{yarn}"), both, false),
+        (yarn.replace("  dependencies:", "  resolved \"https://r/a-1.0.0.tgz#1\"\n  dependencies:"), both, false),
+        (yarn.replace("\"a@^1\", a@~1:", "\"a@^1, a@~1:"), both, false),
+        (r#"# yarn lockfile v1
+
+"dep@file:./A\"B.tgz", dep@x:
+  version "1.0.0"
+  resolved "file:./A\"B.tgz#1"
+"#.into(), r#"{"lockfileEntries":{"dep@file:./A\"B.tgz":"file:./A\"B.tgz#1","dep@x":"file:./A\"B.tgz#1"}}"#, true),
+        ("__metadata:\n".into(), "{", false), ("garbage\n__metadata:\n  version: 8\n".into(), "{", false),
+        (format!("{yarn}__metadata:\n"), both, false), (format!("{yarn}  ???\n"), both, false),
+        (format!("{yarn}\n{}", yarn.split_once("\n\n\n").unwrap().1), both, false), (yarn.replace("\"a@^1\", a@~1:\n", ""), both, false),
+        ("# yarn lockfile v1\n\n\"dep@file:./A, B.tgz\":\n  version \"1.0.0\"\n  resolved \"file:./A, B.tgz#1\"\n".into(),
+            r#"{"lockfileEntries":{"dep@file:./A, B.tgz":"file:./A, B.tgz#1"}}"#, true)] {
+        fs::write(ws.join("yarn.lock"), &lock).unwrap();
+        fs::write(nm.join(".yarn-integrity"), record).unwrap();
+        assert_eq!(installed("yarn", rel), want, "{lock:?} {record}");
+    }
+
+    fs::remove_file(ws.join("yarn.lock")).unwrap();
+    fs::write(ws.join("bun.lock"), b"{}").unwrap();
+    assert!(installed("bun", rel), "Bun keeps no record");
+}
+
+/// A lockfile Yarn Berry 4.10.3 wrote with the node-modules linker.
+const BERRY: &str = r#"# This file is generated by running "yarn install" inside your project.
+# Manual changes might be lost - proceed with caution!
+
+__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"app@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "app@workspace:."
+  dependencies:
+    dep: "file:./A.tgz"
+  languageName: unknown
+  linkType: soft
+
+"dep@file:./A.tgz::locator=app%40workspace%3A.":
+  version: 1.0.0
+  resolution: "dep@file:./A.tgz#./A.tgz::hash=77e836&locator=app%40workspace%3A."
+  checksum: 10c0/6cd5
+  languageName: node
+  linkType: hard
+"#;
+
+/// One save batch reads the record beside a workspace root's lockfile once.
+#[test]
+fn a_batch_checks_a_shared_record_once() {
+    let dir = TempDirGuard::new("batch");
+    let ws = dir.0.join("ws");
+    fs::create_dir_all(ws.join("node_modules/.pnpm")).unwrap();
+    fs::write(ws.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+    fs::write(ws.join("node_modules/.pnpm/lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+    let mut checks = InstallChecks::default();
+    assert!(super::installed("pnpm", &ws, Path::new("node_modules"), &mut checks).is_some());
+    fs::remove_file(ws.join("node_modules/.pnpm/lock.yaml")).unwrap();
+    assert!(super::installed("pnpm", &ws, Path::new("packages/a/node_modules"), &mut checks).is_some());
+    assert!(super::installed("pnpm", &ws, Path::new("node_modules"), &mut InstallChecks::default()).is_none());
+}
+
+#[test]
+fn malformed_non_ascii_recorded_hash_does_not_panic() {
     let dir = TempDirGuard::new("utf8-hash");
     let ws = dir.0.join("ws");
     let nm = ws.join("node_modules");
     fs::create_dir_all(&nm).unwrap();
     fs::write(ws.join("package-lock.json"), b"{\"v\":1}\n").unwrap();
-    // Byte 12 lands in the middle of the 2-byte UTF-8 character 'é'.
-    fs::write(nm.join(".layr-lockfile.blake3"), "12345678901é\n").unwrap();
+    // Byte 17 lands in the middle of the 2-byte UTF-8 character 'é'.
+    CacheOriginMeta { lockfile_hash: Some("0123456789abcdefé".into()), ..Default::default() }.save(&nm).unwrap();
 
-    let err = NodeAdapter.relocate(&mk_ctx(&ws, &nm, "node_modules")).unwrap_err().to_string();
+    let err = NodeAdapter("npm").relocate(&mk_ctx(&ws, &nm, "node_modules")).unwrap_err().to_string();
     assert!(err.contains("lockfile stale"), "{err}");
 }
 
@@ -146,8 +294,9 @@ fn stage_cache_and_inferred_save_capture_nested_lockfile() {
     let ws = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
     let nested_nm = ws.join("packages/web/node_modules");
     fs::create_dir_all(&nested_nm).unwrap();
-    fs::write(ws.join("packages/web/package-lock.json"), b"{\"v\":1}\n").unwrap();
+    fs::write(ws.join("packages/web/package-lock.json"), br#"{"packages":{}}"#).unwrap();
     fs::write(nested_nm.join("ok.js"), b"module.exports = 1;\n").unwrap();
+    fs::write(nested_nm.join(".package-lock.json"), br#"{"packages":{}}"#).unwrap();
     let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0]
         .oid
         .clone();
@@ -158,32 +307,43 @@ fn stage_cache_and_inferred_save_capture_nested_lockfile() {
         serde_json::from_slice(&repo.pool.get_blob(entry.object_id.as_ref().unwrap()).unwrap()).unwrap()
     };
 
-    // 1. Inferred-origin save_cache derives packages/web/node_modules and hashes nested lockfile
+    // 1. Inferred-origin ingest derives packages/web/node_modules and hashes nested lockfile.
+    // A save without a workspace cannot read the install record.
     let plat = PlatformKey::for_adapter("npm");
-    let saved = CacheManager::save_cache(&repo, &c1, "web_nm", &nested_nm, "npm", &plat).unwrap();
+    let unrooted = CacheManager::save_cache(&repo, &c1, "web_nm", &nested_nm, "npm", &plat, None).unwrap();
+    assert!(matches!(unrooted, SaveOutcome::Skipped(_)), "{unrooted:?}");
+    let saved = CacheManager::save_seed(&repo, &c1, "web_nm", &nested_nm, "npm", &plat).unwrap();
     let meta1 = read_meta(&saved.tree_id);
-    assert_ne!(meta1.lockfile_hash.as_deref(), Some(NO_LOCKFILE_SENTINEL));
-    assert!(meta1.lockfile_hash.is_some());
+    assert!(meta1.lockfile_hash.as_deref().is_some_and(|h| !h.starts_with(NO_LOCKFILE_SENTINEL)), "{meta1:?}");
 
-    // 2. Managed external directory staged via stage_cache with explicit logical rel path
+    // 2. A managed directory the workspace path links to stages with its logical path; one the
+    //    workspace path does not lead to is refused.
     let managed = dir.0.join("managed-cache");
-    fs::create_dir_all(&managed).unwrap();
-    fs::write(managed.join("ok.js"), b"module.exports = 1;\n").unwrap();
-    let staged = CacheManager::stage_cache(
-        &repo, &c1, "web_nm", &managed, "npm", &plat, Some(&ws), Some(Path::new("packages/web/node_modules")),
+    fs::rename(&nested_nm, &managed).unwrap();
+    std::os::unix::fs::symlink(&managed, &nested_nm).unwrap();
+    let stage = |src: &Path| CacheManager::stage_cache(
+        &repo, &c1, "web_nm", src, "npm", &plat, Some(&ws), Some(Path::new("packages/web/node_modules")),
+        Some(&CacheOriginMeta::verified(&c1, "npm", &plat, Path::new("packages/web/node_modules"))), &mut InstallChecks::default(),
     ).unwrap();
+    let SaveOutcome::Published(staged) = stage(&managed) else { panic!("linked") };
     let meta2 = read_meta(&staged.tree_id);
     assert_eq!(meta1.lockfile_hash, meta2.lockfile_hash);
+    let detached = dir.0.join("detached-cache");
+    fs::create_dir_all(&detached).unwrap();
+    fs::copy(managed.join(".package-lock.json"), detached.join(".package-lock.json")).unwrap();
+    let out = stage(&detached);
+    assert!(matches!(&out, SaveOutcome::Skipped(skip) if skip.reason == crate::SkipReason::Unverified), "{out:?}");
 
     // 3. Ambiguous managed node save without an explicit workspace-relative path fails closed
-    let err = CacheManager::stage_cache(
-        &repo, &c1, "web_nm", &managed, "npm", &plat, Some(&ws), None,
-    ).unwrap_err();
-    assert!(err.to_string().contains("workspace-relative path"), "{err:#}");
+    let out = CacheManager::stage_cache(
+        &repo, &c1, "web_nm", &managed, "npm", &plat, Some(&ws), None, Some(&CacheOriginMeta::verified(&c1, "npm", &plat, Path::new(""))),
+        &mut InstallChecks::default(),
+    ).unwrap();
+    assert!(matches!(&out, SaveOutcome::Skipped(skip) if skip.reason == crate::SkipReason::Unverified), "{out:?}");
     let managed_backing = repo.project_dir.join("caches/main/web_nm");
     fs::create_dir_all(&managed_backing).unwrap();
     fs::write(managed_backing.join("ok.js"), b"module.exports = 1;\n").unwrap();
-    let err2 = CacheManager::save_cache(&repo, &c1, "web_nm", &managed_backing, "npm", &plat).unwrap_err();
+    let err2 = CacheManager::save_seed(&repo, &c1, "web_nm", &managed_backing, "npm", &plat).unwrap_err();
     assert!(err2.to_string().contains("workspace-relative path"), "{err2:#}");
 }
 
@@ -193,7 +353,7 @@ fn directory_lockfile_and_unrecognized_managed_scope_fail_closed() {
     let repo = Repo::init(&dir.0.join("home"), "app").unwrap();
     let ws = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
     fs::create_dir_all(ws.join("yarn.lock")).unwrap();
-    let err = NodeAdapter::compute_lockfile_hash(&ws).unwrap_err().to_string();
+    let err = NodeAdapter("node").compute_lockfile_hash(&ws).unwrap_err().to_string();
     assert!(err.contains("not a regular file"), "{err}");
 
     fs::write(ws.join("README.md"), "ok\n").unwrap();
@@ -201,10 +361,11 @@ fn directory_lockfile_and_unrecognized_managed_scope_fail_closed() {
     fs::create_dir_all(&orphan_managed).unwrap();
     fs::write(orphan_managed.join("ok.js"), b"module.exports = 1;\n").unwrap();
     let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
-    let err2 = CacheManager::stage_cache(
+    let out = CacheManager::stage_cache(
         &repo, &c1, "web_nm", &orphan_managed, "npm", &PlatformKey::for_adapter("npm"), None, None,
-    ).unwrap_err();
-    assert!(err2.to_string().contains("workspace"), "{err2:#}");
+        Some(&CacheOriginMeta::verified(&c1, "npm", &PlatformKey::for_adapter("npm"), Path::new(""))), &mut InstallChecks::default(),
+    ).unwrap();
+    assert!(matches!(out, SaveOutcome::Skipped(_)), "{out:?}");
 }
 
 #[test]

@@ -73,7 +73,6 @@ if [ -z "$UNSIGNED" ]; then
     codesign --force --options runtime --timestamp --sign "$APP_ID" $OUT/root/usr/local/bin/layr
 fi
 ln -s layr $OUT/root/usr/local/bin/layr-cc
-ln -s layr $OUT/root/usr/local/bin/layr-rustc
 
 echo "Layr.app"
 if [ -z "$UNSIGNED" ]; then

@@ -6,7 +6,6 @@ files:
   - crates/**/*.rs
 ignores:
   - crates/layr-cache/src/adapters/cargo/**
-  - crates/layr-cache/src/rustc_cache.rs
   - crates/layr-run-adapters/**
   - crates/layr-testkit/**
   - '**/tests/**'

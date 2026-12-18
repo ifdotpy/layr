@@ -121,15 +121,19 @@ fn work_run_validates_build_against_the_frozen_inputs() {
     let config = root.join("layr.toml");
     fs::write(&config, "[caches.deps]\npath='node_modules'\nadapter='pnpm'\n[caches.other]\npath='out[1]'\n[checks.ok]\ncommand='true'\n").unwrap();
     let lock = root.join("pnpm-lock.yaml");
-    fs::write(&lock, "a").unwrap();
+    fs::write(&lock, "lockfileVersion: '9.0'\n").unwrap();
     assert_ok(&run(&["snap", "-m", "baseline"]), "commit");
-    assert_ok(&run(&["run", "--save-caches", "--", "sh", "-c", "echo old >node_modules/marker"]), "seed");
+    // A pnpm install: pnpm's record of the lockfile it installed from.
+    let seed = run(&["run", "--save-caches", "--", "sh", "-c",
+        "mkdir -p node_modules/.pnpm && cp pnpm-lock.yaml node_modules/.pnpm/lock.yaml && echo old >node_modules/marker"]);
+    assert_ok(&seed, "seed");
+    assert!(!String::from_utf8_lossy(&seed.stderr).contains("not saved"), "{seed:?}");
     let check = ["run", "--work", "--", "test", "-f", "node_modules/marker"];
     assert_ok(&run(&check), "same lockfile");
     let status = run(&["run", "--work", "--", "sh", "-c", "touch out1; git status --porcelain"]);
     assert_eq!(assert_ok(&status, "clean cache links"), "?? out1\n");
     assert!(!root.join(".git/info/exclude").exists());
-    fs::write(lock, "b").unwrap();
+    fs::write(lock, "lockfileVersion: '9.1'\n").unwrap();
     assert_eq!(run(&check).status.code(), Some(1));
     fs::write(config, "[checks.ok]\ncommand='false'\n").unwrap();
     let changed = run(&["run", "--work", "--check", "ok"]);

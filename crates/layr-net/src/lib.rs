@@ -498,6 +498,12 @@ mod tests {
         let cfg_a = GlobalConfig::load_or_init(&home_a).unwrap();
         let runner_peer = cfg_a.peer.clone();
 
+        fn skipped(commit: &str) -> layr_cache::SkippedSave {
+            layr_cache::SkippedSave {
+                cache_name: "target".into(), requested_commit: commit.into(), origin_commit: Some("a".repeat(40)),
+                reason: layr_cache::SkipReason::Inherited,
+            }
+        }
         let handler: RemoteRunHandler = Arc::new(move |req: RemoteRunRequest| {
             let start = std::time::Instant::now();
             let output = Command::new(&req.command[0])
@@ -526,7 +532,7 @@ mod tests {
                 check_attachment: Some(AttachmentRecord {
                     id: att_id,
                     target_kind: "commit".to_string(),
-                    target_id: req.commit_oid,
+                    target_id: req.commit_oid.clone(),
                     kind: "check".to_string(),
                     author_peer: runner_peer.id.clone(),
                     signature: sig,
@@ -535,6 +541,7 @@ mod tests {
                     created_at: now_unix(),
                 }),
                 updated_caches: vec![],
+                skipped_caches: req.save_caches.then(|| skipped(&req.commit_oid)).into_iter().collect(),
             })
         });
 
@@ -582,6 +589,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.exit_code, 0);
+        assert_eq!(resp.skipped_caches, vec![skipped("0123456789abcdef0123456789abcdef01234567")]);
+        // An older peer sends no skips.
+        let mut old = serde_json::to_value(&resp).unwrap();
+        old.as_object_mut().unwrap().remove("skipped_caches");
+        assert!(serde_json::from_value::<RemoteRunResponse>(old).unwrap().skipped_caches.is_empty());
         assert_eq!(resp.stdout.trim(), "stdout:ok-42");
         assert_eq!(resp.stderr.trim(), "stderr:warn");
         assert_eq!(resp.runner_peer_id, cfg_a.peer.id);
@@ -1259,9 +1271,11 @@ mod tests {
         let old_baseline = now_unix() - 600;
         layr_cache::CacheOriginMeta {
             origin_root: Some(old_root.to_string()),
-            adapter: "cargo".to_string(),
             baseline_mtime: old_baseline,
-            ..Default::default()
+            version: layr_cache::adapters::ORIGIN_VERSION,
+            source_commit: Some(main_oid.clone()),
+            obligations: Some(Default::default()),
+            ..layr_cache::CacheOriginMeta::selected("cargo", Some(&layr_cache::PlatformKey::for_adapter("cargo")), Path::new("target"))
         }
         .save(&target_fixture)
         .unwrap();

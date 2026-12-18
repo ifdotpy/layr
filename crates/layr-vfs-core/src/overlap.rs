@@ -358,9 +358,15 @@ impl FsMonitorLog {
     ///
     /// Returns `(new_token, sorted_changed_paths)`.
     pub fn fsmonitor_since(&self, token: u64) -> (u64, Vec<String>) {
+        let (now, out, _) = self.since(token);
+        (now, out)
+    }
+
+    /// `fsmonitor_since`, and whether the answer is a full one (no token, or one before a reset).
+    fn since(&self, token: u64) -> (u64, Vec<String>, bool) {
         let g = self.inner.lock().unwrap();
         let now = self.clock.load(Ordering::Acquire);
-        let full = token == 0 || token < g.reset_clock;
+        let full = token == 0 || token < g.reset_clock || token > now;
         let mut out: Vec<String> = g
             .changes
             .iter()
@@ -373,30 +379,40 @@ impl FsMonitorLog {
             })
             .collect();
         out.sort();
-        (now, out)
+        (now, out, full)
     }
 
     /// Git `fsmonitor--daemon` / hook v2 string token wrapper (`"layr:<gen>:<clock>"`).
-    /// Legacy `"0"` or `"layr:<clock>"` tokens (or tokens from another mount generation)
-    /// trigger a full rescan so a restarted mount can never match an older token.
+    /// `"0"` asks for every recorded path. Legacy `"layr:<clock>"` tokens, tokens from another mount
+    /// generation and tokens older than a reset also get Git's trivial response `/` (everything may
+    /// have changed), so a restarted or reset mount never answers for an interval it lost.
     pub fn fsmonitor_query_v2(&self, token: &str) -> (String, Vec<String>) {
-        let trimmed = token.trim();
-        let parsed = trimmed
-            .strip_prefix("layr:")
-            .and_then(|rest| rest.split_once(':'))
-            .and_then(|(g, c)| {
-                let gen_id = g.parse::<u64>().ok()?;
-                (gen_id == self.generation).then(|| c.parse::<u64>().ok()).flatten()
-            })
-            .unwrap_or(0);
-        let (new_tok, paths) = self.fsmonitor_since(parsed);
+        let parsed = fsmonitor_position(token.trim()).filter(|(g, _)| *g == self.generation).map_or(0, |(_, clock)| clock);
+        let (new_tok, mut paths, full) = self.since(parsed);
+        if full && token.trim() != "0" { paths.insert(0, "/".into()); }
         (format!("layr:{}:{new_tok}", self.generation), paths)
     }
+}
+
+/// A change log position `layr:<generation>:<clock>`, in decimal digits. Any other form is not
+/// a position.
+pub fn fsmonitor_position(token: &str) -> Option<(u64, u64)> {
+    let (generation, clock) = token.strip_prefix("layr:")?.split_once(':')?;
+    let number = |s: &str| s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok()).flatten();
+    Some((number(generation)?, number(clock)?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_well_formed_token_is_a_change_log_position() {
+        assert_eq!(fsmonitor_position("layr:3:17"), Some((3, 17)));
+        for bad in ["0", "layr:3", "layr:3:", "layr:+3:1", "layr:3:1:2", "layr:-1:2", "git:3:1", " layr:3:1"] {
+            assert_eq!(fsmonitor_position(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn overlap_radar_and_fsmonitor_o_dirty() {
@@ -434,6 +450,24 @@ mod tests {
         assert_ne!(log.generation, other.generation);
         let (tok, _) = other.fsmonitor_query_v2(&format!("layr:{}:0", log.generation));
         assert!(tok.starts_with(&format!("layr:{}:", other.generation)));
+    }
+
+    /// Only a position this log issued, after its last reset, answers for an interval. Anything
+    /// else gets Git's trivial response `/`, and `0` gets every recorded path.
+    #[test]
+    fn fsmonitor_answers_only_for_its_own_positions() {
+        let log = FsMonitorLog::new();
+        log.record_change("a");
+        let (token, _) = log.fsmonitor_query_v2("0");
+        assert_eq!(log.fsmonitor_query_v2("0").1, ["a"]);
+        log.record_change("b");
+        assert_eq!(log.fsmonitor_query_v2(&token).1, ["b"]);
+        let generation = log.generation;
+        for stale in ["layr:1", "layr:x:1", &format!("layr:{}:1", generation + 1), &format!("layr:{generation}:999")] {
+            assert_eq!(log.fsmonitor_query_v2(stale).1[0], "/", "{stale}");
+        }
+        log.record_reset(["c"]);
+        assert_eq!(log.fsmonitor_query_v2(&token).1, ["/", "a", "b", "c"]);
     }
 
     #[test]

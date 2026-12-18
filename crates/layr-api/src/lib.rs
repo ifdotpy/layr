@@ -378,6 +378,9 @@ pub struct RunDigest {
     pub reused_from_commit: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub work_slots_saved: usize,
+    /// Caches the run asked to save but did not publish.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_caches: Vec<SkippedSave>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -387,6 +390,46 @@ pub struct RunDigest {
     pub signal_lines: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tail: Vec<String>,
+}
+
+/// A build cache a save left unpublished: the revision it was asked for, the revision its outputs
+/// answer for (if known), and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedSave {
+    pub cache_name: String,
+    pub requested_commit: String,
+    pub origin_commit: Option<String>,
+    pub reason: SkipReason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// No versioned evidence: a directory Layr did not restore, an older Layr, or a lost record.
+    Unknown,
+    /// The outputs answer for another revision.
+    Inherited,
+    /// Inputs changed after the outputs were built: restored differences, edits or command writes.
+    PendingInputs,
+    /// The package manager's record does not show that the install was made from the current lockfile.
+    Unverified,
+    /// The toolchain, adapter or path differs from the one the outputs were selected for.
+    Changed,
+    /// An image of a build graph or install: it holds one time per file and no build evidence.
+    Image,
+}
+
+impl std::fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unknown => "its build history is unknown. Build with `layr run --save-caches -- <build>` where Layr can watch writes. For a manual build on a filesystem with trusted file times across commands, save the empty directory or run `layr cache warm <name>` at HEAD before building, then save",
+            Self::Inherited => "its outputs were built for another revision. Build it from a restore at this revision",
+            Self::PendingInputs => "inputs changed after its outputs were built. Build it from a restore at this revision",
+            Self::Unverified => "its package manager's record does not show an install from the current lockfile. Install from the lockfile, then save",
+            Self::Changed => "its toolchain, adapter or path changed after its outputs were selected. Build it from a restore with this toolchain",
+            Self::Image => "images of build graphs and installs are not published until they carry build evidence",
+        })
+    }
 }
 
 #[cfg(test)]

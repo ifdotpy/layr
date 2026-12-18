@@ -153,8 +153,8 @@ struct OverviewView: View {
                     SyncStatusLine(sync: sync)
                 }
             }
-            if model.totalCcLookups > 0 || model.totalRustcLookups > 0 {
-                Text("cc hits \(model.totalCcHits)/\(model.totalCcLookups) · rustc hits \(model.totalRustcHits)/\(model.totalRustcLookups)")
+            if model.totalCcLookups > 0 {
+                Text("cc hits \(model.totalCcHits)/\(model.totalCcLookups)")
                     .font(.caption).foregroundStyle(.secondary)
             }
             HStack {

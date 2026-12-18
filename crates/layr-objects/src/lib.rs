@@ -153,6 +153,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out_dir);
     }
 
+    /// A tool can rewrite a file in place and put its old time back (`touch -r`, archive
+    /// extractors, `rsync -t`). Only the inode change time shows the new content.
+    #[cfg(unix)]
+    #[test]
+    fn ingest_stat_index_rereads_an_in_place_rewrite_with_the_old_mtime() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        // Leave the racy window, so each ingest relies on the stat key alone.
+        let settle = || std::thread::sleep(Duration::from_millis(2100));
+        let pool_dir = tmp_dir("stat-idx-rewrite-pool");
+        let src_dir = tmp_dir("stat-idx-rewrite-src");
+        let out_dir = tmp_dir("stat-idx-rewrite-out");
+        let pool = ObjectPool::open(&pool_dir).unwrap();
+        let file = src_dir.join("a.bin");
+        std::fs::write(&file, b"alpha-0001").unwrap();
+        // Outside the racy window, with nanoseconds.
+        let past = std::time::SystemTime::now() - Duration::from_secs(10) + Duration::from_nanos(123_456_789);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(past).unwrap();
+        let before = std::fs::metadata(&file).unwrap();
+        settle();
+        let (first, _) = pool.ingest_dir_as_cache_tree(&src_dir).unwrap();
+
+        let mut f = std::fs::File::options().write(true).open(&file).unwrap();
+        f.write_all(b"bravo-0002").unwrap();
+        f.set_modified(before.modified().unwrap()).unwrap();
+        drop(f);
+        let after = std::fs::metadata(&file).unwrap();
+        assert_eq!((after.dev(), after.ino(), after.len()), (before.dev(), before.ino(), before.len()));
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        settle();
+
+        let (second, _) = pool.ingest_dir_as_cache_tree(&src_dir).unwrap();
+        pool.checkout_cache_tree(&second, &out_dir).unwrap();
+        assert_eq!(std::fs::read(out_dir.join("a.bin")).unwrap(), b"bravo-0002");
+        assert_ne!(first, second);
+        let _ = std::fs::remove_dir_all(&pool_dir);
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
     #[test]
     fn zero_byte_corrupt_loose_objects_are_not_deduplicated_and_recover_cleanly() {
         let dir = tmp_dir("zero-byte-guard");

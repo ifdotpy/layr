@@ -511,7 +511,10 @@ fn migrate_one_target(
                 insert_cache_decl(&mut rcfg, cname.to_string(), rel_path);
                 let adapter = layr_cache::adapters::registry::adapter_for_default_path(rel_path);
                 let plat = PlatformKey::for_workspace(adapter, &v1_main);
-                if CacheManager::save_cache(&repo, &main_hex, cname, &candidate, adapter, &plat).is_ok() {
+                // A v1 build has no recorded history: only caches without build evidence import.
+                if CacheManager::save_cache(&repo, &main_hex, cname, &candidate, adapter, &plat, None)
+                    .is_ok_and(|out| matches!(out, layr_cache::SaveOutcome::Published(_)))
+                {
                     caches_migrated.push(cname.to_string());
                 }
             }

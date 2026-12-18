@@ -31,8 +31,6 @@ pub struct VersionGate {
     pub except: Vec<Semver>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lockfile: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detect_prefixes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -76,10 +74,9 @@ pub struct AdapterManifest {
     pub default_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_path_alias: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ungated_lockfiles: Vec<String>,
+    /// The generic alias of an adapter whose lockfiles name the package manager (`node`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub require_lockfile_for_alias: Option<String>,
+    pub lockfile_alias: Option<String>,
     pub canary_channel: String,
     pub parses_formats: bool,
     #[serde(default)]
@@ -244,6 +241,10 @@ fn deepest_workspace_dir(canon_root: &Path, dirs: &[(String, PathBuf)]) -> PathB
         .unwrap_or_else(|| canon_root.to_path_buf())
 }
 
+/// The gates of the program that `canonical_alias` names, with the directories to probe it in. For
+/// an adapter whose lockfiles name the manager (`lockfile_alias`), the lockfile nearest to the cache
+/// names the program and is probed in its directory; the alias decides only without a lockfile,
+/// and the generic alias then needs one.
 fn resolve_gate_targets(
     adapter_id: &str,
     canonical_alias: &str,
@@ -251,61 +252,31 @@ fn resolve_gate_targets(
     workspace_root: Option<&Path>,
     cache_rel_path: Option<&Path>,
 ) -> Result<Vec<(&'static VersionGate, Vec<PathBuf>)>> {
-    let Some(manifest) = builtin_manifests().get(adapter_id) else { return Ok(Vec::new()); };
-    let program_hint = manifest.program_aliases.get(canonical_alias).map(String::as_str).unwrap_or(canonical_alias);
-    let (canon_root, dirs, deepest) = match workspace_root {
-        Some(root) => {
-            let cr = fs::canonicalize(root).with_context(|| format!("canonicalize workspace root {}", root.display()))?;
-            let ds = cache_ancestor_dirs(root, cache_rel_path)?;
-            let deep = deepest_workspace_dir(&cr, &ds);
-            (Some(cr), ds, Some(deep))
-        }
-        None => (None, Vec::new(), None),
-    };
-    let mut matched: Vec<(&'static VersionGate, Vec<PathBuf>)> = manifest
-        .ops.iter()
-        .filter(|g| g.op == op && g.program == program_hint)
-        .map(|g| (g, deepest.iter().cloned().collect()))
-        .collect();
-    let lockfile_ops: Vec<&'static VersionGate> = manifest.ops.iter().filter(|g| g.op == op && g.lockfile.is_some()).collect();
-
-    if !lockfile_ops.is_empty() {
-        let requires_lockfile = manifest.require_lockfile_for_alias.as_deref() == Some(canonical_alias);
-        if let (Some(root), Some(cr), Some(deep)) = (workspace_root, canon_root.as_deref(), deepest.as_ref()) {
-            let mut has_ungated = false;
-            for (_, dir) in &dirs {
-                for g in &lockfile_ops {
-                    if let Some(lf) = g.lockfile.as_deref()
-                        && checked_workspace_file(cr, &dir.join(lf))?.is_some()
-                    {
-                        let probe_dir = fs::canonicalize(dir).with_context(|| format!("canonicalize {}", dir.display()))?;
-                        if !probe_dir.starts_with(cr) { bail!("lockfile directory {} escapes workspace root", dir.display()); }
-                        if let Some((_, targets)) = matched.iter_mut().find(|(m, _)| m.program == g.program) {
-                            if !targets.contains(&probe_dir) { targets.push(probe_dir); }
-                        } else {
-                            let mut targets = vec![probe_dir];
-                            if !targets.contains(deep) { targets.push(deep.clone()); }
-                            matched.push((g, targets));
-                        }
-                    }
-                }
-                for lf in &manifest.ungated_lockfiles {
-                    if checked_workspace_file(cr, &dir.join(lf))?.is_some() { has_ungated = true; }
-                }
+    let Some(manifest) = builtin_manifests().get(adapter_id).filter(|m| m.ops.iter().any(|g| g.op == op)) else { return Ok(Vec::new()) };
+    let mut program = manifest.program_aliases.get(canonical_alias).map(String::as_str).unwrap_or(canonical_alias);
+    let generic = manifest.lockfile_alias.as_deref() == Some(canonical_alias);
+    let mut dirs = Vec::new();
+    if let Some(root) = workspace_root {
+        let cr = fs::canonicalize(root).with_context(|| format!("canonicalize workspace root {}", root.display()))?;
+        dirs.push(deepest_workspace_dir(&cr, &cache_ancestor_dirs(root, cache_rel_path)?));
+        match manifest.lockfile_alias.is_some().then(|| super::node::nearest_lock(root, cache_rel_path)).transpose()?.flatten() {
+            Some((manager, path)) => {
+                let lock = checked_workspace_file(&cr, &path)?.context("lockfile vanished")?;
+                program = manager;
+                let dir = lock.parent().context("lockfile directory")?.to_path_buf();
+                if !dirs.contains(&dir) { dirs.insert(0, dir); }
             }
-            if matched.is_empty() && !has_ungated && requires_lockfile {
-                bail!("unsupported_version: adapter '{adapter_id}' cannot resolve package-manager gate without a recognized lockfile in {}", root.display());
-            }
-        } else if requires_lockfile {
-            bail!("unsupported_version: adapter '{adapter_id}' requires workspace context to resolve package-manager gate");
+            None if generic => bail!("unsupported_version: adapter '{adapter_id}' cannot resolve package-manager gate without a recognized lockfile in {}", root.display()),
+            None => {}
         }
+    } else if generic {
+        bail!("unsupported_version: adapter '{adapter_id}' requires workspace context to resolve package-manager gate");
     }
-    Ok(matched)
+    Ok(manifest.ops.iter().filter(|g| g.op == op && g.program == program).map(|g| (g, dirs.clone())).collect())
 }
 
-/// Resolve all applicable `VersionGate`s for `(adapter_id, canonical_alias, op)` purely from
-/// declarative metadata in `adapter.toml` (`program_aliases`, `lockfile`, `ungated_lockfiles`,
-/// `require_lockfile_for_alias`).
+/// Resolve all applicable `VersionGate`s for `(adapter_id, canonical_alias, op)` from
+/// `adapter.toml` (`program_aliases`, `lockfile_alias`) and the nearest lockfile.
 pub fn resolve_gates(
     adapter_id: &str, canonical_alias: &str, op: &str, workspace_root: Option<&Path>, cache_rel_path: Option<&Path>,
 ) -> Result<Vec<&'static VersionGate>> {
@@ -444,14 +415,12 @@ pub fn render_supported_markdown(adapters: &[ResolvedAdapter]) -> String {
 /// Render `adapters.json` (consumed by `.github/workflows/canary-v2.yml` via `jq`/`fromJSON`).
 pub fn render_adapters_json(adapters: &[ResolvedAdapter]) -> Result<String> {
     let mut floor_semvers: BTreeMap<String, Semver> = BTreeMap::new();
-    let mut floor_by_op: BTreeMap<String, String> = BTreeMap::new();
     for a in adapters {
         for op in &a.ops {
             floor_semvers
                 .entry(op.program.clone())
                 .and_modify(|cur| *cur = (*cur).min(op.from))
                 .or_insert(op.from);
-            floor_by_op.insert(format!("{}:{}:{}", a.id, op.op, op.program), fmt_ver(op.from));
         }
     }
     let floor_tools: BTreeMap<String, String> =
@@ -459,7 +428,6 @@ pub fn render_adapters_json(adapters: &[ResolvedAdapter]) -> Result<String> {
     let payload = serde_json::json!({
         "generated_from": "crates/layr-cache/src/adapters/*/adapter.toml",
         "floor": floor_tools,
-        "floor_by_op": floor_by_op,
         "adapters": adapters,
     });
     Ok(format!("{}\n", serde_json::to_string_pretty(&payload)?))
@@ -660,12 +628,10 @@ mod tests {
         assert_eq!(extract_semver("ip 10.0.0.1 none"), None);
         assert_eq!(extract_semver("opaque-test-shim"), None);
 
-        // Runtime output gating: cargo relocate >= 1.85.0, sweep >= 1.100.0
+        // Runtime output gating: cargo relocate >= 1.85.0
         assert!(check_version_output("cargo", "relocate", "cargo 1.85.0 (abc)").is_ok());
         assert!(check_version_output("rust", "relocate", "cargo 1.84.9 (abc)").is_err());
         assert!(check_version_output("cargo", "relocate", "cargo 1.84.9 (abc)").is_err());
-        assert!(check_version_output("cargo", "sweep", "cargo 1.99.0 (abc)").is_err());
-        assert!(check_version_output("cargo", "sweep", "cargo 1.100.0 (abc)").is_ok());
         // Ninja vs Siso/GN: siso and gn must NOT inherit ninja's binary gate
         assert!(check_version_output("ninja", "relocate", "1.11.1.git.kitware.jobserver-1").is_ok());
         assert!(check_version_output("ninja", "relocate", "1.10.1").is_err());
@@ -690,8 +656,8 @@ mod tests {
         assert!(check_version_output("clang++", "identity", "clang version 18.0.0").is_ok());
         assert!(check_version_output("python3", "identity", "Python 3.12.4").is_ok());
 
-        // Generic `adapter = "node"` requires workspace context and disambiguates via lockfiles;
-        // explicit `npm`/`pnpm` aliases ALSO pick up co-present lockfile gates.
+        // The nearest lockfile names the gated manager whatever Node alias is declared; without
+        // one the alias decides, and generic `node` needs one.
         assert!(resolve_gates("node", "node", "relocate", None, None).is_err());
         struct TempDir(PathBuf);
         impl TempDir {
@@ -751,27 +717,6 @@ mod tests {
         }).unwrap();
         fs::remove_file(web_dir.join("pnpm-lock.yaml")).unwrap();
 
-        // Internal symlink lockfile probes its containing directory (not only the symlink target's parent).
-        #[cfg(unix)]
-        {
-            let shared_dir = tmp_ws.join("shared");
-            let apps_web = tmp_ws.join("apps/web");
-            fs::create_dir_all(&shared_dir).unwrap();
-            fs::create_dir_all(&apps_web).unwrap();
-            fs::write(shared_dir.join("pnpm-lock.yaml"), b"lockfileVersion: '9.0'\n").unwrap();
-            std::os::unix::fs::symlink("../shared/pnpm-lock.yaml", tmp_ws.join("apps/pnpm-lock.yaml")).unwrap();
-            let canon_apps = fs::canonicalize(tmp_ws.join("apps")).unwrap();
-            let mut seen = Vec::new();
-            let err = check_runtime_gate_with("node", "relocate", tmp_ws, Some(Path::new("apps/web/node_modules")), |_, dir| {
-                seen.push(dir.to_path_buf());
-                Some(if dir == canon_apps { "9.15.0" } else { "12.15.0" }.to_string())
-            }).unwrap_err();
-            assert!(err.to_string().contains("unsupported_version"), "{err:#}");
-            assert!(seen.contains(&canon_apps), "expected containing dir {} in {seen:?}", canon_apps.display());
-            fs::remove_dir_all(tmp_ws.join("apps")).unwrap();
-            fs::remove_dir_all(&shared_dir).unwrap();
-        }
-
         fs::write(web_dir.join("yarn.lock"), b"# yarn\n").unwrap();
         assert!(resolve_gates("node", "node", "relocate", Some(tmp_ws), Some(web_nm)).unwrap().is_empty());
         fs::remove_file(web_dir.join("yarn.lock")).unwrap();
@@ -781,11 +726,18 @@ mod tests {
         let g_pnpm = resolve_gates("node", "node", "relocate", Some(tmp_ws), None).unwrap();
         assert_eq!(g_pnpm.len(), 1);
         assert_eq!(g_pnpm[0].program, "pnpm");
-        let g_npm_with_pnpm = resolve_gates("node", "npm", "relocate", Some(tmp_ws), None).unwrap();
-        assert_eq!(g_npm_with_pnpm.len(), 2);
+        let programs = |alias| resolve_gates("node", alias, "relocate", Some(tmp_ws), None).unwrap().iter().map(|g| g.program.as_str()).collect::<Vec<_>>();
+        assert_eq!(programs("npm"), ["pnpm"]);
         fs::write(tmp_ws.join("package-lock.json"), b"{}").unwrap();
-        let g_both = resolve_gates("node", "node", "relocate", Some(tmp_ws), None).unwrap();
-        assert_eq!(g_both.len(), 2);
+        assert!(resolve_gates("node", "node", "relocate", Some(tmp_ws), None).is_err(), "two managers");
+        fs::remove_file(tmp_ws.join("pnpm-lock.yaml")).unwrap();
+        fs::rename(tmp_ws.join("package-lock.json"), tmp_ws.join("npm-shrinkwrap.json")).unwrap();
+        assert_eq!((programs("node"), programs("yarn")), (vec!["npm"], vec!["npm"]), "a shrinkwrap is npm's");
+        fs::remove_file(tmp_ws.join("npm-shrinkwrap.json")).unwrap();
+        fs::write(tmp_ws.join("yarn.lock"), b"# yarn\n").unwrap();
+        assert!(programs("npm").is_empty(), "Yarn is ungated");
+        fs::remove_file(tmp_ws.join("yarn.lock")).unwrap();
+        assert_eq!(programs("npm"), ["npm"], "without a lockfile the alias decides");
 
         // Synthetic gate with until + except
         let g = VersionGate {
@@ -846,7 +798,8 @@ mod tests {
                 );
             }
 
-            let adapter_impl = adapter_for_name(&a.aliases[0]);
+            // `node` accepts the lockfile of any manager the corpus holds.
+            let adapter_impl = adapter_for_name(if a.id == "node" { "node" } else { &a.aliases[0] });
             for case in &a.formats {
                 let src = dir.join(&a.id).join("formats").join(case);
                 let file_count = audit_fixture_tree(&src);
@@ -905,6 +858,9 @@ mod tests {
                             .unwrap();
                         }
                     }
+                    // The corpus records its install identity like a saved tree.
+                    let recorded = fs::read_to_string(cache.join(".layr-lockfile.blake3")).unwrap();
+                    crate::adapters::CacheOriginMeta { lockfile_hash: Some(recorded.trim().into()), ..Default::default() }.save(&cache).unwrap();
                 }
 
                 let ctx = RelocateContext {
@@ -913,6 +869,7 @@ mod tests {
                     cache_dir: cache.clone(),
                     cache_rel_path: "cache".into(),
                     baseline_mtime: 1_700_000_000,
+                    origin: crate::adapters::CacheOriginMeta::load(&cache).unwrap(),
                 };
 
                 match (a.id.as_str(), case.as_str()) {
@@ -973,9 +930,7 @@ mod tests {
                         assert!(saw_new_root, "cargo formats/{case}/ did not write new_root into any file");
                     }
                     ("node", _) => {
-                        let expected_lock = crate::adapters::NodeAdapter::compute_lockfile_hash(&work)
-                            .unwrap()
-                            .unwrap();
+                        let expected_lock = crate::adapters::NodeAdapter("node").compute_lockfile_hash(&work).unwrap();
                         let recorded_lock = fs::read_to_string(cache.join(".layr-lockfile.blake3"))
                             .unwrap()
                             .trim()

@@ -4,10 +4,10 @@ use anyhow::Result;
 
 use crate::support::RepoFixture;
 
-/// `layr sys gc` preserves live line refs/objects, and `layr sys sweep` enforces Cargo's >=1.100.0 version floor.
+/// `layr sys gc` preserves live line refs/objects, and `layr sys sweep` removes only run state.
 #[cfg(unix)]
 #[test]
-fn sys_gc_preserves_live_lines_and_sweep_enforces_cargo_floor() -> Result<()> {
+fn sys_gc_and_sweep_preserve_live_lines_and_their_caches() -> Result<()> {
     let fx = RepoFixture::init("fs-gc-sweep", "app");
     fs::write(fx.main.join("layr.toml"), "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n")?;
     fs::write(fx.main.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")?;
@@ -35,19 +35,12 @@ fn sys_gc_preserves_live_lines_and_sweep_enforces_cargo_floor() -> Result<()> {
     let show = fx.layr(&live, ["show", "@:live.txt"]).ok()?;
     assert!(show.stdout.contains("keep-me"), "GC dropped live line blob: {}", show.stdout);
 
-    // `sys sweep` on the mounted Cargo cache must reject Cargo 1.99.9 (< 1.100.0) and accept 1.100.0.
+    // `sys sweep` never runs a cache adapter: an old Cargo does not matter and the line keeps its cache.
     let shim_old = fx.sb.dir().join("shim-cargo-199");
     layr_testkit::fixtures::write_tool_shim(&shim_old, "cargo", "cargo 1.99.9 (test)")?;
-    let rejected = fx
-        .layr(&live, ["sys", "sweep", "--json"])
-        .env("PATH", format!("{}:{base_path}", shim_old.display()))
-        .run()?;
-    assert!(
-        !rejected.success && (rejected.stdout.contains("unsupported_version") || rejected.stderr.contains("unsupported_version")),
-        "cargo 1.99.9 must fail sweep version gate: out={} err={}", rejected.stdout, rejected.stderr
-    );
-
-    let ok = fx.layr(&live, ["sys", "sweep", "--json"]).env("PATH", &path_ok).ok()?;
-    assert!(!ok.stdout.contains("unsupported_version"), "cargo 1.100.0 must pass sweep gate: {}", ok.stdout);
+    let path_old = format!("{}:{base_path}", shim_old.display());
+    let swept: serde_json::Value = fx.layr(&live, ["sys", "sweep", "--json"]).env("PATH", &path_old).json()?;
+    assert!(swept["run_state"].is_object() && swept.get("caches").is_none(), "{swept}");
+    assert!(live.join("target/debug/.fingerprint").is_dir(), "sweep must keep the mounted cache");
     Ok(())
 }

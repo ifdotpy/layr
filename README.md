@@ -52,7 +52,7 @@ Measured on real workloads in Layr v2.2–v2.6:
 curl -fsSL https://cloud.layr.ws/p/layr/install.sh | sh
 ```
 
-The installer places `layr` alongside `layr-cc` and `layr-rustc` on your `PATH`. Keep binaries up to date with `layr sys update`, download signed release tarballs from [GitHub Releases](https://github.com/ifdotpy/layr/releases), or build from source:
+The installer places `layr` alongside `layr-cc` on your `PATH`. Keep binaries up to date with `layr sys update`, download signed release tarballs from [GitHub Releases](https://github.com/ifdotpy/layr/releases), or build from source:
 
 ```sh
 git clone https://github.com/ifdotpy/layr.git
@@ -127,7 +127,7 @@ flowchart TB
     end
 
     subgraph COMPILE["Compiler & Action Cache Mesh"]
-        CC["layr-cc Direct Mode & layr-rustc (RUSTC_WRAPPER) - Local Compiler Socket + Async HTTP/2 Peer Write-Through"]
+        CC["layr-cc Direct Mode - Local Compiler Socket + Async HTTP/2 Peer Write-Through"]
         MEMO["VFS-Native / seccomp Memoization - Read + ENOENT + readdir Tracing + Ed25519 Attestations"]
     end
 
@@ -240,21 +240,20 @@ layr sys config set git.origin ""   # remove the setting
 
 ---
 
-### 3. Compiler caching with `layr-cc` and `layr-rustc`
+### 3. Compiler caching with `layr-cc`
 
-Both wrappers use the local daemon only when its Layr version matches theirs.
-Otherwise they access the cache directly. The daemon keeps connections to paired
+The wrapper uses the local daemon only when its Layr version matches its own.
+Otherwise it accesses the cache directly. The daemon keeps connections to paired
 peers open across compiler invocations. See [updating the daemon](docs/workspace.md#updating-the-local-daemon).
 
 ```sh
 # 1. Start the local daemon (serves LayrFS + PeerServer :7420 + compiler cache)
 layr daemon start --role local
 
-# 2. Wrap C/C++ and Rust builds directly — no build-system changes
+# 2. Wrap C/C++ builds directly — no build-system changes
 CC="layr-cc clang" CXX="layr-cc clang++" ninja -C build
-RUSTC_WRAPPER=layr-rustc cargo build --workspace
 
-# 3. Inspect Direct Mode, rustc, and peer cache hit ratios
+# 3. Inspect Direct Mode and peer cache hit ratios
 layr sys stats
 ```
 
@@ -363,7 +362,6 @@ Stop maintaining hundreds of lines of ad-hoc cache shell scripts. Use the offici
     mount: target-erofs
     from-state: ${{ needs.build.outputs.state-id }}
     enable-cc: "true"
-    enable-rustc: "true"
 ```
 
 **Kubernetes Helm Chart** ([`integrations/helm/layr-node/`](integrations/helm/layr-node/README.md)):
@@ -379,7 +377,7 @@ helm install layr-node ./integrations/helm/layr-node \
   --set node.metrics.enabled=true
 ```
 
-Scrape ready-to-use Prometheus metrics from `PeerServer` (`:7420/metrics`) and `layr-node` (`:9108/metrics`) for cache hit ratios, `layr-cc`/`layr-rustc` latency, hot-set prefetch efficiency, active pod mounts, and NVMe pool occupancy.
+Scrape ready-to-use Prometheus metrics from `PeerServer` (`:7420/metrics`) and `layr-node` (`:9108/metrics`) for cache hit ratios, `layr-cc` latency, hot-set prefetch efficiency, active pod mounts, and NVMe pool occupancy.
 
 ---
 
@@ -438,7 +436,7 @@ Browse the complete [ADR Index](docs/adr/README.md) for invariants and design tr
 
 [Layr Cloud](https://cloud.layr.ws/) accelerates teams without replacing your Git forge ([ADR-0009](docs/adr/0009-git-backed-access-layers-and-cloud-accelerator.md)):
 
-- Unlimited content-addressed build caches (`layr snap --artifact`, `layr-cc`, `layr-rustc`, `layr run --memo`) over HTTP/2 + S3/CDN;
+- Unlimited content-addressed build caches (`layr snap --artifact`, `layr-cc`, `layr run --memo`) over HTTP/2 + S3/CDN;
 - Zero-knowledge storage and Ed25519 peer sync for E2EE `private` layers;
 - Warm Spot/local runners executing `layr run --sandbox` and reporting native GitHub Check Runs;
 - Signed release hosting (`/p/<project>/install.sh`, `layr sys update`).

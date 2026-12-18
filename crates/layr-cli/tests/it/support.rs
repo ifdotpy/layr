@@ -132,3 +132,43 @@ impl RepoFixture {
         self.sb.layr(layr_bin(), Some(cwd), args)
     }
 }
+
+/// A `layr host` started for a test, stopped on drop.
+pub struct Host(Option<std::process::Child>);
+
+impl Host {
+    pub fn start(mut cmd: Command, home: &Path) -> anyhow::Result<Self> {
+        let host = Host(Some(cmd.args(["host", "start", "--listen", "127.0.0.1:0"]).spawn()?));
+        for _ in 0..100 {
+            if home.join("host.json").exists() { return Ok(host); }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        anyhow::bail!("test host did not start")
+    }
+
+    /// A host for `sb` when `backend` needs one.
+    #[allow(dead_code)]
+    pub fn for_backend(sb: &Sandbox, backend: Backend) -> Option<Self> {
+        backend.caps().contains(layr_testkit::Caps::NEEDS_DAEMON).then(|| {
+            let mut cmd = Command::new(layr_bin());
+            cmd.env("LAYR_HOME", sb.home()).env("LAYR_ROOT", sb.layr_root());
+            Host::start(cmd, sb.home()).unwrap()
+        })
+    }
+
+    pub fn kill_and_disarm(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+            let _ = child.wait();
+        }
+    }
+}

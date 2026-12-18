@@ -129,7 +129,6 @@ struct SysStats: Decodable, Hashable {
     }
 
     let action_cache: ActionCache?
-    let rustc_cache: ActionCache?
     let caches: Caches?
 }
 

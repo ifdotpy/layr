@@ -45,9 +45,6 @@ inputs:
   enable-cc:
     description: Install layr-cc symlink and export CC/CXX wrappers.
     default: "false"
-  enable-rustc:
-    description: Install layr-rustc symlink and export RUSTC_WRAPPER=layr-rustc.
-    default: "false"
   node-socket:
     description: Path to the local layr-node daemon Unix socket.
     default: /run/layr/api.sock
@@ -61,7 +58,7 @@ inputs:
     description: Number of cache entries retained on S3 during save (mode=save).
     default: "1"
   sweep:
-    description: Run the cache adapter's sweep before snapshotting (mode=save, prunes stale Cargo fingerprints, deps, and incremental sessions).
+    description: Deprecated no-op kept for existing workflows (mode=save). Layr no longer prunes Cargo caches before a save.
     default: "false"
   command:
     description: Failing command label for mode=debug-freeze.
@@ -109,7 +106,6 @@ runs:
         INPUT_LAYR_HOME: ${{ inputs.layr-home }}
         INPUT_PEER_CONFIG: ${{ inputs.peer-config }}
         INPUT_ENABLE_CC: ${{ inputs.enable-cc }}
-        INPUT_ENABLE_RUSTC: ${{ inputs.enable-rustc }}
       run: |
         set -euo pipefail
         LAYR_HOME_DIR="${INPUT_LAYR_HOME:-${LAYR_HOME:-${RUNNER_TEMP:-$HOME}/layr-home}}"
@@ -125,9 +121,16 @@ runs:
         if [ "${INPUT_PREFER_PREINSTALLED}" = "true" ] && PRE="$(command -v layr 2>/dev/null)" && [ -x "${PRE}" ]; then
           VER_OUT="$("${PRE}" --version 2>/dev/null || true)"
           if [ "${INPUT_VERSION}" = "latest" ] || printf '%s' "${VER_OUT}" | grep -Fq "layr ${WANT_VER}"; then
+            [[ "${PRE}" = /* ]] || PRE="${PWD}/${PRE}"
             LAYR_BIN="${PRE}"
             RESOLVED_TAG="v$(printf '%s' "${VER_OUT}" | awk '{print $2}')"
             echo "layr: reusing preinstalled ${LAYR_BIN} (${VER_OUT})"
+            if [ "${INPUT_ENABLE_CC}" = "true" ]; then
+              # The C/C++ wrapper must be this binary, whatever else is on PATH.
+              CC_DIR="${RUNNER_TEMP:-$HOME}/layr-cc-bin"
+              mkdir -p "${CC_DIR}" && ln -sf "${PRE}" "${CC_DIR}/layr-cc"
+              echo "${CC_DIR}" >> "${GITHUB_PATH}"
+            fi
           fi
         fi
 
@@ -156,7 +159,6 @@ runs:
           tar -xzf "${TMP}/${ASSET}" -C "${TMP}/extract"
           install -m 0755 "$(find "${TMP}/extract" -type f -name layr | head -n1)" "${BIN_DIR}/layr"
           ln -sf layr "${BIN_DIR}/layr-cc"
-          ln -sf layr "${BIN_DIR}/layr-rustc"
           echo "${BIN_DIR}" >> "${GITHUB_PATH}"
           LAYR_BIN="${BIN_DIR}/layr"
         fi
@@ -165,7 +167,6 @@ runs:
           echo "LAYR_HOME=${LAYR_HOME_DIR}"
           echo "LAYR_PROJECT=${INPUT_PROJECT}"
           if [ "${INPUT_ENABLE_CC}" = "true" ]; then echo "CC=layr-cc ${CC:-cc}"; echo "CXX=layr-cc ${CXX:-c++}"; fi
-          if [ "${INPUT_ENABLE_RUSTC}" = "true" ]; then echo "RUSTC_WRAPPER=layr-rustc"; fi
         } >> "${GITHUB_ENV}"
         printf 'version=%s\nlayr-bin=%s\n' "${RESOLVED_TAG}" "${LAYR_BIN}" >> "${GITHUB_OUTPUT}"
 
@@ -186,7 +187,6 @@ runs:
         INPUT_POD_ID: ${{ inputs.pod-id }}
         INPUT_PEER_PUSH_RETRIES: ${{ inputs.peer-push-retries }}
         INPUT_KEEP_CACHE_ENTRIES: ${{ inputs.keep-cache-entries }}
-        INPUT_SWEEP: ${{ inputs.sweep }}
         INPUT_COMMAND: ${{ inputs.command }}
         INPUT_EXIT_CODE: ${{ inputs.exit-code }}
         INPUT_NOTES: ${{ inputs.notes }}
@@ -300,7 +300,6 @@ runs:
               "${LAYR_BIN}" new "${INPUT_PROJECT}" --from-git "${INPUT_WORKSPACE}"
             fi
             SNAP_ARGS=(-p "${INPUT_PROJECT}" snap --artifact "${ARTIFACT}" --format erofs --workspace "${INPUT_WORKSPACE}")
-            if [ "${INPUT_SWEEP}" = "true" ]; then SNAP_ARGS+=(--sweep); fi
             "${LAYR_BIN}" "${SNAP_ARGS[@]}"
             if [ -n "${PEER_URL}" ]; then
               "${LAYR_BIN}" -p "${INPUT_PROJECT}" remote list 2>/dev/null | grep -Eq '^peer[[:space:]]' || \

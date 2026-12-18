@@ -2618,7 +2618,8 @@ pub fn stream_fetch_and_warm_cache(
 
     let t_reloc = Instant::now();
     let (warm_hit, exact_hit, cold_fallback, diagnostic) = match layr_cache::store::install_git_cache(
-        &tmp_dir, &workspace, cache_path, adapter_name, entry.baseline_mtime, &entry.commit_oid, &head_oid,
+        &tmp_dir, &workspace, &layr_core::CacheDecl { path: cache_path.into(), adapter: adapter_name.into(), history: None, limit_gb: None },
+        &PlatformKey::exact(&entry.os, &entry.arch, &entry.toolchain), entry.baseline_mtime, &entry.commit_oid, &head_oid,
     ) {
         Ok(()) => (true, exact_hit, false, None),
         Err(err) => {

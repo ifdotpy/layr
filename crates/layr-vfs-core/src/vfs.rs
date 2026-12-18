@@ -469,6 +469,9 @@ impl LineVfs {
 
         let (upper_rel, upper_epoch, upper_abs) = self.ensure_writable_upper(&node)?;
         let file = self.fd_cache.get_or_open_write(ino, &upper_abs)?;
+        // Record the write before it starts: one that fails partway still changed the file.
+        let rel_path = self.slab.path_of(ino);
+        if let Some(rel) = &rel_path { self.mark_dirty_path(rel); }
         let written = pwrite_all(&file, offset, data)?;
 
         let end_pos = offset.saturating_add(written as u64);
@@ -481,8 +484,7 @@ impl LineVfs {
         node.mtime_nsec.store(mtime_ns, Ordering::Release);
         let mode = node.mode.load(Ordering::Acquire);
 
-        if let Some(rel_path) = self.slab.path_of(ino) {
-            self.mark_dirty_path(&rel_path);
+        if let Some(rel_path) = rel_path {
             self.append_journal(&JournalOp::Write {
                 path: rel_path,
                 upper_file: upper_rel,

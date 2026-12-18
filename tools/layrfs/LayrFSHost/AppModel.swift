@@ -154,11 +154,9 @@ final class AppModel {
     /// The project that most actions default to.
     var mainProject: ProjectRef? { projects.first }
 
-    /// Aggregate `layr-cc` & `layr-rustc` action cache counters across all homes.
+    /// Aggregate `layr-cc` action cache counters across all homes.
     var totalCcHits: Int64 { sysStats.values.reduce(0) { $0 + ($1.action_cache?.totalHits ?? 0) } }
     var totalCcLookups: Int64 { sysStats.values.reduce(0) { $0 + ($1.action_cache?.totalLookups ?? 0) } }
-    var totalRustcHits: Int64 { sysStats.values.reduce(0) { $0 + ($1.rustc_cache?.totalHits ?? 0) } }
-    var totalRustcLookups: Int64 { sysStats.values.reduce(0) { $0 + ($1.rustc_cache?.totalLookups ?? 0) } }
     var totalObjectBytes: Int64 { doctors.values.reduce(0) { $0 + ($1.objects_bytes ?? 0) } }
     var totalCacheBytes: Int64 { sysStats.values.reduce(0) { $0 + ($1.caches?.total_bytes ?? 0) } }
 

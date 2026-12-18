@@ -58,7 +58,7 @@ pub(crate) struct Search {
 }
 
 fn identity(meta: &fs::Metadata) -> (u64, u64) {
-    let key = crate::digest_cache::file_stat_key(meta);
+    let key = layr_objects::fsutil::FileStatKey::of(meta);
     (key.dev, key.ino)
 }
 

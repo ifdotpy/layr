@@ -36,7 +36,7 @@ impl Project {
 
     fn save(&self, commit: &str) {
         let platform = PlatformKey::for_adapter("cargo");
-        CacheManager::save_cache(&self.repo, commit, "target", &self.main.join("target"), "cargo", &platform).unwrap();
+        CacheManager::save_seed(&self.repo, commit, "target", &self.main.join("target"), "cargo", &platform).unwrap();
     }
 
     // Fork a line at a later commit and restore the cache from its ancestor, as `layr fork` does.
@@ -262,7 +262,7 @@ fn verify_unbumpable_cargo_binary_dep_rerun_manifest_and_ninja_edges() {
     fs::write(u_bin.join("dep-lib-chain"), &bin).unwrap();
     fs::write(u_rerun.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["assets"]}}]}"#).unwrap();
     fs::write(u_clean.join("lib-clean.json"), r#"{"local":[{"Precalculated":"0.6.2"}]}"#).unwrap();
-    let ctx = RelocateContext { old_root: Some(old_ws.clone()), new_root: new_ws.clone(), cache_dir: cache.clone(), cache_rel_path: "target".into(), baseline_mtime: 100 };
+    let ctx = RelocateContext { old_root: Some(old_ws.clone()), new_root: new_ws.clone(), cache_dir: cache.clone(), cache_rel_path: "target".into(), baseline_mtime: 100, origin: None };
 
     // 1. Relocate rewrites kind=1 absolute old_ws path in binary dep-* while preserving checksum & format.
     CargoAdapter.relocate(&ctx).unwrap();
@@ -291,7 +291,7 @@ fn verify_unbumpable_cargo_binary_dep_rerun_manifest_and_ninja_edges() {
     fs::write(ncache.join("build.ninja"), "build note.txt: copy ../nd$\n    ata/n.txt|../ws_root_alias/hdr.h\nsubninja obj/edges.inc\n").unwrap();
     fs::write(ncache.join("obj/edges.inc"), "build o.o: cc ../ninc/chain.h\n").unwrap();
     fs::write(ncache.join("o.o.d"), "o.o: ../inc/h.h\n").unwrap();
-    let nctx = RelocateContext { old_root: None, new_root: new_ws.clone(), cache_dir: ncache.clone(), cache_rel_path: "out".into(), baseline_mtime: 100 };
+    let nctx = RelocateContext { old_root: None, new_root: new_ws.clone(), cache_dir: ncache.clone(), cache_rel_path: "out".into(), baseline_mtime: 100, origin: None };
     assert!(NinjaAdapter.verify_unbumpable(&nctx, &["ui/unrelated.js".into()], &[]).unwrap().is_empty());
     for hit in ["ndata/n.txt", "hdr.h", "ninc/c2.h", "inc/h.h"] {
         assert!(NinjaAdapter.verify_unbumpable(&nctx, &[hit.into()], &[]).is_err(), "ninja missed {hit}");
@@ -326,7 +326,7 @@ fn verify_unbumpable_collapses_many_units_into_compact_summary() {
     }
     let ctx = RelocateContext {
         old_root: None, new_root: ws.clone(), cache_dir: cache.clone(),
-        cache_rel_path: "target".into(), baseline_mtime: 100,
+        cache_rel_path: "target".into(), baseline_mtime: 100, origin: None,
     };
     let warnings = CargoAdapter.verify_unbumpable(&ctx, &["shared/active.txt".into()], &[]).unwrap();
     assert_eq!(warnings, vec!["invalidated 12 units (unbumpable input 'shared/active.txt')"]);

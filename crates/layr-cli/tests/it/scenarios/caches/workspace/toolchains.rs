@@ -57,12 +57,20 @@ inputs = ["source"]
     };
     assert!(fork("unmarked", true).contains("unverified_toolchain"));
     assert_eq!(fs::read(lines.join("unmarked/out/Default/x"))?, b"built by A");
+    // An unmarked graph is never published. Build again from an empty directory Layr recorded.
+    assert!(cli(&["cache", "save", "build"]).contains("Skipped cache 'build'"));
+    fs::remove_dir_all(root.join("out"))?;
+    cli(&["cache", "warm", "build"]);
+    fs::create_dir_all(&graph)?;
+    fs::write(graph.join("build.ninja"), "build x: phony\n")?;
+    fs::write(graph.join("x"), "built by A")?;
     cli(&["cache", "save", "build"]);
     tool(&bin.join("clang"), "18.0.1-B")?;
-    for opts in [&["--erofs-only"][..], &["--sweep"][..], &[][..]] {
+    for opts in [&["--erofs-only"][..], &[][..]] {
         let args = [&["cache", "save", "build"][..], opts].concat();
-        assert!(run(&home, &root, &args, false).contains("toolchain_changed"));
+        assert!(cli(&args).contains("Skipped cache 'build'"));
     }
+    assert_eq!(repo.db.read(|c| Ok(c.query_row("SELECT count(*) FROM cache_entries", [], |r| r.get::<_, i64>(0))?))?, 1);
     for (name, live) in [("saved", false), ("copied", true)] {
         let result = fork(name, live);
         assert!(result.contains("toolchain_changed"), "{result}");
@@ -117,6 +125,7 @@ adapter = "cargo"
 "#)?;
     run(&root, &["snap", "-m", "base"], true);
     for name in ["clang", "clang++", "python3", "rustc"] { tool(&bin.join(name), "18.0.0-A")?; }
+    run(&root, &["cache", "warm"], true);
     let caches = [("py", "python-build"), ("rs", "target"), ("graph", "out")];
     for (_, path) in caches {
         fs::create_dir_all(root.join(path))?;
@@ -192,6 +201,7 @@ adapter = "gn"
     assert_eq!(build()?, b"one");
     fs::write(&source, r#"fn main() { print!("two"); }"#)?;
     cli(&["snap", "-m", "edit without rebuilding"]);
+    cli(&["cache", "warm", "graph"]);
     let out = root.join("out");
     fs::create_dir_all(&out)?;
     fs::write(out.join("build.ninja"), "build x: phony\n")?;
@@ -223,16 +233,20 @@ fn external_build_belongs_to_the_clean_git_root() -> Result<()> {
     git(&["init", "-q"]);
     git(&["add", "input", "sub/layr.toml", "layr.toml"]);
     git(&["commit", "-qm", "base"]);
-    fs::write(sub.join("out/result"), "original")?;
     let args = ["cache", "save", "graph", "--workspace", "."];
     assert!(run(&home, &sub, &args, false).contains("Git root"));
     let save = |ok| run(&home, &root, &args, ok);
+    // An empty graph needs no history. Saving it records when the build starts.
+    assert!(save(true).contains("Saved"));
+    fs::write(sub.join("out/result"), "original")?;
     assert!(save(true).contains("Saved"));
     fs::write(root.join("input"), "changed")?;
     assert!(save(false).contains("uncommitted"));
     git(&["add", "input"]);
     assert!(save(false).contains("uncommitted"));
-    assert!(!sub.join("out/.layr-cache-meta.json").exists());
+    git(&["commit", "-qm", "edit"]);
+    // The graph was built before the edit, so it is not published for the new commit.
+    assert!(save(true).contains("Skipped cache 'graph'"));
     fs::remove_dir_all(home)?;
     Ok(())
 }
@@ -250,6 +264,7 @@ fn moving_a_graph_changes_what_relative_inputs_mean() -> Result<()> {
     fs::write(root.join("sub/input"), "two")?;
     declare("sub/out")?;
     cli(&["snap", "-m", "base"]);
+    cli(&["cache", "save", "graph"]);
     fs::write(root.join("sub/out/build.ninja"),
         "rule copy\n  command = cp $in $out\nbuild result: copy ../input\n")?;
     fs::write(root.join("sub/out/result"), "two")?;
@@ -261,8 +276,7 @@ fn moving_a_graph_changes_what_relative_inputs_mean() -> Result<()> {
     assert!(report.contains("cache_path_changed"), "{report}");
     assert!(!root.with_file_name("relocated").join("out/result").exists());
     fs::rename(home.join("saved"), root.join("out"))?;
-    assert!(run(&home, &root, &["cache", "save", "graph"], false).contains("cache_path_changed"));
-    assert!(run(&home, &root, &["cache", "save", "graph", "--erofs-only"], false).contains("cache_path_changed"));
+    assert!(cli(&["cache", "save", "graph"]).contains("Skipped cache 'graph': its toolchain, adapter or path changed"));
     assert_eq!(fs::read_to_string(root.join("out/result"))?, "two");
     fs::remove_dir_all(home)?;
     Ok(())
@@ -301,7 +315,8 @@ fn a_build_from_a_clock_ahead_cannot_hide_source_edits() -> Result<()> {
     fs::write(root.join("layr.toml"), "[caches.graph]\npath='out'\nadapter='gn'\n")?;
     fs::write(root.join("input"), "original")?;
     cli(&["snap", "-m", "base"]);
-    fs::create_dir(root.join("out"))?;
+    cli(&["cache", "warm", "graph"]);
+    fs::create_dir_all(root.join("out"))?;
     fs::write(root.join("out/build.ninja"), "build x: phony\n")?;
     let output = root.join("out/result");
     fs::write(&output, "original")?;

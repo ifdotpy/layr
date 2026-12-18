@@ -6,7 +6,7 @@ use std::{fs, path::Path, process::Command, time::SystemTime};
 
 use super::{
     checkout_revisions, clamp_baseline_mtime, clamp_file_mtime_to_baseline, executable_path,
-    normalize_prefix, workspace_binary_at, workspace_version, CacheAdapter, CacheOriginMeta,
+    normalize_prefix, workspace_binary_at, workspace_version, CacheAdapter,
     MtimeUnavailable, RelocateContext, RelocateReport, CACHE_META_FILE, CLANG_REVISION, C_DRIVERS,
     RUST_REVISION,
 };
@@ -80,8 +80,7 @@ fn has_non_out_var(s: &str) -> bool {
 }
 
 fn run_verify(ctx: &RelocateContext, baseline: i64, rep: &mut RelocateReport, unbumpable: &[String]) -> Result<()> {
-    let meta = CacheOriginMeta::load(&ctx.cache_dir)?;
-    let old = ctx.old_root.as_deref().or_else(|| meta.as_ref()?.origin_root.as_deref().map(Path::new));
+    let old = ctx.old_root.as_deref();
     let mut scan = NinjaScan::default();
     verify_graph(&ctx.cache_dir, old, ctx, baseline, rep, unbumpable, &mut scan)?;
     let (old_prefix, new_prefix, base) = (old.map(normalize_prefix), normalize_prefix(&ctx.new_root), Some(ctx.cache_rel_path.trim_matches('/')));

@@ -1,4 +1,4 @@
-//! Cargo build-cache relocation and sweep adapter.
+//! Cargo build-cache relocation adapter.
 
 mod bin_dep;
 #[cfg(test)]
@@ -13,19 +13,19 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 pub use super::clamp_baseline_mtime;
 
 use super::{
-    clamp_file_mtime_to_baseline, dir_disk_usage, normalize_prefix,
-    set_clean_mtime, unknown_toolchain, workspace_version, CacheAdapter, CacheOriginMeta,
-    MtimeUnavailable, RelocateContext, RelocateReport, SweepReport, CACHE_META_FILE,
+    clamp_file_mtime_to_baseline, normalize_prefix,
+    set_clean_mtime, unknown_toolchain, workspace_version, CacheAdapter,
+    MtimeUnavailable, RelocateContext, RelocateReport, CACHE_META_FILE,
 };
 use crate::cache_common::{dep_matches_unbumpable, find_makefile_rule_colon, symlink_chain_hits, tokenize_makefile_prereqs};
 
 /// Relocates Cargo `.d` dep-info files and `.fingerprint/*/*.json` files when a warm
-/// `target/` directory is materialized into a new line path, and sweeps stale units.
+/// `target/` directory is materialized into a new line path.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CargoAdapter;
 
@@ -63,15 +63,6 @@ enum CargoFileKind {
     Timestamp,
     Artifact,
 }
-
-/// Multi-feature / multi-target workspace builds legitimately emit multiple live
-/// `.fingerprint/<crate>-<hash>` units for the same crate across build targets,
-/// host vs target deps, and feature sets. When a sibling unit gets a 100% Cargo
-/// cache hit, Cargo does NOT update its `mtime` — it remains at the previous warm
-/// cache's `baseline_mtime` while newly-compiled sibling units get `now`.
-/// Use a 7-day stale window (and always preserve units still at `origin_baseline`)
-/// so `sweep` never ping-pong-evicts live cached sibling feature units.
-const CARGO_SWEEP_LIVE_WINDOW: Duration = Duration::from_secs(7 * 86_400);
 
 impl CacheAdapter for CargoAdapter {
     fn executable<'a>(&self, name: &'a str) -> Option<&'a str> {
@@ -116,10 +107,7 @@ impl CacheAdapter for CargoAdapter {
             bail!("cargo cache dir does not exist: {}", ctx.cache_dir.display());
         }
 
-        let origin_meta = CacheOriginMeta::load(&ctx.cache_dir)?;
-        let old_prefix = ctx.old_root.as_deref()
-            .or_else(|| origin_meta.as_ref()?.origin_root.as_deref().map(Path::new))
-            .map(normalize_prefix);
+        let old_prefix = ctx.old_root.as_deref().map(normalize_prefix);
         let new_prefix = normalize_prefix(&ctx.new_root);
         let old_rewrite = old_prefix.as_deref().filter(|old| !old.is_empty() && *old != new_prefix);
 
@@ -228,8 +216,7 @@ impl CacheAdapter for CargoAdapter {
                 bail!(MtimeUnavailable(format!("cannot mark changed Cargo manifest '{u}' newer than cached outputs")));
             }
         }
-        let origin_meta = CacheOriginMeta::load(&ctx.cache_dir)?;
-        let old_prefix = ctx.old_root.as_deref().or_else(|| origin_meta.as_ref()?.origin_root.as_deref().map(Path::new)).map(normalize_prefix);
+        let old_prefix = ctx.old_root.as_deref().map(normalize_prefix);
         let new_prefix = normalize_prefix(&ctx.new_root);
         let ws_rel = cargo_workspace_rel(&ctx.new_root, &ctx.cache_rel_path);
         let mut work = Vec::new();
@@ -305,25 +292,6 @@ impl CacheAdapter for CargoAdapter {
             }
         }
         Ok(summarize_unbumpable_warnings(&counts_by_input))
-    }
-
-    fn sweep(&self, cache_dir: &Path) -> Result<SweepReport> {
-        if !cache_dir.is_dir() {
-            return Ok(SweepReport::default());
-        }
-        let origin_baseline = CacheOriginMeta::load(cache_dir)
-            .ok()
-            .flatten()
-            .filter(|m| m.baseline_mtime > 0)
-            .map(|m| UNIX_EPOCH + Duration::from_secs(m.baseline_mtime as u64));
-        let mut report = SweepReport::default();
-        let mut profile_dirs = Vec::new();
-        find_cargo_profile_dirs(cache_dir, 0, &mut profile_dirs)?;
-
-        for profile_dir in profile_dirs {
-            sweep_cargo_profile_dir(&profile_dir, origin_baseline, &mut report)?;
-        }
-        Ok(report)
     }
 }
 
@@ -504,46 +472,6 @@ fn rewrite_json_strings(val: &mut Value, old: &str, new: &str) -> bool {
     }
 }
 
-fn find_cargo_profile_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
-    if depth > 2 { return Ok(()); }
-    if dir.join(".fingerprint").is_dir() { out.push(dir.to_path_buf()); return Ok(()); }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
-            find_cargo_profile_dirs(&entry.path(), depth + 1, out)?;
-        }
-    }
-    Ok(())
-}
-
-struct FingerprintUnit {
-    dir_path: PathBuf,
-    dir_name: String,
-    hash: String,
-    mtime: SystemTime,
-}
-
-fn remove_file_accounting(path: &Path, len: u64, report: &mut SweepReport) {
-    if fs::remove_file(path).is_ok() { report.removed_files += 1; report.freed_bytes += len; }
-}
-
-fn remove_dir_accounting(path: &Path, report: &mut SweepReport) -> bool {
-    let (files, bytes) = dir_disk_usage(path);
-    if fs::remove_dir_all(path).is_ok() {
-        report.removed_files += files.max(1);
-        report.freed_bytes += bytes;
-        true
-    } else { false }
-}
-
-fn is_live_unit(idx: usize, mtime: SystemTime, origin_baseline: Option<SystemTime>, group_cutoff: Option<SystemTime>) -> bool {
-    idx == 0
-        || group_cutoff.is_none_or(|c| mtime >= c)
-        || origin_baseline.is_some_and(|b| {
-            mtime.duration_since(b).or_else(|_| b.duration_since(mtime)).unwrap_or(Duration::MAX) <= Duration::from_secs(2)
-        })
-}
-
 fn cargo_workspace_rel(root: &Path, cache_rel_path: &str) -> Option<String> {
     let mut dir = Path::new(cache_rel_path.trim_matches('/')).parent();
     while let Some(d) = dir {
@@ -688,154 +616,4 @@ fn fingerprint_json_hits(
 }
 
 // Cargo binary dep-info helpers live in `bin_dep.rs`.
-
-fn sweep_cargo_profile_dir(profile_dir: &Path, origin_baseline: Option<SystemTime>, report: &mut SweepReport) -> Result<()> {
-    let fp_root = profile_dir.join(".fingerprint");
-    if !fp_root.is_dir() { return Ok(()); }
-
-    let mut by_unit: BTreeMap<(String, String), Vec<FingerprintUnit>> = BTreeMap::new();
-    let (mut live_hashes, mut evicted_hashes, mut newest_live_mtime) = (HashSet::new(), HashSet::new(), UNIX_EPOCH);
-
-    for entry in fs::read_dir(&fp_root)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() { continue; }
-        let dir_path = entry.path();
-        let dir_name = entry.file_name().to_string_lossy().to_string();
-        let Some((crate_name_s, hash_s)) = split_cargo_unit_hash(&dir_name) else { continue; };
-        let (mut json_markers, mut max_file_mtime, mut entry_count) = (Vec::new(), None::<SystemTime>, 0usize);
-        for sub in fs::read_dir(&dir_path)? {
-            let sub = sub?;
-            entry_count += 1;
-            let sname = sub.file_name().to_string_lossy().to_string();
-            if sname.ends_with(".json") { json_markers.push(sname); }
-            if let Ok(m) = sub.metadata().and_then(|m| m.modified()) {
-                max_file_mtime = Some(max_file_mtime.map_or(m, |cur| cur.max(m)));
-            }
-        }
-        if entry_count == 0 {
-            if remove_dir_accounting(&dir_path, report) { evicted_hashes.insert(hash_s.to_owned()); }
-            continue;
-        }
-        let max_mtime = max_file_mtime.unwrap_or_else(|| fs::metadata(&dir_path).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH));
-        json_markers.sort();
-        let key = (crate_name_s.to_owned(), json_markers.join(","));
-        let hash = hash_s.to_owned();
-        by_unit.entry(key).or_default().push(FingerprintUnit { dir_path, dir_name, hash, mtime: max_mtime });
-    }
-
-    let build_dir = profile_dir.join("build");
-    for mut units in by_unit.into_values() {
-        units.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| b.dir_name.cmp(&a.dir_name)));
-        let Some(newest) = units.first() else { continue; };
-        let group_cutoff = newest.mtime.checked_sub(CARGO_SWEEP_LIVE_WINDOW);
-        for (idx, unit) in units.into_iter().enumerate() {
-            if is_live_unit(idx, unit.mtime, origin_baseline, group_cutoff) {
-                live_hashes.insert(unit.hash);
-                newest_live_mtime = newest_live_mtime.max(unit.mtime);
-            } else if remove_dir_accounting(&unit.dir_path, report) {
-                evicted_hashes.insert(unit.hash);
-                let matching_build = build_dir.join(&unit.dir_name);
-                if matching_build.is_dir() { remove_dir_accounting(&matching_build, report); }
-            }
-        }
-    }
-
-    // Sweep stale/orphaned artifacts in `<profile>/deps/`.
-    let deps_dir = profile_dir.join("deps");
-    let orphan_cutoff = newest_live_mtime.checked_sub(CARGO_SWEEP_LIVE_WINDOW);
-    if deps_dir.is_dir() && !live_hashes.is_empty() {
-        for entry in fs::read_dir(&deps_dir)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() { continue; }
-            let fname = entry.file_name().to_string_lossy().to_string();
-            let Some(hash) = extract_cargo_artifact_hash(&fname) else { continue; };
-            if live_hashes.contains(hash) { continue; }
-            let Ok(meta) = entry.metadata() else { continue; };
-            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-            if evicted_hashes.contains(hash) || orphan_cutoff.is_some_and(|c| mtime < c) {
-                remove_file_accounting(&entry.path(), meta.len(), report);
-            }
-        }
-    }
-
-    sweep_cargo_incremental_dir(profile_dir, origin_baseline, report)
-}
-
-/// Sweep `target/<profile>/incremental/`: remove interrupted `s-*-working` dirs, keep only
-/// the newest finalized `s-*` session (and matching `.lock`) per `<crate>-<hash>/`, drop
-/// empty dirs, and evict stale crate dirs older than `CARGO_SWEEP_LIVE_WINDOW`.
-fn sweep_cargo_incremental_dir(profile_dir: &Path, origin_baseline: Option<SystemTime>, report: &mut SweepReport) -> Result<()> {
-    let inc_root = profile_dir.join("incremental");
-    if !inc_root.is_dir() { return Ok(()); }
-    let mut by_crate: BTreeMap<String, Vec<(PathBuf, String, SystemTime)>> = BTreeMap::new();
-
-    for entry in fs::read_dir(&inc_root)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() { continue; }
-        let crate_dir = entry.path();
-        let dir_name = entry.file_name().to_string_lossy().to_string();
-        let (mut sessions, mut locks, mut has_other) = (Vec::new(), Vec::new(), false);
-        for child in fs::read_dir(&crate_dir)? {
-            let child = child?;
-            let (child_path, ft, cname) = (child.path(), child.file_type()?, child.file_name().to_string_lossy().to_string());
-            if ft.is_dir() && cname.starts_with("s-") {
-                if cname.ends_with("-working") { remove_dir_accounting(&child_path, report); continue; }
-                let m = max_dir_entry_mtime(&child_path);
-                sessions.push((child_path, cname, m));
-            } else if ft.is_file() && cname.ends_with(".lock") {
-                locks.push((child_path, cname, child.metadata().map(|m| m.len()).unwrap_or(0)));
-            } else {
-                has_other = true;
-            }
-        }
-        if sessions.is_empty() {
-            for (p, _, len) in locks { remove_file_accounting(&p, len, report); }
-            if !has_other { let _ = fs::remove_dir(&crate_dir); }
-            continue;
-        }
-        sessions.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
-        let (newest_name, newest_mtime) = (sessions[0].1.clone(), sessions[0].2);
-        for (stale_path, _, _) in sessions.into_iter().skip(1) { remove_dir_accounting(&stale_path, report); }
-        let mut keep_locks = HashSet::from([format!("{newest_name}.lock")]);
-        if newest_name.matches('-').count() >= 3 && let Some((prefix, _)) = newest_name.rsplit_once('-') {
-            keep_locks.insert(format!("{prefix}.lock"));
-        }
-        for (p, name, len) in locks {
-            if !keep_locks.contains(&name) { remove_file_accounting(&p, len, report); }
-        }
-        if let Some(crate_name) = split_rustc_incremental_crate(&dir_name) {
-            by_crate.entry(crate_name.to_owned()).or_default().push((crate_dir, dir_name, newest_mtime));
-        }
-    }
-
-    for mut dirs in by_crate.into_values() {
-        dirs.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
-        let Some(newest) = dirs.first() else { continue; };
-        let group_cutoff = newest.2.checked_sub(CARGO_SWEEP_LIVE_WINDOW);
-        for (idx, (dir_path, _, mtime)) in dirs.into_iter().enumerate() {
-            if !is_live_unit(idx, mtime, origin_baseline, group_cutoff) { remove_dir_accounting(&dir_path, report); }
-        }
-    }
-    Ok(())
-}
-
-fn max_dir_entry_mtime(dir: &Path) -> SystemTime {
-    let mut best = fs::metadata(dir).and_then(|m| m.modified()).ok();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for m in entries.flatten().filter_map(|e| e.metadata().and_then(|m| m.modified()).ok()) {
-            best = Some(best.map_or(m, |cur| cur.max(m)));
-        }
-    }
-    best.unwrap_or(UNIX_EPOCH)
-}
-
-fn split_rustc_incremental_crate(name: &str) -> Option<&str> {
-    let (crate_name, hash) = name.rsplit_once('-')?;
-    (!crate_name.is_empty() && (8..=20).contains(&hash.len())
-        && hash.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())).then_some(crate_name)
-}
-
-fn extract_cargo_artifact_hash(file_name: &str) -> Option<&str> {
-    split_cargo_unit_hash(file_name.split('.').next()?).map(|(_, h)| h)
-}
 
