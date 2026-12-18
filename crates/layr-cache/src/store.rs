@@ -2359,6 +2359,8 @@ impl RestoreBatch {
 
 /// Plan the native Git checkout at `root` for one graph of `warm`, without importing its history
 /// into Layr: its status is dirt, and untracked files are new to the directories above them.
+/// Existing sibling mtime caches (from `layr.toml` or prior Git installs in the checkout) are
+/// preserved so lowering never backdates a source below a sibling's outputs.
 /// `verify` checks unbumpable paths and bumped links before any clean source is lowered; missing
 /// history fails. `cache` (and a `displaced` old copy) is the graph's path in `root`. Returns the
 /// graph's new pending inputs.
@@ -2369,19 +2371,55 @@ pub fn sync_workspace_source_mtimes_from_git(
 ) -> Result<BTreeMap<String, Stamp>> {
     if !root.is_dir() { return Ok(BTreeMap::new()); }
     let git = |args: &[&str]| git_out(root, args).and_then(|o| String::from_utf8(o).ok()).ok_or_else(|| anyhow!(no_history()));
+    let cache_norm = cache.trim_end_matches('/');
+    let reg_path = git_out(root, &["rev-parse", "--git-path", "layr-git-caches"])
+        .and_then(|o| String::from_utf8(o).ok())
+        .map(|s| { let p = PathBuf::from(s.trim()); if p.is_absolute() { p } else { root.join(p) } });
+    let mut siblings: BTreeMap<String, Option<String>> = BTreeMap::new();
+    if let Ok(cfg) = layr_core::RepoConfig::load(root) {
+        for decl in cfg.caches.values() {
+            let p = decl.path.trim_end_matches('/');
+            if p != cache_norm { siblings.insert(p.to_owned(), Some(decl.adapter.clone())); }
+        }
+    }
+    if let Some(ref reg) = reg_path && let Ok(text) = fs::read_to_string(reg) {
+        for line in text.lines().map(str::trim).filter(|s| !s.is_empty() && *s != cache_norm) {
+            siblings.entry(line.to_owned()).or_insert(None);
+        }
+    }
     let status = git(&["status", "--porcelain", "--no-renames", "--untracked-files=no", "-z"])?;
     let dirty = status.split_terminator('\0').map(|e| e.get(3..).map(str::to_owned)).collect::<Option<_>>().ok_or_else(|| anyhow!(no_history()))?;
     // List every untracked file, since Git folds a directory without tracked files into one name.
-    // Exclude only the cache and any exact displaced old cache, literally.
-    let excludes: Vec<String> = [Some(cache), displaced].into_iter().flatten().map(|p| format!(":(exclude,literal){}", p.trim_end_matches('/'))).collect();
+    // Exclude only this cache, any exact displaced old cache, and known sibling caches literally.
+    let excludes: Vec<String> = [Some(cache_norm), displaced.map(|d| d.trim_end_matches('/'))].into_iter().flatten()
+        .chain(siblings.keys().map(String::as_str))
+        .map(|p| format!(":(exclude,literal){p}")).collect();
     let args: Vec<&str> = ["ls-files", "--others", "--exclude-standard", "-z", "--"].into_iter().chain(excludes.iter().map(String::as_str)).collect();
     let untracked = git(&args)?.split_terminator('\0').map(str::to_owned).collect();
     let mut batch = RestoreBatch { head: Some(head.to_owned()), dirty, untracked, ..Default::default() };
+    for (sib, adapter_opt) in &siblings {
+        let dir = root.join(sib);
+        if !dir.is_dir() { continue; }
+        let meta = CacheOriginMeta::load(&dir).ok().flatten();
+        let adapter = adapter_opt.as_deref()
+            .or_else(|| meta.as_ref().map(|m| m.adapter.as_str()).filter(|s| !s.is_empty()))
+            .unwrap_or("generic");
+        let decl = CacheDecl { path: sib.clone(), adapter: adapter.to_owned(), history: None, limit_gb: None };
+        batch.preserve(&decl, &dir, meta.map(|m| m.baseline_mtime));
+    }
     let (unbumpable, links) = batch.prepare(History::Git(root), root, Some(warm), Some(baseline), owed)?;
     if !unbumpable.is_empty() || !links.is_empty() { verify(&unbumpable, &links)?; }
     batch.restored_graph(warm, baseline, None);
     let lowered = batch.lower(root);
     batch.bumped.extend(lowered.into_iter().map(|(p, t)| (p, Some(t))));
+    if let Some(ref reg) = reg_path && !siblings.contains_key(cache_norm) {
+        let mut names: BTreeSet<String> = fs::read_to_string(reg).ok()
+            .map(|t| t.lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect())
+            .unwrap_or_default();
+        if names.insert(cache_norm.to_owned()) {
+            let _ = fs::write(reg, names.into_iter().collect::<Vec<_>>().join("\n") + "\n");
+        }
+    }
     Ok(batch.pending().collect())
 }
 

@@ -145,3 +145,57 @@ fn git_install_marks_changed_inputs_and_their_directories_newer_than_outputs() {
         }
     }
 }
+
+#[test]
+fn git_install_protects_sibling_caches_from_lowering() {
+    use crate::{store::install_git_cache, CacheOriginMeta, PlatformKey};
+    use std::process::Command;
+    if !Command::new("ninja").arg("--version").output().is_ok_and(|o| o.status.success()) { return eprintln!("skipping: ninja unavailable"); }
+    let run = |dir: &Path, cmd: &str| {
+        let out = Command::new("sh").args(["-c", cmd]).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "{cmd}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let platform = PlatformKey::current("ninja-1.13.2");
+    let root = Cleanup(std::env::temp_dir().join(format!("layr-ninja-git-sib-{}", rand::random::<u64>())));
+    fs::create_dir_all(root.0.join("out/one")).unwrap();
+    fs::create_dir_all(root.0.join("out/two")).unwrap();
+    let build = "rule cp\n  command = cp $in $out\nbuild result: cp ../../input\n";
+    fs::write(root.0.join("out/one/build.ninja"), build).unwrap();
+    fs::write(root.0.join("out/two/build.ninja"), build).unwrap();
+    // Commit A: build sibling `one` (older outputs) and save it aside.
+    let warm_a = run(&root.0, "git init -q && echo A >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm A --no-verify && git write-tree && ninja -C out/one >&2 && mv out/one saved_one");
+    // Commit B: edit `input` to B, build `two`, age `two` older than `one` so lowering `two` would break `one`.
+    let head_b = run(&root.0, "echo B >input && git add input && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm B --no-verify && git write-tree && ninja -C out/two >&2 && mv out/two saved_two");
+    let t_one = 1_700_000_200i64;
+    let t_two = 1_700_000_100i64;
+    for (dir, ts) in [("saved_one", t_one), ("saved_two", t_two)] {
+        let when = UNIX_EPOCH + Duration::from_secs(ts as u64);
+        let ns = when.duration_since(UNIX_EPOCH).unwrap().as_nanos().to_string();
+        for e in fs::read_dir(root.0.join(dir)).unwrap() {
+            let p = e.unwrap().path();
+            if p.ends_with(".ninja_log") {
+                let log: String = fs::read_to_string(&p).unwrap().lines().enumerate().map(|(i, l)| {
+                    let mut f: Vec<&str> = l.split('\t').collect();
+                    if i > 0 && f.len() > 2 { f[2] = &ns; }
+                    f.join("\t") + "\n"
+                }).collect();
+                fs::write(&p, log).unwrap();
+            }
+            at(&p, when);
+        }
+    }
+    let mut m1 = CacheOriginMeta::verified(warm_a.trim(), "ninja", &platform, Path::new("out/one"));
+    m1.baseline_mtime = t_one;
+    m1.save(&root.0.join("saved_one")).unwrap();
+    let mut m2 = CacheOriginMeta::verified(head_b.trim(), "ninja", &platform, Path::new("out/two"));
+    m2.baseline_mtime = t_two;
+    m2.save(&root.0.join("saved_two")).unwrap();
+    let d1 = layr_core::CacheDecl { path: "out/one".into(), adapter: "ninja".into(), history: None, limit_gb: None };
+    let d2 = layr_core::CacheDecl { path: "out/two".into(), adapter: "ninja".into(), history: None, limit_gb: None };
+    // Install ancestor `one` first (bumps `input`), then exact `two` (older baseline) separately.
+    install_git_cache(&root.0.join("saved_one"), &root.0, &d1, &platform, t_one, warm_a.trim(), head_b.trim()).unwrap();
+    install_git_cache(&root.0.join("saved_two"), &root.0, &d2, &platform, t_two, head_b.trim(), head_b.trim()).unwrap();
+    run(&root.0, "ninja -C out/one >&2");
+    assert_eq!(fs::read_to_string(root.0.join("out/one/result")).unwrap(), "B\n", "sibling `one` must not be made stale by `two`");
+}
