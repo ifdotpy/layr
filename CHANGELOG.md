@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.16.1](https://github.com/ifdotpy/layr/compare/v2.16.0...v2.16.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **cache,gc:** allow EROFS save over node overlay mounts, self-heal corrupt cache entries, and add peer disk quotas ([7ef7a67](https://github.com/ifdotpy/layr/commit/7ef7a6749f95d7012bbcc333a532aa35f2825a81))
+* **cache:** allow EROFS save over node overlay mounts, self-heal corrupt cache GC, and add peer disk quotas ([#522](https://github.com/ifdotpy/layr/issues/522)) ([7ef7a67](https://github.com/ifdotpy/layr/commit/7ef7a6749f95d7012bbcc333a532aa35f2825a81))
+
 ## [2.16.0](https://github.com/ifdotpy/layr/compare/v2.15.1...v2.16.0) (2026-12-19)
 
 
