@@ -431,173 +431,71 @@ pub struct SelfUpdateArgs {
     pub quiet: bool,
 }
 
-pub fn cmd_self_update(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<()> {
+pub fn cmd_self_update(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<()> { self_update_install(ctx, args).map(|_| ()) }
+
+/// Download, verify, and atomically install a newer `layr` binary when available.
+pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<Option<PathBuf>> {
     let SelfUpdateArgs { source, version, check: check_only, force, target, quiet } = args;
-    let base = source.trim().trim_end_matches('/');
-    let current = env!("CARGO_PKG_VERSION");
-    let platform = host_platform_slug()?;
-    let rel_ref = release_ref(version.as_deref());
-    let manifest_url = format!("{base}/release/{rel_ref}");
-
+    let (base, current, platform) = (source.trim().trim_end_matches('/'), env!("CARGO_PKG_VERSION"), host_platform_slug()?);
+    let manifest_url = format!("{base}/release/{}", release_ref(version.as_deref()));
     let client = layr_net::build_blocking_http_client(std::time::Duration::from_secs(60), None, false)?;
-    let resp = client
-        .get(&manifest_url)
-        .header("Accept", "application/json")
-        .header("Cache-Control", "no-cache")
-        .send()
-        .with_context(|| format!("GET {manifest_url}"))?;
-    if !resp.status().is_success() {
-        bail!(
-            "failed to query release metadata at {manifest_url}: HTTP {}",
-            resp.status().as_u16()
-        );
-    }
-    let list: PublicReleaseList = resp
-        .json()
-        .with_context(|| format!("parsing release JSON from {manifest_url}"))?;
-
+    let resp = client.get(&manifest_url).header("Accept", "application/json").header("Cache-Control", "no-cache").send().with_context(|| format!("GET {manifest_url}"))?;
+    if !resp.status().is_success() { bail!("failed to query release metadata at {manifest_url}: HTTP {}", resp.status().as_u16()); }
+    let list: PublicReleaseList = resp.json().with_context(|| format!("parsing release JSON from {manifest_url}"))?;
     let remote_ver = list.version.trim_start_matches('v');
-    let cur_parsed = parse_semver(current);
-    let rem_parsed = parse_semver(&list.version);
-    let needs_update = force
-        || version.is_some()
-        || match (cur_parsed, rem_parsed) {
-            (Some(c), Some(r)) => r > c,
-            _ => remote_ver != current,
-        };
-
+    let needs_update = force || version.is_some() || match (parse_semver(current), parse_semver(&list.version)) {
+        (Some(c), Some(r)) => r > c,
+        _ => remote_ver != current,
+    };
     if !needs_update {
-        if quiet { return Ok(()); }
-        return ctx.emit_or(
-            &serde_json::json!({
-                "updated": false,
-                "current": current,
-                "latest": list.version,
-                "platform": platform,
-            }),
-            || println!("layr {current} is already up to date (latest: {})", list.version),
-        );
+        if !quiet {
+            ctx.emit_or(&serde_json::json!({"updated": false, "current": current, "latest": list.version, "platform": platform}),
+                || println!("layr {current} is already up to date (latest: {})", list.version))?;
+        }
+        return Ok(None);
     }
-
     if check_only {
-        return ctx.emit_or(
-            &serde_json::json!({
-                "update_available": true,
-                "current": current,
-                "latest": list.version,
-                "platform": platform,
-            }),
-            || println!("Update available: layr {current} -> {} ({platform})", list.version),
-        );
+        ctx.emit_or(&serde_json::json!({"update_available": true, "current": current, "latest": list.version, "platform": platform}),
+            || println!("Update available: layr {current} -> {} ({platform})", list.version))?;
+        return Ok(None);
     }
-
     let suffix = format!("-{platform}.tar.gz");
-    let asset = list
-        .files
-        .iter()
-        .find(|f| f.name.ends_with(&suffix))
-        .ok_or_else(|| {
-            anyhow!(
-                "release {} has no archive for platform {platform}",
-                list.version
-            )
-        })?;
+    let asset = list.files.iter().find(|f| f.name.ends_with(&suffix)).ok_or_else(|| anyhow!("release {} has no archive for platform {platform}", list.version))?;
     let download_url = format!("{base}/release/{}/{}", list.version, asset.name);
-    let dl = client
-        .get(&download_url)
-        .send()
-        .with_context(|| format!("downloading {download_url}"))?;
-    if !dl.status().is_success() {
-        bail!(
-            "failed to download {download_url}: HTTP {}",
-            dl.status().as_u16()
-        );
-    }
+    let dl = client.get(&download_url).send().with_context(|| format!("downloading {download_url}"))?;
+    if !dl.status().is_success() { bail!("failed to download {download_url}: HTTP {}", dl.status().as_u16()); }
     let archive_bytes = dl.bytes()?.to_vec();
     let got_sha = sha256_hex(&archive_bytes);
-    if !got_sha.eq_ignore_ascii_case(&asset.sha256) {
-        bail!(
-            "SHA-256 mismatch for {}: expected {}, got {got_sha}",
-            asset.name,
-            asset.sha256
-        );
-    }
-
+    if !got_sha.eq_ignore_ascii_case(&asset.sha256) { bail!("SHA-256 mismatch for {}: expected {}, got {got_sha}", asset.name, asset.sha256); }
     let bin_bytes = extract_tar_gz_member(&archive_bytes, "layr")?;
-    let exe_path = match target {
-        Some(p) => p,
-        None => std::env::current_exe().context("locating current layr executable")?,
-    };
-    let exe_dir = exe_path
-        .parent()
-        .ok_or_else(|| anyhow!("executable path has no parent: {}", exe_path.display()))?;
+    let exe_path = match target { Some(p) => p, None => std::env::current_exe().context("locating current layr executable")? };
+    let exe_dir = exe_path.parent().ok_or_else(|| anyhow!("executable path has no parent: {}", exe_path.display()))?;
     fs::create_dir_all(exe_dir)?;
     let tmp_path = exe_dir.join(format!(".layr-update-{}.tmp", std::process::id()));
-    fs::write(&tmp_path, &bin_bytes)
-        .with_context(|| format!("writing staging binary {}", tmp_path.display()))?;
+    fs::write(&tmp_path, &bin_bytes).with_context(|| format!("writing staging binary {}", tmp_path.display()))?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))?;
-    }
-
-    // Smoke-check the downloaded binary before swapping it into place!
-    let verify = Command::new(&tmp_path).arg("version").output();
-    match verify {
+    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))?; }
+    match Command::new(&tmp_path).arg("version").output() {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
-            if !stdout.contains(remote_ver) {
-                let _ = fs::remove_file(&tmp_path);
-                bail!(
-                    "downloaded binary reported unexpected version: {}",
-                    stdout.trim()
-                );
-            }
+            if !stdout.contains(remote_ver) { let _ = fs::remove_file(&tmp_path); bail!("downloaded binary reported unexpected version: {}", stdout.trim()); }
         }
-        Ok(out) => {
-            let _ = fs::remove_file(&tmp_path);
-            bail!(
-                "downloaded binary failed self-check (exit {:?}): {}",
-                out.status.code(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e).context("executing downloaded layr binary for verification");
-        }
+        Ok(out) => { let _ = fs::remove_file(&tmp_path); bail!("downloaded binary failed self-check (exit {:?}): {}", out.status.code(), String::from_utf8_lossy(&out.stderr).trim()); }
+        Err(e) => { let _ = fs::remove_file(&tmp_path); return Err(e).context("executing downloaded layr binary for verification"); }
     }
-
-    fs::rename(&tmp_path, &exe_path).with_context(|| {
-        format!(
-            "atomically installing {} -> {}",
-            tmp_path.display(),
-            exe_path.display()
-        )
-    })?;
-
-    // Maintain sibling `layr-cc` multicall symlink next to `layr`.
+    fs::rename(&tmp_path, &exe_path).with_context(|| format!("atomically installing {} -> {}", tmp_path.display(), exe_path.display()))?;
     #[cfg(unix)]
-    if let Some(exe_name) = exe_path.file_name() {
-        if exe_name == "layr" {
-            let cc_link = exe_dir.join("layr-cc");
-            if fs::symlink_metadata(&cc_link).is_err() {
-                let _ = std::os::unix::fs::symlink(exe_name, &cc_link);
-            }
-        }
+    if let Some(exe_name) = exe_path.file_name() && exe_name == "layr" {
+        let cc_link = exe_dir.join("layr-cc");
+        if fs::symlink_metadata(&cc_link).is_err() { let _ = std::os::unix::fs::symlink(exe_name, &cc_link); }
     }
-
     if quiet {
         eprintln!("[layr host] updated layr {current} -> {} at {} (verified SHA-256 {})", list.version, exe_path.display(), &asset.sha256[..12]);
-        return Ok(());
+        return Ok(Some(exe_path));
     }
-    ctx.emit_or(
-        &serde_json::json!({
-            "updated": true, "previous": current, "version": list.version,
-            "platform": platform, "path": exe_path.display().to_string(), "sha256": asset.sha256,
-        }),
-        || println!("Updated layr {current} -> {} at {} (verified SHA-256 {})", list.version, exe_path.display(), &asset.sha256[..12]),
-    )
+    ctx.emit_or(&serde_json::json!({"updated": true, "previous": current, "version": list.version, "platform": platform, "path": exe_path.display().to_string(), "sha256": asset.sha256}),
+        || println!("Updated layr {current} -> {} at {} (verified SHA-256 {})", list.version, exe_path.display(), &asset.sha256[..12]))?;
+    Ok(Some(exe_path))
 }
 
 #[cfg(test)]

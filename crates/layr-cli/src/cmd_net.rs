@@ -728,7 +728,7 @@ pub fn cmd_host_start(
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async {
+    let restart_exe: Option<PathBuf> = rt.block_on(async {
         let vfs_state = Arc::new(VfsHostState::new(ctx.home.clone()));
         let (control_addr, control_shutdown) = bind_host_control_server(vfs_state.clone()).await?;
         #[cfg(unix)]
@@ -783,7 +783,7 @@ pub fn cmd_host_start(
                 _ = &mut shutdown => {
                     let result = lease.begin_shutdown(&ctx.home);
                     let _ = vfs_state.hub.unmount_all();
-                    return result;
+                    return result.map(|()| None);
                 }
             }
         }
@@ -802,7 +802,7 @@ pub fn cmd_host_start(
                         _ = &mut shutdown => {
                             lifecycle::clear_owned_state(&ctx.home);
                             let _ = vfs_state.hub.unmount_all();
-                            return Ok(());
+                            return Ok(None);
                         }
                     }
                 }
@@ -821,44 +821,37 @@ pub fn cmd_host_start(
         save_host_state(&ctx.home, &state_file)?;
         lease.activated();
 
-        let autoupdate_task = if enable_autoupdate {
+        let (autoupdate_task, mut autoupdate_rx) = if enable_autoupdate {
             let interval_s = autoupdate_interval_secs.max(60);
-            let home_c = ctx.home.clone();
-            Some(tokio::spawn(async move {
+            let (home_c, hub_c) = (ctx.home.clone(), vfs_state.hub.clone());
+            let (tx, rx) = tokio::sync::oneshot::channel::<PathBuf>();
+            let task = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(interval_s));
                 loop {
                     ticker.tick().await;
                     let h = home_c.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let bg_ctx = CliCtx {
-                            home: h,
-                            project: None,
-                            line: None,
-                            explicit_project: None,
-                            explicit_line: None,
-                            cwd: PathBuf::from("."),
-                            json: false,
-                        };
-                        if let Err(e) = crate::cmd_release::cmd_self_update(
-                            &bg_ctx,
-                            crate::cmd_release::SelfUpdateArgs {
-                                source: "https://cloud.layr.ws/p/layr".into(),
-                                version: None,
-                                check: false,
-                                force: false,
-                                target: None,
-                                quiet: true,
-                            },
-                        ) {
-                            eprintln!("[layr host] autoupdate check skipped: {e}");
+                    let res = tokio::task::spawn_blocking(move || {
+                        let bg_ctx = CliCtx { home: h, project: None, line: None, explicit_project: None, explicit_line: None, cwd: PathBuf::from("."), json: false };
+                        crate::cmd_release::self_update_install(&bg_ctx, crate::cmd_release::SelfUpdateArgs {
+                            source: "https://cloud.layr.ws/p/layr".into(), version: None, check: false, force: false, target: None, quiet: true,
+                        })
+                    }).await;
+                    match res {
+                        Ok(Ok(Some(exe))) => {
+                            if !hub_c.list_mounted().is_empty() { eprintln!("[layr host] update installed; waiting for active mounts to close before restarting"); }
+                            while !hub_c.list_mounted().is_empty() { tokio::time::sleep(Duration::from_secs(5)).await; }
+                            eprintln!("[layr host] restarting daemon into updated binary {}", exe.display());
+                            let _ = tx.send(exe);
+                            break;
                         }
-                    })
-                    .await;
+                        Ok(Ok(None)) => {}
+                        Ok(Err(e)) => eprintln!("[layr host] autoupdate check skipped: {e}"),
+                        Err(e) => eprintln!("[layr host] autoupdate task failed: {e}"),
+                    }
                 }
-            }))
-        } else {
-            None
-        };
+            });
+            (Some(task), Some(rx))
+        } else { (None, None) };
 
         ctx.emit_or(&state_file, || {
             println!("Layr v2 Host started (zero SQLite write locks)");
@@ -866,30 +859,36 @@ pub fn cmd_host_start(
             println!("  control: http://{control_addr}");
             if let Some((ref sock, _)) = cc_uds { println!("  cc:      {}", sock.display()); }
             println!("  vfs:     {} (uring={})", vfs_state.vfs_backend, state_file.uring_available);
-            if enable_autoupdate {
-                println!("  update:  enabled (every {}s from https://cloud.layr.ws/p/layr)", autoupdate_interval_secs.max(60));
-            }
+            if enable_autoupdate { println!("  update:  enabled (every {}s from https://cloud.layr.ws/p/layr)", autoupdate_interval_secs.max(60)); }
         })?;
 
-        let retiring = tokio::select! {
-            _ = &mut shutdown => None,
-            gate = lifecycle::retire_when_idle(&vfs_state, &lease) => Some(gate),
+        enum HostStop { Shutdown, Retire(#[allow(dead_code)] fs::File), Restart(PathBuf) }
+        let stop = tokio::select! {
+            _ = &mut shutdown => HostStop::Shutdown,
+            gate = lifecycle::retire_when_idle(&vfs_state, &lease) => HostStop::Retire(gate),
+            exe = async {
+                match &mut autoupdate_rx {
+                    Some(rx) => match rx.await { Ok(exe) => exe, Err(_) => std::future::pending().await },
+                    None => std::future::pending().await,
+                }
+            } => HostStop::Restart(exe),
         };
 
-        if let Some(t) = autoupdate_task {
-            t.abort();
-        }
+        if let Some(t) = autoupdate_task { t.abort(); }
         sync_task.abort();
         vfs_state.hub.overlap_registry().set_dirty_listener(None);
-        let result = if retiring.is_none() { lease.begin_shutdown(&ctx.home) } else { Ok(()) };
-        if let Some((_, cc_shutdown)) = cc_uds {
-            let _ = cc_shutdown.send(());
-        }
+        let result = if !matches!(stop, HostStop::Retire(_)) { lease.begin_shutdown(&ctx.home) } else { Ok(()) };
+        if let Some((_, cc_shutdown)) = cc_uds { let _ = cc_shutdown.send(()); }
         let _ = control_shutdown.send(());
         let _ = vfs_state.hub.unmount_all();
         server.shutdown();
-        result
-    })
+        result?;
+        Ok::<Option<PathBuf>, anyhow::Error>(match stop { HostStop::Restart(exe) => Some(exe), _ => None })
+    })?;
+    drop(rt);
+    drop(lease);
+    if let Some(exe) = restart_exe { lifecycle::exec_in_place(&exe)?; }
+    Ok(())
 }
 
 pub fn cmd_host_status(ctx: &CliCtx) -> Result<()> {

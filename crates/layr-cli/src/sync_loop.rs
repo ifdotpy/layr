@@ -391,14 +391,6 @@ fn fast_forward_clean_lines(repo: &Repo) -> Result<()> {
     for mut line in lines {
         let line_path = Path::new(&line.path);
         let is_lazy = line.mount_kind == "lazy";
-
-        // Skip lines with uncommitted edits (never overwrite dirty local work!).
-        if !is_lazy && line_path.is_dir()
-            && !repo.workspace_changes(&line.name).is_ok_and(|changes| changes.values().all(Vec::is_empty))
-        {
-            continue;
-        }
-
         let old_heads = line.layer_heads.clone();
         let mut changed = false;
 
@@ -448,6 +440,12 @@ fn fast_forward_clean_lines(repo: &Repo) -> Result<()> {
         }
 
         if changed {
+            // Skip lines with uncommitted edits (never overwrite dirty local work!).
+            if !is_lazy && line_path.is_dir()
+                && !repo.workspace_changes(&line.name).is_ok_and(|changes| changes.values().all(Vec::is_empty))
+            {
+                continue;
+            }
             if !is_lazy && line_path.is_dir() {
                 repo.sync_line_workspace_from_trees(&line, &old_heads)?;
             }
@@ -746,6 +744,51 @@ mod tests {
         assert_eq!(snap4.cycles, 4);
         assert!(snap4.last_error.is_some(), "offline remote should record last_error");
 
+        let _ = fs::remove_dir_all(&home_a);
+        let _ = fs::remove_dir_all(&home_b);
+    }
+
+    #[test]
+    fn unchanged_pull_skips_sibling_main_mirror_rewrite() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (home_a, home_b) = (tmp_home("mirror-a"), tmp_home("mirror-b"));
+        let cfg_a = GlobalConfig::load_or_init(&home_a).unwrap();
+        let cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
+        let server_b = rt.block_on(async { PeerServer::bind(&home_b, "127.0.0.1:0", None, None).await.unwrap() });
+        register_peer_in_home(&home_b, None, &PeerRecord {
+            peer_id: cfg_a.peer.id.clone(), name: cfg_a.peer.name.clone(),
+            pub_sign: cfg_a.peer.sign_public_b64.clone(), pub_box: cfg_a.peer.box_public_b64.clone(),
+            caps: vec!["read".into(), "write".into(), "layer:main".into()], added_at: now_unix(),
+        }).unwrap();
+
+        let repo_a = Repo::init(&home_a, "demo").unwrap();
+        let main_a = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
+        fs::write(main_a.join("README.md"), "v1\n").unwrap();
+        repo_a.commit("main", CommitOptions { message: "v1".into(), ..Default::default() }).unwrap();
+        let mut rcfg = repo_a.load_repo_config().unwrap();
+        rcfg.remotes.insert("peer-b".into(), RemotePolicyConfig {
+            url: server_b.peer_url(), priority: 10, caches: CacheSyncPolicy::OnDemand, layers: vec!["main".into()],
+            peer_id: Some(cfg_b.peer.id.clone()), auth_token: None, sync: SyncMode::Continuous,
+        });
+        repo_a.save_repo_config(&rcfg).unwrap();
+        sync_push(&repo_a, "peer-b", None).unwrap();
+
+        // Fork a sibling line on peer A whose `.git/refs/heads/main` carries a sentinel value.
+        let (feat, _) = repo_a.create_native_line("feat", Some("main"), None, false, None, |_| Ok(())).unwrap();
+        let mirror_ref = PathBuf::from(&feat.path).join(".git/refs/heads/main");
+        let sentinel = "0000000000000000000000000000000000000000\n";
+        fs::write(&mirror_ref, sentinel).unwrap();
+
+        // Full pull without ETag when `refs/heads/main` is unchanged must NOT rewrite sibling mirrors.
+        let outcome = sync_pull_if_changed(&repo_a, "peer-b", None, None).unwrap();
+        assert!(matches!(outcome, PullOutcome::Pulled { .. }));
+        assert_eq!(
+            fs::read_to_string(&mirror_ref).unwrap(),
+            sentinel,
+            "unchanged pull should not touch sibling .git mirrors"
+        );
+
+        server_b.shutdown();
         let _ = fs::remove_dir_all(&home_a);
         let _ = fs::remove_dir_all(&home_b);
     }
