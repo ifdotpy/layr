@@ -921,8 +921,9 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     // 19. Single-workspace warm controls matching real Cargo shapes + scan boundary guards:
     // (a) identical-config duplicate `build-script-*.json` hashes (`build + clippy`, version bump,
     //     or toolchain update) and cross-profile `build --release` + `check`/`clippy`/`test` stay warm;
-    // (b) `node_modules/` is skipped so JS+Rust monorepos keep scan budget headroom;
-    // (c) external directory symlink to a Cargo workspace (`rust -> ../sibling`) fails closed in O(1);
+    // (b) `node_modules/` is skipped and 520 in-repo vendor manifests / missing glob dirs stay warm;
+    // (c) external directory symlinks, declared lexical/transitive path deps, multi-segment globs,
+    //     and seeded duplicate local roots (`roots.len() > 1`) enforce the documented boundary;
     // (d) non-regular `scratch/Cargo.toml` FIFO fails closed without stalling.
     let _ = fs::remove_dir_all(&sw_cache);
     let _ = fs::remove_file(sw_ws.join("Cargo.lock"));
@@ -943,12 +944,23 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
     fs::write(u_tst.join("test-bin-demo.json"), r#"{"deps":[[1,"build_script_build",false,1]]}"#).unwrap();
     fs::write(u_rel.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
-    // (b) `node_modules/` is skipped during the repo scan.
+    // (b) `node_modules/` is skipped, 520 in-repo vendor manifests with `[lib] path` do not trip
+    // the external 512 cap, and a missing in-repo glob anchor (`optional/*`) stays warm.
     fs::create_dir_all(sw_ws.join("node_modules/pkg")).unwrap();
     fs::write(sw_ws.join("node_modules/pkg/Cargo.toml"), "[package]\nname = \"ver-pkg\"\nversion = \"1.0.0\"\n").unwrap();
+    fs::create_dir_all(sw_ws.join("aux-ws")).unwrap();
+    fs::write(sw_ws.join("aux-ws/Cargo.toml"), "[workspace]\nmembers = [\"optional/*\"]\n").unwrap();
+    for i in 0..520 {
+        let vd = sw_ws.join(format!("vendor/c{i}"));
+        fs::create_dir_all(vd.join("src")).unwrap();
+        fs::write(vd.join("src/lib.rs"), "").unwrap();
+        fs::write(vd.join("Cargo.toml"), format!("[package]\nname = \"v{i}\"\nversion = \"0.1.0\"\n[lib]\npath = \"src/lib.rs\"\n")).unwrap();
+    }
     let w_warm = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
-    assert!(w_warm.is_empty() && u_run.exists() && u_rel.exists(), "clippy/version-bump/cross-profile/test-only/node_modules must stay warm: {w_warm:?}");
+    assert!(w_warm.is_empty() && u_run.exists() && u_rel.exists(), "clippy/version-bump/cross-profile/node_modules/520-vendor/missing-glob must stay warm: {w_warm:?}");
     let _ = fs::remove_dir_all(sw_ws.join("node_modules"));
+    let _ = fs::remove_dir_all(sw_ws.join("aux-ws"));
+    let _ = fs::remove_dir_all(sw_ws.join("vendor"));
     // (c) External directory symlinks & declared path deps from other in-repo manifests:
     // - symlink to an unrelated external `[workspace]` (no colliding name) stays warm;
     // - symlink to a colliding external `[workspace]` (`rust -> ../ext-sibling-ws`) fails closed;
@@ -991,6 +1003,39 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
         assert!(!w.is_empty() && !u_run.exists() && !u_rel.exists(), "in-repo tools path dep collision must fail closed on pass {pass}: {w:?}");
     }
     let _ = fs::remove_dir_all(sw_ws.join("tools"));
+
+    // Lexical `..` normalization over absent/symlinked components, transitive symlinked bridge
+    // preserving lexical base, multi-segment glob crossing a symlink after `*`, and seeded
+    // duplicate local root (`scope.roots.len() > 1` without `Cargo.lock`).
+    let real_bridge = sw.0.join("real/bridge");
+    fs::create_dir_all(real_bridge.join("src")).unwrap();
+    fs::write(real_bridge.join("Cargo.toml"), "[package]\nname = \"bridge\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg = { path = \"../ext-sibling-ws/app\" }\n").unwrap();
+    std::os::unix::fs::symlink(&real_bridge, sw.0.join("linked-bridge")).unwrap();
+    std::os::unix::fs::symlink(ext_unrel.join("other"), sw.0.join("redirect")).unwrap();
+    let ext_mid = sw.0.join("ext-no-manifest/mid");
+    fs::create_dir_all(ext_mid.join("src")).unwrap();
+    fs::write(ext_mid.join("Cargo.toml"), "[package]\nname = \"ver-pkg\"\nversion = \"2.0.0\"\n").unwrap();
+    for (tag, toml_body, mk_link) in [
+        ("lex-absent", "[package]\nname = \"t\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg = { path = \"../../absent/../ext-sibling-ws/app\" }\n", false),
+        ("lex-redirect", "[package]\nname = \"t\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg = { path = \"../../redirect/../ext-sibling-ws/app\" }\n", false),
+        ("lex-bridge", "[package]\nname = \"t\"\nversion = \"0.1.0\"\n[dependencies]\nbridge = { path = \"../../linked-bridge\" }\n", false),
+        ("glob-after-star", "[workspace]\nmembers = [\"links/*/mid\"]\n", true),
+    ] {
+        fs::create_dir_all(sw_ws.join("tools/links")).unwrap();
+        fs::write(sw_ws.join("tools/Cargo.toml"), toml_body).unwrap();
+        if mk_link { std::os::unix::fs::symlink(sw.0.join("ext-no-manifest"), sw_ws.join("tools/links/one")).unwrap(); }
+        fs::create_dir_all(&u_run).unwrap();
+        fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+        let w = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+        assert!(!w.is_empty() && !u_run.exists(), "{tag} must fail closed: {w:?}");
+        let _ = fs::remove_dir_all(sw_ws.join("tools"));
+    }
+    fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n[workspace.dependencies]\nver-pkg = { path = \"../ext-sibling-ws/app\" }\n").unwrap();
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    let w_dup_seed = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_dup_seed.is_empty() && !u_run.exists(), "seeded duplicate local root must fail closed without Cargo.lock: {w_dup_seed:?}");
+    fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n").unwrap();
 
     // (d) Non-regular FIFO `scratch/Cargo.toml` fails closed without stalling.
     fs::create_dir_all(sw_ws.join("scratch")).unwrap();

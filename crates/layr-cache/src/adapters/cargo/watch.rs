@@ -4,10 +4,10 @@
 //! workspaces sharing a managed Cargo `target/` live inside the repository (outside `.git` and
 //! `node_modules`), are referenced via declared `Cargo.toml` path dependencies or workspace
 //! members, or are linked by an in-repo directory symlink whose target's top-level `Cargo.toml`
-//! (and literal members / path dependencies) is probed in O(1). Sharing a managed `target/` with
-//! an unlinked external workspace outside the repository (or nested under `node_modules`) is
-//! unsupported because Cargo's `target/` metadata is indistinguishable from ordinary
-//! single-workspace multi-command builds.
+//! (and bounded literal members / path dependencies) is probed without external directory
+//! enumeration. Sharing a managed `target/` with an unlinked external workspace outside the
+//! repository (or nested under `node_modules`) is unsupported because Cargo's `target/` metadata
+//! is indistinguishable from ordinary single-workspace multi-command builds.
 
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -75,6 +75,20 @@ fn lex_join(base: &Path, rel: &str) -> PathBuf {
     out
 }
 
+fn lex_resolve(base: &Path, p: &str) -> PathBuf {
+    let mut out = if Path::new(p).is_absolute() { PathBuf::new() } else { base.to_path_buf() };
+    for c in Path::new(p).components() {
+        match c {
+            Component::Prefix(pr) => out.push(pr.as_os_str()),
+            Component::RootDir => out.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => { out.pop(); }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
 /// Bounded scan of `canon_root` for any `Cargo.toml` outside `seeded_dirs` (other workspaces or
 /// standalone packages in the same repo that could share a `--target-dir`), plus bounded traversal
 /// of their declared `path` dependencies, literal `workspace.members`, and external directory
@@ -86,30 +100,34 @@ fn scan_repo_other_cargo_manifests(
     canon_root: &Path, seeded_dirs: &HashSet<PathBuf>, wctx: &WatchCtx<'_>, cache_dir: &Path,
 ) -> (HashSet<String>, bool) {
     let (mut colliding, mut complete, mut budget) = (HashSet::new(), true, 0usize);
-    let (mut ext_queue, mut ext_seen) = (Vec::<PathBuf>::new(), HashSet::<PathBuf>::new());
+    let (mut ext_queue, mut ext_seen, mut ext_count) = (Vec::<PathBuf>::new(), HashSet::<PathBuf>::new(), 0usize);
     fn inspect_manifest(
-        mpath: &Path, base: &Path, canon_root: &Path,
+        mpath: &Path, base: &Path, canon_root: &Path, record_pkg: bool,
         colliding: &mut HashSet<String>, ext_queue: &mut Vec<PathBuf>, complete: &mut bool,
     ) {
         match fs::metadata(mpath) {
             Ok(m) if m.is_file() => match fs::read_to_string(mpath).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()) {
                 Some(v) => {
-                    if let Some(pkg) = toml_pkg_name(&v) { colliding.insert(pkg.to_owned()); }
+                    if record_pkg && let Some(pkg) = toml_pkg_name(&v) { colliding.insert(pkg.to_owned()); }
                     let mut push_refs = |b: &Path| {
                         collect_toml_path_deps(&v, b, ext_queue);
                         if let Some(members) = v.get("workspace").and_then(|w| w.get("members")) {
                             let Some(arr) = members.as_array() else { *complete = false; return; };
                             for item in arr {
                                 let Some(pat) = item.as_str() else { *complete = false; continue; };
-                                let is_glob = pat.contains(['*', '?', '[', ']', '\\']);
-                                if is_glob {
-                                    let pfx = pat.split(['*', '?', '[', ']', '\\']).next().unwrap_or("");
-                                    let anchor = b.join(pfx.rsplit_once('/').map_or("", |(d, _)| d));
-                                    if is_abs_dep_path(pat) || !fs::canonicalize(&anchor).is_ok_and(|c| c.starts_with(canon_root)) {
+                                if let Some((pfx, tail)) = pat.split_once(['*', '?', '[', ']', '\\']) {
+                                    if is_abs_dep_path(pat) || tail.contains('/') || tail.contains('\\') || pat.contains("**") {
                                         *complete = false;
+                                    } else {
+                                        let anchor = lex_resolve(b, pfx.rsplit_once('/').map_or("", |(d, _)| d));
+                                        match fs::canonicalize(&anchor) {
+                                            Ok(c) if c.starts_with(canon_root) => {}
+                                            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+                                            _ => *complete = false,
+                                        }
                                     }
                                 } else {
-                                    ext_queue.push(if is_abs_dep_path(pat) { PathBuf::from(pat) } else { b.join(pat) });
+                                    ext_queue.push(lex_resolve(b, pat));
                                 }
                             }
                         }
@@ -138,33 +156,36 @@ fn scan_repo_other_cargo_manifests(
             if name == "Cargo.toml" {
                 if !seeded_dirs.contains(&dir) {
                     ext_seen.insert(dir.clone());
-                    inspect_manifest(&p, &dir, canon_root, &mut colliding, &mut ext_queue, &mut complete);
+                    inspect_manifest(&p, &dir, canon_root, true, &mut colliding, &mut ext_queue, &mut complete);
                 }
                 continue;
             }
             let Ok(ft) = entry.file_type() else { complete = false; continue; };
             if ft.is_dir() {
                 if visited.insert(p.clone()) { stack.push(p); }
-            } else if ft.is_symlink() && let Ok(canon_d) = fs::canonicalize(&p) && canon_d.is_dir() {
+            } else if ft.is_symlink() && let Ok(canon_d) = fs::canonicalize(&p) && canon_d.is_dir() && !wctx.in_managed_cache(&canon_d) {
                 if canon_d.starts_with(canon_root) {
-                    if canon_d != cache_dir && !wctx.in_managed_cache(&canon_d) && visited.insert(canon_d.clone()) {
-                        stack.push(canon_d);
-                    }
-                } else if !seeded_dirs.contains(&canon_d) {
-                    ext_queue.push(canon_d);
+                    if canon_d != cache_dir && visited.insert(canon_d.clone()) { stack.push(canon_d.clone()); }
+                    if p != canon_d { ext_queue.push(p); }
+                } else {
+                    ext_queue.push(p);
                 }
             }
         }
     }
     while let Some(cand) = ext_queue.pop() {
-        if ext_seen.len() >= 512 { complete = false; break; }
+        budget += 1;
+        if budget > 100_000 { complete = false; break; }
+        if !ext_seen.insert(cand.clone()) { continue; }
         match fs::metadata(&cand) {
             Ok(m) if m.is_dir() => {
                 let Ok(canon_d) = fs::canonicalize(&cand) else { complete = false; continue; };
-                if seeded_dirs.contains(&canon_d) || wctx.in_managed_cache(&canon_d) || !ext_seen.insert(canon_d.clone()) {
-                    continue;
+                if wctx.in_managed_cache(&canon_d) || (seeded_dirs.contains(&canon_d) && cand == canon_d) { continue; }
+                if !canon_d.starts_with(canon_root) {
+                    ext_count += 1;
+                    if ext_count > 512 { complete = false; break; }
                 }
-                inspect_manifest(&canon_d.join("Cargo.toml"), &canon_d, canon_root, &mut colliding, &mut ext_queue, &mut complete);
+                inspect_manifest(&cand.join("Cargo.toml"), &cand, canon_root, !seeded_dirs.contains(&canon_d), &mut colliding, &mut ext_queue, &mut complete);
             }
             Ok(_) => {}
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
@@ -222,16 +243,16 @@ pub(super) fn star_match(pat: &str, name: &str) -> bool {
 
 fn collect_toml_path_deps(val: &toml::Value, base: &Path, out: &mut Vec<PathBuf>) {
     let Some(tbl) = val.as_table() else { return };
-    if let Some(p) = tbl.get("path").and_then(toml::Value::as_str) { out.push(base.join(p)); }
+    if let Some(p) = tbl.get("path").and_then(toml::Value::as_str) { out.push(lex_resolve(base, p)); }
     for v in tbl.values() { if v.is_table() { collect_toml_path_deps(v, base, out); } }
 }
 
 fn seed_workspace_pkg_roots(
     ws_base: &Path, canon_root: &Path, wctx: &WatchCtx<'_>, map: &mut BTreeMap<String, PkgScope>,
 ) -> (bool, bool, HashSet<PathBuf>) {
-    let (mut queue, mut seen, mut complete) = (vec![ws_base.to_path_buf()], HashSet::new(), true);
+    let (mut queue, mut seen_lex, mut seen, mut complete) = (vec![lex_resolve(ws_base, ".")], HashSet::new(), HashSet::new(), true);
     while let Some(dir) = queue.pop() {
-        if seen.len() >= 512 { complete = false; break; }
+        if seen_lex.len() >= 512 { complete = false; break; }
         let manifest = dir.join("Cargo.toml");
         match fs::metadata(&manifest) {
             Ok(m) if m.is_file() => {}
@@ -239,8 +260,9 @@ fn seed_workspace_pkg_roots(
             _ => { complete = false; continue; }
         }
         let Ok(canon_d) = fs::canonicalize(&dir) else { complete = false; continue; };
-        if !seen.insert(canon_d.clone()) || wctx.in_managed_cache(&canon_d) { continue; }
-        let Ok(raw) = fs::read_to_string(canon_d.join("Cargo.toml")) else { complete = false; continue; };
+        if wctx.in_managed_cache(&canon_d) || !seen_lex.insert(dir.clone()) { continue; }
+        seen.insert(canon_d.clone());
+        let Ok(raw) = fs::read_to_string(&manifest) else { complete = false; continue; };
         let Ok(val) = toml::from_str::<toml::Value>(&raw) else { complete = false; continue; };
         if let Some(name) = toml_pkg_name(&val) {
             let root = match canon_d.strip_prefix(canon_root) {
@@ -257,23 +279,30 @@ fn seed_workspace_pkg_roots(
                     complete = false;
                     continue;
                 }
-                let mut frontier = vec![canon_d.clone()];
+                let mut frontier = vec![dir.clone()];
                 for seg in pat.split('/').filter(|s| !s.is_empty() && *s != ".") {
                     let mut next = Vec::new();
                     for d in frontier {
-                        if !seg.contains('*') { next.push(d.join(seg)); }
-                        else if let Ok(rd) = fs::read_dir(&d) {
-                            for entry in rd {
-                                let Ok(e) = entry else { complete = false; continue; };
-                                let p = e.path();
-                                match fs::metadata(&p) {
-                                    Ok(m) if m.is_dir() && star_match(seg, &e.file_name().to_string_lossy()) => next.push(p),
-                                    Ok(_) => {}
-                                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                                    Err(_) => complete = false,
-                                }
+                        if !seg.contains('*') {
+                            next.push(lex_resolve(&d, seg));
+                        } else {
+                            match fs::canonicalize(&d) {
+                                Ok(c) if c.starts_with(canon_root) => if let Ok(rd) = fs::read_dir(&d) {
+                                    for entry in rd {
+                                        let Ok(e) = entry else { complete = false; continue; };
+                                        let p = e.path();
+                                        match fs::metadata(&p) {
+                                            Ok(m) if m.is_dir() && star_match(seg, &e.file_name().to_string_lossy()) => next.push(p),
+                                            Ok(_) => {}
+                                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                                            Err(_) => complete = false,
+                                        }
+                                    }
+                                } else { complete = false; }
+                                Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+                                _ => complete = false,
                             }
-                        } else { complete = false; }
+                        }
                         if next.len() >= 512 { complete = false; break; }
                     }
                     frontier = next;
@@ -281,7 +310,8 @@ fn seed_workspace_pkg_roots(
                 queue.extend(frontier);
             }
         }
-        collect_toml_path_deps(&val, &canon_d, &mut queue);
+        collect_toml_path_deps(&val, &dir, &mut queue);
+        if canon_d != dir { collect_toml_path_deps(&val, &canon_d, &mut queue); }
     }
     // Check `Cargo.lock` directly: any package name with >= 2 versions where at least one is a
     // local/path package (no `source` field) is marked incomplete so multi-version local collisions
