@@ -2,10 +2,12 @@
 //!
 //! Threat-model boundary: narrowing `Precalculated` and relative `RerunIfChanged` watches assumes
 //! workspaces sharing a managed Cargo `target/` live inside the repository (outside `.git` and
-//! `node_modules`), are referenced via `Cargo.toml` path dependencies, or are linked by a
-//! top-level manifest symlink. Sharing a managed `target/` with an unrelated external workspace
-//! outside the repository (or nested under `node_modules`) is unsupported because Cargo's `target/`
-//! metadata is indistinguishable from ordinary single-workspace multi-command builds.
+//! `node_modules`), are referenced via declared `Cargo.toml` path dependencies or workspace
+//! members, or are linked by an in-repo directory symlink whose target's top-level `Cargo.toml`
+//! (and literal members / path dependencies) is probed in O(1). Sharing a managed `target/` with
+//! an unlinked external workspace outside the repository (or nested under `node_modules`) is
+//! unsupported because Cargo's `target/` metadata is indistinguishable from ordinary
+//! single-workspace multi-command builds.
 
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -55,6 +57,10 @@ impl WatchCtx<'_> {
     fn is_managed_cache(&self, p: &Path) -> bool {
         self.canon_cache.is_some_and(|c| p == c) || self.canon_ws_cache.as_deref().is_some_and(|c| p == c)
     }
+
+    fn in_managed_cache(&self, p: &Path) -> bool {
+        self.is_managed_cache(p) || self.canon_cache.is_some_and(|c| p.starts_with(c))
+    }
 }
 
 fn lex_join(base: &Path, rel: &str) -> PathBuf {
@@ -70,21 +76,46 @@ fn lex_join(base: &Path, rel: &str) -> PathBuf {
 }
 
 /// Bounded scan of `canon_root` for any `Cargo.toml` outside `seeded_dirs` (other workspaces or
-/// standalone packages in the same repo that could share a `--target-dir`). Skips `.git` and
-/// `node_modules`, stays strictly inside `canon_root` (probing only direct `Cargo.toml` on
-/// external directory symlinks in O(1) without recursing outside the repo), checks `is_file()`
-/// before reading so special files like FIFOs never stall verification, records colliding package
-/// names, and returns `false` if any manifest/dir cannot be read or the entry budget is reached.
+/// standalone packages in the same repo that could share a `--target-dir`), plus bounded traversal
+/// of their declared `path` dependencies, literal `workspace.members`, and external directory
+/// symlink top-level manifests. Skips `.git` and `node_modules`, never enumerates directories
+/// outside `canon_root`, checks `is_file()` before reading so special files like FIFOs never stall
+/// verification, records colliding package names, and returns `false` if any manifest/dir cannot
+/// be read, an external glob member cannot be bounded, or an entry cap is reached.
 fn scan_repo_other_cargo_manifests(
     canon_root: &Path, seeded_dirs: &HashSet<PathBuf>, wctx: &WatchCtx<'_>, cache_dir: &Path,
 ) -> (HashSet<String>, bool) {
     let (mut colliding, mut complete, mut budget) = (HashSet::new(), true, 0usize);
-    fn inspect_manifest(mpath: &Path, fail_on_ws: bool, colliding: &mut HashSet<String>, complete: &mut bool) {
+    let (mut ext_queue, mut ext_seen) = (Vec::<PathBuf>::new(), HashSet::<PathBuf>::new());
+    fn inspect_manifest(
+        mpath: &Path, base: &Path, canon_root: &Path,
+        colliding: &mut HashSet<String>, ext_queue: &mut Vec<PathBuf>, complete: &mut bool,
+    ) {
         match fs::metadata(mpath) {
             Ok(m) if m.is_file() => match fs::read_to_string(mpath).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()) {
                 Some(v) => {
                     if let Some(pkg) = toml_pkg_name(&v) { colliding.insert(pkg.to_owned()); }
-                    if fail_on_ws && v.get("workspace").is_some() { *complete = false; }
+                    let mut push_refs = |b: &Path| {
+                        collect_toml_path_deps(&v, b, ext_queue);
+                        if let Some(members) = v.get("workspace").and_then(|w| w.get("members")) {
+                            let Some(arr) = members.as_array() else { *complete = false; return; };
+                            for item in arr {
+                                let Some(pat) = item.as_str() else { *complete = false; continue; };
+                                let is_glob = pat.contains(['*', '?', '[', ']', '\\']);
+                                if is_glob {
+                                    let pfx = pat.split(['*', '?', '[', ']', '\\']).next().unwrap_or("");
+                                    let anchor = b.join(pfx.rsplit_once('/').map_or("", |(d, _)| d));
+                                    if is_abs_dep_path(pat) || !fs::canonicalize(&anchor).is_ok_and(|c| c.starts_with(canon_root)) {
+                                        *complete = false;
+                                    }
+                                } else {
+                                    ext_queue.push(if is_abs_dep_path(pat) { PathBuf::from(pat) } else { b.join(pat) });
+                                }
+                            }
+                        }
+                    };
+                    push_refs(base);
+                    if let Ok(cm) = fs::canonicalize(mpath) && let Some(mp) = cm.parent() && mp != base { push_refs(mp); }
                 }
                 None => *complete = false,
             },
@@ -105,7 +136,10 @@ fn scan_repo_other_cargo_manifests(
             let p = entry.path();
             if p == cache_dir || p == wctx.ws_cache || wctx.is_managed_cache(&p) { continue; }
             if name == "Cargo.toml" {
-                if !seeded_dirs.contains(&dir) { inspect_manifest(&p, false, &mut colliding, &mut complete); }
+                if !seeded_dirs.contains(&dir) {
+                    ext_seen.insert(dir.clone());
+                    inspect_manifest(&p, &dir, canon_root, &mut colliding, &mut ext_queue, &mut complete);
+                }
                 continue;
             }
             let Ok(ft) = entry.file_type() else { complete = false; continue; };
@@ -113,17 +147,28 @@ fn scan_repo_other_cargo_manifests(
                 if visited.insert(p.clone()) { stack.push(p); }
             } else if ft.is_symlink() && let Ok(canon_d) = fs::canonicalize(&p) && canon_d.is_dir() {
                 if canon_d.starts_with(canon_root) {
-                    if canon_d != cache_dir
-                        && !wctx.is_managed_cache(&canon_d)
-                        && !wctx.canon_cache.is_some_and(|c| canon_d.starts_with(c))
-                        && visited.insert(canon_d.clone())
-                    {
+                    if canon_d != cache_dir && !wctx.in_managed_cache(&canon_d) && visited.insert(canon_d.clone()) {
                         stack.push(canon_d);
                     }
                 } else if !seeded_dirs.contains(&canon_d) {
-                    inspect_manifest(&canon_d.join("Cargo.toml"), true, &mut colliding, &mut complete);
+                    ext_queue.push(canon_d);
                 }
             }
+        }
+    }
+    while let Some(cand) = ext_queue.pop() {
+        if ext_seen.len() >= 512 { complete = false; break; }
+        match fs::metadata(&cand) {
+            Ok(m) if m.is_dir() => {
+                let Ok(canon_d) = fs::canonicalize(&cand) else { complete = false; continue; };
+                if seeded_dirs.contains(&canon_d) || wctx.in_managed_cache(&canon_d) || !ext_seen.insert(canon_d.clone()) {
+                    continue;
+                }
+                inspect_manifest(&canon_d.join("Cargo.toml"), &canon_d, canon_root, &mut colliding, &mut ext_queue, &mut complete);
+            }
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+            Err(_) => complete = false,
         }
     }
     (colliding, complete)
@@ -194,9 +239,7 @@ fn seed_workspace_pkg_roots(
             _ => { complete = false; continue; }
         }
         let Ok(canon_d) = fs::canonicalize(&dir) else { complete = false; continue; };
-        if !seen.insert(canon_d.clone()) || wctx.is_managed_cache(&canon_d) || wctx.canon_cache.is_some_and(|c| canon_d.starts_with(c)) {
-            continue;
-        }
+        if !seen.insert(canon_d.clone()) || wctx.in_managed_cache(&canon_d) { continue; }
         let Ok(raw) = fs::read_to_string(canon_d.join("Cargo.toml")) else { complete = false; continue; };
         let Ok(val) = toml::from_str::<toml::Value>(&raw) else { complete = false; continue; };
         if let Some(name) = toml_pkg_name(&val) {
@@ -206,6 +249,7 @@ fn seed_workspace_pkg_roots(
             };
             let scope = map.entry(name.to_owned()).or_insert_with(|| PkgScope { roots: Vec::new(), complete: true });
             if !scope.roots.contains(&root) { scope.roots.push(root); }
+            if scope.roots.len() > 1 { scope.complete = false; }
         }
         if let Some(members) = val.get("workspace").and_then(|w| w.get("members")).and_then(toml::Value::as_array) {
             for pat in members.iter().filter_map(toml::Value::as_str) {

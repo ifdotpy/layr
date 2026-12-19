@@ -949,15 +949,49 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     let w_warm = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
     assert!(w_warm.is_empty() && u_run.exists() && u_rel.exists(), "clippy/version-bump/cross-profile/test-only/node_modules must stay warm: {w_warm:?}");
     let _ = fs::remove_dir_all(sw_ws.join("node_modules"));
-    // (c) External directory symlink pointing to a virtual Cargo workspace (`rust -> ../sibling`).
+    // (c) External directory symlinks & declared path deps from other in-repo manifests:
+    // - symlink to an unrelated external `[workspace]` (no colliding name) stays warm;
+    // - symlink to a colliding external `[workspace]` (`rust -> ../ext-sibling-ws`) fails closed;
+    // - symlink directly to a colliding external `[package]` (`ext-pkg -> .../app`) fails closed;
+    // - independent in-repo `tools/Cargo.toml` declaring a path dep to colliding `../ext-sibling-ws/app`
+    //   fails closed across both `debug` and `release` profiles on 1st and 2nd changes.
+    let ext_unrel = sw.0.join("ext-unrel-ws");
+    fs::create_dir_all(ext_unrel.join("other/src")).unwrap();
+    fs::write(ext_unrel.join("Cargo.toml"), "[workspace]\nmembers = [\"other\"]\n").unwrap();
+    fs::write(ext_unrel.join("other/Cargo.toml"), "[package]\nname = \"unrelated-ext\"\nversion = \"1.0.0\"\n").unwrap();
+    std::os::unix::fs::symlink(&ext_unrel, sw_ws.join("ext-unrel")).unwrap();
+    let w_unrel = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(w_unrel.is_empty() && u_run.exists() && u_rel.exists(), "unrelated external workspace symlink must stay warm: {w_unrel:?}");
+    let _ = fs::remove_file(sw_ws.join("ext-unrel"));
+
     let ext_sib = sw.0.join("ext-sibling-ws");
     fs::create_dir_all(ext_sib.join("app/src")).unwrap();
     fs::write(ext_sib.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n").unwrap();
     fs::write(ext_sib.join("app/Cargo.toml"), "[package]\nname = \"ver-pkg\"\nversion = \"1.0.0\"\n").unwrap();
-    std::os::unix::fs::symlink(&ext_sib, sw_ws.join("rust")).unwrap();
-    let w_ext_ws = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
-    assert!(!w_ext_ws.is_empty() && !u_run.exists(), "symlinked external Cargo workspace must fail closed in O(1): {w_ext_ws:?}");
-    let _ = fs::remove_file(sw_ws.join("rust"));
+    for (link_name, target) in [("rust", ext_sib.as_path()), ("ext-pkg", ext_sib.join("app").as_path())] {
+        fs::create_dir_all(&u_run).unwrap();
+        fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+        std::os::unix::fs::symlink(target, sw_ws.join(link_name)).unwrap();
+        let w = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+        assert!(!w.is_empty() && !u_run.exists(), "symlinked external {link_name} must fail closed: {w:?}");
+        let _ = fs::remove_file(sw_ws.join(link_name));
+    }
+
+    fs::create_dir_all(sw_ws.join("tools/src")).unwrap();
+    fs::write(
+        sw_ws.join("tools/Cargo.toml"),
+        "[package]\nname = \"repo-tools\"\nversion = \"0.1.0\"\n[dependencies]\nver-pkg = { path = \"../../ext-sibling-ws/app\" }\n",
+    ).unwrap();
+    for pass in [1, 2] {
+        for u in [&u_run, &u_rel] {
+            fs::create_dir_all(u).unwrap();
+            fs::write(u.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+        }
+        let w = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+        assert!(!w.is_empty() && !u_run.exists() && !u_rel.exists(), "in-repo tools path dep collision must fail closed on pass {pass}: {w:?}");
+    }
+    let _ = fs::remove_dir_all(sw_ws.join("tools"));
+
     // (d) Non-regular FIFO `scratch/Cargo.toml` fails closed without stalling.
     fs::create_dir_all(sw_ws.join("scratch")).unwrap();
     let fifo = sw_ws.join("scratch/Cargo.toml");
