@@ -124,6 +124,15 @@ pub struct NodeServeArgs {
     /// Block device backend for EROFS/ext4 mounts (`node` role): `auto` (ublk if available else nbd), `ublk`, or `nbd`
     #[arg(long, default_value = "auto")]
     pub block_backend: String,
+    /// Optional containerd snapshotter Unix socket to host in-process on the shared NodeImageEngine
+    #[arg(long)]
+    pub snapshotter_socket: Option<PathBuf>,
+    /// Metadata root for the in-process containerd snapshotter
+    #[arg(long)]
+    pub snapshotter_root: Option<PathBuf>,
+    /// Graceful SIGTERM drain window (seconds) before force-unmounting active leases
+    #[arg(long, default_value_t = 30)]
+    pub drain_timeout_secs: u64,
 }
 
 impl NodeServeArgs {
@@ -141,6 +150,9 @@ impl NodeServeArgs {
             default_gid: self.gid,
             metrics_listen: self.metrics_listen,
             block_backend,
+            snapshotter_socket: self.snapshotter_socket,
+            snapshotter_root: self.snapshotter_root,
+            drain_timeout_secs: self.drain_timeout_secs,
         })
     }
 }

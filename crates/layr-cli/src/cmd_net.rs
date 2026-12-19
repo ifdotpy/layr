@@ -52,12 +52,37 @@ pub struct PeerServeFlags {
     pub max_action_cache_mb: u64,
     #[arg(long, default_value_t = 0)]
     pub max_pool_gb: u64,
+    /// Reject single cache entries larger than this many GiB on push (0 = unlimited)
+    #[arg(long, default_value_t = 0)]
+    pub max_entry_gb: u64,
+    /// Per-project cache quota in GiB enforced during GC (0 = unlimited)
+    #[arg(long, default_value_t = 0)]
+    pub max_project_gb: u64,
+    /// Trigger immediate GC when pool reaches this percent of `--max-pool-gb` (0 = off)
+    #[arg(long, default_value_t = 85)]
+    pub gc_watermark_percent: u8,
     #[arg(long, default_value_t = 0)]
     pub gc_interval_secs: u64,
     #[arg(long, default_value_t = 600)]
     pub gc_grace_secs: u64,
     #[arg(long)]
     pub prewarm_pool: bool,
+}
+
+impl PeerServeFlags {
+    pub fn to_store_policy(&self) -> layr_net::StorePolicy {
+        let gib = 1024u64 * 1024 * 1024;
+        layr_net::StorePolicy {
+            keep_cache_entries: self.keep_cache_entries,
+            max_action_cache_bytes: self.max_action_cache_mb.saturating_mul(1024 * 1024),
+            max_pool_bytes: self.max_pool_gb.saturating_mul(gib),
+            max_entry_bytes: self.max_entry_gb.saturating_mul(gib),
+            max_project_bytes: self.max_project_gb.saturating_mul(gib),
+            gc_interval_secs: self.gc_interval_secs,
+            gc_grace_secs: self.gc_grace_secs,
+            gc_watermark_percent: self.gc_watermark_percent,
+        }
+    }
 }
 
 #[derive(clap::Args, Clone, Debug)]
@@ -74,7 +99,12 @@ impl PeerServeOptions {
     pub fn for_pairing(listen: String, pair_caps: Option<Vec<String>>, pair_layers: Vec<String>, pair_ttl: u64, pair_project: Option<String>) -> Self {
         Self {
             listen, pair_caps,
-            flags: PeerServeFlags { enable_pair: true, pair_layers, pair_ttl, pair_project, keep_cache_entries: 0, max_action_cache_mb: 0, max_pool_gb: 0, gc_interval_secs: 0, gc_grace_secs: 600, prewarm_pool: false },
+            flags: PeerServeFlags {
+                enable_pair: true, pair_layers, pair_ttl, pair_project,
+                keep_cache_entries: 0, max_action_cache_mb: 0, max_pool_gb: 0,
+                max_entry_gb: 0, max_project_gb: 0, gc_watermark_percent: 85,
+                gc_interval_secs: 0, gc_grace_secs: 600, prewarm_pool: false,
+            },
         }
     }
 }
@@ -130,48 +160,6 @@ fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
         mib(warmed_bytes), started.elapsed().as_secs_f64());
 }
 
-pub fn prune_home_cache_entries(home: &Path, keep_entries: usize) -> Result<usize> {
-    if keep_entries == 0 {
-        return Ok(0);
-    }
-    let mut pruned = 0usize;
-    for proj in Repo::list_projects(home)? {
-        let db_path = home.join("projects").join(&proj).join("meta.sqlite");
-        if !db_path.is_file() {
-            continue;
-        }
-        pruned += layr_core::ProjectDb::open_existing(&db_path)?
-            .prune_cache_entries_keep(keep_entries)?;
-    }
-    Ok(pruned)
-}
-
-fn prune_home_action_cache(home: &Path, max_bytes_per_project: u64) -> Result<usize> {
-    let mut pruned = 0usize;
-    for proj in Repo::list_projects(home)? {
-        let db_path = home.join("projects").join(&proj).join("meta.sqlite");
-        if !db_path.is_file() {
-            continue;
-        }
-        pruned += layr_core::ProjectDb::open_existing(&db_path)?
-            .prune_action_cache_to_bytes(max_bytes_per_project)?;
-    }
-    Ok(pruned)
-}
-
-fn prune_oldest_home_cache_entry_keeping_one(home: &Path) -> Result<bool> {
-    for proj in Repo::list_projects(home)? {
-        let db_path = home.join("projects").join(&proj).join("meta.sqlite");
-        if !db_path.is_file() {
-            continue;
-        }
-        if layr_core::ProjectDb::open_existing(&db_path)?.prune_oldest_cache_entry_keeping_one()? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 async fn wait_for_shutdown_signal() -> Result<()> {
     #[cfg(unix)]
     {
@@ -193,6 +181,7 @@ async fn wait_for_shutdown_signal() -> Result<()> {
 pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
     let cfg = GlobalConfig::load_or_init(&ctx.home)?;
     let flags = opts.flags;
+    let policy = flags.to_store_policy();
     let _owner = (!flags.enable_pair).then(|| lifecycle::Lease::claim(&ctx.home, None)).transpose()?;
     let pair_state = flags.enable_pair.then(|| {
         let proj = flags.pair_project.or_else(|| ctx.project.clone());
@@ -205,7 +194,7 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         let handler = build_remote_run_handler(ctx.home.clone());
-        let server = PeerServer::bind(&ctx.home, &opts.listen, pair_state.clone(), Some(handler)).await?;
+        let server = PeerServer::bind_with_policy(&ctx.home, &opts.listen, pair_state.clone(), Some(handler), policy.clone()).await?;
         let owns_host_files = !flags.enable_pair;
         let cc_uds = owns_host_files.then(|| crate::cc_daemon::spawn_cc_uds_server(ctx.home.clone()).ok()).flatten();
         let addr = server.local_addr();
@@ -241,44 +230,30 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
             tokio::task::spawn_blocking(move || prewarm_object_pool_page_cache(&home, &stop));
         }
 
-        let gc_task = (flags.gc_interval_secs > 0).then(|| {
-            let (home, keep, notify, gc_coord) = (ctx.home.clone(), flags.keep_cache_entries, stop_notify.clone(), server.gc_coordinator());
-            let (interval, grace) = (Duration::from_secs(flags.gc_interval_secs), Duration::from_secs(flags.gc_grace_secs));
-            let max_action_bytes = flags.max_action_cache_mb.saturating_mul(1024 * 1024);
-            let max_pool_bytes = flags.max_pool_gb.saturating_mul(1024 * 1024 * 1024);
-            let pin_ttl = grace.max(Duration::from_secs(1800));
+        let gc_task = (flags.gc_interval_secs > 0 || policy.max_pool_bytes > 0).then(|| {
+            let (home, notify, gc_coord, pstate) = (
+                ctx.home.clone(), stop_notify.clone(), server.gc_coordinator(), server.policy_state(),
+            );
+            let interval = Duration::from_secs(flags.gc_interval_secs.max(3600));
+            let has_timer = flags.gc_interval_secs > 0;
+            let timer_interval = Duration::from_secs(if has_timer { flags.gc_interval_secs } else { u64::MAX / 2 });
+            let _ = interval;
             tokio::spawn(async move {
                 loop {
-                    tokio::select! { _ = tokio::time::sleep(interval) => {}, _ = notify.notified() => break }
-                    let h = home.clone();
-                    match gc_coord.run_exclusive(pin_ttl, move |pinned_blobs, pinned_git| -> Result<_> {
-                        let mut pruned = prune_home_cache_entries(&h, keep)?;
-                        if max_action_bytes > 0 {
-                            pruned += prune_home_action_cache(&h, max_action_bytes)?;
+                    tokio::select! {
+                        _ = tokio::time::sleep(timer_interval), if has_timer => {},
+                        _ = pstate.watermark_notify.notified() => {},
+                        _ = notify.notified() => break,
+                    }
+                    match pstate.policy.run_gc_cycle(home.clone(), &gc_coord).await {
+                        Ok(rep) => {
+                            pstate.record_gc(&rep);
+                            eprintln!(
+                                "Background GC: pruned {} entries (corrupt {}), scanned {} objects, deleted {}, freed {:.2} MiB (kept {:.2} MiB)",
+                                rep.pruned_entries, rep.corrupt_pruned, rep.scanned_objects,
+                                rep.deleted_objects, mib(rep.freed_bytes), mib(rep.kept_bytes),
+                            );
                         }
-                        let mut rep = Repo::gc_all_projects_with_pins(&h, grace, pinned_blobs, pinned_git)?;
-                        if rep.scanned_objects == 0 {
-                            let corrupt = Repo::prune_corrupt_cache_entries(&h, grace, pinned_blobs)?;
-                            if corrupt > 0 {
-                                pruned += corrupt;
-                                rep = Repo::gc_all_projects_with_pins(&h, grace, pinned_blobs, pinned_git)?;
-                            }
-                        }
-                        if max_pool_bytes > 0 && rep.kept_bytes > max_pool_bytes {
-                            let mut freed_meta = prune_home_action_cache(&h, 0)?;
-                            while rep.kept_bytes > max_pool_bytes {
-                                if freed_meta == 0 && !prune_oldest_home_cache_entry_keeping_one(&h)? {
-                                    break;
-                                }
-                                pruned += freed_meta.max(1);
-                                freed_meta = 0;
-                                rep = Repo::gc_all_projects_with_pins(&h, grace, pinned_blobs, pinned_git)?;
-                            }
-                        }
-                        Ok((pruned, rep))
-                    }).await {
-                        Ok((pruned, rep)) => eprintln!("Background GC: pruned {pruned} cache entries, scanned {} objects, deleted {}, freed {:.2} MiB (kept {:.2} MiB)",
-                            rep.scanned_objects, rep.deleted_objects, mib(rep.freed_bytes), mib(rep.kept_bytes)),
                         Err(e) => eprintln!("Background GC error: {e:#}"),
                     }
                 }
@@ -293,6 +268,43 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
         if let Some((_, cc_shutdown)) = cc_uds { let _ = cc_shutdown.send(()); }
         server.shutdown();
         Ok::<_, anyhow::Error>(())
+    })
+}
+
+pub fn cmd_peer_admin_status(ctx: &CliCtx, peer_url: String) -> Result<()> {
+    let rep = layr_net::resolve_peer_client_url(&ctx.home, &peer_url)?.admin_status_blocking()?;
+    ctx.emit_or(&rep, || {
+        println!("Peer pool: {} blobs ({:.1} MiB), {} projects", rep.pool_blobs, mib(rep.pool_bytes), rep.projects.len());
+        for p in &rep.projects {
+            println!("  {}: {:.1} MiB ({} cache groups)", p.project, mib(p.total_cache_bytes), p.caches.len());
+            for c in &p.caches {
+                println!("    {} [{} / {}]: {} entries ({:.1} MiB)", c.cache_name, c.format, c.toolchain, c.entries, mib(c.bytes));
+            }
+        }
+        if let Some(ref gc) = rep.last_gc {
+            println!("Last GC: pruned {} entries, freed {:.1} MiB (kept {:.1} MiB)", gc.pruned_entries, mib(gc.freed_bytes), mib(gc.kept_bytes));
+        }
+    })
+}
+
+pub fn cmd_peer_admin_gc(ctx: &CliCtx, peer_url: String) -> Result<()> {
+    let rep = layr_net::resolve_peer_client_url(&ctx.home, &peer_url)?.admin_gc_blocking()?;
+    ctx.emit_or(&rep, || {
+        println!(
+            "Peer GC complete: pruned {} entries (corrupt {}), scanned {} objects, deleted {}, freed {:.1} MiB (kept {:.1} MiB)",
+            rep.pruned_entries, rep.corrupt_pruned, rep.scanned_objects, rep.deleted_objects, mib(rep.freed_bytes), mib(rep.kept_bytes),
+        );
+    })
+}
+
+pub fn cmd_peer_admin_prune(ctx: &CliCtx, peer_url: String, project: String, cache_name: Option<String>, run_gc: bool) -> Result<()> {
+    let rep = layr_net::resolve_peer_client_url(&ctx.home, &peer_url)?
+        .admin_prune_blocking(&layr_net::AdminPruneRequest { project, cache_name, run_gc })?;
+    ctx.emit_or(&rep, || {
+        println!("Pruned {} cache entries from '{}'", rep.pruned_entries, rep.project);
+        if let Some(ref gc) = rep.gc {
+            println!("GC freed {:.1} MiB (kept {:.1} MiB)", mib(gc.freed_bytes), mib(gc.kept_bytes));
+        }
     })
 }
 

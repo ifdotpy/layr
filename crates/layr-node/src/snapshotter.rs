@@ -7,8 +7,8 @@
 //!   via shared `/dev/nbdN` + `erofs` RO lowerdir + per-container NVMe `overlayfs` upperdir in
 //!   `<50 ms` — skipping multi-GB `ImagePull`, `gunzip`, and `untar`!
 
-use crate::client::node_mount;
-use crate::daemon::MountRequest;
+use crate::client::{node_ro_acquire, node_ro_release};
+use crate::engine::{NodeImageEngine, RoLeaseRequest, RoReleaseRequest};
 use crate::image::{ANNO_LAYR_PEER, ANNO_LAYR_PROJECT, ANNO_LAYR_S3, ANNO_LAYR_TREE_ID};
 use anyhow::{anyhow, Context, Result};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -42,6 +42,9 @@ struct SnapshotRecord {
     labels: BTreeMap<String, String>,
     /// If backed by a Layr lazy-mounted EROFS RO dir, its shared host mountpoint!
     layr_ro_dir: Option<String>,
+    /// Tree ID of the leased shared RO EROFS mount so `Remove` releases the lease cleanly.
+    #[serde(default)]
+    layr_tree_id: Option<String>,
     created_at_sec: i64,
 }
 
@@ -53,11 +56,12 @@ struct SnapshotMetaStore {
 
 struct SnapshotterState {
     cfg: SnapshotterConfig,
+    engine: Option<Arc<NodeImageEngine>>,
     store: Mutex<SnapshotMetaStore>,
 }
 
 impl SnapshotterState {
-    fn load(cfg: SnapshotterConfig) -> Result<Self> {
+    fn load(cfg: SnapshotterConfig, engine: Option<Arc<NodeImageEngine>>) -> Result<Self> {
         fs::create_dir_all(cfg.root_dir.join("snapshots"))?;
         let meta_path = cfg.root_dir.join("meta.json");
         let store = if meta_path.is_file() {
@@ -70,6 +74,7 @@ impl SnapshotterState {
         };
         Ok(Self {
             cfg,
+            engine,
             store: Mutex::new(store),
         })
     }
@@ -159,6 +164,7 @@ impl SnapshotterState {
     ) -> Result<Vec<PbMount>> {
         // Check if this layer carries a Layr EROFS remote snapshot annotation!
         let mut layr_ro_dir: Option<String> = None;
+        let mut layr_tree_id: Option<String> = None;
         if let Some(tree_id) = labels.get(ANNO_LAYR_TREE_ID).cloned() {
             let project = labels
                 .get(ANNO_LAYR_PROJECT)
@@ -169,33 +175,20 @@ impl SnapshotterState {
                 .cloned()
                 .or_else(|| self.cfg.default_peer.clone());
             let s3_url = labels.get(ANNO_LAYR_S3).cloned();
-            let ro_pod_id = format!("snap-ro-{}", &tree_id[..tree_id.len().min(16)]);
-            let mrep = node_mount(
-                &self.cfg.node_socket,
-                &MountRequest {
-                    project,
-                    pod_id: ro_pod_id,
-                    tree_id: Some(tree_id.clone()),
-                    cache_name: None,
-                    ancestors: Vec::new(),
-                    extra_lower_trees: Vec::new(),
-                    from_state: None,
-                    remote_url,
-                    s3_url,
-                    mode: "erofs-overlay".to_string(),
-                    owner_uid: Some(0),
-                    owner_gid: Some(0),
-                },
-            )?;
-            // Point lowerdir straight to the shared read-only EROFS mountpoint!
-            let shared_ro = PathBuf::from(&mrep.merged_path)
-                .parent()
-                .and_then(|p| p.parent())
-                .map(|root| root.join("ro").join(&tree_id))
-                .filter(|p| p.is_dir())
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or(mrep.merged_path);
-            layr_ro_dir = Some(shared_ro);
+            let ro_req = RoLeaseRequest {
+                holder_id: format!("snap:{key}"),
+                project,
+                tree_id: tree_id.clone(),
+                cache_name: None,
+                remote_url,
+                s3_url,
+            };
+            let rep = match &self.engine {
+                Some(eng) => eng.acquire_ro_lease(&ro_req)?,
+                None => node_ro_acquire(&self.cfg.node_socket, &ro_req)?,
+            };
+            layr_ro_dir = Some(rep.mount_point);
+            layr_tree_id = Some(tree_id);
             labels.insert(
                 "containerd.io/snapshot/remote".to_string(),
                 "layr".to_string(),
@@ -216,6 +209,7 @@ impl SnapshotterState {
             kind,
             labels,
             layr_ro_dir,
+            layr_tree_id,
             created_at_sec: layr_core::now_unix(),
         };
         let mounts = self.build_mounts(&store, &rec);
@@ -241,10 +235,27 @@ impl SnapshotterState {
     }
 
     fn remove(&self, key: &str) -> Result<()> {
-        let mut store = self.store.lock().unwrap();
-        if let Some(rec) = store.records.remove(key) {
-            let _ = fs::remove_dir_all(self.snap_dir(rec.id));
-            self.persist(&store)?;
+        let removed_tree = {
+            let mut store = self.store.lock().unwrap();
+            if let Some(rec) = store.records.remove(key) {
+                let _ = fs::remove_dir_all(self.snap_dir(rec.id));
+                self.persist(&store)?;
+                rec.layr_tree_id
+            } else {
+                None
+            }
+        };
+        if let Some(tree_id) = removed_tree {
+            let holder_id = format!("snap:{key}");
+            match &self.engine {
+                Some(eng) => { eng.release_ro_lease(&holder_id, Some(&tree_id)); }
+                None => {
+                    let _ = node_ro_release(
+                        &self.cfg.node_socket,
+                        &RoReleaseRequest { holder_id, tree_id: Some(tree_id) },
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -275,13 +286,21 @@ impl SnapshotterState {
 
 /// Start the `containerd` v2 proxy snapshotter gRPC server over Unix domain socket.
 pub async fn run_snapshotter_server(cfg: SnapshotterConfig) -> Result<()> {
+    run_snapshotter_server_with_engine(cfg, None).await
+}
+
+/// Start the `containerd` snapshotter sharing an in-process `NodeImageEngine` when provided.
+pub async fn run_snapshotter_server_with_engine(
+    cfg: SnapshotterConfig,
+    engine: Option<Arc<NodeImageEngine>>,
+) -> Result<()> {
     if let Some(parent) = cfg.socket_path.parent() {
         fs::create_dir_all(parent)?;
     }
     if cfg.socket_path.exists() {
         let _ = fs::remove_file(&cfg.socket_path);
     }
-    let state = Arc::new(SnapshotterState::load(cfg.clone())?);
+    let state = Arc::new(SnapshotterState::load(cfg.clone(), engine)?);
     let listener = UnixListener::bind(&cfg.socket_path)
         .with_context(|| format!("bind snapshotter socket {}", cfg.socket_path.display()))?;
     eprintln!(

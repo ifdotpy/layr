@@ -276,6 +276,8 @@ pub struct CacheEntryRecord {
     pub os: String,
     pub arch: String,
     pub toolchain: String,
+    #[serde(default = "layr_core::db::default_cache_format")]
+    pub format: String,
     pub tree_id: String,
     pub baseline_mtime: i64,
     pub bytes: u64,
@@ -503,11 +505,11 @@ pub fn read_project_meta_snapshot(
         let cache_entries = if include_caches {
             query_rows(
                 conn,
-                "SELECT commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at
+                "SELECT commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at, format
                  FROM cache_entries ORDER BY last_used_at DESC",
                 |r| Ok(CacheEntryRecord {
                     commit_oid: r.get(0)?, cache_name: r.get(1)?, os: r.get(2)?, arch: r.get(3)?,
-                    toolchain: r.get(4)?, tree_id: r.get(5)?, baseline_mtime: r.get(6)?,
+                    toolchain: r.get(4)?, format: r.get(10)?, tree_id: r.get(5)?, baseline_mtime: r.get(6)?,
                     bytes: r.get::<_, i64>(7)?.max(0) as u64, created_at: r.get(8)?, last_used_at: r.get(9)?,
                 }),
             )?
@@ -1017,7 +1019,7 @@ pub(crate) fn apply_project_meta_checked(
             let tree_id = layr_objects::ObjectId::from_hex(&ce.tree_id).map_err(|e| anyhow::anyhow!("invalid cache tree_id: {e}"))?;
             layr_core::db::WarmCacheAttach {
                 cache_name: ce.cache_name.clone(), os: ce.os.clone(), arch: ce.arch.clone(),
-                toolchain: ce.toolchain.clone(), tree_id, baseline_mtime: ce.baseline_mtime, bytes: ce.bytes,
+                toolchain: ce.toolchain.clone(), format: ce.format.clone(), tree_id, baseline_mtime: ce.baseline_mtime, bytes: ce.bytes,
             }.apply_synced_tx(tx, &ce.commit_oid, ce.created_at, ce.last_used_at)?;
             resp.accepted_caches += 1;
         }
@@ -1134,6 +1136,7 @@ struct ServerState {
     home: PathBuf,
     pool: ObjectPool,
     gc: Arc<GcCoordinator>,
+    policy: Arc<crate::policy::StorePolicyState>,
     pair_state: Option<Arc<PeerPairState>>,
     remote_run_handler: Option<RemoteRunHandler>,
     metrics: ServerMetrics,
@@ -1143,6 +1146,7 @@ struct ServerState {
 pub struct PeerServer {
     local_addr: SocketAddr,
     gc: Arc<GcCoordinator>,
+    policy: Arc<crate::policy::StorePolicyState>,
     pair_state: Option<Arc<PeerPairState>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -1153,13 +1157,21 @@ impl PeerServer {
     pub async fn bind(
         home: impl AsRef<Path>, listen_addr: &str, pair_state: Option<Arc<PeerPairState>>, remote_run_handler: Option<RemoteRunHandler>,
     ) -> Result<Self> {
+        Self::bind_with_policy(home, listen_addr, pair_state, remote_run_handler, crate::policy::StorePolicy::default()).await
+    }
+
+    pub async fn bind_with_policy(
+        home: impl AsRef<Path>, listen_addr: &str, pair_state: Option<Arc<PeerPairState>>,
+        remote_run_handler: Option<RemoteRunHandler>, store_policy: crate::policy::StorePolicy,
+    ) -> Result<Self> {
         let home = home.as_ref().to_path_buf();
         let _ = GlobalConfig::load_or_init(&home)?;
         let pool = ObjectPool::open(home.join("objects"))?;
         let gc = Arc::new(GcCoordinator::new());
+        let policy = Arc::new(crate::policy::StorePolicyState::new(store_policy));
         let listener = TcpListener::bind(listen_addr).await.with_context(|| format!("bind PeerServer on {listen_addr}"))?;
         let local_addr = listener.local_addr()?;
-        let state = Arc::new(ServerState { home, pool, gc: gc.clone(), pair_state: pair_state.clone(), remote_run_handler, metrics: ServerMetrics::new() });
+        let state = Arc::new(ServerState { home, pool, gc: gc.clone(), policy: policy.clone(), pair_state: pair_state.clone(), remote_run_handler, metrics: ServerMetrics::new() });
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             loop {
@@ -1180,13 +1192,14 @@ impl PeerServer {
                 }
             }
         });
-        Ok(Self { local_addr, gc, pair_state, shutdown_tx: Some(shutdown_tx), task: Some(task) })
+        Ok(Self { local_addr, gc, policy, pair_state, shutdown_tx: Some(shutdown_tx), task: Some(task) })
     }
     pub fn local_addr(&self) -> SocketAddr { self.local_addr }
     pub fn http_url(&self) -> String { format!("http://{}", self.local_addr) }
     pub fn peer_url(&self) -> String { format!("peer://{}", self.local_addr) }
     pub fn pair_state(&self) -> Option<Arc<PeerPairState>> { self.pair_state.clone() }
     pub fn gc_coordinator(&self) -> Arc<GcCoordinator> { self.gc.clone() }
+    pub fn policy_state(&self) -> Arc<crate::policy::StorePolicyState> { self.policy.clone() }
     /// Gracefully stop accepting new connections.
     pub fn shutdown(mut self) { self.stop_inner(); }
     fn stop_inner(&mut self) {
@@ -1352,6 +1365,13 @@ async fn dispatch_request(
             Ok(r)
         }
     };
+
+    if let Some(sub) = path.strip_prefix("/v2/admin/") {
+        let _peer = auth(None, if method == Method::GET { "read" } else { "write" })?;
+        let body = crate::policy::handle_admin_endpoint(&method, sub, &body_bytes, &state.home, &state.pool, &state.gc, &state.policy)
+            .await.map_err(|(s, m)| HttpError::new(s, m))?;
+        return Ok(Response::builder().status(StatusCode::OK).header("content-type", "application/json").body(Full::new(Bytes::from(body))).expect("build admin response"));
+    }
 
     // 3. POST /v2/objects/has
     if method == Method::POST && path == "/v2/objects/has" {
@@ -1550,10 +1570,17 @@ async fn dispatch_request(
                 }
                 (Method::POST, "push") => {
                     let (peer, push_req, _gc_guard) = (auth(Some(project), "write")?, parse_body_json::<ProjectPushRequest>(&body_bytes, "ProjectPushRequest")?, state.gc.read_owned().await);
+                    if let Err(msg) = state.policy.policy.validate_push_entries(&push_req.cache_entries) {
+                        return Err(HttpError::new(StatusCode::PAYLOAD_TOO_LARGE, msg));
+                    }
                     let repo = open_or_init_repo(project, &peer)?;
                     let source = format!("peer {} ({})", peer.name, layr_core::short_oid(&peer.peer_id));
                     let resp = apply_project_meta_checked(&repo, &push_req, Some(&peer), &source)?;
                     for why in &resp.refused_refs { eprintln!("layr peer: refused ref from {source} for '{project}': {why}"); }
+                    if !push_req.cache_entries.is_empty() && state.policy.policy.max_pool_bytes > 0 {
+                        let (_, pool_bytes) = state.metrics.pool_stats(state.pool.clone()).await;
+                        state.policy.maybe_signal_watermark(pool_bytes);
+                    }
                     return Ok(json_response(StatusCode::OK, &resp));
                 }
                 (Method::POST, "run") => {
@@ -1683,64 +1710,28 @@ impl PeerClient {
         req.send().await.with_context(|| format!("HTTP request {url}"))
     }
 
-    async fn send_signed(
-        &self,
-        method: reqwest::Method,
-        path_and_query: &str,
-        body: Vec<u8>,
-        content_type: Option<&str>,
-    ) -> Result<reqwest::Response> {
+    pub(crate) async fn send_signed(&self, method: reqwest::Method, path_and_query: &str, body: Vec<u8>, content_type: Option<&str>) -> Result<reqwest::Response> {
         self.send_signed_extra(method, path_and_query, body, content_type, &[]).await
     }
-
-    async fn ensure_ok(resp: reqwest::Response, label: &str) -> Result<reqwest::Response> {
+    pub(crate) async fn ensure_ok(resp: reqwest::Response, label: &str) -> Result<reqwest::Response> {
         let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            bail!("{label} failed ({status}): {}", text.trim());
-        }
+        if !status.is_success() { bail!("{label} failed ({status}): {}", resp.text().await.unwrap_or_default().trim()); }
         Ok(resp)
     }
-
     async fn get_opt_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
         let resp = self.send_signed(reqwest::Method::GET, path, Vec::new(), None).await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        let resp = Self::ensure_ok(resp, &format!("GET {path}")).await?;
-        Ok(Some(resp.bytes().await?.to_vec()))
+        if resp.status() == reqwest::StatusCode::NOT_FOUND { return Ok(None); }
+        Ok(Some(Self::ensure_ok(resp, &format!("GET {path}")).await?.bytes().await?.to_vec()))
     }
-
-    async fn post_signed_json<Req: Serialize + ?Sized, Resp: for<'de> Deserialize<'de>>(
-        &self,
-        path: &str,
-        req: &Req,
-        decode_label: &'static str,
-    ) -> Result<Resp> {
-        let resp = self
-            .send_signed(reqwest::Method::POST, path, serde_json::to_vec(req)?, Some("application/json"))
-            .await?;
-        Self::ensure_ok(resp, &format!("POST {path}"))
-            .await?
-            .json()
-            .await
-            .context(decode_label)
+    pub(crate) async fn post_signed_json<Req: Serialize + ?Sized, Resp: for<'de> Deserialize<'de>>(&self, path: &str, req: &Req, decode_label: &'static str) -> Result<Resp> {
+        let resp = self.send_signed(reqwest::Method::POST, path, serde_json::to_vec(req)?, Some("application/json")).await?;
+        Self::ensure_ok(resp, &format!("POST {path}")).await?.json().await.context(decode_label)
     }
-
-    fn project_meta_path(
-        project: &str,
-        layers: Option<&[String]>,
-        include_caches: bool,
-        since_ts: Option<i64>,
-    ) -> String {
+    fn project_meta_path(project: &str, layers: Option<&[String]>, include_caches: bool, since_ts: Option<i64>) -> String {
         let mut params = Vec::new();
-        if let Some(ls) = layers.filter(|l| !l.is_empty()) {
-            params.push(format!("layers={}", ls.join(",")));
-        }
+        if let Some(ls) = layers.filter(|l| !l.is_empty()) { params.push(format!("layers={}", ls.join(","))); }
         params.push(format!("include_caches={}", usize::from(include_caches)));
-        if let Some(ts) = since_ts {
-            params.push(format!("since_ts={ts}"));
-        }
+        if let Some(ts) = since_ts { params.push(format!("since_ts={ts}")); }
         format!("/v2/projects/{project}/meta?{}", params.join("&"))
     }
 
@@ -1877,7 +1868,7 @@ impl PeerClient {
 
     // --- Blocking Wrappers (safe inside or outside Tokio runtimes) ---
 
-    fn run_blocking<F, Fut, T>(&self, f: F) -> T
+    pub(crate) fn run_blocking<F, Fut, T>(&self, f: F) -> T
     where
         F: FnOnce(Self) -> Fut,
         Fut: std::future::Future<Output = T> + Send + 'static,
