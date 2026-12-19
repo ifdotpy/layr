@@ -880,7 +880,7 @@ pub(crate) fn apply_project_meta_checked(
 
     // 2. Apply all metadata in a single fast millisecond transaction.
     let mut resp = ProjectPushResponse::default();
-    let res: Result<()> = repo.db.write(|tx| {
+    let res: Result<bool> = repo.db.write(|tx| {
         // Atomic CAS precondition for `layr push --expect` checked inside the write transaction.
         if let Some(ref exp_main) = req.expected_main_oid {
             let cur_main: Option<String> = tx
@@ -1011,6 +1011,7 @@ pub(crate) fn apply_project_meta_checked(
             }
         }
         Repo::record_synced_refs_tx(tx, source, &before_refs, &moved)?;
+        let main_moved = moved.iter().any(|(name, _, _)| name == "refs/heads/main");
 
         for ce in &req.cache_entries {
             let tree_id = layr_objects::ObjectId::from_hex(&ce.tree_id).map_err(|e| anyhow::anyhow!("invalid cache tree_id: {e}"))?;
@@ -1029,16 +1030,16 @@ pub(crate) fn apply_project_meta_checked(
             )?;
             resp.accepted_action_caches += 1;
         }
-        Ok(())
+        Ok(main_moved)
     });
-    res.map_err(|e| {
+    let main_moved = res.map_err(|e| {
         let msg = e.to_string();
         if msg.contains("immutable") || msg.contains("protected ref") { HttpError::forbidden(msg) }
         else if msg.contains("invalid Git ref name") { HttpError::bad_request(msg) }
         else if msg.contains("push lease mismatch") { HttpError { status: StatusCode::CONFLICT, message: msg } }
         else { HttpError::internal(e) }
     })?;
-    if req.refs.iter().any(|r| r.layer == "main" && r.name == "refs/heads/main") {
+    if main_moved {
         repo.sync_main_mirrors();
     }
     Ok(resp)
