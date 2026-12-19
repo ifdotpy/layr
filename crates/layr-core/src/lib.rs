@@ -3840,4 +3840,72 @@ url = "git://example.com/repo.git"
             .unwrap();
         assert_eq!(found_path.iter().map(|c| c.oid.as_str()).collect::<Vec<_>>(), vec![oids[4].as_str()]);
     }
+
+    #[test]
+    fn prune_corrupt_cache_entries_and_disk_quota_helpers() {
+        use std::collections::{BTreeMap, HashSet};
+        use std::time::Duration;
+        let home = std::env::temp_dir().join(format!("layr-corrupt-cache-gc-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&home).unwrap();
+        let repo = Repo::init(&home, "app").unwrap();
+        let good_chunk = repo.pool.put_blob(b"good-chunk-bytes").unwrap();
+        let good_manifest = repo.pool.put_chunked_manifest(16, vec![good_chunk]).unwrap();
+        let mut good_entries = BTreeMap::new();
+        good_entries.insert(
+            "image.erofs".to_string(),
+            layr_objects::TreeEntry {
+                name: "image.erofs".into(), kind: layr_objects::EntryKind::File, object_id: Some(good_manifest),
+                git_oid: None, mode: 0o644, size: 16, mtime: 1, mtime_nsec: 0, epoch_mtime: false, symlink_target: None,
+            },
+        );
+        let good_tree = repo.pool.put_blob(&layr_objects::Tree { entries: good_entries }.encode().unwrap()).unwrap();
+
+        let bad_chunk = repo.pool.put_blob(b"bad-chunk-to-delete").unwrap();
+        let bad_manifest = repo.pool.put_chunked_manifest(19, vec![bad_chunk]).unwrap();
+        let mut bad_entries = BTreeMap::new();
+        bad_entries.insert(
+            "image.erofs".to_string(),
+            layr_objects::TreeEntry {
+                name: "image.erofs".into(), kind: layr_objects::EntryKind::File, object_id: Some(bad_manifest),
+                git_oid: None, mode: 0o644, size: 19, mtime: 1, mtime_nsec: 0, epoch_mtime: false, symlink_target: None,
+            },
+        );
+        let bad_tree = repo.pool.put_blob(&layr_objects::Tree { entries: bad_entries }.encode().unwrap()).unwrap();
+        // Simulate a missing chunk on disk + an unreferenced orphan blob.
+        fs::remove_file(repo.pool.blob_path(&bad_chunk)).unwrap();
+        let orphan = repo.pool.put_blob(b"orphan-blob").unwrap();
+
+        let old_ts = now_unix() - 3600;
+        repo.db.write(|tx| {
+            tx.execute(
+                "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at)
+                 VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'target-erofs', 'linux', 'aarch64', 'rustc-1', ?1, 1, 100, ?2, ?2),
+                       ('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'target-erofs', 'linux', 'aarch64', 'rustc-1', ?3, 1, 100, ?4, ?4)",
+                rusqlite::params![good_tree.to_hex(), old_ts + 10, bad_tree.to_hex(), old_ts],
+            )?;
+            tx.execute(
+                "INSERT INTO action_cache(key, object_id, bytes, created_at, last_used_at)
+                 VALUES('a1', ?1, 50, 10, 10), ('a2', ?1, 60, 20, 20), ('a3', ?1, 70, 30, 30)",
+                rusqlite::params![good_chunk.to_hex()],
+            )?;
+            Ok(())
+        }).unwrap();
+
+        // Fail-closed GC skips blob sweep while bad_tree is referenced.
+        let stalled = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
+        assert_eq!(stalled.scanned_objects, 0);
+
+        // Self-healing prunes bad_tree while preserving good_tree; subsequent GC sweeps orphan + bad_manifest + bad_tree.
+        let pruned = Repo::prune_corrupt_cache_entries(&home, Duration::from_secs(600), &HashSet::new()).unwrap();
+        assert_eq!(pruned, 1);
+        let healed = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
+        assert!(healed.scanned_objects > 0 && !repo.pool.has_blob(&orphan), "{healed:?}");
+        assert!(repo.pool.has_blob(&good_tree) && repo.pool.has_blob(&good_chunk));
+
+        // LRU action cache budget trims oldest entries (a1, a2) leaving a3 (70 bytes <= 100).
+        assert_eq!(repo.db.prune_action_cache_to_bytes(100).unwrap(), 2);
+        // Only 1 cache_entries row remains -> prune_oldest_cache_entry_keeping_one keeps it!
+        assert!(!repo.db.prune_oldest_cache_entry_keeping_one().unwrap());
+        let _ = fs::remove_dir_all(&home);
+    }
 }

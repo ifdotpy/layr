@@ -407,7 +407,8 @@ pub fn cmd_cache_save(
         saved += 1;
         let platform = layr_cache::PlatformKey::for_workspace(&decl.adapter, &root);
         let (entry, skip, can_image) = if erofs_only {
-            let ok = CacheManager::can_publish_clean_image(&repo, &root, &dir, !external, &head, cname, decl, &platform, &mut checks)?;
+            let ok = (external && CacheManager::is_node_overlay_mount(&dir))
+                || CacheManager::can_publish_clean_image(&repo, &root, &dir, !external, &head, cname, decl, &platform, &mut checks)?;
             let sk = (!ok).then(|| layr_cache::SkippedSave {
                 cache_name: cname.clone(), requested_commit: head.clone(), reason: layr_cache::SkipReason::Image,
                 origin_commit: layr_cache::CacheOriginMeta::load(&dir).ok().flatten().as_ref().and_then(|m| m.commit()).map(str::to_owned),

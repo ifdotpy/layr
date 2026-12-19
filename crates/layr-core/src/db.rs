@@ -422,6 +422,56 @@ impl ProjectDb {
         })
     }
 
+    /// Prune least-recently-used `action_cache` rows until total retained bytes <= `max_bytes`.
+    pub fn prune_action_cache_to_bytes(&self, max_bytes: u64) -> Result<usize> {
+        self.write(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT key, bytes FROM action_cache ORDER BY last_used_at ASC, created_at ASC, rowid ASC",
+            )?;
+            let rows: Vec<(String, u64)> = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)))?
+                .collect::<std::result::Result<_, _>>()?;
+            drop(stmt);
+            let mut total: u64 = rows.iter().map(|(_, b)| *b).sum();
+            let mut deleted = 0usize;
+            for (key, bytes) in rows {
+                if total <= max_bytes {
+                    break;
+                }
+                deleted += tx.execute("DELETE FROM action_cache WHERE key = ?1", rusqlite::params![key])?;
+                total = total.saturating_sub(bytes);
+            }
+            Ok(deleted)
+        })
+    }
+
+    /// Delete the single oldest `cache_entries` row whose bucket still has more than 1 entry,
+    /// returning `true` if a row was removed. Always preserves the newest entry in every bucket.
+    pub fn prune_oldest_cache_entry_keeping_one(&self) -> Result<bool> {
+        self.write(|tx| {
+            let victim: Option<i64> = tx
+                .query_row(
+                    "SELECT rowid FROM (
+                         SELECT rowid, last_used_at, created_at,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY cache_name, os, arch,
+                                        CASE WHEN toolchain LIKE 'v3/%' THEN substr(toolchain, 4) ELSE toolchain END
+                                    ORDER BY created_at DESC, last_used_at DESC, rowid DESC
+                                ) AS rn
+                         FROM cache_entries
+                     )
+                     WHERE rn > 1
+                     ORDER BY last_used_at ASC, created_at ASC, rowid ASC
+                     LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            let Some(rowid) = victim else { return Ok(false); };
+            Ok(tx.execute("DELETE FROM cache_entries WHERE rowid = ?1", rusqlite::params![rowid])? > 0)
+        })
+    }
+
     pub fn connect(&self) -> Result<Connection> {
         let mut conn = Connection::open(&self.path)
             .with_context(|| format!("open sqlite {}", self.path.display()))?;

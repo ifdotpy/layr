@@ -645,17 +645,30 @@ impl CacheManager {
         Ok(out)
     }
 
-    /// Resolve a declared cache dir safely, permitting only the managed symlink to `caches/<scope>/...`.
+    /// True when `target` is a real `<pod_dir>/merged` overlayfs directory created by
+    /// `layr-node-daemon` (with sibling `upper/` and `work/` directories).
+    pub fn is_node_overlay_mount(target: &Path) -> bool {
+        target.is_absolute()
+            && target.file_name().is_some_and(|n| n == "merged")
+            && target.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && target.parent().is_some_and(|p| p.join("upper").is_dir() && p.join("work").is_dir())
+    }
+
+    /// Resolve a declared cache dir safely, permitting only the managed symlink to `caches/<scope>/...`
+    /// (or, for external Git workspaces, an active `layr-node-daemon` overlay mount `<pod_dir>/merged`).
     pub fn declared_dir(repo: &Repo, root: &Path, scope: Option<&str>, name: &str, decl: &CacheDecl) -> Result<PathBuf> {
         Repo::validate_workspace_rel_path(root, &decl.path)?;
         let dir = root.join(&decl.path);
         if !dir.is_symlink() { return Ok(dir); }
+        let target = fs::read_link(&dir)?;
         if let Some(scope) = scope {
             let backing = cache_native_dir(&repo.project_dir, scope, name, &decl.path);
-            if fs::read_link(&dir)? == backing {
+            if target == backing {
                 validate_cache_dir(repo, &backing)?;
                 return Ok(backing);
             }
+        } else if Self::is_node_overlay_mount(&target) {
+            return Ok(target);
         }
         bail!("unsafe cache dir {}", dir.display())
     }

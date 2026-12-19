@@ -67,6 +67,60 @@ impl Repo {
         pool.sweep_unreferenced_opts(&live_blobs, &live_git, grace, complete_blob_mark, complete_git_mark)
     }
 
+    /// Prune `cache_entries` rows older than `grace` (and not pinned) whose backing `tree_id`
+    /// or referenced blobs/chunks are missing from `<home>/objects`. Prevents a single corrupt
+    /// entry from stalling fail-closed background GC indefinitely.
+    pub fn prune_corrupt_cache_entries(
+        home: impl AsRef<Path>,
+        grace: Duration,
+        pinned_blobs: &HashSet<ObjectId>,
+    ) -> Result<usize> {
+        let home = home.as_ref();
+        let pool = ObjectPool::open(home.join("objects"))?;
+        let cutoff = crate::now_unix().saturating_sub(grace.as_secs().min(i64::MAX as u64) as i64);
+        let (project_dirs, _) = discover_project_dirs(&home.join("projects"));
+        let mut pruned = 0usize;
+        for pdir in project_dirs {
+            let db_path = pdir.join("meta.sqlite");
+            if !db_path.is_file() { continue; }
+            let pname = pdir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let Ok(db) = crate::ProjectDb::open_existing(&db_path) else { continue; };
+            let rows: Vec<(i64, String, String, String, i64)> = db.read(|conn| {
+                let mut stmt = conn.prepare("SELECT rowid, commit_oid, cache_name, tree_id, created_at FROM cache_entries")?;
+                let out = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(out)
+            }).unwrap_or_default();
+            let mut bad_rowids = Vec::new();
+            for (rowid, commit_oid, cache_name, tree_hex, created_at) in rows {
+                if created_at > cutoff { continue; }
+                let Ok(tid) = ObjectId::from_hex(&tree_hex) else {
+                    bad_rowids.push((rowid, commit_oid, cache_name));
+                    continue;
+                };
+                if pinned_blobs.contains(&tid) { continue; }
+                let mut seen = HashSet::new();
+                if !cache_tree_objects_complete(&pool, &tid, &mut seen) {
+                    bad_rowids.push((rowid, commit_oid, cache_name));
+                }
+            }
+            if bad_rowids.is_empty() { continue; }
+            let deleted = db.write(|tx| {
+                let mut n = 0usize;
+                for (rowid, commit_oid, cache_name) in &bad_rowids {
+                    if tx.execute("DELETE FROM cache_entries WHERE rowid = ?1", rusqlite::params![rowid])? > 0 {
+                        eprintln!("Background GC: pruned corrupt cache entry {pname}/{cache_name}@{} (missing objects)", crate::short_oid(commit_oid));
+                        n += 1;
+                    }
+                }
+                Ok(n)
+            })?;
+            pruned += deleted;
+        }
+        Ok(pruned)
+    }
+
     /// Best-effort cleanup of stale ephemeral `<project_dir>/runs/run-*` directories older than `grace`.
     /// Never removes runs marked `.keep`, runs containing any mount point (`st_dev` mismatch or
     /// Linux `/proc/self/mountinfo` bind mount), or runs whose `.<run_id>.lock` is held.
@@ -921,6 +975,21 @@ fn collect_cache_tree_oids(pool: &ObjectPool, id: &ObjectId, out: &mut HashSet<O
         }
     }
     complete
+}
+
+fn cache_tree_objects_complete(pool: &ObjectPool, id: &ObjectId, seen: &mut HashSet<ObjectId>) -> bool {
+    if !seen.insert(*id) { return true; }
+    let Ok(raw) = pool.get_blob(id) else { return false; };
+    let Ok(tree) = Tree::decode(&raw) else { return false; };
+    for e in tree.entries.values() {
+        let Some(sub) = e.object_id else { continue; };
+        if e.kind == EntryKind::Dir {
+            if !cache_tree_objects_complete(pool, &sub, seen) { return false; }
+        } else if pool.collect_blob_closure(&sub, seen).is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 fn collect_debug_snapshot_blobs(dir: &Path, pool: &ObjectPool, live_blobs: &mut HashSet<ObjectId>) -> bool {
