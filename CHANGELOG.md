@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.17.1](https://github.com/ifdotpy/layr/compare/v2.17.0...v2.17.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **cli:** remove duplicate snapshotter Clap args in daemon start ([#531](https://github.com/ifdotpy/layr/issues/531)) ([5a6a225](https://github.com/ifdotpy/layr/commit/5a6a225f6ac4bfd67a2d970ec047e5ed66d4eaa8))
+* **cli:** remove duplicate snapshotter Clap args in daemon start and add debug_assert test ([5a6a225](https://github.com/ifdotpy/layr/commit/5a6a225f6ac4bfd67a2d970ec047e5ed66d4eaa8))
+
 ## [2.17.0](https://github.com/ifdotpy/layr/compare/v2.16.3...v2.17.0) (2026-12-19)
 
 
