@@ -691,4 +691,41 @@ fn legacy_node_restore_rejects_missing_hash_absent_sidecar_and_shrinkwrap_none()
     let rep_sw = restore(&line_sw_b, "sw_child", &decl_child);
     assert!(rep_sw.cold_fallback && !rep_sw.warm_hit, "legacy shrinkwrap lockfile_hash=none must go cold: {rep_sw:?}");
     assert!(!rep_sw.native_dir.join("dep").exists(), "stale nested dep@1.0.0 must not be installed");
+
+    // 3. Deleted symlinked legacy input (npm-shrinkwrap.json -> locks/a.json with unchanged
+    //    package-lock.json): a committed symlink must never match workspace absence.
+    #[cfg(unix)]
+    {
+        let _ = fs::remove_file(ws.join("npm-shrinkwrap.json"));
+        let _ = fs::remove_dir_all(ws.join("node_modules"));
+        fs::create_dir_all(ws.join("locks")).unwrap();
+        fs::write(ws.join("locks/a.json"), sw_a).unwrap();
+        fs::write(ws.join("package-lock.json"), sw_b).unwrap();
+        std::os::unix::fs::symlink("locks/a.json", ws.join("npm-shrinkwrap.json")).unwrap();
+        let commit_link_a = snap("SW-LINK-A");
+        // Legacy 2.15.x hashed only package-lock.json (ignoring npm-shrinkwrap.json).
+        let mut h = blake3::Hasher::new();
+        for p in [b"".as_slice(), b"package-lock.json", &[0], &(sw_b.len() as u64).to_le_bytes(), sw_b] { h.update(p); }
+        let pkg_lock_legacy = hex::encode(h.finalize().as_bytes());
+        let link_meta = CacheOriginMeta { adapter: "npm".into(), version: 0, lockfile_hash: Some(pkg_lock_legacy), baseline_mtime: 1_700_000_000, ..Default::default() };
+        let _ = fs::remove_file(child_src.join(crate::CACHE_META_FILE));
+        link_meta.save(&child_src).unwrap();
+        let (tree_id, bytes) = repo.pool.ingest_dir_as_cache_tree(&child_src).unwrap();
+        let rec = crate::CacheEntryRecord {
+            commit_oid: commit_link_a, cache_name: "sw_link_child".into(),
+            os: npm_platform.os.clone(), arch: npm_platform.arch.clone(), toolchain: npm_platform.raw().toolchain,
+            tree_id, baseline_mtime: 1_700_000_000, bytes, created_at: 1_700_000_000, last_used_at: 1_700_000_000,
+        };
+        CacheManager::record_entry(&repo, &rec).unwrap();
+
+        fs::remove_file(ws.join("npm-shrinkwrap.json")).unwrap();
+        fs::create_dir_all(ws.join("node_modules/dep")).unwrap();
+        fs::write(ws.join("node_modules/.package-lock.json"), sw_b).unwrap();
+        fs::write(ws.join("node_modules/dep/package.json"), br#"{"name":"dep","version":"2.0.0"}"#).unwrap();
+        snap("SW-LINK-B");
+        let line_link_b = repo.get_line("main").unwrap().unwrap();
+        let rep_link = restore(&line_link_b, "sw_link_child", &decl_child);
+        assert!(rep_link.cold_fallback && !rep_link.warm_hit, "deleted symlinked shrinkwrap must go cold: {rep_link:?}");
+        assert!(!rep_link.native_dir.join("dep").exists(), "stale nested dep@1.0.0 must not be installed after symlink delete");
+    }
 }

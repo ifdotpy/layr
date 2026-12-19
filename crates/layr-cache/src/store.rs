@@ -3,7 +3,7 @@
 
 use crate::adapters::{
     adapter_for_name, adapter_known_non_mtime, clamp_baseline_mtime, dir_disk_usage, legacy_rows_enabled,
-    node::{installed, installed_at, InstallChecks},
+    node::{installed, installed_at, InstallChecks, NO_LOCKFILE_SENTINEL},
     raw_toolchain, stamp_to_system_time, CacheOriginMeta, RelocateContext, RelocateReport, Stamp,
     CACHE_META_FILE, ORIGIN_VERSION,
 };
@@ -1614,7 +1614,7 @@ fn check_row(dir: &Path, workspace_root: &Path, history: History<'_>, commit: &s
                 .ok_or_else(|| anyhow!("row_mismatch: legacy install missing recorded lockfile hash"))?;
             let staged = installed_at(&decl.adapter.to_ascii_lowercase(), workspace_root, Path::new(&decl.path), dir)
                 .ok_or_else(|| anyhow!("row_mismatch: legacy install does not match workspace lockfile"))?;
-            if saved == "none" && (staged.has_manifests || staged.unhashed_legacy_oids.values().any(Option::is_some)) {
+            if saved == NO_LOCKFILE_SENTINEL && (staged.has_manifests || staged.unhashed_legacy_oids.values().any(Option::is_some)) {
                 bail!("row_mismatch: legacy lockless cache cannot verify package manifests or shrinkwrap");
             }
             if saved != staged.legacy_id && saved != staged.v3_id {
@@ -1626,8 +1626,7 @@ fn check_row(dir: &Path, workspace_root: &Path, history: History<'_>, commit: &s
             let listing = history.listing(commit)
                 .map_err(|_| anyhow!("row_mismatch: cannot verify legacy install manifests for commit {commit}"))?;
             for (mpath, ws_oid) in &staged.unhashed_legacy_oids {
-                let commit_oid = listing.get(mpath).filter(|(_, is_link)| !*is_link).map(|(oid, _)| *oid);
-                if commit_oid != *ws_oid {
+                if listing.get(mpath).copied() != ws_oid.map(|oid| (oid, false)) {
                     bail!("row_mismatch: legacy install input '{mpath}' changed since cached commit");
                 }
             }
