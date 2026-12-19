@@ -558,6 +558,10 @@ fn package_fingerprint_dirs_in(cache_dir: &Path, profile: &Path, pkg: &str) -> V
     found
 }
 
+pub(super) fn is_abs_dep_path(p: &str) -> bool {
+    p.starts_with('/') || (p.len() >= 3 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':')
+}
+
 fn collect_cargo_pkg_dirs(root: &Path, ws_rel: Option<&str>, work: &[(PathBuf, CargoFileKind)], new_prefix: &str, old_prefix: Option<&str>) -> BTreeMap<String, Vec<String>> {
     let (mut map, mut has_pkg) = (BTreeMap::<String, Vec<String>>::new(), BTreeMap::<String, bool>::new());
     let (mut saw_ws, mut saw_ext) = (HashSet::<String>::new(), HashSet::<String>::new());
@@ -572,7 +576,7 @@ fn collect_cargo_pkg_dirs(root: &Path, ws_rel: Option<&str>, work: &[(PathBuf, C
         for line in text.lines() {
             let Some(colon) = find_makefile_rule_colon(line) else { continue };
             tokenize_makefile_prereqs(&line[colon + 1..], false, |tok| {
-                let is_abs = tok.starts_with('/') || (tok.len() >= 3 && tok.as_bytes()[0].is_ascii_alphabetic() && tok.as_bytes()[1] == b':');
+                let is_abs = is_abs_dep_path(&tok);
                 let rel = tok.strip_prefix(new_prefix).and_then(|r| r.strip_prefix('/')).map(str::to_owned)
                     .or_else(|| old_prefix.and_then(|o| tok.strip_prefix(o)).and_then(|r| r.strip_prefix('/')).map(str::to_owned))
                     .or_else(|| (!is_abs).then(|| match ws_rel { Some(w) => format!("{w}/{tok}"), None => tok.clone() }));
@@ -598,42 +602,31 @@ fn collect_cargo_pkg_dirs(root: &Path, ws_rel: Option<&str>, work: &[(PathBuf, C
             });
         }
     }
-    for pkg in saw_ext {
-        if !saw_ws.contains(&pkg) { map.entry(pkg).or_default(); }
-    }
+    for pkg in saw_ext { if !saw_ws.contains(&pkg) { map.entry(pkg).or_default(); } }
     map
 }
 
 fn fingerprint_json_hits(
     val: &Value, root: &Path, new_prefix: &str, old_prefix: Option<&str>, pkg_scope: Option<&[String]>, unbumpable: &[String],
 ) -> Option<String> {
+    let check_bases = |q: &str, bases: &[String]| {
+        bases.iter().find_map(|b| dep_matches_unbumpable(q, root, new_prefix, old_prefix, Some(b), unbumpable, false)).map(str::to_owned)
+    };
     for item in val.get("local")?.as_array()? {
         if item.get("Precalculated").and_then(Value::as_str).is_some_and(|s| s.contains("s (")) {
             match pkg_scope {
                 Some([]) => continue,
-                Some(bases) => {
-                    for b in bases {
-                        if let Some(u) = dep_matches_unbumpable(".", root, new_prefix, old_prefix, Some(b), unbumpable, false) {
-                            return Some(u.to_owned());
-                        }
-                    }
-                    continue;
-                }
+                Some(bases) => if let Some(u) = check_bases(".", bases) { return Some(u); } else { continue; }
                 None => return Some(unbumpable[0].clone()),
             }
         }
         let Some(paths) = item.get("RerunIfChanged").and_then(|r| r.get("paths")).and_then(Value::as_array) else { continue };
         for p in paths.iter().filter_map(Value::as_str) {
-            let rel_p = !p.starts_with('/') && !(p.len() >= 3 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':');
+            let rel_p = !is_abs_dep_path(p);
             match pkg_scope {
                 Some([]) if rel_p && !p.split(['/', '\\']).any(|s| s == "..") => continue,
                 Some(bases) if !bases.is_empty() && rel_p => {
-                    let q = if p.is_empty() { "." } else { p };
-                    for b in bases {
-                        if let Some(u) = dep_matches_unbumpable(q, root, new_prefix, old_prefix, Some(b), unbumpable, false) {
-                            return Some(u.to_owned());
-                        }
-                    }
+                    if let Some(u) = check_bases(if p.is_empty() { "." } else { p }, bases) { return Some(u); }
                     continue;
                 }
                 None if p.is_empty() || p == "." => return Some(unbumpable[0].clone()),

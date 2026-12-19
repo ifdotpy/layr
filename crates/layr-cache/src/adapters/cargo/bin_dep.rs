@@ -115,14 +115,11 @@ pub(super) fn cargo_binary_dep_hits<'a>(
         }
         let p = std::str::from_utf8(&data[range])?;
         if kind == BinDepKind::Package {
-            let rel_p = !p.starts_with('/') && !(p.len() >= 3 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':');
             match pkg_scope {
-                Some([]) if rel_p && !p.split(['/', '\\']).any(|s| s == "..") => continue,
+                Some([]) if !super::is_abs_dep_path(p) && !p.split(['/', '\\']).any(|s| s == "..") => continue,
                 Some(bases) if !bases.is_empty() => {
-                    for b in bases {
-                        if let Some(u) = dep_matches_unbumpable(p, root, new_prefix, old_prefix, Some(b), unbumpable, false) {
-                            return Ok(Some(u));
-                        }
+                    if let Some(u) = bases.iter().find_map(|b| dep_matches_unbumpable(p, root, new_prefix, old_prefix, Some(b), unbumpable, false)) {
+                        return Ok(Some(u));
                     }
                     continue;
                 }
