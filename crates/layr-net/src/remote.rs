@@ -627,7 +627,7 @@ pub fn sync_push_with_options(
                 if l.name != layr_core::MAIN_LAYER || l.visibility.is_encrypted() { filtered.insert(l.name); }
             }
             let expected_git_oid = expected_resolved.as_deref().map(GitOid::from_hex).transpose()?;
-            let (mut pushed_refs, mut pushed_ref_oids, mut pushed_main, mut synced_commits) = (0usize, BTreeMap::new(), false, 0usize);
+            let (mut pushed_refs, mut pushed_ref_oids, mut pushed_main, mut synced_commits, mut transferred_git) = (0usize, BTreeMap::new(), false, 0usize, 0usize);
             for r in repo.list_refs(Some(layr_core::MAIN_LAYER), None)? {
                 if (r.name != "refs/heads/main" && !r.name.starts_with("refs/tags/")) || layr_core::git::validate_strict_git_ref_name(&r.name).is_err() { continue; }
                 let oid = GitOid::from_hex(&r.target_oid)?;
@@ -637,7 +637,10 @@ pub fn sync_push_with_options(
                         Ok((oid, push_tracked(&repo.pool, url, &oid, &r.name, mode, lock)?))
                     })?;
                     pushed_main = true;
-                    synced_commits = match outcome { GitPushOutcome::UpToDate => 0, GitPushOutcome::Updated { pushed_commits } => pushed_commits };
+                    (synced_commits, transferred_git) = match outcome {
+                        GitPushOutcome::UpToDate => (0, 0),
+                        GitPushOutcome::Updated { pushed_commits, pushed_objects } => (pushed_commits, pushed_objects),
+                    };
                 } else {
                     git_push_public(&repo.pool, url, &oid, &r.name)?;
                 }
@@ -647,7 +650,7 @@ pub fn sync_push_with_options(
             if expected_git_oid.is_some() && !pushed_main {
                 bail!("cannot push with --expect: local ref 'refs/heads/main' not found");
             }
-            Ok(SyncReport { synced_commits, synced_refs: pushed_refs, filtered_layers: filtered.into_iter().collect(), pushed_ref_oids, ..SyncReport::new(remote_name, "git") })
+            Ok(SyncReport { transferred_git, synced_commits, synced_refs: pushed_refs, filtered_layers: filtered.into_iter().collect(), pushed_ref_oids, ..SyncReport::new(remote_name, "git") })
         }
         RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
             let allowed_layers = compute_allowed_layers(&policy, explicit_layers);

@@ -680,8 +680,13 @@ mod tests {
         let rep = sync_push(&repo_a, "origin", None).unwrap();
         assert_eq!(rep.transport, "git");
         assert_eq!(rep.synced_refs, 1);
+        assert!(rep.synced_commits >= 1);
+        assert!(rep.transferred_git >= 3, "expected pushed git objects >= 3, got {}", rep.transferred_git);
         assert_eq!(rep.synced_caches, 0);
         assert!(rep.filtered_layers.contains(&"private".to_string()));
+        let rep2 = sync_push(&repo_a, "origin", None).unwrap();
+        assert_eq!(rep2.synced_commits, 0);
+        assert_eq!(rep2.transferred_git, 0);
 
         // Verify canonical Git SHA-1 parity AND zero private file leakage in the bare repo!
         let rev_parse = Command::new("git")

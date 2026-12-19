@@ -517,8 +517,8 @@ pub fn git_push_public(
 pub enum GitPushOutcome {
     /// Remote ref already pointed at `local_oid` (0 new commits pushed).
     UpToDate,
-    /// Remote ref was created or updated with the exact commit count computed in the bridge.
-    Updated { pushed_commits: usize },
+    /// Remote ref was created or updated with the commit and object counts computed in the bridge.
+    Updated { pushed_commits: usize, pushed_objects: usize },
 }
 
 pub fn git_push_public_with_lease(
@@ -631,11 +631,11 @@ pub(crate) fn push_ref(
     }
 
     let porcelain = String::from_utf8_lossy(&status.stdout);
-    let rev_count = |spec: &str| -> Option<usize> {
+    let rev_count = |args: &[&str]| -> Option<usize> {
         let out = Command::new("git")
             .arg("--git-dir")
             .arg(&tmp)
-            .args(["rev-list", "--count", spec])
+            .args(args)
             .output()
             .ok()?;
         out.status
@@ -643,15 +643,17 @@ pub(crate) fn push_ref(
             .then(|| String::from_utf8_lossy(&out.stdout).trim().parse::<usize>().ok())
             .flatten()
     };
-    let mut outcome = GitPushOutcome::Updated { pushed_commits: 1 };
+    let mut outcome = GitPushOutcome::Updated { pushed_commits: 1, pushed_objects: 0 };
     for line in porcelain.lines() {
         let cols: Vec<&str> = line.split('\t').collect();
         if cols.len() >= 3 && cols[1].ends_with(remote_ref) {
             match cols[0] {
                 "=" => outcome = GitPushOutcome::UpToDate,
                 "*" => {
-                    let pushed_commits = rev_count(&local_oid.to_hex()).unwrap_or(1);
-                    outcome = GitPushOutcome::Updated { pushed_commits };
+                    let hex = local_oid.to_hex();
+                    let pushed_commits = rev_count(&["rev-list", "--count", &hex]).unwrap_or(1);
+                    let pushed_objects = rev_count(&["rev-list", "--objects", "--count", &hex]).unwrap_or(0);
+                    outcome = GitPushOutcome::Updated { pushed_commits, pushed_objects };
                 }
                 _ => {
                     let summary = cols[2].trim();
@@ -661,10 +663,10 @@ pub(crate) fn push_ref(
                         .map(|(old, _)| old.trim())
                         .filter(|s| !s.is_empty());
                     // Resolve the old OID strictly as a commit object in the bridge (never a tag/branch name).
-                    let pushed_commits = old_short
-                        .and_then(|old| rev_count(&format!("{old}^{{commit}}..{local_oid}")))
-                        .unwrap_or(1);
-                    outcome = GitPushOutcome::Updated { pushed_commits };
+                    let spec = old_short.map(|old| format!("{old}^{{commit}}..{local_oid}"));
+                    let pushed_commits = spec.as_deref().and_then(|s| rev_count(&["rev-list", "--count", s])).unwrap_or(1);
+                    let pushed_objects = spec.as_deref().and_then(|s| rev_count(&["rev-list", "--objects", "--count", s])).unwrap_or(0);
+                    outcome = GitPushOutcome::Updated { pushed_commits, pushed_objects };
                 }
             }
             break;

@@ -105,7 +105,7 @@ pub(super) fn cargo_binary_dep_hits<'a>(
     new_prefix: &str,
     old_prefix: Option<&str>,
     ws_rel: Option<&str>,
-    bases: &[String],
+    pkg_scope: Option<&[String]>,
     unbumpable: &'a [String],
 ) -> Result<Option<&'a str>> {
     let entries = parse_cargo_binary_dep(data).ok_or_else(|| anyhow::anyhow!("unsupported Cargo binary dep-info"))?;
@@ -114,13 +114,22 @@ pub(super) fn cargo_binary_dep_hits<'a>(
             continue;
         }
         let p = std::str::from_utf8(&data[range])?;
-        if kind == BinDepKind::Package && !bases.is_empty() {
-            for b in bases {
-                if let Some(u) = dep_matches_unbumpable(p, root, new_prefix, old_prefix, Some(b), unbumpable, false) {
-                    return Ok(Some(u));
+        if kind == BinDepKind::Package {
+            let rel_p = !p.starts_with('/') && !(p.len() >= 3 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':');
+            match pkg_scope {
+                Some([]) if rel_p && !p.split(['/', '\\']).any(|s| s == "..") => continue,
+                Some(bases) if !bases.is_empty() => {
+                    for b in bases {
+                        if let Some(u) = dep_matches_unbumpable(p, root, new_prefix, old_prefix, Some(b), unbumpable, false) {
+                            return Ok(Some(u));
+                        }
+                    }
+                    continue;
                 }
+                _ => {}
             }
-        } else if let Some(u) = dep_matches_unbumpable(p, root, new_prefix, old_prefix, ws_rel, unbumpable, kind == BinDepKind::Package) {
+        }
+        if let Some(u) = dep_matches_unbumpable(p, root, new_prefix, old_prefix, ws_rel, unbumpable, kind == BinDepKind::Package) {
             return Ok(Some(u));
         }
     }

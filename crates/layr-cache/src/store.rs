@@ -3,7 +3,7 @@
 
 use crate::adapters::{
     adapter_for_name, adapter_known_non_mtime, clamp_baseline_mtime, dir_disk_usage, legacy_rows_enabled,
-    node::{installed, installed_at, InstallChecks, NO_LOCKFILE_SENTINEL},
+    node::{installed, installed_at, legacy_lockfile_sidecar, InstallChecks, NO_LOCKFILE_SENTINEL},
     raw_toolchain, stamp_to_system_time, CacheOriginMeta, RelocateContext, RelocateReport, Stamp,
     CACHE_META_FILE, ORIGIN_VERSION,
 };
@@ -1628,15 +1628,23 @@ fn check_row(dir: &Path, workspace_root: &Path, history: History<'_>, commit: &s
             bail!("row_mismatch: incompatible legacy cache platform");
         }
         if evidence == Evidence::Install {
-            let saved = meta.as_ref().and_then(|m| m.lockfile_hash.as_deref())
-                .ok_or_else(|| anyhow!("row_mismatch: legacy install missing recorded lockfile hash"))?;
+            let saved = meta.as_ref().and_then(|m| m.lockfile_hash.clone())
+                .or_else(|| legacy_lockfile_sidecar(dir));
             let staged = installed_at(&decl.adapter.to_ascii_lowercase(), workspace_root, Path::new(&decl.path), dir)
                 .ok_or_else(|| anyhow!("row_mismatch: legacy install does not match workspace lockfile"))?;
-            if saved == NO_LOCKFILE_SENTINEL && (staged.has_manifests || staged.unhashed_legacy_oids.values().any(Option::is_some)) {
-                bail!("row_mismatch: legacy lockless cache cannot verify package manifests or shrinkwrap");
-            }
-            if saved != staged.legacy_id && saved != staged.v3_id {
-                bail!("row_mismatch: legacy install does not match saved lockfile hash");
+            match saved.as_deref() {
+                Some(saved) => {
+                    if saved == NO_LOCKFILE_SENTINEL && (staged.has_manifests || staged.unhashed_legacy_oids.values().any(Option::is_some)) {
+                        bail!("row_mismatch: legacy lockless cache cannot verify package manifests or shrinkwrap");
+                    }
+                    if saved != staged.legacy_id && saved != staged.v3_id {
+                        bail!("row_mismatch: legacy install does not match saved lockfile hash");
+                    }
+                }
+                None if !staged.self_verified => {
+                    bail!("row_mismatch: legacy install missing recorded lockfile hash");
+                }
+                None => {}
             }
             // Legacy 2.15.x digests omitted `package.json`, `pnpm-workspace.yaml`, and
             // `npm-shrinkwrap.json`; verify every ancestor file matches the cached commit before

@@ -571,8 +571,13 @@ pub fn cmd_push(
             report.synced_git_layers = gl_rep.synced.iter().map(|(l, _)| l.clone()).collect();
         }
         if !ctx.json {
-            println!("Pushed to '{rname}': {} blobs, {} git objects, {} commits, {} refs",
-                report.transferred_blobs, report.transferred_git, report.synced_commits, report.synced_refs);
+            if report.transport == "git" {
+                println!("Pushed to '{rname}': {} git objects, {} commits, {} refs",
+                    report.transferred_git, report.synced_commits, report.synced_refs);
+            } else {
+                println!("Pushed to '{rname}': {} blobs, {} git objects, {} commits, {} refs",
+                    report.transferred_blobs, report.transferred_git, report.synced_commits, report.synced_refs);
+            }
             for (ref_name, oid) in &report.pushed_ref_oids { println!("  {ref_name} -> {oid}"); }
             if !report.synced_git_layers.is_empty() { println!("  git layers pushed: {}", report.synced_git_layers.join(", ")); }
         }
