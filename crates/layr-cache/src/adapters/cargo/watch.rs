@@ -13,8 +13,8 @@
 //! any unblocked suffix symlink is sound, keyed by physical `(canon(parent), name)`) has not been
 //! popped by `..` or crossed by an owner lookup that can observe `S` (allowing plain owner
 //! crossings only when the guard is `X`'s first component, `S` starts with a symlink so no prefix
-//! inside `S` is canonical, no `canon(A / S[..=k])` has a `Cargo.toml`, and no symlink in `S` holds
-//! a strict guard), and any later conflicting crossing fails closed (in-repo cuts also fail closed
+//! inside `S` is canonical, `canon(A)` and every intermediate `canon(A / S[..=k])` has no
+//! `Cargo.toml`, and no symlink in `S` holds a strict guard), and any later conflicting crossing fails closed (in-repo cuts also fail closed
 //! if a shrinking alias exists). If a manifest pops a cycle's own guard symlink (e.g.
 //! `../../sibling` through a root `self -> .`), the cycle cannot be cut and fails closed at the cap.
 //! Sharing a managed `target/` with an unlinked external workspace outside the repository (or
@@ -540,7 +540,7 @@ fn find_workspace_owner(
     if v.get("workspace").is_some() { return Ok(Vec::new()); }
     let Some(parent) = b.parent() else { return Ok(Vec::new()) };
     let mut crossed: Vec<(SymKey, &Path, bool)> = Vec::new();
-    if let Some(sk) = canon_sym_key(b, canon_cache)? { crossed.push((sk, b, false)); }
+    if let Some(sk) = canon_sym_key(b, canon_cache)? { let ex = popped.owner_excl.contains(&sk); crossed.push((sk, b, ex)); }
     let (mut out, mut cur, mut reached_end) = (Vec::new(), Some(parent), false);
     for _ in 0..64 {
         let Some(d) = cur else { reached_end = true; break; };
@@ -555,7 +555,7 @@ fn find_workspace_owner(
                         if !dw.excludes.iter().any(|ex| rel_m.starts_with(ex)) { stop = true; }
                     }
                     for (_, sp, is_excl) in &mut crossed {
-                        if !*is_excl && (!stop || dw.all_exclude || sp.parent().and_then(|p| p.strip_prefix(d).ok()).is_none_or(|pre| dw.excludes.iter().any(|ex| ex.starts_with(pre) || pre.starts_with(ex)))) {
+                        if !*is_excl && (!stop || sp.parent().and_then(|p| p.strip_prefix(d).ok()).is_none_or(|pre| dw.excludes.iter().any(|ex| ex.starts_with(pre)))) {
                             *is_excl = true;
                         }
                     }
@@ -570,7 +570,7 @@ fn find_workspace_owner(
         }
         if stop { reached_end = true; break; }
         let Some(next) = d.parent() else { reached_end = true; break; };
-        if let Some(sk) = sym_key { crossed.push((sk, d, false)); }
+        if let Some(sk) = sym_key { let ex = popped.owner_excl.contains(&sk); crossed.push((sk, d, ex)); }
         cur = Some(next);
     }
     if !reached_end { return Err(()); }
@@ -1107,4 +1107,55 @@ pub(super) fn fingerprint_json_hits(val: &Value, wctx: &WatchCtx<'_>, pkg_scope:
         }
     }
     None
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn ws_cache_shares_dir_ws_and_preblocked_sym_skips_excl_scan() {
+        let tmp = std::env::temp_dir().join(format!("layr-watch-unit-{}", rand::random::<u64>()));
+        let ws = tmp.join("ws");
+        fs::create_dir_all(ws.join("real_ws")).unwrap();
+        fs::write(ws.join("real_ws/Cargo.toml"), "[workspace]\nexclude = [\"examples\"]\n").unwrap();
+        symlink("real_ws", ws.join("alias_a")).unwrap();
+        symlink("real_ws", ws.join("alias_b")).unwrap();
+
+        // 1. Two aliases to the same canonical workspace share one `Rc<DirWs>` while retaining distinct `SymKey`s.
+        let mut ws_cache = WsCache::new();
+        let mut canon_cache = CanonCache { map: HashMap::new(), bytes: 0 };
+        let (dw_a, sk_a) = lookup_ws_dir(&ws.join("alias_a"), &mut ws_cache, &mut canon_cache).unwrap();
+        let (dw_b, sk_b) = lookup_ws_dir(&ws.join("alias_b"), &mut ws_cache, &mut canon_cache).unwrap();
+        let (dw_a, dw_b) = (dw_a.unwrap(), dw_b.unwrap());
+        assert!(Rc::ptr_eq(&dw_a, &dw_b), "aliases to the same canonical workspace must share one Rc<DirWs>");
+        assert_eq!(ws_cache.len(), 1);
+        assert_ne!(sk_a, sk_b, "distinct aliases must retain distinct SymKeys");
+
+        // 2. A symlink already present in `popped.owner_excl` starts pre-blocked in `find_workspace_owner`,
+        // skipping disjoint exclusion scans and preserving `owner_excl`-only state (not demoting to `owner_plain`).
+        fs::create_dir_all(ws.join("real_ws/crates/sub")).unwrap();
+        symlink(".", ws.join("real_ws/crates/self")).unwrap();
+        let sub_toml: toml::Value = toml::from_str("[package]\nname = \"sub\"\nversion = \"0.1.0\"\n").unwrap();
+        let sym_path = ws.join("real_ws/crates/self");
+        let sk_self = canon_sym_key(&sym_path, &mut canon_cache).unwrap().unwrap();
+        let mut popped = PopTracker::default();
+        popped.owner_excl.insert(sk_self.clone());
+        let mut complete = true;
+        let owners = find_workspace_owner(&sub_toml, &sym_path.join("sub"), &mut ws_cache, &mut canon_cache, &mut popped, &mut complete).unwrap();
+        assert!(complete && owners == vec![ws.join("real_ws")]);
+        assert!(popped.owner_excl.contains(&sk_self));
+        assert!(!popped.owner_plain.contains(&sk_self), "pre-blocked owner_excl ancestor symlink must skip disjoint-exclude rescan");
+
+        let sym_b = ws.join("real_ws/crates/sub_link");
+        symlink("sub", &sym_b).unwrap();
+        let sk_b_pkg = canon_sym_key(&sym_b, &mut canon_cache).unwrap().unwrap();
+        popped.owner_excl.insert(sk_b_pkg.clone());
+        let owners_b = find_workspace_owner(&sub_toml, &sym_b, &mut ws_cache, &mut canon_cache, &mut popped, &mut complete).unwrap();
+        assert!(complete && owners_b == vec![ws.join("real_ws")]);
+        assert!(!popped.owner_plain.contains(&sk_b_pkg), "pre-blocked owner_excl base symlink must skip disjoint-exclude rescan");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

@@ -1803,26 +1803,32 @@ fn cargo_watch_cycle_and_cascade_soundness() {
         };
         fs::write(ws.join("Cargo.toml"), format!("[workspace]\nmembers = [\"demo\"]\n[workspace.dependencies]\n{deps}")).unwrap();
         let w = CargoAdapter.verify_unbumpable(&ctx, &["shared/link".into()], &[]).unwrap();
-        assert!(!w.is_empty() && !u_run.exists(), "{case} must fail closed: {w:?}");
+        if case == "alias_in_s_ctl" {
+            assert!(w.is_empty() && u_run.exists(), "{case} must stay warm: {w:?}");
+        } else {
+            assert!(!w.is_empty() && !u_run.exists(), "{case} must fail closed: {w:?}");
+        }
     }
 
     // 9. `push_in_repo_aliases` canonical ancestor inside `S` (including external symlink target
     // pinning `is_sym_by_idx[i + 1]`) and guard path rewrite under `workspace.exclude`.
-    for case in ["alias_in_s_ext", "alias_excl_L", "alias_excl_self"] {
+    for case in ["alias_in_s_ext", "alias_in_s_ctl", "alias_excl_L", "alias_excl_self"] {
         let (tmp, ws, u_run, ctx) = mk_fixture();
+        let ext_tmp = TempDir::new("cargo_alias_in_s_ext");
         fs::write(tmp.0.join("Cargo.toml"), "[workspace]\nmembers = [\"outer-vp\"]\n").unwrap();
         fs::create_dir_all(tmp.0.join("outer-vp/src")).unwrap();
         fs::write(tmp.0.join("outer-vp/Cargo.toml"), "[package]\nname = \"ver-pkg\"\nversion = \"2.0.0\"\n").unwrap();
         fs::create_dir_all(ws.join("sub_ws/target_dir")).unwrap();
         fs::write(ws.join("sub_ws/Cargo.toml"), "[workspace]\n").unwrap();
-        if case == "alias_in_s_ext" {
-            let ext_real = tmp.0.join("ext-real/pkg");
+        if case.starts_with("alias_in_s") {
+            let ext_real = ext_tmp.0.join("ext-real/pkg");
             fs::create_dir_all(ext_real.join("src")).unwrap();
             fs::write(ext_real.join("Cargo.toml"), "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n").unwrap();
-            fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\nexclude = [\"d1\"]\n").unwrap();
+            let excl = if case == "alias_in_s_ext" { "exclude = [\"d1\"]\n" } else { "" };
+            fs::write(ws.join("Cargo.toml"), format!("[workspace]\nmembers = [\"demo\"]\n{excl}")).unwrap();
             fs::create_dir_all(ws.join("sub_ws/target_dir/sub")).unwrap();
             std::os::unix::fs::symlink("..", ws.join("sub_ws/target_dir/sub/back")).unwrap();
-            std::os::unix::fs::symlink(tmp.0.join("ext-real"), ws.join("sub_ws/target_dir/L")).unwrap();
+            std::os::unix::fs::symlink(ext_tmp.0.join("ext-real"), ws.join("sub_ws/target_dir/L")).unwrap();
             fs::create_dir_all(ws.join("d1/d2/plain_dir")).unwrap();
             std::os::unix::fs::symlink("../../../sub_ws/target_dir/sub", ws.join("d1/d2/plain_dir/alias")).unwrap();
             fs::create_dir_all(ws.join("holder/src")).unwrap();
@@ -1848,7 +1854,11 @@ fn cargo_watch_cycle_and_cascade_soundness() {
             fs::write(ws.join("holder/Cargo.toml"), format!("[workspace]\n[package]\nname = \"holder\"\nversion = \"0.1.0\"\n[dependencies]\n{deps}")).unwrap();
         }
         let w = CargoAdapter.verify_unbumpable(&ctx, &["shared/link".into()], &[]).unwrap();
-        assert!(!w.is_empty() && !u_run.exists(), "{case} must fail closed: {w:?}");
+        if case == "alias_in_s_ctl" {
+            assert!(w.is_empty() && u_run.exists(), "{case} must stay warm: {w:?}");
+        } else {
+            assert!(!w.is_empty() && !u_run.exists(), "{case} must fail closed: {w:?}");
+        }
     }
 
     // 10. Pin all six owner-walk guard invariants + their warm controls (`sym_base`,
