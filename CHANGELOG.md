@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.16.3](https://github.com/ifdotpy/layr/compare/v2.16.2...v2.16.3) (2026-12-19)
+
+
+### Bug Fixes
+
+* **daemon:** restart on autoupdate and skip idle sync work ([#527](https://github.com/ifdotpy/layr/issues/527)) ([06f8ae0](https://github.com/ifdotpy/layr/commit/06f8ae0cec3fd5ef4c65bf81e0ee77907f1edf8a))
+
 ## [2.16.2](https://github.com/ifdotpy/layr/compare/v2.16.1...v2.16.2) (2026-12-19)
 
 
