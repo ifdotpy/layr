@@ -237,6 +237,7 @@ fn git_push_preserves_transport_url_insteadof_consistently_with_lease_and_fetch(
     let run_with_rewrite = |args: &[&str]| {
         Command::new(layr_bin())
             .current_dir(&main)
+            .env("LAYR_HOME", &home)
             .arg("--home").arg(&home)
             .env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", format!("url.{}.insteadOf", bare_b.display()))

@@ -630,7 +630,12 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
         old_root: None, new_root: mv_ws.clone(), cache_dir: mv_cache.clone(),
         cache_rel_path: "target".into(), baseline_mtime: 100, origin: None,
     };
-    for (src_dir, tag) in [("sources", "external-sources"), ("v1/src", "same-name-dep-sources")] {
+    for (members, src_dir, tag) in [
+        ("[\"v2\"]", "sources", "external-sources"),
+        ("[\"v2\"]", "v1/src", "same-name-dep-sources"),
+        ("[\"v[2]\"]", "v1/src", "bracket-glob-same-name"),
+    ] {
+        fs::write(mv_ws.join("Cargo.toml"), format!("[workspace]\nmembers = {members}\nexclude = [\"v1\"]\n")).unwrap();
         let _ = fs::remove_dir_all(&mv_cache);
         let u_v1 = mv_cache.join("debug/.fingerprint/ver-pkg-aaaaaaaaaaaaaaaa");
         let u_v2 = mv_cache.join("debug/.fingerprint/ver-pkg-bbbbbbbbbbbbbbbb");
@@ -644,4 +649,18 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
         let w = CargoAdapter.verify_unbumpable(&mv_ctx, &["shared/link".into()], &[]).unwrap();
         assert!(!w.is_empty() && !u_v2.exists(), "same-name multi-version ({tag}) must invalidate v2: {w:?}");
     }
+
+    // 13. Shared library source outside package dir + named relative watch (`rerun-if-changed=alias`
+    // with different basename from `shared/link`): uncertain ownership must retain seeded candidate
+    // and invalidate conservatively rather than dropping the candidate root.
+    fs::write(mv_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"v2\"]\nexclude = [\"v1\"]\n").unwrap();
+    std::os::unix::fs::symlink("../shared/link", mv_ws.join("v2/alias")).unwrap();
+    let _ = fs::remove_dir_all(&mv_cache);
+    let u_rel = mv_cache.join("debug/.fingerprint/ver-pkg-cccccccccccccccc");
+    fs::create_dir_all(&u_rel).unwrap();
+    fs::create_dir_all(mv_cache.join("debug/deps")).unwrap();
+    fs::write(mv_cache.join("debug/deps/libver_pkg-cccccccccccccccc.d"), format!("lib: {}/sources/lib.rs\n", mv_ws.display())).unwrap();
+    fs::write(u_rel.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["alias"]}}]}"#).unwrap();
+    let w_rel = CargoAdapter.verify_unbumpable(&mv_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_rel.is_empty() && !u_rel.exists(), "uncertain package with relative watch must invalidate: {w_rel:?}");
 }

@@ -253,7 +253,7 @@ impl CacheAdapter for CargoAdapter {
         for (path, kind) in &work {
             let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let unit_pkg = unit_pkg_and_hash_from_fingerprint(path).map(|(p, _)| p);
-            let roots = unit_pkg.as_deref().and_then(|p| pkg_roots.get(p)).map(Vec::as_slice);
+            let scope = unit_pkg.as_deref().and_then(|p| pkg_roots.get(p));
             match kind {
                 CargoFileKind::DepInfo => {
                     checked_deps += 1;
@@ -268,7 +268,7 @@ impl CacheAdapter for CargoAdapter {
                 CargoFileKind::FingerprintJson => {
                     let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
                     let val: Value = serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
-                    if let Some(u) = fingerprint_json_hits(&val, &wctx, roots, &mut dir_cache) {
+                    if let Some(u) = fingerprint_json_hits(&val, &wctx, scope, &mut dir_cache) {
                         let mut units = path.parent().map(|p| vec![p.to_path_buf()]).unwrap_or_default();
                         // Invalidating a build-script run unit must also invalidate its package's compiled units
                         // so updated `cargo:rustc-env` / cfg outputs are rebuilt on the very first build.
@@ -281,7 +281,7 @@ impl CacheAdapter for CargoAdapter {
                 CargoFileKind::Timestamp if fname.starts_with("dep-") => {
                     checked_deps += 1;
                     let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-                    let hit = match cargo_binary_dep_hits(&raw, &wctx, roots, &mut dir_cache) {
+                    let hit = match cargo_binary_dep_hits(&raw, &wctx, scope, &mut dir_cache) {
                         Ok(hit) => hit,
                         Err(_) => Some(all_links[0].clone()),
                     };

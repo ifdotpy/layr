@@ -18,6 +18,12 @@ use super::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PkgRoot { Workspace(String), External(PathBuf) }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct PkgScope {
+    pub roots: Vec<PkgRoot>,
+    pub complete: bool,
+}
+
 pub(super) struct WatchCtx<'a> {
     pub root: &'a Path,
     pub canon_root: Option<&'a Path>,
@@ -101,39 +107,42 @@ fn collect_toml_path_deps(val: &toml::Value, base: &Path, out: &mut Vec<PathBuf>
     for v in tbl.values() { if v.is_table() { collect_toml_path_deps(v, base, out); } }
 }
 
-fn seed_workspace_pkg_roots(ws_base: &Path, canon_root: &Path, wctx: &WatchCtx<'_>, map: &mut BTreeMap<String, Vec<PkgRoot>>) {
-    let (mut queue, mut seen) = (vec![ws_base.to_path_buf()], HashSet::new());
+fn seed_workspace_pkg_roots(ws_base: &Path, canon_root: &Path, wctx: &WatchCtx<'_>, map: &mut BTreeMap<String, PkgScope>) -> bool {
+    let (mut queue, mut seen, mut complete) = (vec![ws_base.to_path_buf()], HashSet::new(), true);
     while let Some(dir) = queue.pop() {
-        if seen.len() >= 512 { break; }
-        let Ok(canon_d) = fs::canonicalize(&dir) else { continue };
+        if seen.len() >= 512 { complete = false; break; }
+        let manifest = dir.join("Cargo.toml");
+        if !manifest.is_file() { continue; }
+        let Ok(canon_d) = fs::canonicalize(&dir) else { complete = false; continue; };
         if !seen.insert(canon_d.clone()) || wctx.is_managed_cache(&canon_d) || wctx.canon_cache.is_some_and(|c| canon_d.starts_with(c)) {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(canon_d.join("Cargo.toml")) else { continue };
-        let Ok(val) = toml::from_str::<toml::Value>(&raw) else { continue };
+        let Ok(raw) = fs::read_to_string(canon_d.join("Cargo.toml")) else { complete = false; continue; };
+        let Ok(val) = toml::from_str::<toml::Value>(&raw) else { complete = false; continue; };
         if let Some(name) = val.get("package").and_then(|p| p.get("name")).and_then(toml::Value::as_str) {
             let root = match canon_d.strip_prefix(canon_root) {
                 Ok(rel) => PkgRoot::Workspace(rel.to_string_lossy().replace('\\', "/")),
                 Err(_) => PkgRoot::External(canon_d.clone()),
             };
-            let entry = map.entry(name.to_owned()).or_default();
-            if !entry.contains(&root) { entry.push(root); }
+            let scope = map.entry(name.to_owned()).or_insert_with(|| PkgScope { roots: Vec::new(), complete: true });
+            if !scope.roots.contains(&root) { scope.roots.push(root); }
         }
         if let Some(members) = val.get("workspace").and_then(|w| w.get("members")).and_then(toml::Value::as_array) {
             for pat in members.iter().filter_map(toml::Value::as_str) {
+                if pat.contains('[') || pat.contains(']') || pat.contains("**") { complete = false; continue; }
                 let mut frontier = vec![canon_d.clone()];
                 for seg in pat.split('/').filter(|s| !s.is_empty() && *s != ".") {
                     let mut next = Vec::new();
                     for d in frontier {
-                        if !seg.contains(['*', '?', '[']) { next.push(d.join(seg)); }
+                        if !seg.contains(['*', '?']) { next.push(d.join(seg)); }
                         else if let Ok(rd) = fs::read_dir(&d) {
                             for e in rd.flatten() {
-                                if e.file_type().is_ok_and(|ft| ft.is_dir()) && glob_match_seg(seg, &e.file_name().to_string_lossy()) {
+                                if e.path().is_dir() && glob_match_seg(seg, &e.file_name().to_string_lossy()) {
                                     next.push(e.path());
                                 }
                             }
-                        }
-                        if next.len() >= 512 { break; }
+                        } else { complete = false; }
+                        if next.len() >= 512 { complete = false; break; }
                     }
                     frontier = next;
                 }
@@ -142,9 +151,10 @@ fn seed_workspace_pkg_roots(ws_base: &Path, canon_root: &Path, wctx: &WatchCtx<'
         }
         collect_toml_path_deps(&val, &canon_d, &mut queue);
     }
+    complete
 }
 
-pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, work: &[(PathBuf, CargoFileKind)]) -> BTreeMap<String, Vec<PkgRoot>> {
+pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, work: &[(PathBuf, CargoFileKind)]) -> BTreeMap<String, PkgScope> {
     let Some(canon_root) = wctx.canon_root else { return BTreeMap::new() };
     let ws_base = wctx.ws_rel.map_or_else(|| wctx.root.to_path_buf(), |w| wctx.root.join(w));
     // Map unit hashes to exact Cargo package names (both classic `.fingerprint/<pkg>-<hash>` and 1.100 `build/<pkg>/<hash>/fingerprint`).
@@ -157,8 +167,8 @@ pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, wor
                 .or_insert(Some(pkg));
         }
     }
-    let (mut map, mut dir_pkgs, mut unproven) = (BTreeMap::<String, Vec<PkgRoot>>::new(), HashMap::<PathBuf, Option<(String, PkgRoot)>>::new(), HashSet::<String>::new());
-    seed_workspace_pkg_roots(&ws_base, canon_root, wctx, &mut map);
+    let (mut map, mut dir_pkgs) = (BTreeMap::<String, PkgScope>::new(), HashMap::<PathBuf, Option<(String, PkgRoot)>>::new());
+    let ws_complete = seed_workspace_pkg_roots(&ws_base, canon_root, wctx, &mut map);
     for (path, kind) in work {
         if *kind != CargoFileKind::DepInfo { continue; }
         let pkg = unit_pkg_and_hash_from_fingerprint(path).map(|(p, _)| p).or_else(|| {
@@ -184,14 +194,18 @@ pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, wor
                 && found_pkg == pkg
             {
                 found_for_dep = true;
-                let entry = map.entry(pkg.clone()).or_default();
-                if !entry.contains(&found_root) { entry.push(found_root); }
+                let scope = map.entry(pkg.clone()).or_insert_with(|| PkgScope { roots: Vec::new(), complete: ws_complete });
+                if !scope.roots.contains(&found_root) { scope.roots.push(found_root); }
             }
             false
         });
-        if !found_for_dep && !is_build_script_dep { unproven.insert(pkg); }
+        if !found_for_dep && !is_build_script_dep {
+            map.entry(pkg).or_default().complete = false;
+        }
     }
-    for p in unproven { map.remove(&p); }
+    if !ws_complete {
+        for scope in map.values_mut() { scope.complete = false; }
+    }
     map
 }
 
@@ -234,7 +248,7 @@ pub(super) fn trace_path_to_workspace(
     while let Some(seg) = queue.pop_front() {
         if seg == ".." { cur.pop(); } else { cur.push(&seg); }
         if let Some(hit) = check_in_root(&cur, queue.is_empty()) { return Some(hit); }
-        if wctx.is_managed_cache(&cur) { return None; }
+        if wctx.is_managed_cache(&cur) && queue.front().map(String::as_str) != Some("..") { return None; }
         match fs::symlink_metadata(&cur) {
             Ok(m) if m.file_type().is_symlink() => {
                 hops += 1;
@@ -320,21 +334,24 @@ pub(super) fn trace_abs_hit(p: &str, wctx: &WatchCtx<'_>, dir_cache: &mut HashMa
     trace_path_to_workspace(&base, &rel.join("/"), wctx, &mut state, 0)
 }
 
-pub(super) fn fingerprint_json_hits(val: &Value, wctx: &WatchCtx<'_>, pkg_roots: Option<&[PkgRoot]>, dir_cache: &mut HashMap<PathBuf, Option<String>>) -> Option<String> {
-    let known_roots = pkg_roots.filter(|r| !r.is_empty());
+pub(super) fn fingerprint_json_hits(val: &Value, wctx: &WatchCtx<'_>, pkg_scope: Option<&PkgScope>, dir_cache: &mut HashMap<PathBuf, Option<String>>) -> Option<String> {
     for item in val.get("local")?.as_array()? {
         if item.get("Precalculated").and_then(Value::as_str).is_some_and(|s| s.contains("s (")) {
-            match known_roots {
-                Some(roots) => { if let Some(u) = roots_rel_hits(roots, ".", wctx, dir_cache) { return Some(u); } continue; }
-                None => return Some(wctx.unbumpable[0].clone()),
+            match pkg_scope {
+                Some(s) if s.complete && !s.roots.is_empty() => {
+                    if let Some(u) = roots_rel_hits(&s.roots, ".", wctx, dir_cache) { return Some(u); }
+                    continue;
+                }
+                _ => return Some(wctx.unbumpable[0].clone()),
             }
         }
         let Some(paths) = item.get("RerunIfChanged").and_then(|r| r.get("paths")).and_then(Value::as_array) else { continue };
         for p in paths.iter().filter_map(Value::as_str) {
             let rel_p = !is_abs_dep_path(p);
             if rel_p {
-                if let Some(roots) = known_roots {
-                    if let Some(u) = roots_rel_hits(roots, p, wctx, dir_cache) { return Some(u); }
+                if let Some(s) = pkg_scope {
+                    if let Some(u) = roots_rel_hits(&s.roots, p, wctx, dir_cache) { return Some(u); }
+                    if !s.complete || s.roots.is_empty() { return Some(wctx.unbumpable[0].clone()); }
                     continue;
                 }
                 if p.is_empty() || p == "." { return Some(wctx.unbumpable[0].clone()); }

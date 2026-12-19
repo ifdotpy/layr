@@ -102,19 +102,21 @@ pub(super) fn relocate_cargo_binary_dep(path: &Path, old: &str, new: &str) -> Re
 pub(super) fn cargo_binary_dep_hits(
     data: &[u8],
     wctx: &super::watch::WatchCtx<'_>,
-    pkg_roots: Option<&[super::watch::PkgRoot]>,
+    pkg_scope: Option<&super::watch::PkgScope>,
     dir_cache: &mut std::collections::HashMap<PathBuf, Option<String>>,
 ) -> Result<Option<String>> {
     let entries = parse_cargo_binary_dep(data).ok_or_else(|| anyhow::anyhow!("unsupported Cargo binary dep-info"))?;
-    let known_roots = pkg_roots.filter(|r| !r.is_empty());
     for (kind, range) in entries {
         if kind == BinDepKind::Target {
             continue;
         }
         let p = std::str::from_utf8(&data[range])?;
-        if kind == BinDepKind::Package && let Some(roots) = known_roots && !is_abs_dep_path(p) {
-            if let Some(u) = super::watch::roots_rel_hits(roots, p, wctx, dir_cache) {
+        if kind == BinDepKind::Package && let Some(s) = pkg_scope && !is_abs_dep_path(p) {
+            if let Some(u) = super::watch::roots_rel_hits(&s.roots, p, wctx, dir_cache) {
                 return Ok(Some(u));
+            }
+            if !s.complete || s.roots.is_empty() {
+                return Ok(Some(wctx.unbumpable[0].clone()));
             }
             continue;
         }
