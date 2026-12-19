@@ -728,7 +728,7 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     let (sw_ws, sw_cache, sw_ext_assets) = (sw.0.join("repo"), sw.0.join("repo/build"), sw.0.join("ext_assets"));
     for d in ["demo/src", "demo/tests", "shared"] { fs::create_dir_all(sw_ws.join(d)).unwrap(); }
     fs::create_dir_all(&sw_ext_assets).unwrap();
-    fs::write(sw_ext_assets.join("Cargo.toml"), "[package]\nname = \"ver-pkg\"\n").unwrap();
+    fs::write(sw_ext_assets.join("asset.txt"), "unrelated external asset\n").unwrap();
     std::os::unix::fs::symlink(&sw_ext_assets, sw_ws.join("unrelated-assets")).unwrap();
     fs::write(sw_ws.join("Cargo.toml"), "[workspace]\nmembers = [\"demo\"]\n").unwrap();
     fs::write(sw_ws.join("demo/Cargo.toml"), "[package]\nname = \"ver-pkg\"\nversion = \"1.0.0\"\n").unwrap();
@@ -918,70 +918,52 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
         assert!(!w.is_empty() && !u_bs.exists(), "special watch ({mode}) must invalidate: {w:?}");
     }
 
-    // 19. Round 9 edge cases: (a) nested workspace inside `node_modules/` + cross-profile
-    // `debug` aggregate vs `release` test, (b) external sibling workspace with 2 identical-config
-    // `build-script-*.json` hashes on 1st change and orphaned outer `debug/demo.d` + test-only
-    // units on 2nd change, and (c) non-regular `scratch/Cargo.toml` FIFO never stalls verification.
+    // 19. Single-workspace warm controls matching real Cargo shapes + scan boundary guards:
+    // (a) identical-config duplicate `build-script-*.json` hashes (`build + clippy`, version bump,
+    //     or toolchain update) and cross-profile `build --release` + `check`/`clippy`/`test` stay warm;
+    // (b) `node_modules/` is skipped so JS+Rust monorepos keep scan budget headroom;
+    // (c) external directory symlink to a Cargo workspace (`rust -> ../sibling`) fails closed in O(1);
+    // (d) non-regular `scratch/Cargo.toml` FIFO fails closed without stalling.
     let _ = fs::remove_dir_all(&sw_cache);
     let _ = fs::remove_file(sw_ws.join("Cargo.lock"));
-    // (a) Cross-profile isolation: `debug/libver_pkg.d` must NOT certify `release/` unit.
-    let u_rel_p = sw_cache.join("release/.fingerprint/ver-pkg-9191919191919191");
-    fs::create_dir_all(&u_rel_p).unwrap();
-    fs::create_dir_all(sw_cache.join("debug")).unwrap();
-    fs::create_dir_all(sw_cache.join("release/deps")).unwrap();
-    fs::write(sw_cache.join("debug/libver_pkg.d"), format!("lib: {}/demo/src/lib.rs {}/demo/build.rs\n", sw_ws.display(), sw_ws.display())).unwrap();
-    fs::write(sw_cache.join("release/deps/libver_pkg-9191919191919191.d"), "lib: demo/src/lib.rs\n").unwrap();
-    fs::write(u_rel_p.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
-    let w_prof = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
-    assert!(!w_prof.is_empty() && !u_rel_p.exists(), "debug aggregate must not certify release unit: {w_prof:?}");
-
-    // (b) External sibling workspace (no colliding in-repo `Cargo.toml`): 1st change caught by
-    // duplicate identical-config `build-script-*.json`, 2nd change caught by test-only units with
-    // orphaned outer `debug/libver_pkg.d`.
-    let _ = fs::remove_dir_all(&sw_cache);
-    let u_s_bs1 = sw_cache.join("debug/.fingerprint/ver-pkg-a1a1a1a1a1a1a1a1");
-    let u_s_bs2 = sw_cache.join("debug/.fingerprint/ver-pkg-a2a2a2a2a2a2a2a2");
-    let u_s_run = sw_cache.join("debug/.fingerprint/ver-pkg-a3a3a3a3a3a3a3a3");
-    let u_s_bin = sw_cache.join("debug/.fingerprint/ver-pkg-a4a4a4a4a4a4a4a4");
-    for u in [&u_s_bs1, &u_s_bs2, &u_s_run, &u_s_bin] { fs::create_dir_all(u).unwrap(); }
+    let u_bs1 = sw_cache.join("debug/.fingerprint/ver-pkg-a1a1a1a1a1a1a1a1");
+    let u_bs2 = sw_cache.join("debug/.fingerprint/ver-pkg-a2a2a2a2a2a2a2a2");
+    let u_run = sw_cache.join("debug/.fingerprint/ver-pkg-a3a3a3a3a3a3a3a3");
+    let u_tst = sw_cache.join("debug/.fingerprint/ver-pkg-a4a4a4a4a4a4a4a4");
+    let u_rel = sw_cache.join("release/.fingerprint/ver-pkg-9191919191919191");
+    for u in [&u_bs1, &u_bs2, &u_run, &u_tst, &u_rel] { fs::create_dir_all(u).unwrap(); }
     fs::create_dir_all(sw_cache.join("debug/deps")).unwrap();
+    fs::create_dir_all(sw_cache.join("release/deps")).unwrap();
+    fs::write(sw_cache.join("release/libver_pkg.d"), format!("lib: {}/demo/src/lib.rs {}/demo/build.rs\n", sw_ws.display(), sw_ws.display())).unwrap();
     fs::write(sw_cache.join("debug/deps/libver_pkg-a4a4a4a4a4a4a4a4.d"), "lib: demo/src/lib.rs\n").unwrap();
-    fs::write(sw_cache.join("debug/libver_pkg.d"), format!("lib: {}/demo/src/lib.rs {}/demo/build.rs\n", sw_ws.display(), sw_ws.display())).unwrap();
+    fs::write(sw_cache.join("release/deps/libver_pkg-9191919191919191.d"), "lib: demo/src/lib.rs\n").unwrap();
     let same_bs_cfg = r#"{"features":"[]","declared_features":"[]","target":1,"profile":1,"rustflags":[],"config":0}"#;
-    fs::write(u_s_bs1.join("build-script-build-script-build.json"), same_bs_cfg).unwrap();
-    fs::write(u_s_bs2.join("build-script-build-script-build.json"), same_bs_cfg).unwrap();
-    fs::write(u_s_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
-    fs::write(u_s_bin.join("lib-ver_pkg.json"), r#"{"deps":[[1,"build_script_build",false,1]]}"#).unwrap();
-    let w_sib1 = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
-    assert!(!w_sib1.is_empty() && !u_s_run.exists(), "external sibling duplicate build-script config must invalidate: {w_sib1:?}");
-    // 2nd change: only inner test-only units remain alongside orphaned `debug/libver_pkg.d`.
-    let u_s_test = sw_cache.join("debug/.fingerprint/ver-pkg-a5a5a5a5a5a5a5a5");
-    for u in [&u_s_bs2, &u_s_run, &u_s_test] { fs::create_dir_all(u).unwrap(); }
-    fs::write(u_s_bs2.join("build-script-build-script-build.json"), same_bs_cfg).unwrap();
-    fs::write(u_s_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
-    fs::write(u_s_test.join("test-bin-demo.json"), r#"{"deps":[[1,"build_script_build",false,1]]}"#).unwrap();
-    let w_sib2 = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
-    assert!(!w_sib2.is_empty() && !u_s_run.exists(), "external sibling 2nd change with orphaned aggregate must invalidate: {w_sib2:?}");
-
-    // (c) `node_modules/pkg/Cargo.toml` colliding package + non-regular FIFO `scratch/Cargo.toml`.
+    fs::write(u_bs1.join("build-script-build-script-build.json"), same_bs_cfg).unwrap();
+    fs::write(u_bs2.join("build-script-build-script-build.json"), same_bs_cfg).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    fs::write(u_tst.join("test-bin-demo.json"), r#"{"deps":[[1,"build_script_build",false,1]]}"#).unwrap();
+    fs::write(u_rel.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
+    // (b) `node_modules/` is skipped during the repo scan.
     fs::create_dir_all(sw_ws.join("node_modules/pkg")).unwrap();
     fs::write(sw_ws.join("node_modules/pkg/Cargo.toml"), "[package]\nname = \"ver-pkg\"\nversion = \"1.0.0\"\n").unwrap();
-    let _ = fs::remove_dir_all(&sw_cache);
-    for u in [&u_s_run, &u_s_bin] { fs::create_dir_all(u).unwrap(); }
-    fs::create_dir_all(sw_cache.join("debug/deps")).unwrap();
-    fs::write(sw_cache.join("debug/deps/libver_pkg-a4a4a4a4a4a4a4a4.d"), "lib: demo/src/lib.rs\n").unwrap();
-    fs::write(sw_cache.join("debug/libver_pkg.d"), format!("lib: {}/demo/src/lib.rs\n", sw_ws.display())).unwrap();
-    fs::write(u_s_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
-    fs::write(u_s_bin.join("lib-ver_pkg.json"), r#"{"deps":[[1,"build_script_build",false,1]]}"#).unwrap();
-    let w_nm = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
-    assert!(!w_nm.is_empty() && !u_s_run.exists(), "colliding workspace under node_modules must invalidate: {w_nm:?}");
+    let w_warm = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(w_warm.is_empty() && u_run.exists() && u_rel.exists(), "clippy/version-bump/cross-profile/test-only/node_modules must stay warm: {w_warm:?}");
     let _ = fs::remove_dir_all(sw_ws.join("node_modules"));
+    // (c) External directory symlink pointing to a virtual Cargo workspace (`rust -> ../sibling`).
+    let ext_sib = sw.0.join("ext-sibling-ws");
+    fs::create_dir_all(ext_sib.join("app/src")).unwrap();
+    fs::write(ext_sib.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n").unwrap();
+    fs::write(ext_sib.join("app/Cargo.toml"), "[package]\nname = \"ver-pkg\"\nversion = \"1.0.0\"\n").unwrap();
+    std::os::unix::fs::symlink(&ext_sib, sw_ws.join("rust")).unwrap();
+    let w_ext_ws = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
+    assert!(!w_ext_ws.is_empty() && !u_run.exists(), "symlinked external Cargo workspace must fail closed in O(1): {w_ext_ws:?}");
+    let _ = fs::remove_file(sw_ws.join("rust"));
+    // (d) Non-regular FIFO `scratch/Cargo.toml` fails closed without stalling.
     fs::create_dir_all(sw_ws.join("scratch")).unwrap();
     let fifo = sw_ws.join("scratch/Cargo.toml");
     assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-    for u in [&u_s_run, &u_s_bin] { fs::create_dir_all(u).unwrap(); }
-    fs::write(u_s_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
-    fs::write(u_s_bin.join("lib-ver_pkg.json"), r#"{"deps":[[1,"build_script_build",false,1]]}"#).unwrap();
+    fs::create_dir_all(&u_run).unwrap();
+    fs::write(u_run.join("run-build-script-b.json"), r#"{"local":[{"RerunIfChanged":{"paths":["."]}}]}"#).unwrap();
     let w_fifo = CargoAdapter.verify_unbumpable(&sw_ctx, &["shared/link".into()], &[]).unwrap();
-    assert!(!w_fifo.is_empty() && !u_s_run.exists(), "FIFO Cargo.toml must fail closed without stalling: {w_fifo:?}");
+    assert!(!w_fifo.is_empty() && !u_run.exists(), "FIFO Cargo.toml must fail closed without stalling: {w_fifo:?}");
 }
