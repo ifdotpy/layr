@@ -112,6 +112,7 @@ fn legacy_rows_are_warm_by_default_and_rejected_when_strict(backend: Backend) {
     let now = layr_core::now_unix();
     layr_cache::CacheManager::record_entry(&p.repo, &layr_cache::CacheEntryRecord {
         commit_oid: a.clone(), cache_name: "graph".into(), os: platform.os, arch: platform.arch, toolchain: platform.toolchain,
+        format: layr_core::db::CACHE_FORMAT_TREE.into(),
         tree_id: tree, baseline_mtime: 1, bytes, created_at: now, last_used_at: now,
     }).unwrap();
     fs::write(p.main.join("input"), "B").unwrap();

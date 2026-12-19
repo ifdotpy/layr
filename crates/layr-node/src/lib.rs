@@ -9,6 +9,7 @@ pub mod block_store;
 pub mod client;
 pub mod daemon;
 pub mod debug;
+pub mod engine;
 pub mod erofs;
 pub mod image;
 pub mod memo;
@@ -21,12 +22,16 @@ pub use block_store::{
     ChunkedBlockDevice, CowBlockDevice, FetchTier, HotsetRecorder, RemoteChunkFetcher,
     HOTSET_MAX_CHUNKS, HOTSET_RECORD_WINDOW,
 };
-pub use client::{node_freeze, node_health, node_mount, node_unmount, DEFAULT_NODE_SOCKET};
-pub use daemon::{
-    build_overlay_lowerdirs, run_node_daemon, spawn_metrics_server, DaemonState, FreezeRequest,
-    FreezeResponse, MountRequest, MountResponse, NodeDaemonConfig, NodeHealthResponse,
-    UnmountRequest, PROMETHEUS_CONTENT_TYPE,
+pub use client::{
+    node_freeze, node_health, node_lease_info, node_leases, node_mount, node_ro_acquire,
+    node_ro_release, node_unmount, DEFAULT_NODE_SOCKET,
 };
+pub use daemon::{
+    build_overlay_lowerdirs, is_mountable_image_entry, run_node_daemon, spawn_metrics_server,
+    DaemonState, FreezeRequest, FreezeResponse, LeaseQueryRequest, MountLeaseInfo, MountRequest,
+    MountResponse, NodeDaemonConfig, NodeHealthResponse, UnmountRequest, PROMETHEUS_CONTENT_TYPE,
+};
+pub use engine::{NodeImageEngine, RoLeaseRequest, RoLeaseResponse, RoReleaseRequest};
 pub use debug::{
     debug_freeze, debug_restore, DebugFreezeReport, DebugFreezeSpec, DebugRestoreReport,
     DebugSnapshotBody, DebugSnapshotManifest,
@@ -47,7 +52,9 @@ pub use memo::{
     MemoRunReport, MemoRunSpec, VfsAttestation, VfsAttestationBody,
 };
 pub use nbd::{attach_nbd, ensure_nbd_module, serve_nbd_stream, AttachedNbd, NbdServer};
-pub use snapshotter::{run_snapshotter_server, SnapshotterConfig};
+pub use snapshotter::{
+    run_snapshotter_server, run_snapshotter_server_with_engine, SnapshotterConfig,
+};
 pub use ublk::{
     handle_ublk_io_request, is_ublk_fallback_error, resolve_block_backend, ublk_available,
     BlockBackendMode, UblkParamBasic, UblkParamDevt, UblkParamDiscard, UblkParams, UblkServer,
@@ -1236,6 +1243,72 @@ mod tests {
             "unrelated new crate chunks should not be selected unless sharing a chunk boundary"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mountable_image_entry_decouples_format_from_toolchain() {
+        let mk = |name: &str, format: &str, tc: &str| layr_net::CacheEntryRecord {
+            commit_oid: "c1".into(), cache_name: name.into(), os: "linux".into(), arch: "aarch64".into(),
+            toolchain: tc.into(), format: format.into(), tree_id: "00".repeat(32),
+            baseline_mtime: 100, bytes: 1024, created_at: 100, last_used_at: 100,
+        };
+        let raw_noop = layr_cache::PlatformKey::for_adapter("noop").toolchain;
+        // Clean EROFS image with real compiler toolchain is mountable without requiring adapter=noop!
+        assert!(is_mountable_image_entry(&mk("target-erofs", "erofs", "rustc 1.100.0"), "target-erofs", &raw_noop, None));
+        assert!(is_mountable_image_entry(&mk("target-erofs", "erofs", "rustc 1.100.0"), "target-erofs", &raw_noop, Some("rustc 1.100.0")));
+        assert!(!is_mountable_image_entry(&mk("target-erofs", "erofs", "rustc 1.100.0"), "target-erofs", &raw_noop, Some("rustc 1.99.0")));
+        // Obligation-bearing v3/ entries are ALWAYS rejected by name.
+        assert!(!is_mountable_image_entry(&mk("target-erofs", "erofs", "v3/rustc 1.100.0"), "target-erofs", &raw_noop, None));
+        // Plain directory trees with non-noop toolchain are rejected; legacy noop rows stay compatible.
+        assert!(!is_mountable_image_entry(&mk("target", "tree", "rustc 1.100.0"), "target", &raw_noop, None));
+        assert!(is_mountable_image_entry(&mk("target-erofs", "tree", &raw_noop), "target-erofs", &raw_noop, None));
+    }
+
+    #[test]
+    fn daemon_draining_and_lease_endpoints_work_over_unix_http() {
+        let dir = tmp_dir("daemon-drain");
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let mut cfg = test_node_cfg(&dir);
+        let sock = PathBuf::from(format!("/tmp/layr-drain-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock);
+        cfg.socket_path = sock.clone();
+        let state = Arc::new(DaemonState::new(cfg, rt.handle().clone()).unwrap());
+
+        let srv_state = state.clone();
+        let srv_sock = sock.clone();
+        let server = rt.spawn(async move {
+            let listener = tokio::net::UnixListener::bind(&srv_sock).unwrap();
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let st = srv_state.clone();
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(move |req| crate::daemon::handle_http(req, st.clone()));
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream), svc).await;
+                });
+            }
+        });
+        for _ in 0..50 {
+            if sock.exists() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let h = node_health(&sock).unwrap();
+        assert_eq!(h.status, "ok");
+        assert!(!h.draining);
+        assert!(h.raw_images_by_name);
+        assert!(node_leases(&sock).unwrap().is_empty());
+        assert!(node_lease_info(&sock, &LeaseQueryRequest { pod_id: Some("missing".into()), path: None }).unwrap().is_none());
+
+        // Enter drain mode -> health returns 503 and /v1/mount rejects new mounts.
+        state.begin_drain();
+        assert!(state.handle_health().draining);
+        assert!(node_health(&sock).is_err());
+        let m_err = node_mount(&sock, &MountRequest { project: "p".into(), pod_id: "p1".into(), ..MountRequest::default() }).unwrap_err();
+        assert!(m_err.to_string().contains("draining"), "{m_err:#}");
+
+        server.abort();
+        let _ = fs::remove_file(&sock);
         let _ = fs::remove_dir_all(&dir);
     }
 }

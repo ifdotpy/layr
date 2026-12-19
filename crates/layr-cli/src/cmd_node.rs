@@ -107,8 +107,7 @@ pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
         remote_url: remote,
         s3_url: s3,
         mode,
-        owner_uid: None,
-        owner_gid: None,
+        ..MountRequest::default()
     };
     let rep = node_mount(&socket, &req)?;
 
@@ -226,7 +225,9 @@ pub fn save_erofs_cache_entry(
     let now = now_unix();
     let entry = layr_cache::CacheEntryRecord {
         commit_oid: commit_oid.to_string(), cache_name: cache_name.to_string(),
-        os: plat.os, arch: plat.arch, toolchain: plat.toolchain, tree_id: rep.tree_id,
+        os: plat.os, arch: plat.arch, toolchain: plat.toolchain,
+        format: layr_core::db::CACHE_FORMAT_EROFS.to_string(),
+        tree_id: rep.tree_id,
         baseline_mtime: baseline, bytes: rep.manifest.total_bytes, created_at: now, last_used_at: now,
     };
     layr_cache::CacheManager::record_entry(repo, &entry)?;
@@ -280,6 +281,7 @@ pub fn cmd_cache_save_ext4(
             os: plat.os,
             arch: plat.arch,
             toolchain: plat.toolchain,
+            format: layr_core::db::CACHE_FORMAT_EXT4.to_string(),
             tree_id: rep.tree_id,
             baseline_mtime: baseline,
             bytes: rep.manifest.total_bytes,

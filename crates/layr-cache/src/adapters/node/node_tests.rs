@@ -617,6 +617,7 @@ fn legacy_node_restore_rejects_missing_hash_absent_sidecar_and_shrinkwrap_none()
         let rec = crate::CacheEntryRecord {
             commit_oid: commit.to_owned(), cache_name: name.to_owned(),
             os: platform.os.clone(), arch: platform.arch.clone(), toolchain: platform.raw().toolchain,
+            format: layr_core::db::CACHE_FORMAT_TREE.into(),
             tree_id, baseline_mtime: 1_700_000_000, bytes, created_at: 1_700_000_000, last_used_at: 1_700_000_000,
         };
         CacheManager::record_entry(&repo, &rec).unwrap();
@@ -677,6 +678,7 @@ fn legacy_node_restore_rejects_missing_hash_absent_sidecar_and_shrinkwrap_none()
         let rec = crate::CacheEntryRecord {
             commit_oid: commit_sw_a.clone(), cache_name: "sw_child".into(),
             os: npm_platform.os.clone(), arch: npm_platform.arch.clone(), toolchain: npm_platform.raw().toolchain,
+            format: layr_core::db::CACHE_FORMAT_TREE.into(),
             tree_id, baseline_mtime: 1_700_000_000, bytes, created_at: 1_700_000_000, last_used_at: 1_700_000_000,
         };
         CacheManager::record_entry(&repo, &rec).unwrap();
@@ -714,6 +716,7 @@ fn legacy_node_restore_rejects_missing_hash_absent_sidecar_and_shrinkwrap_none()
         let rec = crate::CacheEntryRecord {
             commit_oid: commit_link_a, cache_name: "sw_link_child".into(),
             os: npm_platform.os.clone(), arch: npm_platform.arch.clone(), toolchain: npm_platform.raw().toolchain,
+            format: layr_core::db::CACHE_FORMAT_TREE.into(),
             tree_id, baseline_mtime: 1_700_000_000, bytes, created_at: 1_700_000_000, last_used_at: 1_700_000_000,
         };
         CacheManager::record_entry(&repo, &rec).unwrap();

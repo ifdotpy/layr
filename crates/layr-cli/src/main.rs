@@ -30,6 +30,7 @@ macro_rules! print {
 }
 
 mod cc_daemon;
+mod cmd_cache_vol;
 mod cmd_collab;
 mod cmd_net;
 mod cmd_node;
@@ -294,6 +295,11 @@ Global
         #[command(subcommand)]
         sub: GitBridgeCmd,
     },
+    /// Mount, publish, and inspect cache volumes
+    Cache {
+        #[command(subcommand)]
+        sub: CacheCmd,
+    },
     /// Model Context Protocol stdio server (`layr mcp serve`)
     Mcp {
         #[command(subcommand)]
@@ -335,11 +341,6 @@ Global
     Checkpoint {
         #[command(subcommand)]
         sub: CheckpointCmd,
-    },
-    #[command(hide = true)]
-    Cache {
-        #[command(subcommand)]
-        sub: CacheCmd,
     },
     #[command(hide = true)]
     Bisect {
@@ -795,6 +796,24 @@ enum LayerCmd {
 
 #[derive(Subcommand, Debug)]
 enum CacheCmd {
+    /// Mount a remote EROFS/ext4 cache volume via `layr-node-daemon`
+    Mount(cmd_cache_vol::CacheMountArgs),
+    /// Publish a directory or ext4 image as a cache volume (and push to peer)
+    Publish(cmd_cache_vol::CachePublishArgs),
+    /// Unmount an active cache volume lease
+    Unmount {
+        #[arg(long)]
+        pod_id: String,
+        #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
+        socket: PathBuf,
+    },
+    /// Show local, node-lease, and optional remote peer cache status
+    Status {
+        #[arg(long, alias = "remote")]
+        peer: Option<String>,
+        #[arg(long, default_value = layr_node::client::DEFAULT_NODE_SOCKET)]
+        socket: PathBuf,
+    },
     /// Save declared caches for HEAD. Run it after the build finished and no process holds a
     /// writable shared mapping of a file in the cache: a write through one keeps the file's times.
     Save {
@@ -953,6 +972,26 @@ enum PeerCmd {
         peer_id: String,
         #[arg(value_delimiter = ',')]
         caps: Vec<String>,
+    },
+    /// Inspect remote peer pool, policy, and per-project cache usage
+    Status {
+        #[arg(long, alias = "remote")]
+        peer: String,
+    },
+    /// Trigger an immediate policy GC cycle on a remote peer
+    Gc {
+        #[arg(long, alias = "remote")]
+        peer: String,
+    },
+    /// Prune cache entries for a project on a remote peer
+    Prune {
+        project: String,
+        #[arg(long, alias = "remote")]
+        peer: String,
+        #[arg(long)]
+        cache: Option<String>,
+        #[arg(long)]
+        gc: bool,
     },
 }
 
@@ -1505,6 +1544,10 @@ fn run_cli(cli: Cli) -> Result<i32> {
             CheckpointCmd::List => cmd_vcs::cmd_checkpoint_list(&ctx)?,
         },
         Cmd::Cache { sub } => match sub {
+            CacheCmd::Mount(args) => cmd_cache_vol::cmd_cache_mount(&ctx, args)?,
+            CacheCmd::Publish(args) => cmd_cache_vol::cmd_cache_publish(&ctx, args)?,
+            CacheCmd::Unmount { pod_id, socket } => cmd_node::cmd_node_unmount(&ctx, socket, pod_id)?,
+            CacheCmd::Status { peer, socket } => cmd_cache_vol::cmd_cache_status(&ctx, peer, socket)?,
             CacheCmd::Save {
                 name,
                 sweep,
@@ -1588,6 +1631,9 @@ fn run_cli(cli: Cli) -> Result<i32> {
             PeerCmd::Join { addr, code, layers } => cmd_net::cmd_peer_join(&ctx, addr, code, layers)?,
             PeerCmd::List => cmd_net::cmd_peer_list(&ctx)?,
             PeerCmd::Grant { peer_id, caps } => cmd_net::cmd_peer_grant(&ctx, peer_id, caps)?,
+            PeerCmd::Status { peer } => cmd_net::cmd_peer_admin_status(&ctx, peer)?,
+            PeerCmd::Gc { peer } => cmd_net::cmd_peer_admin_gc(&ctx, peer)?,
+            PeerCmd::Prune { project, peer, cache, gc } => cmd_net::cmd_peer_admin_prune(&ctx, peer, project, cache, gc)?,
         },
         Cmd::Clone {
             source,

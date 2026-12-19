@@ -25,7 +25,7 @@ pub use layr_api::{SkipReason, SkippedSave};
 const UNVERIFIED_TOOLCHAIN: &str = "unverified_toolchain: build system must validate live outputs";
 
 /// The columns `cache_entry_from_row` reads, in order.
-const ENTRY_COLUMNS: &str = "commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at";
+const ENTRY_COLUMNS: &str = "commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at, format";
 
 fn cache_entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CacheEntryRecord> {
     let tid_s: String = r.get(5)?;
@@ -33,6 +33,7 @@ fn cache_entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CacheEntryRec
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, e.into_boxed_dyn_error()))?;
     Ok(CacheEntryRecord {
         commit_oid: r.get(0)?, cache_name: r.get(1)?, os: r.get(2)?, arch: r.get(3)?, toolchain: r.get(4)?,
+        format: r.get(10)?,
         tree_id, baseline_mtime: r.get(6)?, bytes: r.get::<_, i64>(7)?.max(0) as u64,
         created_at: r.get(8)?, last_used_at: r.get(9)?,
     })
@@ -367,6 +368,8 @@ pub struct CacheEntryRecord {
     pub os: String,
     pub arch: String,
     pub toolchain: String,
+    #[serde(default = "layr_core::db::default_cache_format")]
+    pub format: String,
     pub tree_id: ObjectId,
     pub baseline_mtime: i64,
     pub bytes: u64,
@@ -378,7 +381,7 @@ impl CacheEntryRecord {
     pub fn warm_root(&self) -> WarmCacheAttach {
         WarmCacheAttach {
             cache_name: self.cache_name.clone(), os: self.os.clone(), arch: self.arch.clone(),
-            toolchain: self.toolchain.clone(), tree_id: self.tree_id,
+            toolchain: self.toolchain.clone(), format: self.format.clone(), tree_id: self.tree_id,
             baseline_mtime: self.baseline_mtime, bytes: self.bytes,
         }
     }
@@ -792,6 +795,7 @@ impl CacheManager {
         Ok((CacheEntryRecord {
             commit_oid: commit_oid.to_string(), cache_name: cache_name.to_string(),
             os: platform.os.clone(), arch: platform.arch.clone(), toolchain: row_toolchain,
+            format: layr_core::db::CACHE_FORMAT_TREE.to_string(),
             tree_id, baseline_mtime, bytes: total_bytes, created_at: now, last_used_at: now,
         }, meta))
     }

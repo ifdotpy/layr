@@ -2,8 +2,10 @@
 //! `layr node unmount`, `layr node freeze`, `layr node status`) to talk to `layr-node-daemon`.
 
 use crate::daemon::{
-    FreezeRequest, FreezeResponse, MountRequest, MountResponse, NodeHealthResponse, UnmountRequest,
+    FreezeRequest, FreezeResponse, LeaseQueryRequest, MountLeaseInfo, MountRequest, MountResponse,
+    NodeHealthResponse, UnmountRequest,
 };
+use crate::engine::{RoLeaseRequest, RoLeaseResponse, RoReleaseRequest};
 use anyhow::{anyhow, bail, Context, Result};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -86,4 +88,42 @@ pub fn node_freeze(socket_path: &Path, req: &FreezeRequest) -> Result<FreezeResp
         bail!("NodeDaemon /v1/freeze failed ({code}): {}", String::from_utf8_lossy(&body));
     }
     Ok(serde_json::from_slice(&body)?)
+}
+
+pub fn node_leases(socket_path: &Path) -> Result<Vec<MountLeaseInfo>> {
+    let (code, body) = unix_http_request(socket_path, "GET", "/v1/leases", None)?;
+    if code != 200 {
+        bail!("NodeDaemon /v1/leases failed ({code}): {}", String::from_utf8_lossy(&body));
+    }
+    Ok(serde_json::from_slice(&body)?)
+}
+
+pub fn node_lease_info(socket_path: &Path, req: &LeaseQueryRequest) -> Result<Option<MountLeaseInfo>> {
+    let payload = serde_json::to_vec(req)?;
+    let (code, body) = unix_http_request(socket_path, "POST", "/v1/lease-info", Some(&payload))?;
+    if code == 404 {
+        return Ok(None);
+    }
+    if code != 200 {
+        bail!("NodeDaemon /v1/lease-info failed ({code}): {}", String::from_utf8_lossy(&body));
+    }
+    Ok(Some(serde_json::from_slice(&body)?))
+}
+
+pub fn node_ro_acquire(socket_path: &Path, req: &RoLeaseRequest) -> Result<RoLeaseResponse> {
+    let payload = serde_json::to_vec(req)?;
+    let (code, body) = unix_http_request(socket_path, "POST", "/v1/ro-acquire", Some(&payload))?;
+    if code != 200 {
+        bail!("NodeDaemon /v1/ro-acquire failed ({code}): {}", String::from_utf8_lossy(&body));
+    }
+    Ok(serde_json::from_slice(&body)?)
+}
+
+pub fn node_ro_release(socket_path: &Path, req: &RoReleaseRequest) -> Result<()> {
+    let payload = serde_json::to_vec(req)?;
+    let (code, body) = unix_http_request(socket_path, "POST", "/v1/ro-release", Some(&payload))?;
+    if code != 200 {
+        bail!("NodeDaemon /v1/ro-release failed ({code}): {}", String::from_utf8_lossy(&body));
+    }
+    Ok(())
 }
