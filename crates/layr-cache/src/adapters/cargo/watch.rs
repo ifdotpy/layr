@@ -63,10 +63,11 @@ impl WatchCtx<'_> {
     }
 }
 
-fn lex_join(base: &Path, rel: &str) -> PathBuf {
-    let mut out = base.to_path_buf();
-    for c in Path::new(rel).components() {
+fn lex_norm(mut out: PathBuf, p: &str, keep_root: bool) -> PathBuf {
+    for c in Path::new(p).components() {
         match c {
+            Component::Prefix(pr) if keep_root => out.push(pr.as_os_str()),
+            Component::RootDir if keep_root => out.push(c.as_os_str()),
             Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
             Component::ParentDir => { out.pop(); }
             Component::Normal(s) => out.push(s),
@@ -75,18 +76,10 @@ fn lex_join(base: &Path, rel: &str) -> PathBuf {
     out
 }
 
+fn lex_join(base: &Path, rel: &str) -> PathBuf { lex_norm(base.to_path_buf(), rel, false) }
+
 fn lex_resolve(base: &Path, p: &str) -> PathBuf {
-    let mut out = if Path::new(p).is_absolute() { PathBuf::new() } else { base.to_path_buf() };
-    for c in Path::new(p).components() {
-        match c {
-            Component::Prefix(pr) => out.push(pr.as_os_str()),
-            Component::RootDir => out.push(c.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => { out.pop(); }
-            Component::Normal(s) => out.push(s),
-        }
-    }
-    out
+    lex_norm(if Path::new(p).is_absolute() { PathBuf::new() } else { base.to_path_buf() }, p, true)
 }
 
 /// Bounded scan of `canon_root` for any `Cargo.toml` outside `seeded_dirs` (other workspaces or
@@ -116,12 +109,12 @@ fn scan_repo_other_cargo_manifests(
                             for item in arr {
                                 let Some(pat) = item.as_str() else { *complete = false; continue; };
                                 if let Some((pfx, tail)) = pat.split_once(['*', '?', '[', ']', '\\']) {
-                                    if is_abs_dep_path(pat) || tail.contains('/') || tail.contains('\\') || pat.contains("**") {
+                                    if is_abs_dep_path(pat) || pat.contains('\\') || tail.contains('/') || pat.contains("**") {
                                         *complete = false;
                                     } else {
                                         let anchor = lex_resolve(b, pfx.rsplit_once('/').map_or("", |(d, _)| d));
                                         match fs::canonicalize(&anchor) {
-                                            Ok(c) if c.starts_with(canon_root) => {}
+                                            Ok(c) if c == anchor && c.starts_with(canon_root) => {}
                                             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
                                             _ => *complete = false,
                                         }
@@ -181,7 +174,7 @@ fn scan_repo_other_cargo_manifests(
             Ok(m) if m.is_dir() => {
                 let Ok(canon_d) = fs::canonicalize(&cand) else { complete = false; continue; };
                 if wctx.in_managed_cache(&canon_d) || (seeded_dirs.contains(&canon_d) && cand == canon_d) { continue; }
-                if !canon_d.starts_with(canon_root) {
+                if !canon_d.starts_with(canon_root) || cand != canon_d {
                     ext_count += 1;
                     if ext_count > 512 { complete = false; break; }
                 }
@@ -250,9 +243,10 @@ fn collect_toml_path_deps(val: &toml::Value, base: &Path, out: &mut Vec<PathBuf>
 fn seed_workspace_pkg_roots(
     ws_base: &Path, canon_root: &Path, wctx: &WatchCtx<'_>, map: &mut BTreeMap<String, PkgScope>,
 ) -> (bool, bool, HashSet<PathBuf>) {
-    let (mut queue, mut seen_lex, mut seen, mut complete) = (vec![lex_resolve(ws_base, ".")], HashSet::new(), HashSet::new(), true);
+    let start = fs::canonicalize(ws_base).unwrap_or_else(|_| lex_resolve(ws_base, "."));
+    let (mut queue, mut seen_lex, mut seen, mut complete) = (vec![start], HashSet::new(), HashSet::new(), true);
     while let Some(dir) = queue.pop() {
-        if seen_lex.len() >= 512 { complete = false; break; }
+        if seen.len() >= 512 || seen_lex.len() >= 4096 { complete = false; break; }
         let manifest = dir.join("Cargo.toml");
         match fs::metadata(&manifest) {
             Ok(m) if m.is_file() => {}
@@ -273,13 +267,19 @@ fn seed_workspace_pkg_roots(
             if !scope.roots.contains(&root) { scope.roots.push(root); }
             if scope.roots.len() > 1 { scope.complete = false; }
         }
+        let mut bases = vec![dir.clone()];
+        if canon_d != dir { bases.push(canon_d.clone()); }
+        if let Ok(cm) = fs::canonicalize(&manifest) && let Some(mp) = cm.parent() {
+            let mp = mp.to_path_buf();
+            if !bases.contains(&mp) { bases.push(mp); }
+        }
         if let Some(members) = val.get("workspace").and_then(|w| w.get("members")).and_then(toml::Value::as_array) {
             for pat in members.iter().filter_map(toml::Value::as_str) {
                 if is_abs_dep_path(pat) || pat.contains(['?', '[', ']', '\\']) || pat.contains("**") {
                     complete = false;
                     continue;
                 }
-                let mut frontier = vec![dir.clone()];
+                let mut frontier = bases.clone();
                 for seg in pat.split('/').filter(|s| !s.is_empty() && *s != ".") {
                     let mut next = Vec::new();
                     for d in frontier {
@@ -310,8 +310,7 @@ fn seed_workspace_pkg_roots(
                 queue.extend(frontier);
             }
         }
-        collect_toml_path_deps(&val, &dir, &mut queue);
-        if canon_d != dir { collect_toml_path_deps(&val, &canon_d, &mut queue); }
+        for b in &bases { collect_toml_path_deps(&val, b, &mut queue); }
     }
     // Check `Cargo.lock` directly: any package name with >= 2 versions where at least one is a
     // local/path package (no `source` field) is marked incomplete so multi-version local collisions
