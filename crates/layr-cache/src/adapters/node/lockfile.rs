@@ -259,7 +259,11 @@ fn npm_package_installed(dir: &Path, staged_leaf: Option<(&Path, &str)>, lock: &
     let logical = dir.join(path);
     let Some(at) = (match staged_leaf {
         Some((m, rest)) => resolve_contained_path(m, rest),
-        None => resolve_contained_path(dir, path),
+        None => match path.split_once("node_modules/") {
+            // On FUSE lines `.../node_modules` itself may be a Layr managed symlink; check containment inside it.
+            Some((prefix, rest)) => resolve_contained_path(&dir.join(prefix).join("node_modules"), rest),
+            None => resolve_contained_path(dir, path),
+        },
     }) else { return false };
     if got.get("link") != Some(&true.into()) {
         return fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) && version(&at) == Some(got.get("version").cloned());

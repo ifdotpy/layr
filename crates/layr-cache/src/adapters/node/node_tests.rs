@@ -549,5 +549,14 @@ fn legacy_npm_and_pnpm_verify_staged_modules_and_interop_identities() {
         std::os::unix::fs::symlink(&out_scope, staged_scope.join("@scope")).unwrap();
         assert!(super::installed_at("npm", &ws4, Path::new("node_modules"), &staged_scope).is_none(),
             "intermediate symlink @scope in staged tree must be rejected");
+        // Live save (`installed`) allows `node_modules` itself to be a Layr managed symlink (FUSE),
+        // while still rejecting intermediate symlinks inside `node_modules`.
+        let backing = dir.0.join("backing-nm");
+        fs::create_dir_all(backing.join("@scope/pkg")).unwrap();
+        fs::write(backing.join(".package-lock.json"), slock).unwrap();
+        fs::write(backing.join("@scope/pkg/package.json"), br#"{"name":"@scope/pkg","version":"1.0.0"}"#).unwrap();
+        std::os::unix::fs::symlink(&backing, ws4.join("node_modules")).unwrap();
+        assert!(super::installed("npm", &ws4, Path::new("node_modules"), &mut InstallChecks::default()).is_some(),
+            "FUSE managed-symlink node_modules root must still verify on live save");
     }
 }
