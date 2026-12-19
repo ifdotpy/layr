@@ -9,13 +9,14 @@
 //! without external directory enumeration; >512 external/aliased manifests fail closed). Acyclic
 //! alias chains are always followed. Cyclic alias expansions and literal repeated symlink paths
 //! `A / S / X` (where `canon(A) == canon(A / S)` and `X` contains a symlink) are cut to an
-//! already-inspected `A / X` only when an unblocked symlink guard in `X` (checked rightmost-first,
-//! keyed by physical `(canon(parent), name)`) has not been popped by `..` or crossed by an owner
-//! lookup that can observe `S` (allowing plain owner crossings only for pure self-link repetitions
-//! `S = s^m` at a `Cargo.toml`-free `canon(A)`), and any later conflicting crossing fails closed
-//! (in-repo cuts also fail closed if a shrinking alias exists). If a manifest pops a cycle's own
-//! guard symlink (e.g. `../../sibling` through a root `self -> .`), the cycle cannot be cut and
-//! fails closed at the cap.
+//! already-inspected `A / X` only when an unblocked symlink guard in `X` (checked rightmost-first;
+//! any unblocked suffix symlink is sound, keyed by physical `(canon(parent), name)`) has not been
+//! popped by `..` or crossed by an owner lookup that can observe `S` (allowing plain owner
+//! crossings only when the guard is `X`'s first component, `S` starts with a symlink so no prefix
+//! inside `S` is canonical, no `canon(A / S[..=k])` has a `Cargo.toml`, and no symlink in `S` holds
+//! a strict guard), and any later conflicting crossing fails closed (in-repo cuts also fail closed
+//! if a shrinking alias exists). If a manifest pops a cycle's own guard symlink (e.g.
+//! `../../sibling` through a root `self -> .`), the cycle cannot be cut and fails closed at the cap.
 //! Sharing a managed `target/` with an unlinked external workspace outside the repository (or
 //! nested under `node_modules`) is unsupported because Cargo's `target/` metadata is
 //! indistinguishable from ordinary single-workspace multi-command builds.
@@ -230,34 +231,44 @@ fn has_seen_cycle_reduction(
         canon_by_idx[i] = Some(Rc::clone(&canon));
         pos_by_canon.entry(canon).or_default().push(i);
     }
-    if sym_indices.is_empty() { return Ok(false); }
+    let Some(&max_unblocked_sym) = sym_indices.iter().rev().find(|&&s| {
+        s > start_skip + 1
+            && canon_by_idx[s - 1].as_ref().is_some_and(|gp| !popped.is_blocked(&(Rc::clone(gp), comps[s].as_os_str().to_os_string()), true))
+    }) else { return Ok(false) };
     for pos in pos_by_canon.values() {
         if pos.len() < 2 { continue; }
         for (pi, &i) in pos.iter().enumerate() {
             for &j in &pos[pi + 1..] {
-                if sym_indices.last().is_none_or(|&s| s <= j) { continue; }
+                if j >= max_unblocked_sym { continue; }
                 let mut reduced = PathBuf::new();
                 for c in &comps[..=i] { reduced.push(c.as_os_str()); }
                 for c in &comps[j + 1..] { reduced.push(c.as_os_str()); }
                 if !seen.contains(&reduced) { continue; }
-                for &guard_idx in sym_indices.iter().rev().filter(|&&s| s > j) {
+                for &guard_idx in sym_indices.iter().rev().filter(|&&s| s > j && s <= max_unblocked_sym) {
                     let Some(ref guard_parent) = canon_by_idx[guard_idx - 1] else { return Err(()) };
                     let guard_key: SymKey = (Rc::clone(guard_parent), comps[guard_idx].as_os_str().to_os_string());
-                    let mut allow_plain_owner = guard_idx == j + 1
-                        && (i + 1..=j).all(|k| {
-                            is_sym_by_idx[k]
-                                && canon_by_idx[k - 1].as_ref().is_some_and(|cp| *cp == guard_key.0)
-                                && comps[k].as_os_str() == guard_key.1.as_os_str()
-                        });
+                    let mut allow_plain_owner = guard_idx == j + 1 && is_sym_by_idx[i + 1];
+                    let mut s_syms = Vec::new();
                     if allow_plain_owner {
-                        let Some(ref canon_a) = canon_by_idx[i] else { return Err(()) };
-                        match fs::metadata(canon_a.join("Cargo.toml")) {
-                            Ok(_) => allow_plain_owner = false,
-                            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
-                            Err(_) => return Err(()),
+                        for k in i..=j {
+                            if k < j {
+                                let Some(ref ck) = canon_by_idx[k] else { return Err(()) };
+                                match fs::metadata(ck.join("Cargo.toml")) {
+                                    Ok(_) => { allow_plain_owner = false; break; }
+                                    Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+                                    Err(_) => return Err(()),
+                                }
+                            }
+                            if k > i && is_sym_by_idx[k] {
+                                let Some(ref cp) = canon_by_idx[k - 1] else { return Err(()) };
+                                let sk: SymKey = (Rc::clone(cp), comps[k].as_os_str().to_os_string());
+                                if popped.guards.get(&sk) == Some(&false) { allow_plain_owner = false; break; }
+                                s_syms.push(sk);
+                            }
                         }
                     }
                     if popped.is_blocked(&guard_key, allow_plain_owner) { continue; }
+                    if allow_plain_owner { for sk in s_syms { popped.owner_plain.insert(sk); } }
                     popped.add_guard(guard_key, allow_plain_owner);
                     return Ok(true);
                 }
@@ -273,7 +284,7 @@ struct DirWs {
     all_exclude: bool,
     pkg_ws: Option<String>,
 }
-type WsCache = HashMap<PathBuf, Result<(DirWs, Option<SymKey>), ()>>;
+type WsCache = HashMap<Rc<Path>, Result<Rc<DirWs>, ()>>;
 
 /// Bounded scan of `canon_root` for any `Cargo.toml` outside `seeded_dirs` (other workspaces or
 /// standalone packages in the same repo that could share a `--target-dir`), plus bounded traversal
@@ -476,12 +487,13 @@ fn toml_pkg_workspace(val: &toml::Value) -> Option<Result<&str, ()>> {
     Some(w.as_str().ok_or(()))
 }
 
-fn lookup_ws_dir<'a>(d: &Path, cache: &'a mut WsCache, canon_cache: &mut CanonCache) -> Result<&'a (DirWs, Option<SymKey>), ()> {
-    if !cache.contains_key(d) {
-        let entry = (|| -> Result<(DirWs, Option<SymKey>), ()> {
-            let sym_key = canon_sym_key(d, canon_cache)?;
+fn lookup_ws_dir(d: &Path, cache: &mut WsCache, canon_cache: &mut CanonCache) -> Result<(Option<Rc<DirWs>>, Option<SymKey>), ()> {
+    let sym_key = canon_sym_key(d, canon_cache)?;
+    let Some((canon_d, _)) = canon_entry_cached(d, canon_cache)? else { return Ok((None, sym_key)) };
+    if !cache.contains_key(&canon_d) {
+        let entry = (|| -> Result<Rc<DirWs>, ()> {
             let mut dw = DirWs { has_ws: false, excludes: Vec::new(), all_exclude: false, pkg_ws: None };
-            let m = d.join("Cargo.toml");
+            let m = canon_d.join("Cargo.toml");
             match fs::metadata(&m) {
                 Ok(md) if md.is_file() => {
                     let v = fs::read_to_string(&m).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()).ok_or(())?;
@@ -509,11 +521,11 @@ fn lookup_ws_dir<'a>(d: &Path, cache: &'a mut WsCache, canon_cache: &mut CanonCa
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
                 _ => return Err(()),
             }
-            Ok((dw, sym_key))
+            Ok(Rc::new(dw))
         })();
-        cache.insert(d.to_path_buf(), entry);
+        cache.insert(Rc::clone(&canon_d), entry);
     }
-    cache.get(d).unwrap().as_ref().map_err(|&()| ())
+    Ok((Some(Rc::clone(cache.get(&canon_d).unwrap().as_ref().map_err(|&()| ())?)), sym_key))
 }
 
 fn find_workspace_owner(
@@ -527,39 +539,42 @@ fn find_workspace_owner(
     }
     if v.get("workspace").is_some() { return Ok(Vec::new()); }
     let Some(parent) = b.parent() else { return Ok(Vec::new()) };
-    let mut crossed_syms = Vec::new();
-    if let Some(sk) = canon_sym_key(b, canon_cache)? { crossed_syms.push(sk); }
-    let (mut out, mut saw_excl, mut cur, mut reached_end) = (Vec::new(), false, Some(parent), false);
+    let mut crossed: Vec<(SymKey, &Path, bool)> = Vec::new();
+    if let Some(sk) = canon_sym_key(b, canon_cache)? { crossed.push((sk, b, false)); }
+    let (mut out, mut cur, mut reached_end) = (Vec::new(), Some(parent), false);
     for _ in 0..64 {
         let Some(d) = cur else { reached_end = true; break; };
-        let (dw, sym_key) = lookup_ws_dir(d, ws_anc_cache, canon_cache)?;
-        let (has_ws, all_exclude, sym_key, pkg_ws) = (dw.has_ws, dw.all_exclude, sym_key.clone(), dw.pkg_ws.clone());
+        let (dw_opt, sym_key) = lookup_ws_dir(d, ws_anc_cache, canon_cache)?;
         let mut stop = false;
-        if has_ws {
-            out.push(d.to_path_buf());
-            if all_exclude || !dw.excludes.is_empty() {
-                saw_excl = true;
-                if !all_exclude && let Ok(rel) = b.strip_prefix(d) {
-                    let rel_m = rel.join("Cargo.toml");
-                    if !dw.excludes.iter().any(|ex| rel_m.starts_with(ex)) { stop = true; }
-                }
-            } else {
-                stop = true;
+        if let Some(dw) = dw_opt {
+            if dw.has_ws {
+                out.push(d.to_path_buf());
+                if dw.all_exclude || !dw.excludes.is_empty() {
+                    if !dw.all_exclude && let Ok(rel) = b.strip_prefix(d) {
+                        let rel_m = rel.join("Cargo.toml");
+                        if !dw.excludes.iter().any(|ex| rel_m.starts_with(ex)) { stop = true; }
+                    }
+                    for (_, sp, is_excl) in &mut crossed {
+                        if !*is_excl && (!stop || dw.all_exclude || sp.parent().and_then(|p| p.strip_prefix(d).ok()).is_none_or(|pre| dw.excludes.iter().any(|ex| ex.starts_with(pre) || pre.starts_with(ex)))) {
+                            *is_excl = true;
+                        }
+                    }
+                } else { stop = true; }
             }
-        }
-        if let Some(pw) = pkg_ws {
-            saw_excl = true;
-            let target = lex_resolve_checked(d, &pw, canon_cache, popped, complete);
-            if !*complete { return Err(()); }
-            out.push(target);
+            if let Some(ref pw) = dw.pkg_ws {
+                for (_, _, is_excl) in &mut crossed { *is_excl = true; }
+                let target = lex_resolve_checked(d, pw, canon_cache, popped, complete);
+                if !*complete { return Err(()); }
+                out.push(target);
+            }
         }
         if stop { reached_end = true; break; }
         let Some(next) = d.parent() else { reached_end = true; break; };
-        if let Some(sk) = sym_key { crossed_syms.push(sk); }
+        if let Some(sk) = sym_key { crossed.push((sk, d, false)); }
         cur = Some(next);
     }
     if !reached_end { return Err(()); }
-    for sym in crossed_syms { popped.record_owner(sym, saw_excl, complete); }
+    for (sym, _, is_excl) in crossed { popped.record_owner(sym, is_excl, complete); }
     Ok(out)
 }
 
