@@ -7,15 +7,12 @@
 //! symlink (probing nested manifests under in-repo aliases and top-level manifests on external
 //! directory symlinks, plus bounded literal members, workspace owners, and path dependencies,
 //! without external directory enumeration; >512 external/aliased manifests fail closed). Acyclic
-//! alias chains are always followed; references resolved from `base` preserve alias entries whose
-//! ending component lies within `common_prefix(base, target)` (while alternate bases `canon_d`,
-//! `lex_root`, and canonical manifest parent start with an empty chain). Cyclic alias expansions
-//! and literal repeated symlink paths are cut only while no reference or workspace-owner walk in
-//! the traversal has popped or stepped past a symlink (`!popped_sym`): a literal aliased path
-//! `A / S / X` (where `canon(A) == canon(A / S)` and `X` contains a symlink) is cut when
-//! `A / X` was already inspected, and any later symlink pop after a cut fails closed, since
-//! without popping a symlink no multi-hop chain from `A / X` can cross the symlink in `X` to
-//! observe `A / S` vs `A`.
+//! alias chains are always followed. Cyclic alias expansions and literal repeated symlink paths
+//! `A / S / X` (where `canon(A) == canon(A / S)` and `X` contains a symlink `s_1`) are cut to an
+//! already-inspected `A / X` only when the leftmost symlink guard `guard = A / X_pre / s_1` has
+//! not been popped by `..` or crossed by an owner lookup that can observe `S` (and any later such
+//! crossing of `guard` fails closed), since without crossing `guard` no multi-hop chain from
+//! `A / X` can observe `A / S` vs `A` (in-repo cuts also fail closed if a shrinking alias exists).
 //! Sharing a managed `target/` with an unlinked external workspace outside the repository (or
 //! nested under `node_modules`) is unsupported because Cargo's `target/` metadata is
 //! indistinguishable from ordinary single-workspace multi-command builds.
@@ -75,24 +72,71 @@ impl WatchCtx<'_> {
     }
 }
 
-fn check_sym_step(p: &Path, popped_sym: &mut bool, complete: &mut bool) {
-    if *popped_sym || !*complete || p.as_os_str().is_empty() { return; }
+fn norm_os_path(p: &Path) -> String {
+    if cfg!(windows) { p.to_string_lossy().replace('\\', "/") } else { p.to_string_lossy().into_owned() }
+}
+
+#[derive(Default)]
+struct PopTracker {
+    lex: HashSet<PathBuf>,
+    owner_excl: HashSet<PathBuf>,
+    owner_plain: HashSet<PathBuf>,
+    guards: HashMap<PathBuf, bool>,
+}
+
+impl PopTracker {
+    fn is_blocked(&self, sym: &Path, allow_plain_owner: bool) -> bool {
+        self.lex.contains(sym)
+            || self.owner_excl.contains(sym)
+            || (!allow_plain_owner && self.owner_plain.contains(sym))
+    }
+
+    fn record_lex(&mut self, sym: PathBuf, complete: &mut bool) {
+        if self.guards.contains_key(&sym) { *complete = false; }
+        self.lex.insert(sym);
+    }
+
+    fn record_owner(&mut self, sym: PathBuf, has_excl: bool, complete: &mut bool) {
+        if let Some(&allow_plain) = self.guards.get(&sym) && (has_excl || !allow_plain) {
+            *complete = false;
+        }
+        if has_excl { self.owner_excl.insert(sym); } else { self.owner_plain.insert(sym); }
+    }
+
+    fn add_guard(&mut self, sym: PathBuf, allow_plain_owner: bool) {
+        self.guards.entry(sym).and_modify(|a| *a &= allow_plain_owner).or_insert(allow_plain_owner);
+    }
+}
+
+fn alt_root_path(p: &Path, canon_root: &Path, lex_root: &Path) -> Option<PathBuf> {
+    if lex_root == canon_root { return None; }
+    if let Ok(rel) = p.strip_prefix(canon_root) {
+        Some(if rel.as_os_str().is_empty() { lex_root.to_path_buf() } else { lex_root.join(rel) })
+    } else if let Ok(rel) = p.strip_prefix(lex_root) {
+        Some(if rel.as_os_str().is_empty() { canon_root.to_path_buf() } else { canon_root.join(rel) })
+    } else {
+        None
+    }
+}
+
+fn check_lex_sym_pop(p: &Path, popped: &mut PopTracker, complete: &mut bool) {
+    if !*complete || p.as_os_str().is_empty() { return; }
     match fs::symlink_metadata(p) {
-        Ok(m) if m.is_symlink() => *popped_sym = true,
+        Ok(m) if m.is_symlink() => popped.record_lex(p.to_path_buf(), complete),
         Ok(_) => {}
         Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
         Err(_) => *complete = false,
     }
 }
 
-fn lex_norm(mut out: PathBuf, p: &str, keep_root: bool, mut popped_sym: Option<(&mut bool, &mut bool)>) -> PathBuf {
+fn lex_norm(mut out: PathBuf, p: &str, keep_root: bool, mut popped: Option<(&mut PopTracker, &mut bool)>) -> PathBuf {
     for c in Path::new(p).components() {
         match c {
             Component::Prefix(pr) if keep_root => out.push(pr.as_os_str()),
             Component::RootDir if keep_root => out.push(c.as_os_str()),
             Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
             Component::ParentDir => {
-                if let Some((ref mut ps, ref mut ok)) = popped_sym { check_sym_step(&out, ps, ok); }
+                if let Some((ref mut pt, ref mut ok)) = popped { check_lex_sym_pop(&out, pt, ok); }
                 out.pop();
             }
             Component::Normal(s) => out.push(s),
@@ -107,21 +151,8 @@ fn lex_resolve(base: &Path, p: &str) -> PathBuf {
     lex_norm(if Path::new(p).is_absolute() { PathBuf::new() } else { base.to_path_buf() }, p, true, None)
 }
 
-fn lex_resolve_checked(base: &Path, p: &str, popped_sym: &mut bool, complete: &mut bool) -> PathBuf {
-    lex_norm(if Path::new(p).is_absolute() { PathBuf::new() } else { base.to_path_buf() }, p, true, Some((popped_sym, complete)))
-}
-
-fn up_hops(p: &str) -> usize {
-    if Path::new(p).is_absolute() { return 0; }
-    let (mut depth, mut up) = (0usize, 0usize);
-    for c in Path::new(p).components() {
-        match c {
-            Component::ParentDir => if depth > 0 { depth -= 1; } else { up += 1; }
-            Component::Normal(_) => depth += 1,
-            _ => {}
-        }
-    }
-    up
+fn lex_resolve_checked(base: &Path, p: &str, popped: &mut PopTracker, complete: &mut bool) -> PathBuf {
+    lex_norm(if Path::new(p).is_absolute() { PathBuf::new() } else { base.to_path_buf() }, p, true, Some((popped, complete)))
 }
 
 fn push_bounded<T>(
@@ -147,13 +178,13 @@ struct CanonCache {
 
 fn has_seen_cycle_reduction(
     p: &Path, canon_root: &Path, lex_root: &Path,
-    seen: &HashSet<PathBuf>, canon_cache: &mut CanonCache,
+    seen: &HashSet<PathBuf>, canon_cache: &mut CanonCache, popped: &mut PopTracker,
 ) -> Result<bool, ()> {
     let mut start_skip = 0usize;
     if p.starts_with(canon_root) { start_skip = start_skip.max(canon_root.components().count().saturating_sub(1)); }
     if p.starts_with(lex_root) { start_skip = start_skip.max(lex_root.components().count().saturating_sub(1)); }
     let comps: Vec<_> = p.components().collect();
-    let (mut cur, mut pos_by_canon, mut last_sym) = (PathBuf::new(), HashMap::<Rc<Path>, Vec<usize>>::new(), None::<usize>);
+    let (mut cur, mut pos_by_canon, mut sym_indices) = (PathBuf::new(), HashMap::<Rc<Path>, Vec<usize>>::new(), Vec::<usize>::new());
     for (i, c) in comps.iter().enumerate() {
         cur.push(c.as_os_str());
         if i < start_skip { continue; }
@@ -177,28 +208,57 @@ fn has_seen_cycle_reduction(
             }
             (canon, sym)
         };
-        if is_sym { last_sym = Some(i); }
+        if is_sym { sym_indices.push(i); }
         pos_by_canon.entry(canon).or_default().push(i);
     }
-    let Some(last_sym) = last_sym else { return Ok(false) };
+    if sym_indices.is_empty() { return Ok(false); }
     for pos in pos_by_canon.values() {
         if pos.len() < 2 { continue; }
         for (pi, &i) in pos.iter().enumerate() {
             for &j in &pos[pi + 1..] {
-                if last_sym <= j { continue; }
+                let Some(&guard_idx) = sym_indices.iter().find(|&&s| s > j) else { continue };
                 let mut reduced = PathBuf::new();
                 for c in &comps[..=i] { reduced.push(c.as_os_str()); }
                 for c in &comps[j + 1..] { reduced.push(c.as_os_str()); }
-                if seen.contains(&reduced) { return Ok(true); }
+                if !seen.contains(&reduced) { continue; }
+                let mut guard_sym = PathBuf::new();
+                for c in &comps[..=i] { guard_sym.push(c.as_os_str()); }
+                for c in &comps[j + 1..=guard_idx] { guard_sym.push(c.as_os_str()); }
+                let mut allow_plain_owner = guard_idx == j + 1;
+                if allow_plain_owner {
+                    let mut pfx = PathBuf::new();
+                    for c in &comps[..=i] { pfx.push(c.as_os_str()); }
+                    for c in &comps[i + 1..=j] {
+                        pfx.push(c.as_os_str());
+                        match fs::metadata(pfx.join("Cargo.toml")) {
+                            Ok(_) => { allow_plain_owner = false; break; }
+                            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+                            Err(_) => return Err(()),
+                        }
+                    }
+                }
+                let alt = alt_root_path(&guard_sym, canon_root, lex_root);
+                if popped.is_blocked(&guard_sym, allow_plain_owner)
+                    || alt.as_deref().is_some_and(|a| popped.is_blocked(a, allow_plain_owner))
+                {
+                    continue;
+                }
+                popped.add_guard(guard_sym, allow_plain_owner);
+                if let Some(a) = alt { popped.add_guard(a, allow_plain_owner); }
+                return Ok(true);
             }
         }
     }
     Ok(false)
 }
 
-type WsHit = (PathBuf, usize);
-struct WsNode { local: Vec<WsHit>, next: Option<Rc<WsNode>> }
-type WsCache = HashMap<PathBuf, Result<(Option<Rc<WsNode>>, bool), ()>>;
+struct DirWs {
+    has_ws: bool,
+    excludes: Vec<PathBuf>,
+    all_exclude: bool,
+    pkg_ws: Option<String>,
+}
+type WsCache = HashMap<PathBuf, Result<(DirWs, bool), ()>>;
 
 /// Bounded scan of `canon_root` for any `Cargo.toml` outside `seeded_dirs` (other workspaces or
 /// standalone packages in the same repo that could share a `--target-dir`), plus bounded traversal
@@ -208,78 +268,52 @@ type WsCache = HashMap<PathBuf, Result<(Option<Rc<WsNode>>, bool), ()>>;
 /// verification, records colliding package names, and returns `false` if any manifest/dir cannot
 /// be read, an external glob member cannot be bounded, or an entry cap is reached.
 fn scan_repo_other_cargo_manifests(
-    canon_root: &Path, seeded_dirs: &HashSet<PathBuf>, seed_max_up: usize, wctx: &WatchCtx<'_>, cache_dir: &Path,
+    canon_root: &Path, seeded_dirs: &HashSet<PathBuf>, wctx: &WatchCtx<'_>, cache_dir: &Path,
 ) -> (HashSet<String>, bool) {
     let (mut colliding, mut complete, mut budget) = (HashSet::new(), true, 0usize);
-    let (mut ext_queue, mut ext_seen, mut alias_seen_canon, mut ext_count) = (VecDeque::<(PathBuf, Vec<(u32, usize)>)>::new(), HashSet::<PathBuf>::new(), HashSet::<PathBuf>::new(), 0usize);
+    let (mut ext_queue, mut ext_seen, mut alias_seen_canon, mut ext_count) = (VecDeque::<PathBuf>::new(), HashSet::<PathBuf>::new(), HashSet::<PathBuf>::new(), 0usize);
     let mut enqueued: HashSet<PathBuf> = HashSet::new();
     let mut ws_anc_cache: WsCache = HashMap::new();
     let mut canon_cache = CanonCache { map: HashMap::new(), bytes: 0 };
+    let mut popped = PopTracker::default();
     let lex_root = lex_resolve(wctx.root, ".");
-    let mut aliases_by_target: HashMap<PathBuf, Vec<(u32, PathBuf)>> = HashMap::new();
-    let (mut next_aid, mut has_shrinking_alias, mut max_up, mut popped_sym, mut saw_cycle_cut) = (0u32, false, seed_max_up, false, false);
+    let mut aliases_by_target: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut has_shrinking_alias = false;
     let mut manifest_dirs: Vec<PathBuf> = seeded_dirs.iter().filter(|d| d.starts_with(canon_root)).cloned().collect();
     fn push_in_repo_aliases(
-        dir: &Path, chain: &[(u32, usize)], canon_root: &Path, max_up: usize, has_shrinking_alias: bool, popped_sym: bool,
-        aliases_by_target: &HashMap<PathBuf, Vec<(u32, PathBuf)>>,
-        ext_seen: &HashSet<PathBuf>, enqueued: &mut HashSet<PathBuf>, ext_queue: &mut VecDeque<(PathBuf, Vec<(u32, usize)>)>,
-        saw_cycle_cut: &mut bool, complete: &mut bool,
+        dir: &Path, canon_root: &Path, aliases_by_target: &HashMap<PathBuf, Vec<PathBuf>>,
+        ext_seen: &HashSet<PathBuf>, enqueued: &mut HashSet<PathBuf>, ext_queue: &mut VecDeque<PathBuf>,
+        complete: &mut bool,
     ) {
         if aliases_by_target.is_empty() || !*complete { return; }
         for anc in dir.ancestors() {
             if !anc.starts_with(canon_root) { break; }
             if let Some(aliases) = aliases_by_target.get(anc) && let Ok(rel) = dir.strip_prefix(anc) {
-                let anc_len = anc.components().count();
-                for (aid, alias_p) in aliases {
+                for alias_p in aliases {
                     let next = if rel.as_os_str().is_empty() { alias_p.clone() } else { alias_p.join(rel) };
-                    if chain.iter().filter(|&&(id, _)| id == *aid).count() > max_up {
-                        if has_shrinking_alias || popped_sym { *complete = false; return; }
-                        *saw_cycle_cut = true;
-                        continue;
-                    }
-                    let alias_len = alias_p.components().count();
-                    let mut next_chain: Vec<(u32, usize)> = chain
-                        .iter()
-                        .filter_map(|&(id, end)| (end > anc_len).then_some((id, end - anc_len + alias_len)))
-                        .collect();
-                    next_chain.push((*aid, alias_len));
-                    if !push_bounded(next.clone(), (next, next_chain), ext_seen, enqueued, ext_queue, complete) { return; }
+                    if !push_bounded(next.clone(), next, ext_seen, enqueued, ext_queue, complete) { return; }
                 }
             }
         }
     }
     fn inspect_manifest(
-        mpath: &Path, base: &Path, canon_d: &Path, chain: &[(u32, usize)], canon_root: &Path, lex_root: &Path,
+        mpath: &Path, base: &Path, canon_d: &Path, canon_root: &Path, lex_root: &Path,
         record_pkg: bool, colliding: &mut HashSet<String>, ext_seen: &HashSet<PathBuf>, enqueued: &mut HashSet<PathBuf>,
-        ext_queue: &mut VecDeque<(PathBuf, Vec<(u32, usize)>)>, ws_anc_cache: &mut WsCache,
-        max_up: &mut usize, popped_sym: &mut bool, saw_cycle_cut: bool, complete: &mut bool,
+        ext_queue: &mut VecDeque<PathBuf>, ws_anc_cache: &mut WsCache, popped: &mut PopTracker, complete: &mut bool,
     ) {
         if !*complete { return; }
         match fs::metadata(mpath) {
             Ok(m) if m.is_file() => match fs::read_to_string(mpath).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()) {
                 Some(v) => {
                     if record_pkg && let Some(pkg) = toml_pkg_name(&v) { colliding.insert(pkg.to_owned()); }
-                    let prev_max_up = *max_up;
-                    let mut push_refs = |b: &Path, keep_chain: bool| {
+                    let mut push_refs = |b: &Path| {
                         if !*complete { return; }
-                        let make_chain = |d: &Path| -> Vec<(u32, usize)> {
-                            if keep_chain && !chain.is_empty() {
-                                let common = b.components().zip(d.components()).take_while(|(x, y)| x == y).count();
-                                chain.iter().copied().filter(|&(_, end)| end <= common).collect()
-                            } else {
-                                Vec::new()
-                            }
-                        };
-                        if !collect_toml_path_deps(&v, b, max_up, popped_sym, complete, &mut |d, ok| {
-                            let c = make_chain(&d);
-                            push_bounded(d.clone(), (d, c), ext_seen, enqueued, ext_queue, ok)
-                        }) {
+                        if !collect_toml_path_deps(&v, b, popped, complete, &mut |d, ok| push_bounded(d.clone(), d, ext_seen, enqueued, ext_queue, ok)) {
                             return;
                         }
-                        match find_workspace_owner(&v, b, ws_anc_cache, max_up, popped_sym) {
+                        match find_workspace_owner(&v, b, ws_anc_cache, popped, complete) {
                             Ok(owners) => for ws_dir in owners {
-                                let c = make_chain(&ws_dir);
-                                if !push_bounded(ws_dir.clone(), (ws_dir, c), ext_seen, enqueued, ext_queue, complete) { return; }
+                                if !push_bounded(ws_dir.clone(), ws_dir, ext_seen, enqueued, ext_queue, complete) { return; }
                             }
                             Err(()) => { *complete = false; return; }
                         }
@@ -288,12 +322,11 @@ fn scan_repo_other_cargo_manifests(
                             for item in arr {
                                 if !*complete { return; }
                                 let Some(pat) = item.as_str() else { *complete = false; continue; };
-                                *max_up = (*max_up).max(up_hops(pat));
                                 if let Some((pfx, tail)) = pat.split_once(['*', '?', '[', ']', '\\']) {
                                     if is_abs_dep_path(pat) || pat.contains('\\') || tail.contains('/') || pat.contains("**") {
                                         *complete = false;
                                     } else {
-                                        let anchor = lex_resolve_checked(b, pfx.rsplit_once('/').map_or("", |(d, _)| d), popped_sym, complete);
+                                        let anchor = lex_resolve_checked(b, pfx.rsplit_once('/').map_or("", |(d, _)| d), popped, complete);
                                         if !*complete { return; }
                                         match fs::canonicalize(&anchor) {
                                             Ok(c) if c.starts_with(canon_root) && (c == anchor || anchor.strip_prefix(lex_root).ok() == c.strip_prefix(canon_root).ok()) => {}
@@ -302,31 +335,28 @@ fn scan_repo_other_cargo_manifests(
                                         }
                                     }
                                 } else {
-                                    let m = lex_resolve_checked(b, pat, popped_sym, complete);
-                                    if !*complete { return; }
-                                    let c = make_chain(&m);
-                                    if !push_bounded(m.clone(), (m, c), ext_seen, enqueued, ext_queue, complete) { return; }
+                                    let m = lex_resolve_checked(b, pat, popped, complete);
+                                    if !*complete || !push_bounded(m.clone(), m, ext_seen, enqueued, ext_queue, complete) { return; }
                                 }
                             }
                         }
                     };
-                    push_refs(base, true);
-                    if canon_d != base { push_refs(canon_d, false); }
+                    push_refs(base);
+                    if canon_d != base { push_refs(canon_d); }
                     let mut lb1 = None;
                     if lex_root != canon_root {
                         if let Ok(rel) = base.strip_prefix(canon_root) {
                             let lb = if rel.as_os_str().is_empty() { lex_root.to_path_buf() } else { lex_root.join(rel) };
-                            if lb != base && lb != canon_d { push_refs(&lb, false); lb1 = Some(lb); }
+                            if lb != base && lb != canon_d { push_refs(&lb); lb1 = Some(lb); }
                         }
                         if let Ok(rel) = canon_d.strip_prefix(canon_root) {
                             let lb = if rel.as_os_str().is_empty() { lex_root.to_path_buf() } else { lex_root.join(rel) };
-                            if lb != base && lb != canon_d && lb1.as_deref() != Some(lb.as_path()) { push_refs(&lb, false); }
+                            if lb != base && lb != canon_d && lb1.as_deref() != Some(lb.as_path()) { push_refs(&lb); }
                         }
                     }
                     if let Ok(cm) = fs::canonicalize(mpath) && let Some(mp) = cm.parent() && mp != base && mp != canon_d {
-                        push_refs(mp, false);
+                        push_refs(mp);
                     }
-                    if saw_cycle_cut && (*popped_sym || *max_up > prev_max_up) { *complete = false; }
                 }
                 None => *complete = false,
             },
@@ -352,7 +382,7 @@ fn scan_repo_other_cargo_manifests(
                 if !seeded_dirs.contains(&dir) {
                     ext_seen.insert(dir.clone());
                     manifest_dirs.push(dir.clone());
-                    inspect_manifest(&p, &dir, &dir, &[], canon_root, &lex_root, true, &mut colliding, &ext_seen, &mut enqueued, &mut ext_queue, &mut ws_anc_cache, &mut max_up, &mut popped_sym, false, &mut complete);
+                    inspect_manifest(&p, &dir, &dir, canon_root, &lex_root, true, &mut colliding, &ext_seen, &mut enqueued, &mut ext_queue, &mut ws_anc_cache, &mut popped, &mut complete);
                     if !complete { break 'walk; }
                 }
                 continue;
@@ -365,10 +395,9 @@ fn scan_repo_other_cargo_manifests(
                     if canon_d != cache_dir && visited.insert(canon_d.clone()) { stack.push(canon_d.clone()); }
                     if p != canon_d {
                         if p.components().count() < canon_d.components().count() { has_shrinking_alias = true; }
-                        aliases_by_target.entry(canon_d).or_default().push((next_aid, p));
-                        next_aid += 1;
+                        aliases_by_target.entry(canon_d).or_default().push(p);
                     }
-                } else if !push_bounded(p.clone(), (p, Vec::new()), &ext_seen, &mut enqueued, &mut ext_queue, &mut complete) {
+                } else if !push_bounded(p.clone(), p, &ext_seen, &mut enqueued, &mut ext_queue, &mut complete) {
                     break 'walk;
                 }
             }
@@ -376,10 +405,10 @@ fn scan_repo_other_cargo_manifests(
     }
     if complete {
         for m_dir in &manifest_dirs {
-            push_in_repo_aliases(m_dir, &[], canon_root, max_up, has_shrinking_alias, popped_sym, &aliases_by_target, &ext_seen, &mut enqueued, &mut ext_queue, &mut saw_cycle_cut, &mut complete);
+            push_in_repo_aliases(m_dir, canon_root, &aliases_by_target, &ext_seen, &mut enqueued, &mut ext_queue, &mut complete);
         }
     }
-    while let Some((cand, chain)) = ext_queue.pop_front() {
+    while let Some(cand) = ext_queue.pop_front() {
         if !complete { break; }
         budget += 1;
         if budget > 100_000 { complete = false; break; }
@@ -393,11 +422,10 @@ fn scan_repo_other_cargo_manifests(
                 }
                 let has_manifest = cand.join("Cargo.toml").exists();
                 let is_lex_alias = is_lex_alias_path(&cand, &canon_d, canon_root, &lex_root);
-                if is_lex_alias && !popped_sym && alias_seen_canon.contains(&canon_d) {
-                    match has_seen_cycle_reduction(&cand, canon_root, &lex_root, &ext_seen, &mut canon_cache) {
+                if is_lex_alias && alias_seen_canon.contains(&canon_d) {
+                    match has_seen_cycle_reduction(&cand, canon_root, &lex_root, &ext_seen, &mut canon_cache, &mut popped) {
                         Ok(true) => {
                             if has_shrinking_alias { complete = false; break; }
-                            saw_cycle_cut = true;
                             continue;
                         }
                         Ok(false) => {}
@@ -410,9 +438,9 @@ fn scan_repo_other_cargo_manifests(
                     ext_count += 1;
                     if ext_count > 512 { complete = false; break; }
                 }
-                inspect_manifest(&cand.join("Cargo.toml"), &cand, &canon_d, &chain, canon_root, &lex_root, !seeded_dirs.contains(&canon_d), &mut colliding, &ext_seen, &mut enqueued, &mut ext_queue, &mut ws_anc_cache, &mut max_up, &mut popped_sym, saw_cycle_cut, &mut complete);
+                inspect_manifest(&cand.join("Cargo.toml"), &cand, &canon_d, canon_root, &lex_root, !seeded_dirs.contains(&canon_d), &mut colliding, &ext_seen, &mut enqueued, &mut ext_queue, &mut ws_anc_cache, &mut popped, &mut complete);
                 if has_manifest {
-                    push_in_repo_aliases(&cand, &chain, canon_root, max_up, has_shrinking_alias, popped_sym, &aliases_by_target, &ext_seen, &mut enqueued, &mut ext_queue, &mut saw_cycle_cut, &mut complete);
+                    push_in_repo_aliases(&cand, canon_root, &aliases_by_target, &ext_seen, &mut enqueued, &mut ext_queue, &mut complete);
                 }
             }
             Ok(_) => { ext_seen.insert(cand); }
@@ -432,95 +460,97 @@ fn toml_pkg_workspace(val: &toml::Value) -> Option<Result<&str, ()>> {
     Some(w.as_str().ok_or(()))
 }
 
-fn find_ws_at_or_above(start: &Path, cache: &mut WsCache) -> Result<(Option<Rc<WsNode>>, bool), ()> {
-    let mut visited: Vec<(PathBuf, Vec<WsHit>, bool)> = Vec::new();
-    let (mut cur, mut tail) = (Some(start), Err(()));
-    for _ in 0..64 {
-        let Some(d) = cur else { tail = Ok((None, false)); break; };
-        if let Some(hit) = cache.get(d) { tail = hit.clone(); break; }
-        let (mut local, mut stop, mut dir_sym, mut ok) = (Vec::new(), false, false, true);
-        let m = d.join("Cargo.toml");
-        match fs::metadata(&m) {
-            Ok(md) if md.is_file() => match fs::read_to_string(&m).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()) {
-                Some(v) => {
+fn lookup_ws_dir<'a>(d: &Path, cache: &'a mut WsCache) -> Result<&'a (DirWs, bool), ()> {
+    if !cache.contains_key(d) {
+        let entry = (|| -> Result<(DirWs, bool), ()> {
+            let is_sym = match fs::symlink_metadata(d) {
+                Ok(m) => m.is_symlink(),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => false,
+                Err(_) => return Err(()),
+            };
+            let mut dw = DirWs { has_ws: false, excludes: Vec::new(), all_exclude: false, pkg_ws: None };
+            let m = d.join("Cargo.toml");
+            match fs::metadata(&m) {
+                Ok(md) if md.is_file() => {
+                    let v = fs::read_to_string(&m).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()).ok_or(())?;
                     if let Some(ws) = v.get("workspace") {
-                        if !ws.is_table() { tail = Err(()); visited.push((d.to_path_buf(), local, false)); break; }
-                        local.push((d.to_path_buf(), 0));
+                        if !ws.is_table() { return Err(()); }
+                        dw.has_ws = true;
                         match ws.get("exclude") {
-                            None => stop = true,
-                            Some(ex) if ex.as_array().is_some_and(Vec::is_empty) => stop = true,
-                            Some(ex) if ex.is_array() => {}
-                            Some(_) => { tail = Err(()); visited.push((d.to_path_buf(), local, false)); break; }
-                        }
-                    }
-                    if let Some(pw) = toml_pkg_workspace(&v) {
-                        match pw {
-                            Ok(p) => {
-                                let target = lex_resolve_checked(d, p, &mut dir_sym, &mut ok);
-                                if !ok { tail = Err(()); visited.push((d.to_path_buf(), local, false)); break; }
-                                local.push((target, up_hops(p)));
+                            None => {}
+                            Some(ex) if ex.is_array() => for item in ex.as_array().unwrap() {
+                                let s = item.as_str().ok_or(())?;
+                                if is_abs_dep_path(s)
+                                    || s.contains(['*', '?', '[', ']', '\\'])
+                                    || Path::new(s).components().any(|c| matches!(c, Component::ParentDir))
+                                {
+                                    dw.all_exclude = true;
+                                } else {
+                                    dw.excludes.push(lex_norm(PathBuf::new(), s, false, None));
+                                }
                             }
-                            Err(()) => { tail = Err(()); visited.push((d.to_path_buf(), local, false)); break; }
+                            Some(_) => return Err(()),
                         }
                     }
+                    if let Some(pw) = toml_pkg_workspace(&v) { dw.pkg_ws = Some(pw?.to_owned()); }
                 }
-                None => { tail = Err(()); visited.push((d.to_path_buf(), local, false)); break; }
-            },
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
-            _ => { tail = Err(()); visited.push((d.to_path_buf(), local, false)); break; }
-        }
-        if stop { visited.push((d.to_path_buf(), local, dir_sym)); tail = Ok((None, false)); break; }
-        let Some(next) = d.parent() else { visited.push((d.to_path_buf(), local, dir_sym)); tail = Ok((None, false)); break; };
-        check_sym_step(d, &mut dir_sym, &mut ok);
-        if !ok { visited.push((d.to_path_buf(), local, false)); tail = Err(()); break; }
-        visited.push((d.to_path_buf(), local, dir_sym));
-        cur = Some(next);
-    }
-    match tail {
-        Ok((mut acc, mut acc_sym)) => {
-            for (d, local, dir_sym) in visited.into_iter().rev() {
-                acc_sym |= dir_sym;
-                if !local.is_empty() { acc = Some(Rc::new(WsNode { local, next: acc })); }
-                cache.insert(d, Ok((acc.clone(), acc_sym)));
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+                _ => return Err(()),
             }
-            Ok((acc, acc_sym))
-        }
-        Err(()) => {
-            for (d, _, _) in visited { cache.insert(d, Err(())); }
-            Err(())
-        }
+            Ok((dw, is_sym))
+        })();
+        cache.insert(d.to_path_buf(), entry);
     }
+    cache.get(d).unwrap().as_ref().map_err(|&()| ())
 }
 
 fn find_workspace_owner(
-    v: &toml::Value, b: &Path, ws_anc_cache: &mut WsCache, max_up: &mut usize, popped_sym: &mut bool,
+    v: &toml::Value, b: &Path, ws_anc_cache: &mut WsCache, popped: &mut PopTracker, complete: &mut bool,
 ) -> Result<Vec<PathBuf>, ()> {
     if let Some(ws) = v.get("workspace") && !ws.is_table() { return Err(()); }
     if let Some(ws) = toml_pkg_workspace(v) {
-        let p = ws?;
-        *max_up = (*max_up).max(up_hops(p));
-        let mut ok = true;
-        let target = lex_resolve_checked(b, p, popped_sym, &mut ok);
-        if !ok { return Err(()); }
-        return Ok(vec![target]);
+        let target = lex_resolve_checked(b, ws?, popped, complete);
+        return if *complete { Ok(vec![target]) } else { Err(()) };
     }
     if v.get("workspace").is_some() { return Ok(Vec::new()); }
     let Some(parent) = b.parent() else { return Ok(Vec::new()) };
-    let mut ok = true;
-    check_sym_step(b, popped_sym, &mut ok);
-    if !ok { return Err(()); }
-    let (mut node, anc_sym) = find_ws_at_or_above(parent, ws_anc_cache)?;
-    *popped_sym |= anc_sym;
-    let (mut out, mut hops_seen) = (Vec::new(), 0usize);
-    while let Some(n) = node {
-        hops_seen += 1;
-        if hops_seen > 64 { return Err(()); }
-        for (d, hops) in &n.local {
-            *max_up = (*max_up).max(*hops);
-            out.push(d.clone());
-        }
-        node = n.next.clone();
+    let mut crossed_syms = Vec::new();
+    match fs::symlink_metadata(b) {
+        Ok(m) if m.is_symlink() => crossed_syms.push(b.to_path_buf()),
+        Ok(_) => {}
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+        Err(_) => return Err(()),
     }
+    let (mut out, mut saw_excl, mut cur, mut reached_end) = (Vec::new(), false, Some(parent), false);
+    for _ in 0..64 {
+        let Some(d) = cur else { reached_end = true; break; };
+        let (dw, is_sym) = lookup_ws_dir(d, ws_anc_cache)?;
+        let (has_ws, all_exclude, is_sym) = (dw.has_ws, dw.all_exclude, *is_sym);
+        let mut stop = false;
+        if has_ws {
+            out.push(d.to_path_buf());
+            if all_exclude || !dw.excludes.is_empty() {
+                saw_excl = true;
+                if !all_exclude && let Ok(rel) = b.strip_prefix(d) && !dw.excludes.iter().any(|ex| rel.starts_with(ex)) {
+                    stop = true;
+                }
+            } else {
+                stop = true;
+            }
+        }
+        if let Some(pw) = dw.pkg_ws.clone() {
+            saw_excl = true;
+            let target = lex_resolve_checked(d, &pw, popped, complete);
+            if !*complete { return Err(()); }
+            out.push(target);
+        }
+        if stop { reached_end = true; break; }
+        let Some(next) = d.parent() else { reached_end = true; break; };
+        if is_sym { crossed_syms.push(d.to_path_buf()); }
+        cur = Some(next);
+    }
+    if !reached_end { return Err(()); }
+    for sym in crossed_syms { popped.record_owner(sym, saw_excl, complete); }
     Ok(out)
 }
 
@@ -542,7 +572,7 @@ fn resolve_dir_pkg(
                     let canon_d = fs::canonicalize(d).ok()?;
                     if canon_cache.is_some_and(|c| canon_d.starts_with(c)) { return None; }
                     let root = match canon_d.strip_prefix(canon_root) {
-                        Ok(rel) => PkgRoot::Workspace(rel.to_string_lossy().replace('\\', "/")),
+                        Ok(rel) => PkgRoot::Workspace(norm_os_path(rel)),
                         Err(_) => PkgRoot::External(canon_d),
                     };
                     Some((name, root))
@@ -567,30 +597,30 @@ pub(super) fn star_match(pat: &str, name: &str) -> bool {
 }
 
 fn collect_toml_path_deps(
-    val: &toml::Value, base: &Path, max_up: &mut usize, popped_sym: &mut bool, complete: &mut bool, push: &mut impl FnMut(PathBuf, &mut bool) -> bool,
+    val: &toml::Value, base: &Path, popped: &mut PopTracker, complete: &mut bool, push: &mut impl FnMut(PathBuf, &mut bool) -> bool,
 ) -> bool {
     let Some(tbl) = val.as_table() else { return true };
     if let Some(p) = tbl.get("path").and_then(toml::Value::as_str) {
-        *max_up = (*max_up).max(up_hops(p));
-        let target = lex_resolve_checked(base, p, popped_sym, complete);
+        let target = lex_resolve_checked(base, p, popped, complete);
         if !*complete || !push(target, complete) { return false; }
     }
     for v in tbl.values() {
-        if v.is_table() && !collect_toml_path_deps(v, base, max_up, popped_sym, complete, push) { return false; }
+        if v.is_table() && !collect_toml_path_deps(v, base, popped, complete, push) { return false; }
     }
     true
 }
 
 fn seed_workspace_pkg_roots(
     ws_base: &Path, canon_root: &Path, wctx: &WatchCtx<'_>, map: &mut BTreeMap<String, PkgScope>,
-) -> (bool, bool, HashSet<PathBuf>, usize) {
+) -> (bool, bool, HashSet<PathBuf>) {
     let lex_root = lex_resolve(wctx.root, ".");
     let start = lex_resolve(ws_base, ".");
     let (mut queue, mut enqueued) = (VecDeque::from([start.clone()]), HashSet::from([start]));
     let (mut seen_lex, mut seen, mut alias_seen_canon) = (HashSet::new(), HashSet::new(), HashSet::new());
-    let (mut complete, mut max_up, mut popped_sym, mut saw_cycle_cut) = (true, 0usize, false, false);
+    let mut complete = true;
     let mut ws_anc_cache: WsCache = HashMap::new();
     let mut canon_cache = CanonCache { map: HashMap::new(), bytes: 0 };
+    let mut popped = PopTracker::default();
     while let Some(dir) = queue.pop_front() {
         if !complete { break; }
         if seen.len() >= 512 || seen_lex.len() >= 4096 { complete = false; break; }
@@ -603,9 +633,9 @@ fn seed_workspace_pkg_roots(
         let Ok(canon_d) = fs::canonicalize(&dir) else { complete = false; continue; };
         if wctx.in_managed_cache(&canon_d) { continue; }
         let is_lex_alias = is_lex_alias_path(&dir, &canon_d, canon_root, &lex_root);
-        if is_lex_alias && !popped_sym && alias_seen_canon.contains(&canon_d) {
-            match has_seen_cycle_reduction(&dir, canon_root, &lex_root, &seen_lex, &mut canon_cache) {
-                Ok(true) => { saw_cycle_cut = true; continue; }
+        if is_lex_alias && alias_seen_canon.contains(&canon_d) {
+            match has_seen_cycle_reduction(&dir, canon_root, &lex_root, &seen_lex, &mut canon_cache, &mut popped) {
+                Ok(true) => continue,
                 Ok(false) => {}
                 Err(()) => { complete = false; break; }
             }
@@ -617,7 +647,7 @@ fn seed_workspace_pkg_roots(
         let Ok(val) = toml::from_str::<toml::Value>(&raw) else { complete = false; continue; };
         if let Some(name) = toml_pkg_name(&val) {
             let root = match canon_d.strip_prefix(canon_root) {
-                Ok(rel) => PkgRoot::Workspace(rel.to_string_lossy().replace('\\', "/")),
+                Ok(rel) => PkgRoot::Workspace(norm_os_path(rel)),
                 Err(_) => PkgRoot::External(canon_d.clone()),
             };
             let scope = map.entry(name.to_owned()).or_insert_with(|| PkgScope { roots: Vec::new(), complete: true });
@@ -643,7 +673,6 @@ fn seed_workspace_pkg_roots(
             for item in arr {
                 if !complete { break; }
                 let Some(pat) = item.as_str() else { complete = false; continue; };
-                max_up = max_up.max(up_hops(pat));
                 if is_abs_dep_path(pat) || pat.contains(['?', '[', ']', '\\']) || pat.contains("**") {
                     complete = false;
                     continue;
@@ -653,7 +682,7 @@ fn seed_workspace_pkg_roots(
                     let mut next = Vec::new();
                     for d in frontier {
                         if !seg.contains('*') {
-                            next.push(lex_resolve_checked(&d, seg, &mut popped_sym, &mut complete));
+                            next.push(lex_resolve_checked(&d, seg, &mut popped, &mut complete));
                             if !complete { break; }
                         } else {
                             match fs::canonicalize(&d) {
@@ -685,17 +714,16 @@ fn seed_workspace_pkg_roots(
             }
         }
         for b in &bases {
-            if !collect_toml_path_deps(&val, b, &mut max_up, &mut popped_sym, &mut complete, &mut |d, ok| push_bounded(d.clone(), d, &seen_lex, &mut enqueued, &mut queue, ok)) {
+            if !collect_toml_path_deps(&val, b, &mut popped, &mut complete, &mut |d, ok| push_bounded(d.clone(), d, &seen_lex, &mut enqueued, &mut queue, ok)) {
                 break;
             }
-            match find_workspace_owner(&val, b, &mut ws_anc_cache, &mut max_up, &mut popped_sym) {
+            match find_workspace_owner(&val, b, &mut ws_anc_cache, &mut popped, &mut complete) {
                 Ok(owners) => for ws_dir in owners {
                     if !push_bounded(ws_dir.clone(), ws_dir, &seen_lex, &mut enqueued, &mut queue, &mut complete) { break; }
                 }
                 Err(()) => { complete = false; break; }
             }
         }
-        if saw_cycle_cut && popped_sym { complete = false; }
     }
     // Check `Cargo.lock` directly: any package name with >= 2 versions where at least one is a
     // local/path package (no `source` field) is marked incomplete so multi-version local collisions
@@ -724,13 +752,13 @@ fn seed_workspace_pkg_roots(
             _ => complete = false,
         }
     }
-    (has_manifest, complete, seen, max_up)
+    (has_manifest, complete, seen)
 }
 
 pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, work: &[(PathBuf, CargoFileKind)]) -> (BTreeMap<String, PkgScope>, bool) {
     let Some(canon_root) = wctx.canon_root else { return (BTreeMap::new(), false) };
     let ws_base = wctx.ws_rel.map_or_else(|| wctx.root.to_path_buf(), |w| wctx.root.join(w));
-    let canon_norm = canon_root.to_string_lossy().replace('\\', "/");
+    let canon_norm = norm_os_path(canon_root);
     let canon_norm = canon_norm.trim_end_matches('/');
     // Map unit hashes to exact Cargo package names, record build-script hashes, and flag packages
     // with inconsistent build-script dependency presence (e.g. outer `build = false` + inner
@@ -764,9 +792,9 @@ pub(super) fn collect_cargo_pkg_roots(wctx: &WatchCtx<'_>, cache_dir: &Path, wor
     }
     let ambiguous_pkgs: HashSet<String> = has_run_bs.into_iter().filter(|p| non_script_without_bs.contains(p)).collect();
     let (mut map, mut dir_pkgs) = (BTreeMap::<String, PkgScope>::new(), HashMap::<PathBuf, Option<(String, PkgRoot)>>::new());
-    let (ws_has_manifest, mut ws_complete, seeded_dirs, seed_max_up) = seed_workspace_pkg_roots(&ws_base, canon_root, wctx, &mut map);
+    let (ws_has_manifest, mut ws_complete, seeded_dirs) = seed_workspace_pkg_roots(&ws_base, canon_root, wctx, &mut map);
     let (colliding_pkgs, repo_scan_complete) = if ws_has_manifest {
-        scan_repo_other_cargo_manifests(canon_root, &seeded_dirs, seed_max_up, wctx, cache_dir)
+        scan_repo_other_cargo_manifests(canon_root, &seeded_dirs, wctx, cache_dir)
     } else {
         (HashSet::new(), true)
     };

@@ -241,8 +241,8 @@ impl CacheAdapter for CargoAdapter {
             canon_ws_cache,
             new_prefix: &new_prefix,
             old_prefix: old_prefix.as_deref(),
-            new_norm: new_prefix.replace('\\', "/"),
-            old_norm: old_prefix.as_deref().map(|o| o.replace('\\', "/")),
+            new_norm: if cfg!(windows) { new_prefix.replace('\\', "/") } else { new_prefix.clone() },
+            old_norm: old_prefix.as_deref().map(|o| if cfg!(windows) { o.replace('\\', "/") } else { o.to_owned() }),
             ws_rel: ws_rel.as_deref(),
             unbumpable: &all_links,
         };
@@ -510,7 +510,7 @@ fn rewrite_json_strings(val: &mut Value, old: &str, new: &str) -> bool {
 fn cargo_workspace_rel(root: &Path, cache_rel_path: &str) -> Option<String> {
     let mut dir = Path::new(cache_rel_path.trim_matches('/')).parent();
     while let Some(d) = dir {
-        let key = d.to_string_lossy().replace('\\', "/");
+        let key = if cfg!(windows) { d.to_string_lossy().replace('\\', "/") } else { d.to_string_lossy().into_owned() };
         if (if key.is_empty() { root.join("Cargo.toml") } else { root.join(&key).join("Cargo.toml") }).is_file() {
             return (!key.is_empty()).then_some(key);
         }
