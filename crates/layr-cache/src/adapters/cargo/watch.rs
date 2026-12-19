@@ -3,9 +3,10 @@
 //! Threat-model boundary: narrowing `Precalculated` and relative `RerunIfChanged` watches assumes
 //! workspaces sharing a managed Cargo `target/` live inside the repository (outside `.git` and
 //! `node_modules`), are referenced via declared `Cargo.toml` path dependencies or workspace
-//! members, or are linked by an in-repo directory symlink whose target's top-level `Cargo.toml`
-//! (and bounded literal members / path dependencies) is probed without external directory
-//! enumeration. Sharing a managed `target/` with an unlinked external workspace outside the
+//! members, or are linked by an in-repo directory symlink (probing nested manifests under in-repo
+//! aliases and top-level manifests on external directory symlinks, plus bounded literal members
+//! and path dependencies, without external directory enumeration; >512 external/aliased manifests
+//! fail closed). Sharing a managed `target/` with an unlinked external workspace outside the
 //! repository (or nested under `node_modules`) is unsupported because Cargo's `target/` metadata
 //! is indistinguishable from ordinary single-workspace multi-command builds.
 
@@ -96,15 +97,21 @@ fn scan_repo_other_cargo_manifests(
     let (mut ext_queue, mut ext_seen, mut ext_count) = (Vec::<PathBuf>::new(), HashSet::<PathBuf>::new(), 0usize);
     let lex_root = lex_resolve(wctx.root, ".");
     let mut aliases_by_target: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut used_aliases: HashSet<(PathBuf, PathBuf)> = HashSet::new();
     let mut manifest_dirs: Vec<PathBuf> = seeded_dirs.iter().filter(|d| d.starts_with(canon_root)).cloned().collect();
     fn push_in_repo_aliases(
-        dir: &Path, canon_root: &Path, aliases_by_target: &HashMap<PathBuf, Vec<PathBuf>>, ext_queue: &mut Vec<PathBuf>,
+        dir: &Path, canon_dir: &Path, canon_root: &Path,
+        aliases_by_target: &HashMap<PathBuf, Vec<PathBuf>>,
+        used_aliases: &mut HashSet<(PathBuf, PathBuf)>,
+        ext_queue: &mut Vec<PathBuf>, complete: &mut bool,
     ) {
-        if aliases_by_target.is_empty() { return; }
+        if aliases_by_target.is_empty() || !*complete { return; }
         for anc in dir.ancestors() {
             if !anc.starts_with(canon_root) { break; }
             if let Some(aliases) = aliases_by_target.get(anc) && let Ok(rel) = dir.strip_prefix(anc) {
                 for alias_p in aliases {
+                    if !used_aliases.insert((alias_p.clone(), canon_dir.to_path_buf())) { continue; }
+                    if ext_queue.len() >= 4096 { *complete = false; return; }
                     ext_queue.push(if rel.as_os_str().is_empty() { alias_p.clone() } else { alias_p.join(rel) });
                 }
             }
@@ -184,8 +191,13 @@ fn scan_repo_other_cargo_manifests(
             }
         }
     }
-    for m_dir in &manifest_dirs { push_in_repo_aliases(m_dir, canon_root, &aliases_by_target, &mut ext_queue); }
+    if complete {
+        for m_dir in &manifest_dirs {
+            push_in_repo_aliases(m_dir, m_dir, canon_root, &aliases_by_target, &mut used_aliases, &mut ext_queue, &mut complete);
+        }
+    }
     while let Some(cand) = ext_queue.pop() {
+        if !complete { break; }
         budget += 1;
         if budget > 100_000 { complete = false; break; }
         if !ext_seen.insert(cand.clone()) { continue; }
@@ -194,12 +206,15 @@ fn scan_repo_other_cargo_manifests(
                 let Ok(canon_d) = fs::canonicalize(&cand) else { complete = false; continue; };
                 if wctx.in_managed_cache(&canon_d) || (seeded_dirs.contains(&canon_d) && cand == canon_d) { continue; }
                 let has_manifest = cand.join("Cargo.toml").exists();
-                if !canon_d.starts_with(canon_root) || (cand != canon_d && has_manifest) {
+                let is_lex_alias = cand != canon_d && cand.strip_prefix(&lex_root).ok() != canon_d.strip_prefix(canon_root).ok();
+                if !canon_d.starts_with(canon_root) || (is_lex_alias && has_manifest) {
                     ext_count += 1;
                     if ext_count > 512 { complete = false; break; }
                 }
                 inspect_manifest(&cand.join("Cargo.toml"), &cand, canon_root, &lex_root, !seeded_dirs.contains(&canon_d), &mut colliding, &mut ext_queue, &mut complete);
-                if has_manifest { push_in_repo_aliases(&cand, canon_root, &aliases_by_target, &mut ext_queue); }
+                if has_manifest {
+                    push_in_repo_aliases(&cand, &canon_d, canon_root, &aliases_by_target, &mut used_aliases, &mut ext_queue, &mut complete);
+                }
             }
             Ok(_) => {}
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
@@ -264,6 +279,7 @@ fn collect_toml_path_deps(val: &toml::Value, base: &Path, out: &mut Vec<PathBuf>
 fn seed_workspace_pkg_roots(
     ws_base: &Path, canon_root: &Path, wctx: &WatchCtx<'_>, map: &mut BTreeMap<String, PkgScope>,
 ) -> (bool, bool, HashSet<PathBuf>) {
+    let lex_root = lex_resolve(wctx.root, ".");
     let (mut queue, mut seen_lex, mut seen, mut complete) = (vec![lex_resolve(ws_base, ".")], HashSet::new(), HashSet::new(), true);
     while let Some(dir) = queue.pop() {
         if seen.len() >= 512 || seen_lex.len() >= 4096 { complete = false; break; }
@@ -289,6 +305,10 @@ fn seed_workspace_pkg_roots(
         }
         let mut bases = vec![dir.clone()];
         if canon_d != dir { bases.push(canon_d.clone()); }
+        if lex_root != canon_root && let Ok(rel) = canon_d.strip_prefix(canon_root) {
+            let lb = if rel.as_os_str().is_empty() { lex_root.clone() } else { lex_root.join(rel) };
+            if !bases.contains(&lb) { bases.push(lb); }
+        }
         if let Ok(cm) = fs::canonicalize(&manifest) && let Some(mp) = cm.parent() {
             let mp = mp.to_path_buf();
             if !bases.contains(&mp) { bases.push(mp); }
@@ -323,7 +343,7 @@ fn seed_workspace_pkg_roots(
                                 _ => complete = false,
                             }
                         }
-                        if next.len() >= 512 { complete = false; break; }
+                        if next.len() >= 4096 { complete = false; break; }
                     }
                     frontier = next;
                 }
